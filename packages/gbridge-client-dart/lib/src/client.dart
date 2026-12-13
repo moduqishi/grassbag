@@ -371,6 +371,7 @@ class GbridgeClient {
     int limit = 40,
     String? before,
     bool withProjections = true,
+    Set<String> checkRequestIds = const {},
   }) async {
     final v = _vanilla;
     if (v != null) {
@@ -381,6 +382,10 @@ class GbridgeClient {
         withProjections: withProjections,
       );
     }
+    final probes = checkRequestIds
+        .where((id) => RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(id))
+        .take(30)
+        .join(',');
     final json = await _transport.requestJson(
       'GET',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/turns',
@@ -388,6 +393,7 @@ class GbridgeClient {
         'limit': '$limit',
         if (before != null) 'before': before,
         if (!withProjections) 'withProjections': 'false',
+        if (probes.isNotEmpty) 'checkRequestIds': probes,
       },
     );
     return TurnsPage.fromJson(json);

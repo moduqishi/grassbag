@@ -211,6 +211,7 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
       dispatched.push({ ep, args });
       if (ep === 'session/prompt') {
         const req = args.request;
+        if (req.requestId === 'not-accepted') return { ok: true, value: { accepted: false } };
         const msg = {
           id: `dsh-msg-${++seqId}`,
           content: req.content,
@@ -383,6 +384,19 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
   const callsBeforeReplay = dispatched.length;
   await send('interrupt-once', '换话题', 'interrupt');
   assert.equal(dispatched.length, callsBeforeReplay, 'must not cancel or drain twice');
+
+  // Positive receipts are scoped, opt-in, and never replay a prompt.
+  await send('not-accepted');
+  const afterSends = prompts();
+  const check = 'checkRequestIds=once,once,unknown,second,not-accepted';
+  const history = await jsonReq(port, '/sessions/' + sid + '/turns?' + check);
+  assert.equal(history.status, 200);
+  assert.deepEqual(history.body.acceptedRequestIds, ['once', 'second']);
+  const other = await jsonReq(port, '/sessions/another/turns?' + check);
+  assert.deepEqual(other.body.acceptedRequestIds, []);
+  const ordinary = await jsonReq(port, '/sessions/' + sid + '/turns');
+  assert.equal('acceptedRequestIds' in ordinary.body, false);
+  assert.equal(prompts(), afterSends);
 
   // 7. InboxSpliceTracker unit check
   const tracker = new InboxSpliceTracker();

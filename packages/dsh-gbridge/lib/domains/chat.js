@@ -1014,9 +1014,23 @@ export function registerChatAndInteractionsDomain(router, {
         queue = tracker.getQueue();
       }
     }
+    // Piggyback on an authenticated history read, without a polling loop or
+    // another POST. Never enumerate receipt keys, return bodies/fingerprints,
+    // query another session, or infer a rejection from a missing receipt.
+    const rawChecks = searchParams.get('checkRequestIds');
+    let acceptedRequestIds;
+    if (rawChecks && rawChecks.length <= 30 * 129 && !ephemeralSessions?.isEphemeralSession(params.id)) {
+      const now = Date.now();
+      acceptedRequestIds = [...new Set(rawChecks.split(',', 30))].filter((key) => {
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(key)) return false;
+        const receipt = ordinaryReceipts.get(JSON.stringify([String(params.id), key]));
+        return receipt?.state === 'accepted' && now - receipt.created < receiptWindowMs;
+      });
+    }
     sendJson(res, 200, {
       v: 1,
       sessionId: params.id,
+      ...(acceptedRequestIds ? { acceptedRequestIds } : {}),
       turns,
       hasMore: Boolean(page?.hasMore ?? page?.nextCursor),
       nextCursor: page?.nextCursor ?? (page?.hasMore && oldestSeq != null ? String(oldestSeq) : null),

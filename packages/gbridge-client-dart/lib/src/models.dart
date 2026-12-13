@@ -962,10 +962,12 @@ class TurnsPage {
     this.nextCursor,
     this.projections,
     this.queue,
+    this.acceptedRequestIds = const {},
   });
 
   factory TurnsPage.fromJson(Map<String, dynamic> json) {
     final rawQueue = json['queue'];
+    final receipts = json['acceptedRequestIds'];
     return TurnsPage(
       sessionId: json['sessionId']?.toString() ?? '',
       turns: (json['turns'] as List<dynamic>?)
@@ -978,6 +980,9 @@ class TurnsPage {
       projections: json['projections'] is Map<String, dynamic>
           ? json['projections'] as Map<String, dynamic>
           : null,
+      acceptedRequestIds: receipts is List
+          ? receipts.take(30).whereType<String>().where((s) => s.length <= 128).toSet()
+          : const {},
       queue: rawQueue is List
           ? rawQueue
               .whereType<Map>()
@@ -993,6 +998,9 @@ class TurnsPage {
   final String? nextCursor;
   final Map<String, dynamic>? projections;
   final List<Map<String, dynamic>>? queue;
+
+  /// A positive response only; absence is not evidence of a failed send.
+  final Set<String> acceptedRequestIds;
 }
 
 @immutable

@@ -473,7 +473,11 @@ class GrassBagStorage {
     });
   }
 
+  Future<void>? _outboxTail;
+
   Future<List<Map<String, dynamic>>> loadPendingOutbox() async {
+    final pending = _outboxTail;
+    if (pending != null) await pending;
     final p = await _prefs();
     final raw = p?.getString(_kPendingOutboxKey);
     if (raw == null || raw.isEmpty) return const [];
@@ -488,16 +492,30 @@ class GrassBagStorage {
     }
   }
 
-  Future<void> savePendingOutbox(List<Map<String, dynamic>> entries) async {
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      if (entries.isEmpty) {
-        await p.remove(_kPendingOutboxKey);
-      } else {
-        await p.setString(_kPendingOutboxKey, jsonEncode(entries));
+  /// A late 'sending' write must never resurrect an acknowledged message.
+  /// Serialize complete snapshots including removal, and surface failed writes.
+  Future<bool> savePendingOutbox(List<Map<String, dynamic>> entries) {
+    final epoch = _resetEpoch;
+    final pending = _outboxTail;
+    Future<bool> write() async {
+      try {
+        if (pending != null) await pending;
+        final p = await _prefs();
+        if (p == null || epoch != _resetEpoch) return false;
+        return entries.isEmpty
+            ? await p.remove(_kPendingOutboxKey)
+            : await p.setString(_kPendingOutboxKey, jsonEncode(entries));
+      } catch (_) {
+        return false;
       }
-    } catch (_) {}
+    }
+    final result = write();
+    late final Future<void> tail;
+    tail = result.then((_) {
+      if (identical(_outboxTail, tail)) _outboxTail = null;
+    });
+    _outboxTail = tail;
+    return result;
   }
 
   Future<List<Map<String, dynamic>>> loadCustomMiniApps() async {
@@ -689,6 +707,7 @@ class GrassBagStorage {
 
   void resetCacheForTest() {
     _resetEpoch++;
+    _outboxTail = null;
     _cachedPrefs = null;
     _webSecretLock = Future<void>.value();
     _webSecretLockZone = null;

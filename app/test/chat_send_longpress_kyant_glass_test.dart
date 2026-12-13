@@ -189,7 +189,8 @@ void main() {
         if (path == '/gbridge/v1/sessions/sess-new-1/messages' && method == 'POST') {
           final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
           promptPayloads.add(body);
-          await json(200, {'v': 1, 'ok': true});
+          // Match the real /messages envelope, not a generic API health ack.
+          await json(200, {'v': 1, 'result': {'accepted': true}});
           return;
         }
         if (path == '/gbridge/v1/presets') {

@@ -24,6 +24,7 @@ import '../ui_adapter/mini_app_registry.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
 import '../ui_adapter/ui_protocol.dart';
+import 'chat_outbox.dart';
 import 'default_fixtures.dart';
 import 'domain_models.dart';
 import 'dsh_catalog.dart';
@@ -37,6 +38,7 @@ export '../services/app_update_service.dart'
         kGrassBagGitHubRepo,
         kGrassBagReleasesWebUrl,
         kGrassBagRepoWebUrl;
+export 'chat_outbox.dart' show PendingOutboxItem;
 export 'domain_models.dart';
 export 'dsh_catalog.dart';
 
@@ -357,60 +359,6 @@ class RemoteConnectOutcome {
   final bool connected;
   final bool cancelled;
   final int? sessionCount;
-}
-
-@immutable
-class PendingOutboxItem {
-  const PendingOutboxItem({
-    required this.id,
-    required this.hostId,
-    required this.sessionId,
-    required this.text,
-    this.mode = 'auto',
-    this.status = 'unsent',
-    this.errorMessage,
-    this.updatedAtMs = 0,
-  });
-
-  factory PendingOutboxItem.fromMap(Map<String, dynamic> map) {
-    return PendingOutboxItem(
-      id: map['id']?.toString() ?? '',
-      hostId: map['hostId']?.toString() ?? '',
-      sessionId: map['sessionId']?.toString() ?? '',
-      text: map['text']?.toString() ?? '',
-      mode: map['mode']?.toString() ?? 'auto',
-      status: map['status']?.toString() ?? 'unsent',
-      errorMessage: map['errorMessage']?.toString(),
-      updatedAtMs: (map['updatedAtMs'] as num?)?.toInt() ?? 0,
-    );
-  }
-
-  final String id;
-  final String hostId;
-  final String sessionId;
-  final String text;
-  final String mode;
-  final String status;
-  final String? errorMessage;
-  final int updatedAtMs;
-
-  @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) return true;
-    return other is PendingOutboxItem &&
-        other.id == id &&
-        other.hostId == hostId &&
-        other.sessionId == sessionId &&
-        other.text == text &&
-        other.mode == mode &&
-        other.status == status &&
-        other.errorMessage == errorMessage &&
-        other.updatedAtMs == updatedAtMs;
-  }
-
-  @override
-  int get hashCode =>
-      Object.hash(id, hostId, sessionId, text, mode, status, errorMessage, updatedAtMs);
 }
 
 @immutable
@@ -1633,7 +1581,7 @@ class GrassBagAppState {
     if (pendingOutbox.isEmpty || hostId.isEmpty) return 0;
     var count = 0;
     for (final o in pendingOutbox) {
-      if (o.hostId == hostId && o.status != 'sending' && o.status != 'restored') count++;
+      if (o.hostId == hostId && o.needsReview) count++;
     }
     return count;
   }
@@ -1743,7 +1691,7 @@ class GrassBagAppState {
   List<PendingOutboxItem> get unsentOutboxForActiveHost => pendingOutbox.isEmpty
       ? const []
       : pendingOutbox
-          .where((o) => o.hostId == activeHostId && o.status != 'sending' && o.status != 'restored')
+          .where((o) => o.hostId == activeHostId && o.needsReview)
           .toList(growable: false);
 
   int get pendingInboxCount =>
@@ -2831,7 +2779,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Set<String> _skillsSyncedSessionIds = <String>{};
   final Map<String, Map<String, dynamic>> _offlineHistoryByHost = {};
   final Map<String, Map<String, dynamic>> _startupSnapshotByHost = {};
-  final List<Map<String, dynamic>> _pendingOutbox = [];
+  final _outbox = ChatOutbox();
+  int _outboxSaveEpoch = 0;
   final Set<String> _ephemeralSessionIds = <String>{};
   final Set<String> _ephemeralQueuedEnvelopeIds = <String>{};
   final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
@@ -3118,7 +3067,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _sessionAttachmentsMemory.removeWhere((k, _) => k.endsWith('::$sid'));
       _sessionQueuedMemory.removeWhere((k, _) => k.endsWith('::$sid'));
       _toolDetailCache.removeWhere((k, _) => k.startsWith('$sid:') || k.contains(':$sid:'));
-      _pendingOutbox.removeWhere((e) => e['sessionId']?.toString() == sid);
+      if (_outbox.removeSessions(effHostId, {sid})) _syncOutboxState();
       _ephemeralSessionIds.remove(sid);
       if (deleteRemote) {
         _destroyEphemeralSessionOnServer(
@@ -5071,18 +5020,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
   }
 
-  List<Map<String, dynamic>> get pendingOutboxEntries =>
-      List<Map<String, dynamic>>.unmodifiable(_pendingOutbox);
+  List<Map<String, dynamic>> get pendingOutboxEntries => _outbox.snapshot();
 
-  void _syncOutboxState() {
+  void _syncOutboxState({bool persist = true}) {
     if (!mounted) return;
-    final items = _pendingOutbox
-        .map(PendingOutboxItem.fromMap)
-        .where((i) => i.id.isNotEmpty && i.text.trim().isNotEmpty)
-        .toList(growable: false);
+    final items = _outbox.items;
     if (!listEquals(items, state.pendingOutbox)) {
       state = state.copyWith(pendingOutbox: items);
     }
+    if (!persist) return;
+    final epoch = ++_outboxSaveEpoch;
+    unawaited(GrassBagStorage.instance.savePendingOutbox(_outbox.snapshot()).then((ok) {
+      if (!ok && mounted && epoch == _outboxSaveEpoch && !state.isTemporaryChat) {
+        showToast('待确认消息未能保存到本机，请先核对对话和草稿', tone: ToastTone.warn);
+      }
+    }));
   }
 
   void dismissOfflineUnsentNotice() {
@@ -5100,12 +5052,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void restoreOutboxEntryToDraft(PendingOutboxItem item) {
     unawaited(() async {
-      final hasSavedHost = item.hostId.isNotEmpty && state.hosts.any((h) => h.id == item.hostId);
-      final targetHostId = hasSavedHost ? item.hostId : state.activeHostId;
-      final targetSid = (!hasSavedHost || item.sessionId.isEmpty) ? null : item.sessionId;
-      if (hasSavedHost && item.hostId != state.activeHostId) {
-        await switchHost(item.hostId, awaitConnect: true);
-        if (!mounted) return;
+      final targetHostId = item.hostId;
+      if (state.isTemporaryChat || item.status == 'sending' ||
+          !state.pendingOutbox.contains(item) || targetHostId.isEmpty ||
+          !state.hosts.any((h) => h.id == targetHostId)) {
+        showToast('请在原主机的普通对话中恢复待确认消息', tone: ToastTone.warn);
+        return;
+      }
+      final targetSid = item.sessionId.isEmpty ? null : item.sessionId;
+      if (targetHostId != state.activeHostId) {
+        await switchHost(targetHostId, awaitConnect: true);
+        if (!mounted || state.activeHostId != targetHostId || state.isTemporaryChat ||
+            !state.pendingOutbox.contains(item)) {
+          return;
+        }
       }
       if (targetSid == null) {
         if (state.activeSessionId != null) {
@@ -5149,30 +5109,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         isEphemeralSessionId(sessionId)) {
       return;
     }
-    _pendingOutbox.removeWhere((e) => e['id'] == id);
-    _pendingOutbox.add({
-      'id': id,
-      'hostId': hostId,
-      'sessionId': sessionId,
-      'text': text,
-      'mode': mode,
-      'status': status,
-      if (errorMessage != null && errorMessage.isNotEmpty) 'errorMessage': errorMessage,
-      'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
-    });
-    while (_pendingOutbox.length > 30) {
-      _pendingOutbox.removeAt(0);
-    }
+    _outbox.record(PendingOutboxItem(
+      id: id, hostId: hostId, sessionId: sessionId, text: text, mode: mode,
+      status: status, errorMessage: errorMessage,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    ));
     _syncOutboxState();
-    unawaited(GrassBagStorage.instance.savePendingOutbox(List<Map<String, dynamic>>.from(_pendingOutbox)));
+  }
+
+  // Both gbridge and stock DSH return the same SessionPromptValue after
+  // unwrapping the transport envelope. A successful HTTP/RPC alone is not it.
+  static void _requireOrdinaryPromptAcceptance(Object? result) {
+    if (result is Map && result['accepted'] == true && result['error'] == null) return;
+    throw const GbridgeException(
+      status: 0,
+      code: 'gbridge/message_unconfirmed',
+      message: '主机未确认接收，请核对对话后再决定是否重发',
+    );
   }
 
   void _clearOutboxEntry(String id) {
-    final before = _pendingOutbox.length;
-    _pendingOutbox.removeWhere((e) => e['id'] == id);
-    if (_pendingOutbox.length != before) {
+    if (_outbox.remove(id)) {
       _syncOutboxState();
-      unawaited(GrassBagStorage.instance.savePendingOutbox(List<Map<String, dynamic>>.from(_pendingOutbox)));
     } else if (state.pendingOutbox.any((o) => o.id == id)) {
       state = state.copyWith(
         pendingOutbox: state.pendingOutbox.where((o) => o.id != id).toList(growable: false),
@@ -5180,54 +5138,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  /// Reconciles persisted unconfirmed outbox entries against authoritative server turns
-  /// after reconnect/sync: clears entries the server already received, or restores unsent
-  /// entries into the session draft so the user can review and retry without double-sending.
-  void _reconcileOutboxForSession(
-    String hostId,
-    String sessionId,
-    List<NormalizedTurn> serverTurns,
-  ) {
-    if (_pendingOutbox.isEmpty || hostId.isEmpty || sessionId.isEmpty) return;
-    final matching = _pendingOutbox
-        .where((e) => e['hostId'] == hostId && e['sessionId'] == sessionId)
-        .toList(growable: false);
-    if (matching.isEmpty) return;
-    var dirty = false;
-    var restoredAny = false;
-    for (final entry in matching) {
-      final entryId = entry['id']?.toString() ?? '';
-      final entryText = entry['text']?.toString().trim() ?? '';
-      final alreadyReceived = serverTurns.any((t) {
-        if (entryId.isNotEmpty && t.turnId == entryId) return true;
-        final uText = t.userMessage?.text.trim() ?? '';
-        return entryText.isNotEmpty && uText.isNotEmpty && _userTextsMatch(entryText, uText);
-      });
-      if (alreadyReceived) {
-        _pendingOutbox.removeWhere((e) => e['id'] == entryId);
-        dirty = true;
-      } else if (entry['status'] != 'restored' && entryText.isNotEmpty) {
-        final curDraft = getComposerDraftForScope(hostId, sessionId).trim();
-        if (curDraft.isEmpty) {
-          setComposerDraftForScope(hostId, sessionId, entryText);
-          if (state.activeHostId == hostId && state.activeSessionId == sessionId) {
-            bumpDraftHydratedSignal();
-          }
-          entry['status'] = 'restored';
-          dirty = true;
-          restoredAny = true;
-        } else if (_userTextsMatch(entryText, curDraft)) {
-          entry['status'] = 'restored';
-          dirty = true;
-        }
-      }
-    }
-    if (dirty) {
-      _syncOutboxState();
-      unawaited(GrassBagStorage.instance.savePendingOutbox(List<Map<String, dynamic>>.from(_pendingOutbox)));
-    }
-    if (restoredAny && state.activeHostId == hostId && state.activeSessionId == sessionId) {
-      showToast('检测到重连前未确认的消息，已为你恢复至草稿，请核对后重试', tone: ToastTone.info);
+  void _reconcileOutboxForSession(String sessionId, TurnsPage page, Set<String> probed) {
+    if (state.isTemporaryChat || isEphemeralSessionId(sessionId) || state.pendingOutbox.isEmpty) return;
+    final hostId = state.activeHostId;
+    final result = _outbox.reconcile(
+      hostId: hostId,
+      sessionId: sessionId,
+      page: page,
+      probed: probed,
+      currentDraft: getComposerDraftForScope(hostId, sessionId),
+    );
+    if (result.changed) _syncOutboxState();
+    if (result.draft case final text?) {
+      setComposerDraftForScope(hostId, sessionId, text);
+      bumpDraftHydratedSignal();
+      showToast('已恢复一条待确认消息，请核对对话后再决定是否重发', tone: ToastTone.info);
     }
   }
 
@@ -6458,30 +6383,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final savedOutbox = await GrassBagStorage.instance.loadPendingOutbox();
     if (!mounted) return;
     if (savedOutbox.isNotEmpty) {
-      final existingIds = _pendingOutbox.map((e) => e['id']?.toString()).toSet();
-      var downgradedAny = false;
-      for (final item in savedOutbox) {
-        final id = item['id']?.toString() ?? '';
-        if (id.isNotEmpty && existingIds.add(id)) {
-          final copy = Map<String, dynamic>.from(item);
-          // Any item still marked `'sending'` from a previous killed/crashed process never completed;
-          // downgrade to `'failed'` so the user can inspect and restore it cleanly!
-          if (copy['status'] == 'sending') {
-            copy['status'] = 'failed';
-            copy['errorMessage'] ??= '上次应用退出时发送中断，可恢复到输入框重新发送';
-            downgradedAny = true;
-          }
-          _pendingOutbox.add(copy);
-        }
-      }
-      _syncOutboxState();
-      if (downgradedAny) {
-        unawaited(
-          GrassBagStorage.instance.savePendingOutbox(
-            List<Map<String, dynamic>>.of(_pendingOutbox),
-          ),
-        );
-      }
+      _syncOutboxState(persist: _outbox.hydrate(savedOutbox));
     }
   }
 
@@ -9749,10 +9651,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final fileScopeId = sessionId;
     final currentRelPath = state.workspaceCurrentPath;
     final currentDiffScope = state.activeDiffScope;
+    final probes = state.isTemporaryChat || isEphemeralSessionId(sessionId) || client.isVanillaDirect
+        ? const <String>{}
+        : _outbox.probes(state.activeHostId, sessionId);
+    Future<TurnsPage> loadPage() =>
+        client.getSessionTurns(sessionId, limit: 40, checkRequestIds: probes);
     try {
       final results = (includeWorkbench && !lightPostTurnSync)
           ? await Future.wait([
-              client.getSessionTurns(sessionId, limit: 40),
+              loadPage(),
               client
                   .getWorkspaceFileTree(
                     fileScopeId,
@@ -9779,7 +9686,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : (lightPostTurnSync
               ? <dynamic>[
                   ...(await Future.wait([
-                    client.getSessionTurns(sessionId, limit: 40),
+                    loadPage(),
                     client
                         .getWorkspaceFileChanges(
                           fileScopeId,
@@ -9800,7 +9707,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       ])),
                 ]
               : <dynamic>[
-                  await client.getSessionTurns(sessionId, limit: 40),
+                  await loadPage(),
                   const <String, dynamic>{},
                   const <String, dynamic>{},
                   const <String, dynamic>{},
@@ -10091,7 +9998,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       _cacheSessionTurns(sessionId, effectiveTurns);
-      _reconcileOutboxForSession(state.activeHostId, sessionId, effectiveTurns);
+      _reconcileOutboxForSession(sessionId, page, probes);
       _clearPendingStreamCoalesce();
       _turnReducer.replaceAll(effectiveTurns);
 
@@ -11601,18 +11508,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
-    final beforeOutboxLen = _pendingOutbox.length;
-    _pendingOutbox.removeWhere((e) =>
-        e['hostId']?.toString() == activeHostId &&
-        allPurgedIds.contains(e['sessionId']?.toString()));
-    if (_pendingOutbox.length != beforeOutboxLen) {
-      _syncOutboxState();
-      unawaited(
-        GrassBagStorage.instance.savePendingOutbox(
-          List<Map<String, dynamic>>.from(_pendingOutbox),
-        ),
-      );
-    }
+    if (_outbox.removeSessions(activeHostId, allPurgedIds)) _syncOutboxState();
 
     final rawSavedBranches = hostCtxEntry?['sessionBranches'];
     if (rawSavedBranches is Map) {
@@ -19238,6 +19134,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     final sendGen = _hostConnectGen;
+    final sendHostId = state.activeHostId;
     final sendLockKey = _sendKey(tempGeneration);
     final sendClient = _liveClient;
     final sendBootstrap = _bootstrapClient;
@@ -19311,7 +19208,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (!state.isTemporaryChat && !isEphemeralSessionId(state.activeSessionId)) {
           _recordOutboxEntry(
             id: turnId,
-            hostId: state.activeHostId,
+            hostId: sendHostId,
             sessionId: state.activeSessionId ?? '',
             text: trimmed,
             mode: mode,
@@ -19962,7 +19859,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (!isEphemeralSend) {
             _recordOutboxEntry(
               id: turnId,
-              hostId: state.activeHostId,
+              hostId: sendHostId,
               sessionId: sessionId,
               text: trimmed,
               mode: mode,
@@ -19986,7 +19883,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ephemeralLease: isEphemeralSend ? _ephemeralLeases[sessionId] : null,
             clearQueue: mode == 'interrupt' ? true : null,
           );
+          if (!isEphemeralSend) _requireOrdinaryPromptAcceptance(sendResp['result']);
           _clearOutboxEntry(turnId);
+          if (!_isStillLive(sendClient, gen: sendGen)) return true;
           final respQueue = _parseQueueWireList(sendResp['queue']);
           if (respQueue != null && state.activeSessionId == sessionId) {
             state = state.copyWith(
@@ -20074,16 +19973,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             );
           }
           final errDetail = formatReadableError(e);
-          if (!isEphemeralSend && trimmed.isNotEmpty) {
-            _recordOutboxEntry(
-              id: turnId,
-              hostId: state.activeHostId,
-              sessionId: sessionId,
-              text: trimmed,
-              mode: mode,
-              status: 'failed',
-              errorMessage: errDetail,
-            );
+          if (mounted && !isEphemeralSend &&
+              _outbox.fail(turnId, sendHostId, sessionId, errDetail)) {
+            _syncOutboxState();
           }
           if (!_isStillLive(sendClient, gen: sendGen)) return false;
           final onTarget = state.activeSessionId == sessionId;
@@ -20171,14 +20063,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (!isEphemeralSend) {
             _recordOutboxEntry(
               id: turnId,
-              hostId: state.activeHostId,
+              hostId: sendHostId,
               sessionId: sessionId,
               text: trimmed,
               mode: mode,
               status: 'sending',
             );
           }
-          await sendBootstrap.bootstrap.sendVanillaPrompt(sessionId, trimmed);
+          final result = await sendBootstrap.bootstrap.sendVanillaPrompt(sessionId, trimmed);
+          if (!isEphemeralSend) _requireOrdinaryPromptAcceptance(result);
           _clearOutboxEntry(turnId);
           if (mounted &&
               sendGen == _hostConnectGen &&
@@ -20221,16 +20114,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               recoveredBubbleKey: initialTurn.stableKey,
             );
           }
-          if (!isEphemeralSend && trimmed.isNotEmpty) {
-            _recordOutboxEntry(
-              id: turnId,
-              hostId: state.activeHostId,
-              sessionId: sessionId,
-              text: trimmed,
-              mode: mode,
-              status: 'failed',
-              errorMessage: formatReadableError(e),
-            );
+          if (mounted && !isEphemeralSend &&
+              _outbox.fail(turnId, sendHostId, sessionId, formatReadableError(e))) {
+            _syncOutboxState();
           }
           if (!mounted || sendGen != _hostConnectGen || !identical(_bootstrapClient, sendBootstrap)) {
             return false;
@@ -20281,7 +20167,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!isEphemeralSend) {
         _recordOutboxEntry(
           id: turnId,
-          hostId: state.activeHostId,
+          hostId: sendHostId,
           sessionId: sessionId,
           text: trimmed,
           mode: mode,

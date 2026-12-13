@@ -40,6 +40,11 @@ class _MockEphemeralHost {
   bool rejectOwner = false;
   int proofChecks = 0;
   String? lastPrompt;
+  String? ordinaryHistory;
+  bool ordinaryPageEmpty = false;
+  bool acceptMessage = true;
+  final List<String> receiptProbes = [];
+  final List<String> acceptedRequestIds = [];
   String? lastReply;
   int temporaryPageRequests = 0;
   Completer<void>? holdFirstCreate;
@@ -309,7 +314,7 @@ class _MockEphemeralHost {
         }
         await resJson({
           'v': 1,
-          'result': {'accepted': true},
+          'result': {'accepted': acceptMessage},
         });
         return;
       }
@@ -379,16 +384,19 @@ class _MockEphemeralHost {
       if (path.endsWith('/turns')) {
         final sid = path.split('/')[4];
         if (sid.startsWith('ephem-live-')) temporaryPageRequests++;
+        final probe = req.uri.queryParameters['checkRequestIds'];
+        if (probe != null) receiptProbes.add(probe);
         await resJson({
+          if (probe != null) 'acceptedRequestIds': acceptedRequestIds,
           'v': 1,
           'sessionId': sid,
           'hasMore': false,
           'turns': [
-            if (!sid.startsWith('ephem-live-') || (!replyPageEmpty && lastReply != null))
+            if (sid.startsWith('ephem-live-') ? (!replyPageEmpty && lastReply != null) : !ordinaryPageEmpty)
             {
               'turnId': 't-1',
               'status': 'completed',
-              'userMessage': {'id': 'u-1', 'text': lastPrompt ?? '历史提问'},
+              'userMessage': {'id': 'u-1', 'text': ordinaryHistory ?? lastPrompt ?? '历史提问'},
               'assistantText': lastReply ?? '历史回答',
               'steps': const [],
             },
@@ -418,6 +426,7 @@ void main() {
     prevHttpOverrides = HttpOverrides.current;
     HttpOverrides.global = null;
     SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
     GrassBagController.disableAutoAppUpdateCheck = true;
     GrassBagController.allowLoopbackRemoteForTest = true;
   });
@@ -459,6 +468,106 @@ void main() {
     ctrl.startTemporaryChat(announce: false);
     return ctrl;
   }
+
+  Future<GrassBagController> connectOrdinary(_MockEphemeralHost host) async {
+    final ctrl = await connectTemporary(host);
+    ctrl.exitTemporaryChat(silent: true);
+    ctrl.selectSession('sess-saved-1');
+    await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+    expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
+    return ctrl;
+  }
+
+  for (final earlier in ['继续', '检查完这一项就继续', '完全不同的旧消息']) {
+    test('outbox: a refresh cannot confirm a pending prompt with older history: $earlier', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = earlier
+        ..holdMessageResponse = Completer<void>();
+      final ctrl = await connectOrdinary(host);
+      final send = ctrl.sendPrompt('继续');
+      await waitUntil(() => host.attemptIds.isNotEmpty);
+      final request = host.attemptIds.single;
+      expect(ctrl.state.pendingOutbox.single.id, request);
+      await ctrl.retryLoadActiveSession();
+      final during = ctrl.state.pendingOutbox.map((e) => (e.id, e.status)).toList();
+      final stored = await GrassBagStorage.instance.loadPendingOutbox();
+      host.holdMessageResponse!.complete();
+      expect(await send, isTrue);
+      expect(during, [(request, 'sending')]);
+      expect(stored.single['id'], request);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(host.attemptIds, hasLength(1));
+    });
+  }
+
+  test('outbox: a failed repeat remains reviewable without replacing a different draft', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '检查完这一项就继续'
+      ..rejectMessage = true;
+    final ctrl = await connectOrdinary(host);
+    expect(await ctrl.sendPrompt('继续'), isFalse);
+    final request = host.attemptIds.single;
+    ctrl.setComposerDraftForScope(ctrl.state.activeHostId, ctrl.state.activeSessionId, '我的下一项也要继续');
+    await ctrl.retryLoadActiveSession();
+    expect(ctrl.state.unsentOutboxForActiveHost.map((i) => i.id), [request]);
+    expect(ctrl.getComposerDraftForActiveHost(), '我的下一项也要继续');
+    expect(host.attemptIds, hasLength(1));
+    host.acceptedRequestIds.add('a-different-request');
+    await ctrl.retryLoadActiveSession();
+    expect(ctrl.state.unsentOutboxForActiveHost.map((i) => i.id), [request]);
+    host.acceptedRequestIds.add(request);
+    await ctrl.retryLoadActiveSession();
+    expect(host.receiptProbes.last, request);
+    expect(ctrl.state.pendingOutbox, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), '我的下一项也要继续');
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  test('outbox: HTTP success without prompt admission is not a receipt', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧记录'
+      ..acceptMessage = false;
+    final ctrl = await connectOrdinary(host);
+    expect(await ctrl.sendPrompt('尚未确认'), isFalse);
+    expect(ctrl.state.unsentOutboxForActiveHost.single.id, host.attemptIds.single);
+    await ctrl.retryLoadActiveSession();
+    expect(ctrl.getComposerDraftForActiveHost(), '尚未确认');
+    expect(host.attemptIds, hasLength(1));
+    ctrl.startTemporaryChat(announce: false);
+    ctrl.setComposerDraftForActiveHost('临时草稿');
+    ctrl.restoreOutboxEntryToDraft(ctrl.state.pendingOutbox.single);
+    expect(ctrl.state.isTemporaryChat, true);
+    expect(ctrl.getComposerDraftForActiveHost(), '临时草稿');
+    expect(jsonEncode(await GrassBagStorage.instance.loadPendingOutbox()), isNot(contains('临时草稿')));
+    ctrl.exitTemporaryChat(silent: true);
+  });
+
+  test('outbox: a late failure cannot move a pending prompt to a newly selected host', () async {
+    final source = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..holdMessageResponse = Completer<void>()
+      ..rejectMessage = true;
+    final ctrl = await connectOrdinary(source);
+    final original = ctrl.state.activeHostId;
+    final second = _MockEphemeralHost();
+    await second.start();
+    addTearDown(second.stop);
+    final target = ctrl.addRemoteHost('http://127.0.0.1:${second.port}/?token=test-tok',
+        name: 'OtherHost', autoProbe: false, silent: true)!;
+    final send = ctrl.sendPrompt('仅属于原主机的待处理消息');
+    await waitUntil(() => source.attemptIds.isNotEmpty);
+    final request = source.attemptIds.single;
+    final switching = ctrl.switchHost(target.id, awaitConnect: true);
+    await waitUntil(() => ctrl.state.activeHostId == target.id);
+    source.holdMessageResponse!.complete();
+    await switching;
+    expect(await send, isFalse);
+    expect(ctrl.state.activeHostId, target.id);
+    expect(ctrl.state.pendingOutbox.map((e) => (e.id, e.hostId)), [(request, original)]);
+    expect(ctrl.state.unsentOutboxForActiveHost, isEmpty);
+    expect(second.sentMessageSessionIds, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+  });
 
   test('Temporary Chat recovers the first rejected prompt once, never retries indefinitely', () async {
     final host = _MockEphemeralHost()..expiredSessionIds.add('ephem-live-1');
@@ -738,6 +847,16 @@ void main() {
       expect(ctrl.state.turns, hasLength(1));
       final stableKey = ctrl.state.turns.single.stableKey;
       final sid = ctrl.state.activeSessionId!;
+      // A real reload while the server is still processing this POST must
+      // neither acknowledge its local bubble nor duplicate it in the editor.
+      host.ordinaryPageEmpty = true;
+      await tester.runAsync(ctrl.retryLoadActiveSession);
+      await tick();
+      expect(ctrl.state.pendingOutbox.map((e) => e.id), temporary ? <String>[] : host.attemptIds);
+      expect(host.receiptProbes, isEmpty);
+      expect(ctrl.state.turns.single.stableKey, stableKey);
+      expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+      expect(host.attemptIds, hasLength(1));
       var seq = 1;
       void frame(String type, Map<String, dynamic> data) {
         host.activeWs!.add(jsonEncode({

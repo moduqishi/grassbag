@@ -17873,6 +17873,69 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
   }
 
+  /// A send that wakes a stopped DSH inbox is still an ordinary POST. In
+  /// the UI it waits BEHIND the older messages; use the same in-memory
+  /// envelope so only its own RPC can inherit local references/attachments.
+  static QueuedMessageItem _pendingQueueItem({
+    required String requestId,
+    required String trimmed,
+    required String mode,
+    required List<ComposerAttachment> attached,
+    List<Map<String, dynamic>>? references,
+    String? rawSerializedText,
+    String? quoteText,
+    String? quoteSourceLabel,
+    String? quoteTurnId,
+  }) {
+    final label = trimmed.isNotEmpty
+        ? trimmed
+        : (attached.length == 1 ? '[附带 1 个附件]' : '[附带 ${attached.length} 个附件]');
+    final splitQuote = (quoteText != null && quoteText.trim().isNotEmpty)
+        ? (quote: quoteText.trim(), body: rawSerializedText ?? trimmed)
+        : splitLeadingMarkdownQuote(trimmed);
+    final preservedRefs = references != null && references.isNotEmpty
+        ? List<Map<String, dynamic>>.unmodifiable(references)
+        : const <Map<String, dynamic>>[];
+    final preservedAtts = attached.isNotEmpty
+        ? List<ComposerAttachment>.unmodifiable(attached)
+        : const <ComposerAttachment>[];
+    return QueuedMessageItem(
+      id: requestId,
+      text: label,
+      mode: mode,
+      hasAttachments: attached.isNotEmpty,
+      attachmentCount: attached.length,
+      hasText: trimmed.isNotEmpty,
+      rpcId: requestId,
+      rawSerializedText: rawSerializedText ?? (trimmed.isNotEmpty ? splitQuote.body : ''),
+      attachments: preservedAtts,
+      references: preservedRefs,
+      quoteText: quoteText ?? splitQuote.quote,
+      quoteSourceLabel: quoteSourceLabel,
+      quoteTurnId: quoteTurnId,
+    );
+  }
+
+  // Remove the transient UI placeholder only, never an acknowledged item
+  // (or any later message in a different session). No network mutation.
+  void _finishQueueResume(_QueuedEnvelopeKey key) {
+    _inFlightEnqueueIds.remove(key.id);
+    if (!mounted) return;
+    List<QueuedMessageItem> clean(List<QueuedMessageItem> items) {
+      bool pending(QueuedMessageItem q) => !q.serverAcked && q.id == key.id && q.rpcId == key.id;
+      if (!items.any(pending)) return items;
+      return items.where((q) => !pending(q)).toList(growable: false);
+    }
+
+    final cacheKey = _attachmentsScopeKey(key.host, key.session);
+    final cached = _sessionQueuedMemory[cacheKey];
+    if (cached != null) _sessionQueuedMemory[cacheKey] = clean(cached);
+    if (state.activeHostId != key.host || state.activeSessionId != key.session) return;
+    if (_pendingStreamQueue != null) _pendingStreamQueue = clean(_pendingStreamQueue!);
+    final visible = clean(state.queuedMessages);
+    if (!identical(visible, state.queuedMessages)) state = state.copyWith(queuedMessages: visible);
+  }
+
   Future<bool> enqueueMessage(
     String text, {
     String mode = 'queue',
@@ -17928,30 +17991,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!_isStillLive(client, gen: enqueueGen) || state.activeSessionId != sid) return false;
 
     final tempId = 'q-$_deliveryNonce-${DateTime.now().millisecondsSinceEpoch}-${++_enqueueSeq}';
-    final label = trimmed.isNotEmpty
-        ? trimmed
-        : (attached.length == 1 ? '[附带 1 个附件]' : '[附带 ${attached.length} 个附件]');
-    final splitQuote = (quoteText != null && quoteText.trim().isNotEmpty)
-        ? (quote: quoteText.trim(), body: rawSerializedText ?? trimmed)
-        : splitLeadingMarkdownQuote(trimmed);
-    final preservedRefs = references != null && references.isNotEmpty
-        ? List<Map<String, dynamic>>.unmodifiable(references)
-        : const <Map<String, dynamic>>[];
-    final preservedAtts = attached.isNotEmpty
-        ? List<ComposerAttachment>.unmodifiable(attached)
-        : const <ComposerAttachment>[];
-    final item = QueuedMessageItem(
-      id: tempId,
-      text: label,
+    final item = _pendingQueueItem(
+      requestId: tempId,
+      trimmed: trimmed,
       mode: mode,
-      hasAttachments: attached.isNotEmpty,
-      attachmentCount: attached.length,
-      hasText: trimmed.isNotEmpty,
-      rpcId: tempId,
-      rawSerializedText: rawSerializedText ?? (trimmed.isNotEmpty ? splitQuote.body : ''),
-      attachments: preservedAtts,
-      references: preservedRefs,
-      quoteText: quoteText ?? splitQuote.quote,
+      attached: attached,
+      references: references,
+      rawSerializedText: rawSerializedText,
+      quoteText: quoteText,
       quoteSourceLabel: quoteSourceLabel,
       quoteTurnId: quoteTurnId,
     );
@@ -19234,6 +19281,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final sendRunId = ++_sendRunSeq;
     var trackedSessionId = '';
     var lockReleased = false;
+    _QueuedEnvelopeKey? queueResume;
 
     try {
       final liveTurnsBeforeSend = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
@@ -19390,7 +19438,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                         : s,
                 ]);
 
-      final nextTurns = [...settledPrevTurns, initialTurn];
+      // With a confirmed backlog, DSH assigns the next turn.start to an
+      // OLDER message, not to the prompt waking the inbox. Do not hand
+      // that turn our optimistic bubble, stable key, quote or photo bytes.
+      QueuedMessageItem? waiting;
+      if (mode == 'auto' && !isBrandNewSession && sendClient != null &&
+          state.queuedMessages.any((q) => q.serverAcked && q.mode == 'queue')) {
+        waiting = _pendingQueueItem(
+          requestId: turnId,
+          trimmed: trimmed,
+          mode: 'queue',
+          attached: attached,
+          references: references,
+          rawSerializedText: rawSerializedText,
+          quoteText: quoteText,
+          quoteSourceLabel: quoteSourceLabel,
+          quoteTurnId: quoteTurnId,
+        );
+        queueResume = _queueEnvelopeKey(sessionId, turnId);
+        _inFlightEnqueueIds.add(turnId);
+      }
+      final nextTurns = [...settledPrevTurns, if (waiting == null) initialTurn];
       trackedSessionId = sessionId;
       _activeSendRunIdBySession[trackedSessionId] = sendRunId;
       _turnReducer.replaceAll(nextTurns);
@@ -19415,7 +19483,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         sessions: optimisticSessions,
         activeSessionId: sessionId,
         turns: nextTurns,
-        queuedMessages: mode == 'interrupt' ? const [] : state.queuedMessages,
+        queuedMessages: mode == 'interrupt'
+            ? const []
+            : waiting == null ? state.queuedMessages : [...state.queuedMessages, waiting],
         clearLastRemovedQueuedMessage: mode == 'interrupt' ? true : false,
         clearSessionLoadError: true,
         sessionTelemetry: state.sessionTelemetry.copyWith(clearLive: true),
@@ -19969,6 +20039,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   _cancelledSendRunIds.contains(sendRunId))) {
             return false;
           }
+          final submittedQueue = _pendingStreamQueue ?? state.queuedMessages;
           final sendResp = await sendClient.sendMessage(
             sessionId,
             ephemeral: isEphemeralSend,
@@ -19984,7 +20055,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           _clearOutboxEntry(turnId);
           if (!_isStillLive(sendClient, gen: sendGen)) return true;
           final respQueue = _parseQueueWireList(sendResp['queue']);
-          if (respQueue != null && state.activeSessionId == sessionId) {
+          // A delayed HTTP snapshot must not resurrect entries already
+          // claimed by the live stream while this request was in flight.
+          if (respQueue != null && state.activeSessionId == sessionId &&
+              (queueResume == null || identical(submittedQueue, _pendingStreamQueue ?? state.queuedMessages))) {
             state = state.copyWith(
               queuedMessages: _reconcileAuthoritativeQueue(
                 sessionId,
@@ -20294,6 +20368,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('尚未连接 DSH 主机，已保留草稿并等待重连', tone: ToastTone.warn);
       return false;
     } finally {
+      if (queueResume != null) _finishQueueResume(queueResume);
       if (!lockReleased) {
         if (trackedSessionId.isNotEmpty &&
             _activeSendRunIdBySession[trackedSessionId] == sendRunId) {

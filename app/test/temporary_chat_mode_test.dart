@@ -72,6 +72,7 @@ class _MockEphemeralHost {
   Completer<void>? holdCancel;
   Completer<void>? holdQueueSend;
   bool exposeQueue = false;
+  List<Map<String, dynamic>>? autoInboxReply;
   Map<String, dynamic>? cancelReply;
   int cancelStatus = 200;
   final cancelCalls = <({String sid, bool temporary, Map<String, dynamic> body})>[];
@@ -370,6 +371,7 @@ class _MockEphemeralHost {
         await resJson({
           'v': 1,
           'result': {'accepted': acceptMessage},
+          if (autoInboxReply != null) 'queue': autoInboxReply,
         });
         return;
       }
@@ -1431,6 +1433,231 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  for (final temporary in [false, true]) {
+    for (final lateAck in [false, true]) {
+      testWidgets('resuming an idle queue never assigns C to A (temporary: $temporary, late ack: $lateAck)',
+          (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        addTearDown(tester.view.reset);
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '原对话'
+          ..returnQueue = true
+          ..exposeQueue = true
+          ..retainOnReload = true;
+        final container = ProviderContainer();
+        final ctrl = (await tester.runAsync(() async {
+          final c = temporary
+              ? await connectTemporary(host, provided: container)
+              : await connectOrdinary(host, provided: container);
+          if (temporary) expect(await c.sendPrompt('初始请求'), isTrue);
+          return c;
+        }))!;
+        final before = host.attemptIds.length;
+        ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
+        await tester.pumpWidget(UncontrolledProviderScope(
+            container: container, child: const GrassBagApp(skipLaunchGate: true)));
+        Future<void> tick([int count = 4]) async {
+          for (var i = 0; i < count; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+            await tester.pump(const Duration(milliseconds: 90));
+          }
+        }
+        await tick();
+        final editor = find.byType(EditableText).first;
+        final button = find.byKey(const ValueKey('composer-action-btn'));
+        Future<void> send(String text) async {
+          await tester.enterText(editor, text);
+          await tester.pump();
+          await tester.tap(button);
+          await tick();
+        }
+        const first = 'A_first';
+        const second = 'B_second';
+        // An intentional duplicate must still have a separate identity.
+        final next = lateAck ? first : 'C_new';
+        final rawNext = '  $next\n';
+        await send(first);
+        await send(second);
+        await tester.tap(button);
+        await tick(9);
+        expect(ctrl.state.queuedMessages.map((q) => q.id), ['item-1', 'item-2']);
+        expect(ctrl.state.isStreaming, isFalse);
+        expect(host.cancelCalls.single.temporary, temporary);
+        final sid = ctrl.state.activeSessionId!;
+        final history = <Map<String, dynamic>>[
+          for (final previous in ctrl.state.turns) {
+            'turnId': previous.turnId, 'status': previous.status,
+            if (previous.userMessage != null) 'userMessage': {
+              'id': previous.userMessage!.id, 'text': previous.userMessage!.text,
+            },
+            'assistantText': previous.assistantText, 'steps': const [],
+          },
+        ];
+        host.historyOverride = history;
+        final baseLength = history.length;
+        host.holdMessageResponse = Completer<void>();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+        await send(rawNext);
+        expect(host.attemptIds, hasLength(before + 3));
+        expect(host.attemptIds.toSet(), hasLength(before + 3));
+        final request = host.attemptIds.last;
+        expect(ctrl.state.turns, hasLength(baseLength));
+        expect(ctrl.state.queuedMessages.last.rpcId, request);
+        expect(ctrl.state.queuedMessages.last.syncPending, isTrue);
+        final order = [...host.queue, {'id': 'item-3', 'rpcId': request, 'mode': 'queue', 'text': next}];
+        var seq = 0;
+        Future<void> frame(String type, int eventSeq, Map<String, dynamic> data) async {
+          host.activeWs!.add(jsonEncode({
+            'op': 'event', 'seq': ++seq, 'channel': 'session:$sid', 'type': type,
+            'data': {'sessionId': sid, 'eventSeq': eventSeq, ...data},
+          }));
+          await tick(2);
+          expect(host.attemptIds, hasLength(before + 3));
+          expect(ctrl.state.turns.skip(baseLength).where((t) => t.stableKey == request &&
+              t.userMessage?.id != 'item-3'), isEmpty, reason: '$type at $eventSeq');
+        }
+        // Captured from the installed 0.2.2-rc.5 controller and real bridge:
+        // A is already claimed before C is acknowledged in the [B,C] inbox.
+        host.queue..clear()..addAll(order.skip(1));
+        host.autoInboxReply = List.of(host.queue);
+        await frame('queue.updated', 23, {'queue': host.queue});
+        if (!lateAck) {
+          host.holdMessageResponse!.complete();
+          await tick();
+        }
+        expect(ctrl.state.queuedMessages.map((q) => q.id), ['item-2', 'item-3']);
+        expect(ctrl.state.queuedMessages.last.rawSerializedText, rawNext);
+        expect(ctrl.state.queuedMessages.last.rpcId, request);
+        for (var i = 0; i < 3; i++) {
+          final turn = 'resumed-$i';
+          final event = 24 + 7 * i;
+          final user = {'id': order[i]['id'], 'text': order[i]['text']};
+          await frame('turn.start', event, {'turnId': turn});
+          host.queue..clear()..addAll(order.skip(i + 1));
+          await frame('queue.updated', event + 1, {'queue': host.queue});
+          if (i == 1 && lateAck) {
+            // This HTTP snapshot still says [B,C] but WS just claimed B.
+            host.holdMessageResponse!.complete();
+            await tick();
+          }
+          expect(ctrl.state.queuedMessages.map((q) => q.id), order.skip(i + 1).map((q) => q['id']));
+          await frame('session.event', event + 3, {
+            'raw': {'type': 'user/message', 'seq': event + 3},
+            'normalizedTurn': {'turnId': turn, 'status': 'streaming', 'userMessage': user},
+          });
+          expect(ctrl.state.turns.skip(baseLength).map((t) => t.userMessage?.id),
+              order.take(i + 1).map((q) => q['id']));
+          expect(ctrl.state.turns.last.userMessage?.text, user['text']);
+          expect(tester.widgetList<TurnView>(find.byType(TurnView))
+              .where((v) => v.turn.userMessage?.id == user['id']), hasLength(1));
+          expect(find.descendant(of: find.byType(TurnView), matching: find.textContaining(next)),
+              findsNWidgets((lateAck ? 1 : 0) + (i == 2 ? 1 : 0)));
+          history.add({
+            'turnId': turn, 'status': 'completed', 'userMessage': user,
+            'assistantText': 'ok', 'steps': const [],
+          });
+          await frame('turn.completed', event + 6, {'turnId': turn});
+        }
+        expect(ctrl.state.turns.skip(baseLength).map((t) => t.userMessage?.text), [first, second, next]);
+        expect(ctrl.state.queuedMessages, isEmpty);
+        expect(host.modes.skip(before), ['queue', 'queue', 'auto']);
+        expect(host.queueChanges, isEmpty);
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        if (temporary) {
+          ctrl.exitTemporaryChat(silent: true);
+          await tick();
+          final prefs = await SharedPreferences.getInstance();
+          expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(next)));
+        } else {
+          ctrl.startNewChat();
+          await tick();
+        }
+        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
+        expect(ctrl.state.speechConfigured, isTrue);
+        expect(ctrl.state.hydratingDomains, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 15));
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  for (final proof in ['same request', 'different request', 'no request id']) {
+    test('resuming an idle queue: only exact RPC proof can carry raw refs ($proof)', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '旧对话'
+        ..holdMessageResponse = Completer<void>();
+      final ctrl = await connectOrdinary(host);
+      ctrl.state = ctrl.state.copyWith(queuedMessages: const [firstQueued], isStreaming: false);
+      // Different occurrences intentionally have the SAME text.
+      const raw = '  恢复后的输入  ';
+      const refs = [{'kind': 'session', 'path': 'session:synthetic-ref'}];
+      final send = ctrl.sendPrompt(firstQueued.text, rawSerializedText: raw, references: refs);
+      await waitUntil(() => host.attemptIds.isNotEmpty);
+      final request = host.attemptIds.single;
+      expect(ctrl.state.queuedMessages.last.rpcId, request);
+      host.autoInboxReply = [{
+        'id': 'new-item', 'mode': 'queue', 'text': firstQueued.text,
+        if (proof != 'no request id') 'rpcId': proof == 'same request' ? request : 'other',
+      }];
+      host.holdMessageResponse!.complete();
+      expect(await send, isTrue);
+      expect(host.modes, ['auto']);
+      expect(host.queueChanges, isEmpty);
+      expect(ctrl.state.turns.single.userMessage?.text, '旧对话');
+      final received = ctrl.state.queuedMessages.single;
+      expect(received.id, 'new-item');
+      expect(received.serverAcked, isTrue);
+      expect(received.rawSerializedText, proof == 'same request' ? raw : isNull);
+      expect(received.references, proof == 'same request' ? refs : isEmpty);
+    });
+  }
+
+  for (final temporary in [false, true]) {
+    for (final switchChat in [false, true]) {
+      test('resuming an idle queue: failed or stale response (temporary: $temporary, switch: $switchChat)', () async {
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '原对话'
+          ..retainOnReload = true;
+        final ctrl = temporary ? await connectTemporary(host) : await connectOrdinary(host);
+        if (temporary) expect(await ctrl.sendPrompt('开始'), isTrue);
+        final before = host.attemptIds.length;
+        ctrl.state = ctrl.state.copyWith(queuedMessages: const [firstQueued], isStreaming: false);
+        host.holdMessageResponse = Completer<void>();
+        host.rejectMessage = !switchChat;
+        const failed = 'new-idle-prompt';
+        final send = ctrl.sendPrompt(failed);
+        await waitUntil(() => host.attemptIds.length > before);
+        expect(ctrl.state.queuedMessages.last.syncPending, isTrue);
+        if (switchChat) {
+          ctrl.startNewChat();
+          ctrl.setComposerDraftForActiveHost('另一个草稿');
+          host.autoInboxReply = [{
+            'id': 'old-message', 'mode': 'queue', 'text': failed, 'rpcId': host.attemptIds.last,
+          }];
+        }
+        host.holdMessageResponse!.complete();
+        final sent = await send;
+        expect(host.attemptIds, hasLength(before + 1));
+        expect(host.queueChanges, isEmpty);
+        if (switchChat) {
+          expect(ctrl.state.queuedMessages, isEmpty);
+          expect(ctrl.getComposerDraftForActiveHost(), '另一个草稿');
+        } else {
+          expect(sent, isFalse);
+          expect(ctrl.state.queuedMessages, const [firstQueued]);
+          expect(ctrl.state.turns.where((t) => t.userMessage?.text == failed), isEmpty);
+        }
+        if (temporary) {
+          if (!switchChat) ctrl.exitTemporaryChat(silent: true);
+          expect(ctrl.state.pendingOutbox, isEmpty);
+          final prefs = await SharedPreferences.getInstance();
+          expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(failed)));
+        }
+      });
     }
   }
 

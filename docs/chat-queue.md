@@ -50,3 +50,15 @@
 
 临时停止要求有效会话租约，不允许经直连降级成普通请求。Android 本机原生紧急停止
 无需 Flutter 引擎；只允许本机已认证通道发送不含载荷的停止请求，不返回队列内容。
+
+## 恢复排队时的消息身份
+
+等待队列里已有 A、B，停止后再发 C：这是一次普通发送。收到的第一个 `turn.start`
+属于 A，不等于 C 已经开始。C 先以本次请求 ID 显示在队列里，收到主机的权威队列时才
+按 `rpcId` 接续草稿格式、引用和附件。各轮气泡等主机各自的消息出现，不按文字合并。
+后到的 HTTP 回执不能把 WebSocket 已经取走的 A、B 放回队列。
+
+在 `app` 目录执行 `flutter test test/temporary_chat_mode_test.dart --plain-name 'resuming an idle queue'`，
+覆盖普通、临时、同文不同提交、迟到回执、失败及切换会话。另在仓库根目录设置
+`GRASSBAG_DSH_TEST_ROOT` 后运行 `node --test runtime/shims/miniapp-profile.test.mjs`，
+用离线模型核实真实 DSH 的停止、保留队位与领取顺序。

@@ -16,7 +16,7 @@ import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _RealLoopbackHttpOverrides extends HttpOverrides {}
+import 'support/loopback_http.dart';
 
 class _FakeLongPressDshServer {
   late final HttpServer server;
@@ -375,7 +375,7 @@ void main() {
         container.dispose();
         await tester.pump(const Duration(seconds: 32));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      }, _RealLoopbackHttpOverrides());
+      }, LoopbackHttpOverrides());
     },
   );
 
@@ -444,7 +444,7 @@ void main() {
         container.dispose();
         await tester.pump(const Duration(seconds: 32));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      }, _RealLoopbackHttpOverrides());
+      }, LoopbackHttpOverrides());
     },
   );
 
@@ -532,7 +532,7 @@ void main() {
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 2));
-      }, _RealLoopbackHttpOverrides());
+      }, LoopbackHttpOverrides());
     },
   );
 

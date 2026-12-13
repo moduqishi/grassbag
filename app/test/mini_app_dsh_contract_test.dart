@@ -11,6 +11,8 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 /// Optional end-to-end contract test. Uses the installed pinned DSH in an
 /// isolated directory, local loopback endpoints and a scripted model turn.
 void main() {
@@ -31,7 +33,7 @@ void main() {
         Future<Map<String, dynamic>> Function(Map<String, dynamic>) request,
       })> start() async {
     final previous = HttpOverrides.current;
-    HttpOverrides.global = null;
+    HttpOverrides.global = LoopbackHttpOverrides();
     GrassBagController.disableAutoAppUpdateCheck = true;
     GrassBagController.allowLoopbackRemoteForTest = true;
     addTearDown(() {

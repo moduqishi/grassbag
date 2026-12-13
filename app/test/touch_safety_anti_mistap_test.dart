@@ -15,7 +15,7 @@ import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:grassbag/ui/terminal/terminal_page.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
-class _LoopbackHttpOverrides extends HttpOverrides {}
+import 'support/loopback_http.dart';
 
 Widget _wrapGlassTestApp(
   Widget child, {
@@ -681,7 +681,7 @@ void main() {
           container.dispose();
           await tester.pump(const Duration(seconds: 32));
           await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-        }, _LoopbackHttpOverrides());
+        }, LoopbackHttpOverrides());
       },
     );
 

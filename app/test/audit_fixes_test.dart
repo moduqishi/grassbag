@@ -14,6 +14,8 @@ import 'package:grassbag/services/sha256_util.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/ui/onboarding/launch_splash_overlay.dart';
 
+import 'support/loopback_http.dart';
+
 // These state-transition tests intentionally have no reachable DSH instance.
 // autoProbe:false does not stop switchHost() from starting a real connection.
 Future<String> _offlineHost() async {
@@ -265,7 +267,7 @@ void main() {
 
     test('resolveExpectedApkSha256 prioritizes direct GitHub first and rejects tampered APK bytes', () async {
       final prevHttpOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevHttpOverrides);
 
       final goodApkBytes = Uint8List.fromList([0x50, 0x4B, 0x03, 0x04, ...utf8.encode('good-apk-payload')]);

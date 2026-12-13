@@ -8,6 +8,8 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/composer_bar.dart';
 
+import 'support/loopback_http.dart';
+
 class _FakeDshServer {
   late final HttpServer server;
   int defaultModelRevision = 3;
@@ -312,7 +314,6 @@ class _FakeDshServer {
   }
 }
 
-class _RealLoopbackHttpOverrides extends HttpOverrides {}
 
 void main() {
   setUpAll(() {
@@ -482,7 +483,7 @@ void main() {
     expect(ctrl.state.hasAvailableModels, false);
     expect(ctrl.state.activeModelId, '');
     expect(ctrl.state.effectiveActiveModelEntry, isNull);
-    }, _RealLoopbackHttpOverrides());
+    }, LoopbackHttpOverrides());
   });
 
   testWidgets('ComposerBar auto-fills model pill when modelGroups is non-empty even if activeModelId is blank, and shows 配置模型 only when empty', (tester) async {

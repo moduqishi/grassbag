@@ -12,6 +12,8 @@ import 'package:grassbag/ui/chat/composer_bar.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 Widget _wrapGlassApp(
   Widget child, {
   MediaQueryData? mediaQueryOverride,
@@ -88,7 +90,7 @@ void main() {
     test('sendPrompt blocks /root/workspace CWD on desktop host, upgrades unroutable provider, and drops disabled preset', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevOverrides);
       SharedPreferences.setMockInitialValues({});
       GrassBagController.disableAutoAppUpdateCheck = true;

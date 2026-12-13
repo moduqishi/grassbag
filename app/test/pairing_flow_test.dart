@@ -15,6 +15,8 @@ import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/remote_host_connect_card.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 
+import 'support/loopback_http.dart';
+
 Widget _wrap(Widget child, {ProviderContainer? container}) {
   final app = MaterialApp(
     theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark).toMaterialTheme(),
@@ -71,7 +73,7 @@ void main() {
   group('Stage 1: Atomic Staged Pairing Verification & Failure Recovery', () {
     setUp(() {
       final prev = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prev);
     });
 

@@ -14,11 +14,7 @@ import 'package:grassbag/ui/chat/turn_process_widget.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _LoopbackHttpOverrides extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) =>
-      super.createHttpClient(context)..findProxy = (_) => 'DIRECT';
-}
+import 'support/loopback_http.dart';
 
 // Valid 1x1 transparent PNG for thumbnail & lossless attachment recall verification.
 final Uint8List _kTinyPng = base64Decode(
@@ -488,7 +484,7 @@ void main() {
             await Future<void>.delayed(const Duration(milliseconds: 30));
           });
           await tester.pump(const Duration(seconds: 32));
-        }, _LoopbackHttpOverrides());
+        }, LoopbackHttpOverrides());
       },
     );
 

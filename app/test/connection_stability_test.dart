@@ -14,6 +14,8 @@ import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/chat_empty_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -218,7 +220,7 @@ void main() {
     test('syncStalledStream clears zombie isStreaming and finalizes dangling running tool step when session is no longer running',
         () async {
       final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevOverrides);
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
@@ -391,7 +393,7 @@ void main() {
     test('refreshNativeStatus detects rotated local bridgeToken and forces rebind to new token',
         () async {
       final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevOverrides);
       final seenTokens = <String>[];
       var activeToken = 'tok-v1';

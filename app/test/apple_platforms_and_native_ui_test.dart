@@ -17,6 +17,8 @@ import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/settings/settings_page.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -130,7 +132,7 @@ void main() {
 
     test('cold-boot on iOS with a persisted remote host immediately initiates live reconnect', () async {
       final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevOverrides);
 
       var bootstrapOrCapHits = 0;

@@ -11,6 +11,8 @@ import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/ui/common/live_port_proxy_io.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -28,7 +30,7 @@ void main() {
   group('Remote PC Connection, Model Catalog & Feature Parity Audit Regression Tests', () {
     setUp(() {
       final prev = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prev);
     });
 

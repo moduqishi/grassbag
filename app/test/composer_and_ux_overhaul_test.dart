@@ -20,7 +20,7 @@ import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-class _RealLoopbackHttpOverrides extends HttpOverrides {}
+import 'support/loopback_http.dart';
 
 Widget _wrapTestApp(
   Widget child, {
@@ -478,7 +478,7 @@ void main() {
         container.dispose();
         await tester.pump(const Duration(seconds: 32));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      }, _RealLoopbackHttpOverrides());
+      }, LoopbackHttpOverrides());
     });
 
     testWidgets('TurnView keeps Copy & Quote on tool-ending turns with intermediate prose and live-syncs codeBlockWrap', (tester) async {
@@ -759,7 +759,7 @@ void main() {
         container.dispose();
         await tester.pump(const Duration(seconds: 32));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-      }, _RealLoopbackHttpOverrides());
+      }, LoopbackHttpOverrides());
     });
   });
 }

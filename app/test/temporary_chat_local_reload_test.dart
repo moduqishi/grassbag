@@ -7,6 +7,8 @@ import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -29,7 +31,7 @@ void main() {
       GrassBagStorage.instance.resetCacheForTest();
       GrassBagController.disableAutoAppUpdateCheck = true;
       final previous = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = previous);
       final scratch = await Directory.systemTemp.createTemp('gb-ws-');
       addTearDown(() => scratch.delete(recursive: true));

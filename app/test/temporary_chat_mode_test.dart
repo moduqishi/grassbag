@@ -22,6 +22,8 @@ import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:grassbag/ui/common/pending_inbox_sheet.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 class _MockEphemeralHost {
   late HttpServer server;
   int get port => server.port;
@@ -500,7 +502,7 @@ void main() {
 
   setUp(() {
     prevHttpOverrides = HttpOverrides.current;
-    HttpOverrides.global = null;
+    HttpOverrides.global = LoopbackHttpOverrides();
     SharedPreferences.setMockInitialValues({});
     GrassBagStorage.instance.resetCacheForTest();
     GrassBagController.disableAutoAppUpdateCheck = true;

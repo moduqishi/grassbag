@@ -13,6 +13,8 @@ import 'package:grassbag/ui/onboarding/onboarding_page.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   testWidgets('GrassBagAnimatedLogo assembles cleanly through full timeline without errors',
       (tester) async {
@@ -199,7 +201,7 @@ void main() {
   test('Remote connect preserves minted cookie for single-use token and never marks 401 :3081 as bridged',
       () async {
     final prevHttpOverrides = HttpOverrides.current;
-    HttpOverrides.global = null;
+    HttpOverrides.global = LoopbackHttpOverrides();
     addTearDown(() => HttpOverrides.global = prevHttpOverrides);
 
     var tokenRedeemCount = 0;
@@ -322,9 +324,22 @@ void main() {
     expect(outcome401.host!.bridged, isFalse);
     expect(outcome401.host!.online, isFalse);
 
-    // 4) Verify updateHostToken clears stale cookie & updates DHCP address when given a full URL
+    // 4) awaitConnect: false still starts a background probe. Use two
+    // independently owned ports to simulate a changed DHCP origin.
+    Future<String> fixtureOrigin() async {
+      final host = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => host.close(force: true));
+      host.listen((req) async {
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+      });
+      return 'http://127.0.0.1:${host.port}';
+    }
+    final oldOrigin = await fixtureOrigin();
+    final newOrigin = await fixtureOrigin();
+    expect(oldOrigin, isNot(newOrigin));
     final added = ctrl.addRemoteHost(
-      'http://192.168.10.10:3080',
+      oldOrigin,
       name: 'Office Mac',
       cookie: 'stale-old-cookie',
       autoProbe: false,
@@ -335,11 +350,11 @@ void main() {
 
     await ctrl.updateHostToken(
       added.id,
-      'dsh web: http://192.168.10.42:3080/?token=fresh_dhcp_tok',
+      'dsh web: $newOrigin/?token=fresh_dhcp_tok',
       awaitConnect: false,
     );
     final updated = container.read(appProvider).hosts.firstWhere((h) => h.id == added.id);
-    expect(updated.address, 'http://192.168.10.42:3080');
+    expect(updated.address, newOrigin);
     expect(updated.token, 'fresh_dhcp_tok');
     expect(updated.hasSavedCookie, isFalse);
 

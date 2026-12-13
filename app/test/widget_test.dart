@@ -32,6 +32,8 @@ import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:grassbag/ui/terminal/terminal_page.dart';
 import 'package:grassbag/ui/web/official_web_page.dart';
 
+import 'support/loopback_http.dart';
+
 Widget _wrapApp({
   Size size = const Size(396, 834),
   EdgeInsets viewInsets = EdgeInsets.zero,
@@ -1090,7 +1092,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     final prevOverrides = HttpOverrides.current;
-    HttpOverrides.global = null;
+    HttpOverrides.global = LoopbackHttpOverrides();
     addTearDown(() => HttpOverrides.global = prevOverrides);
 
     var slowEndpointsFinished = false;

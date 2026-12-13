@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 Future<HttpServer> _startMockBridgeHost({
   required String hostName,
   required String sessionId,
@@ -159,7 +161,7 @@ void main() {
     'switching between hosts with same-title sessions & same turn/tool IDs never crosses sessions or leaks tool cache',
     () async {
       final prevOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() {
         HttpOverrides.global = prevOverrides;

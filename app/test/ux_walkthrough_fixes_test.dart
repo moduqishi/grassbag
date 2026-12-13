@@ -20,6 +20,8 @@ import 'package:grassbag/ui/settings/model_config_view.dart';
 import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 
+import 'support/loopback_http.dart';
+
 Widget _wrapWithProviders(
   Widget child, {
   ProviderContainer? container,
@@ -287,7 +289,7 @@ void main() {
     test('long-press send in Plan Mode aborts send and preserves draft when switching plan mode fails', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final prevHttpOverrides = HttpOverrides.current;
-      HttpOverrides.global = null;
+      HttpOverrides.global = LoopbackHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevHttpOverrides);
       GrassBagController.allowLoopbackRemoteForTest = true;
 

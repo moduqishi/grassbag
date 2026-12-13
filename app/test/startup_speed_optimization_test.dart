@@ -14,6 +14,8 @@ import 'package:grassbag/ui/onboarding/onboarding_page.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/loopback_http.dart';
+
 void main() {
   testWidgets('GrassBagAppGate warm-snapshot fast-path dissolves briskly (<= 450ms) even while local engine is still starting',
       (tester) async {
@@ -101,7 +103,7 @@ void main() {
   testWidgets('Remote host connects in 1 RTT via /bootstrap and targeted models.changed / presets.changed WS frames avoid full domain storm',
       (tester) async {
     final prevOverrides = HttpOverrides.current;
-    HttpOverrides.global = null;
+    HttpOverrides.global = LoopbackHttpOverrides();
     addTearDown(() => HttpOverrides.global = prevOverrides);
 
     final pathCounts = <String, int>{};

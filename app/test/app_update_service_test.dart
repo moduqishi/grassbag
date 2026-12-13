@@ -13,7 +13,7 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/settings/app_update_sheet.dart';
 
-class _RealHttpOverrides extends HttpOverrides {}
+import 'support/loopback_http.dart';
 
 void main() {
   group('SemVer & build comparison', () {
@@ -477,7 +477,7 @@ void main() {
         );
         expect(corruptRes.ok, isFalse);
         expect(corruptRes.error, contains('APK'));
-      }, _RealHttpOverrides());
+      }, LoopbackHttpOverrides());
     });
   });
 

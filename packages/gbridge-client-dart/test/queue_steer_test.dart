@@ -2,6 +2,100 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('vanilla follow retains a routing ID but no empty history row at a turn cut', () {
+    final normalizer = VanillaDshNormalizer();
+    final records = <Map<String, dynamic>>[
+      {'type': 'event', 'event': {'type': 'turn/start', 'seq': 1, 'data': {'turn': 1}}},
+    ];
+    String? opening;
+    expect(normalizer.normalizeEvents('one', records, onOpeningTurn: (id) => opening = id), isEmpty);
+    expect(opening, 'turn-1');
+    final user = {
+      'type': 'user/message',
+      'seq': 5,
+      'data': {
+        'id': 'm1',
+        'source': {'kind': 'user', 'rpcId': 'client-turn-first'},
+        'content': [{'type': 'text', 'text': '重复内容'}],
+      },
+    };
+    final live = normalizer.normalizeEvents('one', [user], incremental: true, activeTurnId: opening);
+    expect(live.single['turnId'], 'turn-1');
+    records.addAll([user, {'type': 'turn/end', 'seq': 7, 'data': {'turn': 1}}]);
+    final full = normalizer.normalizeEvents('one', records,
+        onOpeningTurn: (_) => fail('A closed turn must not remain active'));
+    expect(full.single['turnId'], 'turn-1');
+    expect(full.single['userMessage']['id'], 'm1');
+  });
+
+  for (final legacy in [false, true]) {
+    test('inbox and split follow are one prompt; never reserve a future numeric ID (legacy: $legacy)', () {
+      const request = 'client-turn-first';
+      final reducer = TurnStreamReducer(const [
+        NormalizedTurn(turnId: request, status: 'streaming',
+            userMessage: NormalizedUserMessage(id: 'u-$request', text: '重复内容'), steps: []),
+      ]);
+      void frame(String type, Map<String, dynamic> data) =>
+          reducer.apply(StreamFrame(op: 'event', channel: 'session:one', type: type, data: data));
+      bool observe(String messageId, String? requestId) =>
+          reducer.observePromptInboxItem(messageId: messageId, requestId: requestId);
+      expect(observe('m2', null), isFalse);
+      expect(observe('m2', 'q-later'), isFalse);
+      expect(observe('m2', 'client-turn-second'), isFalse);
+      if (legacy) {
+        expect(observe('m1', request), isTrue);
+        expect(observe('m2', request), isFalse);
+      }
+      frame('turn.start', {'turnId': 'turn-1', 'eventSeq': 1});
+      frame('turn.snapshot', {'turns': [], if (!legacy) 'openingTurnId': 'turn-1'});
+      expect(reducer.turns.single.stableKey, request);
+      void echo() => frame('session.event', {
+        'eventSeq': 5, 'raw': {'type': 'user/message', 'seq': 5},
+        'normalizedTurn': {
+          'turnId': legacy ? 'turn-5' : 'turn-1', 'status': 'streaming',
+          'userMessage': {'id': 'm1', 'text': '重复内容'},
+        },
+      });
+      echo();
+      echo();
+      frame('text.delta', {'turnId': 'turn-1', 'delta': '回复'});
+      frame('turn.completed', {'turnId': 'turn-1', 'eventSeq': 8});
+      echo(); // A reconnect can replay the opening event after completion.
+      expect(reducer.turns.single.isStreaming, isFalse);
+      expect(reducer.turns.single.userMessage!.id, 'm1');
+      expect(reducer.turns.single.assistantText, '回复');
+      expect(reducer.turns.single.turnId, 'turn-1');
+      expect(observe('m1', request), isTrue);
+      frame('turn.start', {'turnId': 'turn-5', 'eventSeq': 39});
+      frame('session.event', {
+        'eventSeq': 42,
+        'normalizedTurn': {
+          'turnId': 'turn-5', 'status': 'streaming',
+          'userMessage': {'id': 'm2', 'text': '重复内容'},
+        },
+      });
+      expect(reducer.turns.map((t) => t.userMessage!.id), ['m1', 'm2']);
+      reducer.replaceAll([]);
+      expect(observe('m1', request), isFalse);
+    });
+  }
+
+  test('a different server occurrence is not an echo even if the body and fallback sequence match', () {
+    final reducer = TurnStreamReducer(const [
+      NormalizedTurn(turnId: 'turn-1', stableKey: 'client-turn-original', status: 'streaming',
+          userMessage: NormalizedUserMessage(id: 'u-client-turn-original', text: '继续'), steps: []),
+    ]);
+    expect(reducer.observePromptInboxItem(messageId: 'm1', requestId: 'client-turn-original'), isTrue);
+    reducer.apply(const StreamFrame(op: 'event', channel: 'session:one', type: 'session.event', data: {
+      'eventSeq': 5,
+      'normalizedTurn': {
+        'turnId': 'turn-5', 'status': 'streaming',
+        'userMessage': {'id': 'm2', 'text': '继续'},
+      },
+    }));
+    expect(reducer.turns.map((t) => t.userMessage?.id), ['u-client-turn-original', 'm2']);
+  });
+
   test('a replay labelled steer by an older bridge keeps one user bubble and all reply text', () {
     final reducer = TurnStreamReducer();
     void user(String tid, String mid) => reducer.apply(StreamFrame(

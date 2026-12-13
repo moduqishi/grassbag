@@ -10,6 +10,14 @@ class TurnStreamReducer {
   // Older bridges may classify a resumed user/message as a steer. Preserve
   // the original bubble and route later deltas addressed to the false ID.
   final _replayAliases = <String, String>{};
+
+  // DSH also puts an immediate prompt through next-turn before claiming it.
+  // A queue row is a second representation, not a second delivery, only when
+  // the host echoes the exact request ID of our visible, non-queued prompt.
+  // Keep just the two opaque identities for old bridges that lose turn/start
+  // on a snapshot. Never correlate by body, timestamp or array position.
+  ({String stableKey, String messageId})? _openingClaim;
+
   List<NormalizedTurn>? _cachedTurns;
 
   // Amortized O(1) StringBuffer accumulators for hot streaming assistant text & reasoning deltas
@@ -255,7 +263,31 @@ class TurnStreamReducer {
     }
   }
 
+  /// Returns true only for the existing prompt's own transient inbox occurrence.
+  /// Always show deliveries without a matching identity as independent items.
+  bool observePromptInboxItem({required String messageId, String? requestId}) {
+    if (_turns.isEmpty || messageId.isEmpty || requestId == null ||
+        !requestId.startsWith('client-turn-')) {
+      return false;
+    }
+    final tail = _turns.last;
+    final userId = tail.userMessage?.id;
+    if (tail.isSteer || userId == null) return false;
+    if (userId == 'u-$requestId' && tail.isStreaming) {
+      final old = _openingClaim;
+      if (old != null && old.stableKey == tail.stableKey && old.messageId != messageId) {
+        return false;
+      }
+      _openingClaim = (stableKey: tail.stableKey, messageId: messageId);
+      return true;
+    }
+    return tail.stableKey == requestId && userId == messageId;
+  }
+
   void replaceAll(List<NormalizedTurn> turns) {
+    if (turns.isEmpty || turns.last.stableKey != _openingClaim?.stableKey) {
+      _openingClaim = null;
+    }
     if (_replayAliases.isNotEmpty) {
       _replayAliases.removeWhere((alias, canonical) =>
           !turns.any((t) => t.turnId == canonical && 'steer-${t.userMessage?.id}' == alias));
@@ -613,6 +645,20 @@ class TurnStreamReducer {
                 return t;
               })
               .toList();
+          // The open turn is intentionally absent from the display page. Keep
+          // its existing bubble while the first user/message is still pending.
+          // A completed/authoritative page must still be allowed to clear it.
+          if (pendingOpt == null && _turns.isNotEmpty && !isAuthoritative && !snapshotNotRunning) {
+            final tail = _turns.last;
+            final opening = data['openingTurnId'];
+            final knownClaim = opening == null && _openingClaim?.stableKey == tail.stableKey &&
+                (tail.userMessage?.id.startsWith('u-client-turn-') ?? false);
+            if (tail.isStreaming && tail.stableKey.startsWith('client-turn-') &&
+                (tail.turnId == opening || knownClaim) &&
+                !parsed.any((t) => t.turnId == tail.turnId)) {
+              parsed.add(tail);
+            }
+          }
           if (pendingOpt != null) {
             final optUserText = pendingOpt.userMessage?.text.trim() ?? '';
             final optHasAtt = pendingOpt.userMessage?.attachments.isNotEmpty ?? false;
@@ -724,7 +770,28 @@ class TurnStreamReducer {
               return false;
             }
           }
-          final canonical = _replayAliases[alias];
+          var canonical = _replayAliases[alias];
+          // Legacy stream hubs synthesize turn-<event sequence> when a
+          // resubscription loses the open turn. Bind this event only; a
+          // later real turn may legitimately use that same numeric ID.
+          if (canonical == null && mid is String && mid.isNotEmpty &&
+              eventSeq > 0 && norm['isSteer'] != true && _turns.isNotEmpty) {
+            final fallback = alias == 'turn-$eventSeq';
+            final known = _turns.reversed.take(64).where((t) => t.userMessage?.id == mid).firstOrNull;
+            if (known != null && (fallback || known.turnId == alias)) {
+              // Replaying a covered event must not reopen a finished reply.
+              if (eventSeq <= known.seqEnd && !known.isStreaming) return false;
+              if (fallback) canonical = known.turnId;
+            } else if (fallback) {
+              final tail = _turns.last;
+              final claim = _openingClaim;
+              if (claim != null && claim.stableKey == tail.stableKey && claim.messageId == mid &&
+                  tail.isStreaming && !tail.turnId.startsWith('client-turn-') &&
+                  (tail.userMessage?.id.startsWith('u-client-turn-') ?? false)) {
+                canonical = tail.turnId;
+              }
+            }
+          }
           final snap = NormalizedTurn.fromJson(canonical == null
               ? norm : {...norm, 'turnId': canonical, 'isSteer': false});
           return _mergeNormalizedTurn(snap, eventSeq);

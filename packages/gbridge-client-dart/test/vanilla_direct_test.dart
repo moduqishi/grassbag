@@ -857,6 +857,53 @@ void main() {
       expect(reducer.turns.first.assistantText.endsWith('w149 '), isTrue);
     });
 
+    test('direct session/follow routes a snapshot cut after turn/start without a second bubble', () async {
+      final raw = StreamController<String>.broadcast();
+      final sent = <Map<String, dynamic>>[];
+      final mux = VanillaDshMuxEngine(
+        normalizer: VanillaDshNormalizer(),
+        autoReconnect: false,
+        openSocket: (_) async => _FakeRawWs(raw.stream, sent, Completer<void>()),
+      );
+      addTearDown(() async {
+        await mux.dispose();
+        await raw.close();
+      });
+      final incoming = <StreamFrame>[];
+      final subscription = mux.frames.listen(incoming.add);
+      addTearDown(subscription.cancel);
+      Future<void> send(String endpoint, Map<String, dynamic> value) async {
+        await Future<void>.delayed(Duration.zero);
+        final id = sent.firstWhere((f) => f['endpoint'] == endpoint)['streamId'];
+        raw.add(jsonEncode({'type': 'item', 'streamId': id, 'value': value}));
+      }
+      final connected = mux.connect();
+      await send(r'$events', {'type': 'ready', 'clientId': 'fixture'});
+      await connected;
+      mux.subscribe('session:one');
+      await send('session/follow', {'type': 'snapshot', 'records': [
+        {'type': 'event', 'event': {'type': 'turn/start', 'seq': 1, 'data': {'turn': 1}}},
+      ]});
+      final user = {
+        'type': 'event',
+        'event': {
+          'type': 'user/message', 'seq': 5,
+          'data': {
+            'id': 'm1', 'source': {'kind': 'user'},
+            'content': [{'type': 'text', 'text': '继续'}],
+          },
+        },
+      };
+      await send('session/follow', user);
+      await send('session/follow', user);
+      await Future<void>.delayed(Duration.zero);
+      final cut = incoming.singleWhere((f) => f.type == 'turn.snapshot');
+      expect(cut.dataMap?['turns'], isEmpty);
+      expect(cut.dataMap?['openingTurnId'], 'turn-1');
+      final echo = incoming.singleWhere((f) => f.type == 'session.event');
+      expect(echo.dataMap?['normalizedTurn']['turnId'], 'turn-1');
+    });
+
     test('VanillaDshMuxEngine coalesces burst text chunks & preserves order before turn.completed', () async {
       final serverMsgCtrl = StreamController<String>.broadcast();
       final sentFrames = <Map<String, dynamic>>[];

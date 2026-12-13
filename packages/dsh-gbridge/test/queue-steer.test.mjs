@@ -435,3 +435,93 @@ test('same server user event replayed across a live handoff is not a new steer; 
     hub.dispose();
   }
 });
+
+
+test('follow cut before user/message keeps the canonical turn without emitting an empty row', () => {
+  const normalizer = new SessionNormalizer();
+  const hub = new StreamHub({ normalizer });
+  const frames = [];
+  hub.publish = (_, type, data) => frames.push({ type, data });
+  const follow = item => hub._forwardUpstreamStreamItem('session', 's', 'session:s', item);
+  const event = (type, seq, data) => ({ type: 'event', event: { type, seq, data } });
+  const start = event('turn/start', 1, { turn: 1 });
+  const prompt = event('user/message', 5, {
+    id: 'm1', role: 'user', content: [{ type: 'text', text: '继续' }],
+    source: { kind: 'user', rpcId: 'client-turn-first' },
+  });
+  const end = event('turn/end', 7, { turn: 1, reason: { kind: 'completed' } });
+  try {
+    follow(start);
+    follow({ type: 'snapshot', records: [start], cursor: 2 });
+    assert.deepEqual(frames.at(-1).data.turns, []);
+    assert.equal(frames.at(-1).data.openingTurnId, 'turn-1');
+    follow(prompt);
+    follow(prompt);
+    assert.deepEqual(frames.filter(f => f.data.normalizedTurn?.userMessage)
+      .map(f => f.data.normalizedTurn.turnId), ['turn-1']);
+    follow(end);
+    follow({ type: 'snapshot', records: [start, prompt, end], cursor: 8 });
+    assert.equal(frames.at(-1).data.openingTurnId, undefined);
+    assert.equal(frames.at(-1).data.turns.length, 1);
+    const next = event('turn/start', 10, { turn: 2 });
+    follow({ type: 'snapshot', records: [start, prompt, end, next], cursor: 11 });
+    assert.equal(frames.at(-1).data.openingTurnId, 'turn-2');
+    assert.equal(frames.at(-1).data.turns.length, 1);
+    follow(event('user/message', 15, { ...prompt.event.data, id: 'm2',
+      source: { kind: 'user', rpcId: 'client-turn-second' } }));
+    assert.equal(frames.at(-1).data.normalizedTurn.turnId, 'turn-2');
+    assert.equal(frames.at(-1).data.normalizedTurn.userMessage.id, 'm2');
+  } finally {
+    hub.dispose();
+  }
+});
+
+test('DSH AgentLoop: each identical prompt crosses a mid-open follow cut once', {
+  skip: !process.env.GRASSBAG_DSH_TEST_ROOT && 'Set GRASSBAG_DSH_TEST_ROOT to use the offline DSH core',
+}, async () => {
+  const { offlineDsh } = await import('./dsh-test-context.mjs');
+  const { ctx, load } = await offlineDsh(process.env.GRASSBAG_DSH_TEST_ROOT, { agent: true });
+  const normalizer = new SessionNormalizer();
+  const hub = new StreamHub({ normalizer });
+  const sid = 'handoff-once';
+  const seen = [], records = [], frames = [];
+  try {
+    const { createUserMessage } = await load('dsh-llm');
+    const agent = await ctx.get('agentLoop').create(sid, { provider: 'fixture', model: 'offline' });
+    let completions = 0;
+    // No adapters or accounts are configured. Only the model stream is synthetic.
+    ctx.llm.stream = async function* () {
+      completions++;
+      yield { type: 'text-delta', index: 0, text: '好的' };
+      yield { type: 'finish', finishReason: 'stop' };
+    };
+    agent.ctx.on('session/event', (_, event) => seen.push({ type: 'event', event }), { global: true });
+    agent.ctx.on('agent/assistant-stream', ({ frame }) => seen.push({ type: 'assistant-stream', frame }),
+      { global: true });
+    for (const rpcId of ['client-turn-first', 'client-turn-second']) {
+      agent.followup(createUserMessage({ role: 'user', source: { kind: 'user', rpcId },
+        content: [{ type: 'text', text: '相同内容' }] }));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(completions, 2);
+    hub.publish = (_, type, data) => frames.push({ type, data });
+    const follow = item => hub._forwardUpstreamStreamItem('session', sid, 'session:' + sid, item);
+    for (const item of seen) {
+      if (item.type === 'event') records.push(item);
+      follow(item);
+      if (item.event?.type === 'turn/start') follow({ type: 'snapshot', records: records.slice() });
+    }
+    const ids = frames.filter(f => f.data.normalizedTurn?.userMessage)
+      .map(f => [f.data.normalizedTurn.turnId, f.data.normalizedTurn.userMessage.id]);
+    assert.equal(ids.length, 2);
+    assert.notEqual(ids[0][1], ids[1][1]);
+    assert.deepEqual(ids, normalizer.normalizeEvents(sid, records).map(t => [t.turnId, t.userMessage.id]));
+    for (const [index, rpcId] of ['client-turn-first', 'client-turn-second'].entries()) {
+      const staged = frames.find(f => f.type === 'queue.updated' && f.data.queue.some(q => q.rpcId === rpcId));
+      assert.equal(staged.data.queue.find(q => q.rpcId === rpcId).id, ids[index][1]);
+    }
+  } finally {
+    hub.dispose();
+    await ctx.fiber.dispose();
+  }
+});

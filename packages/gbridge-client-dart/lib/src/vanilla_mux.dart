@@ -1157,8 +1157,14 @@ class VanillaDshMuxEngine {
       if (projValues['inbox'] != null) {
         tracker.resetFromProjection(projValues['inbox']);
       }
-      final turns = normalizer.normalizeEvents(targetId, rawRecords);
-      if (turns.isNotEmpty && turns.last['status'] == 'streaming') {
+      String? openingTurnId;
+      final turns = normalizer.normalizeEvents(targetId, rawRecords,
+          onOpeningTurn: (id) => openingTurnId = id);
+      if (openingTurnId != null) {
+        _activeTurns[targetId] = openingTurnId!;
+        _activeTurnHasInput.remove(targetId);
+        _activeUserIds.remove(targetId);
+      } else if (turns.isNotEmpty && turns.last['status'] == 'streaming') {
         final tid = turns.last['turnId']?.toString();
         if (tid != null && tid.isNotEmpty) _activeTurns[targetId] = tid;
         _activeUserIds[targetId] = turns.reversed.take(64)
@@ -1181,6 +1187,7 @@ class VanillaDshMuxEngine {
       _publish(channel, 'turn.snapshot', {
         'sessionId': targetId,
         'turns': turns,
+        if (openingTurnId != null) 'openingTurnId': openingTurnId,
         'projections': item['projections'] ?? const <String, dynamic>{},
         if (tracker.hasObservedInbox) 'queue': tracker.getQueue(),
         'rawRevision': item['revision'] ?? item['cursor'],

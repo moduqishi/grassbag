@@ -573,6 +573,7 @@ class VanillaDshNormalizer {
     bool incremental = false,
     String? activeTurnId,
     bool isSteer = false,
+    void Function(String)? onOpeningTurn,
   }) {
     final turns = <Map<String, dynamic>>[];
     final confirmedUserIds = incremental ? null : <String>{};
@@ -1158,12 +1159,18 @@ class VanillaDshNormalizer {
       restoreFallbackNarration(t);
     }
 
-    return turns.where((t) {
-      return t['userMessage'] != null ||
-          (t['steps'] as List).isNotEmpty ||
-          (t['assistantText'] as String).trim().isNotEmpty ||
-          (t['errorMessage']?.toString().isNotEmpty == true);
-    }).toList(growable: false);
+    bool visible(Map<String, dynamic> t) =>
+        t['userMessage'] != null ||
+        (t['steps'] as List).isNotEmpty ||
+        (t['assistantText'] as String).trim().isNotEmpty ||
+        (t['errorMessage']?.toString().isNotEmpty == true);
+    // The follow cursor may land after turn/start but before user/message.
+    // Keep its routing identity without displaying a blank turn.
+    final tail = current;
+    if (!incremental && tail != null && tail['status'] == 'streaming' && !visible(tail)) {
+      onOpeningTurn?.call(tail['turnId'] as String);
+    }
+    return turns.where(visible).toList(growable: false);
   }
 
   Map<String, dynamic> observeStreamChunk(String sessionId, Map<String, dynamic> chunk) {

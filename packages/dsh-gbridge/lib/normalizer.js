@@ -628,7 +628,7 @@ export class SessionNormalizer {
    * (never prematurely closing a live turn on `user/message` or mid-turn `assistant/message`)
    * and reuse `activeTurnId` so all events in one live turn share the same `turnId`.
    */
-  normalizeEvents(sessionId, rawEvents = [], { incremental = false, activeTurnId = null, isSteer = false } = {}) {
+  normalizeEvents(sessionId, rawEvents = [], { incremental = false, activeTurnId = null, isSteer = false, onOpeningTurn } = {}) {
     const turns = [];
     const confirmedUserIds = incremental ? null : new Set();
     let current = null;
@@ -1164,7 +1164,13 @@ export class SessionNormalizer {
       restoreFallbackNarration(t);
     }
 
-    return turns.filter((t) => Boolean(t.userMessage) || t.steps.length > 0 || t.assistantText.trim().length > 0 || Boolean(t.errorMessage));
+    const visible = (t) => Boolean(t.userMessage) || t.steps.length > 0 || t.assistantText.trim().length > 0 || Boolean(t.errorMessage);
+    // A follow snapshot can cut the log between turn/start and user/message.
+    // Keep the open turn's identity for subsequent events, not a blank UI row.
+    if (!incremental && current?.status === 'streaming' && !visible(current)) {
+      onOpeningTurn?.(current.turnId);
+    }
+    return turns.filter(visible);
   }
 
   /**

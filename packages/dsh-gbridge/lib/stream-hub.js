@@ -1549,9 +1549,16 @@ export class StreamHub {
       const rawRecords = item.records ?? item.events ?? item.history ?? [];
       const tracker = this._getInboxTracker(targetId);
       tracker.resetFromEvents(rawRecords);
-      const turns = this.normalizer?.normalizeEvents(targetId, rawRecords) ?? [];
+      let openingTurnId;
+      const turns = this.normalizer?.normalizeEvents(targetId, rawRecords, {
+        onOpeningTurn: id => { openingTurnId = id; },
+      }) ?? [];
       const last = turns.length > 0 ? turns[turns.length - 1] : null;
-      if (last && last.status === 'streaming' && last.turnId) {
+      if (openingTurnId) {
+        this.activeTurns.set(targetId, openingTurnId);
+        this.activeTurnHasInput.delete(targetId);
+        this.activeUserIds.delete(targetId);
+      } else if (last && last.status === 'streaming' && last.turnId) {
         this.activeTurns.set(targetId, last.turnId);
         this.activeUserIds.set(targetId, new Set(turns.slice(-64).map(t => t.userMessage?.id).filter(Boolean)));
         if (last.userMessage || (last.steps && last.steps.length > 0) || last.assistantText) {
@@ -1569,6 +1576,7 @@ export class StreamHub {
       this.publish(channel, 'turn.snapshot', {
         sessionId: targetId,
         turns,
+        ...(openingTurnId ? { openingTurnId } : {}),
         projections: item.projections ?? {},
         ...(queue !== null ? { queue } : {}),
         rawRevision: item.revision ?? item.cursor ?? null,

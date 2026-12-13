@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:grassbag/main.dart' show GrassBagApp;
 import 'package:grassbag/ui/chat/composer_bar.dart';
+import 'package:grassbag/ui/chat/turn_process_widget.dart' show TurnView;
 import 'support/editor_runner.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -51,6 +52,7 @@ class _MockEphemeralHost {
   String ordinarySessionId = 'sess-saved-1';
   String? ordinaryHistory;
   bool ordinaryPageEmpty = false;
+  List<Map<String, dynamic>>? historyOverride;
   bool acceptMessage = true;
   final List<String> receiptProbes = [];
   final List<String> acceptedRequestIds = [];
@@ -465,7 +467,7 @@ class _MockEphemeralHost {
           'v': 1,
           'sessionId': sid,
           'hasMore': false,
-          'turns': [
+          'turns': historyOverride ?? [
             if (sid.startsWith('ephem-live-') ? (!replyPageEmpty && lastReply != null) : !ordinaryPageEmpty)
             {
               'turnId': 't-1',
@@ -1062,6 +1064,134 @@ void main() {
     expect(ctrl.state.queuedMessages,[firstQueued,secondQueued]);
     expect(host.attemptIds,isEmpty);
   });
+
+  // Reproduce DSH's inbox -> turn/start -> claim -> user/message sequence.
+  // Cut follow at a legal cursor, before the user event has any visible text.
+  for (final temporary in [false, true]) {
+    testWidgets('single tap across a split follow cursor and a deliberate identical send (temporary: $temporary)',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..retainOnReload = true
+        ..historyOverride = [];
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = await connectTemporary(host, provided: container);
+        if (!temporary) {
+          c.exitTemporaryChat(silent: true);
+          c.startNewChat();
+        }
+        return c;
+      }))!;
+      ctrl.state = ctrl.state.copyWith(enterToSendOverride: true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true),
+      ));
+      Future<void> tick([int n = 3]) async {
+        for (var i = 0; i < n; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 35));
+        }
+      }
+      await tick(16);
+      const prompt = '检查同一条消息';
+      const reply = '回复已收到';
+      final editor = find.byType(EditableText).first;
+      final action = find.byKey(const ValueKey('composer-action-btn'));
+      final bubbles = find.descendant(of: find.byType(TurnView), matching: find.textContaining(prompt));
+      var seq = 0;
+      void frame(String type, Map<String, dynamic> data) {
+        final sid = ctrl.state.activeSessionId!;
+        host.activeWs!.add(jsonEncode({
+          'op': type == 'turn.delta' ? 'delta' : 'event',
+          'seq': ++seq, 'channel': 'session:$sid', 'type': type,
+          'data': {'sessionId': sid, ...data},
+        }));
+      }
+      for (var n = 1; n <= 2; n++) {
+        // The existing Stop -> Send guard is based on wall time.
+        if (n > 1) await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+        host.holdMessageResponse = Completer<void>();
+        await tester.enterText(editor, prompt);
+        await tick();
+        await tester.tap(action);
+        for (var i = 0; i < 100 && host.attemptIds.length < n; i++) {
+          await tick(1);
+        }
+        expect(host.attemptIds, hasLength(n));
+        final request = host.attemptIds.last;
+        final turn = 'turn-$n';
+        final mid = 'message-$n';
+        final offset = 11 * (n - 1);
+        final user = {'id': mid, 'text': prompt};
+        final staged = {'id': mid, 'rpcId': request, 'mode': 'queue', 'text': prompt};
+        Future<void> check(String stage) async {
+          await tick();
+          expect(host.attemptIds, hasLength(n), reason: stage);
+          expect(host.attemptIds.toSet(), hasLength(n), reason: stage);
+          expect(ctrl.state.turns, hasLength(n), reason: stage);
+          expect(ctrl.state.turns.last.stableKey, request, reason: stage);
+          expect(bubbles, findsNWidgets(n), reason: stage);
+          expect(find.byKey(const ValueKey('composer-queue-deck')), findsNothing, reason: stage);
+        }
+        await check('touch');
+        frame('queue.updated', {'queue': [staged], 'eventSeq': offset});
+        await check('inbox');
+        frame('turn.start', {'turnId': turn, 'eventSeq': offset + 1});
+        await check('start');
+        // Old bridges lose the open turn's identity. New bridges send the
+        // hidden turn marker instead, including on a nonempty history page.
+        final legacy = n == 1;
+        frame('turn.snapshot', {
+          'turns': host.historyOverride, 'queue': [staged],
+          'projections': {}, 'rawRevision': offset + 2,
+          if (!legacy) 'openingTurnId': turn,
+        });
+        await check('resubscribe');
+        frame('queue.updated', {'queue': [], 'eventSeq': offset + 2});
+        await check('claim');
+        host.holdMessageResponse!.complete();
+        await check('ack');
+        final echo = {
+          'raw': {'type': 'user/message', 'seq': offset + 5},
+          'eventSeq': offset + 5,
+          'normalizedTurn': {'turnId': legacy ? 'turn-5' : turn, 'status': 'streaming', 'userMessage': user},
+        };
+        frame('session.event', echo);
+        await check('opening user message');
+        frame('session.event', echo);
+        frame('turn.delta', {'turnId': turn, 'chunk': {'type': 'text-delta', 'index': 0, 'text': reply}});
+        await check('replayed user message');
+        expect(ctrl.state.turns.last.userMessage?.id, mid);
+        expect(ctrl.state.turns.last.assistantText, reply);
+        host.historyOverride!.add({
+          'turnId': turn, 'status': 'completed', 'userMessage': user,
+          'assistantText': reply, 'steps': const [],
+        });
+        frame('turn.completed', {'turnId': turn, 'eventSeq': offset + 10});
+        await check('completed');
+        frame('turn.snapshot', {'turns': host.historyOverride, 'queue': [], 'projections': {}});
+        await tester.runAsync(ctrl.retryLoadActiveSession);
+        await check('HTTP history and WS snapshot');
+        expect(ctrl.state.isStreaming, isFalse);
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        expect(tester.widget<EditableText>(editor).controller.text, isEmpty);
+      }
+      expect(host.modes, ['auto', 'auto']);
+      if (temporary) {
+        ctrl.exitTemporaryChat(silent: true);
+        await tick();
+        final prefs = await SharedPreferences.getInstance();
+        final stored = prefs.getKeys().map(prefs.get).join();
+        expect(stored, isNot(contains(prompt)));
+        expect(stored, isNot(contains(reply)));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   for (final temporary in [false,true]) {
     testWidgets('queue flow: distinct identical messages, priority, edit, steer and recall (temporary: $temporary)', (tester) async {
@@ -1871,6 +2001,7 @@ void main() {
       await tester.enterText(field, text);
       await tester.pump(const Duration(milliseconds: 250));
       final pointer = await tester.startGesture(tester.getCenter(action));
+      await tester.testTextInput.receiveAction(TextInputAction.send);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await pointer.up();
       await tester.pump();

@@ -17617,8 +17617,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _authoritativeQueueSessions.add(sessionId);
     final enrichedServerQueue = <QueuedMessageItem>[
       for (final item in serverQueue)
-        if (!(item.rpcId != null &&
-            _deferredInFlightQueueOps[item.rpcId!]?.action == 'remove'))
+        if (_deferredInFlightQueueOps[item.rpcId]?.action != 'remove' &&
+            (sessionId != state.activeSessionId ||
+                !_turnReducer.observePromptInboxItem(messageId: item.id, requestId: item.rpcId)))
           _enrichServerQueuedItem(item, current),
     ];
     final serverRpcIds = <String>{

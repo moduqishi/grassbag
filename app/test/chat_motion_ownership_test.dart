@@ -157,4 +157,79 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
   }
+
+  for (final reduce in [false, true]) {
+    testWidgets(
+      'Back owns an opening phone sidebar before its first frame (reduced: $reduce)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        tester.platformDispatcher.accessibilityFeaturesTestValue =
+            FakeAccessibilityFeatures(disableAnimations: reduce);
+        addTearDown(tester.view.reset);
+        addTearDown(
+          tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+        );
+
+        final ctrl = _MotionHost();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [appProvider.overrideWith((_) => ctrl)],
+            child: const GrassBagApp(skipLaunchGate: true),
+          ),
+        );
+        final open = find.byKey(const ValueKey('top-left-false'));
+        final newChat = find.byKey(const ValueKey('drawer-new-chat-btn'));
+        const exit = '再按一次返回退出 GrassBag';
+        Future<void> frames() async {
+          for (var i = 0; i < 24; i++) {
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+        }
+
+        try {
+          await frames();
+          final list = find.byType(CustomScrollView).first;
+          final pos = tester
+              .widget<CustomScrollView>(list)
+              .controller!
+              .position;
+          await tester.dragFrom(const Offset(200, 320), const Offset(0, 450));
+          await frames();
+          final reading = pos.pixels;
+          expect(pos.extentAfter, greaterThan(200));
+
+          await tester.tap(open.hitTestable());
+          // The press already requested opening; don't pump an animation
+          // frame to make the drawer visible before dispatching Android Back.
+          await tester.binding.handlePopRoute();
+          await frames();
+          expect(ctrl.state.toast?.text, isNot(exit));
+          expect(newChat.hitTestable(), findsNothing);
+          expect(pos.pixels, closeTo(reading, 1));
+          expect(ctrl.state.activeSessionId, 'reading-a');
+
+          // A regular, already painted drawer still handles Back as before.
+          await tester.tap(open.hitTestable());
+          await frames();
+          expect(newChat.hitTestable(), findsOneWidget);
+          await tester.binding.handlePopRoute();
+          await frames();
+          expect(newChat.hitTestable(), findsNothing);
+          expect(ctrl.state.toast?.text, isNot(exit));
+          expect(pos.pixels, closeTo(reading, 1));
+
+          // Once there is no drawer, the existing exit guard still applies.
+          await tester.binding.handlePopRoute();
+          await tester.pump();
+          expect(ctrl.state.toast?.text, exit);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 20));
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
 }

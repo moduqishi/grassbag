@@ -104,6 +104,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   late final AnimationController _drawerCtrl;
   bool _phoneDrawerMounted = false;
+  bool _phoneDrawerTargetsOpen = false;
   Timer? _phoneDrawerPrewarmTimer;
   ({ChatSessionScope scope, bool waitedForDrawer})? _pendingComposerFocus;
   bool _composerFocusFrameQueued = false;
@@ -135,7 +136,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   final Set<String> _animatedTurnIds = <String>{};
 
   void _syncDrawerBackState() {
-    final open = _drawerCtrl.value > 0.05;
+    final open = _phoneDrawerTargetsOpen || _drawerCtrl.value > 0.05;
     if (_drawerOpenForBackNotifier.value != open) {
       _drawerOpenForBackNotifier.value = open;
     }
@@ -739,7 +740,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         primary.unfocus();
       }
     }
-    if (mounted && GrassBagMotion.reduceMotion(context)) {
+    // System Back may arrive before the opening spring paints even one
+    // frame. Claim the drawer now, and release it after the closing edge.
+    _phoneDrawerTargetsOpen = clamped > 0.5;
+    _syncDrawerBackState();
+    if ((_drawerCtrl.value == clamped && velocity == 0.0) ||
+        (mounted && GrassBagMotion.reduceMotion(context))) {
       _drawerCtrl.value = clamped;
       return;
     }
@@ -4877,9 +4883,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           canPop: !widget.isSplashCovered && !hasOpenOverlay && !guardAndroidRootExit,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop || widget.isSplashCovered) return;
-            // On Phone, the drawer is a top-most modal slide-over so Back closes it first.
-            if (!isTab && drawerVisible) {
-              final handledInsideDrawer = _drawerBackHandler.value?.call() ?? false;
+            // Read live ownership, not the last PopScope build: Back can
+            // interrupt an opening drawer before that rebuild.
+            if (!isTab && _drawerOpenForBackNotifier.value) {
+              final handledInsideDrawer = _drawerCtrl.value > 0.05 &&
+                  (_drawerBackHandler.value?.call() ?? false);
               if (handledInsideDrawer) return;
               _closePhoneDrawer();
               return;

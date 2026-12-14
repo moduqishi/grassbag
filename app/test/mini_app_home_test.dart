@@ -304,6 +304,116 @@ void main() {
     await end(t);
   });
 
+  for (final tsx in [false, true]) {
+    for (final exit in ['back', 'end-private', 'switch-host']) {
+      testWidgets('private runner state: $exit, scripting=$tsx', (t) async {
+        final pkg = tsx ? _daily(id: 'isolated-pad') : const GbMiniAppPackage(
+          id: 'isolated-pad',
+          name: '记录',
+          initialPage: 'daily',
+          initialState: {'count': 0},
+          pages: {
+            'daily': GbMiniAppPageSpec(id: 'daily', title: '记录', body: {
+              'type': 'column',
+              'children': [
+                {'type': 'text', 'text': '轮次{{state.count}}'},
+                {'type': 'button', 'label': '记一轮', 'action': {'type': 'increment', 'target': 'count'}},
+              ],
+            }),
+          },
+        );
+        await registry.upsertCustomApp(pkg);
+        final saved = registry.findById(pkg.id)!;
+        final other = await install('independent');
+        await store.saveMiniAppKv(other.id, {'count': 31});
+        if (tsx) {
+          await store.saveMiniAppKv(pkg.id, {'count': 7});
+        } else {
+          await store.saveMiniAppState(pkg.id, {'count': 7});
+        }
+
+        final ctrl = await app(t, temporary: true);
+        ctrl.requestLaunchMiniApp(saved);
+        await frames(t);
+        final screen = find.byType(GbMiniAppHostRunner);
+        final initial = find.text('轮次0').evaluate().isNotEmpty;
+        expect(screen, findsOneWidget);
+        await t.tap(find.text('记一轮'));
+        await frames(t);
+        final isolatedEdit = find.text('轮次1').evaluate().isNotEmpty;
+        // Invalidate while another debounced edit is still pending.
+        await t.tap(find.text('记一轮'));
+        await t.pump();
+        if (exit == 'back') {
+          await back(t);
+        } else if (exit == 'switch-host') {
+          ctrl.state = ctrl.state.copyWith(activeHostId: 'other-host');
+        } else {
+          ctrl.exitTemporaryChat(silent: true);
+        }
+        await frames(t);
+        final retired = screen.evaluate().isEmpty;
+        if (!retired) await back(t);
+        if (ctrl.state.isTemporaryChat) ctrl.exitTemporaryChat(silent: true);
+        await frames(t);
+        final old = tsx ? await store.loadMiniAppKv(pkg.id) : await store.loadMiniAppState(pkg.id);
+        ctrl.requestLaunchMiniApp(saved);
+        await frames(t);
+        final restored = find.text('轮次7').evaluate().isNotEmpty;
+        await t.tap(find.text('记一轮'));
+        await frames(t);
+        await back(t);
+        final ordinary = tsx ? await store.loadMiniAppKv(pkg.id) : await store.loadMiniAppState(pkg.id);
+        expect(old, {'count': 7});
+        expect(initial, isTrue);
+        expect(isolatedEdit, isTrue);
+        expect(retired, isTrue);
+        expect(restored, isTrue);
+        expect(ordinary, {'count': 8});
+        if (tsx) {
+          await wake(t, ctrl, await MiniAppHome.ticket(saved));
+          expect(runner, findsOneWidget);
+          expect(find.text('轮次8'), findsOneWidget);
+          await back(t);
+        }
+        await end(t);
+        expect(await store.loadMiniAppKv(other.id), {'count': 31});
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  test('private runner state: shared Storage and reset cannot reach ordinary namespaces', () async {
+    final pkg = await install('scope-test');
+    final regular = MiniAppHostBridge(package: pkg);
+    final temporary = MiniAppHostBridge(package: pkg, ownsStorage: () => false);
+    final engine = ScriptingEngine(
+      files: pkg.files, entryFile: pkg.entryFile, hostBindingsBuilder: regular.buildBindings,
+    );
+    addTearDown(engine.dispose);
+    addTearDown(regular.dispose);
+    addTearDown(temporary.dispose);
+    await store.saveMiniAppKv(pkg.id, {'count': 42});
+    await regular.hydrate();
+    await temporary.hydrate();
+    final a = regular.buildBindings(engine)['Storage'] as Map;
+    final b = temporary.buildBindings(engine)['Storage'] as Map;
+    const sharing = {'shared': true};
+    Object? call(Map target, String name, List<Object?> args) =>
+        (target[name] as ScriptingCallable).callSync(args);
+    expect(call(a, 'set', ['private-test', '普通', sharing]), isTrue);
+    expect(call(b, 'get', ['private-test', sharing]), isNull);
+    expect(call(b, 'get', ['count']), isNull);
+    expect(call(b, 'set', ['private-test', '仅临时', sharing]), isTrue);
+    expect(call(b, 'set', ['count', 99]), isTrue);
+    expect(call(b, 'get', ['count']), 99);
+    await temporary.flushStorageNow();
+    await temporary.clearStorage();
+    expect(call(a, 'get', ['private-test', sharing]), '普通');
+    expect((await store.loadMiniAppKv('__gb_shared__'))['private-test'], '普通');
+    expect(await store.loadMiniAppKv(pkg.id), {'count': 42});
+    call(a, 'remove', ['private-test', sharing]);
+  });
+
   testWidgets(
       'Studio and shortcut use the same saved namespace without overlapping fullscreen runners',
       (t) async {

@@ -55,12 +55,16 @@ Object? _deepCloneJson(Object? value) {
 class GbMiniAppController extends ChangeNotifier {
   GbMiniAppController({
     required GbMiniAppPackage package,
-    this.persistState = true,
-  })  : _package = package,
+    bool persistState = true,
+    this.ownsStorage,
+  })  : _persistState = persistState,
+        _package = package,
         _state = _cloneState(package.initialState),
         _pageStack = <String>[package.initialPage];
 
-  final bool persistState;
+  final bool _persistState;
+  final bool Function()? ownsStorage;
+  bool get persistState => _persistState && ownsStorage?.call() != false;
   GbMiniAppPackage _package;
   Map<String, dynamic> _state;
   List<String> _pageStack;
@@ -89,7 +93,7 @@ class GbMiniAppController extends ChangeNotifier {
       return;
     }
     final saved = await GrassBagStorage.instance.loadMiniAppState(_package.id);
-    if (_disposed) return;
+    if (_disposed || !persistState) return;
     if (saved != null && saved.isNotEmpty) {
       final merged = _cloneState(_package.initialState);
       for (final entry in saved.entries) {
@@ -127,7 +131,7 @@ class GbMiniAppController extends ChangeNotifier {
     if (!persistState || _disposed) return;
     _persistTimer?.cancel();
     _persistTimer = Timer(const Duration(milliseconds: 180), () {
-      if (_disposed) return;
+      if (_disposed || !persistState) return;
       unawaited(GrassBagStorage.instance.saveMiniAppState(_package.id, _cloneState(_state)));
     });
   }
@@ -541,15 +545,23 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     return pkg.entryFile;
   }
 
+  // Bound once when the runner opens. Leaving Temporary Chat must never
+  // convert an in-memory form or its delayed callbacks into a normal writer.
+  late final bool _privateRun;
+  bool _retired = false;
+  bool _ownsStorage() => !_privateRun && !_retired;
+
   @override
   void initState() {
     super.initState();
+    _privateRun = ref.read(appProvider).isTemporaryChat;
     if (widget.package.isScripting) {
       _bootScriptingEngine(widget.package);
     } else if (widget.controller == null) {
       _ownedController = GbMiniAppController(
         package: widget.package,
         persistState: !widget.embedded,
+        ownsStorage: _ownsStorage,
       );
       unawaited(_ownedController!.hydrate());
     }
@@ -587,7 +599,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   final _handoff = MiniAppChatHandoff();
 
   Future<bool> _sendToChat(String text, GbMiniAppPackage package) async {
-    if (!mounted || widget.homeShortcut) return false;
+    if (!mounted || _retired || widget.homeShortcut) return false;
     final ctrl = ref.read(appProvider.notifier);
     final installed = identical(GbMiniAppRegistry.instance.findById(package.id), package);
     var canContinue = false;
@@ -597,7 +609,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       source: ref.read(appProvider),
       controller: ctrl,
       context: context,
-      current: () => mounted && identical(package, widget.package) &&
+      current: () => mounted && !_retired && identical(package, widget.package) &&
           (!installed || identical(GbMiniAppRegistry.instance.findById(package.id), package)),
       toast: (message, tone) => ctrl.showToast(message, tone: tone),
       onSendPrompt: widget.onSendPrompt,
@@ -663,6 +675,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       onSendPrompt: widget.onSendPrompt,
       onChatAccepted: _returnToChat,
       persistKv: !widget.embedded,
+      ownsStorage: _ownsStorage,
     );
 
     final activeEntry = _effectiveEntryFile(pkg);
@@ -724,6 +737,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         _ownedController = GbMiniAppController(
           package: widget.package,
           persistState: !widget.embedded,
+          ownsStorage: _ownsStorage,
         );
         unawaited(_ownedController!.hydrate());
       } else if (oldWidget.package.id != widget.package.id ||
@@ -1507,8 +1521,16 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   Widget build(BuildContext context) {
     final appState = ref.watch(appProvider);
-    if (widget.fromChat) {
-      ref.listen(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)), (_, next) {
+    if (!widget.embedded && !widget.homeShortcut) {
+      ref.listen(appProvider.select((s) => (
+        host: s.activeHostId, address: s.activeHost.address, local: s.activeHost.isLocal,
+        session: s.activeSessionId, temporary: s.isTemporaryChat, view: s.sessionRenderGen,
+      )), (prev, next) {
+        final privacyChanged = next.temporary != _privateRun;
+        final privateOwnerChanged = _privateRun && (prev?.host != next.host ||
+            prev?.address != next.address || prev?.local != next.local || prev?.view != next.view);
+        if (_retired || !(widget.fromChat || privacyChanged || privateOwnerChanged)) return;
+        _retired = true;
         final route = ModalRoute.of(context);
         if (route != null && route.isActive) route.navigator?.removeRoute(route);
       });

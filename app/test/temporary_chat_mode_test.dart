@@ -3482,6 +3482,8 @@ export default function App() {
           expect(temporary, isTrue);
           expect(inOutbox, isEmpty);
           expect(host.createPayloads, isEmpty);
+          final prefs = await SharedPreferences.getInstance();
+          expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(text)));
         } else if (!scenario.startsWith('stale') && !scenario.endsWith('new')) {
           expect(retained.map((a) => a.id), ['unrelated']);
           expect(draft, separate);

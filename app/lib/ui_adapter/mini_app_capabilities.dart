@@ -129,13 +129,14 @@ class MiniAppHostBridge {
     this.onToast,
     this.onOpenHostSettings,
     this.aiResponder,
-    this.persistKv = true,
+    bool persistKv = true,
+    this.ownsStorage,
     this.validationOnly = false,
     this.homeShortcut = false,
     this.stillInstalled,
     this.progressPublisher,
     this.trialParameters = const {},
-  }) : sandbox = MiniAppFileSandbox(package.id);
+  }) : _persistKv = persistKv, sandbox = MiniAppFileSandbox(package.id);
 
   /// Optional global hooks wired by `GbMiniAppSkillRegistry` (avoids circular imports).
   static void Function(String appId, String appName, Map<String, dynamic> spec)?
@@ -166,7 +167,9 @@ class MiniAppHostBridge {
     String? modelId,
     void Function(String delta, String fullText)? onChunk,
   })? aiResponder;
-  final bool persistKv;
+  final bool _persistKv;
+  final bool Function()? ownsStorage;
+  bool get persistKv => _persistKv && ownsStorage?.call() != false;
   final bool validationOnly;
   /// Offline, installed-app entry. This deliberately differs from both the
   /// empty trial Storage and the fully connected foreground Studio host.
@@ -184,7 +187,8 @@ class MiniAppHostBridge {
   static final Map<String, dynamic> _sharedKv = <String, dynamic>{};
   final _privateSharedKv = <String, dynamic>{};
   Map<String, dynamic> get _sharedKvCache =>
-      validationOnly || homeShortcut || package.requiresSkillConsent ? _privateSharedKv : _sharedKv;
+      validationOnly || homeShortcut || ownsStorage?.call() == false || package.requiresSkillConsent
+          ? _privateSharedKv : _sharedKv;
   static final Map<String, ScriptingCallable> _scriptSessionServices =
       <String, ScriptingCallable>{};
   final Map<String, Map<String, Object?>> _liveActivities = <String, Map<String, Object?>>{};
@@ -207,6 +211,7 @@ class MiniAppHostBridge {
     if (_kvHydrated || validationOnly) return;
     _kvHydrated = true;
     await GbMiniAppPermissionManager.instance.ensureLoaded();
+    if (_disposed || ownsStorage?.call() == false) return;
     if (homeShortcut) {
       if (persistKv && !_disposed && _isSyncPermitted(GbMiniAppPermission.storage)) {
         final loaded = await GrassBagStorage.instance.loadMiniAppKv(package.id);
@@ -225,7 +230,7 @@ class MiniAppHostBridge {
     }
     if (!persistKv) return;
     final loaded = await GrassBagStorage.instance.loadMiniAppKv(package.id);
-    if (_disposed) return;
+    if (_disposed || !persistKv) return;
     _kvCache
       ..clear()
       ..addAll(loaded);
@@ -256,7 +261,7 @@ class MiniAppHostBridge {
     if (!persistKv || validationOnly || _disposed) return;
     _kvSaveTimer?.cancel();
     _kvSaveTimer = Timer(const Duration(milliseconds: 120), () {
-      if (_disposed || stillInstalled?.call() == false) return;
+      if (_disposed || !persistKv || stillInstalled?.call() == false) return;
       unawaited(_saveKv());
     });
   }

@@ -22,6 +22,7 @@ import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/preview_highlight_utils.dart';
 import 'composer_draft_warning.dart';
+import 'composer_plus_android.dart';
 import 'composer_queue.dart';
 
 final RegExp _toolFilePathExtractRe = RegExp(
@@ -2661,7 +2662,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _setPlusOpen(bool open, {bool fromExternal = false}) {
-    if (open && widget.focusNode.hasFocus) {
+    // Android's compact drawer sits next to the focused editor. Explicit
+    // actions opening another route may dismiss the keyboard separately.
+    final visibleAboveIme = MediaQuery.maybeOf(context);
+    final imeTooTall = visibleAboveIme != null && visibleAboveIme.viewInsets.bottom > 0 &&
+        visibleAboveIme.size.height - visibleAboveIme.viewInsets.bottom < 285;
+    if (open && widget.focusNode.hasFocus && (!_useAndroidPlusDeck || imeTooTall)) {
       widget.focusNode.unfocus();
     }
     if (_plusOpen == open) return;
@@ -7285,6 +7291,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                             child: ConstrainedBox(
                               constraints: BoxConstraints(
                                 maxWidth: isWide ? 344.0 : double.infinity,
+                                maxHeight: _useAndroidPlusDeck
+                                    ? math.min(270.0, math.max(0.0, maxDockH -
+                                        math.max(108.0, widget.composerHeightNotifier?.value ?? 108.0) - 14.0))
+                                    : double.infinity,
                               ),
                               child: GlassBackdropGroup(
                                 enabled: false,
@@ -7297,6 +7307,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   clipBehavior: Clip.antiAlias,
                                   child: _PlusDeckContent(
                                     onClose: () => _setPlusOpen(false),
+                                    onCloseForRoute: () {
+                                      _setPlusOpen(false);
+                                      widget.focusNode.unfocus();
+                                    },
                                     onOpenTerminal: widget.onOpenTerminal,
                                     onOpenExpandedEditor: _openExpandedComposerSheet,
                                     onOpenVoice: (state.speechConfigured ||
@@ -10187,6 +10201,7 @@ class _PopoverActionRow extends StatelessWidget {
 }
 
 double get _composerHitSize => defaultTargetPlatform == TargetPlatform.android ? 48 : 44;
+bool get _useAndroidPlusDeck => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
 class _ComposerShortcut extends StatelessWidget {
   const _ComposerShortcut({
@@ -10246,6 +10261,7 @@ class _ComposerShortcut extends StatelessWidget {
 class _PlusDeckContent extends ConsumerStatefulWidget {
   const _PlusDeckContent({
     required this.onClose,
+    required this.onCloseForRoute,
     required this.onOpenTerminal,
     this.onOpenExpandedEditor,
     this.onOpenVoice,
@@ -10255,6 +10271,7 @@ class _PlusDeckContent extends ConsumerStatefulWidget {
   });
 
   final VoidCallback onClose;
+  final VoidCallback onCloseForRoute;
   final VoidCallback onOpenTerminal;
   final VoidCallback? onOpenExpandedEditor;
   final VoidCallback? onOpenVoice;
@@ -10281,6 +10298,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           isTemporaryChat: s.isTemporaryChat,
           hostIsLocal: s.activeHost.isLocal,
           glassTier: s.glassTier,
+          scope: s.chatScope,
         ),
       ),
     );
@@ -10289,6 +10307,77 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
     final perm = slice.activePermission;
     final isMobileCameraCapable = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
+
+    if (_useAndroidPlusDeck) {
+      void inScope(VoidCallback run) {
+        if (mounted && ref.read(appProvider).chatScope == slice.scope) run();
+      }
+
+      VoidCallback routed(VoidCallback run) => () => inScope(() {
+        widget.onCloseForRoute();
+        run();
+      });
+
+      return AndroidComposerPlus(
+        key: ValueKey(slice.scope),
+        showingTools: _tools,
+        tier: slice.glassTier,
+        shortcuts: [
+          AndroidPlusAction('gallery', '相册', CupertinoIcons.photo_on_rectangle,
+              routed(() => ctrl.pickComposerAttachment(source: 'gallery'))),
+          AndroidPlusAction('camera', '拍照', CupertinoIcons.camera,
+              routed(() => ctrl.pickComposerAttachment(source: 'camera'))),
+          AndroidPlusAction('file', '文件', CupertinoIcons.folder,
+              routed(() => ctrl.pickComposerAttachment(source: 'file'))),
+          AndroidPlusAction('terminal', '终端', CupertinoIcons.chevron_left_slash_chevron_right,
+              routed(widget.onOpenTerminal)),
+          AndroidPlusAction('reference', '引用', CupertinoIcons.at,
+              () => inScope(widget.onTriggerMention),
+              accessibleLabel: slice.isTemporaryChat ? '引用沙箱文件' : '引用文件 / 会话',
+              wrap: (control) => GrassBagGlassLongPressTrigger(
+                tier: slice.glassTier,
+                anticipationBorderRadius: 13,
+                menuBuilder: widget.mentionMenu,
+                child: control,
+              )),
+          AndroidPlusAction('command', '快捷指令', CupertinoIcons.command, () => inScope(widget.onTriggerSlash)),
+          if (widget.onOpenVoice case final voice?)
+            AndroidPlusAction('voice', '语音输入', CupertinoIcons.mic, routed(voice)),
+          AndroidPlusAction('more', '更多', CupertinoIcons.ellipsis_circle,
+              () => inScope(() => setState(() => _tools = true)), accessibleLabel: '更多写作工具'),
+        ],
+        modeActions: [
+          AndroidPlusAction('permission', '操作权限',
+              perm.risky ? CupertinoIcons.exclamationmark_shield : CupertinoIcons.lock_shield,
+              routed(() => showPermissionSheet(context, ref)),
+              detail: perm.name, warning: perm.risky),
+          AndroidPlusAction('plan', '计划模式', CupertinoIcons.list_bullet_indent,
+              () => inScope(() => unawaited(ctrl.setPlanMode(!ref.read(appProvider).planMode))),
+              value: slice.planMode),
+        ],
+        additionalActions: [
+          AndroidPlusAction('back', '返回常用', CupertinoIcons.chevron_left, () => setState(() => _tools = false)),
+          AndroidPlusAction('preset', '角色预设', CupertinoIcons.compass,
+              routed(() => showPresetSheet(context, ref)), detail: slice.activePreset.name),
+          if (widget.onOpenExpandedEditor case final editor?)
+            AndroidPlusAction('editor', '全屏长文编辑',
+                CupertinoIcons.arrow_up_left_arrow_down_right, routed(editor)),
+          AndroidPlusAction('team', 'Agent Team 协作', CupertinoIcons.person_2,
+              () => inScope(() => unawaited(ctrl.setTeamMode(!ref.read(appProvider).teamMode))),
+              value: slice.teamMode),
+          if (slice.hostIsLocal && GrassBagNativeBridge.instance.isAndroidNative)
+            AndroidPlusAction('phone', '操控本机屏幕', CupertinoIcons.device_phone_portrait,
+                () => inScope(() {
+                  widget.onClose();
+                  ctrl.insertComposerQuote(
+                    '请使用手机屏幕操控能力（无障碍 / Shizuku / ADB）帮我在本机完成以下操作：',
+                    sourceLabel: 'Android 真机操控',
+                  );
+                }),
+                detail: '填入指令模板'),
+        ],
+      );
+    }
 
     Widget action(String id, String title, IconData icon, VoidCallback run, {String? hint}) {
       return Semantics(

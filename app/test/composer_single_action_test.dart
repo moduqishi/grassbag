@@ -233,7 +233,8 @@ void main() {
     await frame(t);
     expect(find.text('拍照'), findsOneWidget);
     expect(find.text('角色预设'), findsNothing);
-    expect(find.text('操作权限'), findsNothing);
+    expect(find.byKey(const ValueKey('composer-plus-permission')).hitTestable(), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-plus-plan')).hitTestable(), findsOneWidget);
     expect(find.text('语音输入'), findsOneWidget);
     expect(t.getSize(more).height, greaterThanOrEqualTo(48));
     expect(t.getSize(find.byKey(const ValueKey('plus-deck-open'))).height,
@@ -241,10 +242,10 @@ void main() {
     await t.tap(more);
     await frame(t);
     expect(find.text('角色预设'), findsOneWidget);
-    expect(find.text('操作权限'), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-plus-permission')), findsNothing);
     expect(find.text('全屏长文编辑'), findsOneWidget);
     expect(find.text('Agent Team 协作'), findsOneWidget);
-    expect(find.text('计划模式'), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-plus-plan')), findsNothing);
     expect(find.text('相册'), findsNothing);
     expect(t.getRect(pill).bottom, pos.bottom);
     expect(editor.text, '原稿');
@@ -319,7 +320,7 @@ void main() {
     await t.tap(plus);
     await frame(t);
     expect(find.text('语音输入'), findsOneWidget);
-    await t.tap(find.text('引用文件 / 会话'));
+    await t.tap(find.byKey(const ValueKey('composer-plus-reference')));
     await frame(t);
     expect(t.widget<EditableText>(field).focusNode.hasFocus, isTrue);
     expect(find.byKey(const ValueKey('mention-cat-all')), findsOneWidget);
@@ -406,7 +407,7 @@ void main() {
     final ctrl = await start(t);
     await t.tap(plus);
     await frame(t);
-    await t.longPress(find.text('引用文件 / 会话'));
+    await t.longPress(find.byKey(const ValueKey('composer-plus-reference')));
     await frame(t);
     expect(find.text('快捷引用工作区文件'), findsOneWidget);
     expect(find.text('test.dart'), findsOneWidget);
@@ -423,7 +424,7 @@ void main() {
     await frame(t);
     await t.tap(plus);
     await frame(t);
-    await t.longPress(find.text('引用沙箱文件'));
+    await t.longPress(find.byKey(const ValueKey('composer-plus-reference')));
     await frame(t);
     expect(find.text('快捷引用沙箱文件'), findsOneWidget);
     expect(find.text('test.dart'), findsNothing);

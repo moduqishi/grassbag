@@ -79,7 +79,8 @@ void main() {
       expect(find.text('文件'), findsOneWidget);
       expect(find.text('终端'), findsOneWidget);
       expect(find.text('官方网页版'), findsNothing);
-      expect(find.byType(GrassBagGlassSwitch), findsNothing);
+      expect(find.byKey(const ValueKey('composer-plus-plan')).hitTestable(), findsOneWidget);
+      expect(find.byType(GrassBagGlassSwitch), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
       await tester.pumpAndSettle();
       expect(find.byType(GrassBagGlassSwitch), findsOneWidget);
@@ -240,15 +241,13 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byType(GrassBagGlassSwitch));
+      await tester.tap(find.byKey(const ValueKey('composer-plus-plan')));
       for (int i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 40));
       }
       expect(find.text('已开启计划模式'), findsOneWidget);
 
-      await tester.tap(find.byType(GrassBagGlassSwitch));
+      await tester.tap(find.byKey(const ValueKey('composer-plus-plan')));
       for (int i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 40));
       }

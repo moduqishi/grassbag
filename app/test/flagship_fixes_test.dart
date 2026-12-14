@@ -263,7 +263,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('Plus deck 角色预设 / 操作权限 trailing labels flush to right edge matching switch', (tester) async {
+    testWidgets('Plus deck permission trailing label and chevron align with the first-layer Plan switch', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 915));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -299,19 +299,20 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 
-      expect(find.byKey(const ValueKey('composer-plus-more')).hitTestable(), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      final roleRowText = tester.getRect(find.text('角色预设'));
-      final chevrons = find.byIcon(CupertinoIcons.chevron_right);
-      expect(chevrons, findsAtLeastNWidgets(2));
-      final firstChevronRect = tester.getRect(chevrons.first);
-      final switchRect = tester.getRect(find.byType(GrassBagGlassSwitch));
-
-      // Right edge of chevron must sit near the right edge of the switch (within 14px), NOT in the middle!
-      expect((switchRect.right - firstChevronRect.right).abs(), lessThan(14.0));
-      expect(firstChevronRect.left - roleRowText.right, greaterThan(120.0));
+      final permission = find.byKey(const ValueKey('composer-plus-permission'));
+      final plan = find.byKey(const ValueKey('composer-plus-plan'));
+      expect(permission.hitTestable(), findsOneWidget);
+      expect(plan.hitTestable(), findsOneWidget);
+      final rowLabel = tester.getRect(find.descendant(of: permission, matching: find.text('操作权限')));
+      final chevron = tester.getRect(find.descendant(of: permission, matching: find.byIcon(CupertinoIcons.chevron_right)));
+      final switchRect = tester.getRect(find.descendant(of: plan, matching: find.byType(GrassBagGlassSwitch)));
+      expect((switchRect.right - chevron.right).abs(), lessThan(14.0));
+      final permissionValue = tester.getRect(find.descendant(
+        of: permission, matching: find.text('工作区内修改')));
+      // The leading label now has a flex box, so measure the real target gap
+      // and explicitly disallow overlap rather than measuring empty space.
+      expect(permissionValue.left - rowLabel.right, greaterThanOrEqualTo(9.9));
+      expect(chevron.left - permissionValue.right, inInclusiveRange(5.0, 13.0));
       expect(tester.takeException(), isNull);
     });
 

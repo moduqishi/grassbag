@@ -203,7 +203,7 @@ void main() {
         expect(find.byKey(const ValueKey('composer-mention-btn')), findsNothing);
         await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('引用文件 / 会话'));
+        await tester.tap(find.byKey(const ValueKey('composer-plus-reference')));
         await tester.pumpAndSettle();
         expect(focusNode.hasFocus, isTrue);
         expect(find.byKey(const ValueKey('plus-deck-open')), findsNothing);

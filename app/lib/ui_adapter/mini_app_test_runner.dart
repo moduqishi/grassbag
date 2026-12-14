@@ -520,6 +520,12 @@ class GbMiniAppTestRunner {
           runtimeErrors.add(engine.lastError!.trim());
         }
 
+        // The first render schedules mounted effects in a microtask. Observe
+        // them and immediate promise continuations before taking the startup
+        // snapshot or the error can be missed/misattributed to runTests().
+        // Do not join effects that wait on timers, input or a long-lived promise.
+        if (tree != null) await Future<void>.delayed(Duration.zero);
+        final startupErrorCount = engine.consoleErrorCount;
         for (final log in engine.consoleEntries) {
           if (log.level == 'error') {
             consoleErrors.add(log.message);
@@ -561,13 +567,15 @@ class GbMiniAppTestRunner {
           }
         }
 
-        if (consoleErrors.isNotEmpty) {
+        if (startupErrorCount > 0) {
           checks.add(GbMiniAppTestCheck(
             id: 'console_errors',
             stage: 'runtime',
-            title: '运行时控制台错误检查',
+            title: '首屏初始化错误检查',
             status: 'fail',
-            detail: '捕获 ${consoleErrors.length} 条 console.error：${consoleErrors.first}',
+            detail: consoleErrors.isEmpty
+                ? '首屏初始化出现 $startupErrorCount 条错误，日志已清空或移出缓冲区。请检查启动代码与 useEffect。'
+                : '首屏初始化出现 $startupErrorCount 条错误：${consoleErrors.first}',
           ));
         }
 

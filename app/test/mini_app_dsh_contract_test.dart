@@ -599,6 +599,31 @@ void main() {
         expect(invalid['proposalId'], isNull);
         expect(ctrl.chatProject, isNull);
         expect(find.text('审阅更改'), findsNothing);
+        final startupFailure = await invoke('build', {
+          'previewOnly': true,
+          'name': '专注小记',
+          'files': {
+            'index.tsx': '''
+import { Storage, Text, useEffect } from "scripting";
+export default function App() {
+  useEffect(() => { Storage.getString("count"); }, []);
+  return <Text>专注小记</Text>;
+}
+''',
+          },
+        });
+        expect(startupFailure['ok'], false);
+        expect(startupFailure['saved'], false);
+        expect(startupFailure['retryable'], true);
+        expect(startupFailure['proposalId'], isNull);
+        expect(startupFailure['testReport']['syntaxErrors'], isEmpty);
+        expect(f.lastProjection(), contains('首屏初始化错误'));
+        expect(f.lastProjection(), contains('useEffect'));
+        expect(f.lastProjection(), contains('Storage.getString'));
+        expect(f.lastProjection(), isNot(contains('TEST_CONSOLE_ERROR')));
+        expect(ctrl.chatProject, isNull);
+        expect(f.apps.customApps, isEmpty);
+        expect(find.text('审阅更改'), findsNothing);
         // Force the meaningful edit below the former 4096-character cutoff.
         final code = ('// 本地专注记录 · 保留当前会话的每日练习，完成一轮后更新计数。\n' * 178) +
             r'''

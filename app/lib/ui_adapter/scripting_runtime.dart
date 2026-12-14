@@ -679,6 +679,13 @@ class ScriptingEngine extends ChangeNotifier {
         _pendingEffects.clear();
         scheduleMicrotask(() {
           if (_disposed) return;
+          void reportError(Object error) {
+            if (_disposed) return;
+            final message =
+                error is _JsThrown ? _formatJsValue(error.value) : error.toString();
+            logConsole('error', ['useEffect error:', message]);
+          }
+
           for (final eff in batch) {
             final prevCleanup = eff.slot.effectCleanups[eff.index];
             if (prevCleanup != null) {
@@ -693,17 +700,17 @@ class ScriptingEngine extends ChangeNotifier {
                 eff.slot.effectCleanups[eff.index] = ret;
               } else if (ret is ScriptingPromise) {
                 ret.future.catchError((Object err) {
-                  logConsole('error', ['useEffect error:', err.toString()]);
+                  reportError(err);
                   return null;
                 });
               } else if (ret is Future) {
                 ret.catchError((Object err) {
-                  logConsole('error', ['useEffect error:', err.toString()]);
+                  reportError(err);
                   return null;
                 });
               }
             } catch (e) {
-              logConsole('error', ['useEffect error:', e.toString()]);
+              reportError(e);
             }
           }
         });

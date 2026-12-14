@@ -721,9 +721,50 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
         expect(find.text('审阅更改'), findsNothing);
         expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
         expect(f.apps.customApps.single.files['index.tsx'], code);
+        var editBase = current['app']['revision'] as int;
+        const manualNote = 'export const note = "保留我的手工修改";';
+        if (!full) {
+          // Studio commits through this same registry lock. Force an edit
+          // between the model's read and its next actual DSH tool call.
+          final local = f.apps.customApps.single;
+          expect(
+            await tester.runAsync(() => f.apps.saveIfCurrent(
+                  local.copyWith(files: {...local.files, 'note.ts': manualNote}),
+                  revision: editBase,
+                )),
+            true,
+          );
+          expect(ctrl.chatProject, isNull);
+          final stale = await invoke('build', {
+            'appId': link['appId'],
+            'baseRevision': editBase,
+            'previewOnly': true,
+            'files': {'index.tsx': code.replaceAll(' / 4 轮', ' / 6 轮')},
+          });
+          expect(stale['saved'], false);
+          expect(stale['retryable'], false);
+          expect(stale['code'], 'revision_conflict');
+          expect(stale.containsKey('proposalId'), false);
+          expect(stale.containsKey('testReport'), false);
+          expect(stale['recovery'], {
+            'tool': 'miniapp_inspect',
+            'args': {'appId': link['appId']},
+          });
+          expect(f.lastProjection(), contains('"code":"revision_conflict"'));
+          expect(f.lastProjection(), contains('miniapp_inspect'));
+          expect(f.lastProjection(), contains('从头读取'));
+          expect(find.text('审阅更改'), findsNothing);
+          final readArgs = Map<String, dynamic>.from(stale['recovery']['args']);
+          final latest = await invoke('inspect', readArgs);
+          expect(latest['app']['id'], link['appId']);
+          expect(latest['app']['revision'], greaterThan(editBase));
+          expect(latest['files']['note.ts'], manualNote);
+          expect(f.apps.customApps.single.files['index.tsx'], code);
+          editBase = latest['app']['revision'] as int;
+        }
         final edit = await invoke('build', {
           'appId': link['appId'],
-          'baseRevision': current['app']['revision'],
+          'baseRevision': editBase,
           'previewOnly': true,
           'files': {'index.tsx': code.replaceAll(' / 4 轮', ' / 6 轮')},
         });
@@ -747,7 +788,7 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
           expect(f.apps.customApps.single.files['index.tsx'], code);
           await tester.pageBack();
           await tick(6);
-          expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
+          expect(f.apps.customApps.single.updatedAtMs, editBase);
           expect(ctrl.state.activeSessionId, sid);
           expect(find.text('试用草稿'), findsNothing);
           await tap('确认保存');
@@ -758,8 +799,9 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
         final edited = await saving;
         expect(edited['saved'], true);
         expect(edited['appId'], saved['appId']);
-        expect(edited['revision'], greaterThan(saved['revision'] as int));
+        expect(edited['revision'], greaterThan(editBase));
         expect(f.apps.customApps, hasLength(1));
+        if (!full) expect(f.apps.customApps.single.files['note.ts'], manualNote);
         expect(find.text('确认保存'), findsNothing);
         final opened =
             await invoke('open', {'appId': edited['appId'], 'mode': 'run'});

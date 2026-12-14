@@ -1136,6 +1136,33 @@ class GbMiniAppTestRunner {
 
   static bool _lowSurrogate(int c) => c >= 0xdc00 && c <= 0xdfff;
 
+  /// The only suggested recovery is a read of the same installed project.
+  /// Do not send a new revision number by itself: swapping it into an old
+  /// proposal would bypass the user's intervening changes.
+  static Map<String, dynamic> _buildRevisionConflict(
+    String id,
+    GbMiniAppPackage? installed,
+  ) {
+    final canInspect = installed != null &&
+        installed.isScripting &&
+        !installed.builtIn &&
+        !installed.importedCopy;
+    return {
+      'ok': false,
+      'saved': false,
+      'retryable': false,
+      'code': 'revision_conflict',
+      'error': canInspect
+          ? '项目版本已变化，旧检查和草稿均不可用。请先用 miniapp_inspect 从头读取同一项目，再评估原需求；不要重发旧源码或只替换 baseRevision。'
+          : '原项目已删除或不再可编辑，未保存。不要重新创建它或替换为其他项目，请先向用户确认。',
+      if (canInspect)
+        'recovery': {
+          'tool': 'miniapp_inspect',
+          'args': {'appId': id},
+        },
+    };
+  }
+
   static Future<Map<String, dynamic>> _handleBuildRpc({
     required Map<String, dynamic> payload,
     GrassBagAppState? appState,
@@ -1183,7 +1210,9 @@ class GbMiniAppTestRunner {
       return reject('请先 miniapp_inspect，使用 app.revision 作为 baseRevision 修改已有项目。');
     }
     if (payload.containsKey('baseRevision') && payload['baseRevision'] != existing?.updatedAtMs) {
-      return reject('项目已变化，请先重新检查并确认修改');
+      return rawId.isEmpty
+          ? reject('baseRevision 必须和已安装项目的 appId 一起提供。')
+          : _buildRevisionConflict(rawId, existing);
     }
     if (rawFiles is! Map ||
         rawFiles.length > 256 ||
@@ -1304,14 +1333,28 @@ class GbMiniAppTestRunner {
 
     final permissions = GbMiniAppPermissionManager.detectPermissions(pkg);
     pkg = pkg.copyWith(permissions: permissions.map((p) => p.id).toList());
+    Map<String, dynamic>? invalidatedPreflight() {
+      // Do not disclose a recovery target or diagnostic to an old context.
+      if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');
+      if (existing == null) return null;
+      final installed = registry.findById(existing.id);
+      return installed?.updatedAtMs == existing.updatedAtMs
+          ? null
+          : _buildRevisionConflict(existing.id, installed);
+    }
+
     // Tests may not opt out of validation, see real user data or write the
     // existing project's sandbox. Nothing has been saved or launched yet.
     final GbMiniAppTestReport report;
     try {
       report = await runFullSuite(pkg).timeout(const Duration(seconds: 12));
     } on TimeoutException {
-      return reject('自测超时，未保存或启用程序');
+      return invalidatedPreflight() ?? reject('自测超时，未保存或启用程序');
     }
+    // An IDE save or delete can finish while the snapshot is being tested.
+    // Neither a fresh approval ticket nor retryable diagnostics are valid for it.
+    final invalidated = invalidatedPreflight();
+    if (invalidated != null) return invalidated;
     final summary = <String, dynamic>{
       'appId': pkg.id,
       'name': pkg.name,
@@ -1331,7 +1374,6 @@ class GbMiniAppTestRunner {
         if (!pkg.files.containsKey(k)) k
     ]..sort();
     final proposal = (previous: existing, candidate: pkg, report: report, changed: changed, deleted: deleted);
-    if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');
     if (reviews != null || payload['previewOnly'] == true) {
       final checkOnly = editScope?.checkOnly == true;
       final direct = !checkOnly && reviews != null && editScope?.accepts(
@@ -1379,10 +1421,18 @@ class GbMiniAppTestRunner {
     };
     Map<String, dynamic> reject(String message) =>
         {'ok': false, 'saved': false, 'retryable': false, 'error': message};
-    if (registry.findById(pkg.id)?.updatedAtMs != existing?.updatedAtMs) {
-      return {...summary, ...reject('项目已变化，请重新检查后再修改。')};
+    Map<String, dynamic>? revisionConflict() {
+      final installed = registry.findById(pkg.id);
+      if (installed?.updatedAtMs == existing?.updatedAtMs) return null;
+      return existing == null
+          ? reject('新项目 ID 已被占用，未保存。请勿覆盖现有项目。')
+          : _buildRevisionConflict(existing.id, installed);
     }
-    if (approveBuild == null || stillCurrent?.call() == false) {
+
+    if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');
+    final conflict = revisionConflict();
+    if (conflict != null) return conflict;
+    if (approveBuild == null) {
       return {...summary, ...reject('没有可接受变更的前台页面，未保存')};
     }
     final approved = direct != null ? direct() :
@@ -1394,7 +1444,11 @@ class GbMiniAppTestRunner {
       final saved =
           await registry.saveIfCurrent(pkg, revision: existing?.updatedAtMs,
               stillCurrent: () => stillCurrent?.call() != false && direct?.call() != false);
-      if (!saved) return {...summary, ...reject('审批期间项目已被修改，保留最新版本，请重新读取。')};
+      if (!saved) {
+        return stillCurrent?.call() == false
+            ? reject('对话已变化，未保存。')
+            : revisionConflict() ?? reject('审批范围已变化，未保存。请勿自动重试。');
+      }
     } catch (_) {
       return {...summary, ...reject('无法保存到设备，原项目已保留。请检查存储空间。')};
     }

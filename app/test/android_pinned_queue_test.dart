@@ -6,6 +6,7 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/main.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -45,6 +46,10 @@ class _Controller extends GrassBagController {
       ],
       queuedMessages: _turnQueue.take(count).toList(),
     );
+  }
+
+  void reorderFixture(List<QueuedMessageItem> items) {
+    state = state.copyWith(queuedMessages: items);
   }
 
   @override
@@ -125,10 +130,10 @@ void main() {
         await tester.pump();
         expect(tester.widget<Text>(selection).data, '第二条待发');
         await tester.drag(gesture, const Offset(0, -27));
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(tester.widget<Text>(selection).data, '第三条待发');
         await tester.drag(gesture, const Offset(0, 27));
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(tester.widget<Text>(selection).data, '第二条待发');
         expect(tester.getRect(gesture), initialGestureRect);
         expect(tester.widget<EditableText>(edit).focusNode.hasFocus, isTrue);
@@ -188,6 +193,122 @@ void main() {
         await tester.pump(const Duration(seconds: 12));
       }
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  for (final reduce in [false, true]) {
+    testWidgets(
+      'Card track follows, snaps back, and never mutates the inbox (reduceMotion: $reduce)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        tester.platformDispatcher.accessibilityFeaturesTestValue =
+            FakeAccessibilityFeatures(disableAnimations: reduce);
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+        final ctrl = _Controller()..setFixture(temporary: true, slot: 'temp:motion');
+        await tester.pumpWidget(ProviderScope(
+          overrides: [appProvider.overrideWith((_) => ctrl)],
+          child: const GrassBagApp(skipLaunchGate: true),
+        ));
+        await tester.pumpAndSettle();
+        final edit = find.byType(EditableText).first;
+        final surface = k('queue-preview-vertical');
+        final active = k('queue-preview-selected');
+        final fading = k('queue-preview-slide-from');
+        final entering = k('queue-preview-slide-to');
+        String? visibleText() => tester.widget<Text>(active).data;
+
+        try {
+          await tester.enterText(edit, '仅内存草稿');
+          tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+          await tester.pumpAndSettle();
+          final before = tester.getRect(surface);
+          final pill = tester.getRect(k('composer-pill'));
+          final interrupted = await tester.startGesture(before.center);
+          await interrupted.moveBy(const Offset(0, -28));
+          await tester.pump();
+          expect(visibleText(), '第一条待发', reason: 'Holding never advances selection');
+          expect(tester.getRect(surface), before);
+          expect(tester.getRect(k('composer-pill')), pill);
+          expect(entering, reduce ? findsNothing : findsOneWidget);
+          if (!reduce) {
+            expect(tester.widget<FractionalTranslation>(fading).translation.dy,
+                inExclusiveRange(-1.0, 0.0));
+            expect(tester.widget<FractionalTranslation>(entering).translation.dy,
+                inExclusiveRange(0.0, 1.0));
+            final oldGlass = find.descendant(of: fading, matching: find.byType(GrassBagGlass));
+            final newGlass = find.descendant(of: entering, matching: find.byType(GrassBagGlass));
+            expect(oldGlass, findsOneWidget);
+            expect(newGlass, findsOneWidget);
+            final oldRect = tester.getRect(oldGlass);
+            final newRect = tester.getRect(newGlass);
+            expect(oldRect.top, lessThan(before.top));
+            expect(newRect.top, greaterThan(before.top));
+            expect(oldRect.bottom, lessThanOrEqualTo(newRect.top),
+                reason: 'No pixel is covered by both moving lens faces');
+            expect(tester.widget<GrassBagGlass>(newGlass).borderRadius, 19);
+            expect(k('queue-open-all').hitTestable(), findsNothing,
+                reason: 'Transient moving cards cannot fire a control');
+          }
+          await interrupted.cancel();
+          await tester.pump();
+          await tester.pumpAndSettle();
+          expect(entering, findsNothing);
+          expect(k('queue-open-all').hitTestable(), findsOneWidget);
+          expect(visibleText(), '第一条待发');
+          expect(ctrl.actions, isEmpty);
+          expect(ctrl.state.queuedMessages.map((q) => q.id), ['a', 'b', 'c']);
+
+          final reversing = await tester.startGesture(before.center);
+          await reversing.moveBy(const Offset(0, -27));
+          await tester.pump();
+          await reversing.moveBy(const Offset(0, 53));
+          await tester.pump();
+          if (!reduce) {
+            expect(tester.widget<FractionalTranslation>(fading).translation.dy,
+                inExclusiveRange(0.0, 1.0));
+          }
+          await reversing.up();
+          await tester.pumpAndSettle();
+          expect(visibleText(), '第三条待发');
+          expect(entering, findsNothing);
+          expect(tester.getRect(surface), before);
+
+          final reordered = await tester.startGesture(before.center);
+          await reordered.moveBy(const Offset(0, -32));
+          await tester.pump();
+          ctrl.reorderFixture([_turnQueue[2], _turnQueue[0], _turnQueue[1]]);
+          await tester.pump();
+          expect(entering, findsNothing);
+          await reordered.up();
+          await tester.pumpAndSettle();
+          expect(visibleText(), '第三条待发', reason: 'The old swipe cannot browse a new order');
+          expect(ctrl.state.queuedMessages.map((q) => q.id), ['c', 'a', 'b']);
+
+          final changed = await tester.startGesture(before.center);
+          await changed.moveBy(const Offset(0, -37));
+          await tester.pump();
+          // An authoritative host update while the finger is down resets the
+          // visual deck. Releasing that old gesture must not select new rows.
+          ctrl.setFixture(temporary: true, count: 1, slot: 'temp:motion');
+          await tester.pump();
+          expect(surface, findsNothing);
+          expect(entering, findsNothing);
+          expect(visibleText(), '第一条待发');
+          await changed.up();
+          await tester.pumpAndSettle();
+          expect(visibleText(), '第一条待发');
+          expect(ctrl.actions, isEmpty);
+          expect(ctrl.state.queuedMessages.map((q) => q.id), ['a']);
+          expect(tester.widget<EditableText>(edit).controller.text, '仅内存草稿');
+          expect(tester.widget<EditableText>(edit).focusNode.hasFocus, isTrue);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 12));
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   }
 
   testWidgets('Compact details at 320dp with large fonts and a soft keyboard, no phantom next action', (tester) async {

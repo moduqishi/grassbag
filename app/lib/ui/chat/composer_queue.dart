@@ -37,13 +37,29 @@ class ComposerQueueDeck extends ConsumerStatefulWidget {
   ConsumerState<ComposerQueueDeck> createState() => _ComposerQueueDeckState();
 }
 
-class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
+class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck>
+    with SingleTickerProviderStateMixin {
   bool _paused = false;
   bool _opening = false;
   Timer? _wait;
   (ChatQueueScope, String)? _previewSelection;
+  AnimationController? _deckController;
+  AnimationController get _deckProgress =>
+      _deckController ??= AnimationController(vsync: this);
+  _QueuePreviewMove? _previewMove;
   ChatQueueScope? _dragScope;
+  List<String> _dragOrder = const [];
   double _dragDistance = 0;
+
+  bool get _reduceMotion =>
+      MediaQuery.disableAnimationsOf(context) ||
+      MediaQuery.accessibleNavigationOf(context);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_previewMove != null && _reduceMotion) _discardPreviewMove();
+  }
 
   @override
   void initState() {
@@ -54,6 +70,12 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
   @override
   void didUpdateWidget(covariant ComposerQueueDeck oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final gestureScope = _dragScope ?? _previewMove?.scope;
+    if (gestureScope != null &&
+        !_matchesPreviewOrder(gestureScope, _dragOrder)) {
+      _dragScope = null;
+      _discardPreviewMove();
+    }
     if (widget.isStreaming == oldWidget.isStreaming &&
         widget.queuedMessages.isEmpty == oldWidget.queuedMessages.isEmpty) {
       return;
@@ -71,6 +93,7 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
   @override
   void dispose() {
     _wait?.cancel();
+    _deckController?.dispose();
     super.dispose();
   }
 
@@ -240,8 +263,109 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
     if (current.length < 2) return;
     final i = (_index(current, scope) + delta) % current.length;
     // This is presentation state only, never a queue mutation or an RPC.
-    setState(() => _previewSelection = (scope, current[i].id));
+    setState(() {
+      _discardPreviewMove();
+      _dragScope = null;
+      _previewSelection = (scope, current[i].id);
+    });
     unawaited(HapticFeedback.selectionClick());
+  }
+
+  List<String> _previewKeys(List<QueuedMessageItem> items) =>
+      _previewOrder(items).map((item) => item.id).toList(growable: false);
+
+  bool _matchesPreviewOrder(ChatQueueScope scope, List<String> order) {
+    final live = ref.read(appProvider);
+    return live.queueScope == scope &&
+        listEquals(order, _previewKeys(live.queuedMessages));
+  }
+
+  void _discardPreviewMove() {
+    _deckController?.stop();
+    _previewMove = null;
+  }
+
+  void _beginPreviewDrag(ChatQueueScope scope, List<QueuedMessageItem> ordered) {
+    if (_previewMove != null) setState(_discardPreviewMove);
+    _dragScope = scope;
+    _dragOrder = ordered.map((item) => item.id).toList(growable: false);
+    _dragDistance = 0;
+  }
+
+  void _updatePreviewDrag(DragUpdateDetails event) {
+    final scope = _dragScope;
+    if (scope == null || !_matchesPreviewOrder(scope, _dragOrder)) return;
+    _dragDistance += event.primaryDelta ?? 0;
+    if (_reduceMotion) return;
+    final current = _previewOrder(ref.read(appProvider).queuedMessages);
+    if (current.length < 2) return;
+    final fromIndex = _index(current, scope);
+    final direction = _dragDistance <= 0 ? 1 : -1;
+    final move = _previewMove;
+    if (move == null || move.direction != direction) {
+      final toIndex = (fromIndex + direction) % current.length;
+      setState(() {
+        _previewMove = _QueuePreviewMove(
+          scope: scope,
+          order: _dragOrder,
+          from: current[fromIndex].id,
+          to: current[toIndex].id,
+          direction: direction,
+        );
+      });
+    }
+    // Track how far the finger pulled the next card in, without jumping to the
+    // next page while the finger is still held down.
+    _deckProgress.value = (_dragDistance.abs() / 51).clamp(0.0, 0.94);
+  }
+
+  void _endPreviewDrag([DragEndDetails? event]) {
+    final scope = _dragScope;
+    _dragScope = null;
+    if (scope == null) return;
+    if (!_matchesPreviewOrder(scope, _dragOrder)) {
+      if (_previewMove != null) setState(_discardPreviewMove);
+      return;
+    }
+    final distance = _dragDistance;
+    final velocity = event?.primaryVelocity ?? 0;
+    final flick = distance.abs() >= 8 &&
+        velocity.abs() >= 440 &&
+        velocity.sign == distance.sign;
+    final accepted = event != null && (distance.abs() >= 14 || flick);
+    if (accepted) {
+      final current = _previewOrder(ref.read(appProvider).queuedMessages);
+      if (current.length > 1) {
+        final i = (_index(current, scope) + (distance < 0 ? 1 : -1)) %
+            current.length;
+        setState(() => _previewSelection = (scope, current[i].id));
+        unawaited(HapticFeedback.selectionClick());
+      }
+    }
+    if (_previewMove != null) unawaited(_settlePreviewMove(accepted));
+  }
+
+  Future<void> _settlePreviewMove(bool accepted) async {
+    final move = _previewMove;
+    if (move == null) return;
+    if (!_reduceMotion) {
+      final goal = accepted ? 1.0 : 0.0;
+      final remaining = (_deckProgress.value - goal).abs();
+      try {
+        await _deckProgress
+            .animateTo(
+              goal,
+              duration: Duration(milliseconds: (100 + 72 * remaining).round()),
+              curve: Curves.easeOutCubic,
+            )
+            .orCancel;
+      } on TickerCanceled {
+        return;
+      }
+    }
+    if (mounted && identical(move, _previewMove)) {
+      setState(_discardPreviewMove);
+    }
   }
 
   Widget _androidPreview(
@@ -262,72 +386,62 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
     final index = _index(ordered, scope);
     final selected = ordered.isEmpty ? null : ordered[index];
     final count = ordered.length;
-    final syncing = selected?.syncPending == true ||
-        (_paused && items.any((q) => q.syncPending));
-    final label = switch (selected) {
-      null => '已移出队列',
-      _ when !online => '等待重新连接',
-      _ when syncing => '正在同步',
-      _ when stopping => '正在停止',
-      _ when _paused => '已暂停 · 发新消息继续',
-      _ when selected.mode == 'steer' => '插话 · 本轮',
-      _ => '待发送 · 本轮后',
-    };
-    final text = (selected ?? removed!).cleanDisplayText;
-    final color = !online || _paused ? t.warn : t.text2;
-    final hasSelection = selected != null;
     final canBrowse = count > 1;
-    final indicator = canBrowse ? '${index + 1} / $count' : null;
-    final preview = Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(0, 7, 4, 7),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Flexible(
-                child: Text(label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: color, fontSize: 11.5, height: 1.25, fontWeight: FontWeight.w600)),
-              ),
-              if (indicator != null) ...[
-                const SizedBox(width: 7),
-                Text(indicator,
-                    textDirection: TextDirection.ltr,
-                    style: TextStyle(color: t.text3, fontSize: 11.5, height: 1.25,
-                        fontFeatures: const [FontFeature.tabularFigures()])),
-              ]
-            ],
-          ),
-          const SizedBox(height: 2),
-          Text(text,
-              key: const ValueKey('queue-preview-selected'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: t.text, fontSize: 14, height: 1.30)),
-        ],
-      ),
-    );
-    final body = hasSelection
-        ? _QueueButton(
-            key: const ValueKey('queue-collapse-toggle'),
-            label: '查看消息队列，$label${count > 1 ? '，第 ${index + 1} 条，共 $count 条' : ''}，$text',
-            customActions: canBrowse
-                ? {
-                    const CustomSemanticsAction(label: '查看上一条待发消息'): () => _browse(scope, -1),
-                    const CustomSemanticsAction(label: '查看下一条待发消息'): () => _browse(scope, 1),
-                  }
-                : null,
-            onTap: () => _open(scope),
-            child: preview,
-          )
-        : preview;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 4, 7),
-      child: GrassBagGlass(
-        key: const ValueKey('composer-queue-deck'),
+    final statusColor = !online || _paused ? t.warn : t.text2;
+    String caption(QueuedMessageItem? row) {
+      final syncing = row?.syncPending == true ||
+          (_paused && items.any((q) => q.syncPending));
+      return switch (row) {
+        null => '已移出队列',
+        _ when !online => '等待重新连接',
+        _ when syncing => '正在同步',
+        _ when stopping => '正在停止',
+        _ when _paused => '已暂停 · 发新消息继续',
+        _ when row.mode == 'steer' => '插话 · 本轮',
+        _ => '待发送 · 本轮后',
+      };
+    }
+
+    Widget card(QueuedMessageItem? row, int slot) {
+      final label = caption(row);
+      final text = (row ?? removed!).cleanDisplayText;
+      final preview = Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(0, 7, 4, 7),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Flexible(
+                  child: Text(label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: statusColor, fontSize: 11.5, height: 1.25,
+                          fontWeight: FontWeight.w600)),
+                ),
+                if (canBrowse) ...[
+                  const SizedBox(width: 7),
+                  Text('${slot + 1} / $count',
+                      textDirection: TextDirection.ltr,
+                      style: TextStyle(
+                          color: t.text3, fontSize: 11.5, height: 1.25,
+                          fontFeatures: const [FontFeature.tabularFigures()])),
+                ]
+              ],
+            ),
+            const SizedBox(height: 2),
+            Text(text,
+                key: identical(row, selected)
+                    ? const ValueKey('queue-preview-selected') : null,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: t.text, fontSize: 14, height: 1.30)),
+          ],
+        ),
+      );
+      return GrassBagGlass(
         tier: widget.tier,
         borderRadius: 19,
         useCardQuality: false,
@@ -340,37 +454,28 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
                 label: '查看下一条待发消息，不发送',
                 tooltip: '切换预览 · 仅查看',
                 onTap: () => _browse(scope, 1),
-                child: _QueueTickRail(count: count, index: index, color: t.primary, muted: t.sep),
+                child: _QueueTickRail(count: count, index: slot, color: t.primary, muted: t.sep),
               )
             else
               SizedBox(
                 width: 42,
-                child: Icon(removed != null && !hasSelection ? CupertinoIcons.checkmark
+                child: Icon(removed != null && row == null ? CupertinoIcons.checkmark
                     : CupertinoIcons.clock, color: t.text3, size: 17),
               ),
             Expanded(
-              child: !canBrowse
-                  ? body
-                  : GestureDetector(
-                      key: const ValueKey('queue-preview-vertical'),
-                      behavior: HitTestBehavior.opaque,
-                      // Keep track of the actual drag from down, including the
-                      // framework touch slop; a short deliberate flick is enough.
-                      dragStartBehavior: DragStartBehavior.down,
-                      excludeFromSemantics: true,
-                      onVerticalDragStart: (_) {
-                        _dragScope = scope;
-                        _dragDistance = 0;
-                      },
-                      onVerticalDragUpdate: (event) => _dragDistance += event.primaryDelta ?? 0,
-                      onVerticalDragCancel: () => _dragScope = null,
-                      onVerticalDragEnd: (_) {
-                        final startScope = _dragScope;
-                        _dragScope = null;
-                        if (startScope == null || _dragDistance.abs() < 14) return;
-                        _browse(startScope, _dragDistance < 0 ? 1 : -1);
-                      },
-                      child: body,
+              child: row == null
+                  ? preview
+                  : _QueueButton(
+                      key: const ValueKey('queue-collapse-toggle'),
+                      label: '查看消息队列，$label${canBrowse ? '，第 ${slot + 1} 条，共 $count 条' : ''}，$text',
+                      customActions: canBrowse
+                          ? {
+                              const CustomSemanticsAction(label: '查看上一条待发消息'): () => _browse(scope, -1),
+                              const CustomSemanticsAction(label: '查看下一条待发消息'): () => _browse(scope, 1),
+                            }
+                          : null,
+                      onTap: () => _open(scope),
+                      child: preview,
                     ),
             ),
             if (removed != null)
@@ -385,8 +490,8 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
                 },
                 child: Icon(CupertinoIcons.arrow_counterclockwise, color: t.text2, size: 18),
               )
-            else if (online && !stopping && count == 1 && selected != null &&
-                !selected.syncPending && !selected.hasRemoteOnlyAttachments)
+            else if (online && !stopping && count == 1 && row != null &&
+                !row.syncPending && !row.hasRemoteOnlyAttachments)
               _QueueButton(
                 key: const ValueKey('queue-recall-next'),
                 label: '撤回到输入框，不会发送',
@@ -394,15 +499,15 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
                 onTap: () {
                   final live = ref.read(appProvider);
                   if (live.queueScope != scope || !live.isDshConnected || live.isStopping ||
-                      live.queuedMessages.length != 1 || live.queuedMessages.first != selected) {
+                      live.queuedMessages.length != 1 || live.queuedMessages.first != row) {
                     return;
                   }
                   widget.onBeforeRecall();
-                  unawaited(ctrl.recallQueuedMessage(selected.id));
+                  unawaited(ctrl.recallQueuedMessage(row.id));
                 },
                 child: Icon(CupertinoIcons.arrow_uturn_left, color: t.text2, size: 18),
               ),
-            if (hasSelection)
+            if (row != null)
               _QueueButton(
                 key: const ValueKey('queue-open-all'),
                 label: '展开全部待发消息',
@@ -412,10 +517,94 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
               ),
           ],
         ),
+      );
+    }
+
+    final move = _previewMove;
+    Widget surface = card(selected, index);
+    if (move != null && move.scope == scope && !_reduceMotion &&
+        listEquals(move.order, ordered.map((item) => item.id).toList(growable: false))) {
+      final oldIndex = move.order.indexOf(move.from);
+      final newIndex = move.order.indexOf(move.to);
+      final previous = card(ordered[oldIndex], oldIndex);
+      final next = card(ordered[newIndex], newIndex);
+      // The deck slot holds its height. Both positions carry the real glass
+      // silhouette, rim, contents and buttons as one card. Their faces never
+      // overlap, so neither lenses the other or dims a stationary underlay.
+      surface = ExcludeSemantics(
+        child: IgnorePointer(
+          child: ClipRect(
+            child: AnimatedBuilder(
+              animation: _deckProgress,
+              builder: (context, child) {
+                final f = _deckProgress.value;
+                final gap = 0.10 * f * (1 - f) * 4;
+                return Stack(
+                  fit: StackFit.passthrough,
+                  children: [
+                    if (f > 0.001)
+                      FractionalTranslation(
+                        key: const ValueKey('queue-preview-slide-to'),
+                        translation: Offset(0, move.direction * (1 - f + gap)),
+                        child: Transform.scale(scale: 1 - 0.035 * (1 - f), child: next),
+                      ),
+                    if (f < 0.999)
+                      FractionalTranslation(
+                        key: const ValueKey('queue-preview-slide-from'),
+                        translation: Offset(0, -move.direction * f),
+                        child: Transform.scale(scale: 1 - 0.020 * f, child: previous),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Keep this recognizer stable while the painted cards swap. Taps on the
+    // rail, expand and recall still land on the unchanged controls at rest.
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 7),
+      child: KeyedSubtree(
+        key: const ValueKey('composer-queue-deck'),
+        child: canBrowse
+            ? Listener(
+                onPointerCancel: (_) => _endPreviewDrag(),
+                child: GestureDetector(
+                  key: const ValueKey('queue-preview-vertical'),
+                  behavior: HitTestBehavior.opaque,
+                  dragStartBehavior: DragStartBehavior.down,
+                  excludeFromSemantics: true,
+                  onVerticalDragStart: (_) => _beginPreviewDrag(scope, ordered),
+                  onVerticalDragUpdate: _updatePreviewDrag,
+                  onVerticalDragCancel: _endPreviewDrag,
+                  onVerticalDragEnd: _endPreviewDrag,
+                  child: surface,
+                ),
+              )
+            : surface,
       ),
     );
   }
 
+}
+
+class _QueuePreviewMove {
+  const _QueuePreviewMove({
+    required this.scope,
+    required this.order,
+    required this.from,
+    required this.to,
+    required this.direction,
+  });
+
+  final ChatQueueScope scope;
+  final List<String> order;
+  final String from;
+  final String to;
+  final int direction;
 }
 
 /// The visible indicator borrows the pinned-message rail hierarchy, not another card.

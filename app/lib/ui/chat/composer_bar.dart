@@ -13,6 +13,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../state/approval_policy.dart';
+import '../../state/draft_save_status.dart';
 import '../common/approval_actions.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
@@ -2124,6 +2125,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   void _removePickedReference(String path) {
     if (_lastQueueEditorText != null) _queueEditRevision++;
     final idx = _pickedReferences.indexWhere((r) => r['path'] == path);
+    if (idx >= 0) _invalidateSubmittedDraft();
     final wasDetached = idx >= 0 && _isDetachedReference(_pickedReferences[idx]);
     setState(() {
       _pickedReferences.removeWhere((r) => r['path'] == path);
@@ -2521,7 +2523,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _releaseRestoredQueue();
     _sendTapGuard?.cancel();
     _refDebounceTimer?.cancel();
-    _draftSyncTimer?.cancel();
+    _finishDraftSync();
     _clearedUndoTimer?.cancel();
     _unbindTokenControllerCallbacks(widget.controller);
     widget.controller.removeListener(_onTextChanged);
@@ -4085,28 +4087,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   bool _hasUnsyncedDraftEdit = false;
   bool _draftScopeWasTemporary = false;
 
-  void _flushPendingDraftToOutgoingScope(String? outgoingHostId, String? outgoingSessionId) {
+  DraftWrite? _debouncedDraft;
+
+  bool _finishDraftSync() {
     _draftSyncTimer?.cancel();
     _draftSyncTimer = null;
-    if (!_hasUnsyncedDraftEdit || outgoingHostId == null || outgoingHostId.isEmpty) return;
     _hasUnsyncedDraftEdit = false;
-    // During exit the controller has already purged this ID. Do not reclassify
-    // a final, still-debounced private edit as an ordinary persisted draft.
-    if (_draftScopeWasTemporary) return;
-    // Never overwrite the outgoing session's saved draft with an edited turn's text!
-    final editCtx = widget.editingContextNotifier?.value;
-    final draftText = editCtx != null ? editCtx.stashedDraft : _serializedDraftText();
-    ref.read(appProvider.notifier).setComposerDraftForScope(
-          outgoingHostId,
-          outgoingSessionId,
-          draftText,
-        );
+    final writer = _debouncedDraft;
+    _debouncedDraft = null;
+    return writer == null || writer.finish();
+  }
+
+  void _flushPendingDraftToOutgoingScope() {
+    // A confirmed deletion or a replacement host revokes the writer before
+    // this listener fires. A private edit never gets an ordinary writer.
+    final writer = _debouncedDraft;
+    if (_hasUnsyncedDraftEdit && !_draftScopeWasTemporary && writer != null && writer.current) {
+      final edit = widget.editingContextNotifier?.value;
+      ref.read(appProvider.notifier).finishOrdinaryDraft(writer, edit?.stashedDraft ?? _serializedDraftText());
+    }
+    _finishDraftSync();
   }
 
   void _setControllerDraftSafely(String draft) {
-    _draftSyncTimer?.cancel();
-    _draftSyncTimer = null;
-    _hasUnsyncedDraftEdit = false;
+    _finishDraftSync();
     if (_serializedDraftText() == draft && widget.controller.text.isEmpty == draft.isEmpty) {
       return;
     }
@@ -4137,9 +4141,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _flushDraftSync() {
-    _draftSyncTimer?.cancel();
-    _draftSyncTimer = null;
-    _hasUnsyncedDraftEdit = false;
+    if (!_finishDraftSync()) return;
     if (!mounted || widget.editingContextNotifier?.value != null) return;
     final serialized = _serializedDraftText();
     final ctrl = ref.read(appProvider.notifier);
@@ -4153,7 +4155,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   void _onTextChanged() {
     if (_suppressDraftSync) return;
     final val = widget.controller.value;
-    if (_lastQueueEditorText != null && val.text != _lastQueueEditorText) {
+    final selectionOnly = _lastQueueEditorText != null && val.text == _lastQueueEditorText;
+    if (_lastQueueEditorText != null && !selectionOnly) {
       _queueEditRevision++;
       _lastQueueEditorText = val.text;
     }
@@ -4219,8 +4222,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     // Debounce draft persistence sync (400ms) so fast typing never clones host draft maps
     // or churns persistence timers on every single keystroke. Skip while editing an earlier
     // turn so the user's stashed unsent draft is NEVER overwritten by the edited message!
-    _draftSyncTimer?.cancel();
-    if (widget.editingContextNotifier?.value == null) {
+    // Cursor and focus changes in a pending send aren't new draft edits.
+    if (!selectionOnly && widget.editingContextNotifier?.value == null) {
+      _draftSyncTimer?.cancel();
       final snap = ref.read(appProvider);
       final draftHostId = snap.activeHostId;
       final draftSessionId = snap.activeSessionId;
@@ -4230,6 +4234,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       _draftScopeSessionId = draftSessionId;
       final ctrl = ref.read(appProvider.notifier);
       final scope = ctrl.activeDraftScope;
+      if (scope != _debouncedDraft?.scope || _debouncedDraft?.current == false) {
+        _debouncedDraft?.finish();
+        _debouncedDraft = scope == null ? null : ctrl.draftSaves.claim(scope);
+      }
       if (scope != null && ctrl.draftSaves.failed(scope)) {
         // While a failed save is visible, a retry can complete even before
         // the typing debounce. Advance the revision in memory now so a stale
@@ -4243,12 +4251,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           if (cur.activeHostId != draftHostId || cur.sessionRenderGen != draftRenderGen) {
             return;
           }
-          _hasUnsyncedDraftEdit = false;
-          final ctrl = ref.read(appProvider.notifier);
-          final latest = _serializedDraftText();
-          if (ctrl.getComposerDraftForActiveHost() != latest) {
-            ctrl.setComposerDraftForActiveHost(latest);
-          }
+          _flushDraftSync();
         });
       }
     }
@@ -4717,6 +4720,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       ];
       if (edit != null) _activeQuote = _stashedQuote;
     }
+    _invalidateSubmittedDraft();
     if (_plusOpen) _setPlusOpen(false);
     if (cmd.exitEditMode && widget.editingContextNotifier?.value != null) {
       _hadEditingContext = false;
@@ -4725,9 +4729,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       widget.editingContextNotifier!.value = null;
     }
     if (draft != null) {
-      _draftSyncTimer?.cancel();
-      _draftSyncTimer = null;
-      _hasUnsyncedDraftEdit = false;
+      _finishDraftSync();
       _suppressDraftSync = true;
       try {
         _setControllerTextHydrated(draft, knownReferences: references);
@@ -4907,7 +4909,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (widget.focusNode.hasFocus) {
       if (_plusOpen) _setPlusOpen(false);
     } else {
-      _flushDraftSync();
+      // Losing focus during a POST must not save the visually cleared
+      // editor over its still-unconfirmed draft.
+      if (!_submitting || _hasUnsyncedDraftEdit) _flushDraftSync();
       // Popover hygiene: dismiss open mention popover cleanly on composer blur.
       if (_mentionTrigger != null) {
         _refDebounceTimer?.cancel();
@@ -4931,6 +4935,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   int _queueEditRevision = 0;
   QueueReceipt? _restoredQueueReceipt;
   String? _lastQueueEditorText;
+
+  void _invalidateSubmittedDraft() {
+    if (_lastQueueEditorText == null || _debouncedDraft != null) return;
+    final ctrl = ref.read(appProvider.notifier);
+    final scope = ctrl.activeDraftScope;
+    // An attachment list can also change because navigation has just
+    // restored another host's list, before the composer listener runs.
+    final snap = ref.read(appProvider);
+    if (scope != null && snap.activeHostId == _draftScopeHostId &&
+        snap.activeSessionId == _draftScopeSessionId) {
+      ctrl.draftSaves.supersede(scope);
+    }
+  }
 
   void _releaseRestoredQueue() {
     _restoredQueueReceipt?.detach();
@@ -4976,6 +4993,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   void _resetTransientComposerUi() {
     _releaseRestoredQueue();
+    final ctrl = ref.read(appProvider.notifier);
+    final scope = ctrl.activeDraftScope;
+    if (scope != null && ctrl.draftSaves.hasWriter(scope)) {
+      _lastQueueEditorText = widget.controller.text;
+    }
     _sendTapGuard?.cancel();
     _refDebounceTimer?.cancel();
     _refReqSeq++;
@@ -5245,9 +5267,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (editCtx == null) {
       ctrl.setComposerDraftForScope(startHostId, startSessionId, rawText);
     }
-    _draftSyncTimer?.cancel();
-    _draftSyncTimer = null;
-    _hasUnsyncedDraftEdit = false;
+    _finishDraftSync();
     _suppressDraftSync = true;
     widget.controller.clear();
     _suppressDraftSync = false;
@@ -5316,23 +5336,34 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final submittedRevision = _queueEditRevision;
     final submittingQueue = !shouldBranchEdit && appSnapshot.isStreaming &&
         (mode == 'queue' || mode == 'steer' || mode == 'auto');
-    if (submittingQueue) _lastQueueEditorText = widget.controller.text;
+    // The visible editor and the stored pre-send draft now temporarily
+    // diverge for both a normal send and a queued one.
+    if (submittingQueue || editCtx == null) _lastQueueEditorText = widget.controller.text;
     final inboxGen = submittingQueue ? ctrl.inboxGeneration(startHostId, startSessionId) : 0;
+    final source = editCtx == null && !startedInTempChat ? ctrl.activeDraftScope : null;
+    final owner = source == null ? null : ctrl.draftSaves.claim(source);
     QueueReceipt? unconfirmed;
-    final delivered = await ref.read(appProvider.notifier).sendPrompt(
-          promptToSend,
-          onUnconfirmedQueue: (receipt) => unconfirmed = receipt,
-          mode: shouldBranchEdit ? 'auto' : mode,
-          references: activeRefs.isEmpty ? null : activeRefs,
-          explicitAttachments: savedAttachments.isEmpty ? null : savedAttachments,
-          rawSerializedText: rawText,
-          quoteText: savedQuote?.text,
-          quoteSourceLabel: savedQuote?.sourceLabel,
-          quoteTurnId: savedQuote?.turnId,
-        );
+    late final bool delivered;
+    try {
+      delivered = await ctrl.sendPrompt(
+        promptToSend,
+        onUnconfirmedQueue: (receipt) => unconfirmed = receipt,
+        mode: shouldBranchEdit ? 'auto' : mode,
+        references: activeRefs.isEmpty ? null : activeRefs,
+        explicitAttachments: savedAttachments.isEmpty ? null : savedAttachments,
+        rawSerializedText: rawText,
+        quoteText: savedQuote?.text,
+        quoteSourceLabel: savedQuote?.sourceLabel,
+        quoteTurnId: savedQuote?.turnId,
+      );
+    } catch (_) {
+      owner?.finish();
+      rethrow;
+    }
     final pending = unconfirmed;
     final sent = delivered || pending?.accepted == true;
     if (!mounted) {
+      owner?.finish();
       pending?.detach();
       return;
     }
@@ -5343,8 +5374,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final changedHost = submittingQueue && appSnapshot.hosts.any((h) => h.id == startHostId) &&
         !curState.hosts.any((h) => h.id == startHostId && h.address == appSnapshot.activeHost.address);
     if (retired || changedHost) {
+      owner?.finish();
       pending?.detach();
-      setState(() => _submitting = false);
+      if (curState.activeHostId == startHostId && curState.sessionRenderGen == expectedRenderGen) {
+        setState(() => _submitting = false);
+      }
       return;
     }
     // `sessionRenderGen` stays invariant across Empty Chat -> `pending-session-*` -> real UUID promotion,
@@ -5359,13 +5393,28 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         // into normal chat drafts on disk!
         return;
       }
-      if (sent) {
-        // Confirmed by server: clear only if the persisted draft still holds our exact sent prompt.
-        if (editCtx == null &&
-            ctrl.getComposerDraftForScope(startHostId, startSessionId) == rawText) {
-          ctrl.setComposerDraftForScope(startHostId, startSessionId, '');
+      if (owner != null) {
+        // The pre-send draft is already saved. Only this exact owner may
+        // clear it; refusal never needs to prepend to a newer draft.
+        final owned = sent ? ctrl.finishOrdinaryDraft(owner, '') : owner.finish();
+        if (owned && ctrl.activeDraftScope == source) {
+          // The user may have reopened this session during the POST.
+          _lastQueueEditorText = null;
+          if (sent && widget.editingContextNotifier?.value == null && _serializedDraftText() == rawText) {
+            _setControllerDraftSafely('');
+          }
         }
-      } else if (rawText.isNotEmpty) {
+        if (!sent && rawText.isNotEmpty) {
+          ctrl.showToast(
+            pending != null ? '接收状态未确认，请先核对原对话和队列'
+                : owned ? '原消息未发送，已保留在原会话草稿中' : '原消息未发送，新草稿未改动',
+            tone: ToastTone.info,
+          );
+        }
+        return;
+      }
+      if (!sent && editCtx != null && rawText.isNotEmpty) {
+        // Editing a prior turn does not use the ordinary pre-send stash.
         final prevDraft = ctrl.getComposerDraftForScope(startHostId, startSessionId);
         if (prevDraft != rawText && !prevDraft.startsWith(rawText)) {
           final saved = prevDraft.trim().isEmpty ? rawText : '$rawText\n\n$prevDraft';
@@ -5378,6 +5427,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
       return;
     }
+    owner?.finish();
     final ownsRollback = editCtx == null && widget.controller.text.isEmpty &&
         submittedRevision == _queueEditRevision &&
         listEquals(appSnapshot.pendingAttachments, curState.pendingAttachments);
@@ -5472,11 +5522,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   @override
   Widget build(BuildContext context) {
     ref.listen<List<ComposerAttachment>>(appProvider.select((s) => s.pendingAttachments), (prev, next) {
-      if (_restoredQueueReceipt != null && !listEquals(prev, next)) _queueEditRevision++;
+      if (listEquals(prev, next)) return;
+      if (_restoredQueueReceipt != null) _queueEditRevision++;
+      if (next.isNotEmpty) _invalidateSubmittedDraft();
     });
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
       if (prev != null && prev != next) {
-        _flushPendingDraftToOutgoingScope(_draftScopeHostId ?? prev, _draftScopeSessionId);
+        _flushPendingDraftToOutgoingScope();
         _draftScopeHostId = next;
         _draftScopeSessionId = ref.read(appProvider).activeSessionId;
         _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
@@ -5505,18 +5557,27 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         _lastSeenRenderGen = curSnap.sessionRenderGen;
         if (!isNewChatPromotion) {
           final curHostId = curSnap.activeHostId;
-          _flushPendingDraftToOutgoingScope(_draftScopeHostId ?? curHostId, prev);
+          _flushPendingDraftToOutgoingScope();
           _draftScopeHostId = curHostId;
           _draftScopeSessionId = next;
           _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
           _resetTransientComposerUi();
         } else {
           _draftScopeSessionId = next;
+          if (_hasUnsyncedDraftEdit && !_draftScopeWasTemporary) {
+            _debouncedDraft?.finish();
+            final ctrl = ref.read(appProvider.notifier);
+            final scope = ctrl.activeDraftScope;
+            _debouncedDraft = scope == null ? null : ctrl.draftSaves.claim(scope);
+          }
         }
       }
     });
     ref.listen<int>(appProvider.select((s) => s.newChatSignal), (prev, next) {
       if (prev != null && prev != next && !_forkingForEditSend) {
+        // New chat -> private chat can leave both host and session IDs
+        // unchanged. Finish any old edit before hydrating the new buffer.
+        _flushPendingDraftToOutgoingScope();
         _lastSeenRenderGen = ref.read(appProvider).sessionRenderGen;
         _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
         _resetTransientComposerUi();

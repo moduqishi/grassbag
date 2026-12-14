@@ -285,6 +285,45 @@ void main() {
   });
 
   testWidgets(
+      'draft owner: a fresh ordinary draft and a private one never share the null session key',
+      (tester) async {
+    final ctrl = await shell(tester);
+    ctrl.startNewChat();
+    await settle(tester);
+    final host = ctrl.state.activeHostId;
+    final field = find.byType(EditableText).first;
+    await tester.enterText(field, '普通新建草稿');
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    ctrl.startTemporaryChat(announce: false);
+    await settle(tester);
+    expect(ctrl.activeDraftScope, isNull);
+    expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+    expect(await backend.draft(host, '__new__'), '普通新建草稿');
+    // Even a completely empty private visit saves the ordinary host's
+    // context on exit. Measure that control, not a guessed write count.
+    final emptyStart = backend.writes;
+    ctrl.exitTemporaryChat(silent: true);
+    await settle(tester);
+    final emptyExitWrites = backend.writes - emptyStart;
+    expect(emptyExitWrites, 1);
+    ctrl.startTemporaryChat(announce: false);
+    await settle(tester);
+    final before = backend.writes;
+    await tester.enterText(field, 'temporary-only-marker');
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(backend.writes, before);
+    ctrl.exitTemporaryChat(silent: true);
+    await settle(tester);
+    expect(tester.widget<EditableText>(field).controller.text, '普通新建草稿');
+    expect(ctrl.getComposerDraftForActiveHost(), '普通新建草稿');
+    expect(await backend.draft(host, '__new__'), '普通新建草稿');
+    expect(backend.containedTemporary, isFalse);
+    expect(backend.writes, before + emptyExitWrites);
+    await close(tester);
+  });
+
+  testWidgets(
       'ordinary draft: failed startup read cannot wipe other hosts or resurrect a cleared draft',
       (tester) async {
     await backend.setValue(

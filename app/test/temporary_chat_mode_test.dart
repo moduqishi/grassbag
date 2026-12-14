@@ -101,6 +101,7 @@ class _MockEphemeralHost {
   bool refuseAck = false;
   Completer<void>? holdFirstCreate;
   Completer<void>? holdMessageResponse;
+  int messageReplies = 0;
   String currentBootId = 'boot-ephem-test';
   WebSocket? activeWs;
   int _ephemCounter = 0;
@@ -114,6 +115,7 @@ class _MockEphemeralHost {
         req.response.headers.contentType = ContentType.json;
         req.response.write(jsonEncode(data));
         await req.response.close();
+        if (req.method == 'POST' && path.endsWith('/messages')) messageReplies++;
       }
 
       if (path == '/gbridge/v1/stream' && WebSocketTransformer.isUpgradeRequest(req)) {
@@ -3040,6 +3042,249 @@ void main() {
       await finishQueueHydration(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  Future<GrassBagController> draftShell(WidgetTester tester, _MockEphemeralHost host, {
+    bool streaming = false,
+    bool fresh = false,
+  }) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final container = ProviderContainer();
+    final ctrl = (await tester.runAsync(() => connectOrdinary(host, provided: container)))!;
+    if (fresh) ctrl.startNewChat();
+    if (streaming) ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container, child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    await pumpInbox(tester);
+    return ctrl;
+  }
+
+  Future<void> closeDraftShell(WidgetTester tester, GrassBagController ctrl) async {
+    await finishQueueHydration(tester, ctrl);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 15));
+  }
+
+  for (final scenario in [
+    'untouched', 'retyped', 'debounced', 'background', 'refused', 'lost', 'refused-edit',
+    'back', 'back-edit', 'back-refused', 'lost-edit', 'blur-refused',
+    'idle', 'idle-debounced', 'idle-refused-edit', 'back-ref', 'back-attachment',
+  ]) {
+    testWidgets('draft owner: receipt after leaving the editor ($scenario)', (tester) async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '合成会话'
+        ..acceptMessage = !scenario.contains('refused')
+        ..rejectMessage = scenario.contains('lost')
+        ..holdMessageResponse = Completer<void>();
+      final idle = scenario.startsWith('idle');
+      final ctrl = await draftShell(tester, host, streaming: !idle);
+      final sid = ctrl.state.activeSessionId!;
+      final h = ctrl.state.activeHostId;
+      final editor = find.byType(EditableText).first;
+      const raw = '重复输入下一条';
+      const original = ComposerAttachment(
+        id: 'first', name: '同名.txt', mimeType: 'text/plain', sizeBytes: 10, uploadedId: 'file-1',
+      );
+      const replacement = ComposerAttachment(
+        id: 'next', name: '同名.txt', mimeType: 'text/plain', sizeBytes: 10, uploadedId: 'file-2',
+      );
+      if (scenario == 'back-attachment') ctrl.setPendingAttachments([original]);
+      if (scenario == 'back-ref') {
+        ctrl.insertComposerReference('a/notes.md', label: 'notes.md', insertIntoText: false);
+        await pumpInbox(tester);
+      }
+      await tester.enterText(editor, raw);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await pumpInbox(tester);
+      expect(host.modes, [idle ? 'auto' : 'queue']);
+      expect(ctrl.getComposerDraftForScope(h, sid), raw);
+      if (scenario == 'blur-refused') {
+        tester.widget<EditableText>(editor).focusNode.unfocus();
+        await pumpInbox(tester);
+      } else if (scenario == 'retyped') {
+        await tester.enterText(editor, '编辑为不同内容');
+        await pumpInbox(tester);
+        await tester.enterText(editor, raw);
+        await pumpInbox(tester);
+      } else if (scenario.endsWith('debounced')) {
+        // Same visible text, but a new edit before the 400 ms debounce expired.
+        await tester.enterText(editor, raw);
+        await tester.pump(const Duration(milliseconds: 10));
+      } else if (scenario.endsWith('-edit') && !scenario.startsWith('back')) {
+        await tester.enterText(editor, '新内容');
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      ctrl.startNewChat();
+      await pumpInbox(tester);
+      if (scenario == 'background') {
+        ctrl.setComposerDraftForScope(h, sid, '先改再恢复');
+        ctrl.setComposerDraftForScope(h, sid, raw);
+      }
+      await tester.enterText(editor, '新会话草稿');
+      await pumpInbox(tester);
+      final returned = scenario.startsWith('back');
+      if (returned) {
+        ctrl.selectSession(sid);
+        await pumpInbox(tester);
+        expect(ctrl.state.activeSessionId, sid);
+        if (scenario == 'back-ref') {
+          expect(host.referencePaths, ['a/notes.md']);
+          ctrl.insertComposerReference('b/notes.md', label: 'notes.md', insertIntoText: false);
+          await pumpInbox(tester);
+          expect(find.text('notes.md', findRichText: true), findsOneWidget);
+        } else if (scenario == 'back-attachment') {
+          ctrl.setPendingAttachments([replacement]);
+          await pumpInbox(tester);
+        } else if (scenario == 'back-edit') {
+          await tester.enterText(editor, '编辑中');
+          await tester.pump(const Duration(milliseconds: 10));
+          await tester.enterText(editor, raw);
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+      }
+      host.holdMessageResponse!.complete();
+      await pumpInbox(tester);
+      final expected = switch (scenario) {
+        'untouched' || 'back' || 'idle' => '',
+        'refused-edit' || 'lost-edit' || 'idle-refused-edit' => '新内容',
+        _ => raw,
+      };
+      expect(ctrl.getComposerDraftForScope(h, sid), expected);
+      expect(ctrl.getComposerDraftForScope(h, null), '新会话草稿');
+      expect(tester.widget<EditableText>(editor).controller.text, returned ? expected : '新会话草稿');
+      expect(host.messageReplies, 1);
+      expect(host.attemptIds, hasLength(1));
+      expect(host.queueChanges, isEmpty);
+      if (scenario == 'back-attachment') expect(ctrl.state.pendingAttachments, [replacement]);
+      if (scenario == 'back-ref') expect(find.text('notes.md', findRichText: true), findsOneWidget);
+      expect(ctrl.state.pendingOutbox, scenario == 'idle-refused-edit' ? hasLength(1) : isEmpty);
+      await closeDraftShell(tester, ctrl);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  for (final action in ['leave', 'deleted', 'declined', 'address', 'temporary', 'ordinary-to-private']) {
+    testWidgets('draft owner: pending edit when leaving its original context ($action)', (tester) async {
+      final host = _MockEphemeralHost()..ordinaryHistory = '合成会话';
+      final ctrl = await draftShell(tester, host);
+      final sid = ctrl.state.activeSessionId!;
+      final h = ctrl.state.activeHostId;
+      if (action == 'temporary' || action == 'ordinary-to-private') {
+        ctrl.startNewChat();
+        if (action == 'temporary') ctrl.startTemporaryChat(announce: false);
+        await pumpInbox(tester);
+      }
+      const raw = '仍在输入';
+      await tester.enterText(find.byType(EditableText).first, raw);
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(ctrl.getComposerDraftForScope(h, sid), isEmpty);
+      expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+      await finishQueueHydration(tester, ctrl);
+      if (action == 'temporary' || action == 'ordinary-to-private') {
+        if (action == 'ordinary-to-private') {
+          ctrl.startTemporaryChat(announce: false);
+          await pumpInbox(tester);
+          expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+          expect(tester.widget<EditableText>(find.byType(EditableText).first).controller.text, isEmpty);
+        }
+        ctrl.exitTemporaryChat(silent: true);
+        await pumpInbox(tester);
+        expect(ctrl.state.isTemporaryChat, isFalse);
+        expect(ctrl.getComposerDraftForScope(h, null), action == 'temporary' ? '' : raw);
+      } else if (action == 'address') {
+        final next = _MockEphemeralHost()..ordinaryHistory = '另一台主机';
+        addTearDown(next.stop);
+        await tester.runAsync(() async {
+          await next.start();
+          await ctrl.updateHostDetails(h, address: 'http://127.0.0.1:${next.port}/?token=test-tok');
+          await waitUntil(() => next.activeWs != null && ctrl.state.isDshConnected);
+        });
+        await finishQueueHydration(tester, ctrl);
+        expect(ctrl.state.isDshConnected, isTrue);
+        expect(next.activeWs, isNotNull);
+        expect(next.attemptIds, isEmpty);
+      } else {
+        if (action == 'declined') host.deleteResults[sid] = {'deleted': false};
+        if (action != 'leave') {
+          await tester.runAsync(() => ctrl.deleteSessionsBatch({sid}, silent: true));
+        }
+        if (action != 'deleted') ctrl.startNewChat();
+      }
+      await pumpInbox(tester);
+      final retain = action == 'leave' || action == 'declined';
+      expect(ctrl.getComposerDraftForScope(h, sid), retain ? raw : '');
+      expect(host.attemptIds, isEmpty);
+      expect(host.queueChanges, isEmpty);
+      await closeDraftShell(tester, ctrl);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  for (final action in ['promote', 'private', 'return']) {
+    testWidgets('draft owner: first turn to real session ($action)', (tester) async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原会话'
+        ..holdFirstCreate = Completer<void>()
+        ..holdMessageResponse = Completer<void>();
+      final ctrl = await draftShell(tester, host, fresh: true);
+      final h = ctrl.state.activeHostId;
+      final editor = find.byType(EditableText).first;
+      const raw = '我想写一个小程序';
+      await tester.enterText(editor, raw);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await pumpInbox(tester);
+      expect(host.createPayloads, hasLength(1));
+      final staged = ctrl.state.activeSessionId!;
+      expect(staged, startsWith('pending-session-'));
+      if (action == 'promote') {
+        await tester.enterText(editor, '第一轮创建期间的草稿');
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      host.holdFirstCreate!.complete();
+      await pumpInbox(tester);
+      expect(host.modes, ['auto']);
+      expect(ctrl.state.activeSessionId, 'normal-live-1');
+      expect(ctrl.getComposerDraftForScope(h, staged), isEmpty);
+      if (action == 'private') {
+        ctrl.startTemporaryChat(announce: false);
+        await pumpInbox(tester);
+        expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+        expect(tester.widget<EditableText>(editor).controller.text, isEmpty);
+        await tester.enterText(editor, raw);
+      } else if (action == 'return') {
+        ctrl.startNewChat();
+        await pumpInbox(tester);
+        await tester.enterText(editor, '新的空白会话');
+        await tester.pump(const Duration(milliseconds: 10));
+        await tester.enterText(editor, raw);
+      }
+      await pumpInbox(tester);
+      host.holdMessageResponse!.complete();
+      await pumpInbox(tester);
+      final expected = action == 'promote' ? '第一轮创建期间的草稿' : raw;
+      expect(ctrl.getComposerDraftForActiveHost(), expected);
+      expect(tester.widget<EditableText>(editor).controller.text, expected);
+      if (action == 'private') {
+        ctrl.exitTemporaryChat(silent: true);
+        await pumpInbox(tester);
+        expect(ctrl.getComposerDraftForScope(h, null), isEmpty);
+      }
+      if (action == 'promote') {
+        // Leave the real session to disarm its normal stream watchdog.
+        ctrl.startNewChat();
+        await pumpInbox(tester);
+        expect(ctrl.getComposerDraftForScope(h, 'normal-live-1'), expected);
+        expect(ctrl.getComposerDraftForScope(h, null), isEmpty);
+      }
+      expect(host.messageReplies, 1);
+      expect(host.attemptIds, hasLength(1));
+      expect(host.queueChanges, isEmpty);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      await closeDraftShell(tester, ctrl);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 

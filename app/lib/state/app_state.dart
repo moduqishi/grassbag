@@ -5546,6 +5546,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return;
     }
+    _setOrdinaryDraft(hostId, sessionId, text, markUserNavigated: markUserNavigated);
+  }
+
+  /// Consume only a pending writer issued while this was an ordinary draft.
+  /// The active chat may now be temporary, with the *same* null session ID.
+  /// Neither the new chat nor any private buffer is a destination for it.
+  bool finishOrdinaryDraft(DraftWrite writer, String text) {
+    if (!draftSaves.owns(writer) || !writer.finish()) return false;
+    final (host, key) = writer.scope;
+    _setOrdinaryDraft(host, key == _draftScopeKey() ? null : key, text);
+    return true;
+  }
+
+  void _setOrdinaryDraft(String hostId, String? sessionId, String text, {bool markUserNavigated = false}) {
     final scope = _draftScopeKey(sessionId);
     final existingEntry = _hostContexts[hostId];
     final existingDrafts = existingEntry?['sessionDrafts'];

@@ -1419,10 +1419,15 @@ void main() {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = const Size(412, 915);
         addTearDown(tester.view.reset);
+        final cancelReply = Completer<void>();
+        addTearDown(() {
+          if (!cancelReply.isCompleted) cancelReply.complete();
+        });
         final host = _MockEphemeralHost()
           ..ordinaryHistory = '原对话'
           ..returnQueue = true
-          ..retainOnReload = true;
+          ..retainOnReload = true
+          ..holdCancel = cancelReply;
         final container = ProviderContainer();
         final ctrl = (await tester.runAsync(() async {
           final c = temporary
@@ -1460,9 +1465,44 @@ void main() {
         expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
         expect(host.modes.skip(before), ['queue', if (!single) 'queue']);
         expect(draft(), isEmpty);
+        // Actual loopback HTTP and the widget's fake timer don't share a
+        // clock. Wait for the *state* from the real response while pumping
+        // frames without advancing the debounce.
+        Future<void> waitForStop(bool Function() ready, String reason) async {
+          for (var i = 0; i < 150 && !ready(); i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump();
+          }
+          expect(ready(), isTrue, reason: reason);
+        }
+
+        final sid = ctrl.state.activeSessionId;
+        final paused = find.textContaining('已暂停 · 发新消息继续');
         await tester.tap(key('composer-action-btn'));
-        await tick(9);
+        await waitForStop(() => host.cancelCalls.isNotEmpty, 'the host received Stop');
+        expect(host.cancelCalls.single.sid, sid);
         expect(host.cancelCalls.single.temporary, temporary);
+        expect(host.cancelCalls.single.body, {
+          if (temporary) 'ephemeralLease': 'test-grant-on-reload',
+        });
+        // Even after more than the display debounce, a held response must
+        // still say stopping, not paused; messages must stay in the queue.
+        await tester.pump(const Duration(milliseconds: 840));
+        expect(ctrl.state.isStopping, isTrue);
+        expect(find.text('正在停止'), findsOneWidget);
+        expect(paused, findsNothing);
+        expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
+        expect(host.queueChanges, isEmpty);
+        expect(host.attemptIds, hasLength(before + ids.length));
+
+        cancelReply.complete();
+        await waitForStop(
+          () => !ctrl.state.isStreaming && !ctrl.state.isStopping,
+          'the client applied the accepted Stop response',
+        );
+        await tester.pump(); // Allow the queue to observe idle and start its timer.
+        expect(paused, findsNothing);
+        await tester.pump(const Duration(milliseconds: 660)); // The idle caption debounces for 650 ms.
         expect(ctrl.state.isStreaming, isFalse);
         expect(ctrl.state.isStopping, isFalse);
         expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
@@ -1470,7 +1510,17 @@ void main() {
         expect(host.attemptIds, hasLength(before + ids.length));
 
         expect(key('queue-resume-send-btn'), findsNothing);
-        expect(find.textContaining('已暂停 · 发新消息继续'), findsOneWidget);
+        expect(paused, findsOneWidget);
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pump();
+          expect(
+            find.bySemanticsLabel(RegExp(r'^查看消息队列，已暂停 · 发新消息继续')),
+            findsOneWidget,
+          );
+        } finally {
+          semantics.dispose();
+        }
         expect(key('queue-recall-next'), single ? findsOneWidget : findsNothing);
         await tester.tap(key('queue-collapse-toggle'));
         await tick();

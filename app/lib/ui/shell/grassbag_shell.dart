@@ -7755,9 +7755,9 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
       color = t.text3;
     }
     final dur = GrassBagMotion.duration(context, const Duration(milliseconds: 200));
-    return AnimatedSize(
-      duration: dur,
-      curve: Curves.easeOutCubic,
+    return GrassBagMotion.resize(
+      context,
+      duration: const Duration(milliseconds: 200),
       alignment: Alignment.centerLeft,
       child: AnimatedSwitcher(
         duration: dur,

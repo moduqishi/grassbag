@@ -12288,9 +12288,9 @@ class _AssistantBodyState extends State<_AssistantBody>
         // Unified streaming -> completed footer cross-fade (constant >=44px slot & constant tree depth
         // so streaming completion NEVER suffers a 44px height dip!).
         SelectionContainer.disabled(
-          child: AnimatedSize(
-            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-            curve: Curves.easeOutCubic,
+          child: GrassBagMotion.resize(
+            context,
+            duration: const Duration(milliseconds: 180),
             alignment: Alignment.topLeft,
             child: AnimatedSwitcher(
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),

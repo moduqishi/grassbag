@@ -5850,7 +5850,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       final pillLabel = hasTakeover
           ? (showQuestion ? '等待回答' : '等待确认')
           : (state.isStreaming ? '正在回复' : '有新回复');
-      final morphDur = GrassBagMotion.duration(context, const Duration(milliseconds: 220));
       final dropletButton = GrassBagGlassPillButton(
         tier: state.glassTier,
         // Always own its glass layer so `GrassBagMaterializeTransition` fades lower glass
@@ -5861,9 +5860,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           horizontal: showActivityPill ? 12.5 : (inlineWithPills ? 9.5 : 12.5),
         ),
         onTap: () => widget.onScrollToBottom?.call(),
-        child: AnimatedSize(
-          duration: morphDur,
-          curve: Curves.easeOutCubic,
+        child: GrassBagMotion.resize(
+          context,
+          duration: const Duration(milliseconds: 220),
           alignment: Alignment.centerRight,
           child: Row(
             mainAxisSize: MainAxisSize.min,

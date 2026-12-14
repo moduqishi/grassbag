@@ -11771,6 +11771,23 @@ abstract final class GrassBagMotion {
   }) {
     return reduceMotion(context) ? reduced : normal;
   }
+
+  /// Change size immediately in Reduce Motion. A zero-duration AnimatedSize
+  /// can notify its render object again during its own layout when text changes.
+  static Widget resize(
+    BuildContext context, {
+    required Duration duration,
+    required AlignmentGeometry alignment,
+    required Widget child,
+  }) {
+    if (reduceMotion(context)) return child;
+    return AnimatedSize(
+      duration: duration,
+      curve: easeOut,
+      alignment: alignment,
+      child: child,
+    );
+  }
 }
 
 /// Semantic Apple HIG haptic grammar ensuring tactile restraint and clear hierarchy:

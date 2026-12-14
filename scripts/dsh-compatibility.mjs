@@ -8,15 +8,17 @@ const repo = fileURLToPath(new URL('../', import.meta.url));
 const guard = fileURLToPath(new URL('./dsh-compat/loopback-only.cjs', import.meta.url));
 const packageName = '@deepseek-ai/dsh';
 const registry = 'https://registry.npmjs.org';
-// Exact dist.integrity from the public registry for the two DeepSeek releases.
+// Exact dist.integrity from the public registry for each reviewed DeepSeek release.
 // npm ci also checks the transitive archives against the isolated lockfile.
 const integrities = Object.freeze({
   '0.2.2-rc.5': 'sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==',
   '0.3.0-rc.1': 'sha512-phmaf91dmom0fQ7aHhLz37fV8jl6NAbpZYCUd3/g8AJ6ifwRvly5bWRr9nzgoAFPJ/n0SGiGgJG9ksaSLmWPKA==',
+  '0.3.0-rc.2': 'sha512-BJ0uIr5IzKTt3ngON6wwzl1SNTTmU4PMFmPO3lpaxOGgfk7Mrk765Xie+Wptmm7lK9wWVs004+iVaTmuPkAM/A==',
 });
 const nodeFiles = [
   'runtime/shims/miniapp-profile.test.mjs',
   'packages/dsh-gbridge/test/web-admission.test.mjs',
+  'packages/dsh-gbridge/test/presets-and-plugins.test.mjs',
   'packages/dsh-gbridge/test/queue-next.test.mjs',
   'packages/dsh-gbridge/test/queue-steer.test.mjs',
   'packages/dsh-gbridge/test/todo-guidance.test.mjs',
@@ -24,9 +26,14 @@ const nodeFiles = [
   'packages/dsh-gbridge/test/miniapp-tools.test.mjs',
   'packages/dsh-gbridge/test/miniapp-workflow.test.mjs',
 ];
-export const requiredNode = Object.freeze([
-  ...['slim (uds)', 'full (uds)', 'desktop (web)'].map(mode =>
+export const requiredNodeProfiles = Object.freeze(
+  ['slim (uds)', 'full (uds)', 'desktop (web)'].map(mode =>
     'first and subsequent miniapp_list keep the same profile and socket: ' + mode),
+);
+export const requiredPresetSelection = 'use the real preset registry, not inactive profile bundle copies';
+export const requiredNode = Object.freeze([
+  ...requiredNodeProfiles,
+  'live DSH preset availability is not overwritten by a disabled SDK bundle',
   'web host: only the live owner supplied by the authenticated route is authoritative',
   'queue-next: pinned DSH agent loop, durable single splice, retained active turn and claim order',
   'DSH AgentLoop: each identical prompt crosses a mid-open follow cut once',
@@ -78,6 +85,21 @@ export function verifyNodeReport(tap) {
   assert.equal(count('tests'), count('pass'));
   const passed = [...tap.matchAll(/^ok \d+ - (.+)$/gm)].map(m => m[1]);
   for (const name of requiredNode) assert.ok(passed.includes(name), 'Missing real Node contract: ' + name);
+  // TAP nests the list → select → fresh readback test under each real
+  // profile. A passing parent (or the same child under another profile)
+  // isn't evidence that all three transports actually ran that contract.
+  const profiles = new Map(tap.split(/^# Subtest: /m).slice(1).map(section => {
+    const [name, ...lines] = section.split('\n');
+    const children = lines.flatMap(line => {
+      const result = /^[ \t]+ok \d+ - (.+)$/.exec(line);
+      return result ? [result[1]] : [];
+    });
+    return [name, children];
+  }));
+  for (const profile of requiredNodeProfiles) {
+    assert.ok(profiles.get(profile)?.includes(requiredPresetSelection),
+      'Missing real preset selection/readback in: ' + profile);
+  }
   return count('pass');
 }
 
@@ -171,7 +193,7 @@ function run(fixture, version) {
     const tap = invoke(process.execPath, ['--test', '--test-reporter=tap', ...nodeFiles], repo, env,
       { capture: true, timeout: 240_000 });
     const nodePassed = verifyNodeReport(tap);
-    console.log(`DSH ${version}: Node ${nodePassed} passed, no skips (real Web, private UDS, tools, queue)`);
+    console.log(`DSH ${version}: Node ${nodePassed} passed, no skips (real Web, private UDS, presets, tools, queue)`);
     const machine = invoke('flutter', ['--no-version-check', 'test', '--no-pub', '--machine',
       'test/mini_app_dsh_contract_test.dart'], join(repo, 'app'), env, { capture: true, timeout: 300_000 });
     const flutterPassed = verifyFlutterReport(machine);

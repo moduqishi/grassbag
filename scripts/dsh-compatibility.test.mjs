@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  requiredNode, requiredFlutter, verifyFixtureLock, verifyNodeReport, verifyFlutterReport,
+  requiredNode, requiredNodeProfiles, requiredPresetSelection, requiredFlutter,
+  verifyFixtureLock, verifyNodeReport, verifyFlutterReport,
 } from './dsh-compatibility.mjs';
 
 const dsh = '@deepseek-ai/dsh';
@@ -14,9 +15,9 @@ const core = {
   resolved: 'https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.5.tgz',
   integrity: 'sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==',
 };
-function lock(coreEntry, extras = {}) {
+function lock(coreEntry, extras = {}, fixtureVersion = version) {
   return { packages: {
-    '': { dependencies: { [dsh]: version } },
+    '': { dependencies: { [dsh]: fixtureVersion } },
     ['node_modules/' + dsh]: coreEntry,
     ...extras,
   } };
@@ -24,6 +25,15 @@ function lock(coreEntry, extras = {}) {
 
 test('compatibility fixtures require the exact official package and checksum', () => {
   verifyFixtureLock(lock(core), version);
+  const rc2 = '0.3.0-rc.2';
+  const rc2Core = {
+    version: rc2,
+    resolved: 'https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.2.tgz',
+    integrity: 'sha512-BJ0uIr5IzKTt3ngON6wwzl1SNTTmU4PMFmPO3lpaxOGgfk7Mrk765Xie+Wptmm7lK9wWVs004+iVaTmuPkAM/A==',
+  };
+  verifyFixtureLock(lock(rc2Core, {}, rc2), rc2);
+  assert.throws(() => verifyFixtureLock(lock({ ...rc2Core, integrity: core.integrity }, {}, rc2), rc2),
+    /integrity differs/);
   for (const candidate of [
     { ...core, version: '0.3.0-rc.1' },
     { ...core, resolved: 'https://example.invalid/dsh.tgz' },
@@ -39,14 +49,34 @@ test('compatibility fixtures require the exact official package and checksum', (
 });
 
 test('a green-looking Node report is not a compatibility pass if a real case is absent or skipped', () => {
-  const tap = (tests, skipped) => [
-    ...tests.map((name, i) => `ok ${i + 1} - ${name}`),
-    `# tests ${tests.length}`, `# pass ${tests.length}`, '# fail 0',
-    '# cancelled 0', `# skipped ${skipped}`, '# todo 0',
-  ].join('\n');
-  assert.equal(verifyNodeReport(tap(requiredNode, 0)), requiredNode.length);
+  const tap = (tests, skipped, omitPresetFor) => {
+    let children = 0;
+    const results = tests.flatMap((name, i) => {
+      const preset = requiredNodeProfiles.includes(name) && name !== omitPresetFor;
+      if (preset) children++;
+      return [
+        '# Subtest: ' + name,
+        ...(preset ? ['    # Subtest: ' + requiredPresetSelection,
+          '    ok 1 - ' + requiredPresetSelection, '    1..1'] : []),
+        `ok ${i + 1} - ${name}`,
+      ];
+    });
+    return [
+      ...results,
+      `# tests ${tests.length + children}`, `# pass ${tests.length + children}`, '# fail 0',
+      '# cancelled 0', `# skipped ${skipped}`, '# todo 0',
+    ].join('\n');
+  };
+  assert.equal(verifyNodeReport(tap(requiredNode, 0)), requiredNode.length + requiredNodeProfiles.length);
   assert.throws(() => verifyNodeReport(tap(requiredNode, 1)), /skipped/);
-  assert.throws(() => verifyNodeReport(tap(requiredNode.slice(1), 0)), /Missing real Node contract/);
+  const withoutDuplicateRegression = requiredNode.filter(name =>
+    name !== 'live DSH preset availability is not overwritten by a disabled SDK bundle');
+  assert.throws(() => verifyNodeReport(tap(withoutDuplicateRegression, 0)),
+    /Missing real Node contract: live DSH preset availability/);
+  for (const profile of requiredNodeProfiles) {
+    assert.throws(() => verifyNodeReport(tap(requiredNode, 0, profile)),
+      /Missing real preset selection\/readback/);
+  }
 });
 
 test('Flutter proof demands four actual successful tool/app tests, not hidden loads or skips', () => {

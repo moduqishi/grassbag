@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 const _channel = MethodChannel('dev.grassbag/native');
+const _events = MethodChannel('dev.grassbag/native_events');
 const _download = '下载部署';
 const _draftFailure = ValueKey('ordinary-draft-save-warning');
 const _status = <String, Object>{
@@ -37,7 +38,7 @@ class _RefuseDraft extends InMemorySharedPreferencesStore {
 
 class _Local {
   final calls = <String>[];
-  late final bootstrap = Completer<Object?>();
+  late var bootstrap = Completer<Object?>();
   late final engine = Completer<Object?>();
   Map<String, Object> status = _status;
   Completer<Object?>? slowStatus;
@@ -57,7 +58,9 @@ class _Local {
       calls.add(call.method);
       return engine.future;
     }
-    if (call.method == 'runtime.cancelBootstrap' || call.method == 'runtime.ensureHealthy') {
+    if (call.method == 'runtime.cancelBootstrap' ||
+        call.method == 'runtime.startEngine' ||
+        call.method == 'runtime.ensureHealthy') {
       calls.add(call.method);
       return {'ok': true};
     }
@@ -248,6 +251,103 @@ void main() {
     expect(local.calls, ['runtime.bootstrap']);
     expect(ctrl.getComposerDraftForActiveHost(), '检查这份布局');
     await _close(tester);
+  });
+
+  testWidgets('Android runtime resumes an existing download explicitly after pause and failure', (t) async {
+    final messenger = t.binding.defaultBinaryMessenger;
+    final native = GrassBagNativeBridge.instance;
+    native.resetEventStream();
+    final eventCalls = <String>[];
+    messenger.setMockMethodCallHandler(_events, (call) async {
+      eventCalls.add(call.method);
+      return null;
+    });
+    addTearDown(() {
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, null);
+    });
+    Future<void> emit(String type, Map<String, Object> data) async {
+      await messenger.handlePlatformMessage(
+        _events.name,
+        _events.codec.encodeSuccessEnvelope({'type': type, 'data': data}),
+        (_) {},
+      );
+      await _pump(t);
+    }
+
+    Future<void> progress(int percent, String message) => emit('runtime_progress', {
+          'stage': 'downloading',
+          'percent': percent,
+          'message': message,
+          'canCancel': true,
+        });
+
+    final c = await _app(t, local);
+    expect(eventCalls, contains('listen'));
+    await t.tap(_primary(_download));
+    await _pump(t);
+    await t.tap(find.text('下载并部署'));
+    await _pump(t);
+    await progress(27, '正在下载容器 · 合成测试');
+    expect(find.text('正在下载本机运行环境 (27%)'), findsOneWidget);
+    await t.tap(find.text('暂停'));
+    await _pump(t);
+    local.status = {..._status, 'hasPartialDownload': true, 'runtimeDownloadBytes': 91 * 1024 * 1024};
+    local.bootstrap.complete({'ok': false, 'cancelled': true});
+    await _pump(t);
+    expect(_primary('继续下载').hitTestable(), findsOneWidget);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.cancelBootstrap']);
+
+    Future<void> tapResume() async {
+      local.bootstrap = Completer<Object?>();
+      await t.tap(_primary('继续下载'));
+      await _pump(t);
+      expect(find.textContaining('预计消耗 剩余 91 MB'), findsOneWidget);
+      await t.tap(find.text('继续下载').hitTestable());
+      await _pump(t);
+    }
+
+    await tapResume();
+    await progress(27, '正在续传容器 · 合成测试');
+    expect(find.text('正在下载本机运行环境 (27%)'), findsOneWidget);
+    await progress(6, '当前线路不支持续传，正在尝试完整下载容器（原断点已保留）');
+    expect(find.text('正在下载本机运行环境 (27%)'), findsNothing);
+    expect(find.text('正在下载本机运行环境 (6%)'), findsOneWidget);
+    expect(find.textContaining('原断点已保留'), findsOneWidget);
+    local.bootstrap.complete({'ok': false, 'error': '下载中断'});
+    await _pump(t);
+    expect(find.text('正在下载本机运行环境 (6%)'), findsNothing);
+    expect(_primary('继续下载').hitTestable(), findsOneWidget);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.cancelBootstrap', 'runtime.bootstrap']);
+
+    await tapResume();
+    const paired = ManagedHost(
+      id: 'paired-fixture',
+      isLocal: false,
+      online: false,
+      bridged: false,
+      name: '离线电脑测试主机',
+      address: 'fixture://offline', // Exercise switchHost without creating a network client.
+      latency: '--',
+    );
+    c.state = c.state.copyWith(hosts: [c.state.localHost, paired]);
+    await c.switchHost(paired.id, announce: false);
+    // Engine/status notifications may arrive late while another host is active;
+    // an installed but stopped Android runtime must not be started from there.
+    local.status = {'initialized': true, 'engineState': 'stopped', 'engineRunning': false};
+    await emit('engine_state', {'state': 'stopped'});
+    local.bootstrap.complete({'ok': false, 'cancelled': true});
+    await _pump(t);
+    expect(c.state.activeHostId, paired.id);
+    expect(c.state.nativeRuntimeStatus.initialized, isTrue);
+    expect(find.byKey(const ValueKey('chat-local-runtime-setup')), findsNothing);
+    expect(local.calls, [
+      'runtime.bootstrap',
+      'runtime.cancelBootstrap',
+      'runtime.bootstrap',
+      'runtime.bootstrap',
+    ]);
+    await _close(t);
   });
 
   testWidgets('Android local setup never replaces a ready engine or a paired host', (tester) async {

@@ -28,6 +28,8 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.LinkedList
@@ -2301,6 +2303,18 @@ class RuntimeController private constructor(
         return out.toList()
     }
 
+    private fun runtimeArtifactFilename(art: JSONObject): String =
+        art.optString("filename", "").ifBlank { File(art.optString("asset", "")).name }
+
+    private fun runtimeReplacementFile(art: JSONObject): File =
+        File(runtimeDownloadsDir, "${runtimeArtifactFilename(art)}.part.restart")
+
+    private fun discardAbandonedRuntimeReplacements(vararg artifacts: JSONObject?) {
+        for (art in artifacts.filterNotNull()) {
+            runCatching { runtimeReplacementFile(art).delete() }
+        }
+    }
+
     private fun computeFileSha256(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(131072)
@@ -2383,7 +2397,7 @@ class RuntimeController private constructor(
 
     /**
      * Downloads a remote runtime `.gbag` artifact into `runtimeDownloadsDir` with:
-     *  - Persistent `.part` HTTP Range resume (206 append / 200 restart / 416 verify-or-reset)
+     *  - Persistent `.part` for Range resume; a full response stages separately from an older partial
      *  - Automatic mirror failover (custom mirror -> China mirrors -> GitHub direct)
      *  - Immediate rejection of HTML error/proxy pages
      *  - Exact byte-size + SHA-256 verification before atomic rename
@@ -2398,16 +2412,18 @@ class RuntimeController private constructor(
         pctSpan: Int
     ): File {
         runtimeDownloadsDir.mkdirs()
-        val assetPath = art.optString("asset", "")
-        val filename = art.optString("filename", "").ifBlank { File(assetPath).name }
+        val filename = runtimeArtifactFilename(art)
         val wantSha = art.optString("sha256", "").trim().lowercase()
         val expectedBytes = art.optLong("bytes", 0L).coerceAtLeast(0L)
         val finalFile = File(runtimeDownloadsDir, filename)
         val partFile = File(runtimeDownloadsDir, "$filename.part")
+        val restartFile = runtimeReplacementFile(art)
 
         if (finalFile.isFile) {
             val sizeOk = expectedBytes <= 0L || finalFile.length() == expectedBytes
             if (sizeOk && (wantSha.isEmpty() || computeFileSha256(finalFile).equals(wantSha, ignoreCase = true))) {
+                // Recover if a previous process died after promoting a verified replacement.
+                runCatching { partFile.delete() }
                 sendProgress(
                     "downloading",
                     pctStart + pctSpan,
@@ -2429,7 +2445,7 @@ class RuntimeController private constructor(
             var retriedFromZero = false
             while (true) {
                 var conn: HttpURLConnection? = null
-                var resumedInAttempt = false
+                var writeFile = partFile
                 try {
                     if (partFile.isFile && expectedBytes > 0L && partFile.length() > expectedBytes) {
                         runCatching { partFile.delete() }
@@ -2447,7 +2463,6 @@ class RuntimeController private constructor(
                     }
 
                     var resumeFrom = if (partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
-                    resumedInAttempt = resumeFrom > 0L
                 appendLog("[runtime] downloading $filename from $label ($urlStr, resume=$resumeFrom)")
                 val initialPct = if (expectedBytes > 0L && resumeFrom > 0L) {
                     (pctStart + ((resumeFrom.toDouble() / expectedBytes.toDouble()) * pctSpan).toInt())
@@ -2468,7 +2483,7 @@ class RuntimeController private constructor(
                 if (code == 416 && resumeFrom > 0L) {
                     runCatching { conn.disconnect() }
                     activeDownloadConn.compareAndSet(conn, null)
-                    runCatching { partFile.delete() }
+                    // This mirror refused the offset. Another can still use the existing bytes.
                     resumeFrom = 0L
                     conn = openHttpFollowingRedirects(urlStr, 0L)
                     code = conn.responseCode
@@ -2514,6 +2529,26 @@ class RuntimeController private constructor(
                     else -> 0L
                 }
                 val hardMaxBytes = if (expectedBytes > 0L) expectedBytes else 512L * 1024L * 1024L
+                if (!appendMode && partFile.isFile && partFile.length() > 0L) {
+                    // A full response may disconnect, be cancelled, or fail verification.
+                    // Never truncate the original .part while trying a different representation.
+                    if (totalBytes > 0L && runtimeDownloadsDir.usableSpace < totalBytes) {
+                        throw java.io.IOException("存储空间不足，无法暂存完整下载（原断点已保留）")
+                    }
+                    writeFile = restartFile
+                    sendProgress(
+                        "downloading",
+                        pctStart,
+                        "当前线路不支持续传，正在尝试完整下载 $displayName（原断点已保留）",
+                        mapOf(
+                            "canCancel" to true,
+                            "downloadedBytes" to 0L,
+                            "totalBytes" to totalBytes,
+                            "currentMirror" to label
+                        ),
+                        force = true
+                    )
+                }
 
                 val expectGzipHeader = resumeFrom == 0L &&
                     (filename.endsWith(".gbag", ignoreCase = true) ||
@@ -2535,7 +2570,7 @@ class RuntimeController private constructor(
                 }
 
                 conn.inputStream.use { ins ->
-                    FileOutputStream(partFile, appendMode).use { fos ->
+                    FileOutputStream(writeFile, appendMode).use { fos ->
                         while (true) {
                             if (bootstrapCancelRequested.get()) {
                                 fos.flush()
@@ -2546,7 +2581,7 @@ class RuntimeController private constructor(
                             if (n > 0) {
                                 if (downloaded + n > hardMaxBytes) {
                                     fos.close()
-                                    runCatching { partFile.delete() }
+                                    runCatching { writeFile.delete() }
                                     throw java.io.IOException("下载数据超出预期大小上限（>${hardMaxBytes / (1024 * 1024)} MB）")
                                 }
                                 if (expectGzipHeader && magicCount < 2) {
@@ -2559,7 +2594,7 @@ class RuntimeController private constructor(
                                         val b1 = magicBuf[1].toInt() and 0xFF
                                         if (b0 != 0x1F || b1 != 0x8B) {
                                             fos.close()
-                                            runCatching { partFile.delete() }
+                                            runCatching { writeFile.delete() }
                                             throw java.io.IOException("下载源返回了损坏或非 gzip 数据（可能为镜像拦截页）")
                                         }
                                     }
@@ -2606,11 +2641,12 @@ class RuntimeController private constructor(
                 }
 
                 if (bootstrapCancelRequested.get()) throw BootstrapCancelledException()
-                if (expectedBytes > 0L && partFile.length() != expectedBytes) {
-                    if (!appendMode && partFile.length() < 65536L) {
-                        runCatching { partFile.delete() }
+                val receivedBytes = writeFile.length()
+                if (expectedBytes > 0L && receivedBytes != expectedBytes) {
+                    if (!appendMode && receivedBytes < 65536L) {
+                        runCatching { writeFile.delete() }
                     }
-                    throw java.io.IOException("下载不完整（${partFile.length()} / $expectedBytes 字节）")
+                    throw java.io.IOException("下载不完整（$receivedBytes / $expectedBytes 字节）")
                 }
                 if (wantSha.isNotEmpty()) {
                     val actualSha = if (inlineDigest != null) {
@@ -2623,11 +2659,11 @@ class RuntimeController private constructor(
                             mapOf("canCancel" to false),
                             force = true
                         )
-                        computeFileSha256(partFile)
+                        computeFileSha256(writeFile)
                     }
                     if (!actualSha.equals(wantSha, ignoreCase = true)) {
-                        runCatching { partFile.delete() }
-                        if (resumedInAttempt && !retriedFromZero) {
+                        runCatching { writeFile.delete() }
+                        if (appendMode && !retriedFromZero) {
                             retriedFromZero = true
                             appendLog("[runtime] SHA-256 mismatch after resume from $label; retrying clean from byte 0")
                             sendProgress(
@@ -2642,10 +2678,18 @@ class RuntimeController private constructor(
                         throw java.io.IOException("SHA-256 校验失败（已丢弃损坏分片）")
                     }
                 }
-                if (finalFile.exists()) finalFile.delete()
-                if (!partFile.renameTo(finalFile)) {
-                    partFile.copyTo(finalFile, overwrite = true)
-                    partFile.delete()
+                if (bootstrapCancelRequested.get()) throw BootstrapCancelledException()
+                if (writeFile == restartFile) {
+                    // Both paths are in the same private directory. If an atomic move fails,
+                    // leave the previous .part available instead of copying an incomplete final file.
+                    Files.move(restartFile.toPath(), finalFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    runCatching { partFile.delete() }
+                } else {
+                    if (finalFile.exists()) finalFile.delete()
+                    if (!partFile.renameTo(finalFile)) {
+                        partFile.copyTo(finalFile, overwrite = true)
+                        partFile.delete()
+                    }
                 }
                 appendLog("[runtime] verified $filename (${finalFile.length()} bytes) via $label")
                 return finalFile
@@ -2666,6 +2710,7 @@ class RuntimeController private constructor(
                 }
                 break
             } finally {
+                if (writeFile == restartFile) runCatching { restartFile.delete() }
                 val c = conn
                 if (c != null) {
                     activeDownloadConn.compareAndSet(c, null)
@@ -2964,6 +3009,10 @@ class RuntimeController private constructor(
                         val engineIsBundled = engineArt != null && bundled.hasAsset(engineArt.optString("asset", ""))
                         val needsRemoteDownload =
                             (needRootfsCheck && !rootfsIsBundled) || (needEngineCheck && !engineIsBundled)
+
+                        // A killed process can leave an unverified full replacement. Reclaim just
+                        // these artifacts' scratch before measuring free space; .part stays resumable.
+                        discardAbandonedRuntimeReplacements(baseArt, engineArt)
 
                         if (needRootfsCheck || needEngineCheck) {
                             val availBytes = runCatching { StatFs(ctx.filesDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)

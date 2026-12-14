@@ -526,6 +526,48 @@ void main() {
     await end(t);
   });
 
+  test('same source save keeps a pinned revision; edit, restore and delete revoke old entries', () async {
+    final current = await install();
+    final key = await MiniAppHome.ticket(current);
+    final stored = {'count': 2, 'grassbag.widget': {'value': 2, 'goal': 6}};
+    await store.saveMiniAppKv(current.id, stored);
+    Iterable<MethodCall> retirements() => calls.where((call) => call.method == 'miniapp.retireHome');
+
+    final duplicate = GbMiniAppPackage.fromJson(current.toJson());
+    expect(await registry.saveIfCurrent(duplicate, revision: current.updatedAtMs,
+        stillCurrent: () => false), isFalse);
+    expect(await registry.saveIfCurrent(duplicate, revision: current.updatedAtMs), isTrue);
+    expect(registry.findById(current.id), same(current));
+    expect(await MiniAppHome.resolve(registry.allApps, key), same(current));
+    expect(registry.previousVersion(current.id), isNull);
+    expect(retirements(), isEmpty);
+    expect(await store.loadMiniAppKv(current.id), stored);
+
+    final edited = current.copyWith(files: {'index.tsx': _source.replaceFirst('轮次', '新版轮次')});
+    expect(await registry.saveIfCurrent(edited, revision: current.updatedAtMs), isTrue);
+    final updated = registry.findById(current.id)!;
+    final changedKey = await MiniAppHome.ticket(updated);
+    expect(changedKey, isNot(key));
+    expect(await MiniAppHome.resolve(registry.allApps, key), isNull);
+    expect(await registry.saveIfCurrent(duplicate, revision: current.updatedAtMs), isFalse);
+    expect(retirements(), hasLength(1));
+
+    expect(await registry.restorePrevious(current.id, revision: updated.updatedAtMs), isTrue);
+    final restored = registry.findById(current.id)!;
+    final restoredKey = await MiniAppHome.ticket(restored);
+    expect(restored.entrySource, current.entrySource);
+    expect(restoredKey, isNot(anyOf(key, changedKey)));
+    expect(await MiniAppHome.resolve(registry.allApps, key), isNull);
+    expect(await MiniAppHome.resolve(registry.allApps, changedKey), isNull);
+    expect(await store.loadMiniAppKv(current.id), stored);
+    expect(retirements(), hasLength(2));
+
+    await registry.deleteCustomApp(current.id);
+    expect(await MiniAppHome.resolve(registry.allApps, restoredKey), isNull);
+    expect(await store.loadMiniAppKv(current.id), isEmpty);
+    expect(retirements(), hasLength(3));
+  });
+
   testWidgets(
       'modified, deleted and replacement IDs cannot reuse stale tickets or replay pending',
       (t) async {

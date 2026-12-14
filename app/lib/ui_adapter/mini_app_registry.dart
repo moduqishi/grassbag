@@ -128,7 +128,10 @@ class GbMiniAppRegistry extends ChangeNotifier {
     }
   }
 
-  Future<void> _replace(GbMiniAppPackage package) async {
+  Future<void> _replace(
+    GbMiniAppPackage package, {
+    bool keepUnchangedHomeRevision = false,
+  }) async {
     final old = findById(package.id);
     final stamped = package.copyWith(
       builtIn: false,
@@ -138,10 +141,13 @@ class GbMiniAppRegistry extends ChangeNotifier {
           : package.scriptingMeta,
     );
     final oldContent = old == null || old.builtIn ? null : (old.toJson()..remove('updatedAtMs'));
-    final snapshotUnits =
-        oldContent != null && !_sameContent(oldContent, stamped.toJson()..remove('updatedAtMs'))
-            ? jsonEncode(oldContent).length
-            : null;
+    final changed =
+        oldContent != null && !_sameContent(oldContent, stamped.toJson()..remove('updatedAtMs'));
+    // A desktop entry authorizes one exact installed revision. A user saving
+    // without any content change has not created a new revision or approved a
+    // new program. Keep the current object and its existing tickets untouched.
+    if (keepUnchangedHomeRevision && !changed && old != null && MiniAppHome.eligible(old)) return;
+    final snapshotUnits = changed ? jsonEncode(oldContent).length : null;
     await _persist([
       stamped,
       for (final a in _customApps)
@@ -166,7 +172,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
             current?.updatedAtMs != revision) {
           return false;
         }
-        await _replace(package);
+        await _replace(package, keepUnchangedHomeRevision: true);
         return true;
       });
 

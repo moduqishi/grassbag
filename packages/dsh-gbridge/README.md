@@ -29,33 +29,40 @@
 
 DSH 0.2 的 Web 路由由桥调用 `connection.admit(req)`；提供认证回调的宿主则由 WebServer 先校验，桥只接收它传入的有效 owner PeerScope。缺失、非拥有者或失效的身份不能降级为本机调用。授权失效会断开对应 WebSocket，其他客户端不受影响。配对端口和 Android 本机 Unix socket 仍各自验证凭据，不接受 Web 请求携带的身份字段。
 
-可从仓库根目录对隔离安装的官方核心分别运行下列检查（本次矩阵：`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-rc.1`）。不要把测试目录指向真实 DSH 主目录。
+可在 GitHub Actions 手动运行 **DSH Compatibility (manual)**，分别检查
+[DSH 0.2.2-rc.5](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
+和 [DSH 0.3.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)。
+它不是推送、PR 或发版关卡，不会修改 Android 内置核心。使用
+[`runtime-lock.json`](../../runtime/runtime-lock.json) 里的 Node 24.22.3；
+0.3.0-rc.1 要求 `^24.22.3 || >=26.13.1`，并非任意 Node 26 都可用。
+
+在仓库根目录也可显式运行：
 
 ```bash
-export GRASSBAG_DSH_TEST_ROOT=/absolute/path/to/isolated-project
-node --test runtime/shims/miniapp-profile.test.mjs \
-  packages/dsh-gbridge/test/miniapp*.test.mjs \
-  packages/dsh-gbridge/test/queue-next.test.mjs \
-  packages/dsh-gbridge/test/todo-guidance.test.mjs \
-  packages/dsh-gbridge/test/web-admission.test.mjs
-(cd app && flutter test test/mini_app_dsh_contract_test.dart)
+(cd app && flutter pub get)
+node scripts/dsh-compatibility.mjs check 0.2.2-rc.5
+node scripts/dsh-compatibility.mjs check 0.3.0-rc.1
 ```
 
-Node 测试以合成数据跑真实 `dsh web` 的本地回环：未登录应拒绝，登录后 `GET /gbridge/v1/stream` 应升级为 101、完成 `hello/welcome` 并在新会话和后续轮次成功调用 `miniapp_list`。另测公开工具执行、队列、待办和失效身份。支持 Unix socket 的环境可设 `GRASSBAG_DSH_TEST_UDS=1`，让两组 Android 配置改走本地套接字。Flutter 用真实工具服务和模拟传输验证程序构建、权限、打开、持久化与二次修改。未设置变量时会跳过依赖真实核心的集成测试。
+`check` 只从 npm 官方 registry 取得精确的 `@deepseek-ai/dsh` 发行包，
+核对脚本中审核过的 SHA-512，并用隔离 lockfile 验证 npm 依赖包。它使用临时
+HOME、空 npm 配置，不用凭据、不执行安装脚本，不读真实 DSH 用户数据。
+传递依赖在准备时解析并校验，并非跨时间固定同一套版本。执行测试时，Node/Dart
+测试连接被限制为回环及本次私有 Unix socket；手动 CI 还把子进程放进只有
+回环的网络命名空间。若希望先安装再断网，先对**不存在**的临时目录
+运行 `prepare VERSION /absolute/fixture`，再对相同目录运行
+`run VERSION /absolute/fixture`；用完可删除该专用目录。
 
-这不是对其他 API、Android 容器升级或在线生成质量的保证；APK 运行时仍固定原版本。
+- **实际核心和桥**：运行真实 `dsh web`；检查未认证 HTTP/WS 被拒绝、登录后
+  普通首轮和续聊能调用 `miniapp_list`。Android slim/full 两组通过真 0600
+  Unix socket 并验证缺凭据返回 401；另查真实队列、工具与待办。
+- **小程序 App**：真实 DSH 工具执行管道，合成模型和回环传输；验证校验、权限、
+  正常全屏打开已安装小程序、持久化与第二轮修改。没有在线账号、模型输出质量、
+  实体 Android 上的容器安装或其他 DSH API 的兼容结论。
 
-## 运行与测试
-
-```bash
-# 单元测试与契约测试
-npm test
-
-# 针对真实 dsh web 的隔离端到端冒烟测试（不碰 ~/.dsh）
-DSH_BIN=/path/to/dsh node scripts/live-dsh-smoke.mjs
-```
-
-## 加载方式
-
-- **电脑/服务器远程主机**：`dsh plugin add <path-or-pkg>`（或由 GrassBag 在引导模式下远程一键安装）
-- **临时挂接调试**：`dsh web --patch ./cordis.patch.yml`
+运行器会核对真实测试名称和结果；任一必需测试缺失、跳过或失败都不会报通过。
+旧的 `0.2.2-rc.4` 或单项调试仍可以指向单独安装的夹具，通过
+`GRASSBAG_DSH_TEST_ROOT=/absolute/isolated-project` 运行
+`node --test runtime/shims/miniapp-profile.test.mjs` 等定向测试；必要时再设
+`GRASSBAG_DSH_TEST_UDS=1`。这是旧的手工入口，不是上述两版本矩阵的一部分；
+不设置夹具时，普通默认 CI 依旧会跳过依赖真实核心的用例。

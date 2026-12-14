@@ -1,0 +1,57 @@
+name: DSH Compatibility (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: DSH ${{ matrix.dsh }} (Web and private UDS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1']
+    env:
+      DSH_VERSION: ${{ matrix.dsh }}
+      FLUTTER_VERSION: '3.41.4'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read pinned runtime Node
+        id: node
+        shell: bash
+        run: |
+          version="$(node -p 'require("./runtime/runtime-lock.json").nodeVersion')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+      - name: Prefetch Flutter test dependencies
+        working-directory: app
+        run: |
+          flutter --no-version-check precache --linux
+          flutter --no-version-check pub get
+      - name: Resolve exact npm fixture without install scripts
+        run: node scripts/dsh-compatibility.mjs prepare "$DSH_VERSION" "$RUNNER_TEMP/grassbag-dsh-fixture"
+      - name: Run actual contracts in a loopback-only network namespace
+        shell: bash
+        run: |
+          # The runner's existing network is untouched. Only loopback exists in
+          # this namespace; neither the tests nor the DSH native addon can dial out.
+          sudo -n /usr/bin/unshare --net -- /bin/bash -eu -c '
+            /usr/sbin/ip link set dev lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- \
+              /usr/bin/env -i PATH="$3" HOME="$4" "$5" "$6" run "$7" "$8"
+          ' matrix "$(id -u)" "$(id -g)" "$PATH" "$RUNNER_TEMP" "$(command -v node)" \
+              "$GITHUB_WORKSPACE/scripts/dsh-compatibility.mjs" "$DSH_VERSION" "$RUNNER_TEMP/grassbag-dsh-fixture"

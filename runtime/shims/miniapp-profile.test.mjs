@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { request } from 'node:http';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -18,6 +18,7 @@ const bundle = read('runtime/scripts/build-runtime-bundle.sh').split('"$BRIDGE_S
 const row = 'grassbag-android-gbridge';
 const project = process.env.GRASSBAG_DSH_TEST_ROOT;
 const udsRequired = process.env.GRASSBAG_DSH_TEST_UDS === '1';
+const socketRoot = process.env.GRASSBAG_DSH_SOCKET_ROOT;
 
 test('Android first extraction and both runtime modes assign one stable bridge identity', () => {
   const patch = read(kotlin + 'AndroidBridgePatch.kt');
@@ -49,15 +50,15 @@ async function freePort() {
 // the AgentLoop's model request and dispatch. Exercise real session creation,
 // profile reconfiguration, a connected app, and a scoped second turn.
 for (const mode of ['slim', 'full', 'desktop']) {
-  test('first and subsequent miniapp_list keep the same profile and socket: ' + mode, {
+  const local = mode !== 'desktop';
+  const uds = local && udsRequired;
+  test(`first and subsequent miniapp_list keep the same profile and socket: ${mode} (${uds ? 'uds' : 'web'})`, {
     skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to an isolated DSH installation',
     timeout: 60000,
   }, async t => {
     const req = createRequire(resolve(project, 'package.json'));
     const WebSocket = req('ws');
-    const work = mkdtempSync('/tmp/gb-preset-');
-    const local = mode !== 'desktop';
-    const uds = local && udsRequired;
+    const work = mkdtempSync(join(socketRoot ?? '/tmp', 'gb-preset-'));
     const home = join(work, 'home');
     const file = join(work, 'trace');
     const sock = join(work, 'b.sock');
@@ -102,6 +103,10 @@ for (const mode of ['slim', 'full', 'desktop']) {
     ], { cwd: work, stdio: ['ignore', 'pipe', 'pipe'], env: {
       PATH: process.env.PATH, TMPDIR: work, HOME: work, DSH_HOME: home, GRASSBAG_TRACE: file,
       GBRIDGE_LAN_ENABLED: '0', GBRIDGE_MDNS: '0',
+      ...(socketRoot ? {
+        NODE_OPTIONS: process.env.NODE_OPTIONS,
+        GRASSBAG_DSH_SOCKET_ROOT: socketRoot,
+      } : {}),
       ...(local ? { GBRIDGE_LOCAL_ANDROID: '1', GBRIDGE_DSH_BOOT: '1' } : {}),
       ...(uds ? { GBRIDGE_UNIX_SOCKET: sock, GBRIDGE_SECRETS_FILE: secret } : {}),
     } });
@@ -110,7 +115,18 @@ for (const mode of ['slim', 'full', 'desktop']) {
     assert.equal(new URL(url).port, String(port));
     let headers;
     if (uds) {
-      await until(() => existsSync(sock), 'UDS required but unavailable');
+      await until(() => existsSync(sock) && (statSync(sock).mode & 0o777) === 0o600,
+        'private 0600 UDS required but unavailable');
+      const denied = await new Promise((ok, fail) => {
+        const req = request({ socketPath: sock, path: '/gbridge/v1/capabilities' }, res => {
+          res.resume();
+          ok(res.statusCode);
+        });
+        req.once('error', fail);
+        req.setTimeout(5000, () => req.destroy(new Error('fixture UDS timeout')));
+        req.end();
+      });
+      assert.equal(denied, 401, 'UDS without fixture credential must fail closed');
       headers = { authorization: 'Bearer ' + key };
     } else {
       // Both carriers must still refuse requests before an authenticated login.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -74,6 +74,58 @@ async function dispatchRoute(router, method, url, body = null, { mode = 'shared-
     json: ct.includes('application/json') && rawBuf.length > 0 ? JSON.parse(rawBuf.toString('utf8')) : null,
   };
 }
+
+test('live DSH preset availability is not overwritten by a disabled SDK bundle', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gb-preset-roster-'));
+  try {
+    const localDir = join(root, 'retired');
+    mkdirSync(localDir);
+    writeFileSync(join(localDir, 'package.json'), JSON.stringify({
+      name: 'fixture-local-retired', grassbagPreset: { id: 'retired' },
+    }));
+    const row = id => ({ rowId: 'preset-' + id, moduleName: '@deepseek-ai/dsh-agent-preset' });
+    const web = { name: '@deepseek-ai/dsh-web-app', enabled: true, installed: false,
+      removable: false, rows: ['standard', 'chat', 'minimal', 'broken', 'explicitly-disabled'].map(row) };
+    const sdk = { name: '@deepseek-ai/dsh-sdk-preset', enabled: false, installed: false,
+      removable: false, rows: [...web.rows, row('via-profile'), row('not-loaded')] };
+    const retired = { name: 'fixture-local-retired', enabled: false, removable: true, rows: [row('retired')] };
+    for (const bundles of [[web, sdk, retired], [sdk, web, retired]]) {
+      const gateway = {
+        has: ep => ['agentPresets/list', 'pluginManager/listBundles'].includes(ep),
+        async call(ep) {
+          if (ep === 'pluginManager/listBundles') return bundles;
+          assert.equal(ep, 'agentPresets/list');
+          return { presets: [
+            { id: 'standard', isDefault: true }, { id: 'chat' }, { id: 'minimal' },
+            { id: 'broken', broken: 'preset could not load' },
+            { id: 'explicitly-disabled', enabled: false },
+            // A preset can also be loaded directly from an active profile,
+            // leaving just the inactive SDK copy in the bundle catalog.
+            { id: 'via-profile' },
+          ] };
+        },
+      };
+      const list = await listPresetsEnriched({ ctx: { gbridgePresetsRoot: root }, gateway });
+      const rows = Object.fromEntries(list.presets.map(p => [p.id, p]));
+      assert.equal(list.selectedDefault, 'standard');
+      assert.equal(rows.standard.isDefault, true);
+      for (const id of ['standard', 'chat', 'minimal']) {
+        assert.equal(rows[id].enabled, true, id);
+        assert.equal(rows[id].bundleName, web.name, id);
+        assert.equal(rows[id].removable, false, id);
+      }
+      assert.equal(rows['via-profile'].enabled, true);
+      assert.equal(rows['via-profile'].removable, false);
+      assert.equal(rows['explicitly-disabled'].enabled, false);
+      assert.equal(rows.broken.broken, 'preset could not load');
+      assert.equal(rows['not-loaded'], undefined);
+      assert.equal(rows.retired.enabled, false);
+      assert.equal(rows.retired.isDefault, false);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('preset-manager imports DSH patch .zip preserving !!js tags, supports CRUD, and round-trips export .zip', async () => {
   const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-preset-test-'));

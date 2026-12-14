@@ -2545,9 +2545,12 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
   const localById = new Map(localList.map((p) => [p.id, p]));
   const bundleByName = new Map(allBundles.map((b) => [String(b?.name || ''), b]));
 
-  // Map presetId -> third-party/official bundle if declared in `rows` (`preset-<id>`)
+  // Only active bundles can describe the provenance of a live preset.
+  // DSH 0.3 also lists inactive profile templates: its Web and SDK profiles
+  // declare the same row IDs, even when the SDK profile was never enabled.
   const presetBundleMap = new Map();
   for (const b of allBundles) {
+    if (b?.enabled === false) continue;
     const rows = Array.isArray(b?.rows) ? b.rows : [];
     for (const r of rows) {
       if (String(r?.moduleName || '') === '@deepseek-ai/dsh-agent-preset') {
@@ -2564,7 +2567,8 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
     const id = String(p?.id || '').trim();
     if (!id) continue;
     const local = localById.get(id);
-    const ownerBundle = (local ? bundleByName.get(local.bundleName) : null) || presetBundleMap.get(id) || null;
+    const localBundle = local ? bundleByName.get(local.bundleName) : null;
+    const ownerBundle = localBundle ?? presetBundleMap.get(id) ?? null;
     const isProtected = PROTECTED_PRESET_IDS.has(id);
     const isLocal = Boolean(local);
     // DSH core profile bundles (e.g. `@deepseek-ai/dsh-base`) set `official: false, removable: false`.
@@ -2592,7 +2596,9 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
       managedByGrassbag: isLocal,
       editable: isLocal,
       removable: isLocal || (Boolean(ownerBundle?.removable) && !isProtected),
-      enabled: ownerBundle ? ownerBundle.enabled !== false : true,
+      // agentPresets/list is the live registry. A same-ID bundle declaration
+      // is not an availability signal; keep explicit GrassBag-local disables.
+      enabled: p?.enabled !== false && localBundle?.enabled !== false,
       pendingRestart: false,
       order: local?.order ?? null,
       pluginCount: local ? local.plugins.length : null,

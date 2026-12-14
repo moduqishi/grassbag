@@ -274,5 +274,43 @@ for (const mode of ['slim', 'full', 'desktop']) {
         assert.equal((await call('capabilities')).bootId, boot);
       });
     }
+
+    await t.test('use the real preset registry, not inactive profile bundle copies', async () => {
+      const listed = async () => (await call('presets')).presets;
+      const before = await listed();
+      const builtin = before.presets.find(p => p.id === 'standard');
+      const alternative = before.presets.find(p => p.id === 'minimal');
+      assert.equal(builtin?.enabled, true, 'the active Standard preset is available');
+      assert.equal(alternative?.enabled, true, 'the active Minimal preset is available');
+      assert.equal(before.selectedDefault, 'standard');
+
+      const localPreset = await call('presets', {
+        id: 'offline-role-test', name: 'Offline role fixture',
+        personaPrefix: 'Return a short plain-language acknowledgement.',
+      });
+      assert.equal(localPreset.preset.id, 'offline-role-test');
+      const imported = (await listed()).presets.find(p => p.id === 'offline-role-test');
+      assert.equal(imported.enabled, true);
+      assert.equal(imported.pendingRestart, false);
+
+      for (const id of ['offline-role-test', 'minimal', 'standard']) {
+        const result = await call('presets/select', { agentPreset: id });
+        assert.equal(result.scope, 'default');
+        assert.equal(result.agentPreset, id);
+        assert.equal((await listed()).selectedDefault, id,
+          'fresh GrassBag catalogue must retain the actual DSH selection');
+      }
+      const blank = await call('sessions', {
+        permission: 'workspace-write', presetId: 'standard',
+        provider: 'offline-only', model: 'synthetic',
+      });
+      const sid = blank.session.sessionId ?? blank.session.id;
+      assert.ok(sid);
+      const changed = await call('presets/select', { sessionId: sid, agentPreset: 'minimal' });
+      assert.equal(changed.scope, 'session');
+      assert.equal(changed.result, 'minimal');
+      assert.equal((await listed()).selectedDefault, 'standard',
+        'session-only bridge selection does not change the host default');
+    });
   });
 }

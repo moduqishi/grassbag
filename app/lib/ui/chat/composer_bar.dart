@@ -2122,6 +2122,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       refItem['detached'] == true || refItem['kind'] == 'session';
 
   void _removePickedReference(String path) {
+    if (_lastQueueEditorText != null) _queueEditRevision++;
     final idx = _pickedReferences.indexWhere((r) => r['path'] == path);
     final wasDetached = idx >= 0 && _isDetachedReference(_pickedReferences[idx]);
     setState(() {
@@ -2517,6 +2518,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   @override
   void dispose() {
+    _releaseRestoredQueue();
     _sendTapGuard?.cancel();
     _refDebounceTimer?.cancel();
     _draftSyncTimer?.cancel();
@@ -4151,6 +4153,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   void _onTextChanged() {
     if (_suppressDraftSync) return;
     final val = widget.controller.value;
+    if (_lastQueueEditorText != null && val.text != _lastQueueEditorText) {
+      _queueEditRevision++;
+      _lastQueueEditorText = val.text;
+    }
     final nowComposing = val.composing.isValid && !val.composing.isCollapsed;
     final compositionChanged = _wasImeComposing != nowComposing;
     if (_wasImeComposing && !nowComposing) {
@@ -4685,6 +4691,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _applyExternalComposerInsert(ComposerExternalInsert cmd) {
+    if (_lastQueueEditorText != null) _queueEditRevision++;
     final recall = cmd.queueRecall;
     var draft = cmd.hydrateDraftText;
     var references = cmd.hydrateReferences;
@@ -4918,7 +4925,57 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
   }
 
+  // A rollback is owned by that single POST only until the first new edit.
+  // Revision, not text equality, distinguishes a deliberate same-text draft
+  // (even delete + retype inside the 400ms persistence debounce).
+  int _queueEditRevision = 0;
+  QueueReceipt? _restoredQueueReceipt;
+  String? _lastQueueEditorText;
+
+  void _releaseRestoredQueue() {
+    _restoredQueueReceipt?.detach();
+    _restoredQueueReceipt = null;
+    _lastQueueEditorText = null;
+  }
+
+  void _watchRestoredQueue(
+    QueueReceipt receipt,
+    ChatQueueScope scope, {
+    required bool ownsRollback,
+  }) {
+    _restoredQueueReceipt = receipt;
+    _lastQueueEditorText = widget.controller.text;
+    final revision = _queueEditRevision;
+    final quote = _activeQuote;
+    final refs = List.of(_pickedReferences);
+    final attachments = ref.read(appProvider).pendingAttachments;
+    receipt.onLateAcceptance(() {
+      if (!mounted || !identical(receipt, _restoredQueueReceipt)) return;
+      _releaseRestoredQueue();
+      final snap = ref.read(appProvider);
+      final ctrl = ref.read(appProvider.notifier);
+      if (snap.queueScope != scope) return;
+      if (receipt.warningId != null && receipt.warningId == snap.toast?.id) ctrl.dismissToast();
+      if (!ownsRollback || !receipt.ownsDraft || revision != _queueEditRevision ||
+          widget.editingContextNotifier?.value != null ||
+          !identical(quote, _activeQuote) || !listEquals(refs, _pickedReferences) ||
+          !listEquals(attachments, snap.pendingAttachments) ||
+          ctrl.getComposerDraftForActiveHost() != _serializedDraftText()) {
+        return;
+      }
+      if (attachments.isNotEmpty) ctrl.setPendingAttachments(const []);
+      _setControllerDraftSafely('');
+      setState(() {
+        _pickedReferences.clear();
+        _activeQuote = null;
+      });
+      ctrl.setComposerDraftForScope(scope.host, scope.session, '');
+      ctrl.showToast('主机已确认接收，无需重发', tone: ToastTone.info);
+    });
+  }
+
   void _resetTransientComposerUi() {
+    _releaseRestoredQueue();
     _sendTapGuard?.cancel();
     _refDebounceTimer?.cancel();
     _refReqSeq++;
@@ -5182,6 +5239,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     // same pointer sequence must not stop the turn that just replaced Send.
     _sendTapGuard?.cancel();
     _sendTapGuard = Timer(const Duration(milliseconds: 280), () => _sendTapGuard = null);
+    _releaseRestoredQueue();
     // Persist the unconfirmed prompt BEFORE clearing the visual controller so an app kill,
     // crash, offline failure, or RPC error NEVER loses the user's draft!
     if (editCtx == null) {
@@ -5255,8 +5313,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         _flushDraftSync();
       }
     }
-    final sent = await ref.read(appProvider.notifier).sendPrompt(
+    final submittedRevision = _queueEditRevision;
+    final submittingQueue = !shouldBranchEdit && appSnapshot.isStreaming &&
+        (mode == 'queue' || mode == 'steer' || mode == 'auto');
+    if (submittingQueue) _lastQueueEditorText = widget.controller.text;
+    QueueReceipt? unconfirmed;
+    final delivered = await ref.read(appProvider.notifier).sendPrompt(
           promptToSend,
+          onUnconfirmedQueue: (receipt) => unconfirmed = receipt,
           mode: shouldBranchEdit ? 'auto' : mode,
           references: activeRefs.isEmpty ? null : activeRefs,
           explicitAttachments: savedAttachments.isEmpty ? null : savedAttachments,
@@ -5265,13 +5329,25 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           quoteSourceLabel: savedQuote?.sourceLabel,
           quoteTurnId: savedQuote?.turnId,
         );
-    if (!mounted) return;
+    final pending = unconfirmed;
+    final sent = delivered || pending?.accepted == true;
+    if (!mounted) {
+      pending?.detach();
+      return;
+    }
     final curState = ref.read(appProvider);
+    if (submittingQueue && appSnapshot.hosts.any((h) => h.id == startHostId) &&
+        !curState.hosts.any((h) => h.id == startHostId && h.address == appSnapshot.activeHost.address)) {
+      pending?.detach();
+      setState(() => _submitting = false);
+      return;
+    }
     // `sessionRenderGen` stays invariant across Empty Chat -> `pending-session-*` -> real UUID promotion,
     // while switching sessions or hosts ALWAYS increments `sessionRenderGen` — fixing first-turn `sameScope`!
     final sameScope =
         curState.activeHostId == startHostId && curState.sessionRenderGen == expectedRenderGen;
     if (!sameScope) {
+      pending?.detach();
       // User switched hosts or sessions while sending; never overwrite the new composer.
       if (startedInTempChat) {
         // Temporary chat already exited or reset: never restore or persist ephemeral prompt
@@ -5290,13 +5366,26 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           final saved = prevDraft.trim().isEmpty ? rawText : '$rawText\n\n$prevDraft';
           ctrl.setComposerDraftForScope(startHostId, startSessionId, saved);
         }
-        ctrl.showToast('原消息未发送，已保留在原会话草稿中', tone: ToastTone.info);
+        ctrl.showToast(
+          pending == null ? '原消息未发送，已保留在原会话草稿中' : '接收状态未确认，请先核对原对话和队列',
+          tone: ToastTone.info,
+        );
       }
       return;
     }
+    final ownsRollback = editCtx == null && widget.controller.text.isEmpty &&
+        submittedRevision == _queueEditRevision &&
+        listEquals(appSnapshot.pendingAttachments, curState.pendingAttachments);
+    _lastQueueEditorText = null;
     setState(() => _submitting = false);
     if (sent) {
-      _pickedReferences.clear();
+      // A later choice can have the same filename. Retire only the
+      // reference objects included in this POST, not a new selection.
+      if (submittingQueue) {
+        _pickedReferences.removeWhere((ref) => savedRefs.any((old) => identical(old, ref)));
+      } else {
+        _pickedReferences.clear();
+      }
       _stashedPickedReferences = const [];
       _stashedQuote = null;
       // Server confirmed receipt: now clear the persisted pre-send draft (while keeping any
@@ -5338,10 +5427,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       widget.onMessageSent?.call();
     } else if (rawText.isNotEmpty || savedQuote != null) {
       // Never drop user's failed prompt, quote card, or `@` refs even if they started typing while in flight!
-      _pickedReferences
-        ..clear()
-        ..addAll(savedRefs);
-      if (savedQuote != null) {
+      if (!submittingQueue || submittedRevision == _queueEditRevision) {
+        _pickedReferences
+          ..clear()
+          ..addAll(savedRefs);
+      }
+      if (savedQuote != null && _activeQuote == null) {
         setState(() => _activeQuote = savedQuote);
       }
       if (editCtx != null && !shouldBranchEdit) {
@@ -5361,6 +5452,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         }
       }
     }
+    if (pending != null) {
+      if (!sent) {
+        _watchRestoredQueue(pending, curState.queueScope, ownsRollback: ownsRollback);
+      } else {
+        pending.detach();
+      }
+    }
     if (hadFocus && mounted && !widget.focusNode.hasFocus) {
       widget.focusNode.requestFocus();
     }
@@ -5368,6 +5466,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<List<ComposerAttachment>>(appProvider.select((s) => s.pendingAttachments), (prev, next) {
+      if (_restoredQueueReceipt != null && !listEquals(prev, next)) _queueEditRevision++;
+    });
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
       if (prev != null && prev != next) {
         _flushPendingDraftToOutgoingScope(_draftScopeHostId ?? prev, _draftScopeSessionId);

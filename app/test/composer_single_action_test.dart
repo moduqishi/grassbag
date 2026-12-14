@@ -33,6 +33,7 @@ class _Sink extends GrassBagController {
     String? quoteSourceLabel,
     String? quoteTurnId,
     bool preserveClearedQueueToDraft = true,
+    void Function(QueueReceipt)? onUnconfirmedQueue,
     bool allowEphemeralRecovery = true,
     String? recoveredBubbleKey,
   }) async {

@@ -396,12 +396,14 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
   assert.equal(dispatched.length, callsBeforeReplay, 'must not cancel or drain twice');
 
   // Positive receipts are scoped, opt-in, and never replay a prompt.
-  await send('not-accepted');
+  const refused = await send('not-accepted', '拒绝', 'queue');
+  assert.equal(refused.body.result.accepted, false);
+  await send('steer-receipt', '同文', 'steer');
   const afterSends = prompts();
-  const check = 'checkRequestIds=once,once,unknown,second,not-accepted';
+  const check = 'checkRequestIds=once,once,unknown,second,not-accepted,unique-queue,steer-receipt';
   const history = await jsonReq(port, '/sessions/' + sid + '/turns?' + check);
   assert.equal(history.status, 200);
-  assert.deepEqual(history.body.acceptedRequestIds, ['once', 'second']);
+  assert.deepEqual(history.body.acceptedRequestIds, ['once', 'second', 'unique-queue', 'steer-receipt']);
   const other = await jsonReq(port, '/sessions/another/turns?' + check);
   assert.deepEqual(other.body.acceptedRequestIds, []);
   const ordinary = await jsonReq(port, '/sessions/' + sid + '/turns');

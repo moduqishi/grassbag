@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:grassbag/main.dart' show GrassBagApp;
 import 'package:grassbag/ui/chat/composer_bar.dart';
@@ -56,6 +57,9 @@ class _MockEphemeralHost {
   bool ordinaryPageEmpty = false;
   List<Map<String, dynamic>>? historyOverride;
   bool acceptMessage = true;
+  bool unknownAck = false;
+  String? lastMessageLease;
+  List<String> referencePaths = [];
   final List<String> receiptProbes = [];
   final List<String> acceptedRequestIds = [];
   String? lastReply;
@@ -400,6 +404,10 @@ class _MockEphemeralHost {
         }
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
+        lastMessageLease = payload['ephemeralLease'] as String?;
+        referencePaths = [
+          for (final row in (payload['references'] as List? ?? const [])) row['path'] as String,
+        ];
         sentMessageSessionIds.add(sid);
         attemptIds.add(payload['clientRequestId']?.toString() ?? '');
         modes.add(payload['mode']?.toString() ?? 'auto');
@@ -434,7 +442,7 @@ class _MockEphemeralHost {
         }
         await resJson({
           'v': 1,
-          'result': {'accepted': acceptMessage},
+          if (!unknownAck) 'result': {'accepted': acceptMessage},
           if (autoInboxReply != null) 'queue': autoInboxReply,
         });
         return;
@@ -544,8 +552,11 @@ class _MockEphemeralHost {
       }
       if (path.endsWith('/ephemeral') && retainOnReload) {
         proofChecks++;
+        final reqId = req.uri.queryParameters['requestId'];
         await resJson({
           'v': 1, 'ephemeral': true, 'sessionId': 'ephem-live-1',
+          if (reqId != null) 'requestId': reqId,
+          if (reqId != null) 'delivery': acceptedRequestIds.contains(reqId) ? 'accepted' : 'unknown',
           'ephemeralLease': 'test-grant-on-reload',
         });
         return;
@@ -2299,6 +2310,339 @@ void main() {
     expect(ctrl.state.pendingOutbox, isEmpty);
     expect(ctrl.getComposerDraftForActiveHost(), '我的下一项也要继续');
     expect(host.attemptIds, hasLength(1));
+  });
+
+  for (final temporary in [false, true]) {
+    for (final scenario in [
+      'declined', 'unknown', 'accepted', 'early', 'late', 'ws', 'same-text',
+      'edited-during-send', 'attachment', 'replace-attachment', 'replace-reference', 'during-reference', 'accepted-reference',
+      'receipt', 'wrong-receipt', 'legacy-match', 'legacy-no-match',
+      if (!temporary) 'late-receipt',
+    ]) {
+      testWidgets('queue receipt: $scenario (temporary: $temporary)', (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        addTearDown(tester.view.reset);
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '历史对话'
+          ..retainOnReload = true
+          ..exposeQueue = true;
+        final container = ProviderContainer();
+        final ctrl = (await tester.runAsync(() async {
+          final c = temporary ? await connectTemporary(host, provided: container)
+              : await connectOrdinary(host, provided: container);
+          if (temporary) expect(await c.sendPrompt('正在生成'), isTrue);
+          return c;
+        }))!;
+        final before = host.attemptIds.length;
+        ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: container, child: const GrassBagApp(skipLaunchGate: true)));
+        Future<void> tick([int n = 5]) async {
+          for (var i = 0; i < n; ++i) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 13)));
+            await tester.pump(const Duration(milliseconds: 112));
+          }
+        }
+        await tick();
+        final editor = find.byType(EditableText).first;
+        String draft() => tester.widget<EditableText>(editor).controller.text;
+        final sid = ctrl.state.activeSessionId!;
+        final withAttachment = scenario.contains('attachment');
+        const original = ComposerAttachment(
+          id: 'first', name: '清单.txt', mimeType: 'text/plain', sizeBytes: 10, uploadedId: 'file-1',
+        );
+        const replacement = ComposerAttachment(
+          id: 'second', name: '清单.txt', mimeType: 'text/plain', sizeBytes: 10, uploadedId: 'file-2',
+        );
+        host.returnQueue = scenario == 'accepted';
+        host.acceptMessage = false;
+        host.unknownAck = scenario == 'unknown' || scenario.startsWith('legacy');
+        host.autoInboxReply = [];
+        host.rejectMessage = !host.unknownAck && scenario != 'declined';
+        host.holdMessageResponse = Completer<void>();
+        const raw = '  队列中的下一条\n';
+        if (withAttachment) ctrl.setPendingAttachments([original]);
+        final reference = scenario.endsWith('-reference');
+        if (reference) {
+          ctrl.insertComposerReference('a/notes.md', label: 'notes.md', insertIntoText: false);
+          await tick(2);
+        }
+        await tester.enterText(editor, raw);
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+        await tick();
+        expect(host.attemptIds.length, before + 1);
+        expect(host.modes.last, 'queue');
+        final req = host.attemptIds.last;
+        expect(host.lastMessageLease, temporary ? 'test-grant-on-reload' : isNull);
+        final row = {'id': 'item-confirmed', 'rpcId': req, 'mode': 'queue', 'text': raw.trim()};
+        Future<void> sync() async {
+          await tester.runAsync(() => ctrl.retryLoadActiveSession());
+          await tick();
+        }
+        Future<void> deliver() async {
+          if (scenario == 'ws') {
+            host.activeWs!.add(jsonEncode({
+              'op': 'event', 'seq': 47, 'channel': 'session:$sid', 'type': 'queue.updated',
+              'data': {'sessionId': sid, 'eventSeq': 47, 'queue': [row]},
+            }));
+            await tick();
+          } else {
+            host.queue.add(row);
+            await sync();
+          }
+          final confirmed = ctrl.state.queuedMessages.where((q) => q.serverAcked && q.rpcId == req);
+          expect(confirmed, hasLength(1));
+          expect(confirmed.single.rawSerializedText, raw);
+          if (withAttachment) expect(confirmed.single.attachments, [original]);
+          if (temporary) expect(ctrl.state.turns, isNotEmpty);
+        }
+        if (scenario == 'early') await deliver();
+        if (scenario == 'receipt' || scenario == 'wrong-receipt') {
+          host.acceptedRequestIds.add(scenario == 'receipt' ? req : 'foreign-id');
+        }
+        if (scenario.startsWith('legacy')) {
+          host.autoInboxReply = [
+            {...row, if (scenario == 'legacy-no-match') 'rpcId': 'other-request'},
+          ];
+        }
+        Future<void> replaceReference() async {
+          // Replace a/notes.md with b/notes.md, keeping the same display name.
+          final token = find.text('notes.md', findRichText: true);
+          expect(token, findsOneWidget);
+          final chip = find.ancestor(of: token, matching: find.byType(Row)).at(1);
+          final close = find.descendant(of: chip, matching: find.byIcon(CupertinoIcons.xmark));
+          await tester.tap(close);
+          await tick(5);
+          expect(token, findsNothing);
+          ctrl.insertComposerReference('b/notes.md', label: 'notes.md', insertIntoText: false);
+          await tick(3);
+          expect(token, findsOneWidget);
+        }
+        if (scenario == 'during-reference' || scenario == 'accepted-reference') {
+          await replaceReference();
+          if (scenario == 'accepted-reference') {
+            host.rejectMessage = false;
+            host.acceptMessage = true;
+            host.autoInboxReply = [row];
+          }
+        }
+        if (scenario == 'edited-during-send') {
+          await tester.enterText(editor, raw);
+          await tester.pump();
+        }
+        host.holdMessageResponse!.complete();
+        await tick();
+        final toast = ctrl.state.toast?.text;
+        final initiallyAccepted = const ['accepted', 'early', 'receipt', 'legacy-match', 'accepted-reference'].contains(scenario);
+        expect(draft(), initiallyAccepted ? '' : raw);
+        if (scenario == 'declined') {
+          expect(toast, contains('拒绝'));
+        } else if (!initiallyAccepted) {
+          expect(toast, contains('未确认'));
+        }
+        if (withAttachment) expect(ctrl.state.pendingAttachments, [original]);
+        if (scenario == 'same-text') {
+          // Delete and retype while the persistence debounce is still open.
+          await tester.enterText(editor, '另一份草稿');
+          await tester.enterText(editor, raw);
+          await tester.pump();
+        } else if (scenario == 'replace-attachment') {
+          ctrl.setPendingAttachments([replacement]);
+        } else if (scenario == 'replace-reference') {
+          await replaceReference();
+        }
+        final later = const [
+          'late', 'ws', 'same-text', 'edited-during-send',
+          'attachment', 'replace-attachment', 'replace-reference', 'during-reference',
+        ].contains(scenario);
+        if (later) await deliver();
+        if (scenario == 'late-receipt') {
+          host.acceptedRequestIds.add(req);
+          await sync();
+        }
+        final cleared = initiallyAccepted ||
+            const ['late-receipt', 'late', 'ws', 'attachment'].contains(scenario);
+        expect(draft(), cleared ? '' : raw);
+        expect(ctrl.getComposerDraftForActiveHost(), cleared ? '' : raw);
+        if (later || scenario == 'late-receipt') {
+          expect(ctrl.state.toast?.text, isNot(contains('未确认')));
+        }
+        if (scenario == 'replace-attachment') {
+          expect(ctrl.state.pendingAttachments, [replacement]);
+        } else {
+          expect(ctrl.state.pendingAttachments, isEmpty);
+        }
+        expect(host.attemptIds.length, before + 1);
+        expect(host.queueChanges, isEmpty);
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        if (reference) {
+          expect(host.referencePaths, ['a/notes.md']);
+          // Only a second deliberate tap can issue this second request.
+          if (draft().isEmpty) await tester.enterText(editor, raw);
+          host.returnQueue = true;
+          ctrl.state = ctrl.state.copyWith(isStreaming: true);
+          await tick(2);
+          await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+          await tick();
+          expect(host.attemptIds.length, before + 2);
+          expect(host.attemptIds.last, isNot(req));
+          expect(host.referencePaths, ['b/notes.md']);
+        }
+        if (temporary) {
+          expect(host.receiptProbes, isEmpty);
+          ctrl.exitTemporaryChat(silent: true);
+        } else {
+          ctrl.startNewChat();
+        }
+        await tick();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 15));
+        if (temporary) {
+          final prefs = await SharedPreferences.getInstance();
+          final dump = prefs.getKeys().map(prefs.get).join();
+          expect(dump, isNot(contains(raw.trim())));
+          expect(dump, isNot(contains(req)));
+        }
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  for (final temporary in [false, true]) {
+    test('queue receipt: explicit steer twice is two distinct requests (temporary: $temporary)', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原始对话'
+        ..retainOnReload = true
+        ..returnQueue = true;
+      final ctrl = temporary ? await connectTemporary(host) : await connectOrdinary(host);
+      if (temporary) expect(await ctrl.sendPrompt('开始'), isTrue);
+      final before = host.attemptIds.length;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      for (var i = 0; i < 2; i++) {
+        expect(await ctrl.sendPrompt('同一条插话', mode: 'steer'), isTrue);
+      }
+      final ids = host.attemptIds.skip(before);
+      expect(ids.toSet(), hasLength(2));
+      expect(host.modes.skip(before), ['steer', 'steer']);
+      expect(ctrl.state.queuedMessages.map((row) => row.rpcId), ids);
+      expect(ctrl.state.queuedMessages.every((row) => row.serverAcked), isTrue);
+      expect(host.queueChanges, isEmpty);
+      if (temporary) ctrl.exitTemporaryChat(silent: true);
+    });
+
+    test('queue receipt: malformed steer and other-session evidence cannot consume a draft (temporary: $temporary)', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原始对话'
+        ..retainOnReload = true
+        ..exposeQueue = true;
+      final ctrl = temporary ? await connectTemporary(host) : await connectOrdinary(host);
+      if (temporary) expect(await ctrl.sendPrompt('开始'), isTrue);
+      final before = host.attemptIds.length;
+      host.unknownAck = true;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      QueueReceipt? witness;
+      expect(await ctrl.sendPrompt('只在本次会话', mode: 'steer',
+          onUnconfirmedQueue: (receipt) => witness = receipt), isFalse);
+      final request = host.attemptIds.last;
+      final row = {'id': 'different-server-id', 'rpcId': request, 'text': '只在本次会话', 'mode': 'steer'};
+      final sid = ctrl.state.activeSessionId!;
+      host.activeWs!.add(jsonEncode({
+        'op': 'event', 'seq': 61, 'channel': 'session:other', 'type': 'queue.updated',
+        'data': {'sessionId': 'other', 'queue': [
+          {...row, 'id': 'another-queue-item', 'text': '其他作用域'},
+        ]},
+      }));
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(witness!.accepted, isFalse);
+      expect(ctrl.queuedSessionsForActiveHost().expand((session) => session.items)
+          .where((item) => item.id == 'another-queue-item').single.rawSerializedText, isNull);
+      if (temporary) {
+        ctrl.exitTemporaryChat(silent: true);
+        ctrl.setComposerDraftForActiveHost('普通草稿');
+        host.activeWs!.add(jsonEncode({
+          'op': 'event', 'seq': 62, 'channel': 'session:$sid', 'type': 'queue.updated',
+          'data': {'sessionId': sid, 'queue': [row]},
+        }));
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+        expect(ctrl.getComposerDraftForActiveHost(), '普通草稿');
+        expect(ctrl.queuedSessionsForActiveHost().expand((session) => session.items)
+            .any((item) => item.id == 'different-server-id'), isFalse);
+        expect(host.receiptProbes, isEmpty);
+      } else {
+        final second = _MockEphemeralHost()
+          ..exposeQueue = true
+          ..ordinaryHistory = '另一台电脑'
+          ..acceptedRequestIds.add(request)
+          ..queue.add(row);
+        await second.start();
+        addTearDown(second.stop);
+        final target = ctrl.addRemoteHost('http://127.0.0.1:${second.port}/?token=test-tok',
+            name: 'Second', autoProbe: false, silent: true)!;
+        await ctrl.switchHost(target.id, awaitConnect: true);
+        ctrl.selectSession(sid);
+        await waitUntil(() => ctrl.state.activeSessionId == sid && !ctrl.state.loadingSession);
+        ctrl.setComposerDraftForActiveHost('同一条插话');
+        await ctrl.retryLoadActiveSession();
+        expect(ctrl.state.queuedMessages.single.rpcId, request);
+        expect(ctrl.state.queuedMessages.single.rawSerializedText, isNull);
+        expect(second.receiptProbes, isEmpty);
+        expect(second.sentMessageSessionIds, isEmpty);
+        expect(ctrl.getComposerDraftForActiveHost(), '同一条插话');
+      }
+      expect(witness!.accepted, isFalse);
+      expect(host.modes.skip(before), ['steer']);
+      expect(host.attemptIds.length, before + 1);
+      expect(host.queueChanges, isEmpty);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+    });
+  }
+
+  test('queue receipt: a recycled private ID uses only the new public inbox, never a late frame', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '普通对话'
+      ..retainOnReload = true
+      ..exposeQueue = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('私聊原始请求'), isTrue);
+    final sid = ctrl.state.activeSessionId!;
+    final original = host.attemptIds.single;
+    ctrl.exitTemporaryChat(silent: true);
+    await waitUntil(() => host.deletedEphemeralIds.contains(sid));
+    void delayed(int seq) => host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': seq, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {'sessionId': sid, 'queue': [
+        {'id': 'expired-private-item', 'rpcId': original, 'text': '过期队列内容', 'mode': 'queue'},
+      ]},
+    }));
+    final pages = host.temporaryPageRequests;
+    delayed(80);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(host.temporaryPageRequests, pages);
+    expect(ctrl.queuedSessionsForActiveHost(), isEmpty);
+    host.ordinarySessionId = sid;
+    host.queue.add({'id': 'public-first', 'rpcId': 'new-post', 'text': '新的普通对话', 'mode': 'queue'});
+    await ctrl.refreshSessionsList();
+    expect(ctrl.state.sessions.single.id, sid);
+    delayed(81);
+    await waitUntil(() => ctrl.queuedSessionsForActiveHost().isNotEmpty);
+    expect(ctrl.queuedSessionsForActiveHost().single.items.single.id, 'public-first');
+    ctrl.selectSession(sid);
+    await waitUntil(() => ctrl.state.activeSessionId == sid && !ctrl.state.loadingSession);
+    ctrl.setComposerDraftForActiveHost('保留这份草稿');
+    host.queue
+      ..clear()
+      ..add({'id': 'public-next', 'rpcId': 'second-post', 'text': '另一个普通任务', 'mode': 'steer'});
+    delayed(82);
+    await waitUntil(() => ctrl.state.queuedMessages.any((q) => q.id == 'public-next'));
+    expect(ctrl.state.queuedMessages.single.id, 'public-next');
+    expect(ctrl.getComposerDraftForActiveHost(), '保留这份草稿');
+    expect(ctrl.queuedSessionsForActiveHost().expand((s) => s.items)
+        .where((q) => q.id == 'expired-private-item'), isEmpty);
+    expect(ctrl.state.pendingOutbox, isEmpty);
+    expect(host.attemptIds, [original]);
+    expect(host.queueChanges, isEmpty);
+    expect(host.receiptProbes, isEmpty);
   });
 
   test('outbox: HTTP success without prompt admission is not a receipt', () async {

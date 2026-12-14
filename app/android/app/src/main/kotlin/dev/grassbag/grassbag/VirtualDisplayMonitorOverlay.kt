@@ -815,10 +815,22 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             elevation = dp(ctx, 12).toFloat()
             setPadding(dp(ctx, 10), dp(ctx, 7), dp(ctx, 11), dp(ctx, 7))
             isClickable = true
-            setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                mode = DisplayMode.MONITOR
-                rebuildCurrentWindow(animate = true)
+            setOnClickListener { clicked ->
+                val expectedMode = mode
+                val expectedDisplay = boundDisplayId
+                // Replacing the clicked view during touch dispatch can send it a
+                // reentrant CANCEL while the root is removing its children.
+                mainHandler.post {
+                    if (root !== container || !clicked.isAttachedToWindow ||
+                        expectedMode == DisplayMode.MONITOR || mode != expectedMode ||
+                        expectedDisplay <= Display.DEFAULT_DISPLAY ||
+                        boundDisplayId != expectedDisplay ||
+                        VirtualDisplayController.activeDisplayId() != expectedDisplay
+                    ) return@post
+                    clicked.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    mode = DisplayMode.MONITOR
+                    rebuildCurrentWindow(animate = true)
+                }
             }
         }
         val dot = View(ctx).apply {
@@ -931,6 +943,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     val dy = ev.rawY - startRawY
                     if (!dragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
                         dragging = true
+                        if (isDockedPill) v.isPressed = false
                     }
                     if (dragging) {
                         val minY = bounds.topInset + dp(v.context, 8)
@@ -942,8 +955,20 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     }
                     !isDockedPill
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
+                    // Android can claim an interrupted edge gesture for Back.
+                    // Roll back the uncommitted move without clicking or docking.
+                    if (dragging && root === container && v.isAttachedToWindow) {
+                        params.x = startWinX
+                        params.y = startWinY
+                        runCatching { if (root.isAttachedToWindow) wm.updateViewLayout(root, params) }
+                    }
+                    dragging = false
+                    !isDockedPill // Let the pill's native View clear its pressed state.
+                }
+                MotionEvent.ACTION_UP -> {
                     if (dragging) {
+                        dragging = false
                         val margin = dp(v.context, 8)
                         if (!isDockedPill && (params.x < -viewWidthPx / 5 || params.x > bounds.width - viewWidthPx * 4 / 5)) {
                             savedMonitorY = params.y
@@ -964,10 +989,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         animateSnapX(root, wm, params, targetX)
                         return@setOnTouchListener true
                     }
-                    if (isDockedPill) {
-                        v.performClick()
-                    }
-                    true
+                    // A docked pill's tap follows the regular click and accessibility path.
+                    !isDockedPill
                 }
                 else -> false
             }

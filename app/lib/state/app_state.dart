@@ -29804,17 +29804,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         },
         onSourceChanged: (sourceLabel) {
           if (!mounted) return;
+          // Each line starts a separate download. Publish its label and empty
+          // progress together, and accept its first byte event without delay.
+          _lastDownloadProgressEmit = null;
           _appUpdateSpeedSampleBytes = 0;
           _appUpdateSpeedSampleAt = null;
           _appUpdateSmoothedBps = 0.0;
-          if (state.appUpdateDownloadSource != sourceLabel ||
-              state.appUpdateDownloadSpeedBytesPerSec != 0) {
-            state = state.copyWith(
-              appUpdateDownloadSource: sourceLabel,
-              appUpdateDownloadSpeedBytesPerSec: 0,
-              appUpdateMirrorProbing: sourceLabel.startsWith('正在测速'),
-            );
-          }
+          final probing = sourceLabel.startsWith('正在测速');
+          final total = release.apkSizeBytes ?? 0;
+          state = state.copyWith(
+            appUpdateDownloadSource: sourceLabel,
+            appUpdateDownloadProgress: probing || total <= 0 ? -1.0 : 0.0,
+            appUpdateDownloadBytes: 0,
+            appUpdateTotalBytes: total > 0 ? total : 0,
+            appUpdateDownloadSpeedBytesPerSec: 0,
+            appUpdateMirrorProbing: probing,
+          );
         },
         onAbortReady: (abort) => _appUpdateDownloadAbort = abort,
         isCancelled: () => _appUpdateDownloadCancelled || !mounted,

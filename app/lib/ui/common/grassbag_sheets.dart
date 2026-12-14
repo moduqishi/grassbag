@@ -3326,6 +3326,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
 }
 
 void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? morphFrom}) {
+  final openingScope = ref.read(appProvider).chatScope;
   showGrassBagSheet(
     context,
     title: '角色预设',
@@ -3403,7 +3404,9 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     ),
                     onTap: () {
                       final targetPreset = presets[i];
+                      final current = ref.read(appProvider).chatScope;
                       Navigator.of(ctx).pop();
+                      if (openingScope != current) return;
                       if (targetPreset.isBroken || targetPreset.pendingRestart) {
                         showPresetDetailSheet(context, ref, targetPreset);
                       } else {
@@ -3459,6 +3462,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
 }
 
 void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? morphFrom}) {
+  final openingScope = ref.read(appProvider).chatScope;
   showGrassBagSheet(
     context,
     title: '操作权限',
@@ -3545,7 +3549,9 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
                           );
                           if (!ok || !ctx.mounted) return;
                         }
-                        unawaited(ctrl.setPermission(tierItem.id));
+                        if (ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
+                          unawaited(ctrl.setPermission(tierItem.id));
+                        }
                         if (ctx.mounted) Navigator.of(ctx).pop();
                       },
                     );

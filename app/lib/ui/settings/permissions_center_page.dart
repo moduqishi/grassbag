@@ -685,6 +685,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                       )
                     : null,
                 onTap: () async {
+                  final openingScope = ref.read(appProvider).chatScope;
                   if (tierOpt.risky && activePermissionId != tierOpt.id) {
                     final ok = await showGrassBagConfirmDialog(
                       context,
@@ -695,7 +696,9 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                     );
                     if (!ok || !context.mounted) return;
                   }
-                  unawaited(ctrl.setPermission(tierOpt.id));
+                  if (ctrl.canApplyPermissionChoice(openingScope, activePermissionId, tierOpt)) {
+                    unawaited(ctrl.setPermission(tierOpt.id));
+                  }
                 },
               ),
             Padding(

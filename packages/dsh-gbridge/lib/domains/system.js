@@ -559,7 +559,7 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
   };
 }
 
-export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false }) {
+export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null }) {
   // Share gateway's event-invalidated RPC coalescing cache when available (falling back to a
   // local Map for standalone mock gateways in unit tests).
   const localShortCache = new Map(); // key -> { ts, value, promise }
@@ -1957,8 +1957,17 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
-  router.post('/presets/select', async (req, res, { peer }) => {
+  router.post('/presets/select', async (req, res, { peer, searchParams }) => {
     const body = await readJsonBody(req);
+    // The ordinary locked-session fallback below intentionally writes the
+    // host default. It is not a session-only API. Old mobile builds may
+    // supply just a temporary session ID, without an explicit marker.
+    if (searchParams?.get('ephemeral') === 'true' || body.ephemeral === true ||
+        body.ephemeralLease != null ||
+        [body.sessionId, body.agentId].some(id => id && ephemeralSessions?.isEphemeralSession?.(String(id)))) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_preset_locked',
+        '临时聊天只能在发送首条消息前选择角色，未更改默认角色。');
+    }
     const agentPreset = String(body.agentPreset ?? body.preset ?? body.id ?? '').trim();
     if (!agentPreset) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'agentPreset is required');

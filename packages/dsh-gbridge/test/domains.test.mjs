@@ -1337,3 +1337,74 @@ test('v60 regression: discover SSRF/credential guard, attachment sandbox headers
   assert.equal(cyclicTurns.length, 1);
   assert.equal(cyclicTurns[0].status, 'error');
 });
+
+for (const sessionSelect of [true, false]) {
+  test(`temporary chat never writes a host role default (session select: ${sessionSelect})`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'gbridge-temp-role-'));
+    const supported = ['settings/update', ...(sessionSelect ? ['agentPresets/select'] : [])];
+    const calls = [];
+    const gw = {
+      claimsEndpoint: (ep) => supported.includes(ep),
+      collectSrcClaims: () => supported,
+      operatorPeer: () => ({ id: 'op' }),
+      async dispatchRpc(ep, payload) {
+        calls.push([ep, payload.args]);
+        if (ep === 'agentPresets/select') throw new Error('session already started');
+        return { ok: true, value: {} };
+      },
+    };
+    const ctx = {
+      get: (k) => ({
+        gbridgePresetsRoot: join(root, 'presets'),
+        typertGateway: gw,
+        typert: { local: { list: () => [] } },
+        connection: { admit: () => ({ peer: { id: 'op' } }) },
+        webServer: { host: '127.0.0.1', port: 3080 },
+      })[k],
+      logger: { warn() {} },
+    };
+    const core = createGbridgeCore(ctx, {
+      bootId: 'temp-roles', dshHome: root, ephemeralRootDir: join(root, 'scratch'),
+    });
+    const server = createServer((req, res) => core.handleHttp(req, res, { mode: 'webServer' }));
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    t.after(() => {
+      core.dispose();
+      server.closeAllConnections?.();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const manager = core.ephemeralSessions;
+    manager.registerSession('private-1', manager.allocateScratchDir());
+    const select = (body, query = '') => jsonReq(port, '/presets/select' + query, {
+      method: 'POST', body: { preset: 'minimal', ...body },
+    });
+    // Older clients supply just a sessionId. Also defend the explicit
+    // temporary marker when this bridge has just restarted.
+    const results = [
+      await select({ sessionId: 'private-1' }),
+      await select({ agentId: 'private-1' }),
+      await select({ ephemeral: true }),
+      await select({ sessionId: 'no-longer-known' }, '?ephemeral=true'),
+    ];
+    assert.equal(calls.filter(([ep]) => ep === 'settings/update').length, 0);
+    assert.deepEqual(results.map(r => r.status), [409, 409, 409, 409]);
+    for (const r of results) assert.equal(r.json.error.code, 'gbridge/ephemeral_preset_locked');
+
+    // Existing explicit *ordinary* default selection and ordinary
+    // locked-session fallback are out of scope and continue to work.
+    const ordinary = await select({ sessionId: 'normal-1' });
+    assert.equal(ordinary.status, 200);
+    assert.equal(ordinary.json.scope, 'default');
+    const explicit = await select({});
+    assert.equal(explicit.status, 200);
+    assert.equal(explicit.json.scope, 'default');
+    const writes = calls.filter(([ep]) => ep === 'settings/update');
+    assert.equal(writes.length, 2);
+    for (const [, args] of writes) {
+      assert.equal(args.ns, 'agent-preset-registry');
+      assert.deepEqual(args.patch, { selectedDefault: 'minimal' });
+    }
+  });
+}

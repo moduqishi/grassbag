@@ -63,6 +63,19 @@ class _MockEphemeralHost {
   final modes=<String>[];
   bool returnQueue=false;
   bool advertiseNext = false;
+  String? configuredPermission;
+  String? configuredRole;
+  bool advertiseReadOnly = true;
+  int permissionReads = 0;
+  Completer<void>? holdCatalog;
+  Completer<void>? holdModeError;
+  Completer<void>? holdPermission;
+  bool refusePermission = false;
+  int permissionCalls = 0;
+  int roleCalls = 0;
+  final planCalls = <bool>[];
+  int teamCalls = 0;
+
   bool wrongOrder = false;
   final nextChanges = <Map<String, dynamic>>[];
   final temporaryNext = <bool>[];
@@ -164,6 +177,57 @@ class _MockEphemeralHost {
         }
         decisions.add((req.uri.pathSegments[3], body['decision'] as String));
         await resJson({'v': 1, 'ok': true});
+        return;
+      }
+
+      if (path == '/gbridge/v1/permissions/catalog') {
+        permissionReads++;
+        final observedDefault = configuredPermission;
+        await holdCatalog?.future;
+        await resJson({
+          'v': 1,
+          if (observedDefault != null)
+            'catalog': {
+              'defaultPreset': observedDefault,
+              'options': [
+                if (advertiseReadOnly) {'value': 'read-only'},
+                {'value': 'workspace-write'},
+                {'value': 'danger-full-access'},
+              ],
+            },
+        });
+        return;
+      }
+
+      if (path == '/gbridge/v1/presets' && configuredRole != null) {
+        await resJson({
+          'v': 1,
+          'selectedDefault': configuredRole,
+          'presets': [
+            for (final id in ['standard', 'minimal', 'ptc']) {'id': id}
+          ],
+        });
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/gbridge/v1/presets/select') {
+        roleCalls++;
+        await resJson({'v': 1, 'scope': 'default', 'lockedSession': true});
+        return;
+      }
+      if (req.method == 'POST' && (path.endsWith('/commands') || path.endsWith('/team'))) {
+        if (path.endsWith('/commands')) {
+          planCalls.add(req.uri.queryParameters['ephemeral'] == 'true');
+        } else {
+          teamCalls++;
+        }
+        final held = holdModeError;
+        if (held != null) {
+          await held.future;
+          await resJson({'error': {'code': 'gbridge/rejected', 'message': 'synthetic rejection'}}, status: 400);
+        } else {
+          await resJson({'v': 1, 'ok': true, 'result': {'kind': 'success'}});
+        }
         return;
       }
 
@@ -426,6 +490,12 @@ class _MockEphemeralHost {
       }
 
       if (req.method == 'PUT' && path.endsWith('/permission')) {
+        permissionCalls++;
+        await holdPermission?.future;
+        if (refusePermission) {
+          await resJson({'error': {'code': 'gbridge/permission_error', 'message': 'synthetic rejection'}}, status: 400);
+          return;
+        }
         await resJson({'v': 1, 'ok': true});
         return;
       }
@@ -3383,6 +3453,405 @@ void main() {
     final ephemFile = await ctrl.readWorkspaceFileContent('scratch.md');
     expect(ephemFile, 'from-scope:ephem-live-1');
     expect(mockHost.readFileScopes, ['ephem-live-1']);
+  });
+
+  for (final started in [false, true]) {
+    testWidgets('temporary options: live Android picker never changes the next ordinary chat (started: $started)',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '已有对话'
+        ..configuredPermission = 'workspace-write'
+        ..configuredRole = 'standard'
+        ..retainOnReload = true;
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = await connectOrdinary(host, provided: container);
+        await waitUntil(() => host.permissionReads > 0 && c.state.presets.length == 3);
+        c.startTemporaryChat(announce: false);
+        if (started) expect(await c.sendPrompt('临时话题'), isTrue);
+        return c;
+      }))!;
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> tick() async {
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 13)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(tester.takeException(), isNull);
+      }
+      Finder key(String name) => find.byKey(ValueKey(name));
+      Future<void> open(String name) async {
+        await tester.tap(key('composer-plus-btn'));
+        await tick();
+        if (find.text(name).hitTestable().evaluate().isEmpty) {
+          await tester.tap(key('composer-plus-more'));
+          await tick();
+        }
+        await tester.tap(find.text(name).hitTestable());
+        await tick();
+      }
+      await tick();
+      expect(ctrl.state.activePermissionId, 'workspace-write');
+      expect(ctrl.state.activePresetId, 'standard');
+      await open('操作权限');
+      await tester.tap(find.text('只读模式').hitTestable());
+      await tick();
+      expect(ctrl.state.activePermissionId, 'read-only');
+      expect(host.permissionCalls, started ? 1 : 0);
+      await open('角色预设');
+      await tester.tap(find.text('极简轻量').hitTestable());
+      await tick();
+      expect(host.roleCalls, 0);
+      expect(ctrl.state.activePresetId, started ? 'standard' : 'minimal');
+      if (started) {
+        expect(find.textContaining('首条消息前'), findsOneWidget);
+      }
+      expect(host.settingsWrites, isEmpty);
+      ctrl.exitTemporaryChat(silent: true);
+      await tick();
+      expect(ctrl.state.activePermissionId, 'workspace-write');
+      expect(ctrl.state.activePresetId, 'standard');
+      final editor = find.byType(EditableText).first;
+      // The previous stream's Stop tap is intentionally guarded for 320ms
+      // (wall clock, not the widget test's virtual time).
+      if (started) await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+      await tester.enterText(editor, '普通话题');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(tester.widget<EditableText>(editor).controller.text, '普通话题');
+      await tester.tap(key('composer-action-btn'));
+      await tick();
+      expect(host.createPayloads, hasLength(started ? 2 : 1),
+        reason: 'temporary=${ctrl.state.isTemporaryChat}; busy=${ctrl.state.isStreaming}; '
+          'sid=${ctrl.state.activeSessionId};stage=${ctrl.state.sendStage}; msgs=${host.attemptIds.length}');
+      expect(host.createPayloads.last['ephemeral'], isNot(true));
+      expect(host.createPayloads.last['permission'], 'workspace-write');
+      expect(host.createPayloads.last['presetId'], 'standard');
+      expect(host.settingsWrites, isEmpty);
+      ctrl.startNewChat();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  test('temporary options: in-memory role and read-only apply on first send, never become defaults', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '已有对话'
+      ..configuredPermission = 'workspace-write'
+      ..configuredRole = 'ptc'
+      ..retainOnReload = true;
+    final ctrl = await connectOrdinary(host);
+    // An existing session owns its locked role; the default applies
+    // when the ordinary compose surface is on a fresh conversation.
+    ctrl.startNewChat();
+    await ctrl.refreshPresets();
+    expect(ctrl.state.activePresetId, 'ptc');
+    ctrl.startTemporaryChat(announce: false);
+    await ctrl.setPreset('minimal');
+    await ctrl.setPermission('read-only');
+    await ctrl.refreshPresets();
+    expect(await ctrl.sendPrompt('临时任务'), isTrue);
+    expect(host.createPayloads.single['ephemeral'], true);
+    expect(host.createPayloads.single['permission'], 'read-only');
+    expect(host.createPayloads.single['presetId'], 'minimal');
+    await ctrl.setPlanMode(true);
+    await ctrl.setTeamMode(true);
+    expect(host.planCalls, [true]);
+    expect(host.teamCalls, 1);
+    expect(host.settingsWrites, isEmpty);
+    expect(host.roleCalls, 0);
+    ctrl.selectSession('sess-saved-1');
+    await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+    expect(ctrl.state.activeSessionId, 'sess-saved-1');
+    expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
+    expect(ctrl.state.activePresetId, 'ptc');
+    expect(ctrl.state.activePermissionId, 'workspace-write');
+    expect(ctrl.state.planMode, isFalse);
+    expect(ctrl.state.teamMode, isFalse);
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  for (final failed in [false, true]) {
+    test('temporary options: late acknowledgement cannot overwrite a new scope (failed: $failed)', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '已有对话'
+        ..configuredPermission = 'workspace-write'
+        ..configuredRole = 'standard'
+        ..holdPermission = Completer<void>()
+        ..refusePermission = failed;
+      final ctrl = await connectTemporary(host);
+      await waitUntil(() => ctrl.state.presets.length == 3);
+      await ctrl.setPermission('read-only');
+      expect(await ctrl.sendPrompt('临时任务'), isTrue);
+      final pending = ctrl.setPermission('auto');
+      await waitUntil(() => host.permissionCalls == 1);
+      ctrl.exitTemporaryChat(silent: true);
+      host.holdPermission!.complete();
+      await pending;
+      expect(ctrl.state.activePermissionId, 'workspace-write');
+      expect(host.settingsWrites, isEmpty);
+      expect(await ctrl.sendPrompt('普通任务'), isTrue);
+      expect(host.createPayloads.last['permission'], 'workspace-write');
+    });
+  }
+
+  testWidgets('temporary options: confirming a retired high-access prompt never changes ordinary settings',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost()
+      ..configuredPermission = 'workspace-write'
+      ..configuredRole = 'standard';
+    final scope = ProviderContainer();
+    final ctrl = (await tester.runAsync(() async {
+      final c = await connectTemporary(host, provided: scope);
+      await waitUntil(() => c.state.presets.length == 3);
+      return c;
+    }))!;
+    await tester.pumpWidget(UncontrolledProviderScope(
+        container: scope, child: const GrassBagApp(skipLaunchGate: true)));
+    Future<void> tick() async {
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+        await tester.pump(const Duration(milliseconds: 125));
+      }
+    }
+    await tick();
+    await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
+    await tick();
+    if (find.text('操作权限').hitTestable().evaluate().isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
+      await tick();
+    }
+    await tester.tap(find.text('操作权限').hitTestable());
+    await tick();
+    await tester.tap(find.text('完全权限').hitTestable());
+    await tick();
+    expect(find.text('确认开启').hitTestable(), findsOneWidget);
+    ctrl.exitTemporaryChat(silent: true);
+    await tester.pump();
+    await tester.tap(find.text('确认开启').hitTestable());
+    await tick();
+    expect(host.settingsWrites, isEmpty);
+    expect(host.permissionCalls, 0);
+    expect(ctrl.state.activePermissionId, 'workspace-write');
+    expect(ctrl.state.isTemporaryChat, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 16));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  test('temporary options: never restore beyond the ordinary host policy, including detach', () async {
+    final host = _MockEphemeralHost()
+      ..configuredPermission = 'read-only'
+      ..configuredRole = 'ptc';
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    await ctrl.setPreset('minimal');
+    await ctrl.setPermission('danger-full-access');
+    ctrl.handleAppDetached();
+    expect(ctrl.state.activePermissionId, 'read-only');
+    expect(ctrl.state.activePresetId, 'ptc');
+    expect(host.roleCalls, 0);
+    expect(host.settingsWrites, isEmpty);
+    expect(await ctrl.sendPrompt('下一条普通任务'), isTrue);
+    expect(host.createPayloads.single['permission'], 'read-only');
+    expect(host.createPayloads.single['presetId'], 'ptc');
+  });
+
+  test('temporary options: a stock catalog without read-only restores the confirmed workspace policy', () async {
+    final host = _MockEphemeralHost()
+      ..configuredPermission = 'workspace-write'
+      ..advertiseReadOnly = false
+      ..configuredRole = 'standard';
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    expect(ctrl.state.permissionTiers.any((t) => t.id == 'read-only'), isFalse);
+    await ctrl.setPermission('danger-full-access');
+    ctrl.exitTemporaryChat(silent: true);
+    expect(await ctrl.sendPrompt('普通任务'), isTrue);
+    expect(host.createPayloads.single['permission'], 'workspace-write');
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  test('temporary options: unknown host defaults require a real catalog or explicit reselection', () async {
+    final host = _MockEphemeralHost()..configuredRole = 'standard';
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    final reads = host.permissionReads;
+    await ctrl.setPermission('danger-full-access');
+    ctrl.exitTemporaryChat(silent: true);
+    await waitUntil(() => host.permissionReads > reads);
+    expect(host.permissionReads, greaterThan(reads));
+    expect(ctrl.state.activePermissionId, 'read-only');
+    expect(await ctrl.sendPrompt('未授权的普通任务'), isFalse);
+    expect(await ctrl.sendPrompt('/help'), isFalse);
+    expect(ctrl.state.toast?.text, contains('重新选择操作权限'));
+    expect(host.createPayloads, isEmpty);
+    expect(host.attemptIds, isEmpty);
+    expect(host.settingsWrites, isEmpty);
+    await ctrl.setPermission('workspace-write');
+    expect(host.settingsWrites, hasLength(1));
+    expect(await ctrl.sendPrompt('明确选择后发送'), isTrue);
+    expect(host.createPayloads.single['permission'], 'workspace-write');
+  });
+
+  test('temporary options: fresh host check does not silently promote a new ordinary chat', () async {
+    final host = _MockEphemeralHost()..configuredRole = 'standard';
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    final reads = host.permissionReads;
+    await ctrl.setPermission('danger-full-access');
+    host.configuredPermission = 'danger-full-access';
+    ctrl.exitTemporaryChat(silent: true);
+    await waitUntil(() => host.permissionReads > reads);
+    expect(host.permissionReads, greaterThan(reads));
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(ctrl.state.activePermissionId, 'read-only');
+    expect(await ctrl.sendPrompt('明确只读'), isTrue);
+    expect(host.createPayloads.single['permission'], 'read-only');
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  test('temporary options: plan and team failures from a retired session cannot enable either in ordinary', () async {
+    final host = _MockEphemeralHost()
+      ..configuredPermission = 'workspace-write'
+      ..configuredRole = 'standard';
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('临时任务'), isTrue);
+    expect(await ctrl.setPlanMode(true), isTrue);
+    expect(await ctrl.setTeamMode(true), isTrue);
+    final held = host.holdModeError = Completer<void>();
+    final plan = ctrl.setPlanMode(false);
+    final team = ctrl.setTeamMode(false);
+    await waitUntil(() => host.planCalls.length == 2 && host.teamCalls == 2);
+    expect(host.planCalls, [true, true]);
+    expect(host.teamCalls, 2);
+    ctrl.exitTemporaryChat(silent: true);
+    held.complete();
+    expect(await plan, isFalse);
+    expect(await team, isFalse);
+    expect(ctrl.state.planMode, isFalse);
+    expect(ctrl.state.teamMode, isFalse);
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  test('temporary options: an unconfirmed host read may not undo a deliberate ordinary choice', () async {
+    final host = _MockEphemeralHost()..configuredRole = 'standard';
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    final reads = host.permissionReads;
+    final held = host.holdCatalog = Completer<void>();
+    host.configuredPermission = 'read-only';
+    await ctrl.setPermission('danger-full-access');
+    ctrl.exitTemporaryChat(silent: true);
+    await waitUntil(() => host.permissionReads > reads);
+    expect(host.permissionReads, greaterThan(reads));
+    // Only the read started on exit is stale. Any later rehydration
+    // following the explicit PATCH sees the newly committed value.
+    host.holdCatalog = null;
+    host.configuredPermission = 'workspace-write';
+    await ctrl.setPermission('workspace-write');
+    held.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 75));
+    expect(host.settingsWrites, hasLength(1));
+    expect(ctrl.state.activePermissionId, 'workspace-write');
+    expect(await ctrl.sendPrompt('按重新选择的权限发送'), isTrue);
+    expect(host.createPayloads.single['permission'], 'workspace-write');
+  });
+
+  for (final selected in [false, true]) {
+    test('temporary options: late first catalog cannot promote a placeholder or change a choice (selected: $selected)', () async {
+      final hold = Completer<void>();
+      final host = _MockEphemeralHost()
+        ..configuredPermission = selected ? 'danger-full-access' : 'read-only'
+        ..configuredRole = 'ptc'
+        ..holdCatalog = hold;
+      final timer = Timer(const Duration(seconds: 4), () {
+        if (!hold.isCompleted) hold.complete();
+      });
+      addTearDown(timer.cancel);
+      final ctrl = await connectTemporary(host);
+      await waitUntil(() => host.permissionReads > 0);
+      expect(hold.isCompleted, isFalse);
+      if (selected) {
+        await ctrl.setPermission('read-only');
+        await ctrl.setPreset('minimal');
+      }
+      hold.complete();
+      await waitUntil(() => ctrl.state.presets.length == 3);
+      expect(ctrl.state.presets, hasLength(3));
+      expect(ctrl.state.activePermissionId, 'read-only');
+      expect(ctrl.state.activePresetId, selected ? 'minimal' : 'ptc');
+      ctrl.exitTemporaryChat(silent: true);
+      expect(await ctrl.sendPrompt('普通任务'), isTrue);
+      expect(host.createPayloads.single['permission'], 'read-only');
+      expect(host.createPayloads.single['presetId'], 'ptc');
+      expect(host.settingsWrites, isEmpty);
+    });
+  }
+
+  for (final active in [false, true]) {
+    test('temporary options: delayed catalog after exit vs active temporary (active: $active)', () async {
+      final hold = Completer<void>();
+      final host = _MockEphemeralHost()
+        ..configuredPermission = active ? 'danger-full-access' : 'read-only'
+        ..configuredRole = 'ptc'
+        ..holdCatalog = hold;
+      final timer = Timer(const Duration(seconds: 5), () {
+        if (!hold.isCompleted) hold.complete();
+      });
+      addTearDown(timer.cancel);
+      final ctrl = await connectTemporary(host);
+      await waitUntil(() => host.permissionReads > 0);
+      if (active) {
+        await ctrl.setPermission('read-only');
+        await ctrl.setPreset('minimal');
+        expect(await ctrl.sendPrompt('临时任务'), isTrue);
+      } else {
+        ctrl.exitTemporaryChat(silent: true);
+      }
+      expect(hold.isCompleted, isFalse);
+      hold.complete();
+      await waitUntil(() => ctrl.state.presets.length == 3);
+      expect(ctrl.state.presets, hasLength(3));
+      if (!active) expect(await ctrl.sendPrompt('新任务'), isTrue);
+      expect([ctrl.state.activePermissionId, ctrl.state.activePresetId,
+        host.createPayloads.single['permission'], host.createPayloads.single['presetId']],
+        ['read-only',active ? 'minimal' : 'ptc','read-only',active ? 'minimal':'ptc']);
+    });
+  }
+
+  test('temporary options: changing host discards the old role and uses only the destination catalog', () async {
+    final first = _MockEphemeralHost()
+      ..configuredPermission = 'workspace-write'
+      ..configuredRole = 'standard';
+    final next = _MockEphemeralHost()
+      ..configuredPermission = 'read-only'
+      ..configuredRole = 'ptc';
+    await next.start();
+    addTearDown(next.stop);
+    final ctrl = await connectTemporary(first);
+    await waitUntil(() => ctrl.state.presets.length == 3);
+    await ctrl.setPermission('auto');
+    await ctrl.setPreset('minimal');
+    final host = ctrl.addRemoteHost('http://127.0.0.1:${next.port}/?token=test-tok',
+        name: 'Second', autoProbe: false, silent: true)!;
+    await ctrl.switchHost(host.id, awaitConnect: true);
+    await waitUntil(() => ctrl.state.activePresetId == 'ptc' && ctrl.state.isDshConnected);
+    expect(ctrl.state.isTemporaryChat, isFalse);
+    expect(ctrl.state.activePermissionId, 'read-only');
+    expect(ctrl.state.activePresetId, 'ptc');
+    ctrl.startNewChat();
+    expect(await ctrl.sendPrompt('普通任务'), isTrue);
+    expect(next.createPayloads.last['permission'], 'read-only');
+    expect(next.createPayloads.last['presetId'], 'ptc');
+    expect(first.settingsWrites, isEmpty);
+    expect(next.settingsWrites, isEmpty);
   });
 
   test('Temporary Chat transparently recovers on 410 ephemeral_expired, bootId restart, and async working-directory error', () async {

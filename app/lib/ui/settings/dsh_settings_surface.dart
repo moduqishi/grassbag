@@ -16,12 +16,9 @@ Future<void> _selectPermission(
     );
     if (!ok || !context.mounted) return;
   }
-  final current = ref.read(appProvider);
-  if (state.activeHostId != current.activeHostId ||
-      !current.effectivePermissionTiers.contains(option)) {
-    return;
-  }
-  ref.read(appProvider.notifier).setPermission(option.id);
+  final ctrl = ref.read(appProvider.notifier);
+  if (!ctrl.canApplyPermissionChoice(state.chatScope, state.activePermissionId, option)) return;
+  ctrl.setPermission(option.id);
 }
 
 void _selectPreset(BuildContext context, WidgetRef ref, PresetOption preset) {

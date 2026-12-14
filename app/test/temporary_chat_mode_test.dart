@@ -1615,6 +1615,8 @@ void main() {
         expect(ctrl.state.queuedMessages.last.rpcId, request);
         expect(ctrl.state.queuedMessages.last.syncPending, isTrue);
         final order = [...host.queue, {'id': 'item-3', 'rpcId': request, 'mode': 'queue', 'text': next}];
+        // Keep the standard path and exercise the longest existing thermal batch.
+        if (!temporary && !lateAck) ctrl.state = ctrl.state.copyWith(thermalReliefLevel: 2);
         var seq = 0;
         Future<void> frame(String type, int eventSeq, Map<String, dynamic> data) async {
           host.activeWs!.add(jsonEncode({
@@ -1655,6 +1657,17 @@ void main() {
             'raw': {'type': 'user/message', 'seq': event + 3},
             'normalizedTurn': {'turnId': turn, 'status': 'streaming', 'userMessage': user},
           });
+          // Socket receipt isn't UI publication: user/message is coalesced for
+          // 16–48 real ms. No more frames are sent until this exact event has
+          // crossed the reducer. Never poll for the expected message identity.
+          bool published() => ctrl.state.turns.isNotEmpty &&
+              ctrl.state.turns.last.turnId == turn && ctrl.state.turns.last.seqEnd == event + 3;
+          await tester.runAsync(() => waitUntil(published));
+          await tester.pump();
+          expect(published(), isTrue, reason: 'session cursor ${event + 3} for $turn');
+          expect(host.attemptIds, hasLength(before + 3));
+          expect(ctrl.state.turns.skip(baseLength).where((t) => t.stableKey == request &&
+              t.userMessage?.id != 'item-3'), isEmpty);
           expect(ctrl.state.turns.skip(baseLength).map((t) => t.userMessage?.id),
               order.take(i + 1).map((q) => q['id']));
           expect(ctrl.state.turns.last.userMessage?.text, user['text']);

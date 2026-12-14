@@ -105,7 +105,7 @@ void main() {
   });
 
   testWidgets(
-      'real + panel reveals its actions with the lens and keeps the draft',
+      'real + panel shows its lens before legible ink and keeps the draft',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     GrassBagStorage.instance.resetCacheForTest();
@@ -132,7 +132,9 @@ void main() {
     expect(label, findsOneWidget);
     for (final ms in [0, 16, 64, 240]) {
       await tester.pump(Duration(milliseconds: ms));
-      _expectSynced(tester, label, atStart: ms == 0, atRest: ms == 240);
+      _expectSynced(tester, label,
+          atStart: ms == 0, atRest: ms == 240, stagedInk: true);
+      if (ms == 16) expect(label.hitTestable(), findsNothing);
     }
     await tester.tap(find.byKey(const ValueKey('composer-plus-reference')));
     await tester.pump();
@@ -220,7 +222,7 @@ void main() {
 }
 
 void _expectSynced(WidgetTester t, Finder label,
-    {bool atStart = false, bool atRest = false}) {
+    {bool atStart = false, bool atRest = false, bool stagedInk = false}) {
   final glass =
       find.ancestor(of: label, matching: find.byType(KyantLiquidGlass)).first;
   final vis = t.widget<KyantLiquidGlass>(glass).visibility;
@@ -239,6 +241,9 @@ void _expectSynced(WidgetTester t, Finder label,
     expect(vis, allOf(greaterThan(0), lessThan(1)));
   }
   expect(ink, findsOneWidget);
-  expect(t.widget<GrassBagControlledOpacity>(ink).opacity, vis);
+  final expectedInk = stagedInk
+      ? vis * const Interval(0.22, 0.86, curve: Curves.easeInOut).transform(vis)
+      : vis;
+  expect(t.widget<GrassBagControlledOpacity>(ink).opacity, expectedInk);
   if (atRest || atStart) expect(t.renderObject(ink).debugLayer, isNull);
 }

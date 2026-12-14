@@ -6099,44 +6099,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 // status pills row is active; when status pills ARE active it shares their row inline!
                 if (!hasStatusPills && maxDockH >= 140.0) scrollDropletWidget(),
 
-                // Single Flexible + single AnimatedSwitcher slot shared by `/`/`@` suggestions,
-                // the `+` Deck, and the Steer/Queue Deck (strictly mutually exclusive!) so
-                // switching overlays NEVER stacks two full-width refractive glass panels!
+                // Android reverses one shared glass plate instead of stacking
+                // a new plate over an outgoing +, suggestion, or queue popover.
                 Flexible(
                   fit: FlexFit.loose,
-                  child: AnimatedSwitcher(
-                    duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
-                    reverseDuration:
-                        GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
-                    switchInCurve: Curves.linear,
-                    switchOutCurve: Curves.linear,
-                    layoutBuilder: (currentChild, previousChildren) => Stack(
-                      alignment: Alignment.bottomCenter,
-                      clipBehavior: Clip.none,
-                      children: [
-                        ...previousChildren,
-                        if (currentChild != null) currentChild,
-                      ],
-                    ),
-                    transitionBuilder: (child, anim) {
-                      final keyVal = child.key is ValueKey<String>
-                          ? (child.key as ValueKey<String>).value
-                          : '';
-                      final align = keyVal == 'plus-deck-open'
-                          ? Alignment.bottomLeft
-                          : (keyVal == 'stream-mode-deck-open'
-                              ? Alignment.bottomRight
-                              : Alignment.bottomCenter);
-                      return _ComposerSlideMaterialize(
-                        animation: anim,
-                        tier: state.glassTier,
-                        alignment: align,
-                        beginOffset: const Offset(0, 0.05),
-                        scaleFrom: 0.94,
-                        contentSigma: 0.0,
-                        child: child,
-                      );
-                    },
+                  child: _ComposerOverlaySwitcher(
+                    tier: state.glassTier,
                     child: showSuggestions
                         ? Consumer(
                             key: const ValueKey('suggestions-box'),
@@ -7301,6 +7269,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   tier: state.glassTier,
                                   borderRadius: 30,
                                   elevated: true,
+                                  androidInkRevealGate: _useAndroidPlusDeck
+                                      ? const Interval(0.22, 0.86,
+                                          curve: Curves.easeInOut)
+                                      : null,
                                   useSheetSettings: true,
                                   interactiveGlow: false,
                                   clipBehavior: Clip.antiAlias,
@@ -12702,6 +12674,156 @@ class _AnimatedToolbarSlot extends StatelessWidget {
         child: visible
             ? KeyedSubtree(key: const ValueKey('toolbar-slot-on'), child: child)
             : const SizedBox.shrink(key: ValueKey('toolbar-slot-off')),
+      ),
+    );
+  }
+}
+
+class _ComposerOverlaySwitcher extends StatelessWidget {
+  const _ComposerOverlaySwitcher({required this.tier, required this.child});
+
+  static const _openDuration = Duration(milliseconds: 200);
+  static const _closeDuration = Duration(milliseconds: 140);
+
+  final GrassBagGlassTier tier;
+  final Widget child;
+
+  static Widget transition(
+    Widget child,
+    Animation<double> animation,
+    GrassBagGlassTier tier,
+  ) =>
+      _ComposerSlideMaterialize(
+        animation: animation,
+        tier: tier,
+        alignment: switch (child.key) {
+          ValueKey(value: 'plus-deck-open') => Alignment.bottomLeft,
+          ValueKey(value: 'stream-mode-deck-open') => Alignment.bottomRight,
+          _ => Alignment.bottomCenter,
+        },
+        beginOffset: const Offset(0, 0.05),
+        scaleFrom: 0.94,
+        contentSigma: 0.0,
+        child: child,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    if (_useAndroidPlusDeck) {
+      return _AndroidComposerOverlaySlot(
+        tier: tier,
+        child: child.key == const ValueKey('composer-overlay-empty')
+            ? null
+            : child,
+      );
+    }
+    return AnimatedSwitcher(
+      duration: GrassBagMotion.duration(context, _openDuration),
+      reverseDuration: GrassBagMotion.duration(context, _closeDuration),
+      switchInCurve: Curves.linear,
+      switchOutCurve: Curves.linear,
+      layoutBuilder: (current, outgoing) => Stack(
+        alignment: Alignment.bottomCenter,
+        clipBehavior: Clip.none,
+        children: [...outgoing, if (current != null) current],
+      ),
+      transitionBuilder: (child, animation) => transition(child, animation, tier),
+      child: child,
+    );
+  }
+}
+
+class _AndroidComposerOverlaySlot extends StatefulWidget {
+  const _AndroidComposerOverlaySlot({required this.tier, this.child});
+
+  final GrassBagGlassTier tier;
+  final Widget? child;
+
+  @override
+  State<_AndroidComposerOverlaySlot> createState() =>
+      _AndroidComposerOverlaySlotState();
+}
+
+class _AndroidComposerOverlaySlotState extends State<_AndroidComposerOverlaySlot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _progress;
+  Widget? _outgoing;
+  bool _reduceMotion = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _progress = AnimationController(
+      vsync: this,
+      value: widget.child == null ? 0.0 : 1.0,
+      duration: _ComposerOverlaySwitcher._openDuration,
+      reverseDuration: _ComposerOverlaySwitcher._closeDuration,
+    )..addStatusListener(_dropDismissedChild);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = GrassBagMotion.reduceMotion(context);
+    if (_reduceMotion == next) return;
+    _reduceMotion = next;
+    if (next) _settleOrAnimate();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AndroidComposerOverlaySlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.child != null) {
+      _outgoing = null;
+    } else if (oldWidget.child != null) {
+      _outgoing = oldWidget.child;
+    }
+    if ((oldWidget.child == null) != (widget.child == null)) {
+      _settleOrAnimate();
+    }
+  }
+
+  void _settleOrAnimate() {
+    final open = widget.child != null;
+    final target = open ? 1.0 : 0.0;
+    if (_reduceMotion || _progress.value == target) {
+      if (!open) _outgoing = null;
+      _progress.value = target;
+    } else if (open) {
+      _progress.forward();
+    } else {
+      _progress.reverse();
+    }
+  }
+
+  void _dropDismissedChild(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && _outgoing != null &&
+        widget.child == null) {
+      setState(() => _outgoing = null);
+    }
+  }
+
+  @override
+  void dispose() {
+    _progress.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final plate = widget.child ?? _outgoing;
+    if (plate == null) return const SizedBox.shrink();
+    final exiting = widget.child == null;
+    // Only the lens can finish its exit. An outgoing tool is no longer a
+    // destination for taps, keyboard focus or accessibility actions.
+    return ExcludeSemantics(
+      excluding: exiting,
+      child: ExcludeFocus(
+        excluding: exiting,
+        child: IgnorePointer(
+          ignoring: exiting,
+          child: _ComposerOverlaySwitcher.transition(plate, _progress, widget.tier),
+        ),
       ),
     );
   }

@@ -1957,6 +1957,7 @@ class GrassBagGlass extends StatelessWidget {
     this.padding,
     this.alignment,
     this.tintColor,
+    this.androidInkRevealGate,
     this.clipBehavior = Clip.none,
   });
 
@@ -1979,6 +1980,10 @@ class GrassBagGlass extends StatelessWidget {
   final EdgeInsetsGeometry? padding;
   final AlignmentGeometry? alignment;
   final Color? tintColor;
+  /// Optional ink gate for a dense transient Android plate. The lens still
+  /// uses its full progress; the foreground cannot get ahead of the backdrop.
+  final Curve? androidInkRevealGate;
+
   final Clip clipBehavior;
 
   static Widget _revealForeground(double visibility, Widget child) {
@@ -2188,6 +2193,7 @@ class GrassBagGlass extends StatelessWidget {
       }
       final isCapsuleKyant = !isOval && borderRadius >= 900;
       final reveal = materializeAnim != null && materialize!.fadeForeground;
+      final inkGate = androidInkRevealGate;
       return KyantInteractiveGlassSurface(
         style: kyantStyle,
         borderRadius: BorderRadius.circular(borderRadius),
@@ -2200,7 +2206,12 @@ class GrassBagGlass extends StatelessWidget {
         alignment: alignment,
         visibility: materializeAnim == null ? GrassBagMaterializeScope.progressOf(context) : 1.0,
         materializeAnimation: materializeAnim,
-        foregroundBuilder: reveal ? _revealForeground : null,
+        foregroundBuilder: !reveal
+            ? null
+            : inkGate == null
+                ? _revealForeground
+                : (vis, child) => _revealForeground(
+                    vis * inkGate.transform(vis), child),
         clipBehavior: clipBehavior,
         // Consume this transition once, not again on every inset button.
         child: reveal ? GrassBagMaterializeScope(child: child) : child,

@@ -99,6 +99,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   Timer? _highlightClearTimer;
   Timer? _inChatSearchDebounceTimer;
   DateTime? _lastBackPressedAt;
+  bool _androidComposerHadSoftKeyboard = false;
 
   late final AnimationController _drawerCtrl;
   bool _phoneDrawerMounted = false;
@@ -360,8 +361,28 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
+  bool get _hasSoftKeyboardInset =>
+      (View.maybeOf(context)?.viewInsets.bottom ?? 0) > 0;
+
+  void _rememberAndroidComposerIme() {
+    if (!_androidComposerHadSoftKeyboard &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        _composerFocus.hasFocus &&
+        _hasSoftKeyboardInset) {
+      _androidComposerHadSoftKeyboard = true;
+    }
+  }
+
+  @override
+  void didChangeMetrics() => _rememberAndroidComposerIme();
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _androidComposerHadSoftKeyboard = false;
+    }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
@@ -634,7 +655,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _onComposerFocusChanged() {
-    if (_composerFocus.hasFocus) {
+    if (!_composerFocus.hasFocus) {
+      _androidComposerHadSoftKeyboard = false;
+    } else {
+      _rememberAndroidComposerIme();
       if (_plusOpenNotifier.value) {
         _plusOpenNotifier.value = false;
       }
@@ -4847,8 +4871,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               return;
             }
             if (anyFocused) {
+              // Android's IME handles its own Back, but can leave the composer
+              // focused. Do not make the next Back dismiss that hidden focus
+              // a second time. Keep focus-only Back for other fields, visible
+              // keyboards, and composer focus that never opened the soft IME.
+              final dismissedByAndroid = guardAndroidRootExit &&
+                  _composerFocus.hasFocus &&
+                  _androidComposerHadSoftKeyboard &&
+                  !_hasSoftKeyboardInset;
               _dismissKeyboardAndPopovers();
-              return;
+              if (!dismissedByAndroid) return;
+              // Back after typing is the first navigation Back, never an
+              // earlier root-exit confirmation from before the keyboard.
+              _lastBackPressedAt = null;
             }
             if (_editingContextNotifier.value != null) {
               final editCtx = _editingContextNotifier.value!;

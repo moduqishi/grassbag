@@ -1743,6 +1743,15 @@ class PhoneControlDaemon(
                         .put("reason", "unsupported_intent_kind")
                         .put("hint", "不支持的系统快捷动作类型：$kind（支持 alarm / timer / share / navigation / calendar）")
                 }
+                val requestedDisplay = args.optCleanString("display", "auto")
+                fun unavailableOnVirtual() = JSONObject()
+                    .put("ok", false)
+                    .put("blocked", true)
+                    .put("reason", "system_intent_requires_main_display")
+                    .put("hint", "系统快捷动作只支持主屏模式。本次未启动系统动作，也没有自动切到主屏。")
+                if (!VirtualDisplayController.permitsMainOnlySystemIntent(requestedDisplay, fixedDisplayId)) {
+                    return unavailableOnVirtual()
+                }
                 val navDest = args.optCleanString("query", "").ifBlank { args.optCleanString("destination", "") }.trim()
                 if (kind == "navigation" && navDest.isEmpty()) {
                     return JSONObject()
@@ -1774,6 +1783,13 @@ class PhoneControlDaemon(
                 )
                 if (denied != null) return denied
                 val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                fun launchMainOnly(intent: Intent, result: JSONObject): JSONObject =
+                    // The approval wait above may outlive a mode switch. The
+                    // second check and dispatch are atomic with virtual selection.
+                    VirtualDisplayController.dispatchMainOnlySystemIntent(requestedDisplay, fixedDisplayId) {
+                        launchCtx.startActivity(intent)
+                        result
+                    } ?: unavailableOnVirtual()
                 runCatching {
                     when (kind) {
                         "alarm" -> {
@@ -1784,8 +1800,7 @@ class PhoneControlDaemon(
                                 putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
-                            launchCtx.startActivity(intent)
-                            JSONObject().put("ok", true).put("kind", "alarm")
+                            launchMainOnly(intent, JSONObject().put("ok", true).put("kind", "alarm"))
                         }
                         "timer" -> {
                             val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
@@ -1793,8 +1808,7 @@ class PhoneControlDaemon(
                                 putExtra(AlarmClock.EXTRA_MESSAGE, args.optCleanString("label", "GrassBag 计时器").ifBlank { "GrassBag 计时器" })
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
-                            launchCtx.startActivity(intent)
-                            JSONObject().put("ok", true).put("kind", "timer")
+                            launchMainOnly(intent, JSONObject().put("ok", true).put("kind", "timer"))
                         }
                         "share" -> {
                             val text = args.optCleanString("text", "").ifBlank { args.optCleanString("label", "") }
@@ -1803,8 +1817,10 @@ class PhoneControlDaemon(
                                 putExtra(Intent.EXTRA_TEXT, text)
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
-                            launchCtx.startActivity(Intent.createChooser(intent, "分享").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                            JSONObject().put("ok", true).put("kind", "share")
+                            launchMainOnly(
+                                Intent.createChooser(intent, "分享").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                JSONObject().put("ok", true).put("kind", "share")
+                            )
                         }
                         "navigation" -> {
                             if (navDest.isEmpty()) {
@@ -1814,8 +1830,10 @@ class PhoneControlDaemon(
                                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
-                                launchCtx.startActivity(intent)
-                                JSONObject().put("ok", true).put("kind", "navigation").put("query", navDest)
+                                launchMainOnly(
+                                    intent,
+                                    JSONObject().put("ok", true).put("kind", "navigation").put("query", navDest)
+                                )
                             }
                         }
                         "calendar" -> {
@@ -1825,8 +1843,7 @@ class PhoneControlDaemon(
                                 putExtra("description", args.optCleanString("description", ""))
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
-                            launchCtx.startActivity(intent)
-                            JSONObject().put("ok", true).put("kind", "calendar")
+                            launchMainOnly(intent, JSONObject().put("ok", true).put("kind", "calendar"))
                         }
                         else -> JSONObject().put("ok", false).put("reason", "unsupported_intent_kind")
                     }

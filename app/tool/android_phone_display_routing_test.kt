@@ -35,5 +35,29 @@ fun main() {
     expect(Target.Reject.STALE_NODE, "virtual", mayStart = true, node = 7)
     expect(Target.Reject.STALE_NODE, "auto", current = 7, node = 0)
     expect(Target.Existing(7), "virtual", current = 7, node = 7)
+    fun systemIntent(
+        allowed: Boolean,
+        request: String = "auto",
+        assigned: Int = -1,
+        enabled: Boolean = false,
+        fixed: Int? = null
+    ) {
+        check(PhoneDisplayRouting.permitsMainOnlySystemIntent(request, fixed, assigned, enabled) == allowed) {
+            "global intent requested=$request assigned=$assigned enabled=$enabled fixed=$fixed wanted=$allowed"
+        }
+        checked++
+    }
+    systemIntent(true)
+    systemIntent(true, request = " main ")
+    systemIntent(true, fixed = 0)
+    systemIntent(false, enabled = true)
+    systemIntent(false, enabled = true, request = "main")
+    systemIntent(false, assigned = 7)
+    systemIntent(false, assigned = 7, enabled = true)
+    systemIntent(false, assigned = 7, request = "main", fixed = 0)
+    systemIntent(false, request = "virtual")
+    systemIntent(false, request = "background")
+    systemIntent(false, request = "invalid")
+    systemIntent(false, fixed = 7)
     println("$checked isolated phone display routing cases passed")
 }

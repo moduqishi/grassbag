@@ -200,3 +200,46 @@ test('phone_batch & compact tree output render compact readable text without dou
   assert.equal(summary.title, 'phone_batch · 连续执行 3 步');
   assert.equal(summary.summary, '演示应用 · 完成 3/3 步');
 });
+
+test('phone_intent keeps the virtual-screen refusal and never retries on main', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gb-intent-'));
+  const socketPath = join(dir, 'phone.sock');
+  const requests = [];
+  const refusal = {
+    ok: false,
+    blocked: true,
+    reason: 'system_intent_requires_main_display',
+    hint: '系统快捷动作只支持主屏模式。本次未启动系统动作，也没有自动切到主屏。',
+  };
+  const daemon = createServer((req, res) => {
+    if (req.url !== '/v1/tool') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      requests.push(JSON.parse(body));
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(refusal));
+    });
+  });
+  await new Promise((r) => daemon.listen(socketPath, r));
+  const tools = createStrictToolsRegistry();
+  const mounted = mountPhoneTools({ get: (k) => k === 'tools' ? tools : null, on: () => () => {} },
+    { socketPath, token: 'private-synthetic-fixture' });
+  t.after(() => {
+    mounted.dispose();
+    daemon.closeAllConnections?.();
+    daemon.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const tool = tools.map.get('phone_intent');
+  assert.equal((await tool.execute({ kind: 'share', text: 'synthetic' }, {})).reason, refusal.reason);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].tool, 'phone_intent');
+  assert.equal(requests[0].args.display, undefined);
+  assert.match(renderPhoneToolOutput('phone_intent', refusal)[0].text, /没有自动切到主屏/);
+});

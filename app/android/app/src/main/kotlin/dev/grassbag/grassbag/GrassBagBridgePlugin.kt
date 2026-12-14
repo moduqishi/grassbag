@@ -999,7 +999,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "safety.setVirtualDisplayEnabled" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
                 runBg(result) {
-                    SafetyGate.setVirtualDisplayEnabled(enabled)
+                    VirtualDisplayController.setVirtualModePreference(enabled)
                     if (!enabled && VirtualDisplayController.isActive()) {
                         VirtualDisplayController.stop(hideMonitor = true)
                     }

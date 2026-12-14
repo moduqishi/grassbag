@@ -140,6 +140,32 @@ object VirtualDisplayController {
         ) id else Display.INVALID_DISPLAY
     }
 
+    /** Serialize selecting virtual mode, creating a display, and dispatching global shortcuts. */
+    internal fun setVirtualModePreference(enabled: Boolean) = synchronized(lock) {
+        SafetyGate.setVirtualDisplayEnabled(enabled)
+    }
+
+    private fun permitsMainOnlySystemIntentLocked(requested: String, fixedDisplayId: Int?): Boolean =
+        PhoneDisplayRouting.permitsMainOnlySystemIntent(
+            requested = requested,
+            fixedDisplayId = fixedDisplayId,
+            // A not-yet-released handle must not authorize global actions, even
+            // if the platform has stopped reporting it as a valid display.
+            assignedVirtualDisplayId = currentDisplayId,
+            virtualModeEnabled = SafetyGate.isVirtualDisplayEnabled()
+        )
+
+    internal fun permitsMainOnlySystemIntent(requested: String, fixedDisplayId: Int?): Boolean =
+        synchronized(lock) { permitsMainOnlySystemIntentLocked(requested, fixedDisplayId) }
+
+    internal fun <T : Any> dispatchMainOnlySystemIntent(
+        requested: String,
+        fixedDisplayId: Int?,
+        submit: () -> T
+    ): T? = synchronized(lock) {
+        if (permitsMainOnlySystemIntentLocked(requested, fixedDisplayId)) submit() else null
+    }
+
     internal fun inactiveError(): JSONObject =
         virtualError("virtual_display_not_active", "虚拟屏已关闭或不可用。没有切到主屏；可以重新启动虚拟屏。")
 

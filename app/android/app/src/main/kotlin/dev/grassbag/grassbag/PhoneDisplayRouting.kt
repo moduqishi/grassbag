@@ -9,6 +9,24 @@ internal object PhoneDisplayRouting {
         enum class Reject : Target { INVALID_TARGET, BATCH_MISMATCH, INACTIVE, STALE_NODE }
     }
 
+    /** Android system shortcuts are global; they are not a virtual-display transport. */
+    fun permitsMainOnlySystemIntent(
+        requested: String,
+        fixedDisplayId: Int?,
+        assignedVirtualDisplayId: Int,
+        virtualModeEnabled: Boolean
+    ): Boolean {
+        if (virtualModeEnabled || assignedVirtualDisplayId > MAIN) return false
+        return decide(
+            requested = requested,
+            fixedDisplayId = fixedDisplayId,
+            currentVirtualDisplayId = assignedVirtualDisplayId,
+            virtualModeEnabled = false,
+            allowStartingVirtual = false,
+            cachedNodeDisplayId = null
+        ) == Target.Existing(MAIN)
+    }
+
     fun decide(
         requested: String,
         fixedDisplayId: Int?,

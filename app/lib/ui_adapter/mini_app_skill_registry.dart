@@ -11,7 +11,10 @@ import 'mini_app_registry.dart';
 import 'mini_app_runtime.dart';
 import 'scripting_runtime.dart';
 import 'scripting_package_importer.dart';
+import 'ui_expression.dart';
 import 'ui_protocol.dart';
+
+part 'mini_app_headless_actions.dart';
 
 /// Single typed input parameter of a Mini-App registered AI Skill.
 @immutable
@@ -752,7 +755,11 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     }
 
     if (!pkg.isScripting) {
+      if (spec?.requiresConfirmation == true && !requireApproval) {
+        return invalid('此技能需要单独确认，请在设备上确认后再执行。');
+      }
       final res = await _invokeDeclarativeSkill(
+        stillCurrent: stillCurrent,
         pkg: pkg,
         spec: spec,
         skillId: skillId,
@@ -938,82 +945,66 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     required Map<String, dynamic> args,
     required bool persistStorage,
     required Stopwatch stopwatch,
+    required bool Function()? stillCurrent,
   }) async {
-    final ctrl = GbMiniAppController(
-      package: pkg, persistState: persistStorage, autoPersist: false,
-    );
-    try {
-      await ctrl.hydrate();
-      final actionMap = spec?.declarativeAction;
-      if (actionMap != null) {
-        final interpolated = _interpolateArgsDeep(actionMap, args);
-        final action = GbUiAction.tryParse(interpolated);
-        if (action != null) {
-          final msg = await ctrl.executeAction(action);
-          if (persistStorage) {
-            await GrassBagStorage.instance.saveMiniAppState(
-              pkg.id,
-              Map<String, dynamic>.from(ctrl.state),
-            );
-          }
-          return GbMiniAppSkillExecutionResult(
-            ok: true,
-            appId: pkg.id,
-            skillId: skillId,
-            summary: (msg != null && msg.trim().isNotEmpty)
-                ? msg
-                : '已执行「${pkg.name} · ${spec?.name ?? skillId}」',
-            data: <String, dynamic>{'state': ctrl.state},
-            durationMs: stopwatch.elapsedMilliseconds,
-          );
-        }
-      }
-
-      // Built-in fallback for declarative state inspection (`read_state` / `get_state`)
-      if (skillId == 'read_state' || skillId == 'get_state' || skillId == 'summary') {
-        return GbMiniAppSkillExecutionResult(
-          ok: true,
-          appId: pkg.id,
-          skillId: skillId,
-          summary: '已读取「${pkg.name}」当前状态',
-          data: <String, dynamic>{'state': ctrl.state},
+    bool current() => stillCurrent?.call() != false &&
+        (!persistStorage || identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg)) &&
+        (spec == null || _withConsent(pkg, spec).enabled);
+    GbMiniAppSkillExecutionResult fail(String code, String message, {String? path}) =>
+        GbMiniAppSkillExecutionResult(
+          ok: false, appId: pkg.id, skillId: skillId,
+          error: path == null ? message : '$path：$message',
+          data: {'code': code, if (path != null) 'path': path},
           durationMs: stopwatch.elapsedMilliseconds,
         );
+    GbMiniAppSkillExecutionResult expired() => fail(
+      'SCOPE_CHANGED', '会话、项目或授权已变化。请检查状态，勿自动重试。',
+    );
+    if (!current()) return expired();
+    final ctrl = GbMiniAppController(
+      package: pkg, persistState: persistStorage, ownsStorage: current, autoPersist: false,
+    );
+    try {
+      final raw = spec?.declarativeAction;
+      final plan = raw == null ? null : _LocalActionPlan(raw);
+      if (plan == null && !const {'read_state', 'get_state', 'summary'}.contains(skillId)) {
+        return fail('INVALID_ACTION', '声明式小程序技能缺少有效的 action 定义。');
       }
-
+      await ctrl.hydrate();
+      if (!current()) return expired();
+      if (plan != null) {
+        await plan.stage(ctrl, args);
+        if (!current()) return expired();
+        if (persistStorage) {
+          final result = await ctrl.commitStagedState();
+          if (!current()) return expired();
+          switch (result) {
+            case MiniAppStateWrite.saved:
+              break;
+            case MiniAppStateWrite.retired:
+              return expired();
+            case MiniAppStateWrite.conflict:
+              return fail('STATE_CONFLICT', '数据已变化，未覆盖新内容，请先读取最新状态。');
+            case MiniAppStateWrite.failed:
+              return fail('SAVE_UNCONFIRMED', '未确认保存，请检查可用空间和当前数据，勿自动重试。');
+          }
+        }
+      }
       return GbMiniAppSkillExecutionResult(
-        ok: false,
+        ok: true,
         appId: pkg.id,
         skillId: skillId,
-        error: '声明式小程序技能 "$skillId" 缺少有效的 action 定义',
+        summary: plan == null
+            ? '已读取「${pkg.name}」当前状态'
+            : persistStorage ? '已保存「${pkg.name} · ${spec?.name ?? skillId}」的更改' : '仅在内存中执行，未保存',
+        data: {'state': ctrl.state, 'saved': plan != null && persistStorage},
         durationMs: stopwatch.elapsedMilliseconds,
       );
+    } on _ActionIssue catch (issue) {
+      return fail(issue.code, issue.message, path: issue.path);
     } finally {
       ctrl.dispose();
     }
-  }
-
-  Object? _interpolateArgsDeep(Object? node, Map<String, dynamic> args) {
-    if (node is String) {
-      // Exact token `{{args.foo}}` preserves non-string types (num/bool/list/map)
-      final exact = RegExp(r'^\{\{\s*args\.([a-zA-Z0-9_]+)\s*\}\}$').firstMatch(node.trim());
-      if (exact != null) {
-        return args[exact.group(1)!];
-      }
-      return node.replaceAllMapped(
-        RegExp(r'\{\{\s*args\.([a-zA-Z0-9_]+)\s*\}\}'),
-        (m) => (args[m.group(1)!] ?? '').toString(),
-      );
-    }
-    if (node is List) {
-      return [for (final item in node) _interpolateArgsDeep(item, args)];
-    }
-    if (node is Map) {
-      return <String, dynamic>{
-        for (final e in node.entries) e.key.toString(): _interpolateArgsDeep(e.value, args),
-      };
-    }
-    return node;
   }
 
   void _recordAudit(

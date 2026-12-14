@@ -176,6 +176,12 @@ class GbMiniAppController extends ChangeNotifier {
     return result;
   }
 
+  /// Save detached state only after the invoker validated the entire plan.
+  Future<MiniAppStateWrite> commitStagedState() {
+    if (autoPersist || !_hydrated) return Future.value(MiniAppStateWrite.retired);
+    return _saveForm();
+  }
+
   void setStateValue(String key, Object? value) {
     final trimmed = key.trim();
     if (trimmed.isEmpty) return;

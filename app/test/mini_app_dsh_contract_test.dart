@@ -393,6 +393,74 @@ void main() {
           ? 'Set GRASSBAG_DSH_TEST_ROOT for the real DSH pipeline'
           : false);
 
+  test(
+      'DSH miniapp_call_skill rejects nonlocal JSON steps, commits one checked batch',
+      () async {
+    final f = await start();
+    final ctrl = f.ctrl;
+    var calls = 0;
+    ctrl.reviewMiniAppSkill = (skill, args) async {
+      calls++;
+      return true;
+    };
+    const add = {'type': 'increment', 'target': 'count', 'value': '{{args.n}}'};
+    await f.apps.upsertCustomApp(const GbMiniAppPackage(
+      id: 'record',
+      name: '训练记录',
+      initialPage: 'main',
+      pages: {
+        'main':
+            GbMiniAppPageSpec(id: 'main', title: '训练', body: {'type': 'column'})
+      },
+      initialState: {'count': 0},
+      scriptingMeta: {
+        'skills': [
+          {
+            'id': 'valid',
+            'action': {
+              'type': 'batch',
+              'steps': [add, add]
+            }
+          },
+          {
+            'id': 'mixed',
+            'action': {
+              'type': 'batch',
+              'steps': [
+                add,
+                {'type': 'dsh_prompt', 'value': '合成文本'}
+              ]
+            }
+          },
+        ]
+      },
+    ));
+    const key = 'record';
+    final storage = GrassBagStorage.instance;
+    await storage.saveMiniAppState(key, {'count': 7});
+    Future<Map<String, dynamic>> call(String skill) => f.request({
+          'name': 'miniapp_call_skill',
+          'args': {
+            'appId': key,
+            'skillId': skill,
+            'args': {'n': 2}
+          }
+        });
+    final refusal = await call('mixed');
+    expect(refusal['ok'], isFalse);
+    expect(refusal['error'], contains('steps[1]'));
+    expect(refusal['retryable'], isFalse);
+    expect((await storage.loadMiniAppState(key))?['count'], 7);
+    final applied = await call('valid');
+    expect(applied['ok'], isTrue, reason: applied.toString());
+    expect((await storage.loadMiniAppState(key))?['count'], 11);
+    expect(calls, 2); // The transport fixture duplicates the call frame.
+    expect(f.finished(), isTrue);
+  },
+      skip: dsh == null
+          ? 'Set GRASSBAG_DSH_TEST_ROOT for the real DSH pipeline'
+          : false);
+
   for (final full in [false, true]) {
     testWidgets(
       'GrassBagApp: real full-screen installed project → persistent edit (full=$full)',

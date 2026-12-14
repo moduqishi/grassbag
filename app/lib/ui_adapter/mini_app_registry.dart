@@ -67,7 +67,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
   // Serialize read-modify-write across incoming files, the IDE and AI RPCs.
   // Do not mutate the in-memory catalog until storage acknowledged the batch.
   Future<void>? _writes;
-  final _previous = <String, GbMiniAppPackage>{};
+  final _previous = <String, ({GbMiniAppPackage package, int units})>{};
 
   Future<T> _write<T>(Future<T> Function() body) async {
     final pending = _writes;
@@ -94,19 +94,36 @@ class GbMiniAppRegistry extends ChangeNotifier {
   static bool isExternal(GbMiniAppPackage pkg) => pkg.importedCopy;
   static bool skillsRequireConsent(GbMiniAppPackage pkg) => pkg.requiresSkillConsent;
 
-  GbMiniAppPackage? previousVersion(String id) => _previous[id];
+  GbMiniAppPackage? previousVersion(String id) => _previous[id]?.package;
 
-  /// One in-memory rollback per project, at most five recent projects or
-  /// 8 Mi UTF-16 code units in total. Never back up data, grants or secrets.
-  void _remember(GbMiniAppPackage? pkg) {
-    if (pkg == null || pkg.builtIn) return;
+  // Compare what is actually saved, independent of object key order. In
+  // declarative projects, schema.json is compiled into pages and defaults,
+  // so a files-only comparison can silently skip an entire revision.
+  static bool _sameContent(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    if (a is Map && b is Map) {
+      return a.length == b.length &&
+          a.entries.every((e) => b.containsKey(e.key) && _sameContent(e.value, b[e.key]));
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_sameContent(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a.runtimeType == b.runtimeType && a == b;
+  }
+
+  /// One in-memory source revision per project. The entire snapshot (even
+  /// declarative pages with no files) counts toward the 8 Mi code-unit limit.
+  /// This does not snapshot runtime state or permission grants.
+  void _remember(GbMiniAppPackage pkg, int units) {
     _previous.remove(pkg.id);
-    _previous[pkg.id] = pkg;
-    while (_previous.length > 5 ||
-        _previous.values
-                .expand((p) => p.files.values)
-                .fold<int>(0, (n, source) => n + source.length) >
-            8 * 1024 * 1024) {
+    const limit = 8 * 1024 * 1024;
+    if (units > limit) return; // Never offer an older, non-adjacent revision.
+    _previous[pkg.id] = (package: pkg, units: units);
+    while (_previous.length > 5 || _previous.values.fold(0, (n, v) => n + v.units) > limit) {
       _previous.remove(_previous.keys.first);
     }
   }
@@ -120,6 +137,11 @@ class GbMiniAppRegistry extends ChangeNotifier {
           ? {...package.scriptingMeta, '_gbAiReview': true}
           : package.scriptingMeta,
     );
+    final oldContent = old == null || old.builtIn ? null : (old.toJson()..remove('updatedAtMs'));
+    final snapshotUnits =
+        oldContent != null && !_sameContent(oldContent, stamped.toJson()..remove('updatedAtMs'))
+            ? jsonEncode(oldContent).length
+            : null;
     await _persist([
       stamped,
       for (final a in _customApps)
@@ -128,13 +150,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
     if (old != null && old.isScripting && !old.builtIn && !old.importedCopy) {
       unawaited(GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(old.id)));
     }
-    if (old != null &&
-        (!mapEquals(old.files, stamped.files) ||
-            old.name != stamped.name ||
-            old.entryFile != stamped.entryFile ||
-            old.subtitle != stamped.subtitle)) {
-      _remember(old);
-    }
+    if (old != null && snapshotUnits != null) _remember(old, snapshotUnits);
     notifyListeners();
   }
 
@@ -155,7 +171,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
       });
 
   Future<bool> restorePrevious(String id, {required int revision}) => _write(() async {
-        final older = _previous[id];
+        final older = previousVersion(id);
         if (older == null || findById(id)?.updatedAtMs != revision) return false;
         await _replace(older);
         return true;

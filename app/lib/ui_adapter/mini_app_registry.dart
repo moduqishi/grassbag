@@ -299,7 +299,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
 3. 标准 Scripting API：
    - Storage、Database/SQLite（表级持久化 CRUD）、FileManager、Zip（archive/extract/list）、Network、Calendar、Reminder、LiveActivity、Widget、Assistant、fetch、Pasteboard、HapticFeedback、Notification、Dialog、Crypto、Speech/AudioPlayer、ShareSheet、Safari、Device。
 4. GrassBag 专属扩展能力（超越 iOS Scripting）：
-   - GrassBag.ai.sendToChat(prompt) / activeModel() / listSessions()
+   - await GrassBag.ai.sendToChat(prompt)：只发送普通消息；仅主机确认接收或排队才返回 true，不代表任务已完成。false 时保留输入，先核对对话；不要自动补发或复制。另有 activeModel() / listSessions()。
    - GrassBag.workspace.current() / listFiles() / getDiffs()
    - GrassBag.host.active() / list()
    - GrassBag.phone.getPermissions() / getAdbStatus()

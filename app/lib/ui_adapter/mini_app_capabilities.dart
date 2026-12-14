@@ -25,6 +25,97 @@ import 'scripting_runtime.dart';
 import 'scripting_webview_bridge.dart';
 import 'ui_protocol.dart';
 
+/// One admission check shared by Scripting, declarative actions and headless
+/// skill calls. A local callback, clipboard write or optimistic bubble is
+/// not proof that a chat host accepted the message.
+class MiniAppChatHandoff {
+  bool _pending = false;
+
+  Future<bool> send(
+    String text, {
+    required GbMiniAppPackage package,
+    required GrassBagAppState? source,
+    required GrassBagController? controller,
+    required bool Function() current,
+    required void Function(String, ToastTone) toast,
+    BuildContext? context,
+    FutureOr<void> Function(String)? onSendPrompt,
+    VoidCallback? onAccepted,
+  }) async {
+    bool active() => current() && (context == null || (context.mounted && ModalRoute.isCurrentOf(context) != false));
+    if (_pending || !active()) return false;
+    final prompt = text.trim();
+    if (prompt.isEmpty) {
+      toast('请输入要发送的内容', ToastTone.info);
+      return false;
+    }
+    if (source?.isTemporaryChat == true) {
+      toast('临时聊天不能接收小程序消息，请切换到普通对话', ToastTone.info);
+      return false;
+    }
+    if (onSendPrompt == null && controller?.isMiniAppChatTarget(source) != true) {
+      toast('未发送，请先连接对话主机', ToastTone.warn);
+      return false;
+    }
+
+    var accepted = false;
+    _pending = true;
+    try {
+      final grants = GbMiniAppPermissionManager.instance;
+      const ai = GbMiniAppPermission.ai;
+      await grants.ensureLoaded();
+      if (!active() || (context != null && !context.mounted)) return false;
+      // A background skill must not turn a missing UI into a permission.
+      final headless = onSendPrompt == null && context == null;
+      final allowed = headless
+          ? grants.isEffectiveGranted(package.id, ai)
+          : await grants.ensurePermission(package.id, package.name, ai,
+              context: (context?.mounted ?? false) ? context : null, reason: '向 GrassBag AI 对话发送消息');
+      if (!active()) return false;
+      if (!allowed || (onSendPrompt == null && !grants.isEffectiveGranted(package.id, ai)) ||
+          grants.grantState(package.id, ai) == GbPermissionGrant.denied) {
+        toast('未发送，小程序没有 AI 对话权限', ToastTone.warn);
+        return false;
+      }
+      if (onSendPrompt != null) {
+        // Legacy embedders can still consume a prompt, but their void hook
+        // cannot confirm delivery.
+        await onSendPrompt(prompt);
+        return false;
+      }
+      if (controller == null || source == null || !controller.isMiniAppChatTarget(source)) {
+        toast('对话已切换，未发送', ToastTone.warn);
+        return false;
+      }
+      if (controller.isMiniAppCommand(prompt)) {
+        toast('小程序只能发送普通消息，请在对话中输入指令', ToastTone.info);
+        return false;
+      }
+      accepted = await controller.sendPrompt(
+        prompt, miniAppSource: source, includePendingAttachments: false,
+      );
+      // The host receipt is authoritative even if the originating route has
+      // since closed. Do not pop a successor route or toast on a different chat.
+      if (!active() || !controller.isMiniAppChatTarget(source, afterSend: true)) return accepted;
+      if (accepted) {
+        toast(source.isStreaming ? '对话已接收消息' : '已发送至 GrassBag 对话', ToastTone.ok);
+        onAccepted?.call();
+      } else {
+        toast('未确认发送，请先核对对话，避免重复发送', ToastTone.warn);
+      }
+      return accepted;
+    } catch (_) {
+      if (!accepted && active() && (controller == null ||
+          controller.isMiniAppChatTarget(source, afterSend: true))) {
+        toast('未确认发送，请先核对对话，避免重复发送', ToastTone.warn);
+      }
+      return accepted;
+    } finally {
+      _pending = false;
+    }
+  }
+}
+
 /// Host callback bundle supplied by [GbMiniAppHostRunner] (or tests) to power GrassBag's
 /// full Scripting API + exclusive GrassBag Superpowers SDK inside any [ScriptingEngine].
 class MiniAppHostBridge {
@@ -34,6 +125,7 @@ class MiniAppHostBridge {
     this.readAppState,
     this.readAppController,
     this.onSendPrompt,
+    this.onChatAccepted,
     this.onToast,
     this.onOpenHostSettings,
     this.aiResponder,
@@ -60,6 +152,8 @@ class MiniAppHostBridge {
   final GrassBagAppState? Function()? readAppState;
   final GrassBagController? Function()? readAppController;
   final FutureOr<void> Function(String prompt)? onSendPrompt;
+  final VoidCallback? onChatAccepted;
+  final _chatHandoff = MiniAppChatHandoff();
   final void Function(String message, ToastTone tone)? onToast;
   final VoidCallback? onOpenHostSettings;
 
@@ -3009,10 +3103,8 @@ class MiniAppHostBridge {
       'startConversation': ScriptingHostFunction.async((args) async {
         final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
         final msg = (opts['message'] ?? opts['prompt'] ?? (args.isNotEmpty && args[0] is String ? args[0] : '')).toString();
-        if (msg.isNotEmpty && sendToChat != null) {
-          await sendToChat.callAsync([msg]);
-        }
-        return true;
+        if (msg.isEmpty || sendToChat == null) return false;
+        return await sendToChat.callAsync([msg]) == true;
       }),
       'present': ScriptingHostFunction.async((_) async => true),
       'dismiss': ScriptingHostFunction.async((_) async => true),
@@ -4211,23 +4303,19 @@ class MiniAppHostBridge {
           );
         }),
         'sendToChat': ScriptingHostFunction.async((args) async {
-          await _requirePermission(GbMiniAppPermission.ai, reason: '向 GrassBag AI 对话发送指令');
+          if (_disposed || validationOnly || homeShortcut || stillInstalled?.call() == false) return false;
           final prompt = args.isNotEmpty ? args[0]?.toString().trim() ?? '' : '';
-          if (prompt.isEmpty) return false;
-          if (onSendPrompt != null) {
-            await onSendPrompt!(prompt);
-            return true;
-          }
-          final appState = readAppState?.call();
-          final appCtrl = readAppController?.call();
-          if (appCtrl != null && appState?.connectionPhase == ConnectionPhase.connected) {
-            unawaited(appCtrl.sendPrompt(prompt));
-            _emitToast('已派发至 GrassBag AI 对话', ToastTone.ok);
-            return true;
-          }
-          await Clipboard.setData(ClipboardData(text: prompt));
-          _emitToast('当前主机离线，AI 指令已复制到剪贴板', ToastTone.info);
-          return false;
+          return _chatHandoff.send(
+            prompt,
+            package: package,
+            source: readAppState?.call(),
+            controller: readAppController?.call(),
+            context: _ctx,
+            current: () => !_disposed && stillInstalled?.call() != false,
+            toast: _emitToast,
+            onSendPrompt: onSendPrompt,
+            onAccepted: onChatAccepted,
+          );
         }),
         'activeModel': ScriptingHostFunction.sync((_) {
           final st = readAppState?.call();

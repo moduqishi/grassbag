@@ -63,6 +63,7 @@ class _MockEphemeralHost {
   bool acceptMessage = true;
   bool unknownAck = false;
   String? lastMessageLease;
+  List<Object?> messageAttachments = [];
   List<String> referencePaths = [];
   final List<String> receiptProbes = [];
   final List<String> acceptedRequestIds = [];
@@ -411,6 +412,7 @@ class _MockEphemeralHost {
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
         lastMessageLease = payload['ephemeralLease'] as String?;
+        messageAttachments = (payload['attachments'] as List?)?.cast<Object?>() ?? [];
         referencePaths = [
           for (final row in (payload['references'] as List? ?? const [])) row['path'] as String,
         ];
@@ -3287,6 +3289,247 @@ void main() {
       await closeDraftShell(tester, ctrl);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  GbMiniAppPackage chatHandoffProject(bool tsx, String scenario) {
+    const pkg = GbMiniAppPackage(
+      id: 'chat-handoff',
+      name: '随手记',
+      permissions: ['ai'],
+      initialPage: 'home',
+      initialState: {'draft': ''},
+      pages: {
+        'home': GbMiniAppPageSpec(id: 'home', title: '随手记', body: {
+          'type': 'column',
+          'children': [
+            {'type': 'text_field', 'bind': 'draft', 'label': '笔记'},
+            {'type': 'button', 'label': '发送笔记', 'action': {
+              'type': 'batch',
+              'steps': [
+                {
+                  'type': 'batch', 'steps': [
+                    {'type': 'dsh_prompt', 'value': '{{state.draft}}'},
+                  ],
+                },
+                {'type': 'set_state', 'target': 'draft', 'value': '成功后才可清除输入'},
+              ],
+            }},
+          ],
+        }),
+      },
+    );
+    if (!tsx) return pkg;
+    return pkg.copyWith(runtimeKind: GbMiniAppRuntimeKind.scripting, pages: const {}, files: {
+      'index.tsx': '''
+import { VStack, Text, TextField, Button, useState, GrassBag, Assistant } from "scripting"
+export default function App() {
+  const [draft, setDraft] = useState("")
+  const [result, setResult] = useState("待提交")
+  return <VStack spacing={12}>
+    <TextField title="笔记" value={draft} onChanged={text => setDraft(text)} />
+    <Button title="发送笔记" action={async () => {
+      const accepted = await ${scenario == 'unknown' ? 'Assistant.startConversation({ message: draft })' : 'GrassBag.ai.sendToChat(draft)'}
+      setResult(accepted ? "脚本已确认" : "脚本未确认")
+    }} />
+    <Text>{result}</Text>
+  </VStack>
+}
+''',
+    });
+  }
+
+  for (final tsx in [false, true]) {
+    for (final scenario in [
+      'declined', 'reconnecting', 'accepted', 'unknown', 'unavailable', 'permission', 'private',
+      'queue', 'queue-refused', 'stale', 'other-route', 'new', 'slash', 'unix-path',
+      'grant-once', 'stale-permission', 'close', 'closed-failure', 'cancel-new',
+    ]) {
+      testWidgets('miniapp handoff: real chat destination $scenario (tsx: $tsx)', (tester) async {
+        final queued = scenario.startsWith('queue');
+        final localFailure = const {
+          'reconnecting', 'permission', 'private', 'slash', 'stale-permission', 'cancel-new',
+        }.contains(scenario);
+        final success = const {'accepted', 'queue', 'new', 'unix-path', 'grant-once'}.contains(scenario);
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '历史会话'
+          ..acceptMessage = scenario != 'declined' && scenario != 'queue-refused'
+          ..rejectMessage = scenario == 'unavailable' || scenario == 'closed-failure'
+          ..unknownAck = scenario == 'unknown'
+          ..returnQueue = scenario == 'queue'
+          ..holdMessageResponse = Completer<void>();
+        if (queued) host.holdQueueSend = host.holdMessageResponse;
+        if (scenario == 'cancel-new') host.holdFirstCreate = Completer<void>();
+        final registry = GbMiniAppRegistry.instance..resetForTest();
+        final grants = GbMiniAppPermissionManager.instance..resetForTest();
+        addTearDown(registry.resetForTest);
+        addTearDown(grants.resetForTest);
+        final ctrl = await draftShell(tester, host, streaming: queued, fresh: scenario.endsWith('new'));
+        await finishQueueHydration(tester, ctrl);
+        const attachment = ComposerAttachment(
+          id: 'unrelated', name: '草稿附件.txt', mimeType: 'text/plain', sizeBytes: 10, uploadedId: 'file-a',
+        );
+        const separate = '留给普通对话的草稿';
+        if (scenario == 'private') {
+          ctrl.startTemporaryChat();
+        } else if (!scenario.endsWith('new')) {
+          ctrl.setPendingAttachments([attachment]);
+          await tester.enterText(find.byType(EditableText).first, separate);
+          await pumpInbox(tester);
+        }
+        final pkg = chatHandoffProject(tsx, scenario);
+        await registry.upsertCustomApp(pkg);
+        final asking = scenario == 'grant-once' || scenario == 'stale-permission';
+        if (!asking) {
+          await grants.setGrant(pkg.id, GbMiniAppPermission.ai,
+              scenario == 'permission' ? GbPermissionGrant.denied : GbPermissionGrant.granted);
+        }
+        final clipboard = <String>[];
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.setData') clipboard.add((call.arguments as Map)['text'] as String);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+        if (scenario == 'reconnecting') ctrl.state = ctrl.state.copyWith(connectionPhase: ConnectionPhase.reconnecting);
+        ctrl.requestLaunchMiniApp(registry.findById(pkg.id)!);
+        await pumpInbox(tester);
+        final runner = find.byType(GbMiniAppHostRunner);
+        final note = find.descendant(of: runner, matching: find.byType(EditableText));
+        expect(runner, findsOneWidget);
+        expect(note, findsOneWidget);
+        final text = switch(scenario) {
+          'slash' => '／new',
+          'unix-path' => '/README.md 请检查',
+          _ => '合成笔记-$scenario',
+        };
+        await tester.enterText(note, text);
+        await pumpInbox(tester);
+        final submit = find.text('发送笔记', findRichText: true);
+        expect(submit, findsOneWidget);
+        await tester.tap(submit);
+        await pumpInbox(tester);
+        if (asking) {
+          expect(host.attemptIds, isEmpty);
+          final grant = find.text('仅本次允许');
+          expect(grant, findsOneWidget);
+          if (scenario == 'stale-permission') ctrl.startNewChat();
+          await tester.tap(grant);
+          await pumpInbox(tester);
+        }
+        if (scenario == 'cancel-new') {
+          expect(host.createPayloads, hasLength(1));
+          ctrl.cancelStreaming(announce: false);
+          host.holdFirstCreate!.complete();
+          await pumpInbox(tester);
+        }
+        final waiting = runner.evaluate().isNotEmpty;
+        if (waiting && !localFailure) {
+          await tester.tap(submit);
+          await pumpInbox(tester);
+        }
+        if (scenario == 'stale') {
+          ctrl.startNewChat();
+          await pumpInbox(tester);
+        }
+        if (scenario.startsWith('close') && waiting) {
+          Navigator.of(tester.element(runner)).pop();
+          await pumpInbox(tester);
+        }
+        if (scenario == 'other-route' && waiting) {
+          final nav = Navigator.of(tester.element(runner));
+          unawaited(nav.push<void>(MaterialPageRoute(builder: (_) => const Scaffold(body: Text('另一个页面')))));
+          await pumpInbox(tester);
+        }
+        final earlySuccess = ctrl.state.toast?.text.contains('已发送') ?? false;
+        final sentBeforeResponse = host.attemptIds.length;
+        host.holdMessageResponse!.complete();
+        await pumpInbox(tester);
+        final covered = find.text('另一个页面').evaluate().isNotEmpty;
+        final remains = runner.evaluate().isNotEmpty;
+        final notice = ctrl.state.toast;
+        final retained = ctrl.state.pendingAttachments;
+        final draft = ctrl.getComposerDraftForActiveHost();
+        final temporary = ctrl.state.isTemporaryChat;
+        final waitingMessages = ctrl.state.queuedMessages.map((q) => q.text).toList();
+        final inOutbox = ctrl.state.pendingOutbox.map((o) => o.text).toList();
+        final preserved = note.evaluate().isNotEmpty && tester.widget<EditableText>(note).controller.text == text;
+        final scriptOk = find.text('脚本已确认', findRichText: true).evaluate().isNotEmpty;
+        final scriptNo = find.text('脚本未确认', findRichText: true).evaluate().isNotEmpty;
+        if (ctrl.state.isStreaming) ctrl.startNewChat();
+        await closeDraftShell(tester, ctrl);
+        expect(waiting, isTrue);
+        expect(earlySuccess, isFalse);
+        expect(clipboard, isEmpty);
+        expect(sentBeforeResponse, localFailure ? 0 : 1);
+        if (!localFailure) {
+          expect(host.lastPrompt, text);
+          expect(host.messageAttachments, isEmpty);
+          expect(host.uploadedFiles, isEmpty);
+          expect(host.referencePaths, isEmpty);
+        }
+        expect(host.attemptIds.length, sentBeforeResponse);
+        expect(host.messageReplies, sentBeforeResponse);
+        if (scenario.startsWith('close')) {
+          expect(remains, isFalse);
+          expect(notice?.tone, isNot(ToastTone.ok));
+          expect(notice?.text, isNot(contains('已保留草稿')));
+          return;
+        }
+        if (scenario == 'other-route') {
+          expect(covered, isTrue);
+          return;
+        }
+        if (scenario == 'private') {
+          expect(temporary, isTrue);
+          expect(inOutbox, isEmpty);
+          expect(host.createPayloads, isEmpty);
+        } else if (!scenario.startsWith('stale') && !scenario.endsWith('new')) {
+          expect(retained.map((a) => a.id), ['unrelated']);
+          expect(draft, separate);
+        }
+        if (scenario == 'queue') expect(waitingMessages, [text]);
+        if (scenario == 'queue-refused') expect(waitingMessages, isEmpty);
+        expect(remains, !success);
+        if (scenario.startsWith('stale')) {
+          expect(preserved, isTrue);
+          expect(notice?.tone, isNot(ToastTone.ok));
+        } else if (remains) {
+          if (scenario == 'slash') expect(notice?.text, contains('普通消息'));
+          expect(scriptOk, isFalse);
+          expect(preserved, isTrue);
+          if (tsx) expect(scriptNo, isTrue);
+        }
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  testWidgets('miniapp handoff: only an explicit copy writes the clipboard', (tester) async {
+    final clipboard = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') clipboard.add((call.arguments as Map)['text'] as String);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final ctrl = GbMiniAppController(package: chatHandoffProject(false, 'offline'), persistState: false);
+    addTearDown(ctrl.dispose);
+    await ctrl.executeAction(const GbUiAction(type: 'dsh_prompt', value: '离线的笔记'));
+
+    final pkg = chatHandoffProject(true, 'offline');
+    final bridge = MiniAppHostBridge(package: pkg, persistKv: false);
+    final engine = ScriptingEngine(files: pkg.files, entryFile: pkg.entryFile, hostBindingsBuilder: bridge.buildBindings);
+    addTearDown(bridge.dispose);
+    addTearDown(engine.dispose);
+    final bindings = bridge.buildBindings(engine);
+    final assistant = bindings['Assistant'] as Map;
+    for (final name in ['ask', 'send', 'startConversation']) {
+      final call = assistant[name] as ScriptingCallable;
+      expect(await call.callAsync(['未连接']), isFalse);
+    }
+    expect(clipboard, isEmpty);
+    await ctrl.executeAction(const GbUiAction(type: 'copy', value: '明确复制的笔记'));
+    expect(clipboard, ['明确复制的笔记']);
+  });
 
   test('outbox: HTTP success without prompt admission is not a receipt', () async {
     final host = _MockEphemeralHost()

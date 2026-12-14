@@ -152,7 +152,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macosx12.0 \
 - **内置动作类型**（`GbUiAction`）：
   - 本地状态：`set_state`、`toggle_state`、`increment`、`append_item`、`remove_item`、`reset_state`
   - 导航与交互：`navigate`、`pop`、`toast`、`copy`、`open_url`、`confirm`
-  - 宿主与 AI 能力桥：`dsh_prompt`（直接将上下文发往当前 DSH 对话执行）、`sdui_action`（调用已连接主机的 DSH 插件动作）、`open_host_settings`
+  - 宿主与 AI 能力桥：`dsh_prompt`（请求将普通消息交给当前 DSH 对话，需 AI 权限；未确认接收时终止所在批次及其外层批次，不自动复制或重发）、`sdui_action`（调用已连接主机的 DSH 插件动作）、`open_host_settings`
 
 ### 4.3 小程序清单 (`GbMiniAppPackage v1`)
 ```json

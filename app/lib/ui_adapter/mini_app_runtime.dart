@@ -273,6 +273,8 @@ class GbMiniAppController extends ChangeNotifier {
     BuildContext? context,
     Map<String, dynamic> host = const <String, dynamic>{},
     FutureOr<void> Function(String prompt)? onSendPrompt,
+    Future<bool> Function(String prompt)? chatHandoff,
+    VoidCallback? onAborted,
     FutureOr<String?> Function(String actionId, Map<String, dynamic>? payload)? onSduiAction,
     VoidCallback? onOpenHostSettings,
     void Function(String msg, ToastTone tone)? onToast,
@@ -289,7 +291,10 @@ class GbMiniAppController extends ChangeNotifier {
         confirmLabel: action.destructive ? '确认删除' : '确认',
         isDestructive: action.destructive,
       );
-      if (!ok) return null;
+      if (!ok) {
+        onAborted?.call();
+        return null;
+      }
     }
 
     final type = action.type.trim().toLowerCase();
@@ -406,14 +411,16 @@ class GbMiniAppController extends ChangeNotifier {
         final prompt = expr.resolveString(action.value ?? payload['prompt'] ?? target).trim();
         if (prompt.isEmpty) {
           onToast?.call('请输入要发送的内容', ToastTone.info);
-          return null;
-        }
-        if (onSendPrompt != null) {
+        } else if (chatHandoff != null) {
+          if (await chatHandoff(prompt)) return null;
+        } else if (onSendPrompt != null) {
           await onSendPrompt(prompt);
         } else {
-          await Clipboard.setData(ClipboardData(text: prompt));
-          onToast?.call('提示词已复制到剪贴板', ToastTone.ok);
+          onToast?.call('未发送，当前没有可用对话', ToastTone.warn);
         }
+        // Do not run dependent steps (such as clearing an input or showing
+        // a success toast) when this or any nested handoff is unconfirmed.
+        onAborted?.call();
         return null;
 
       case 'sdui_action':
@@ -428,16 +435,23 @@ class GbMiniAppController extends ChangeNotifier {
 
       case 'batch':
         String? lastMsg;
+        var aborted = false;
         for (final step in action.steps) {
           final res = await executeAction(
             step,
             context: (context != null && context.mounted) ? context : null,
             host: host,
             onSendPrompt: onSendPrompt,
+            chatHandoff: chatHandoff,
+            onAborted: () => aborted = true,
             onSduiAction: onSduiAction,
             onOpenHostSettings: onOpenHostSettings,
             onToast: onToast,
           );
+          if (aborted || _disposed) {
+            onAborted?.call();
+            return null;
+          }
           if (res != null && res.isNotEmpty) lastMsg = res;
         }
         return lastMsg;
@@ -564,6 +578,37 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     }
   }
 
+  void _returnToChat() {
+    if (mounted && !widget.embedded && ModalRoute.isCurrentOf(context) == true) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
+  }
+
+  final _handoff = MiniAppChatHandoff();
+
+  Future<bool> _sendToChat(String text, GbMiniAppPackage package) async {
+    if (!mounted || widget.homeShortcut) return false;
+    final ctrl = ref.read(appProvider.notifier);
+    final installed = identical(GbMiniAppRegistry.instance.findById(package.id), package);
+    var canContinue = false;
+    await _handoff.send(
+      text,
+      package: package,
+      source: ref.read(appProvider),
+      controller: ctrl,
+      context: context,
+      current: () => mounted && identical(package, widget.package) &&
+          (!installed || identical(GbMiniAppRegistry.instance.findById(package.id), package)),
+      toast: (message, tone) => ctrl.showToast(message, tone: tone),
+      onSendPrompt: widget.onSendPrompt,
+      onAccepted: () {
+        canContinue = true;
+        _returnToChat();
+      },
+    );
+    return canContinue;
+  }
+
   void _bootScriptingEngine(GbMiniAppPackage pkg) {
     _disposeScripting();
     _lastScriptingSignature = _scriptingSignatureFor(pkg);
@@ -615,25 +660,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       onToast: (msg, tone) {
         if (mounted) ref.read(appProvider.notifier).showToast(msg, tone: tone);
       },
-      onSendPrompt: (prompt) async {
-        if (widget.onSendPrompt != null) {
-          await widget.onSendPrompt!(prompt);
-          return;
-        }
-        if (!mounted) return;
-        final appCtrl = ref.read(appProvider.notifier);
-        final snap = ref.read(appProvider);
-        if (snap.connectionPhase != ConnectionPhase.connected) {
-          await Clipboard.setData(ClipboardData(text: prompt));
-          appCtrl.showToast('当前未连接主机，提示词已复制到剪贴板', tone: ToastTone.info);
-          return;
-        }
-        unawaited(appCtrl.sendPrompt(prompt));
-        appCtrl.showToast('已发送至 GrassBag 对话', tone: ToastTone.ok);
-        if (!widget.embedded && mounted) {
-          Navigator.of(context).popUntil((r) => r.isFirst);
-        }
-      },
+      onSendPrompt: widget.onSendPrompt,
+      onChatAccepted: _returnToChat,
       persistKv: !widget.embedded,
     );
 
@@ -753,6 +781,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     Map<String, dynamic> hostMap,
   ) async {
     final appCtrl = ref.read(appProvider.notifier);
+    final package = widget.package;
     return _ctrl.executeAction(
       action,
       context: context,
@@ -760,23 +789,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       onToast: (msg, tone) => appCtrl.showToast(msg, tone: tone),
       onOpenHostSettings: widget.onOpenHostSettings ??
           () => appCtrl.showToast('请前往「设置 → 本机与远程主机」管理连接', tone: ToastTone.info),
-      onSendPrompt: (prompt) async {
-        if (widget.onSendPrompt != null) {
-          await widget.onSendPrompt!(prompt);
-          return;
-        }
-        final snap = ref.read(appProvider);
-        if (snap.connectionPhase != ConnectionPhase.connected) {
-          await Clipboard.setData(ClipboardData(text: prompt));
-          appCtrl.showToast('当前未连接主机，提示词已复制到剪贴板', tone: ToastTone.info);
-          return;
-        }
-        unawaited(appCtrl.sendPrompt(prompt));
-        appCtrl.showToast('已发送至 GrassBag 对话', tone: ToastTone.ok);
-        if (!widget.embedded && mounted) {
-          Navigator.of(context).popUntil((r) => r.isFirst);
-        }
-      },
+      chatHandoff: (prompt) => _sendToChat(prompt, package),
       onSduiAction: (actionId, payload) async {
         return appCtrl.invokeSduiAction(
           'miniapp:${_ctrl.package.id}',

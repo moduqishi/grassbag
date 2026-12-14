@@ -25,6 +25,7 @@ class _Sink extends GrassBagController {
   Future<bool> sendPrompt(
     String text, {
     String mode = 'auto',
+    GrassBagAppState? miniAppSource,
     List<Map<String, dynamic>>? references,
     bool includePendingAttachments = true,
     List<ComposerAttachment>? explicitAttachments,

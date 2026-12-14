@@ -19202,9 +19202,63 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   // Messaging, Slash Execution & Interactions
   // ---------------------------------------------------------------------------
+  // A chat handoff may wait for an OS/app permission prompt. Recheck its
+  // original destination, not just whether *some* host is connected.
+  bool isMiniAppChatTarget(GrassBagAppState? source, {bool afterSend = false}) {
+    if (!mounted || source == null || !source.isDshConnected || !state.isDshConnected ||
+        source.isTemporaryChat || state.isTemporaryChat ||
+        isEphemeralSessionId(source.activeSessionId) || isEphemeralSessionId(state.activeSessionId)) {
+      return false;
+    }
+    return (_liveClient != null || _bootstrapClient != null) &&
+        state.activeHostId == source.activeHostId &&
+        state.activeHost.isLocal == source.activeHost.isLocal &&
+        state.activeHost.address == source.activeHost.address &&
+        state.sessionRenderGen == source.sessionRenderGen &&
+        (source.activeSessionId == state.activeSessionId ||
+            (afterSend && source.activeSessionId == null));
+  }
+
+  bool isMiniAppCommand(String prompt) {
+    final trimmed = prompt.trim().replaceFirst(RegExp(r'^／'), '/');
+    return trimmed.toLowerCase().startsWith('/miniapp:') ||
+        RegExp(r'^/(temp|incognito|ephemeral|exit)(?:\s|$)', caseSensitive: false).hasMatch(trimmed) ||
+        _isDshSlashCommand(trimmed);
+  }
+
+  bool _isDshSlashCommand(String trimmed) {
+    final slashToken = RegExp(r'^(/[a-zA-Z0-9_:.-]+)(?:\s|$)').firstMatch(trimmed)?.group(1)?.toLowerCase();
+    const knownBuiltInSlash = <String>{
+      '/new',
+      '/clear',
+      '/compact',
+      '/fork',
+      '/export',
+      '/help',
+      '/goal',
+      '/status',
+      '/plan',
+      '/model',
+      '/reset',
+      '/stop',
+      '/cancel',
+      '/review',
+      '/doctor',
+      '/init',
+      '/memory',
+      '/mcp',
+      '/skills',
+    };
+    return slashToken != null &&
+        (slashToken.startsWith('/skill:') ||
+            knownBuiltInSlash.contains(slashToken) ||
+            state.slashCommands.any((c) => c.command.toLowerCase() == slashToken));
+  }
+
   Future<bool> sendPrompt(
     String text, {
     String mode = 'auto',
+    GrassBagAppState? miniAppSource,
     List<Map<String, dynamic>>? references,
     bool includePendingAttachments = true,
     List<ComposerAttachment>? explicitAttachments,
@@ -19224,6 +19278,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final hasAttachments =
         hasExplicitAttachments || (includePendingAttachments && state.pendingAttachments.isNotEmpty);
     if (trimmed.isEmpty && !hasAttachments) return false;
+
+    // A mini-app can hand off one ordinary message, not typed commands or
+    // data from the unrelated composer. Never acknowledge an unposted
+    // optimistic turn as delivered after cancellation.
+    final requireHostAcceptance = miniAppSource != null;
+    if (requireHostAcceptance) {
+      if (!isMiniAppChatTarget(miniAppSource) || mode != 'auto' || hasAttachments ||
+          (references?.isNotEmpty ?? false)) {
+        return false;
+      }
+      if (isMiniAppCommand(trimmed)) return false;
+    }
 
     // Built-in instant slash commands handled seamlessly on mobile
     if (trimmed == '/stop' || trimmed == '/cancel') {
@@ -19380,32 +19446,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Route known `/...` slash commands & `/skill:...` directly through DSH `commands/execute`
     // when connected, without hijacking Unix paths like `/README.md please review`.
     final slashClient = _liveClient;
-    final slashToken = RegExp(r'^(/[a-zA-Z0-9_:.-]+)(?:\s|$)').firstMatch(trimmed)?.group(1)?.toLowerCase();
-    const knownBuiltInSlash = <String>{
-      '/new',
-      '/clear',
-      '/compact',
-      '/fork',
-      '/export',
-      '/help',
-      '/goal',
-      '/status',
-      '/plan',
-      '/model',
-      '/reset',
-      '/stop',
-      '/cancel',
-      '/review',
-      '/doctor',
-      '/init',
-      '/memory',
-      '/mcp',
-      '/skills',
-    };
-    final looksLikeSlashCommand = slashToken != null &&
-        (slashToken.startsWith('/skill:') ||
-            knownBuiltInSlash.contains(slashToken) ||
-            state.slashCommands.any((c) => c.command.toLowerCase() == slashToken));
+    final looksLikeSlashCommand = _isDshSlashCommand(trimmed);
     if (looksLikeSlashCommand && !trimmed.contains('\n') && slashClient != null) {
       final slashGen = _hostConnectGen;
       final slashSessionKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
@@ -19626,6 +19667,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return enqueueMessage(
         trimmed,
         mode: effectiveBusyMode,
+        silent: requireHostAcceptance,
         references: references,
         includePendingAttachments: includePendingAttachments,
         explicitAttachments: explicitAttachments,
@@ -20065,7 +20107,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               if (stillOnTemp) {
                 _cacheSessionTurns(sessionId, state.turns);
               }
-              return stillOnTemp && state.turns.any((t) => t.stableKey == initialTurn.stableKey);
+              return !requireHostAcceptance && stillOnTemp &&
+                  state.turns.any((t) => t.stableKey == initialTurn.stableKey);
             }
             if (stillOnTemp) {
               sendClient.stream.subscribe('session:$sessionId', force: true);
@@ -20099,7 +20142,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               await Future.wait<Object?>(postCreateTasks);
               if (!_isStillLive(sendClient, gen: sendGen)) return false;
               if (_cancelledSendRunIds.contains(sendRunId)) {
-                return state.activeSessionId == sessionId &&
+                return !requireHostAcceptance && state.activeSessionId == sessionId &&
                     state.turns.any((t) => t.stableKey == initialTurn.stableKey);
               }
             }
@@ -20137,7 +20180,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       : '临时会话创建失败，未发送。请重新发送',
                 );
               }
-            } else {
+            } else if (!requireHostAcceptance) {
               showError('创建 DSH 会话失败', error: e);
             }
             return false;
@@ -20208,7 +20251,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               uploadTotalCount: stillOnTempErr ? 0 : state.uploadTotalCount,
               streamTick: stillOnTempErr ? state.streamTick + 1 : state.streamTick,
             );
-            showError('创建基础模式会话失败', error: e);
+            if (!requireHostAcceptance) showError('创建基础模式会话失败', error: e);
             return false;
           }
         }
@@ -20262,7 +20305,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         if (!_isStillLive(sendClient, gen: sendGen)) return false;
         if (_cancelledSendRunIds.contains(sendRunId)) {
-          return state.activeSessionId == sessionId &&
+          return !requireHostAcceptance && state.activeSessionId == sessionId &&
               state.turns.any((t) => t.stableKey == initialTurn.stableKey);
         }
         if (prepared == null) {
@@ -20344,7 +20387,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (sendClient != null) {
         if (!_isStillLive(sendClient, gen: sendGen)) return false;
         if (_cancelledSendRunIds.contains(sendRunId)) {
-          return state.activeSessionId == sessionId &&
+          return !requireHostAcceptance && state.activeSessionId == sessionId &&
               state.turns.any((t) => t.stableKey == initialTurn.stableKey);
         }
         try {
@@ -20587,7 +20630,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   ? _temporaryInterruptedNotice
                   : '临时消息发送失败，请确认草稿后重试');
             }
-          } else {
+          } else if (!requireHostAcceptance) {
             showError('发送消息失败（已保留草稿）', error: e);
           }
           return false;
@@ -20679,7 +20722,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ]);
             }
           }
-          showError('发送消息失败（已保留草稿）', error: e);
+          if (!requireHostAcceptance) showError('发送消息失败（已保留草稿）', error: e);
           if (onTarget) {
             _disarmStreamWatchdog();
             _turnReducer.replaceAll(prevTurnsSnapshot);

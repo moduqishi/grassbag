@@ -89,7 +89,11 @@ object VirtualDisplayController {
     private var attachedSurface: Surface? = null
     private val lastFrameLock = Any()
     private var lastFrameBitmap: Bitmap? = null
-    private var frameEpoch = 0L
+    private val frameEpoch = VirtualDisplayFrameEpoch()
+    @Volatile
+    private var displayLifecycle: Any? = null
+
+    data class FrameTicket internal constructor(val displayId: Int, val epoch: Long)
 
     @Volatile
     private var currentDisplayId: Int = Display.INVALID_DISPLAY
@@ -179,6 +183,37 @@ object VirtualDisplayController {
 
     private fun noFrameError(displayId: Int): JSONObject =
         virtualError("virtual_frame_not_ready", "虚拟屏还没有可用画面。请稍后重试或检查悬浮窗；没有截取主屏。", displayId)
+
+    internal fun inputFrameError(displayId: Int): JSONObject =
+        if (activeDisplayId() != displayId || displayId <= Display.DEFAULT_DISPLAY) inactiveError()
+        else virtualError(
+            "virtual_frame_not_ready",
+            "虚拟屏当前画面还未就绪或已切换，已停止这一步。请确认画面后重试；不会切到主屏。",
+            displayId
+        )
+
+    internal fun inputFrameTicket(displayId: Int): FrameTicket? = synchronized(lock) {
+        val selected = virtualDisplay?.display
+        if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
+            selected?.displayId != displayId || !selected.isValid || selected.state != Display.STATE_ON
+        ) return@synchronized null
+        synchronized(lastFrameLock) {
+            if (attachedSurface?.isValid == true && frameEpoch.ready) FrameTicket(displayId, frameEpoch.generation)
+            else null
+        }
+    }
+
+    internal fun isInputFrameCurrent(ticket: FrameTicket): Boolean = inputFrameTicket(ticket.displayId) == ticket
+
+    internal fun <T : Any> withCurrentInputFrame(ticket: FrameTicket, submit: () -> T): T? = synchronized(lock) {
+        if (isInputFrameCurrent(ticket)) submit() else null
+    }
+
+    private fun incompleteVirtualInput(displayId: Int): JSONObject =
+        virtualError("virtual_input_incomplete", "未确认虚拟屏完成操作；不会重新发送或切到主屏。", displayId)
+
+    private fun chooseInputFrame(displayId: Int, expected: FrameTicket?): FrameTicket? =
+        inputFrameTicket(displayId)?.takeIf { expected == null || expected == it }
 
     fun displaySize(): Pair<Int, Int> = currentWidth to currentHeight
 
@@ -276,41 +311,16 @@ object VirtualDisplayController {
 
             val thread = HandlerThread("gb-vdisp-reader").apply { start() }
             val handler = Handler(thread.looper)
-            val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-            reader.setOnImageAvailableListener({ r ->
-                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                try {
-                    val sourceEpoch = synchronized(lastFrameLock) {
-                        frameEpoch.takeIf { imageReader === r && attachedSurface === r.surface }
-                    } ?: return@setOnImageAvailableListener
-                    val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * w
-                    val rawW = w + rowPadding / pixelStride
-                    val bmp = Bitmap.createBitmap(rawW, h, Bitmap.Config.ARGB_8888)
-                    bmp.copyPixelsFromBuffer(plane.buffer)
-                    val cropped = if (rawW != w) {
-                        Bitmap.createBitmap(bmp, 0, 0, w, h).also { bmp.recycle() }
-                    } else {
-                        bmp
-                    }
-                    synchronized(lastFrameLock) {
-                        if (frameEpoch == sourceEpoch && imageReader === r && attachedSurface === r.surface) {
-                            lastFrameBitmap?.recycle()
-                            lastFrameBitmap = cropped
-                        } else {
-                            cropped.recycle()
-                        }
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    runCatching { img.close() }
-                }
-            }, handler)
+            val reader = createFrameReader(w, h, handler)
 
             val targetSurface = reader.surface
-            val created = createVirtualDisplayWithFallbackLadder(dm, w, h, dpi, targetSurface)
+            val lifecycle = Any()
+            val callback = object : VirtualDisplay.Callback() {
+                override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
+                override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
+                override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
+            }
+            val created = createVirtualDisplayWithFallbackLadder(dm, w, h, dpi, targetSurface, callback, handler)
             if (created == null) {
                 runCatching { reader.close() }
                 runCatching { thread.quitSafely() }
@@ -330,8 +340,12 @@ object VirtualDisplayController {
             }
 
             virtualDisplay = vd
-            imageReader = reader
-            attachedSurface = targetSurface
+            displayLifecycle = lifecycle
+            synchronized(lastFrameLock) {
+                imageReader = reader
+                attachedSurface = targetSurface
+                frameEpoch.setPaused(false)
+            }
             readerThread = thread
             readerHandler = handler
             currentDisplayId = dispId
@@ -355,6 +369,45 @@ object VirtualDisplayController {
         return started
     }
 
+    private fun createFrameReader(w: Int, h: Int, handler: Handler): ImageReader {
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        reader.setOnImageAvailableListener({ r ->
+            val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            try {
+                val sourceEpoch = synchronized(lastFrameLock) {
+                    frameEpoch.generation.takeIf { imageReader === r && attachedSurface === r.surface }
+                } ?: return@setOnImageAvailableListener
+                val timestamp = img.timestamp.takeIf { it > 0 } ?: return@setOnImageAvailableListener
+                val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * w
+                val rawW = w + rowPadding / pixelStride
+                val bmp = Bitmap.createBitmap(rawW, h, Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(plane.buffer)
+                val cropped = if (rawW != w) {
+                    Bitmap.createBitmap(bmp, 0, 0, w, h).also { bmp.recycle() }
+                } else {
+                    bmp
+                }
+                synchronized(lastFrameLock) {
+                    if (frameEpoch.generation == sourceEpoch && imageReader === r && attachedSurface === r.surface &&
+                        frameEpoch.publish(timestamp)
+                    ) {
+                        lastFrameBitmap?.recycle()
+                        lastFrameBitmap = cropped
+                    } else {
+                        cropped.recycle()
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { img.close() }
+            }
+        }, handler)
+        return reader
+    }
+
     /**
      * Progressive flag fallback ladder handling Android 11-17 security boundaries gracefully:
      *  1. Trusted + OwnFocus + SupportsTouch + SystemDecorations (Android 11-14 / privileged builds)
@@ -366,7 +419,9 @@ object VirtualDisplayController {
         width: Int,
         height: Int,
         dpi: Int,
-        surface: Surface
+        surface: Surface,
+        callback: VirtualDisplay.Callback,
+        handler: Handler
     ): Pair<VirtualDisplay, String>? {
         val candidates = listOf(
             "trusted_interactive" to (
@@ -391,7 +446,9 @@ object VirtualDisplayController {
                     height,
                     dpi,
                     surface,
-                    flags
+                    flags,
+                    callback,
+                    handler
                 )
                 if (vd != null) {
                     return vd to tier
@@ -423,18 +480,37 @@ object VirtualDisplayController {
         true
     }
 
+    internal fun notePreviewFrame(displayId: Int, surface: Surface, timestampNanos: Long): Boolean =
+        synchronized(lastFrameLock) {
+            if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
+                activePreviewSurface !== surface || attachedSurface !== surface || !surface.isValid
+            ) return@synchronized false
+            frameEpoch.publish(timestampNanos)
+        }
+
     fun detachPreviewSurface(surface: Surface) {
         synchronized(lock) {
             // A destroyed TextureView from an earlier window must not detach a new one.
             if (activePreviewSurface !== surface) return
             activePreviewSurface = null
             previewBitmapProvider = null
-            if (!selectSurfaceLocked(imageReader?.surface)) {
-                synchronized(lastFrameLock) {
+            // Use a new consumer identity rather than trusting queued images
+            // from the old reader when switching away and back to headless.
+            val retired = imageReader
+            val next = readerHandler?.let { handler ->
+                runCatching { createFrameReader(currentWidth, currentHeight, handler) }.getOrNull()
+            }
+            synchronized(lastFrameLock) {
+                if (next != null && selectSurfaceLocked(next.surface)) {
+                    imageReader = next
+                } else {
                     attachedSurface = null
-                    clearFrame()
+                    imageReader = null
+                    resetSurfaceLocked()
+                    runCatching { next?.close() }
                 }
             }
+            runCatching { retired?.close() }
         }
     }
 
@@ -444,15 +520,26 @@ object VirtualDisplayController {
         if (attachedSurface === surface) return true
         synchronized(lastFrameLock) {
             if (runCatching { vd.surface = surface }.isFailure) return false
-            clearFrame()
+            resetSurfaceLocked()
             attachedSurface = surface
         }
         return true
     }
 
-    // All frame copies and surface transitions use the same lock.
-    private fun clearFrame() {
-        frameEpoch++
+    private fun updateProducerLifecycle(lifecycle: Any, paused: Boolean) {
+        synchronized(lastFrameLock) {
+            if (displayLifecycle !== lifecycle) return
+            frameEpoch.setPaused(paused)
+            if (paused) recycleFrameLocked()
+        }
+    }
+
+    private fun resetSurfaceLocked() {
+        frameEpoch.newSurface()
+        recycleFrameLocked()
+    }
+
+    private fun recycleFrameLocked() {
         lastFrameBitmap?.recycle()
         lastFrameBitmap = null
     }
@@ -460,10 +547,14 @@ object VirtualDisplayController {
     private fun releaseDisplayLocked(): Int {
         val prevId = currentDisplayId
         currentDisplayId = Display.INVALID_DISPLAY
+        displayLifecycle = null
         attachedSurface = null
         activePreviewSurface = null
         previewBitmapProvider = null
-        synchronized(lastFrameLock) { clearFrame() }
+        synchronized(lastFrameLock) {
+            frameEpoch.setPaused(false)
+            resetSurfaceLocked()
+        }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -723,10 +814,10 @@ object VirtualDisplayController {
 
     fun injectTap(
         x: Float, y: Float, durationMs: Long = 35L, label: String? = null,
-        expectedDisplayId: Int = activeDisplayId()
+        expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null
     ): JSONObject {
         val dispId = expectedDisplayId
-        if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
+        val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
         val cx = x.coerceIn(0f, (currentWidth - 1).coerceAtLeast(1).toFloat())
         val cy = y.coerceIn(0f, (currentHeight - 1).coerceAtLeast(1).toFloat())
         val dur = durationMs.coerceIn(25L, 1800L)
@@ -747,7 +838,7 @@ object VirtualDisplayController {
             source = InputDevice.SOURCE_TOUCHSCREEN
         }
         val directDownOk = try {
-            injectEventDirectViaShizuku(down, dispId)
+            (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false)
         } finally {
             down.recycle()
         }
@@ -758,7 +849,7 @@ object VirtualDisplayController {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
             val directUpOk = try {
-                injectEventDirectViaShizuku(up, dispId)
+                (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(up, dispId) } ?: false)
             } finally {
                 up.recycle()
             }
@@ -771,23 +862,30 @@ object VirtualDisplayController {
                     .put("displayId", dispId)
                     .put("via", "shizuku_iinput")
             }
+            return incompleteVirtualInput(dispId)
         }
 
         // Tier 2: AccessibilityService GestureDescription.Builder.setDisplayId (API 30+, no Shizuku needed!)
+        if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val a11yRes = svc.executeTapGesture(cx, cy, dur, label, displayId = dispId)
+            val a11yRes = svc.executeTapGesture(cx, cy, dur, label, displayId = dispId, virtualFrame = frame)
             if (a11yRes.optBoolean("ok", false)) {
                 return a11yRes.put("display", "virtual").put("displayId", dispId)
+            }
+            if (a11yRes.optString("reason") in setOf("gesture_timeout", "gesture_cancelled")) {
+                return incompleteVirtualInput(dispId)
             }
         }
 
         // Tier 3: Privileged `input -d <id> tap/swipe` (Shizuku Tier-1 Binder / Wireless ADB)
+        if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val channel = AdbPrivilegeController.activePrivilegeChannel()
         if (channel != "none") {
             val xi = cx.toInt()
             val yi = cy.toInt()
             val cmd = if (dur >= 350L) "input -d $dispId swipe $xi $yi $xi $yi $dur" else "input -d $dispId tap $xi $yi"
+            if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
             val sh = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L)
             if (sh.ok) {
                 return JSONObject()
@@ -804,10 +902,10 @@ object VirtualDisplayController {
 
     fun injectSwipe(
         x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 240L,
-        expectedDisplayId: Int = activeDisplayId()
+        expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null
     ): JSONObject {
         val dispId = expectedDisplayId
-        if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
+        val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
         val maxW = (currentWidth - 1).coerceAtLeast(1).toFloat()
         val maxH = (currentHeight - 1).coerceAtLeast(1).toFloat()
         val cx1 = x1.coerceIn(0f, maxW)
@@ -828,7 +926,7 @@ object VirtualDisplayController {
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx1, cy1, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
-            val started = try { injectEventDirectViaShizuku(down, dispId) } finally { down.recycle() }
+            val started = try { (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false) } finally { down.recycle() }
             if (started) {
                 val stepSleep = (dur / steps).coerceAtLeast(8L)
                 for (i in 1..steps) {
@@ -839,12 +937,15 @@ object VirtualDisplayController {
                     val ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, mx, my, 0).apply {
                         source = InputDevice.SOURCE_TOUCHSCREEN
                     }
-                    try { injectEventDirectViaShizuku(ev, dispId) } finally { ev.recycle() }
+                    try {
+                        val sent = withCurrentInputFrame(frame) { injectEventDirectViaShizuku(ev, dispId) }
+                        if (sent != true) return incompleteVirtualInput(dispId)
+                    } finally { ev.recycle() }
                 }
                 val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx2, cy2, 0).apply {
                     source = InputDevice.SOURCE_TOUCHSCREEN
                 }
-                val ended = try { injectEventDirectViaShizuku(up, dispId) } finally { up.recycle() }
+                val ended = try { (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(up, dispId) } ?: false) } finally { up.recycle() }
                 if (ended) {
                     return JSONObject()
                         .put("ok", true)
@@ -853,22 +954,29 @@ object VirtualDisplayController {
                         .put("displayId", dispId)
                         .put("via", "shizuku_iinput")
                 }
+                return incompleteVirtualInput(dispId)
             }
         }
 
         // Tier 2: AccessibilityService multi-display gesture (API 30+)
+        if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val a11yRes = svc.executeSwipeGesture(cx1, cy1, cx2, cy2, dur, displayId = dispId)
+            val a11yRes = svc.executeSwipeGesture(cx1, cy1, cx2, cy2, dur, displayId = dispId, virtualFrame = frame)
             if (a11yRes.optBoolean("ok", false)) {
                 return a11yRes.put("display", "virtual").put("displayId", dispId)
+            }
+            if (a11yRes.optString("reason") in setOf("gesture_timeout", "gesture_cancelled")) {
+                return incompleteVirtualInput(dispId)
             }
         }
 
         // Tier 3: `input -d <id> swipe`
+        if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val channel = AdbPrivilegeController.activePrivilegeChannel()
         if (channel != "none") {
             val cmd = "input -d $dispId swipe ${cx1.toInt()} ${cy1.toInt()} ${cx2.toInt()} ${cy2.toInt()} $dur"
+            if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
             val sh = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L)
             if (sh.ok) {
                 return JSONObject()
@@ -882,9 +990,9 @@ object VirtualDisplayController {
         return JSONObject().put("ok", false).put("reason", "virtual_swipe_failed")
     }
 
-    fun injectSystemKey(action: String, expectedDisplayId: Int = activeDisplayId()): JSONObject {
+    fun injectSystemKey(action: String, expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null): JSONObject {
         val dispId = expectedDisplayId
-        if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
+        val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
         val norm = action.lowercase()
         val keyCode = when (norm) {
             "back" -> KeyEvent.KEYCODE_BACK
@@ -900,12 +1008,14 @@ object VirtualDisplayController {
             now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
         )
-        if (injectEventDirectViaShizuku(kDown, dispId)) {
+        if (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(kDown, dispId) } == true) {
             val kUp = KeyEvent(
                 now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0, 0,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
             )
-            injectEventDirectViaShizuku(kUp, dispId)
+            if (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(kUp, dispId) } != true) {
+                return incompleteVirtualInput(dispId)
+            }
             return JSONObject()
                 .put("ok", true)
                 .put("action", norm)
@@ -915,8 +1025,10 @@ object VirtualDisplayController {
         }
 
         // Tier 2: `input -d <id> keyevent <code>`
+        if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val channel = AdbPrivilegeController.activePrivilegeChannel()
         if (channel != "none") {
+            if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
             val sh = AdbPrivilegeController.execPrivilegedShellSync("input -d $dispId keyevent $keyCode", timeoutMs = 3_500L)
             if (sh.ok) {
                 return JSONObject()
@@ -941,21 +1053,29 @@ object VirtualDisplayController {
         expectedDisplayId: Int = activeDisplayId()
     ): JSONObject {
         val dispId = expectedDisplayId
-        val (surface, provider, dimensions) = synchronized(lock) {
+        val (surface, provider, source) = synchronized(lock) {
             if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
             val surface = attachedSurface?.takeIf { it.isValid } ?: return noFrameError(dispId)
             val provider = previewBitmapProvider.takeIf { surface === activePreviewSurface }
-            Triple(surface, provider, displaySize())
+            Triple(surface, provider, synchronized(lastFrameLock) { displaySize() to frameEpoch.generation })
         }
+        val (dimensions, sourceEpoch) = source
         val (drawW, drawH) = dimensions
+        fun belongsToCurrentSource(): Boolean = synchronized(lastFrameLock) {
+            currentDisplayId == dispId && frameEpoch.matches(sourceEpoch) &&
+                attachedSurface === surface && surface.isValid
+        }
         val targetW = minOf(maxWidth.coerceIn(320, 1080), drawW)
         val targetH = (drawH.toFloat() * targetW / drawW.coerceAtLeast(1)).toInt().coerceAtLeast(1)
         val capturedBmp = if (provider != null) {
-            capturePreviewBitmap(surface, targetW, targetH, provider)
+            if (!belongsToCurrentSource()) return noFrameError(dispId)
+            capturePreviewBitmap(surface, targetW, targetH) { width, height ->
+                if (belongsToCurrentSource()) provider(width, height) else null
+            }
         } else {
             // Only the current ImageReader may supply an offscreen frame, never one from an old surface.
             fun copyOffscreenFrame(): Bitmap? = synchronized(lastFrameLock) {
-                if (attachedSurface !== surface || imageReader?.surface !== surface) return@synchronized null
+                if (!frameEpoch.matches(sourceEpoch) || attachedSurface !== surface || imageReader?.surface !== surface) return@synchronized null
                 val latest = lastFrameBitmap?.takeUnless { it.isRecycled } ?: return@synchronized null
                 if (latest.width > targetW) Bitmap.createScaledBitmap(latest, targetW, targetH, true)
                 else latest.copy(Bitmap.Config.RGB_565, false)
@@ -969,7 +1089,7 @@ object VirtualDisplayController {
             capturedBmp?.recycle()
             return inactiveError()
         }
-        if (capturedBmp == null || attachedSurface !== surface || !surface.isValid) {
+        if (capturedBmp == null || !belongsToCurrentSource()) {
             capturedBmp?.recycle()
             // Accessibility delegates this display's captures here. Calling it back here loops.
             return noFrameError(dispId)
@@ -980,7 +1100,7 @@ object VirtualDisplayController {
             val h = capturedBmp.height
             val baos = ByteArrayOutputStream(49152)
             capturedBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(35, 90), baos)
-            if (activeDisplayId() != dispId || attachedSurface !== surface || !surface.isValid) {
+            if (activeDisplayId() != dispId || !belongsToCurrentSource()) {
                 return noFrameError(dispId)
             }
             val bytes = baos.toByteArray()
@@ -988,6 +1108,8 @@ object VirtualDisplayController {
             val svc = GrassBagAccessibilityService.current()
             val fgPkg = svc?.currentForegroundPackage(dispId)?.takeIf { it.isNotBlank() } ?: lastLaunchedPackage.ifBlank { "unknown" }
             val fgLabel = svc?.resolveAppLabel(fgPkg) ?: lastLaunchedLabel.ifBlank { fgPkg }
+            if (activeDisplayId() != dispId) return inactiveError()
+            if (!belongsToCurrentSource()) return noFrameError(dispId)
             JSONObject()
                 .put("ok", true)
                 .put("display", "virtual")

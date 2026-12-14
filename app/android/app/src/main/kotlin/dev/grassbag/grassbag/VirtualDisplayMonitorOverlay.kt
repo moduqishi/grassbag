@@ -638,7 +638,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
 
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                if (textureView !== tv || listenerSurface == null || ownedSurface !== listenerSurface) return
+                val source = listenerSurface ?: return
+                if (textureView !== tv || ownedSurface !== source ||
+                    !VirtualDisplayController.notePreviewFrame(previewDisplayId, source.surface, st.timestamp)
+                ) return
                 if (frameAvailable) return
                 frameAvailable = true
                 val standby = standbyOverlay ?: return
@@ -682,7 +685,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         // Viewport touch handling:
         // - In interactive takeover mode: map touches directly into VirtualDisplay tap/swipe!
         // - In normal monitor mode: drag anywhere on the preview to reposition smoothly!
-        attachViewportInteraction(viewportFrame, root, wm, params, cardW, bounds)
+        attachViewportInteraction(viewportFrame, root, wm, params, cardW, bounds, previewDisplayId)
 
         shell.addView(viewportFrame, LinearLayout.LayoutParams(innerW, viewportH))
 
@@ -1003,7 +1006,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         wm: WindowManager,
         params: WindowManager.LayoutParams,
         cardW: Int,
-        bounds: ScreenBounds
+        bounds: ScreenBounds,
+        previewDisplayId: Int
     ) {
         val touchSlop = ViewConfiguration.get(viewport.context).scaledTouchSlop
         var startRawX = 0f
@@ -1014,6 +1018,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         var startWinY = 0
         var downTimeMs = 0L
         var moved = false
+        var touchFrame: VirtualDisplayController.FrameTicket? = null
 
         viewport.setOnTouchListener { v, ev ->
             val inInteractive = interactiveMode.get()
@@ -1027,6 +1032,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     startWinX = params.x
                     startWinY = params.y
                     downTimeMs = SystemClock.elapsedRealtime()
+                    touchFrame = if (inInteractive) VirtualDisplayController.inputFrameTicket(previewDisplayId) else null
                     moved = false
                     true
                 }
@@ -1046,7 +1052,14 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    val frame = touchFrame.also { touchFrame = null }
                     if (inInteractive) {
+                        if (frame == null || !VirtualDisplayController.isInputFrameCurrent(frame)) {
+                            if (boundDisplayId == previewDisplayId && root.isAttachedToWindow) {
+                                updateStatus(actionLabel = "画面暂未就绪 · 未执行触控")
+                            }
+                            return@setOnTouchListener true
+                        }
                         val vw = v.width.coerceAtLeast(1).toFloat()
                         val vh = v.height.coerceAtLeast(1).toFloat()
                         val vx1 = (startLocalX / vw).coerceIn(0f, 1f) * virtualW
@@ -1057,9 +1070,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         val dist = hypot((ev.x - startLocalX).toDouble(), (ev.y - startLocalY).toDouble())
                         touchIoExecutor.execute {
                             if (dist > touchSlop * 1.5) {
-                                VirtualDisplayController.injectSwipe(vx1, vy1, vx2, vy2, durationMs = elapsed.coerceIn(120L, 520L))
+                                VirtualDisplayController.injectSwipe(vx1, vy1, vx2, vy2, durationMs = elapsed.coerceIn(120L, 520L),
+                                    expectedDisplayId = previewDisplayId, expectedFrame = frame)
                             } else {
-                                VirtualDisplayController.injectTap(vx1, vy1, durationMs = if (elapsed >= 420L) elapsed else 40L, label = "手动触控")
+                                VirtualDisplayController.injectTap(vx1, vy1, durationMs = if (elapsed >= 420L) elapsed else 40L, label = "手动触控",
+                                    expectedDisplayId = previewDisplayId, expectedFrame = frame)
                             }
                         }
                     } else if (moved) {
@@ -1074,6 +1089,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                             animateSnapX(root, wm, params, targetX)
                         }
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    touchFrame = null
                     true
                 }
                 else -> false

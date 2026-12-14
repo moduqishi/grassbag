@@ -1157,7 +1157,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         y: Float,
         durationMs: Long = 35L,
         targetLabel: String? = null,
-        displayId: Int = Display.DEFAULT_DISPLAY
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        virtualFrame: VirtualDisplayController.FrameTicket? = null
     ): JSONObject {
         val (cx, cy) = clampPoint(x, y, displayId)
         val clampedDur = durationMs.coerceIn(28L, 1800L)
@@ -1172,7 +1173,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
             builder.setDisplayId(displayId)
         }
         val gesture = builder.build()
-        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId).put("x", cx).put("y", cy)
+        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId, virtualFrame)
+            .put("x", cx).put("y", cy)
     }
 
     fun executeSwipeGesture(
@@ -1181,7 +1183,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         x2: Float,
         y2: Float,
         durationMs: Long = 240L,
-        displayId: Int = Display.DEFAULT_DISPLAY
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        virtualFrame: VirtualDisplayController.FrameTicket? = null
     ): JSONObject {
         val (cx1, cy1) = clampPoint(x1, y1, displayId)
         val (cx2, cy2) = clampPoint(x2, y2, displayId)
@@ -1207,7 +1210,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
             minOf(cy1, cy2),
             maxOf(cx1, cx2),
             maxOf(cy1, cy2),
-            displayId
+            displayId,
+            virtualFrame
         ).put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
     }
 
@@ -1252,7 +1256,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         minY: Float = 0f,
         maxX: Float = 9999f,
         maxY: Float = 9999f,
-        displayId: Int = Display.DEFAULT_DISPLAY
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        virtualFrame: VirtualDisplayController.FrameTicket? = null
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
         val toggleHud = displayId == Display.DEFAULT_DISPLAY && overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
@@ -1263,7 +1268,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             val latch = CountDownLatch(1)
             val ok = AtomicBoolean(false)
             val cancelled = AtomicBoolean(false)
-            val dispatched = dispatchGesture(
+            fun submit() = dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
@@ -1278,6 +1283,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 },
                 null
             )
+            val dispatched = if (displayId == Display.DEFAULT_DISPLAY) submit() else {
+                val frame = virtualFrame?.takeIf { it.displayId == displayId }
+                    ?: return VirtualDisplayController.inputFrameError(displayId)
+                VirtualDisplayController.withCurrentInputFrame(frame, ::submit)
+                    ?: return VirtualDisplayController.inputFrameError(displayId)
+            }
             if (!dispatched) {
                 return JSONObject().put("ok", false).put("reason", "gesture_dispatch_rejected")
             }
@@ -1377,8 +1388,17 @@ class GrassBagAccessibilityService : AccessibilityService() {
         text: String,
         submit: Boolean = false,
         nodeId: String? = null,
-        displayId: Int = Display.DEFAULT_DISPLAY
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        virtualFrame: VirtualDisplayController.FrameTicket? = null
     ): JSONObject {
+        val frame = if (displayId == Display.DEFAULT_DISPLAY) null else {
+            val current = VirtualDisplayController.inputFrameTicket(displayId)
+                ?: return VirtualDisplayController.inputFrameError(displayId)
+            if (virtualFrame != null && virtualFrame != current) return VirtualDisplayController.inputFrameError(displayId)
+            current
+        }
+        fun onFrame(action: () -> Boolean): Boolean? = if (frame == null) action()
+            else VirtualDisplayController.withCurrentInputFrame(frame, action)
         val root = findActiveAppRoot(retries = 3, displayId = displayId)
             ?: return JSONObject().put("ok", false).put("reason", "active_window_unavailable")
         val cached = nodeId?.takeIf { it.isNotBlank() }?.let { lastScreenNodes[it] }
@@ -1393,12 +1413,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_input_field")
             }
             if (!runCatching { focused.isFocused }.getOrDefault(false)) {
-                runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                runCatching { onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } }
             }
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            var ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            var ok = onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+                ?: return VirtualDisplayController.inputFrameError(displayId)
             if (!ok && text.isNotEmpty()) {
                 val clipSet = AtomicBoolean(false)
                 val previousClip = AtomicReference<ClipData?>(null)
@@ -1406,16 +1427,18 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 mainHandler.post {
                     runCatching {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (cm != null) {
+                        if (cm != null) onFrame {
                             previousClip.set(runCatching { cm.primaryClip }.getOrNull())
                             cm.setPrimaryClip(ClipData.newPlainText("grassbag_input", text))
                             clipSet.set(true)
+                            true
                         }
                     }
                     clipLatch.countDown()
                 }
                 if (runCatching { clipLatch.await(1500, TimeUnit.MILLISECONDS) }.getOrDefault(false) && clipSet.get()) {
-                    ok = runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_PASTE) }.getOrDefault(false)
+                    ok = runCatching { onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_PASTE) } == true }
+                        .getOrDefault(false)
                     // Restore user's prior clipboard after target app reads it; never wipe if previousClip
                     // was unreadable (Android 10+ background clipboard privacy returns null!).
                     mainHandler.postDelayed({
@@ -1436,11 +1459,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     runCatching { Thread.sleep(60L) }
                     runCatching { focused.refresh() }
                     submitted = runCatching {
-                        focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        onFrame { focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) } == true
                     }.getOrDefault(false)
                 }
                 if (!submitted && displayId != Display.DEFAULT_DISPLAY) {
-                    submitted = VirtualDisplayController.injectSystemKey("enter").optBoolean("ok", false)
+                    submitted = VirtualDisplayController.injectSystemKey(
+                        "enter", expectedDisplayId = displayId, expectedFrame = frame
+                    ).optBoolean("ok", false)
                 }
             }
             return JSONObject().put("ok", ok).put("length", text.length).put("submitted", submitted)

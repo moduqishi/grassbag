@@ -99,6 +99,14 @@ class PhoneControlDaemon(
         }
     }
 
+    private inline fun requireInputFrame(
+        displayId: Int,
+        onFailure: (JSONObject) -> Nothing
+    ): VirtualDisplayController.FrameTicket? =
+        if (displayId == Display.DEFAULT_DISPLAY) null
+        else VirtualDisplayController.inputFrameTicket(displayId)
+            ?: onFailure(VirtualDisplayController.inputFrameError(displayId))
+
     private fun openOnMain(launchContext: Context, intent: Intent) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
@@ -1177,6 +1185,7 @@ class PhoneControlDaemon(
                 val displayId = requireTargetDisplayId(args, fixedDisplayId, cachedNodeDisplayId = cachedNode?.displayId) {
                     return it
                 }
+                val inputFrame = requireInputFrame(displayId) { return it }
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -1252,7 +1261,9 @@ class PhoneControlDaemon(
                 }
                 val dur = if (isLong) args.optLong("durationMs", 650L).coerceIn(400L, 1800L) else 35L
                 var tapRes = if (displayId != Display.DEFAULT_DISPLAY) {
-                    VirtualDisplayController.injectTap(x.toFloat(), y.toFloat(), dur, elemLabel, displayId).apply {
+                    VirtualDisplayController.injectTap(
+                        x.toFloat(), y.toFloat(), dur, elemLabel, expectedDisplayId = displayId, expectedFrame = inputFrame
+                    ).apply {
                         if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
                     }
                 } else {
@@ -1299,6 +1310,7 @@ class PhoneControlDaemon(
                 val displayId = requireTargetDisplayId(args, fixedDisplayId, cachedNodeDisplayId = cachedNode?.displayId) {
                     return it
                 }
+                val inputFrame = requireInputFrame(displayId) { return it }
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -1336,7 +1348,10 @@ class PhoneControlDaemon(
                     if (SafetyGate.isEmergencyStopped()) break
                     val vec = svc.computeScrollVectors(direction, perSwipePages, nodeId, displayId)
                     lastRes = if (displayId != Display.DEFAULT_DISPLAY) {
-                        VirtualDisplayController.injectSwipe(vec[0], vec[1], vec[2], vec[3], durationMs = 230L, expectedDisplayId = displayId)
+                        VirtualDisplayController.injectSwipe(
+                            vec[0], vec[1], vec[2], vec[3], durationMs = 230L,
+                            expectedDisplayId = displayId, expectedFrame = inputFrame
+                        )
                     } else {
                         svc.executeSwipeGesture(vec[0], vec[1], vec[2], vec[3], durationMs = 230L, displayId = displayId)
                     }
@@ -1359,6 +1374,7 @@ class PhoneControlDaemon(
             "phone_swipe" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val displayId = requireTargetDisplayId(args, fixedDisplayId) { return it }
+                val inputFrame = requireInputFrame(displayId) { return it }
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -1406,7 +1422,10 @@ class PhoneControlDaemon(
                     }
                 }
                 var swipeRes = if (displayId != Display.DEFAULT_DISPLAY) {
-                    VirtualDisplayController.injectSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, displayId)
+                    VirtualDisplayController.injectSwipe(
+                        x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur,
+                        expectedDisplayId = displayId, expectedFrame = inputFrame
+                    )
                 } else {
                     svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, displayId = displayId)
                 }
@@ -1439,6 +1458,7 @@ class PhoneControlDaemon(
             "phone_key" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val displayId = requireTargetDisplayId(args, fixedDisplayId) { return it }
+                val inputFrame = requireInputFrame(displayId) { return it }
                 val action = args.optCleanString("action", "back").ifBlank { "back" }.lowercase()
                 val label = when (action) {
                     "back" -> "返回上一页"
@@ -1462,7 +1482,9 @@ class PhoneControlDaemon(
                     displayId = displayId
                 )
                 if (denied != null) return denied
-                val res = svc.executeSystemAction(action, displayId = displayId)
+                val res = if (inputFrame != null) {
+                    VirtualDisplayController.injectSystemKey(action, expectedDisplayId = displayId, expectedFrame = inputFrame)
+                } else svc.executeSystemAction(action, displayId = displayId)
                 if (args.optBoolean("observe", true) && res.optBoolean("ok", false)) {
                     attachPostActionObservation(
                         target = res,
@@ -1482,6 +1504,7 @@ class PhoneControlDaemon(
                 val displayId = requireTargetDisplayId(args, fixedDisplayId, cachedNodeDisplayId = cachedNode?.displayId) {
                     return it
                 }
+                val inputFrame = requireInputFrame(displayId) { return it }
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -1547,7 +1570,7 @@ class PhoneControlDaemon(
                 } else {
                     overlay.showTypeFx(preview)
                 }
-                var typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId)
+                var typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame)
                 // Codex-style smart target focus: if direct setText didn't find a focused field and the caller
                 // provided nodeId or (x, y), tap to focus the field and immediately retry setText in ONE turn!
                 if (!typeRes.optBoolean("ok", false) &&
@@ -1556,12 +1579,15 @@ class PhoneControlDaemon(
                     targetX.isFinite() && targetY.isFinite() && targetX >= 0.0 && targetY >= 0.0
                 ) {
                     if (displayId != Display.DEFAULT_DISPLAY) {
-                        VirtualDisplayController.injectTap(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel, displayId)
+                        VirtualDisplayController.injectTap(
+                            targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel,
+                            expectedDisplayId = displayId, expectedFrame = inputFrame
+                        )
                     } else {
                         svc.executeTapGesture(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel, displayId = displayId)
                     }
                     svc.awaitUiSettled(displayId = displayId, minWaitMs = 90L, quietMs = 80L, maxWaitMs = 300L)
-                    typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId)
+                    typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame)
                 }
                 if (args.optBoolean("observe", true) && typeRes.optBoolean("ok", false)) {
                     attachPostActionObservation(

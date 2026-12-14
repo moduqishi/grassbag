@@ -91,17 +91,20 @@ void main() {
 
     // Floating Liquid Glass Queue Deck header & items
     expect(find.byKey(const ValueKey('composer-queue-deck')), findsOneWidget);
-    expect(find.text('插话 1 · 排队 2'), findsOneWidget);
+    expect(find.text('插话 · 本轮'), findsOneWidget);
     expect(find.text('立即插话这一句'), findsOneWidget);
     expect(find.text('第一条排队消息'), findsNothing);
-    expect(find.text('清空队列'), findsNothing);
+    expect(find.byKey(const ValueKey('queue-clear-all-btn')), findsNothing);
     await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
     await tester.pumpAndSettle();
     expect(find.text('插话 · 当前步骤后'), findsOneWidget);
     expect(find.text('排队 · 本轮回复后'), findsOneWidget);
-    expect(find.text('第一条排队消息'), findsOneWidget);
-    expect(find.text('附带截图的第二条'), findsOneWidget);
-    expect(find.text('清空队列'), findsOneWidget);
+    final details = find.byKey(const ValueKey('queue-details'));
+    expect(find.descendant(of: details,
+        matching: find.textContaining('第一条排队消息', findRichText: true)), findsOneWidget);
+    expect(find.descendant(of: details,
+        matching: find.textContaining('附带截图的第二条', findRichText: true)), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-clear-all-btn')), findsOneWidget);
     // A remote-only attachment cannot be silently dropped by a recall.
     expect(find.byKey(const ValueKey('queue-recall-q-2')), findsNothing);
     expect(find.byKey(const ValueKey('queue-recall-all-btn')), findsNothing);
@@ -142,7 +145,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(appCtrl.state.queuedMessages, hasLength(1));
     expect(find.byKey(const ValueKey('queue-collapse-toggle')), findsOneWidget);
-    expect(find.text('本轮后发送'), findsOneWidget);
+    expect(find.text('待发送 · 本轮后'), findsOneWidget);
     expect(find.text('附带截图的第二条'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 6));

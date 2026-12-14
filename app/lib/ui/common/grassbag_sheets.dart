@@ -1058,13 +1058,16 @@ Future<T?> showGrassBagSheet<T>(
   bool wideLayout = false,
   bool scrollableBody = true,
   bool shrinkWrapBody = false,
+  bool compactChrome = false,
   GlassMorphAnchor? morphFrom,
   Rect? morphFromRect,
   Future<bool> Function()? onWillDismiss,
 }) async {
   final t = GrassBagTokens.of(context);
   final reduceMotion = GrassBagMotion.reduceMotion(context);
-  final scrimColor = t.isDark ? const Color(0x82080C14) : const Color(0x46121E2D);
+  final scrimColor = compactChrome
+      ? (t.isDark ? const Color(0x43080C14) : const Color(0x29121E2D))
+      : (t.isDark ? const Color(0x82080C14) : const Color(0x46121E2D));
 
   HapticFeedback.selectionClick();
   _grassBagOpenSheetDepth.value++;
@@ -1121,6 +1124,7 @@ Future<T?> showGrassBagSheet<T>(
               wideLayout: wideLayout,
               scrollableBody: scrollableBody,
               shrinkWrapBody: shrinkWrapBody,
+              compactChrome: compactChrome,
               onWillDismiss: onWillDismiss,
               bodyBuilder: bodyBuilder,
             );
@@ -1170,6 +1174,7 @@ class _IntrinsicLiquidGlassSheet extends StatefulWidget {
     this.wideLayout = false,
     this.scrollableBody = true,
     this.shrinkWrapBody = false,
+    this.compactChrome = false,
     this.onWillDismiss,
   });
 
@@ -1185,6 +1190,8 @@ class _IntrinsicLiquidGlassSheet extends StatefulWidget {
   final bool wideLayout;
   final bool scrollableBody;
   final bool shrinkWrapBody;
+  // Smaller chrome for frequent, short lists; route, motion and keyboard stay shared.
+  final bool compactChrome;
   final Future<bool> Function()? onWillDismiss;
 
   @override
@@ -1468,12 +1475,14 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       onTap: () {},
       child: GrassBagGlass(
       tier: widget.tier,
-      borderRadius: 32,
-      elevated: true,
+      borderRadius: widget.compactChrome ? 23 : 32,
+      elevated: !widget.compactChrome,
       interactiveGlow: false,
       useSheetSettings: true,
       clipBehavior: Clip.antiAlias,
-      padding: EdgeInsets.fromLTRB(16, isDesktopDialog ? 16 : 10, 16, 16),
+      padding: widget.compactChrome
+          ? const EdgeInsets.fromLTRB(12, 2, 12, 8)
+          : EdgeInsets.fromLTRB(16, isDesktopDialog ? 16 : 10, 16, 16),
       child: Material(
         type: MaterialType.transparency,
         child: Column(
@@ -1491,7 +1500,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (!isDesktopDialog) ...[
+                  if (!isDesktopDialog && !widget.compactChrome) ...[
                     GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onDoubleTap: widget.expandable ? _toggleExpanded : null,
@@ -1531,6 +1540,35 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                       ),
                     ),
                   ],
+                  if (widget.compactChrome)
+                    Row(
+                      key: const ValueKey('compact-sheet-header'),
+                      children: [
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              widget.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: t.text,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '关闭',
+                          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+                          icon: Icon(CupertinoIcons.xmark, size: 16, color: t.text2),
+                          onPressed: () => unawaited(_requestDismiss()),
+                        ),
+                      ],
+                    )
+                  else
                   Builder(
                     builder: (hdrCtx) {
                       final metrics = GrassBagSheetMetrics.maybeOf(hdrCtx);
@@ -1720,8 +1758,11 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                   ],
                 ),
               ),
-              // Scroll-coupled whisper hairline beneath sheet header when content scrolls up.
-              if (widget.scrollableBody)
+              // In a compact list, a fixed separate rule is enough. Standard sheets
+              // retain the existing scroll-coupled header.
+              if (widget.compactChrome)
+                Divider(height: 1, thickness: 0.65, color: t.sep)
+              else if (widget.scrollableBody)
                 ValueListenableBuilder<double>(
                   valueListenable: _topFadeNotifier,
                   builder: (_, p, __) => ColoredBox(
@@ -1776,6 +1817,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       expanded: _expanded,
       wideLayout: widget.wideLayout,
       preferredHeight: widget.preferredHeight,
+      compactChrome: widget.compactChrome,
       child: ListenableBuilder(
         listenable: _dragSpring,
         builder: (context, child) => Transform.translate(
@@ -2028,6 +2070,7 @@ class _SheetKeyboardFrame extends StatefulWidget {
     this.expanded = false,
     this.wideLayout = false,
     this.preferredHeight,
+    this.compactChrome = false,
   });
 
   final Size size;
@@ -2036,6 +2079,7 @@ class _SheetKeyboardFrame extends StatefulWidget {
   final bool expanded;
   final bool wideLayout;
   final double? preferredHeight;
+  final bool compactChrome;
   final Widget child;
 
   @override
@@ -2112,7 +2156,9 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
     final rawAvailableH = widget.size.height > 88.0
         ? (widget.size.height - topMargin - targetBottom).clamp(88.0, widget.size.height)
         : 88.0;
-    final defaultCapH = widget.isDesktopDialog ? 700.0 : 660.0;
+    final defaultCapH = widget.compactChrome
+        ? 420.0
+        : (widget.isDesktopDialog ? 700.0 : 660.0);
     final hintedCapH = widget.preferredHeight != null
         ? math.max(defaultCapH, widget.preferredHeight!)
         : defaultCapH;

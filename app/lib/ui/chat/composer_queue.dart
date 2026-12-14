@@ -1,8 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/app_state.dart';
@@ -10,9 +13,11 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 
-/// One constant footprint above the composer. Only the first item's text is
-/// laid out here. Attachment thumbnails and the rest of the queue are built on
-/// demand, never per token or IN FRONT of the reading viewport.
+bool get _useAndroidPinnedQueue =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+/// A single strip above the composer; the list and its actions are built only
+/// when opened. On Android a local selection browses pending items in place.
 class ComposerQueueDeck extends ConsumerStatefulWidget {
   const ComposerQueueDeck({
     super.key,
@@ -36,6 +41,9 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
   bool _paused = false;
   bool _opening = false;
   Timer? _wait;
+  (ChatQueueScope, String)? _previewSelection;
+  ChatQueueScope? _dragScope;
+  double _dragDistance = 0;
 
   @override
   void initState() {
@@ -74,7 +82,8 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
       await showGrassBagSheet<void>(
         context,
         title: '消息队列',
-        preferredHeight: 560,
+        preferredHeight: _useAndroidPinnedQueue ? 420 : 560,
+        compactChrome: _useAndroidPinnedQueue,
         scrollableBody: false,
         shrinkWrapBody: true,
         bodyBuilder: (_) => _QueueSheet(
@@ -97,6 +106,9 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    if (_useAndroidPinnedQueue) {
+      return _androidPreview(scope, items, removed, online, stopping, t, ctrl);
+    }
     final first = items.where((q) => q.mode == 'steer').firstOrNull ?? items.firstOrNull;
     final syncing = first?.syncPending == true || (_paused && items.any((q) => q.syncPending));
     final paused = _paused && first != null && online && !syncing && !stopping;
@@ -208,6 +220,233 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
       ),
     );
   }
+
+  List<QueuedMessageItem> _previewOrder(List<QueuedMessageItem> items) => [
+        ...items.where((item) => item.mode == 'steer'),
+        ...items.where((item) => item.mode != 'steer'),
+      ];
+
+  int _index(List<QueuedMessageItem> items, ChatQueueScope scope) {
+    final selection = _previewSelection;
+    if (selection == null || selection.$1 != scope) return 0;
+    final i = items.indexWhere((item) => item.id == selection.$2);
+    return i < 0 ? 0 : i;
+  }
+
+  void _browse(ChatQueueScope scope, int delta) {
+    final live = ref.read(appProvider);
+    if (live.queueScope != scope) return;
+    final current = _previewOrder(live.queuedMessages);
+    if (current.length < 2) return;
+    final i = (_index(current, scope) + delta) % current.length;
+    // This is presentation state only, never a queue mutation or an RPC.
+    setState(() => _previewSelection = (scope, current[i].id));
+    unawaited(HapticFeedback.selectionClick());
+  }
+
+  Widget _androidPreview(
+    ChatQueueScope scope,
+    List<QueuedMessageItem> items,
+    QueuedMessageItem? removed,
+    bool online,
+    bool stopping,
+    GrassBagTokens t,
+    GrassBagController ctrl,
+  ) {
+    final ordered = _previewOrder(items);
+    if (_previewSelection case (final savedScope, final id)) {
+      if (savedScope != scope || !ordered.any((item) => item.id == id)) {
+        _previewSelection = null;
+      }
+    }
+    final index = _index(ordered, scope);
+    final selected = ordered.isEmpty ? null : ordered[index];
+    final count = ordered.length;
+    final syncing = selected?.syncPending == true ||
+        (_paused && items.any((q) => q.syncPending));
+    final label = switch (selected) {
+      null => '已移出队列',
+      _ when !online => '等待重新连接',
+      _ when syncing => '正在同步',
+      _ when stopping => '正在停止',
+      _ when _paused => '已暂停 · 发新消息继续',
+      _ when selected.mode == 'steer' => '插话 · 本轮',
+      _ => '待发送 · 本轮后',
+    };
+    final text = (selected ?? removed!).cleanDisplayText;
+    final color = !online || _paused ? t.warn : t.text2;
+    final hasSelection = selected != null;
+    final canBrowse = count > 1;
+    final indicator = canBrowse ? '${index + 1} / $count' : null;
+    final preview = Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(0, 7, 4, 7),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Flexible(
+                child: Text(label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: color, fontSize: 11.5, height: 1.25, fontWeight: FontWeight.w600)),
+              ),
+              if (indicator != null) ...[
+                const SizedBox(width: 7),
+                Text(indicator,
+                    textDirection: TextDirection.ltr,
+                    style: TextStyle(color: t.text3, fontSize: 11.5, height: 1.25,
+                        fontFeatures: const [FontFeature.tabularFigures()])),
+              ]
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(text,
+              key: const ValueKey('queue-preview-selected'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: t.text, fontSize: 14, height: 1.30)),
+        ],
+      ),
+    );
+    final body = hasSelection
+        ? _QueueButton(
+            key: const ValueKey('queue-collapse-toggle'),
+            label: '查看消息队列，$label${count > 1 ? '，第 ${index + 1} 条，共 $count 条' : ''}，$text',
+            customActions: canBrowse
+                ? {
+                    const CustomSemanticsAction(label: '查看上一条待发消息'): () => _browse(scope, -1),
+                    const CustomSemanticsAction(label: '查看下一条待发消息'): () => _browse(scope, 1),
+                  }
+                : null,
+            onTap: () => _open(scope),
+            child: preview,
+          )
+        : preview;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 7),
+      child: GrassBagGlass(
+        key: const ValueKey('composer-queue-deck'),
+        tier: widget.tier,
+        borderRadius: 19,
+        useCardQuality: false,
+        interactiveGlow: false,
+        child: Row(
+          children: [
+            if (canBrowse)
+              _QueueButton(
+                key: const ValueKey('queue-preview-cycle'),
+                label: '查看下一条待发消息，不发送',
+                tooltip: '切换预览 · 仅查看',
+                onTap: () => _browse(scope, 1),
+                child: _QueueTickRail(count: count, index: index, color: t.primary, muted: t.sep),
+              )
+            else
+              SizedBox(
+                width: 42,
+                child: Icon(removed != null && !hasSelection ? CupertinoIcons.checkmark
+                    : CupertinoIcons.clock, color: t.text3, size: 17),
+              ),
+            Expanded(
+              child: !canBrowse
+                  ? body
+                  : GestureDetector(
+                      key: const ValueKey('queue-preview-vertical'),
+                      behavior: HitTestBehavior.opaque,
+                      // Keep track of the actual drag from down, including the
+                      // framework touch slop; a short deliberate flick is enough.
+                      dragStartBehavior: DragStartBehavior.down,
+                      excludeFromSemantics: true,
+                      onVerticalDragStart: (_) {
+                        _dragScope = scope;
+                        _dragDistance = 0;
+                      },
+                      onVerticalDragUpdate: (event) => _dragDistance += event.primaryDelta ?? 0,
+                      onVerticalDragCancel: () => _dragScope = null,
+                      onVerticalDragEnd: (_) {
+                        final startScope = _dragScope;
+                        _dragScope = null;
+                        if (startScope == null || _dragDistance.abs() < 14) return;
+                        _browse(startScope, _dragDistance < 0 ? 1 : -1);
+                      },
+                      child: body,
+                    ),
+            ),
+            if (removed != null)
+              _QueueButton(
+                key: const ValueKey('queue-restore-draft'),
+                label: '将刚移出的消息恢复到输入框，不会发送',
+                tooltip: '恢复草稿 · 不发送',
+                onTap: () {
+                  if (ref.read(appProvider).queueScope != scope) return;
+                  widget.onBeforeRecall();
+                  ctrl.restoreRemovedQueueDraft(removed.id);
+                },
+                child: Icon(CupertinoIcons.arrow_counterclockwise, color: t.text2, size: 18),
+              )
+            else if (online && !stopping && count == 1 && selected != null &&
+                !selected.syncPending && !selected.hasRemoteOnlyAttachments)
+              _QueueButton(
+                key: const ValueKey('queue-recall-next'),
+                label: '撤回到输入框，不会发送',
+                tooltip: '撤回到输入框 · 不发送',
+                onTap: () {
+                  final live = ref.read(appProvider);
+                  if (live.queueScope != scope || !live.isDshConnected || live.isStopping ||
+                      live.queuedMessages.length != 1 || live.queuedMessages.first != selected) {
+                    return;
+                  }
+                  widget.onBeforeRecall();
+                  unawaited(ctrl.recallQueuedMessage(selected.id));
+                },
+                child: Icon(CupertinoIcons.arrow_uturn_left, color: t.text2, size: 18),
+              ),
+            if (hasSelection)
+              _QueueButton(
+                key: const ValueKey('queue-open-all'),
+                label: '展开全部待发消息',
+                tooltip: '查看全部待发消息',
+                onTap: () => _open(scope),
+                child: Icon(CupertinoIcons.list_bullet, color: t.text2, size: 19),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+}
+
+/// The visible indicator borrows the pinned-message rail hierarchy, not another card.
+class _QueueTickRail extends StatelessWidget {
+  const _QueueTickRail({required this.count, required this.index, required this.color, required this.muted});
+  final int count, index;
+  final Color color, muted;
+
+  @override
+  Widget build(BuildContext context) {
+    final segments = count.clamp(2, 4);
+    final highlighted = index * (segments - 1) ~/ (count - 1);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      SizedBox(
+        height: 29,
+        child: Column(children: [
+          for (var i = 0; i < segments; i++)
+            Expanded(child: Container(
+              width: 2.5,
+              margin: EdgeInsets.only(top: i == 0 ? 0 : 2),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(2),
+                color: i == highlighted ? color : muted,
+              ),
+            )),
+        ]),
+      ),
+      const SizedBox(width: 5),
+      Icon(CupertinoIcons.chevron_up_chevron_down, size: 11, color: GrassBagTokens.of(context).text3),
+    ]);
+  }
 }
 
 class _EndLabel extends StatelessWidget {
@@ -226,18 +465,24 @@ class _EndLabel extends StatelessWidget {
 /// This is an actual keyboard-focusable button, not a tap detector with a
 /// tooltip. The accessible label names the action AND the affected occurrence.
 class _QueueButton extends StatelessWidget {
-  const _QueueButton({super.key, required this.label, required this.onTap, required this.child});
+  const _QueueButton({
+    super.key, required this.label, required this.onTap, required this.child, this.tooltip, this.customActions,
+  });
   final String label;
+  final String? tooltip;
+  final Map<CustomSemanticsAction, VoidCallback>? customActions;
   final VoidCallback? onTap;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    return Semantics(
+    final button = Semantics(
+      container: true,
       label: label,
       button: true,
       enabled: onTap != null,
       onTap: onTap,
+      customSemanticsActions: customActions,
       excludeSemantics: true,
       child: TextButton(
         onPressed: onTap,
@@ -252,6 +497,8 @@ class _QueueButton extends StatelessWidget {
         child: child,
       ),
     );
+    final tip = tooltip;
+    return tip == null ? button : Tooltip(message: tip, excludeFromSemantics: true, child: button);
   }
 }
 
@@ -385,6 +632,10 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
       return const SizedBox.shrink();
     }
     final t = GrassBagTokens.of(context);
+    final icons = _useAndroidPinnedQueue;
+    Widget action(String label, IconData icon, {Color? color}) => icons
+        ? Icon(icon, color: color ?? t.text2, size: 18)
+        : Text(label, style: color != null ? TextStyle(color: color) : null);
     final steers = items.where((q) => q.mode == 'steer').toList(growable: false);
     final queue = items.where((q) => q.mode != 'steer').toList(growable: false);
     final all = [...steers, ...queue];
@@ -412,7 +663,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
         child: ListView.builder(
           key: const ValueKey('queue-details'),
           primary: false,
-          padding: const EdgeInsets.only(bottom: 6),
+          padding: EdgeInsets.only(bottom: icons ? 0 : 6),
           shrinkWrap: true,
           itemCount: groups.length + 1,
           itemBuilder: (context, index) {
@@ -431,16 +682,21 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                               _ctrl.restoreRemovedQueueDraft(removed.id);
                               _close();
                             },
-                      child: const Text('恢复草稿')),
+                      tooltip: icons ? '恢复草稿 · 不发送' : null,
+                      child: action('恢复草稿', CupertinoIcons.arrow_counterclockwise)),
                 ]);
               }
               if (items.length < 2 || !online || items.any((q) => q.syncPending)) {
                 return const SizedBox.shrink();
               }
-              return Padding(
-                padding: const EdgeInsets.only(top: 10),
-                child: Wrap(
-                    alignment: WrapAlignment.spaceBetween,
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (icons) Divider(height: 1, thickness: 0.65, color: t.sep),
+                  Padding(
+                    padding: EdgeInsets.only(top: icons ? 2 : 10),
+                    child: Wrap(
+                        alignment: icons ? WrapAlignment.end : WrapAlignment.spaceBetween,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       if (!hasRemote)
@@ -448,13 +704,17 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                             key: const ValueKey('queue-recall-all-btn'),
                             label: '全部撤回到输入框',
                             onTap: () => _act(() => _batch(items, recall: true)),
-                            child: const Text('全部撤回到输入框')),
+                            tooltip: icons ? '全部撤回到输入框 · 不发送' : null,
+                            child: action('全部撤回到输入框', CupertinoIcons.arrow_uturn_left_circle)),
                       _QueueButton(
                           key: const ValueKey('queue-clear-all-btn'),
                           label: '清空队列',
                           onTap: () => _act(() => _batch(items, recall: false)),
-                          child: Text('清空队列', style: TextStyle(color: t.text2))),
-                    ]),
+                          tooltip: icons ? '清空队列…' : null,
+                          child: action('清空队列', CupertinoIcons.trash_circle, color: t.text2)),
+                        ]),
+                  ),
+                ],
               );
             }
             final entry = groups[index];
@@ -462,9 +722,12 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
               return Semantics(
                   header: true,
                   child: Padding(
-                    padding: EdgeInsets.only(top: index == 0 ? 0 : 17, bottom: 4),
+                    padding: icons
+                        ? EdgeInsetsDirectional.fromSTEB(6, index == 0 ? 10 : 15, 6, 5)
+                        : EdgeInsets.only(top: index == 0 ? 0 : 17, bottom: 4),
                     child: Text(entry,
-                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.primary)),
+                        style: TextStyle(fontSize: icons ? 12.5 : 13.5,
+                            fontWeight: FontWeight.w600, color: icons ? t.text2 : t.primary)),
                   ));
             }
             final q = entry as QueuedMessageItem;
@@ -489,22 +752,25 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                 key: ValueKey('queue-recall-${q.id}'),
                 label: '撤回第 $n 条到输入框',
                 onTap: () => _act(() => _recall(q)),
-                child: const Text('撤回'));
+                tooltip: icons ? '撤回到输入框 · 不发送' : null,
+                child: action('撤回', CupertinoIcons.arrow_uturn_left));
+            final nextAction = _QueueButton(
+                key: ValueKey('queue-next-${q.id}'),
+                label: '第 $n 条下轮优先，不打断当前回复',
+                onTap: () => _act(() => _advance(q, expected: order)),
+                tooltip: icons ? '下轮优先 · 不打断' : null,
+                child: action(stacked ? '下轮优先' : '优先', CupertinoIcons.arrow_up_to_line));
             final actions = [
-              if (canPrioritize)
-                _QueueButton(
-                    key: ValueKey('queue-next-${q.id}'),
-                    label: '第 $n 条下轮优先，不打断当前回复',
-                    onTap: () => _act(() => _advance(q, expected: order)),
-                    child: Text(stacked ? '下轮优先' : '优先')),
+              if (canPrioritize && !icons) nextAction,
               if (canSteer)
                 _QueueButton(
                     key: ValueKey('queue-promote-${q.id}'),
                     label: '将第 $n 条改为插话，当前步骤后加入本轮',
                     onTap: () => _act(() => _advance(q)),
-                    child: const Text('插话'))
-              else if (canRecall)
-                recall,
+                    tooltip: icons ? '插话 · 加入本轮' : null,
+                    child: action('插话', CupertinoIcons.bubble_left_bubble_right)),
+              if (canPrioritize && icons) nextAction,
+              if (canRecall && (icons || !canSteer)) recall,
             ];
             return Column(
               key: ValueKey('queue-tile-${q.id}'),
@@ -518,8 +784,11 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                     label: ['第 $n 条', text, ...details, canEdit ? '编辑文字' : '查看详情'].join('，'),
                     onTap: canEdit ? () => _edit(q) : toggle,
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      padding: icons
+                          ? const EdgeInsetsDirectional.fromSTEB(6, 9, 2, 9)
+                          : const EdgeInsets.symmetric(vertical: 12),
                       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        if (!icons)
                         SizedBox(
                             width: 24,
                             child: Text('$n',
@@ -531,11 +800,27 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                                     fontFeatures: const [FontFeature.tabularFigures()]))),
                         Expanded(
                             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Text(text,
+                          if (icons)
+                            Text.rich(
+                              TextSpan(children: [
+                                TextSpan(text: '$n  ', style: TextStyle(
+                                    color: t.text3, fontSize: 13.5,
+                                    fontFeatures: const [FontFeature.tabularFigures()])),
+                                TextSpan(text: text),
+                              ]),
+                              textAlign: TextAlign.start,
                               maxLines: expanded ? null : 2,
                               overflow: expanded ? null : TextOverflow.ellipsis,
                               style: TextStyle(
-                                  fontSize: 15, height: 1.45, fontWeight: FontWeight.w400, color: t.text)),
+                                fontSize: 15, height: 1.40, fontWeight: FontWeight.w400, color: t.text,
+                              ),
+                            )
+                          else
+                            Text(text,
+                                maxLines: expanded ? null : 2,
+                                overflow: expanded ? null : TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 15, height: 1.45, fontWeight: FontWeight.w400, color: t.text)),
                           if (details.isNotEmpty)
                             Padding(
                                 padding: const EdgeInsets.only(top: 4),
@@ -555,10 +840,14 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                       key: ValueKey('queue-more-${q.id}'),
                       label: expanded ? '收起第 $n 条操作' : '第 $n 条更多操作',
                       onTap: toggle,
+                      tooltip: icons ? (expanded ? '收起操作' : '更多操作') : null,
                       child: Icon(expanded ? CupertinoIcons.chevron_up : CupertinoIcons.ellipsis,
-                          size: 20, color: t.text2)),
+                          size: icons ? 18 : 20, color: icons ? t.text3 : t.text2)),
                 ]),
-                if (stacked) Wrap(alignment: WrapAlignment.start, spacing: 12, children: actions),
+                if (stacked) Wrap(
+                    alignment: icons ? WrapAlignment.end : WrapAlignment.start,
+                    spacing: icons ? 0 : 12,
+                    children: actions),
                 if (_unconfirmed == q.id)
                   Semantics(
                     liveRegion: true,
@@ -574,19 +863,22 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                             key: ValueKey('queue-edit-${q.id}'),
                             label: '编辑第 $n 条文字',
                             onTap: () => _edit(q),
-                            child: const Text('编辑文字')),
-                      if (canSteer && canRecall) recall,
+                            tooltip: icons ? '编辑这条消息' : null,
+                            child: action('编辑文字', CupertinoIcons.pencil)),
+                      if (!icons && canSteer && canRecall) recall,
                       if (running && items.length == 1 && canRecall)
                         _QueueButton(
                             key: ValueKey('queue-interrupt-${q.id}'),
                             label: '打断当前回复并发送第 $n 条',
                             onTap: () => _act(() => _interrupt(q)),
-                            child: const Text('打断并发送')),
+                            tooltip: icons ? '打断并发送…' : null,
+                            child: action('打断并发送', CupertinoIcons.bolt)),
                       _QueueButton(
                           key: ValueKey('queue-remove-${q.id}'),
                           label: '移除第 $n 条',
                           onTap: () => _act(() => _remove(q)),
-                          child: Text('移除', style: TextStyle(color: t.err))),
+                          tooltip: icons ? '移出队列' : null,
+                          child: action('移除', CupertinoIcons.trash, color: t.err)),
                     ]),
                   if (canSteer && queue.length > 1 && !canMove)
                     Padding(
@@ -598,7 +890,13 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                     ),
                 ],
                 if (index + 1 < groups.length && groups[index + 1] is QueuedMessageItem)
-                  Divider(height: 1, indent: 24, color: t.sep),
+                  Divider(
+                    height: 1,
+                    thickness: icons ? 0.65 : null,
+                    indent: icons ? 6 : 24,
+                    endIndent: icons ? 6 : 0,
+                    color: t.sep,
+                  ),
               ],
             );
           },

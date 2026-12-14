@@ -150,8 +150,7 @@ void main() {
         expect(find.text('AI 回复'), findsOneWidget);
         expect(find.byKey(const ValueKey('queue-next-q-item-1')), findsNothing);
         expect(find.byKey(const ValueKey('queue-promote-q-item-1')), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('queue-more-q-item-1')));
-        await tester.pumpAndSettle();
+        // All recallable rows are available directly, not behind the more menu.
         for (final id in ['q-item-1', 'q-item-2']) {
           final recall = find.byKey(ValueKey('queue-recall-$id'));
           expect(tester.getSize(recall).shortestSide, greaterThanOrEqualTo(48));
@@ -165,8 +164,6 @@ void main() {
 
         // 6. Tapping `撤回` on `q-item-1` losslessly restores text, atomic `@` tokens,
         //    quote reply card (`composer-quote-card`), AND binary image attachment!
-        await tester.tap(find.byKey(const ValueKey('queue-more-q-item-1')));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('queue-recall-q-item-1')));
         await tester.pumpAndSettle();
 

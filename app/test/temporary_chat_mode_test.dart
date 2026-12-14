@@ -2194,9 +2194,37 @@ void main() {
       expect(ctrl.state.queuedMessages.map((q)=>q.id),['item-1','item-2']);
       await tester.enterText(editor,'正在编辑');
       await tick(1);
-      await tap('queue-collapse-toggle');
-      expect(host.queueChanges,isEmpty);
-      expect(find.text('插话'), findsNWidgets(2));
+      final beforeBrowsingDeleted = (host.deletedNormalIds.length, host.deletedEphemeralIds.length);
+      expect(find.text('1 / 2'), findsOneWidget);
+      await tester.drag(key('queue-preview-vertical'), const Offset(0, -30));
+      await tick();
+      expect(find.text('2 / 2'), findsOneWidget);
+      expect(key('queue-details'), findsNothing);
+      expect(ctrl.state.queuedMessages.map((q) => q.id), ['item-1', 'item-2']);
+      expect(host.attemptIds, hasLength(baseline + 2));
+      expect(host.nextChanges, isEmpty);
+      expect(host.queueChanges, isEmpty);
+      expect(
+        (host.deletedNormalIds.length, host.deletedEphemeralIds.length),
+        beforeBrowsingDeleted,
+      );
+
+      await tap('queue-open-all');
+      expect(host.queueChanges, isEmpty);
+      final semantics = tester.ensureSemantics();
+      try {
+        for (var position = 1; position <= 2; position++) {
+          final steer = key('queue-promote-item-$position');
+          expect(steer.hitTestable(), findsOneWidget);
+          expect(tester.getSize(steer).shortestSide, greaterThanOrEqualTo(48));
+          expect(
+            find.bySemanticsLabel('将第 $position 条改为插话，当前步骤后加入本轮'),
+            findsOneWidget,
+          );
+        }
+      } finally {
+        semantics.dispose();
+      }
       expect(key('queue-next-item-1'), findsNothing);
       final priority = key('queue-next-item-2');
       expect(tester.getSize(priority).shortestSide, greaterThanOrEqualTo(48));
@@ -2251,7 +2279,7 @@ void main() {
       }
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds:15));
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
   test('queue scope: stale interruption callbacks cannot replay a paused inbox', () async {

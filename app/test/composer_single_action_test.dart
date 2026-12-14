@@ -474,7 +474,7 @@ void main() {
       await frame(t);
       expect(t.getRect(deck), one);
       expect(t.getRect(pill), input);
-      expect(find.bySemanticsLabel(RegExp('查看消息队列.*下一条：优先保留原来的配色')),
+      expect(find.bySemanticsLabel(RegExp('查看消息队列.*第 1 条，共 34 条.*优先保留原来的配色')),
           findsOneWidget);
       expect(find.byKey(const ValueKey('queue-tile-q-one')), findsNothing);
       await t.tap(queueToggle);

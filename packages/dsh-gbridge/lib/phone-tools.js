@@ -242,7 +242,7 @@ const PHONE_CONTROL_SYSTEM_GUIDANCE = [
   '- Minimize round trips: use `phone_batch` to chain deterministic steps (e.g. open/tap/type/submit/scroll) in ONE call whenever the next steps are predictable.',
   '- Zero blind waits: `phone_open`, `phone_tap`, `phone_type`, `phone_scroll`, `phone_key`, and `phone_batch` already auto-settle via native UI events and return the fresh compact AX tree/diff. Do NOT insert `phone_wait` or a separate `phone_screen` call after them unless waiting for a slow network load.',
   '- Prefer element `nodeId` (`n0`, `n1`...) and `phone_type(nodeId, text, submit)` over coordinate tapping. Use `phone_screen(full: true)` only when you need a complete refresh after a diff, and request screenshots (`includeScreenshot: true` or `phone_screenshot`) only when visual layout, images, or canvas/WebView content is needed.',
-  '- Virtual Display: when virtual display mode is active (`display: "auto"`), apps open and run on an isolated background virtual screen with a floating monitor window so the user physical screen stays free. Use `phone_virtual_display` only if you need to inspect status or bring a virtual app to the main screen.',
+  '- Virtual Display: when virtual mode is enabled, `display: "auto"` targets it. If Android refuses or the app window cannot be verified there, treat that as a failure; do not automatically retry on the main screen. Use `display: "main"` or `phone_virtual_display` with `bring_to_main` only when the user asks to use the main screen. A temporary frame-not-ready result does not mean the virtual display was closed.',
   '- Resilience: if a phone tool ever returns a transient reload error, retry the same call once before diagnosing.',
 ].join('\n');
 

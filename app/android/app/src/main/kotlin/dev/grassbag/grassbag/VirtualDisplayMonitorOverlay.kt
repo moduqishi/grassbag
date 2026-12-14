@@ -29,6 +29,7 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -90,7 +91,18 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var layoutParams: WindowManager.LayoutParams? = null
     private var attachedWm: WindowManager? = null
     private var textureView: TextureView? = null
-    private var ownedSurface: Surface? = null
+    private class PreviewSurface(val surface: Surface) {
+        private var released = false
+
+        fun release() {
+            if (released) return
+            released = true
+            VirtualDisplayController.detachPreviewSurface(surface)
+            surface.release()
+        }
+    }
+
+    private var ownedSurface: PreviewSurface? = null
     private var fxOverlay: VirtualGestureFxView? = null
     private var standbyOverlay: View? = null
     private var appTitleView: TextView? = null
@@ -106,7 +118,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var mode: DisplayMode = DisplayMode.MONITOR
     private var sizeTier: SizeTier = SizeTier.STANDARD
     private var interactiveMode = AtomicBoolean(false)
-    private var firstFrameRendered = AtomicBoolean(false)
+    private var boundDisplayId = Display.INVALID_DISPLAY
     private val stepCount = AtomicInteger(0)
 
     private var virtualW: Int = 720
@@ -127,25 +139,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         height: Int = 1560,
         appLabel: String? = null,
         actionLabel: String? = null,
-        expandFromDock: Boolean = false
+        expandFromDock: Boolean = false,
+        displayId: Int = VirtualDisplayController.activeDisplayId()
     ) {
-        if (width > 0 && height > 0) {
-            virtualW = width
-            virtualH = height
-        }
-        if (!appLabel.isNullOrBlank()) currentAppLabel = appLabel
-        if (!actionLabel.isNullOrBlank()) currentActionLabel = actionLabel
-
         mainHandler.post {
-            if (expandFromDock && mode != DisplayMode.MONITOR) {
-                mode = DisplayMode.MONITOR
+            if (displayId <= Display.DEFAULT_DISPLAY ||
+                displayId != VirtualDisplayController.activeDisplayId()
+            ) return@post
+            val differentDisplay = displayId != boundDisplayId
+            boundDisplayId = displayId
+            if (width > 0 && height > 0) {
+                virtualW = width
+                virtualH = height
             }
+            if (!appLabel.isNullOrBlank() || differentDisplay) currentAppLabel = appLabel ?: "虚拟屏"
+            if (!actionLabel.isNullOrBlank() || differentDisplay) currentActionLabel = actionLabel ?: "等待虚拟屏画面"
+            if (expandFromDock || differentDisplay) mode = DisplayMode.MONITOR
+            if (differentDisplay) interactiveMode.set(false)
             if (container != null) {
-                if (expandFromDock) {
-                    rebuildCurrentWindow(animate = true)
-                } else {
-                    refreshLabelsAndState()
-                }
+                if (expandFromDock || differentDisplay) rebuildCurrentWindow(animate = true)
+                else refreshLabelsAndState()
                 return@post
             }
             attachWindow(animate = true)
@@ -243,8 +256,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
-    fun dismiss(immediate: Boolean = false) {
-        val doDismiss = {
+    fun dismiss(immediate: Boolean = false, displayId: Int? = null) {
+        val doDismiss = dismiss@{
+            if (displayId != null && displayId != boundDisplayId) return@dismiss
+            boundDisplayId = Display.INVALID_DISPLAY
             snapAnimator?.cancel()
             snapAnimator = null
             detachPreviewSurfaceLocked()
@@ -282,10 +297,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     private fun detachPreviewSurfaceLocked() {
-        VirtualDisplayController.attachPreviewSurface(null, null)
-        runCatching { ownedSurface?.release() }
+        val previous = ownedSurface
         ownedSurface = null
         textureView = null
+        previous?.release()
     }
 
     private fun clearViewRefs() {
@@ -577,37 +592,59 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
         }
 
-        val tv = TextureView(ctx).apply {
-            isOpaque = false
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    st.setDefaultBufferSize(virtualW, virtualH)
-                    runCatching { ownedSurface?.release() }
-                    val surface = Surface(st)
+        val previewDisplayId = boundDisplayId
+        val tv = TextureView(ctx)
+        tv.isOpaque = false
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            private var listenerSurface: PreviewSurface? = null
+            private var frameAvailable = false
+
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                if (textureView !== tv || previewDisplayId != VirtualDisplayController.activeDisplayId()) return
+                st.setDefaultBufferSize(virtualW, virtualH)
+                releaseListenerSurface()
+                val surface = PreviewSurface(Surface(st))
+                listenerSurface = surface
+                frameAvailable = false
+                if (VirtualDisplayController.attachPreviewSurface(surface.surface, previewDisplayId) { reqW, reqH ->
+                        if (textureView === tv && frameAvailable && tv.isAvailable) {
+                            runCatching { tv.getBitmap(reqW, reqH) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
+                ) {
                     ownedSurface = surface
-                    VirtualDisplayController.attachPreviewSurface(surface) { reqW, reqH ->
-                        if (isAvailable) runCatching { getBitmap(reqW, reqH) }.getOrNull() else null
-                    }
+                } else {
+                    releaseListenerSurface()
                 }
+            }
 
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    st.setDefaultBufferSize(virtualW, virtualH)
-                }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                if (textureView === tv) st.setDefaultBufferSize(virtualW, virtualH)
+            }
 
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    detachPreviewSurfaceLocked()
-                    return true
-                }
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                releaseListenerSurface()
+                return true
+            }
 
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                    if (firstFrameRendered.compareAndSet(false, true)) {
-                        standbyOverlay?.animate()
-                            ?.alpha(0f)
-                            ?.setDuration(220L)
-                            ?.withEndAction { standbyOverlay?.visibility = View.GONE }
-                            ?.start()
-                    }
-                }
+            private fun releaseListenerSurface() {
+                val old = listenerSurface ?: return
+                listenerSurface = null
+                frameAvailable = false
+                if (ownedSurface === old) ownedSurface = null
+                old.release()
+            }
+
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (textureView !== tv || listenerSurface == null || ownedSurface !== listenerSurface) return
+                if (frameAvailable) return
+                frameAvailable = true
+                val standby = standbyOverlay ?: return
+                standby.animate().alpha(0f).setDuration(220L)
+                    .withEndAction { standby.visibility = View.GONE }
+                    .start()
             }
         }
         textureView = tv
@@ -618,7 +655,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12))
-            visibility = if (firstFrameRendered.get()) View.GONE else View.VISIBLE
+            // Every new TextureView must stay covered until that very surface draws.
+            visibility = View.VISIBLE
             addView(TextView(ctx).apply {
                 text = "✦"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
@@ -626,7 +664,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 gravity = Gravity.CENTER
             })
             addView(TextView(ctx).apply {
-                text = "虚拟屏后台就绪\n不占用主屏幕"
+                text = "等待虚拟屏画面\n不占用主屏幕"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(Color.parseColor("#BFD2E6"))
                 gravity = Gravity.CENTER

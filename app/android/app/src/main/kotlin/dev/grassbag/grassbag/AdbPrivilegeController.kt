@@ -2252,6 +2252,73 @@ object AdbPrivilegeController {
         )
     }
 
+    internal sealed interface VirtualLaunchChannel {
+        val label: String
+        data object ShizukuBinder : VirtualLaunchChannel { override val label = "shizuku" }
+        data object ShizukuRish : VirtualLaunchChannel { override val label = "shizuku" }
+        data class Wireless(val serial: String) : VirtualLaunchChannel { override val label = "wireless_adb" }
+    }
+
+    internal fun selectedVirtualLaunchChannel(): VirtualLaunchChannel? {
+        // Only the already-enabled virtual mode can use already-authorized local debugging.
+        if (!SafetyGate.isVirtualDisplayEnabled()) return null
+        return when (activePrivilegeChannel()) {
+            "shizuku" -> when {
+                cachedShizukuBinderHealthy -> VirtualLaunchChannel.ShizukuBinder
+                cachedShizukuShellHealthy -> VirtualLaunchChannel.ShizukuRish
+                else -> null
+            }
+            "wireless_adb" -> connectedAdbSerial.takeIf { it.isNotBlank() }?.let { VirtualLaunchChannel.Wireless(it) }
+            else -> null
+        }
+    }
+
+    internal fun startOnAuthorizedVirtualDisplay(
+        channel: VirtualLaunchChannel,
+        displayId: Int,
+        component: android.content.ComponentName,
+        link: android.net.Uri?
+    ): ShellExecResult? {
+        if (!SafetyGate.isVirtualDisplayEnabled() || displayId <= android.view.Display.DEFAULT_DISPLAY ||
+            VirtualDisplayController.activeDisplayId() != displayId ||
+            (link != null && link.scheme?.lowercase() !in setOf("http", "https"))
+        ) return null
+
+        // The component comes from PackageManager, not the tool's text. Shizuku receives argv.
+        val args = buildList {
+            addAll(listOf("start", "--display", displayId.toString(), "-f", "0x10000000"))
+            if (link == null) {
+                addAll(listOf("-a", Intent.ACTION_MAIN, "-c", Intent.CATEGORY_LAUNCHER))
+            } else {
+                addAll(listOf("-a", Intent.ACTION_VIEW, "-d", link.toString()))
+            }
+            addAll(listOf("-n", component.flattenToShortString()))
+        }
+        fun shellCommand() = (listOf("am") + args).joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+        return when (channel) {
+            VirtualLaunchChannel.ShizukuBinder -> {
+                if (!isShizukuAuthorized(forceLiveCheck = true)) return null
+                // One system-service request, not the generic shell helper's transport retry ladder.
+                execSystemServiceShellCommandViaShizuku("activity", args.toTypedArray(), timeoutMs = 5_000L)
+            }
+            VirtualLaunchChannel.ShizukuRish -> {
+                if (!isShizukuAuthorized(forceLiveCheck = true)) return null
+                execViaShizukuRishSync(shellCommand(), timeoutMs = 5_000L, skipAuthRecheck = true)
+            }
+            is VirtualLaunchChannel.Wireless -> {
+                if (connectedAdbSerial != channel.serial) return null
+                val rt = ensureRuntime() ?: return null
+                if (!rt.isContainerAdbReady() || connectedAdbSerial != channel.serial) return null
+                // ADB shell takes one command string; preserve each already typed argument as a literal.
+                val result = rt.execContainerAdbCommandSync(
+                    adbArgs = listOf("-s", channel.serial, "shell", shellCommand()),
+                    timeoutMs = 5_000L
+                )
+                ShellExecResult(result.ok, result.exitCode, result.stdout, result.stderr, channel.label, result.error)
+            }
+        }
+    }
+
     fun execPrivilegedShellSync(shellCmd: String, timeoutMs: Long = 22_000L): ShellExecResult {
         var shizukuFailErr: String? = null
         // 1. Prefer direct Shizuku execution when authorized & healthy; automatically fall through

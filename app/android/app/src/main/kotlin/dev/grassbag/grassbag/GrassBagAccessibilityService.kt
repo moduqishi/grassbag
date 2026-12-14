@@ -75,7 +75,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
     private val lastScreenNodes = ConcurrentHashMap<String, CachedScreenNode>()
     private val lastTreeSnapshotByDisplay = ConcurrentHashMap<Int, TreeSnapshot>()
     private val lastUiEventAtByDisplay = ConcurrentHashMap<Int, Long>()
-    private val lastWindowStateAtByDisplay = ConcurrentHashMap<Int, Long>()
+    private data class WindowStateMark(val packageName: String, val at: Long)
+    private val lastWindowStateByDisplay = ConcurrentHashMap<Int, WindowStateMark>()
     private val lastForegroundPkgByDisplay = ConcurrentHashMap<Int, String>()
     private val appLabelCache = ConcurrentHashMap<String, String>()
     private var screenOffRegistered = false
@@ -139,8 +140,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
             val safeDispId = if (dispId >= 0) dispId else Display.DEFAULT_DISPLAY
             lastUiEventAtByDisplay[safeDispId] = now
             if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                lastWindowStateAtByDisplay[safeDispId] = now
                 val pkg = ev.packageName?.toString()
+                if (!pkg.isNullOrBlank()) lastWindowStateByDisplay[safeDispId] = WindowStateMark(pkg, now)
                 if (!pkg.isNullOrBlank() &&
                     pkg != "com.android.systemui" &&
                     !pkg.contains("inputmethod", ignoreCase = true) &&
@@ -185,7 +186,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
         lastScreenNodes.clear()
         lastTreeSnapshotByDisplay.clear()
         lastUiEventAtByDisplay.clear()
-        lastWindowStateAtByDisplay.clear()
+        lastWindowStateByDisplay.clear()
         lastForegroundPkgByDisplay.clear()
         if (activeInstance === this) {
             activeInstance = null
@@ -255,6 +256,28 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
         return if (displayId == Display.DEFAULT_DISPLAY) runCatching { windows }.getOrNull() else emptyList()
     }
+
+    internal data class ObservedAppWindow(val packageName: String, val windowId: Int)
+
+    /** Current on-screen window only; never a cached or previously requested package. */
+    internal fun observedTopAppWindow(displayId: Int): ObservedAppWindow? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val window = windowsOnAllDisplays?.get(displayId)
+                ?.filter { it.displayId == displayId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                ?.maxByOrNull { it.layer } ?: return@runCatching null
+            val root = window.root ?: return@runCatching null
+            try {
+                root.packageName?.toString()?.takeIf { it.isNotBlank() }
+                    ?.let { ObservedAppWindow(it, window.id) }
+            } finally {
+                recycleCompat(root)
+            }
+        }.getOrNull()
+    }
+
+    internal fun lastWindowStateChangeAt(displayId: Int, packageName: String): Long =
+        lastWindowStateByDisplay[displayId]?.takeIf { it.packageName == packageName }?.at ?: 0L
 
     fun currentForegroundPackage(displayId: Int = Display.DEFAULT_DISPLAY): String? {
         // Inspect AccessibilityWindows by type so ALL IMEs (WeType, Baidu, Samsung Honeyboard, Gboard)
@@ -985,7 +1008,10 @@ class GrassBagAccessibilityService : AccessibilityService() {
         quality: Int = 68,
         displayId: Int = Display.DEFAULT_DISPLAY
     ): JSONObject {
-        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            if (displayId != VirtualDisplayController.activeDisplayId()) {
+                return VirtualDisplayController.inactiveError()
+            }
             val vPkg = currentForegroundPackage(displayId)
             val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
             if (SafetyGate.isPackageBlocked(vPkg) || blockedMultiWin != null) {
@@ -995,7 +1021,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     .put("reason", "blocked_sensitive_package")
                     .apply { if (blockedMultiWin != null) put("blockedPackage", blockedMultiWin) }
             }
-            return VirtualDisplayController.captureScreenshotBase64(maxWidth = maxWidth, quality = quality)
+            return VirtualDisplayController.captureScreenshotBase64(maxWidth, quality, expectedDisplayId = displayId)
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return JSONObject()
@@ -1269,8 +1295,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
     }
 
     fun executeSystemAction(action: String, displayId: Int = Display.DEFAULT_DISPLAY): JSONObject {
-        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
-            return VirtualDisplayController.injectSystemKey(action)
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            return VirtualDisplayController.injectSystemKey(action, expectedDisplayId = displayId)
         }
         val normAction = action.lowercase()
         val globalAction = when (normAction) {

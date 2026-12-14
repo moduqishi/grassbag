@@ -1032,12 +1032,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val expand = call.argument<Boolean>("expand") ?: true
                 runBg(result) {
                     if (expand) {
-                        val started = VirtualDisplayController.ensureStarted(activity.applicationContext, showMonitor = true)
+                        val started = VirtualDisplayController.ensureStarted(activity.applicationContext, showMonitor = false)
                         if (started.ok) {
                             VirtualDisplayMonitorOverlay.getInstance(activity.applicationContext).show(
                                 width = started.width,
                                 height = started.height,
-                                expandFromDock = true
+                                expandFromDock = true,
+                                displayId = started.displayId
                             )
                         }
                     } else {

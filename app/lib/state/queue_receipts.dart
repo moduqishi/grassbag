@@ -68,11 +68,15 @@ final class QueueReceiptLedger {
 
   void confirm(QueueReceiptKey key) => _pending[key]?._accept();
 
-  void clear({bool temporaryOnly = false, String? host}) {
+  void forgetOrdinarySessions(String host, Set<String> sessions) => _forgetWhere(
+      (key) => !key.temporary && key.host == host && sessions.contains(key.session));
+
+  void clear({bool temporaryOnly = false, String? host}) => _forgetWhere(
+      (key) => (!temporaryOnly || key.temporary) && (host == null || key.host == host));
+
+  void _forgetWhere(bool Function(QueueReceiptKey) matches) {
     for (final entry in _pending.values.toList(growable: false)) {
-      if ((!temporaryOnly || entry.key.temporary) && (host == null || entry.key.host == host)) {
-        entry.detach();
-      }
+      if (matches(entry.key)) entry.detach();
     }
   }
 }

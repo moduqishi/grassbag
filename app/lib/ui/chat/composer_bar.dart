@@ -5317,6 +5317,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final submittingQueue = !shouldBranchEdit && appSnapshot.isStreaming &&
         (mode == 'queue' || mode == 'steer' || mode == 'auto');
     if (submittingQueue) _lastQueueEditorText = widget.controller.text;
+    final inboxGen = submittingQueue ? ctrl.inboxGeneration(startHostId, startSessionId) : 0;
     QueueReceipt? unconfirmed;
     final delivered = await ref.read(appProvider.notifier).sendPrompt(
           promptToSend,
@@ -5336,8 +5337,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       return;
     }
     final curState = ref.read(appProvider);
-    if (submittingQueue && appSnapshot.hosts.any((h) => h.id == startHostId) &&
-        !curState.hosts.any((h) => h.id == startHostId && h.address == appSnapshot.activeHost.address)) {
+    // The host can recycle a removed ID while our POST is still in flight.
+    // Neither rollback nor success owns any draft in the replacement chat.
+    final retired = submittingQueue && ctrl.inboxGeneration(startHostId, startSessionId) != inboxGen;
+    final changedHost = submittingQueue && appSnapshot.hosts.any((h) => h.id == startHostId) &&
+        !curState.hosts.any((h) => h.id == startHostId && h.address == appSnapshot.activeHost.address);
+    if (retired || changedHost) {
       pending?.detach();
       setState(() => _submitting = false);
       return;

@@ -3156,9 +3156,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _backgroundSessionReducers.remove(sid);
       _sessionTurnsMemory.remove(sid);
       _sessionPaginationMemory.remove(sid);
-      _sessionUiStateMemory.removeWhere((k, _) => k.endsWith('::$sid'));
-      _sessionAttachmentsMemory.removeWhere((k, _) => k.endsWith('::$sid'));
-      _sessionQueuedMemory.removeWhere((k, _) => k.endsWith('::$sid'));
+      // Session IDs are opaque: another ordinary conversation (or host)
+      // can share the same suffix without belonging to this private lease.
+      final cacheKey = _attachmentsScopeKey(effHostId, sid);
+      _sessionUiStateMemory.remove('$effHostId::$sid');
+      _sessionAttachmentsMemory.remove(cacheKey);
+      _sessionQueuedMemory.remove(cacheKey);
       _toolDetailCache.removeWhere((k, _) => k.startsWith('$sid:') || k.contains(':$sid:'));
       if (_outbox.removeSessions(effHostId, {sid})) _syncOutboxState();
       _ephemeralSessionIds.remove(sid);
@@ -10002,6 +10005,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final completer = Completer<void>();
     _inFlightBundleSyncs[sessionId] = completer.future;
     final startStreamSeq = _sessionStreamSeq[sessionId] ?? 0;
+    final inboxGen = inboxGeneration(state.activeHostId, sessionId);
     final privateLifetime = state.isTemporaryChat ? _temporaryLifetime : null;
     final targetSession = state.sessions.where((s) => s.id == sessionId).firstOrNull;
     final fileScopeId = sessionId;
@@ -10078,6 +10082,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       final page = results[0] as TurnsPage;
+      if (inboxGeneration(state.activeHostId, sessionId) != inboxGen) return;
       if (privateLifetime != (state.isTemporaryChat ? _temporaryLifetime : null)) return;
       if (page.sessionId.isNotEmpty && page.sessionId != sessionId) {
         throw const FormatException('主机会话不匹配，未应用这次刷新');
@@ -10697,7 +10702,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_syncSessionSkillsAndFeedback(client, sessionId));
       }
     } catch (e) {
-      if (_isStillLive(client) && state.activeSessionId == sessionId) {
+      if (_isStillLive(client) && state.activeSessionId == sessionId &&
+          inboxGeneration(state.activeHostId, sessionId) == inboxGen) {
         state = state.copyWith(
           loadingSession: false,
           sessionLoadError: state.turns.isEmpty ? formatReadableError(e) : null,
@@ -11762,6 +11768,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> deleteSessionsBatch(Set<String> ids, {bool silent = false}) async {
     if (ids.isEmpty) return;
     final client = _liveClient;
+    final activeHostId = state.activeHostId;
+    final origin = _hostOriginKey(activeHostId);
+    final generation = _hostConnectGen;
     final realIds = ids.where((id) => !id.startsWith('pending-session-')).toSet();
     if (client == null && realIds.isNotEmpty) {
       if (!silent) showToast('当前未连接 DSH 主机，无法删除对话', tone: ToastTone.warn);
@@ -11776,12 +11785,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         realIds.map((id) async {
           try {
             final res = await client.deleteSession(id);
+            // Paired/local DSH returns deleted:true. Stock Web can explicitly
+            // confirm its archive-only fallback. HTTP 200 alone proves neither.
+            final archived = res['deleted'] == null && res['ok'] == true && res['archived'] == true;
+            if (res['error'] != null || res['ok'] == false || (res['deleted'] != true && !archived) ||
+                (res['sessionId'] != null && res['sessionId'] != id)) {
+              throw const FormatException('主机未确认移除对话');
+            }
             final purgedObj = res['purged'];
             final rawPurgedIds = purgedObj is Map ? purgedObj['sessionIds'] : null;
             if (rawPurgedIds is List) {
               for (final item in rawPurgedIds) {
-                final pid = item?.toString().trim() ?? '';
-                if (pid.isNotEmpty) serverPurgedExtraIds.add(pid);
+                if (item is String && item.isNotEmpty && item.trim() == item) {
+                  serverPurgedExtraIds.add(item);
+                }
               }
             }
           } catch (e) {
@@ -11790,7 +11807,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
         }),
       );
-      if (!_isStillLive(client)) return;
+      if (!_isStillLive(client, gen: generation) || state.activeHostId != activeHostId ||
+          _hostOriginKey(activeHostId) != origin) {
+        return;
+      }
     }
 
     final deletedIds = ids.difference(failed);
@@ -11828,8 +11848,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return sid != null && allPurgedIds.contains(sid);
     });
 
-    final activeHostId = state.activeHostId;
+    _queueReceipts.forgetOrdinarySessions(activeHostId, allPurgedIds);
+    _queuedEnvelopeCache.removeWhere((key, _) =>
+        key.host == activeHostId && !key.temporary && allPurgedIds.contains(key.session));
     for (final id in allPurgedIds) {
+      _deletedInboxes[_inboxKey(activeHostId, id)] = ++_inboxRetirementSeq;
+      _sessionQueuedMemory.remove(_attachmentsScopeKey(activeHostId, id));
+      _authoritativeQueueSessions.remove(id);
+      _sessionUiStateMemory.remove('$activeHostId::$id');
+      if (_backgroundSessionReducers.remove(id) != null && id != currentActiveId) {
+        client?.stream.unsubscribe('session:$id');
+      }
       draftSaves.forget((activeHostId, _draftScopeKey(id)));
     }
     final hostCtxEntry = _hostContexts[activeHostId];
@@ -11924,6 +11953,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     state = state.copyWith(
       sessions: remaining,
+      backgroundQueueRevision: state.backgroundQueueRevision + 1,
       clearActiveSession: clearCur,
       turns: clearCur ? const [] : state.turns,
       turnFeedback: clearCur ? const {} : state.turnFeedback,
@@ -17801,6 +17831,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Set<String> _authoritativeQueueSessions = <String>{};
   final Set<String> _inFlightEnqueueIds = <String>{};
   final _queueReceipts = QueueReceiptLedger();
+
+  // Only confirmed removals add an opaque marker, never a live frame.
+  // Keep it for this process: DSH may reuse a session ID after reconnection.
+  // Even then a previous request may not write into its replacement draft.
+  final _deletedInboxes = <String, int>{};
+  int _inboxRetirementSeq = 0;
+  String _inboxKey(String host, String sid) => base64Url.encode(
+      MiniAppCrypto.sha256(utf8.encode(jsonEncode([host, _hostOriginKey(host), sid]))));
+
+  int inboxGeneration(String host, String? sid) =>
+      sid == null || _deletedInboxes.isEmpty ? 0 : _deletedInboxes[_inboxKey(host, sid)] ?? 0;
   // Server item IDs are local to a conversation, and can be recycled. Keep
   // attachments, raw drafts and reference labels tied to their original scope.
   final _queuedEnvelopeCache = <_QueuedEnvelopeKey, QueuedMessageItem>{};
@@ -18159,8 +18200,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // a missing/expired receipt on a legacy host remains unconfirmed.
   Future<void> _probeQueueReceipt(GbridgeClient client, QueueReceipt receipt) async {
     final key = receipt.key;
+    final inboxGen = inboxGeneration(key.host, key.session);
     bool current() => _isStillLive(client) && state.activeHostId == key.host &&
-        state.activeSessionId == key.session && state.isTemporaryChat == key.temporary;
+        state.activeSessionId == key.session && state.isTemporaryChat == key.temporary &&
+        inboxGeneration(key.host, key.session) == inboxGen;
     if (!current() || receipt.accepted) return;
     const timeout = Duration(seconds: 2);
     try {
@@ -18243,6 +18286,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return false;
       }
     }
+    final queueHost = state.activeHostId;
+    final inboxGen = inboxGeneration(queueHost, sid);
+    bool retired() => !mounted || inboxGeneration(queueHost, sid) != inboxGen;
     final uploadedRefs = await _prepareAttachmentsForUpload(
       client,
       sid,
@@ -18251,7 +18297,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       updateSendStage: false,
     );
     if (uploadedRefs == null) return false;
-    if (!_isStillLive(client, gen: enqueueGen) || state.activeSessionId != sid) return false;
+    if (!_isStillLive(client, gen: enqueueGen) || state.activeSessionId != sid || retired()) return false;
 
     final tempId = 'q-$_deliveryNonce-${DateTime.now().millisecondsSinceEpoch}-${++_enqueueSeq}';
     final item = _pendingQueueItem(
@@ -18331,7 +18377,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         throw const FormatException('queue request not acknowledged');
       }
       receipt.detach();
-      if (!mounted || state.activeHostId != key.host || !_isStillLive(client, gen: enqueueGen) ||
+      if (retired() || state.activeHostId != key.host || !_isStillLive(client, gen: enqueueGen) ||
           (isEphemeralQueue && (lifetime != _temporaryLifetime || !state.isTemporaryChat || state.activeSessionId != sid))) {
         _finishQueueResume(key);
         return true;
@@ -18401,7 +18447,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // A stream event can race a lost response in either direction.
       // Resolve only by an exact request on this host/session. Never
       // replace an authoritative row with our temporary placeholder.
-      if (isEphemeralQueue && lifetime != _temporaryLifetime) {
+      if (retired() || (isEphemeralQueue && lifetime != _temporaryLifetime)) {
         _finishQueueResume(key);
         receipt.detach();
         return false;
@@ -18409,7 +18455,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!refused && !receipt.accepted) await _probeQueueReceipt(client, receipt);
       _finishQueueResume(key);
       if (!refused && receipt.accepted) return true;
-      if (!mounted || _hostOriginKey(key.host) != origin ||
+      if (retired() || _hostOriginKey(key.host) != origin ||
           (isEphemeralQueue && lifetime != _temporaryLifetime)) {
         receipt.detach();
         return false;
@@ -26450,21 +26496,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  // A late queue frame after privacy teardown has no generation/owner.
+  // A late queue frame after private exit or chat deletion has no generation/owner.
   // Never rehydrate it as an ordinary background session. If DSH has since
   // listed a new ordinary chat with that ID, fetch only its current inbox;
   // the old channel payload is still not evidence for the replacement.
-  final _checkingReusedInboxes = <(GbridgeClient, String)>{};
+  final _checkingReusedInboxes = <(GbridgeClient, String, int), bool>{};
 
   Future<void> _refreshReusedInbox(GbridgeClient client, String sid) async {
-    final key = (client, sid);
+    final inboxGen = inboxGeneration(state.activeHostId, sid);
+    final key = (client, sid, inboxGen);
     final generation = _hostConnectGen;
     bool current() => _isStillLive(client, gen: generation) &&
+        inboxGeneration(state.activeHostId, sid) == inboxGen &&
         !isEphemeralSessionId(sid) && state.sessions.any((chat) => chat.id == sid);
-    if (!current() || !_checkingReusedInboxes.add(key)) return;
+    if (!current()) return;
+    if (_checkingReusedInboxes.containsKey(key)) {
+      // A newer signal invalidates this read. Coalesce a burst to one
+      // follow-up GET, rather than losing the update or replaying any POST.
+      _checkingReusedInboxes[key] = true;
+      return;
+    }
+    _checkingReusedInboxes[key] = false;
     try {
       final page = await client.getSessionTurns(sid, limit: 1, withProjections: false);
-      if (!current() || page.sessionId != sid) return;
+      if (!current() || _checkingReusedInboxes[key] == true || page.sessionId != sid) return;
       final items = _parseQueueWireList(page.queue);
       if (items == null) return;
       if (state.activeSessionId == sid) {
@@ -26479,7 +26534,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {
       // A failed read is not permission to use the ambiguous stream data.
     } finally {
-      _checkingReusedInboxes.remove(key);
+      if (_checkingReusedInboxes.remove(key) == true && current()) {
+        unawaited(_refreshReusedInbox(client, sid));
+      }
     }
   }
 
@@ -26509,8 +26566,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final activeSid = state.activeSessionId;
     // Stream and session contracts must agree. The quarantine uses the
-    // existing bounded, hashed (host, session) retirement markers; check
-    // them only on inbox updates, not on every streaming token.
+    // in-memory retirement markers; check them only on inbox updates,
+    // not on every streaming token.
     var skipWireInbox = false;
     final projections = data['projections'];
     if (ch.startsWith('session:') && (type == 'queue.updated' || data['queue'] is List ||
@@ -26518,8 +26575,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             (projections['values'] is Map && (projections['values'] as Map).containsKey('inbox')))))) {
       final sid = ch.substring('session:'.length);
       skipWireInbox = data['sessionId'] != null && data['sessionId'] != sid;
-      if (!skipWireInbox && _retiredInteractionScopes.isNotEmpty && !isEphemeralSessionId(sid) &&
-          _retiredInteractionScopes.contains(_interactionScope(state.activeHostId, sid))) {
+      if (!skipWireInbox && !isEphemeralSessionId(sid) &&
+          (inboxGeneration(state.activeHostId, sid) != 0 || (_retiredInteractionScopes.isNotEmpty &&
+              _retiredInteractionScopes.contains(_interactionScope(state.activeHostId, sid))))) {
         skipWireInbox = true;
         unawaited(_refreshReusedInbox(client, sid));
       }

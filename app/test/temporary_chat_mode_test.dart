@@ -33,6 +33,9 @@ class _MockEphemeralHost {
   final List<Map<String, dynamic>> createPayloads = [];
   final List<String> deletedEphemeralIds = [];
   final List<String> deletedNormalIds = [];
+  final deleteResults = <String, Map<String, dynamic>>{};
+  Completer<void>? holdInboxRead;
+  int inboxReads = 0;
   final List<Map<String, dynamic>> uploadedFiles = [];
   final List<String> readFileScopes = [];
   final List<Map<String, dynamic>> settingsWrites = [];
@@ -532,6 +535,11 @@ class _MockEphemeralHost {
           deletedEphemeralIds.add(sid);
         } else {
           deletedNormalIds.add(sid);
+          final response = deleteResults[sid];
+          if (response != null) {
+            await resJson({'v': 1, ...response}, status: response['error'] == null ? 200 : 503);
+            return;
+          }
         }
         await resJson({'v': 1, 'deleted': true, 'ephemeral': req.uri.queryParameters['ephemeral'] == 'true'});
         return;
@@ -567,8 +575,13 @@ class _MockEphemeralHost {
         if (sid.startsWith('ephem-live-')) temporaryPageRequests++;
         final probe = req.uri.queryParameters['checkRequestIds'];
         if (probe != null) receiptProbes.add(probe);
+        final queueSnapshot = [...queue];
+        if (req.uri.queryParameters['limit'] == '1' && req.uri.queryParameters['withProjections'] == 'false') {
+          inboxReads++;
+          await holdInboxRead?.future;
+        }
         await resJson({
-          if (exposeQueue) 'queue': queue,
+          if (exposeQueue) 'queue': queueSnapshot,
           if (probe != null) 'acceptedRequestIds': acceptedRequestIds,
           'v': 1,
           'sessionId': sid,
@@ -592,7 +605,7 @@ class _MockEphemeralHost {
   }
 
   Future<void> stop() async {
-    for (final gate in [holdCancel, holdQueueSend, holdQueue, holdFirstCreate, holdMessageResponse]) {
+    for (final gate in [holdCancel, holdQueueSend, holdQueue, holdFirstCreate, holdMessageResponse, holdInboxRead]) {
       if (gate != null && !gate.isCompleted) gate.complete();
     }
     await server.close(force: true);
@@ -627,6 +640,15 @@ void main() {
       if (predicate()) return;
       await Future<void>.delayed(const Duration(milliseconds: 25));
     }
+  }
+
+  // The 400 ms second-stage batch uses real loopback sockets. Pumping
+  // Flutter timers is not evidence it finished: wait for its actual result
+  // before the fixture disposes the HTTP transport.
+  Future<void> finishQueueHydration(WidgetTester tester, GrassBagController ctrl) async {
+    await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
+    expect(ctrl.state.speechConfigured, isTrue);
+    expect(ctrl.state.hydratingDomains, isFalse);
   }
 
   Future<GrassBagController> connectTemporary(_MockEphemeralHost mockHost,
@@ -1509,9 +1531,7 @@ void main() {
             expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(sample)));
           }
         }
-        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
-        expect(ctrl.state.speechConfigured, isTrue);
-        expect(ctrl.state.hydratingDomains, isFalse);
+        await finishQueueHydration(tester, ctrl);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -1658,9 +1678,7 @@ void main() {
           ctrl.startNewChat();
           await tick();
         }
-        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
-        expect(ctrl.state.speechConfigured, isTrue);
-        expect(ctrl.state.hydratingDomains, isFalse);
+        await finishQueueHydration(tester, ctrl);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -1829,9 +1847,7 @@ void main() {
         }
         // The real host binding waits 400 ms before its secondary catalog
         // requests. Do not dispose the HTTP client while they open sockets.
-        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
-        expect(ctrl.state.speechConfigured, isTrue);
-        expect(ctrl.state.hydratingDomains, isFalse);
+        await finishQueueHydration(tester, ctrl);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -2498,6 +2514,7 @@ void main() {
           ctrl.startNewChat();
         }
         await tick();
+        await finishQueueHydration(tester, ctrl);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
         if (temporary) {
@@ -2703,6 +2720,7 @@ void main() {
     await pumpInbox(tester);
     final opened = ctrl.state.activeSessionId;
     final retained = ctrl.getComposerDraftForScope(ctrl.state.activeHostId, null);
+    await finishQueueHydration(tester, ctrl);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 15));
     expect(opened, sid);
@@ -2756,6 +2774,7 @@ void main() {
     expect(ctrl.getComposerDraftForActiveHost(), '现在的消息');
     expect(ctrl.state.queuedMessages, isEmpty);
     expect(host.attemptIds, isEmpty);
+    await finishQueueHydration(tester, ctrl);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 15));
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -2805,6 +2824,224 @@ void main() {
     expect([...first.attemptIds, ...second.attemptIds], isEmpty);
     expect([...first.queueChanges, ...second.queueChanges], isEmpty);
   });
+
+  void sendInbox(_MockEphemeralHost host, String sid, int seq) => host.activeWs!.add(jsonEncode({
+    'op': 'event', 'seq': seq, 'channel': 'session:$sid', 'type': 'queue.updated',
+    'data': {'sessionId': sid, 'queue': [
+      {'id': 'row-$seq', 'rpcId': 'r-$seq', 'text': '合成队列', 'mode': 'queue'},
+    ]},
+  }));
+
+  List<String> inboxIds(GrassBagController ctrl) =>
+      ctrl.queuedSessionsForActiveHost().expand((entry) => entry.items.map((item) => item.id)).toList();
+
+  test('inbox retirement: delete and archive fallback clean only confirmed sessions', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '待删除对话'
+      ..exposeQueue = true;
+    final ctrl = await connectOrdinary(host);
+    final sid = ctrl.state.activeSessionId!;
+    ctrl.startNewChat();
+    ctrl.setComposerDraftForActiveHost('当前草稿');
+    final sibling = 'project::$sid';
+    final ids = [sid, 'child', 'archive', 'failed', 'missing', 'declined', sibling];
+    for (var i = 0; i < ids.length; i++) {
+      sendInbox(host, ids[i], 100 + i);
+    }
+    await waitUntil(() => inboxIds(ctrl).length == ids.length);
+    final oldScope = ctrl.state.queueScope;
+    final oldItem = ctrl.queuedSessionsForActiveHost().firstWhere((s) => s.sessionId == sid).items.single;
+    host.deleteResults.addAll({
+      sid: {'deleted': true, 'purged': {'sessionIds': [sid, 'child', 'failed']}},
+      'archive': {'ok': true, 'archived': true}, // direct DSH fallback
+      'failed': {'error': {'code': 'synthetic', 'message': 'rejected'}},
+      'missing': {'ok': true},
+      'declined': {'deleted': false},
+    });
+    await ctrl.deleteSessionsBatch({sid, 'archive', 'failed', 'missing', 'declined'}, silent: true);
+    expect(host.deletedNormalIds, unorderedEquals([sid, 'archive', 'failed', 'missing', 'declined']));
+    expect(ctrl.state.sessions.any((s) => s.id == sid), isFalse);
+    expect(ctrl.isCurrentQueuedInboxRow(oldScope, sid, oldItem), isFalse);
+    expect(inboxIds(ctrl), unorderedEquals(['row-103', 'row-104', 'row-105', 'row-106']));
+    sendInbox(host, sid, 107);
+    sendInbox(host, 'child', 108);
+    sendInbox(host, 'archive', 109);
+    sendInbox(host, sibling, 110);
+    await waitUntil(() => inboxIds(ctrl).contains('row-110'));
+    expect(inboxIds(ctrl), unorderedEquals(['row-103', 'row-104', 'row-105', 'row-110']));
+
+    // A fresh authoritative list can reuse the ID. Only a fresh page, not
+    // the old channel's payload, identifies what belongs in its new inbox.
+    host.queue.add({'id': 'replacement', 'rpcId': 'r-new', 'text': '新会话', 'mode': 'queue'});
+    await ctrl.refreshSessionsList();
+    expect(ctrl.state.sessions.single.id, sid);
+    sendInbox(host, sid, 111);
+    await waitUntil(() => inboxIds(ctrl).contains('replacement'));
+    expect(inboxIds(ctrl), isNot(contains('row-111')));
+    expect(ctrl.getComposerDraftForActiveHost(), '当前草稿');
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, isEmpty);
+  });
+
+  test('inbox retirement: reconnect and ID reuse coalesce signals without losing the newest row', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧会话'
+      ..exposeQueue = true;
+    final ctrl = await connectOrdinary(host);
+    final sid = ctrl.state.activeSessionId!;
+    final hostId = ctrl.state.activeHostId;
+    ctrl.startNewChat();
+    await ctrl.deleteSessionsBatch({sid}, silent: true);
+    final previousSocket = host.activeWs;
+    await ctrl.switchHost(hostId, awaitConnect: true);
+    await ctrl.refreshSessionsList();
+    expect(ctrl.state.sessions.single.id, sid);
+    await waitUntil(() => host.activeWs != null && host.activeWs != previousSocket);
+    void fresh(String id) => host.queue
+      ..clear()
+      ..add({'id': id, 'rpcId': 'rpc-$id', 'mode': 'queue', 'text': '普通任务'});
+    final gate = host.holdInboxRead = Completer<void>();
+    final before = host.inboxReads;
+    fresh('first-page');
+    sendInbox(host, sid, 300);
+    await waitUntil(() => host.inboxReads > before);
+    fresh('last-page');
+    for (var i = 301; i <= 305; i++) {
+      sendInbox(host, sid, i);
+    }
+    sendInbox(host, 'unrelated', 306);
+    await waitUntil(() => inboxIds(ctrl).contains('row-306')); // WS barrier
+    expect(inboxIds(ctrl), ['row-306']);
+    expect(host.inboxReads, before + 1);
+    gate.complete();
+    await waitUntil(() => inboxIds(ctrl).contains('last-page'));
+    expect(host.inboxReads, before + 2);
+    expect(inboxIds(ctrl), unorderedEquals(['row-306', 'last-page']));
+    expect(host.attemptIds, isEmpty);
+    expect(host.queueChanges, isEmpty);
+  });
+
+  test('inbox retirement: an address replacement may reuse a host key and a session ID', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '原有会话';
+    final ctrl = await connectOrdinary(host);
+    final sid = ctrl.state.activeSessionId!;
+    final hostId = ctrl.state.activeHostId;
+    await ctrl.deleteSessionsBatch({sid}, silent: true);
+    expect(ctrl.inboxGeneration(hostId, sid), isPositive);
+    final second = _MockEphemeralHost()..ordinaryHistory = '新主机';
+    await second.start();
+    addTearDown(second.stop);
+    await ctrl.updateHostDetails(hostId, address: 'http://127.0.0.1:${second.port}/?token=test-tok');
+    await waitUntil(() => second.activeWs != null && ctrl.state.isDshConnected);
+    expect(ctrl.state.activeHostId, hostId);
+    expect(ctrl.inboxGeneration(hostId, sid), 0);
+    sendInbox(second, sid, 404);
+    await waitUntil(() => inboxIds(ctrl).contains('row-404'));
+    expect(second.inboxReads, 0);
+    expect([...host.attemptIds, ...second.attemptIds], isEmpty);
+    expect([...host.queueChanges, ...second.queueChanges], isEmpty);
+    expect(second.deletedNormalIds, isEmpty);
+  });
+
+  test('inbox retirement: leaving private chat preserves an ordinary ID with the same suffix', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '普通会话';
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('私聊原始请求'), isTrue);
+    final sid = ctrl.state.activeSessionId!;
+    sendInbox(host, 'project::$sid', 201);
+    await waitUntil(() => inboxIds(ctrl).contains('row-201'));
+    ctrl.exitTemporaryChat(silent: true);
+    await waitUntil(() => host.deletedEphemeralIds.contains(sid));
+    sendInbox(host, sid, 202);
+    sendInbox(host, 'unrelated', 203);
+    await waitUntil(() => inboxIds(ctrl).contains('row-203'));
+    expect(inboxIds(ctrl), unorderedEquals(['row-201', 'row-203']));
+    expect(host.deletedNormalIds, isEmpty);
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  test('inbox retirement: ambiguous receipts survive refusal but not confirmed removal', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..rejectMessage = true;
+    final ctrl = await connectOrdinary(host);
+    final sid = ctrl.state.activeSessionId!;
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    QueueReceipt? witness;
+    expect(await ctrl.sendPrompt('只提交一次', mode: 'queue', onUnconfirmedQueue: (r) => witness = r), isFalse);
+    final id = host.attemptIds.single;
+    expect(host.receiptProbes, [id]);
+    host.deleteResults[sid] = {'deleted': false};
+    await ctrl.deleteSessionsBatch({sid}, silent: true);
+    expect(ctrl.state.activeSessionId, sid);
+    await ctrl.retryLoadActiveSession();
+    expect(host.receiptProbes, [id, id]);
+    host.deleteResults.clear();
+    await ctrl.deleteSessionsBatch({sid}, silent: true);
+    expect(ctrl.state.activeSessionId, isNull);
+    host.acceptedRequestIds.add(id);
+    await ctrl.refreshSessionsList();
+    ctrl.selectSession(sid);
+    await waitUntil(() => ctrl.state.activeSessionId == sid && !ctrl.state.loadingSession);
+    await ctrl.retryLoadActiveSession();
+    expect(host.receiptProbes, [id, id]);
+    expect(witness!.accepted, isFalse);
+    expect(host.attemptIds, [id]);
+    expect(host.queueChanges, isEmpty);
+  });
+
+  for (final reply in ['accepted', 'refused', 'transport']) {
+    testWidgets('inbox retirement: late queue reply cannot change a deleted conversation ($reply)',
+        (tester) async {
+      final approved = reply == 'accepted';
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '普通会话'
+        ..holdMessageResponse = Completer<void>()
+        ..acceptMessage = approved
+        ..rejectMessage = reply == 'transport';
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() => connectOrdinary(host, provided: container)))!;
+      final sid = ctrl.state.activeSessionId!;
+      final hostId = ctrl.state.activeHostId;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true),
+      ));
+      await pumpInbox(tester);
+      const raw = '撤销这条会话';
+      await tester.enterText(find.byType(EditableText).first, raw);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await pumpInbox(tester);
+      expect(host.modes, ['queue']);
+      await tester.runAsync(() => ctrl.deleteSessionsBatch({sid}, silent: true));
+      await pumpInbox(tester);
+      expect(ctrl.state.activeSessionId, isNull);
+      expect(ctrl.getComposerDraftForScope(hostId, sid), isEmpty);
+      if (approved) {
+        // Model an independently owned same-text draft after authoritative ID reuse.
+        await tester.runAsync(() => ctrl.refreshSessionsList());
+        ctrl.setComposerDraftForScope(hostId, sid, raw);
+      }
+      ctrl.setComposerDraftForActiveHost('继续写新草稿');
+      host.holdMessageResponse!.complete();
+      await pumpInbox(tester);
+      expect(ctrl.getComposerDraftForScope(hostId, sid), approved ? raw : isEmpty);
+      expect(ctrl.getComposerDraftForActiveHost(), '继续写新草稿');
+      expect(ctrl.state.queuedMessages, isEmpty);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(host.attemptIds, hasLength(1));
+      expect(host.queueChanges, isEmpty);
+      expect(host.receiptProbes, isEmpty);
+      await finishQueueHydration(tester, ctrl);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   test('outbox: HTTP success without prompt admission is not a receipt', () async {
     final host = _MockEphemeralHost()

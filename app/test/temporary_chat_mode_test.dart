@@ -16,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart' show GrassBagPrimaryGlassButton, GrassBagSecondaryGlassButton;
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/chat_empty_state.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
@@ -2643,6 +2644,166 @@ void main() {
     expect(host.attemptIds, [original]);
     expect(host.queueChanges, isEmpty);
     expect(host.receiptProbes, isEmpty);
+  });
+
+  Future<void> pumpInbox(WidgetTester tester) async {
+    for (var i = 0; i < 7; ++i) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+      await tester.pump(const Duration(milliseconds: 91));
+    }
+  }
+
+  testWidgets('background inbox switches to its actual queued conversation', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost()..ordinaryHistory = '普通任务';
+    final container = ProviderContainer();
+    final ctrl = (await tester.runAsync(() => connectOrdinary(host, provided: container)))!;
+    final sid = ctrl.state.activeSessionId!;
+    ctrl.startNewChat();
+    ctrl.setComposerDraftForActiveHost('先别覆盖');
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container, child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    await pumpInbox(tester);
+    host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': 89, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {'sessionId': sid, 'queue': [
+        {'id': 'one', 'rpcId': 'r1', 'text': '后台任务一', 'mode': 'queue'},
+      ]},
+    }));
+    await pumpInbox(tester);
+    final queued = ctrl.queuedSessionsForActiveHost().single;
+    final shell = tester.element(find.byType(GrassBagShell));
+    unawaited(showPendingInboxSheet(shell, shell as WidgetRef, backgroundOnly: true));
+    await pumpInbox(tester);
+    expect(find.text('后台任务一', findRichText: true), findsOneWidget);
+    expect(queued.sessionId, sid);
+    expect(queued.sessionTitle, '常规历史项目对话');
+    final oldButton = tester.widget<GrassBagPrimaryGlassButton>(
+      find.byWidgetPredicate((w) => w is GrassBagPrimaryGlassButton && w.label == '切换到该对话处理'),
+    );
+    expect(find.textContaining('常规历史项目对话 · ', findRichText: true), findsOneWidget);
+    host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': 90, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {'sessionId': sid, 'queue': [
+        {'id': 'two', 'rpcId': 'r2', 'text': '后台任务二', 'mode': 'steer'},
+      ]},
+    }));
+    await pumpInbox(tester);
+    expect(find.text('后台任务一', findRichText: true), findsNothing);
+    expect(find.text('后台任务二', findRichText: true), findsOneWidget);
+    oldButton.onTap!(); // A delayed click must not open a replaced row.
+    await pumpInbox(tester);
+    expect(ctrl.state.activeSessionId, isNull);
+    final button = find.text('切换到该对话处理', findRichText: true);
+    expect(button, findsOneWidget);
+    await tester.tap(button);
+    await pumpInbox(tester);
+    final opened = ctrl.state.activeSessionId;
+    final retained = ctrl.getComposerDraftForScope(ctrl.state.activeHostId, null);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 15));
+    expect(opened, sid);
+    expect(ctrl.queuedSessionsForActiveHost().where((entry) => !entry.isActive), isEmpty);
+    expect(retained, '先别覆盖');
+    expect(host.attemptIds, isEmpty);
+    expect(host.queueChanges, isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('background inbox also guards active remove and recall on recycled IDs', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost()..ordinaryHistory = '队列会话';
+    final container = ProviderContainer();
+    final ctrl = (await tester.runAsync(() => connectOrdinary(host, provided: container)))!;
+    final sid = ctrl.state.activeSessionId!;
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container, child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    void emit(int seq, String text) => host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': seq, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {'sessionId': sid, 'queue': [
+        {'id': 'same-item', 'rpcId': 'r-$seq', 'text': text, 'mode': 'queue'},
+      ]},
+    }));
+    await pumpInbox(tester);
+    emit(25, '先前的消息');
+    await pumpInbox(tester);
+    final shell = tester.element(find.byType(GrassBagShell));
+    unawaited(showPendingInboxSheet(shell, shell as WidgetRef));
+    await pumpInbox(tester);
+    final oldRecall = tester.widget<GrassBagPrimaryGlassButton>(
+      find.byWidgetPredicate((w) => w is GrassBagPrimaryGlassButton && w.label == '撤回至输入框'),
+    );
+    final oldRemove = tester.widget<GrassBagSecondaryGlassButton>(
+      find.byWidgetPredicate((w) => w is GrassBagSecondaryGlassButton && w.label == '移出'),
+    );
+    emit(26, '现在的消息');
+    await pumpInbox(tester);
+    expect(find.text('先前的消息', findRichText: true), findsNothing);
+    expect(find.text('现在的消息', findRichText: true), findsWidgets);
+    oldRemove.onTap!();
+    oldRecall.onTap!();
+    await pumpInbox(tester);
+    expect(host.queueChanges, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    await tester.tap(find.text('撤回至输入框', findRichText: true));
+    await pumpInbox(tester);
+    expect(host.queueChanges, [('remove', 'same-item', false)]);
+    expect(ctrl.getComposerDraftForActiveHost(), '现在的消息');
+    expect(ctrl.state.queuedMessages, isEmpty);
+    expect(host.attemptIds, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 15));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  test('background inbox keeps opaque IDs and drops stale callbacks on replacement or host switch', () async {
+    final first = _MockEphemeralHost()..ordinaryHistory = '当前会话';
+    final ctrl = await connectOrdinary(first);
+    const sid = 'project::task::alpha';
+    var seq = 22;
+    void emit(_MockEphemeralHost host, String rpc) => host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': ++seq, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {'sessionId': sid, 'queue': [
+        {'id': 'same-item', 'rpcId': rpc, 'text': '同一标题', 'mode': 'queue'},
+      ]},
+    }));
+    emit(first, 'request-a');
+    await waitUntil(() => ctrl.queuedSessionsForActiveHost().isNotEmpty);
+    final scope = ctrl.state.queueScope;
+    final entry = ctrl.queuedSessionsForActiveHost().single;
+    final original = entry.items.single;
+    final revision = ctrl.state.backgroundQueueRevision;
+    expect(entry.sessionId, sid);
+    expect(ctrl.isCurrentQueuedInboxRow(scope, sid, original), isTrue);
+    emit(first, 'request-a'); // no-op retransmit, not a new revision
+    emit(first, 'request-b');
+    await waitUntil(() => ctrl.state.backgroundQueueRevision != revision);
+    expect(ctrl.state.backgroundQueueRevision, revision + 1);
+    expect(ctrl.isCurrentQueuedInboxRow(scope, sid, original), isFalse);
+    final newer = ctrl.queuedSessionsForActiveHost().single.items.single;
+    expect(newer.rpcId, 'request-b');
+    expect(ctrl.isCurrentQueuedInboxRow(scope, sid, newer), isTrue);
+
+    final second = _MockEphemeralHost()..ordinaryHistory = '另一台主机';
+    await second.start();
+    addTearDown(second.stop);
+    final target = ctrl.addRemoteHost('http://127.0.0.1:${second.port}/?token=test-tok',
+        name: 'Second', autoProbe: false, silent: true)!;
+    await ctrl.switchHost(target.id, awaitConnect: true);
+    await waitUntil(() => second.activeWs != null);
+    expect(ctrl.queuedSessionsForActiveHost(), isEmpty);
+    emit(second, 'request-b');
+    await waitUntil(() => ctrl.queuedSessionsForActiveHost().isNotEmpty);
+    final current = ctrl.queuedSessionsForActiveHost().single.items.single;
+    expect(ctrl.isCurrentQueuedInboxRow(scope, sid, newer), isFalse);
+    expect(ctrl.isCurrentQueuedInboxRow(ctrl.state.queueScope, sid, newer), isFalse);
+    expect(ctrl.isCurrentQueuedInboxRow(ctrl.state.queueScope, sid, current), isTrue);
+    expect([...first.attemptIds, ...second.attemptIds], isEmpty);
+    expect([...first.queueChanges, ...second.queueChanges], isEmpty);
   });
 
   test('outbox: HTTP success without prompt admission is not a receipt', () async {

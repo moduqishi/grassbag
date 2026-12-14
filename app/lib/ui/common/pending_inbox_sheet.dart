@@ -136,16 +136,15 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           glassTier: s.glassTier,
           isDshConnected: s.isDshConnected,
           pendingInteractions: s.pendingInteractions,
-          currentChat: s.activeSessionId,
+          queueScope: s.queueScope,
           failedJobsCount: s.failedJobs.length,
           // The item count alone cannot detect a changed host, a replaced
           // conversation list of the same length, or a stale pending row.
           outbox: s.pendingOutbox,
-          outboxHost: s.activeHostId,
-          temporary: s.isTemporaryChat,
-          sessions: s.pendingOutbox.isEmpty ? null : s.sessions,
+          sessions: s.sessions,
           refreshing: s.loadingSessions,
-          queuedCount: s.queuedMessages.length,
+          queuedMessages: s.queuedMessages,
+          backgroundQueueRevision: s.backgroundQueueRevision,
         ),
       ),
     );
@@ -203,6 +202,10 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           widget.onNavigateToChat?.call();
         },
       );
+    }
+
+    bool stillQueued(String sid, QueuedMessageItem item) {
+      return mounted && ctrl.isCurrentQueuedInboxRow(slice.queueScope, sid, item);
     }
 
     final queuedSessions = ctrl.queuedSessionsForActiveHost()
@@ -605,6 +608,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                                 tier: tier,
                                 insideGlass: true,
                                 onTap: () {
+                                  if (!stillQueued(entry.sessionId, q)) return;
                                   Navigator.of(context).pop();
                                   unawaited(ctrl.recallQueuedMessage(q.id));
                                   widget.onNavigateToChat?.call();
@@ -619,7 +623,9 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                               tier: tier,
                               insideGlass: true,
                               destructive: true,
-                              onTap: () => unawaited(ctrl.removeQueuedMessage(q.id)),
+                              onTap: () {
+                                if (stillQueued(entry.sessionId, q)) unawaited(ctrl.removeQueuedMessage(q.id));
+                              },
                             ),
                           ] else
                             Expanded(
@@ -630,6 +636,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                                 tier: tier,
                                 insideGlass: true,
                                 onTap: () {
+                                  if (!stillQueued(entry.sessionId, q)) return;
                                   Navigator.of(context).pop();
                                   ctrl.selectSession(entry.sessionId);
                                   widget.onNavigateToChat?.call();

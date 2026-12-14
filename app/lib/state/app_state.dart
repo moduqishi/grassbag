@@ -1263,6 +1263,7 @@ class GrassBagAppState {
     this.mcpServers = const [],
     this.containerToolkits = kDefaultContainerToolkits,
     this.queuedMessages = const [],
+    this.backgroundQueueRevision = 0,
     this.lastRemovedQueuedMessage,
     this.engineLogs = const [],
     this.accountSnapshot,
@@ -1481,6 +1482,7 @@ class GrassBagAppState {
   ChatQueueScope get queueScope => chatScope;
 
   final List<QueuedMessageItem> queuedMessages;
+  final int backgroundQueueRevision;
   final QueuedMessageItem? lastRemovedQueuedMessage;
   final List<String> engineLogs;
   final Map<String, dynamic>? accountSnapshot;
@@ -2280,6 +2282,7 @@ class GrassBagAppState {
     List<McpServerItem>? mcpServers,
     List<ContainerToolkitItem>? containerToolkits,
     List<QueuedMessageItem>? queuedMessages,
+    int? backgroundQueueRevision,
     QueuedMessageItem? lastRemovedQueuedMessage,
     bool clearLastRemovedQueuedMessage = false,
     List<String>? engineLogs,
@@ -2542,6 +2545,7 @@ class GrassBagAppState {
       mcpServers: mcpServers ?? this.mcpServers,
       containerToolkits: containerToolkits ?? this.containerToolkits,
       queuedMessages: queuedMessages ?? this.queuedMessages,
+      backgroundQueueRevision: backgroundQueueRevision ?? this.backgroundQueueRevision,
       lastRemovedQueuedMessage: clearLastRemovedQueuedMessage || queueScopeChanged
           ? null
           : (lastRemovedQueuedMessage ?? this.lastRemovedQueuedMessage),
@@ -9205,15 +9209,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _saveCurrentHostContext();
   }
 
-  String _attachmentsScopeKey(String hostId, String? sessionId, {String? originOverride}) {
+  String _attachmentsHostPrefix(String hostId, {String? originOverride}) {
     final origin = (originOverride ?? _hostOriginKey(hostId)).trim().toLowerCase();
-    final scope = (sessionId == null || sessionId.isEmpty) ? '__new__' : sessionId;
-    return '$hostId::$origin::$scope';
+    return '$hostId::$origin::';
   }
+
+  String _attachmentsScopeKey(String hostId, String? sessionId, {String? originOverride}) =>
+      _attachmentsHostPrefix(hostId, originOverride: originOverride) + _draftScopeKey(sessionId);
 
   void _purgeHostAttachmentCaches(String hostId, {String? onlyOrigin}) {
     final prefix = (onlyOrigin != null && onlyOrigin.isNotEmpty)
-        ? '$hostId::${onlyOrigin.trim().toLowerCase()}::'
+        ? _attachmentsHostPrefix(hostId, originOverride: onlyOrigin)
         : '$hostId::';
     _sessionAttachmentsMemory.removeWhere((k, _) => k.startsWith(prefix));
     _sessionQueuedMemory.removeWhere((k, _) => k.startsWith(prefix));
@@ -17867,13 +17873,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return enriched;
   }
 
+  /// Revalidate the exact row the user saw before leaving a conversation
+  /// or mutating its inbox. Matching just an item ID is unsafe on reconnect.
+  bool isCurrentQueuedInboxRow(ChatQueueScope scope, String sid, QueuedMessageItem item) {
+    if (state.queueScope != scope || sid.isEmpty) return false;
+    final items = scope.session == sid
+        ? state.queuedMessages
+        : _restoreQueuedMessagesForScope(scope.host, sid);
+    return items.any((current) => identical(item, current));
+  }
+
   /// Active + background sessions on the current host that currently hold queued/steer messages.
   List<({String sessionId, String sessionTitle, bool isActive, List<QueuedMessageItem> items})>
       queuedSessionsForActiveHost() {
     final out =
         <({String sessionId, String sessionTitle, bool isActive, List<QueuedMessageItem> items})>[];
     final activeSid = state.activeSessionId;
-    final hostPrefix = '${state.activeHostId}::';
+    // Cache keys include the exact origin. Strip the prefix used by the
+    // writer, not just the host ID. Neither an IPv6 address nor an opaque
+    // session ID may be split on '::' or sent back as part of another ID.
+    final hostPrefix = _attachmentsHostPrefix(state.activeHostId);
     String resolveTitle(String sid) {
       final matched = state.sessions.where((s) => s.id == sid).firstOrNull;
       if (matched != null && matched.title.trim().isNotEmpty) return matched.title.trim();
@@ -17892,7 +17911,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     for (final entry in _sessionQueuedMemory.entries) {
       if (!entry.key.startsWith(hostPrefix) || entry.value.isEmpty) continue;
       final sid = entry.key.substring(hostPrefix.length);
-      if (sid.isEmpty || sid == 'new' || sid == activeSid) continue;
+      if (sid.isEmpty || sid == _draftScopeKey(null) || sid == activeSid || isEphemeralSessionId(sid)) continue;
       out.add((
         sessionId: sid,
         sessionTitle: resolveTitle(sid),
@@ -18128,7 +18147,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final cacheKey = _attachmentsScopeKey(key.host, key.session);
     final cached = _sessionQueuedMemory[cacheKey];
-    if (cached != null) _sessionQueuedMemory[cacheKey] = clean(cached);
+    if (cached != null) _updateBackgroundInbox(cacheKey, clean(cached));
     if (state.activeHostId != key.host || state.activeSessionId != key.session) return;
     if (_pendingStreamQueue != null) _pendingStreamQueue = clean(_pendingStreamQueue!);
     final visible = clean(state.queuedMessages);
@@ -26467,12 +26486,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void _applyBackgroundInbox(String sid, List<QueuedMessageItem> items) {
     final key = _attachmentsScopeKey(state.activeHostId, sid);
     final prev = _sessionQueuedMemory[key] ?? const <QueuedMessageItem>[];
-    final next = _reconcileAuthoritativeQueue(sid, items, current: prev);
+    _updateBackgroundInbox(key, _reconcileAuthoritativeQueue(sid, items, current: prev));
+  }
+
+  void _updateBackgroundInbox(String key, List<QueuedMessageItem> next) {
+    final previous = _sessionQueuedMemory[key] ?? const <QueuedMessageItem>[];
+    if (listEquals(previous, next)) return;
     if (next.isEmpty) {
       _sessionQueuedMemory.remove(key);
     } else {
       _sessionQueuedMemory[key] = next;
     }
+    state = state.copyWith(backgroundQueueRevision: state.backgroundQueueRevision + 1);
   }
 
   void _handleLiveStreamFrame(GbridgeClient client, StreamFrame frame) {

@@ -1172,6 +1172,7 @@ class ChatComposerDock extends ConsumerStatefulWidget {
     this.onOpenModelSettings,
     this.onOpenHostSettings,
     this.onMessageSent,
+    this.immersiveBackdrop = false,
     this.plusOpenNotifier,
     this.onPlusOpenChanged,
     this.showScrollToBottom = false,
@@ -1192,6 +1193,7 @@ class ChatComposerDock extends ConsumerStatefulWidget {
   final VoidCallback? onOpenModelSettings;
   final VoidCallback? onOpenHostSettings;
   final VoidCallback? onMessageSent;
+  final bool immersiveBackdrop;
   final ValueNotifier<bool>? plusOpenNotifier;
   final ValueChanged<bool>? onPlusOpenChanged;
   final bool showScrollToBottom;
@@ -8078,7 +8080,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     tier: state.glassTier,
                                     borderRadius: 28,
                                     elevated: true,
-                                    // Android uses the adaptive Regular material over chat text.
+                                    // Keep live glass behind the editor's own ink.
+                                    androidForegroundLegibility: widget.immersiveBackdrop,
                                     useCardQuality: false,
                                     interactiveGlow: false,
                                     padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),

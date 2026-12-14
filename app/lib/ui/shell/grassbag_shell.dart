@@ -25,6 +25,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../chat/chat_empty_state.dart';
+import '../chat/chat_message_viewport.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
@@ -2952,6 +2953,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final leftSafePad = viewPad.left;
     final rightSafePad = viewPad.right;
     final baseComposerBottom = botPad > 0 ? botPad + 8.0 : 14.0;
+    final immersiveChrome = !shellSlice.isEmptyChat &&
+        _usesAndroidImmersiveChat(context, shellSlice.glassTier);
 
     // On tablet & macOS with left sidebar expanded: hide center title pill ONLY on empty New Chat;
     // on active conversations, show the clean floating conversation title pill so desktop
@@ -3213,16 +3216,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     top: 0,
                     left: 0,
                     right: 0,
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _topBannerStackHeight,
-                      builder: (_, bannerH, __) => GrassBagScrollEdgeMist(
-                        tier: shellSlice.glassTier,
-                        topPad: topPad,
-                        extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
-                        scrollProgress: 0.0,
-                        scrollProgressListenable: _topScrollEdgeProgress,
-                      ),
-                    ),
+                    // Android phone: fade chat into its original canvas under
+                    // transparent OS glyphs. The tablet split stage is not at
+                    // the canvas origin; keep its existing edge treatment.
+                    child: immersiveChrome && !isTab && topPad > 0.0
+                        ? GrassBagCanvasStatusDissolve(statusInset: topPad)
+                        : ValueListenableBuilder<double>(
+                            valueListenable: _topBannerStackHeight,
+                            builder: (_, bannerH, __) => GrassBagScrollEdgeMist(
+                              tier: shellSlice.glassTier,
+                              topPad: topPad,
+                              extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
+                              scrollProgress: 0.0,
+                              scrollProgressListenable: _topScrollEdgeProgress,
+                              protectStatusBar: immersiveChrome,
+                            ),
+                          ),
                   ),
                   // Smooth bottom progressive edge feather behind the composer coupled to
                   // scroll depth, live composer height, AND soft keyboard insets!
@@ -3235,6 +3244,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       baseComposerBottom: baseComposerBottom,
                       composerHeightNotifier: _composerHeightNotifier,
                       scrollProgressListenable: _bottomScrollEdgeProgress,
+                      protectSystemEdgeOnly: immersiveChrome,
                     ),
                   ),
                   // Transparent outside-tap barrier positioned BELOW floating top chrome & Phone-Control
@@ -4583,6 +4593,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     topBannerHeightNotifier: _topBannerStackHeight,
                     child: ChatComposerDock(
                       controller: _composerCtrl,
+                      immersiveBackdrop: immersiveChrome,
                       focusNode: _composerFocus,
                       onOpenTerminal: _openTerminal,
                       onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
@@ -5735,6 +5746,7 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
 class _ImeMotionData {
   _ImeMotionData({
     required this.insetNotifier,
+    required this.physicalInsetNotifier,
     required this.openProgressNotifier,
     required this.knownKeyboardHeightNotifier,
   });
@@ -5742,6 +5754,10 @@ class _ImeMotionData {
   /// Smooth logical-pixel keyboard inset: locks 1:1 to continuous OS animations and
   /// glides via critically-damped iOS 26 spring whenever Android OEM IMEs jump or resize!
   final ValueListenable<double> insetNotifier;
+
+  /// Region physically covered by the OS. A snap-close can expose pixels
+  /// immediately even while the composer is still animating to its rest spot.
+  final ValueListenable<double> physicalInsetNotifier;
 
   /// Independent 0.0 (closed) → 1.0 (open) critically-damped choreography spring driving
   /// the Empty Stage monotonic hero glide & staggered 4-card cascade with zero twitching.
@@ -5797,6 +5813,7 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
   late final AnimationController _insetCtrl;
   late final AnimationController _openCtrl;
   final ValueNotifier<double> _insetNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> _physicalInsetNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<double> _openProgressNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<double> _knownKbHeightNotifier = ValueNotifier<double>(300.0);
   late final _ImeMotionData _data;
@@ -5829,6 +5846,7 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
       });
     _data = _ImeMotionData(
       insetNotifier: _insetNotifier,
+      physicalInsetNotifier: _physicalInsetNotifier,
       openProgressNotifier: _openProgressNotifier,
       knownKeyboardHeightNotifier: _knownKbHeightNotifier,
     );
@@ -5840,12 +5858,14 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     _insetCtrl.dispose();
     _openCtrl.dispose();
     _insetNotifier.dispose();
+    _physicalInsetNotifier.dispose();
     _openProgressNotifier.dispose();
     _knownKbHeightNotifier.dispose();
     super.dispose();
   }
 
   void _syncRawInset(double rawKb) {
+    _physicalInsetNotifier.value = rawKb;
     if (!_initialized) {
       _initialized = true;
       _lastRawKb = rawKb;
@@ -6053,9 +6073,11 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     required this.baseComposerBottom,
     required this.composerHeightNotifier,
     this.scrollProgressListenable,
+    this.protectSystemEdgeOnly = false,
   });
 
   final GrassBagGlassTier tier;
+  final bool protectSystemEdgeOnly;
   final double baseComposerBottom;
   final ValueNotifier<double> composerHeightNotifier;
   final ValueListenable<double>? scrollProgressListenable;
@@ -6091,13 +6113,58 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
-    if (effectiveTier == GrassBagGlassTier.liquid && !kIsWeb) {
-      // Never paint an opaque 76% solid curtain behind the floating Liquid Glass composer —
-      // flattening the backdrop before the refraction shader runs erases 100% of lens refraction
-      // and chromatic dispersion! `frost` + `bodyShade` inside `composer-pill` already ensure AA text clarity.
-      return const SizedBox.shrink();
-    }
     final ime = _ImeMotionScope.of(context);
+    if (effectiveTier == GrassBagGlassTier.liquid && !kIsWeb) {
+      // Keep the composer on live content, not on a full-width scrim.
+      // Only the OS gesture bar (or actual IME edge) needs protection.
+      if (!protectSystemEdgeOnly) return const SizedBox.shrink();
+      Widget edge(double kbInset, double progress) {
+        if (progress <= 0.001) return const SizedBox.shrink();
+        final open = kbInset > 0.5;
+        final tint = open ? Color.lerp(t.bgSolid, t.bgBottom, 0.26)! : t.bgBottom;
+        return Transform.translate(
+          offset: Offset(0, -kbInset),
+          child: IgnorePointer(
+            child: SizedBox(
+              height: open ? 17 : (baseComposerBottom + 5.0).clamp(18.0, 46.0),
+              width: double.infinity,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [
+                      tint.withValues(alpha: (open ? 0.76 : 0.94) * progress),
+                      tint.withValues(alpha: 0.63 * progress),
+                      tint.withValues(alpha: 0.15 * progress),
+                      tint.withValues(alpha: 0.0),
+                    ],
+                    stops: const [0.0, 0.38, 0.71, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      Widget atInset(double inset) {
+        final scroll = scrollProgressListenable;
+        return scroll == null
+            ? edge(inset, 0)
+            : ValueListenableBuilder<double>(
+                valueListenable: scroll,
+                builder: (_, p, __) => edge(inset, p),
+              );
+      }
+
+      return ime == null
+          ? atInset(MediaQuery.viewInsetsOf(context).bottom)
+          : ValueListenableBuilder<double>(
+              valueListenable: ime.physicalInsetNotifier,
+              builder: (_, inset, __) => atInset(inset),
+            );
+    }
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
 
     Widget buildScrimBox(double restingH, double lift) {
@@ -6217,6 +6284,11 @@ class _KeyboardScrollTailState extends State<_KeyboardScrollTail> {
     );
   }
 }
+
+bool _usesAndroidImmersiveChat(BuildContext context, GrassBagGlassTier tier) =>
+    !kIsWeb &&
+    defaultTargetPlatform == TargetPlatform.android &&
+    resolveEffectiveGlassTier(context, tier) == GrassBagGlassTier.liquid;
 
 /// Isolated Chat Canvas Area watching ONLY `turns.length` (NEVER `s.turns`!).
 /// Inside `ListView.builder`, each slot is a `_TurnListItem` watching ONLY `s.turns[index]`:
@@ -6431,18 +6503,23 @@ class _ChatCanvasArea extends ConsumerWidget {
         final listTopPad = baseListTopPad + (bannerH > 0.5 ? bannerH + 12.0 : 0.0);
         onEffectiveTopPadChanged(listTopPad);
         final ime = _ImeMotionScope.of(context);
-        // Keep the full-size sliver viewport and its anchored scroll position.
-        // The scrim is decorative: it cannot prevent double text or hidden taps.
-        return ClipRect(
+        final immersive = showActiveList &&
+            slice.turnsCount > 0 &&
+            _usesAndroidImmersiveChat(context, slice.glassTier);
+        // Only paint extends beneath chrome. The still-full-size sliver,
+        // anchored scroll position, protected hits and semantics do not move.
+        return ChatMessageViewport(
           key: const ValueKey('chat-reading-window'),
-          clipper: _ChatReadingWindow(
+          bounds: ChatViewportBounds(
             // Header starts 72 px above baseListTopPad and the banner stack
-            // begins 52 px after it. Retain breathing space for the pill.
-            top: baseListTopPad - 20.0 + math.max(0.0, bannerH - 4.0),
-            baseBottom: baseComposerBottom,
-            dock: composerHeightNotifier,
-            ime: ime?.insetNotifier,
+            // begins 52 px after it. Retain the same protected reading area.
+            readingTop: baseListTopPad - 20.0 + math.max(0.0, bannerH - 4.0),
+            restingComposerBottom: baseComposerBottom,
+            composerHeight: composerHeightNotifier,
+            keyboardInset: ime?.insetNotifier,
+            physicalKeyboardInset: immersive ? ime?.physicalInsetNotifier : null,
             fallbackInset: ime == null ? MediaQuery.viewInsetsOf(context).bottom : 0,
+            immersive: immersive,
           ),
           child: Stack(
       fit: StackFit.expand,
@@ -6877,44 +6954,6 @@ class _ChatCanvasArea extends ConsumerWidget {
       },
     );
   }
-}
-
-/// A hard-edge rectangular clip has no saveLayer, texture read or second blur.
-/// Reclip at paint time on exactly the same signals as the dock and scroll tail,
-/// without rebuilding chat turns, measuring the viewport or moving the reader.
-class _ChatReadingWindow extends CustomClipper<Rect> {
-  _ChatReadingWindow({
-    required this.top,
-    required this.baseBottom,
-    required this.dock,
-    required this.ime,
-    required this.fallbackInset,
-  }) : super(reclip: Listenable.merge([dock, ime]));
-
-  final double top;
-  final double baseBottom;
-  final ValueListenable<double> dock;
-  final ValueListenable<double>? ime;
-  final double fallbackInset;
-
-  @override
-  Rect getClip(Size size) {
-    final y = top.clamp(0.0, size.height);
-    final bottom = math.max(baseBottom, (ime?.value ?? fallbackInset) + 8.0);
-    final maxY = (size.height - bottom - dock.value).clamp(y, size.height);
-    return Rect.fromLTRB(0, y, size.width, maxY);
-  }
-
-  @override
-  Rect getApproximateClipRect(Size size) => getClip(size);
-
-  @override
-  bool shouldReclip(_ChatReadingWindow oldClipper) =>
-      oldClipper.top != top ||
-      oldClipper.baseBottom != baseBottom ||
-      oldClipper.dock != dock ||
-      oldClipper.ime != ime ||
-      oldClipper.fallbackInset != fallbackInset;
 }
 
 /// Per-index turn slot selecting ONLY `s.turns[index]`:

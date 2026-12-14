@@ -1958,6 +1958,7 @@ class GrassBagGlass extends StatelessWidget {
     this.alignment,
     this.tintColor,
     this.androidInkRevealGate,
+    this.androidForegroundLegibility = false,
     this.clipBehavior = Clip.none,
   });
 
@@ -1983,6 +1984,10 @@ class GrassBagGlass extends StatelessWidget {
   /// Optional ink gate for a dense transient Android plate. The lens still
   /// uses its full progress; the foreground cannot get ahead of the backdrop.
   final Curve? androidInkRevealGate;
+
+  /// Separate a control's own text from live messages moving under it.
+  /// This changes only Regular body density, not the sampler or bevel.
+  final bool androidForegroundLegibility;
 
   final Clip clipBehavior;
 
@@ -2186,6 +2191,11 @@ class GrassBagGlass extends StatelessWidget {
               opticalStrength: opticalStrength,
               reduceDispersion: reduceDispersion,
             );
+      if (androidForegroundLegibility && kyantStyle.regularSamples > 0) {
+        kyantStyle = kyantStyle.copyWith(
+          surfaceColor: kyantStyle.surfaceColor.withValues(alpha: 0.85),
+        );
+      }
       if (height != null && height! <= 52.0 && kyantStyle.refractionHeight > height! * 0.42) {
         kyantStyle = kyantStyle.copyWith(
           refractionHeight: math.min(kyantStyle.refractionHeight, height! * 0.40),
@@ -6635,6 +6645,7 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
     this.scrollProgressListenable,
     this.bottomEdge = false,
     this.hard = false,
+    this.protectStatusBar = false,
   });
 
   final GrassBagGlassTier tier;
@@ -6652,6 +6663,10 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
 
   /// Uses Apple HIG `.scrollEdgeEffectStyle(.hard)` sharper legibility fade for dense lists.
   final bool hard;
+
+  /// Keep OS symbols readable where the chat itself reaches the status bar.
+  /// The lower part still fades to the actual scrolled glass backdrop.
+  final bool protectStatusBar;
 
   Widget _buildMist(BuildContext context, double progress) {
     final t = GrassBagTokens.of(context);
@@ -6681,7 +6696,9 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
             : (t.isDark
                 ? const [0.36, 0.18, 0.05, 0.0, 0.0]
                 : const [0.30, 0.14, 0.04, 0.0, 0.0]);
-    final scrolledAlphas = isSolid
+    final scrolledAlphas = protectStatusBar && isLiquid && hasStatusBar
+        ? const [0.96, 0.91, 0.37, 0.035, 0.0]
+        : isSolid
         ? (t.isDark
             ? const [0.96, 0.88, 0.62, 0.22, 0.0]
             : const [0.97, 0.90, 0.64, 0.24, 0.0])

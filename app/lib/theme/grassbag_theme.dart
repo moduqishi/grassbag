@@ -939,17 +939,88 @@ class GrassBagCanvasBackground extends StatelessWidget {
       child: CustomPaint(
         isComplex: true,
         willChange: false,
-        painter: _AtmosphericSilkPainter(
-          isDark: t.isDark,
-          bgTop: t.bgTop,
-          bgSolid: t.bgSolid,
-          bgBottom: t.bgBottom,
-          glowTopRight: t.glowTopRight,
-          glowBottomLeft: t.glowBottomLeft,
+        painter: _AtmosphericSilkPainter.fromTokens(t),
+      ),
+    );
+  }
+}
+
+/// Keeps the transparent Android status area on the same atmospheric canvas
+/// as the conversation. Only the scrolling ink dissolves, without painting a
+/// flat color over the page or asking the glass to sample a new backdrop pass.
+/// Used at the origin of the full-width chat canvas, below its floating header.
+class GrassBagCanvasStatusDissolve extends StatelessWidget {
+  const GrassBagCanvasStatusDissolve({super.key, required this.statusInset});
+
+  final double statusInset;
+
+  @override
+  Widget build(BuildContext context) {
+    if (statusInset <= 0.0) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.fromHeight(statusInset + 52.0),
+          isComplex: true,
+          painter: _AtmosphericStatusDissolvePainter(
+            background: _AtmosphericSilkPainter.fromTokens(GrassBagTokens.of(context)),
+            pageSize: MediaQuery.sizeOf(context),
+            statusInset: statusInset,
+          ),
         ),
       ),
     );
   }
+}
+
+class _AtmosphericStatusDissolvePainter extends CustomPainter {
+  const _AtmosphericStatusDissolvePainter({
+    required this.background,
+    required this.pageSize,
+    required this.statusInset,
+  });
+
+  final _AtmosphericSilkPainter background;
+  final Size pageSize;
+  final double statusInset;
+
+  static const _stops = [0.0, 0.10, 0.23, 0.38, 0.53, 0.68, 0.82, 0.93, 1.0];
+  static final _mask = [
+    for (final x in _stops)
+      Colors.white.withValues(alpha: 1.0 - x * x * (3.0 - 2.0 * x)),
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || pageSize.isEmpty) return;
+    final bounds = Offset.zero & size;
+    // Cache only this small strip. No scroll listener, screenshot, sampler,
+    // or whole-conversation saveLayer is involved. Painting with the *page*
+    // dimensions preserves the exact positions of the ambient color pools.
+    canvas.save();
+    canvas.clipRect(bounds);
+    canvas.saveLayer(bounds, Paint());
+    background.paint(canvas, pageSize);
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: _mask,
+          stops: _stops,
+        ).createShader(Rect.fromLTRB(0, statusInset * 0.62, size.width, size.height)),
+    );
+    canvas.restore();
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _AtmosphericStatusDissolvePainter old) =>
+      old.pageSize != pageSize ||
+      old.statusInset != statusInset ||
+      background.shouldRepaint(old.background);
 }
 
 class _AtmosphericSilkPainter extends CustomPainter {
@@ -961,6 +1032,16 @@ class _AtmosphericSilkPainter extends CustomPainter {
     required this.glowTopRight,
     required this.glowBottomLeft,
   });
+
+  factory _AtmosphericSilkPainter.fromTokens(GrassBagTokens t) =>
+      _AtmosphericSilkPainter(
+        isDark: t.isDark,
+        bgTop: t.bgTop,
+        bgSolid: t.bgSolid,
+        bgBottom: t.bgBottom,
+        glowTopRight: t.glowTopRight,
+        glowBottomLeft: t.glowBottomLeft,
+      );
 
   final bool isDark;
   final Color bgTop;

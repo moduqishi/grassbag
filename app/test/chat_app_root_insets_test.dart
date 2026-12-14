@@ -7,6 +7,7 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/main.dart' show GrassBagApp;
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/chat/chat_message_viewport.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // Supply a real Load Older action without a remote account.
@@ -128,6 +129,7 @@ void main() {
     'android-temp',
     'ios',
     'ios-temp',
+    'ios-glass',
     'android-short',
     'android-snap',
     'android-split',
@@ -242,6 +244,24 @@ void main() {
           expect(current().extentAfter, greaterThan(350));
         }
         final initial = current();
+        final veil = find.byType(GrassBagCanvasStatusDissolve);
+        final usesStatusDissolve = !ios && scenario.endsWith('glass');
+        expect(veil, usesStatusDissolve ? findsOneWidget : findsNothing);
+        if (usesStatusDissolve) {
+          expect(tester.getRect(veil).top, 0);
+          expect(tester.getSize(veil), const Size(w, 36 + 52));
+        }
+        final viewport = tester.renderObject<RenderClipRect>(
+          find.byKey(const ValueKey('chat-reading-window')),
+        );
+        ChatViewportBounds bounds() => viewport.clipper! as ChatViewportBounds;
+        final fullBleed = !ios && scenario.endsWith('glass');
+        expect(bounds().immersive, fullBleed);
+        if (fullBleed) {
+          expect(bounds().paintBounds(viewport.size), Offset.zero & viewport.size);
+          expect(bounds().getClip(viewport.size).top, greaterThan(0));
+          expect(bounds().getClip(viewport.size).bottom, lessThan(viewport.size.height));
+        }
         final startPx = initial.pixels;
         double gap() => tester.getRect(pill).top - tester.getRect(last.last).bottom;
         final tracksExactly = !short && !reading && !typing && !live && !justFinished;
@@ -266,6 +286,17 @@ void main() {
           final position = current();
           expect(position, same(initial), reason: 'IME tick $kb must not recreate ScrollPosition');
           expect(tester.getRect(pill).bottom, lessThanOrEqualTo(h - kb + .5));
+          final paint = bounds().paintBounds(viewport.size);
+          final readingClip = bounds().getClip(viewport.size);
+          if (fullBleed) {
+            final inset = bounds().physicalKeyboardInset?.value ?? bounds().fallbackInset;
+            expect(inset, closeTo(residual, .01));
+            expect(paint.top, 0);
+            expect(paint.bottom, closeTo(viewport.size.height - inset, .01));
+            expect(paint.bottom, greaterThan(readingClip.bottom));
+          } else {
+            expect(paint, readingClip);
+          }
           if (reading) {
             expect(position.pixels, closeTo(startPx, 1), reason: 'Reading history during $kb');
             return;

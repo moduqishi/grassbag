@@ -757,9 +757,13 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         return Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light';
       },
       onExitRequested: () {
-        if (!widget.embedded && mounted &&
-            (!widget.homeShortcut || ModalRoute.isCurrentOf(context) == true)) {
-          Navigator.of(context).maybePop();
+        // An outgoing runner stays mounted through its reverse transition.
+        // Script.exit() may close only the route it owns, never the chat or
+        // another page that became current while a script callback was pending.
+        if (!widget.embedded &&
+            mounted &&
+            ModalRoute.isCurrentOf(context) == true) {
+          unawaited(Navigator.of(context).maybePop());
         }
       },
     );

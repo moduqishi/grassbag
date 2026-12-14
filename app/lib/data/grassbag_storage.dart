@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/native_bridge.dart';
 
+enum MiniAppStateWrite { saved, failed, retired, conflict }
+
 Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
 
 String _encodeJsonTopLevel(Object? value) => jsonEncode(value);
@@ -600,54 +602,103 @@ class GrassBagStorage {
     if (!ok) throw StateError('项目保存失败，请检查可用空间');
   }
 
+  // All declarative apps share one preferences key. Serialize the complete
+  // read-modify-write sequence, not just each native setString call. Legacy
+  // SharedPreferences updates its process cache even on false or exception.
+  Future<void>? _formTail;
+  ({SharedPreferences owner, String? previous})? _rejectedForms;
+
+  String? _confirmedForms(SharedPreferences prefs) {
+    final rejected = _rejectedForms;
+    return rejected != null && identical(rejected.owner, prefs)
+        ? rejected.previous
+        : prefs.getString(_kMiniAppStatesKey);
+  }
+
   Future<Map<String, dynamic>?> loadMiniAppState(String appId) async {
     if (appId.trim().isEmpty) return null;
-    final p = await _prefs();
-    final raw = p?.getString(_kMiniAppStatesKey);
-    if (raw == null || raw.isEmpty) return null;
+    final prefs = await _prefs();
+    if (prefs == null) return null;
+    while (_formTail != null) {
+      await _formTail;
+    }
     try {
+      final raw = _confirmedForms(prefs);
+      if (raw == null || raw.isEmpty) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map && decoded[appId] is Map) {
         return Map<String, dynamic>.from(decoded[appId] as Map);
       }
-      return null;
+    } catch (_) {}
+    return null;
+  }
+
+  /// Writes exactly one project snapshot. A null value means an explicit
+  /// clear, not a fallback for invalid input. Recheck ownership after waiting
+  /// for any older writers, before touching the shared key.
+  Future<MiniAppStateWrite> commitMiniAppState(
+    String appId,
+    Map<String, dynamic>? snapshot, {
+    bool Function()? stillCurrent,
+    String? Function()? expectedJson,
+  }) {
+    if (appId.trim().isEmpty) return Future.value(MiniAppStateWrite.failed);
+    final epoch = _resetEpoch;
+    final previousWrite = _formTail;
+    final String? frozen;
+    try {
+      frozen = snapshot == null ? null : jsonEncode(snapshot);
     } catch (_) {
-      return null;
+      return Future.value(MiniAppStateWrite.failed);
     }
+
+    Future<MiniAppStateWrite> write() async {
+      if (previousWrite != null) await previousWrite;
+      final prefs = await _prefs();
+      if (prefs == null) return MiniAppStateWrite.failed;
+      final String? before;
+      final String encoded;
+      try {
+        if (epoch != _resetEpoch || stillCurrent?.call() == false) return MiniAppStateWrite.retired;
+        before = _confirmedForms(prefs);
+        final all = before == null || before.isEmpty
+            ? <String, dynamic>{} : jsonDecode(before) as Map<String, dynamic>;
+        final expected = expectedJson?.call();
+        if (expected != null && jsonEncode(all[appId]) != expected) return MiniAppStateWrite.conflict;
+        if (frozen == null) {
+          if (!all.containsKey(appId)) return MiniAppStateWrite.saved;
+          all.remove(appId);
+        } else {
+          all[appId] = jsonDecode(frozen);
+        }
+        encoded = jsonEncode(all);
+      } catch (_) {
+        return MiniAppStateWrite.failed;
+      }
+      var saved = false;
+      try {
+        saved = await prefs.setString(_kMiniAppStatesKey, encoded);
+      } catch (_) {}
+      if (epoch != _resetEpoch) return MiniAppStateWrite.retired;
+      _rejectedForms = saved ? null : (owner: prefs, previous: before);
+      return saved ? MiniAppStateWrite.saved : MiniAppStateWrite.failed;
+    }
+
+    final result = write();
+    late final Future<void> tail;
+    tail = result.then((_) {
+      if (identical(_formTail, tail)) _formTail = null;
+    });
+    _formTail = tail;
+    return result;
   }
 
   Future<void> saveMiniAppState(String appId, Map<String, dynamic> state) async {
-    if (appId.trim().isEmpty) return;
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      final existing = <String, dynamic>{};
-      final raw = p.getString(_kMiniAppStatesKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          existing.addAll(Map<String, dynamic>.from(decoded));
-        }
-      }
-      existing[appId] = state;
-      await p.setString(_kMiniAppStatesKey, jsonEncode(existing));
-    } catch (_) {}
+    await commitMiniAppState(appId, state);
   }
 
   Future<void> clearMiniAppState(String appId) async {
-    if (appId.trim().isEmpty) return;
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      final raw = p.getString(_kMiniAppStatesKey);
-      if (raw == null || raw.isEmpty) return;
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
-      final existing = Map<String, dynamic>.from(decoded);
-      if (existing.remove(appId) != null) {
-        await p.setString(_kMiniAppStatesKey, jsonEncode(existing));
-      }
-    } catch (_) {}
+    await commitMiniAppState(appId, null);
   }
 
   Future<Map<String, String>> loadMiniAppPermissions(String appId) async {
@@ -811,6 +862,8 @@ class GrassBagStorage {
     _resetEpoch++;
     _contextsTail = null;
     _rejectedContexts = null;
+    _formTail = null;
+    _rejectedForms = null;
     _kvTail = null;
     _rejectedKv = null;
     _outboxTail = null;

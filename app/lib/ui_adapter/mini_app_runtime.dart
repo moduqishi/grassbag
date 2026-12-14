@@ -57,6 +57,8 @@ class GbMiniAppController extends ChangeNotifier {
     required GbMiniAppPackage package,
     bool persistState = true,
     this.ownsStorage,
+    this.onSaveFailure,
+    this.autoPersist = true,
   })  : _persistState = persistState,
         _package = package,
         _state = _cloneState(package.initialState),
@@ -64,7 +66,15 @@ class GbMiniAppController extends ChangeNotifier {
 
   final bool _persistState;
   final bool Function()? ownsStorage;
-  bool get persistState => _persistState && ownsStorage?.call() != false;
+  final void Function(MiniAppStateWrite)? onSaveFailure;
+  // Headless actions own their final commit and must never also flush on disposal.
+  final bool autoPersist;
+  String? _storedJson;
+  int _editRevision = 0;
+  // A removed or replaced revision must not reacquire storage, even if its
+  // route was requested before deletion but only built afterwards.
+  bool get persistState => _persistState && ownsStorage?.call() != false &&
+      identical(GbMiniAppRegistry.instance.findById(_package.id), _package);
   GbMiniAppPackage _package;
   Map<String, dynamic> _state;
   List<String> _pageStack;
@@ -92,8 +102,10 @@ class GbMiniAppController extends ChangeNotifier {
       _hydrated = true;
       return;
     }
-    final saved = await GrassBagStorage.instance.loadMiniAppState(_package.id);
-    if (_disposed || !persistState) return;
+    final owner = _package;
+    final saved = await GrassBagStorage.instance.loadMiniAppState(owner.id);
+    if (_disposed || !identical(owner, _package) || !persistState) return;
+    _storedJson = jsonEncode(saved);
     if (saved != null && saved.isNotEmpty) {
       final merged = _cloneState(_package.initialState);
       for (final entry in saved.entries) {
@@ -108,6 +120,13 @@ class GbMiniAppController extends ChangeNotifier {
   /// Hot-reloads the controller with an updated package schema (used by the Live Studio Editor!).
   void updatePackage(GbMiniAppPackage next, {bool resetStateIfMissing = false}) {
     final sameId = next.id == _package.id;
+    if (!identical(next, _package) || resetStateIfMissing) {
+      _editRevision++;
+      _persistTimer?.cancel();
+      _persistTimer = null;
+      _storedJson = null;
+      _hydrated = false;
+    }
     _package = next;
     if (!sameId || resetStateIfMissing) {
       _state = _cloneState(next.initialState);
@@ -128,12 +147,33 @@ class GbMiniAppController extends ChangeNotifier {
   }
 
   void _schedulePersist() {
-    if (!persistState || _disposed) return;
+    _editRevision++;
+    if (!autoPersist || !persistState || !_hydrated || _disposed) return;
     _persistTimer?.cancel();
     _persistTimer = Timer(const Duration(milliseconds: 180), () {
-      if (_disposed || !persistState) return;
-      unawaited(GrassBagStorage.instance.saveMiniAppState(_package.id, _cloneState(_state)));
+      unawaited(_saveForm());
     });
+  }
+
+  Future<MiniAppStateWrite> _saveForm({bool clear = false}) async {
+    _persistTimer?.cancel();
+    _persistTimer = null;
+    if (_disposed || !persistState) return MiniAppStateWrite.retired;
+    final owner = _package;
+    final snapshot = clear ? null : _cloneState(_state);
+    bool current() => identical(_package, owner) && persistState;
+    final result = await GrassBagStorage.instance.commitMiniAppState(
+      owner.id, snapshot,
+      stillCurrent: current,
+      expectedJson: () => _storedJson,
+    );
+    if (!current()) return MiniAppStateWrite.retired;
+    if (result == MiniAppStateWrite.saved) {
+      _storedJson = jsonEncode(snapshot);
+    } else if (result != MiniAppStateWrite.retired) {
+      onSaveFailure?.call(result);
+    }
+    return result;
   }
 
   void setStateValue(String key, Object? value) {
@@ -259,16 +299,18 @@ class GbMiniAppController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> resetState() async {
+  Future<bool> resetState() async {
+    if (persistState && !_hydrated) return false;
+    final revision = ++_editRevision;
+    _persistTimer?.cancel();
+    if (autoPersist && persistState && await _saveForm(clear: true) != MiniAppStateWrite.saved) {
+      return false;
+    }
+    if (_disposed || revision != _editRevision) return false;
     _state = _cloneState(_package.initialState);
     _pageStack = <String>[_package.initialPage];
-    if (persistState) {
-      _persistTimer?.cancel();
-      await GrassBagStorage.instance.clearMiniAppState(_package.id);
-    }
-    if (!_disposed) {
-      notifyListeners();
-    }
+    notifyListeners();
+    return true;
   }
 
   /// Executes any declarative [GbUiAction] in the context of the live Mini-App state & host.
@@ -364,8 +406,11 @@ class GbMiniAppController extends ChangeNotifier {
         return null;
 
       case 'reset_state':
-        await resetState();
-        onToast?.call('已恢复初始状态', ToastTone.info);
+        if (await resetState()) {
+          onToast?.call('已恢复初始状态', ToastTone.info);
+        } else {
+          onAborted?.call();
+        }
         return null;
 
       case 'navigate':
@@ -467,6 +512,9 @@ class GbMiniAppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    // Back with reduced motion can dispose the page before the 180 ms
+    // debounce. Enqueue synchronously so an immediate reopen waits for it.
+    if (_persistTimer?.isActive == true) unawaited(_saveForm());
     _disposed = true;
     _persistTimer?.cancel();
     super.dispose();
@@ -551,6 +599,16 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   bool _retired = false;
   bool _ownsStorage() => !_privateRun && !_retired;
 
+  void _reportSaveFailure(MiniAppStateWrite result) {
+    if (!mounted || !_ownsStorage()) return;
+    ref.read(appProvider.notifier).showToast(
+      result == MiniAppStateWrite.conflict
+          ? '小程序数据已更新，未覆盖新内容，请重新打开'
+          : '小程序修改未保存，请检查设备可用空间',
+      tone: ToastTone.warn,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -562,6 +620,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         package: widget.package,
         persistState: !widget.embedded,
         ownsStorage: _ownsStorage,
+        onSaveFailure: _reportSaveFailure,
       );
       unawaited(_ownedController!.hydrate());
     }
@@ -738,6 +797,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           package: widget.package,
           persistState: !widget.embedded,
           ownsStorage: _ownsStorage,
+          onSaveFailure: _reportSaveFailure,
         );
         unawaited(_ownedController!.hydrate());
       } else if (oldWidget.package.id != widget.package.id ||
@@ -746,6 +806,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           widget.package,
           resetStateIfMissing: oldWidget.package.id != widget.package.id,
         );
+        if (!_ownedController!.hydrated) unawaited(_ownedController!.hydrate());
       }
     }
   }
@@ -1650,6 +1711,10 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     onForceClose: () => Navigator.of(ctx).maybePop(),
                     child: Builder(
                       builder: (innerCtx) {
+                        // Don’t expose editable defaults while an earlier close is still saving.
+                        if (_ownedController != null && !_ctrl.hydrated && _ctrl.persistState) {
+                          return const Center(child: CircularProgressIndicator.adaptive(semanticsLabel: '正在读取小程序数据'));
+                        }
                         final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
                         Widget compatibility(BuildContext _) => SingleChildScrollView(
                           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,

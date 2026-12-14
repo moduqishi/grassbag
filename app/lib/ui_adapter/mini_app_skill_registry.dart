@@ -939,7 +939,9 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     required bool persistStorage,
     required Stopwatch stopwatch,
   }) async {
-    final ctrl = GbMiniAppController(package: pkg, persistState: persistStorage);
+    final ctrl = GbMiniAppController(
+      package: pkg, persistState: persistStorage, autoPersist: false,
+    );
     try {
       await ctrl.hydrate();
       final actionMap = spec?.declarativeAction;

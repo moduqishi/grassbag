@@ -73,6 +73,7 @@ class GrassBagShell extends ConsumerStatefulWidget {
 class _GrassBagShellState extends ConsumerState<GrassBagShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static const double _phoneDrawerWidth = 304.0;
+  static const double _phoneDrawerFocusThreshold = 0.06;
 
   final _composerCtrl = GrassBagComposerTextController();
   final _composerFocus = FocusNode();
@@ -104,6 +105,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   late final AnimationController _drawerCtrl;
   bool _phoneDrawerMounted = false;
   Timer? _phoneDrawerPrewarmTimer;
+  ({ChatSessionScope scope, bool waitedForDrawer})? _pendingComposerFocus;
+  bool _composerFocusFrameQueued = false;
   final ValueNotifier<double> _topBannerStackHeight = ValueNotifier<double>(0.0);
   final ValueNotifier<double> _topScrollEdgeProgress = ValueNotifier<double>(0.0);
   final ValueNotifier<double> _bottomScrollEdgeProgress = ValueNotifier<double>(0.0);
@@ -136,6 +139,44 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (_drawerOpenForBackNotifier.value != open) {
       _drawerOpenForBackNotifier.value = open;
     }
+    _queueComposerFocusFrame();
+  }
+
+  void _requestComposerFocus() {
+    _pendingComposerFocus = (
+      scope: ref.read(appProvider).chatScope,
+      waitedForDrawer: _drawerCtrl.value > _phoneDrawerFocusThreshold,
+    );
+    _queueComposerFocusFrame();
+  }
+
+  void _queueComposerFocusFrame() {
+    if (_pendingComposerFocus == null || _composerFocusFrameQueued ||
+        _drawerCtrl.value > _phoneDrawerFocusThreshold) {
+      return;
+    }
+    _composerFocusFrameQueued = true;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _composerFocusFrameQueued = false;
+      if (!mounted || _drawerCtrl.value > _phoneDrawerFocusThreshold) return;
+      final request = _pendingComposerFocus;
+      _pendingComposerFocus = null;
+      if (request == null || request.scope != ref.read(appProvider).chatScope ||
+          (request.waitedForDrawer && ModalRoute.isCurrentOf(context) != true)) {
+        return;
+      }
+      // At the spring tick that crosses the threshold, the chat FocusScope
+      // still blocks focus. Ask only after that frame has rebuilt the scope.
+      _composerFocus.requestFocus();
+    });
+    binding.ensureVisualUpdate();
+  }
+
+  void _beginPhoneDrawerDrag() {
+    // A new gesture takes over; the earlier dismissal must not bring up the IME.
+    _pendingComposerFocus = null;
+    _drawerCtrl.stop();
   }
 
   late final GrassBagController _reviewController;
@@ -687,8 +728,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (haptic) {
       GrassBagHaptics.selection();
     }
-    if (clamped > 0.5 && _composerFocus.hasFocus) {
-      _composerFocus.unfocus();
+    if (clamped > 0.5) {
+      _pendingComposerFocus = null;
+      if (_composerFocus.hasFocus) _composerFocus.unfocus();
     } else if (clamped < 0.5) {
       // Release focus from any hidden offstage TextField inside the drawer (e.g. search box)
       // so keystrokes never route into an invisible drawer input after closing.
@@ -2574,26 +2616,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     ref.listen<int>(appProvider.select((s) => s.focusComposerSignal), (prev, next) {
       if (prev != null && next != prev) {
         if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
-        void requestWhenDrawerClosed() {
-          if (!mounted) return;
-          if (_drawerCtrl.value <= 0.06) {
-            _composerFocus.requestFocus();
-          } else {
-            late VoidCallback listener;
-            listener = () {
-              if (!mounted) {
-                _drawerCtrl.removeListener(listener);
-                return;
-              }
-              if (_drawerCtrl.value <= 0.06) {
-                _drawerCtrl.removeListener(listener);
-                _composerFocus.requestFocus();
-              }
-            };
-            _drawerCtrl.addListener(listener);
-          }
-        }
-        WidgetsBinding.instance.addPostFrameCallback((_) => requestWhenDrawerClosed());
+        _requestComposerFocus();
       }
     });
 
@@ -3122,7 +3145,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           _phoneDrawerPrewarmTimer?.cancel();
                           setState(() => _phoneDrawerMounted = true);
                         }
-                        _drawerCtrl.stop();
+                        _beginPhoneDrawerDrag();
                         _drawerEdgeDragDismissed = false;
                       }
                       ..onUpdate = (d) {
@@ -4696,7 +4719,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               final cachedDrawer = _phoneDrawerMounted
                   ? RepaintBoundary(
                       child: GestureDetector(
-                        onHorizontalDragStart: (_) => _drawerCtrl.stop(),
+                        onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
                         onHorizontalDragUpdate: (d) {
                           final rawDelta = d.delta.dx / effectiveDrawerW;
                           final cur = _drawerCtrl.value;
@@ -4753,12 +4776,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           ..translateByDouble(parallaxX, 0.0, 0.0, 1.0)
                           ..scaleByDouble(stageScale, stageScale, 1.0, 1.0),
                         child: ExcludeSemantics(
-                          excluding: v > 0.06,
+                          excluding: v > _phoneDrawerFocusThreshold,
                           child: FocusScope(
-                            canRequestFocus: v <= 0.06,
+                            canRequestFocus: v <= _phoneDrawerFocusThreshold,
                             child: IgnorePointer(
-                              ignoring: v > 0.06,
-                              child: AndroidRuntimeDrawerScope(open: v > 0.06, child: stageChild!),
+                              ignoring: v > _phoneDrawerFocusThreshold,
+                              child: AndroidRuntimeDrawerScope(
+                                open: v > _phoneDrawerFocusThreshold,
+                                child: stageChild!,
+                              ),
                             ),
                           ),
                         ),
@@ -4769,7 +4795,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         Positioned.fill(
                           child: GestureDetector(
                             onTap: _closePhoneDrawer,
-                            onHorizontalDragStart: (_) => _drawerCtrl.stop(),
+                            onHorizontalDragStart: (_) => _beginPhoneDrawerDrag(),
                             onHorizontalDragUpdate: (d) {
                               final rawDelta = d.delta.dx / effectiveDrawerW;
                               final cur = _drawerCtrl.value;

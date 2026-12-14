@@ -350,6 +350,72 @@ void main() {
     await _close(t);
   });
 
+  testWidgets('Android retry retains its own status when the previous read arrives late', (t) async {
+    local.status = {..._status, 'isMeteredNetwork': false};
+    final c = await _app(t, local);
+    await t.tap(_primary(_download));
+    await _pump(t);
+    expect(local.calls, ['runtime.bootstrap']);
+
+    final stale = local.slowStatus = Completer<Object?>();
+    final before = local.checks;
+    final staleRead = c.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+    await _pump(t);
+    expect(local.checks - before, 1);
+    local.slowStatus = null;
+
+    local.status = {...local.status, 'hasPartialDownload': true};
+    local.bootstrap.complete({'ok': false, 'error': '本机环境部署失败'});
+    await _pump(t);
+    expect(_primary('继续下载').hitTestable(), findsOneWidget);
+
+    local.bootstrap = Completer<Object?>();
+    await t.tap(_primary('继续下载'));
+    await _pump(t);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.bootstrap']);
+    final second = {...local.status, 'bootstrapActive': true, 'runtimeDownloadBytes': 44 * 1024 * 1024};
+    local.status = second;
+    final liveRead = c.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+    await _pump(t);
+    await liveRead;
+    expect(c.state.nativeRuntimeStatus.bootstrapActive, isTrue);
+
+    stale.complete({..._status, 'bootstrapActive': false, 'runtimeDownloadBytes': 170 * 1024 * 1024});
+    await _pump(t);
+    await staleRead;
+    expect(c.state.nativeRuntimeStatus.bootstrapActive, isTrue);
+    expect(c.state.nativeRuntimeStatus.runtimeDownloadBytes, second['runtimeDownloadBytes']);
+    expect(_primary('继续下载'), findsNothing);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.bootstrap']);
+
+    // A successful native completion belongs to the phone, not the paired conversation.
+    const paired = ManagedHost(
+      id: 'paired-second',
+      isLocal: false,
+      name: '运行期间切换的离线测试主机',
+      address: 'fixture://offline',
+      latency: '--',
+      online: false,
+      bridged: false,
+    );
+    c.state = c.state.copyWith(hosts: [c.state.localHost, paired]);
+    await c.switchHost(paired.id, announce: false);
+    local.status = {
+      'bootstrapActive': false,
+      'initialized': true,
+      'engineState': 'running',
+      'engineRunning': true,
+    };
+    local.bootstrap.complete({'ok': true, 'engineStarted': true, 'status': local.status});
+    await _pump(t);
+    expect(c.state.activeHostId, paired.id);
+    expect(c.state.nativeRuntimeStatus.bootstrapActive, isFalse);
+    expect(c.state.nativeRuntimeStatus.engineRunning, isTrue);
+    expect(find.byKey(const ValueKey('chat-local-runtime-setup')), findsNothing);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.bootstrap']);
+    await _close(t);
+  });
+
   testWidgets('Android local setup never replaces a ready engine or a paired host', (tester) async {
     final ctrl = await _app(tester, local);
     ctrl.state = ctrl.state.copyWith(nativeStatusHydrated: false);

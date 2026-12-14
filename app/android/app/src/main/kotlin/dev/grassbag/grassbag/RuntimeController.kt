@@ -2914,6 +2914,18 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun finishRuntimeBootstrap(
+        terminal: Map<String, Any?>,
+        done: (Map<String, Any?>) -> Unit
+    ) {
+        // The MethodChannel reply can synchronously trigger a new status read or retry.
+        // Finish this owner's writes before admitting another operation or saying it ended.
+        bootstrapCancelRequested.set(false)
+        bootstrapRunning.set(false)
+        val snapshot = runCatching { getStatus() }.getOrNull()
+        done(if (snapshot != null) terminal + ("status" to snapshot) else terminal)
+    }
+
     fun bootstrapRuntime(alreadyAcquiredLock: Boolean = false, done: (Map<String, Any?>) -> Unit) {
         if (!alreadyAcquiredLock && upgradeInProgress.get()) {
             done(mapOf("ok" to false, "error" to "当前有版本升级或回滚任务在进行中，请稍候完成", "status" to getStatus()))
@@ -2929,6 +2941,7 @@ class RuntimeController private constructor(
         }
         bootstrapCancelRequested.set(false)
         worker.execute {
+            var terminal: Map<String, Any?> = mapOf("ok" to false, "error" to "bootstrap_failed")
             val extractedOk: Boolean
             var bootstrapErr: String? = null
             var bootstrapCancelled = false
@@ -3468,13 +3481,11 @@ class RuntimeController private constructor(
                 }
 
                 if (!extractedOk) {
-                    done(
-                        if (bootstrapCancelled) {
-                            mapOf("ok" to false, "cancelled" to true, "status" to getStatus())
-                        } else {
-                            mapOf("ok" to false, "error" to (bootstrapErr ?: "bootstrap_failed"), "status" to getStatus())
-                        }
-                    )
+                    terminal = if (bootstrapCancelled) {
+                        mapOf("ok" to false, "cancelled" to true)
+                    } else {
+                        mapOf("ok" to false, "error" to (bootstrapErr ?: "bootstrap_failed"))
+                    }
                     return@execute
                 }
                 cachedInstalledToolkits = null
@@ -3489,7 +3500,7 @@ class RuntimeController private constructor(
                         GrassBagEngineService.stop(ctx)
                     }
                     sendProgress("cancelled", 0, "已暂停部署，容器环境已保留", mapOf("canCancel" to false), force = true)
-                    done(mapOf("ok" to false, "cancelled" to true, "status" to getStatus()))
+                    terminal = mapOf("ok" to false, "cancelled" to true)
                     return@execute
                 }
                 if (overlaysUpdated && isEngineAlive()) {
@@ -3508,26 +3519,25 @@ class RuntimeController private constructor(
                     val execTag = engineRes["executorMode"]?.toString() ?: "tawcroot"
                     val sec = if (bootMs > 0) String.format("%.1fs", bootMs / 1000.0) else ""
                     sendProgress("ready", 100, "本机 Ubuntu + Node 24 + DSH 引擎已就绪 ($execTag${if (sec.isNotEmpty()) " · $sec" else ""})")
-                    done(mapOf("ok" to true, "engineStarted" to true, "bootMs" to bootMs, "status" to getStatus()))
+                    terminal = mapOf("ok" to true, "engineStarted" to true, "bootMs" to bootMs)
                 } else {
                     val errStr = engineRes["error"]?.toString() ?: "engine_start_failed"
                     if (startedFgForBootstrap && !isEngineAlive() && activeToolkitInstalls.get() <= 0) {
                         GrassBagEngineService.stop(ctx)
                     }
                     sendProgress("error", 0, "容器已部署，但 DSH 启动失败：$errStr")
-                    done(mapOf("ok" to false, "engineStarted" to false, "error" to errStr, "status" to getStatus()))
+                    terminal = mapOf("ok" to false, "engineStarted" to false, "error" to errStr)
                 }
             } catch (outerErr: Throwable) {
+                val msg = outerErr.message ?: outerErr.javaClass.simpleName
+                terminal = mapOf("ok" to false, "error" to msg)
                 Log.e(TAG, "bootstrapRuntime outer worker failed", outerErr)
                 if (startedFgForBootstrap && !isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
                     GrassBagEngineService.stop(ctx)
                 }
-                val msg = outerErr.message ?: outerErr.javaClass.simpleName
                 sendProgress("error", 0, "本机环境部署失败：$msg")
-                done(mapOf("ok" to false, "error" to msg, "status" to getStatus()))
             } finally {
-                bootstrapRunning.set(false)
-                bootstrapCancelRequested.set(false)
+                finishRuntimeBootstrap(terminal, done)
             }
         }
     }
@@ -5066,13 +5076,14 @@ class RuntimeController private constructor(
                 return@execute
             }
             var handedOffToBootstrap = false
+            var terminal: Map<String, Any?> = mapOf("ok" to false, "error" to "rebuild_failed")
             try {
                 if (upgradeInProgress.get()) {
-                    done(mapOf("ok" to false, "error" to "当前有版本升级或回滚任务在进行中，请等待完成后再重建容器", "status" to getStatus()))
+                    terminal = mapOf("ok" to false, "error" to "当前有版本升级或回滚任务在进行中，请等待完成后再重建容器")
                     return@execute
                 }
                 if (activeToolkitInstalls.get() > 0) {
-                    done(mapOf("ok" to false, "error" to "当前有工具包正在安装，请等待安装完成后再重建容器", "status" to getStatus()))
+                    terminal = mapOf("ok" to false, "error" to "当前有工具包正在安装，请等待安装完成后再重建容器")
                     return@execute
                 }
                 shells.keys.toList().forEach { closeLocalShell(it) }
@@ -5093,19 +5104,17 @@ class RuntimeController private constructor(
                     ptySupportedCache = null
                     cachedInstalledToolkits = null
                 }
-                handedOffToBootstrap = true
                 bootstrapRuntime(alreadyAcquiredLock = true, done = done)
+                handedOffToBootstrap = true
             } catch (e: Throwable) {
+                val msg = e.message ?: "rebuild_failed"
+                terminal = mapOf("ok" to false, "error" to msg)
                 if (!isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
                     GrassBagEngineService.stop(ctx)
                 }
-                val msg = e.message ?: "rebuild_failed"
                 sendProgress("error", 0, "重建容器失败：$msg")
-                done(mapOf("ok" to false, "error" to msg, "status" to getStatus()))
             } finally {
-                if (!handedOffToBootstrap) {
-                    bootstrapRunning.set(false)
-                }
+                if (!handedOffToBootstrap) finishRuntimeBootstrap(terminal, done)
             }
         }
     }

@@ -47,6 +47,11 @@ class _MockEphemeralHost {
   bool authoritativeRunning = false;
   bool noInputState = false;
   bool failModelReceipt = false;
+  Map<String, dynamic>? explicitGlobalModel;
+  String? firstEphemeralRequestModel;
+  bool ignoreGlobalModelWrite = false;
+  bool advertiseFreshDefaultModel = true;
+  Completer<void>? holdGlobalModelWrite;
 
   final List<String> attemptIds = [];
   final decisions = <(String,String)>[];
@@ -194,6 +199,8 @@ class _MockEphemeralHost {
               'ok': true,
               'features': ['workspaces', 'browse', 'upload'],
             },
+            if (explicitGlobalModel != null && advertiseFreshDefaultModel)
+              'settings': {'ok': true, 'features': ['freshDefaultModelSettings']},
           },
           'endpointsCount': 42,
         });
@@ -217,9 +224,15 @@ class _MockEphemeralHost {
         return;
       }
 
-      if (path == '/gbridge/v1/settings/schema' && configuredPermission != null) {
-        await resJson({'v': 1, 'description': {'writable': true, 'namespaces': [
-          {'ns': 'permission', 'schema': {}, 'revision': 7, 'value': {'defaultPreset': configuredPermission}},
+      if (path == '/gbridge/v1/settings/schema' && (configuredPermission != null || explicitGlobalModel != null)) {
+        await resJson({
+          'v': 1,
+          if (req.uri.queryParameters['fresh'] == 'true' && advertiseFreshDefaultModel) 'fresh': true,
+          'description': {'writable': true, 'namespaces': [
+          if (configuredPermission != null)
+            {'ns': 'permission', 'schema': {}, 'revision': 7, 'value': {'defaultPreset': configuredPermission}},
+          if (explicitGlobalModel != null)
+            {'ns': 'agent-default-model', 'schema': {}, 'revision': 1, 'value': explicitGlobalModel},
         ]}});
         return;
       }
@@ -347,6 +360,8 @@ class _MockEphemeralHost {
             'domains': {
               'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseNext) 'queue-next-v1']},
               'files': {'ok': true, 'features': ['workspaces', 'upload']},
+              if (explicitGlobalModel != null && advertiseFreshDefaultModel)
+                'settings': {'ok': true, 'features': ['freshDefaultModelSettings']},
             },
             'endpointsCount': 42,
           },
@@ -480,6 +495,7 @@ class _MockEphemeralHost {
         final sid = sessIdx >= 0 && sessIdx + 1 < segs.length ? segs[sessIdx + 1] : '';
         if (sid.startsWith('ephem-live-')) {
           expect(req.uri.queryParameters['ephemeral'], 'true');
+          firstEphemeralRequestModel ??= explicitGlobalModel?['model']?.toString();
         }
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
@@ -575,6 +591,18 @@ class _MockEphemeralHost {
         final raw = await utf8.decoder.bind(req).join();
         final value = jsonDecode(raw) as Map<String, dynamic>;
         settingsWrites.add(value);
+        if (value['ns'] == 'agent-default-model' && explicitGlobalModel != null) {
+          await holdGlobalModelWrite?.future;
+          if (!ignoreGlobalModelWrite) {
+            for (final op in (value['ops'] as List).cast<Map<String, dynamic>>()) {
+              final field = (op['path'] as List).single as String;
+              if (op['op'] == 'set') explicitGlobalModel![field] = op['value'];
+              if (op['op'] == 'unset') explicitGlobalModel!.remove(field);
+            }
+          }
+          await resJson({'v': 1, 'result': {'revision': 2, 'value': explicitGlobalModel}});
+          return;
+        }
         if (value['ns'] == 'permission' && value['patch'] is Map) {
           await holdPermissionDefault?.future;
           if (overlayRejectionStatus case final status?) {
@@ -5314,6 +5342,87 @@ export default function App() {
 
     // Let the auto-dismissing toast timer complete before testWidgets checks pending timers.
     await tester.pump(const Duration(seconds: 4));
+  });
+
+  test('temporary opening model writes only ordinary defaults and requires confirmed next request', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'existing ordinary conversation'
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..retainOnReload = true;
+    final ctrl = await connectOrdinary(host);
+    ctrl.startTemporaryChat(announce: false);
+    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isTrue);
+    expect(ctrl.state.selectedModelId, 'new-model');
+    expect(host.createPayloads, isEmpty);
+    expect(host.sentMessageSessionIds, isEmpty);
+    expect(host.settingsWrites.single.keys.toSet(), {'ns', 'ops'});
+    expect(host.settingsWrites.single['ns'], 'agent-default-model');
+    expect(host.explicitGlobalModel?['model'], 'new-model');
+    expect(await ctrl.sendPrompt('temporary fixture'), isTrue);
+    expect(host.firstEphemeralRequestModel, 'new-model');
+    expect(host.createPayloads.single['provider'], isNull);
+    expect(host.createPayloads.single['model'], isNull);
+    expect(await ctrl.setModel('Old', 'Old', provider: 'deepseek', modelId: 'old-model'), isFalse);
+    expect(host.settingsWrites, hasLength(1));
+    expect(host.turnControlTrace.where((s) => s.startsWith('model:')), isEmpty);
+  });
+
+  test('temporary opening model keeps the draft while a rapid second selection is unconfirmed', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'existing ordinary conversation'
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..holdGlobalModelWrite = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    ctrl.startTemporaryChat(announce: false);
+    ctrl.setComposerDraftForActiveHost('private pending');
+    final first = ctrl.setModel('First', 'First', provider: 'deepseek', modelId: 'first-model');
+    await waitUntil(() => host.settingsWrites.isNotEmpty);
+    final last = ctrl.setModel('Last', 'Last', provider: 'deepseek', modelId: 'last-model');
+    expect(ctrl.state.selectedModelId, 'last-model');
+    expect(await ctrl.sendPrompt('private pending'), isFalse);
+    expect(host.createPayloads, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), 'private pending');
+    host.holdGlobalModelWrite!.complete();
+    expect(await first, isFalse);
+    expect(await last, isTrue);
+    expect(host.explicitGlobalModel?['model'], 'last-model');
+    expect(await ctrl.sendPrompt('private pending'), isTrue);
+    expect(host.firstEphemeralRequestModel, 'last-model');
+    expect(host.sentMessageSessionIds, hasLength(1));
+  });
+
+  test('temporary opening model will not write to an older bridge lacking authoritative receipt', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'existing ordinary conversation'
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..advertiseFreshDefaultModel = false;
+    final ctrl = await connectOrdinary(host);
+    ctrl.startTemporaryChat(announce: false);
+    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isFalse);
+    expect(host.settingsWrites, isEmpty);
+    expect(host.createPayloads, isEmpty);
+  });
+
+  test('temporary opening model does not silently send on stale or rejected default readback', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = 'existing ordinary conversation'
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..retainOnReload = true;
+    final ctrl = await connectOrdinary(host);
+    ctrl.startTemporaryChat(announce: false);
+    ctrl.setComposerDraftForActiveHost('private draft');
+    host.ignoreGlobalModelWrite = true;
+    expect(await ctrl.setModel('Rejected', 'Rejected', provider: 'deepseek', modelId: 'rejected-model'), isFalse);
+    expect(await ctrl.sendPrompt('private draft'), isFalse);
+    expect(host.createPayloads, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), 'private draft');
+    host.ignoreGlobalModelWrite = false;
+    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isTrue);
+    host.explicitGlobalModel!['model'] = 'another-peer-model';
+    expect(await ctrl.sendPrompt('private draft'), isFalse);
+    expect(host.createPayloads, isEmpty);
+    expect(host.sentMessageSessionIds, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), 'private draft');
   });
 
   test('Temporary Chat isolates file preview scope, @ references, and zero-persistence permission/model toggles', () async {

@@ -634,6 +634,50 @@ test('Security & robustness: workspace root confinement, >64 credentials batchin
   assert.equal(core.hub.pendingInteractions.has('ev-phone-2'), true);
 });
 
+test('fresh settings schema bypasses the cached model default and announces exact support', async (t) => {
+  let model = 'model-a';
+  let reads = 0;
+  const supported = new Set(['settings/describe', 'settings/mutate']);
+  const gw = {
+    claimsEndpoint: (ep) => supported.has(ep),
+    collectSrcClaims: () => [...supported],
+    operatorPeer: () => ({ id: 'op' }),
+    async dispatchRpc(endpoint) {
+      assert.equal(endpoint, 'settings/describe');
+      reads++;
+      return { ok: true, value: { namespaces: [{ ns: 'agent-default-model', value: { model } }] } };
+    },
+  };
+  const ctx = {
+    get: (k) => ({
+      typertGateway: gw,
+      typert: { local: { list: () => [] } },
+      connection: { admit: () => ({ peer: { id: 'op' } }) },
+    })[k],
+    logger: { warn: () => {} },
+  };
+  const core = createGbridgeCore(ctx, { bootId: 'boot-fresh-settings' });
+  const server = createServer((req, res) => core.handleHttp(req, res, { mode: 'webServer' }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  t.after(() => { core.dispose(); server.closeAllConnections?.(); server.close(); });
+  const caps = await jsonReq(port, '/capabilities');
+  assert.ok(caps.json.domains.settings.features.includes('freshDefaultModelSettings'));
+  const stored = await jsonReq(port, '/settings/schema');
+  assert.equal(stored.json.description.namespaces[0].value.model, 'model-a');
+  model = 'model-b'; // Changed through a different DSH client, not this bridge.
+  const stale = await jsonReq(port, '/settings/schema');
+  assert.equal(stale.json.description.namespaces[0].value.model, 'model-a');
+  assert.equal(reads, 1);
+  const direct = await jsonReq(port, '/settings/schema?fresh=true');
+  assert.equal(direct.json.fresh, true);
+  assert.equal(direct.json.description.namespaces[0].value.model, 'model-b');
+  assert.equal(reads, 2);
+  supported.delete('settings/mutate');
+  const readOnly = await jsonReq(port, '/capabilities');
+  assert.ok(!readOnly.json.domains.settings.features.includes('freshDefaultModelSettings'));
+});
+
 test('PATCH /settings auto-recovers stale expectedRevision on settings/mutate & settings/update while preserving 409 on replace', async (t) => {
   const calls = [];
   let rev = 3;

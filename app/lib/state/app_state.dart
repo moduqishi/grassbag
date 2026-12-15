@@ -2884,6 +2884,93 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _presetSelectionGen = 0;
   int _permissionSelectionGen = 0;
   int _inFlightModelSelections = 0;
+  ({ChatSessionScope scope, DeferredChatModel model, int selection, bool confirmed})? _openingTemporaryModel;
+
+  Future<bool> _confirmOpeningTemporaryModel(
+    GbridgeClient client, ChatSessionScope scope, DeferredChatModel desired, int selection,
+  ) async {
+    bool current() => _isStillLive(client) && state.chatScope == scope &&
+        _openingTemporaryModel?.selection == selection;
+    if (!current()) return false;
+    final response = await client.getSettingsSchema(forceFresh: true);
+    if (!current() || response['fresh'] != true) return false;
+    final description = response['description'];
+    if (description is! Map<String, dynamic>) return false;
+    final model = parseDshSettingsNamespaces(description)
+        .where((ns) => ns.ns == 'agent-default-model').firstOrNull?.value;
+    return model?['provider'] == desired.provider && model?['model'] == desired.id &&
+        (model?['reasoningEffort']?.toString() ?? '') == desired.effortId;
+  }
+
+  Future<bool> _pickOpeningTemporaryModel(
+    GbridgeClient client, DeferredChatModel desired, {
+    required bool silent,
+  }) async {
+    final scope = state.chatScope;
+    final chat = state.liveCapabilities?.domains['chat'];
+    final settings = state.liveCapabilities?.domains['settings'];
+    if (!scope.temporary || scope.session != null || !_isStillLive(client) ||
+        client.isVanillaDirect || chat?.ok != true || !chat!.hasFeature('ephemeral') ||
+        _chatControlsUnsafeToApply || desired.provider.isEmpty) {
+      if (!silent) showToast('这条临时对话不能安全切换模型，未更改。', tone: ToastTone.info);
+      return false;
+    }
+    if (settings?.ok != true || !settings!.hasFeature('freshDefaultModelSettings')) {
+      if (!silent) showToast('当前连接桥不支持确认模型切换。请更新连接桥后重试。', tone: ToastTone.info);
+      return false;
+    }
+    final selection = ++_modelSelectionGen;
+    _openingTemporaryModel = (scope: scope, model: desired, selection: selection, confirmed: false);
+    // Paint the new choice immediately; do not submit a private message before actual host read-back.
+    _stageChatControls(model: desired);
+    bool current() => _isStillLive(client) && state.chatScope == scope &&
+        _openingTemporaryModel?.selection == selection;
+    void settle({bool accepted = false}) {
+      final next = state.nextChatControls;
+      state = state.copyWith(
+        activeModelProvider: accepted ? desired.provider : null,
+        activeModelId: accepted ? desired.id : null,
+        modelName: accepted ? desired.name : null,
+        modelShort: accepted ? desired.short : null,
+        modelEffort: accepted ? desired.effort : null,
+        modelEffortId: accepted ? desired.effortId : null,
+        clearDeferredChatControls: next?.permission == null && next?.plan == null,
+        deferredChatControls: next?.permission != null || next?.plan != null
+            ? (scope: scope, model: null, permission: next?.permission, plan: next?.plan)
+            : null,
+      );
+    }
+    try {
+      final saved = await mutateDshNamespace(
+        'agent-default-model',
+        [
+          {'op': 'set', 'path': ['provider'], 'value': desired.provider},
+          {'op': 'set', 'path': ['model'], 'value': desired.id},
+          if (desired.effortId.isNotEmpty)
+            {'op': 'set', 'path': ['reasoningEffort'], 'value': desired.effortId}
+          else
+            {'op': 'unset', 'path': ['reasoningEffort']},
+        ],
+        silent: true, skipHydrate: true, suppressErrorToast: true,
+        clientOverride: client, shouldProceed: current,
+      );
+      if (!current()) return false;
+      if (saved != null || !await _confirmOpeningTemporaryModel(client, scope, desired, selection)) {
+        throw FormatException(saved ?? 'DSH 未读回所选默认模型');
+      }
+      if (!current()) return false;
+      _openingTemporaryModel = (scope: scope, model: desired, selection: selection, confirmed: true);
+      settle(accepted: true);
+      if (!silent) showToast('已切换。新临时聊天和新普通聊天将使用这个默认模型。');
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      settle();
+      if (!silent) showError('未确认默认模型，请重新选择；私密草稿未发送', error: error);
+      return false;
+    }
+  }
+
   String? _lastAutoSyncedDefaultKey;
   int _marketSearchSeq = 0;
   int _wsDirSeq = 0;
@@ -9466,6 +9553,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _invalidateChatSelections() {
+    _openingTemporaryModel = null;
     if (state.chatPermissionRequest != null || state.chatPlanRequest != null) {
       state = state.copyWith(clearChatPermissionRequest: true, clearChatPlanRequest: true);
     }
@@ -14652,10 +14740,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
       if (nextProvider == state.activeModelProvider && nextModelId == state.activeModelId &&
-          nextEffortId == state.modelEffortId) {
+          nextEffortId == state.modelEffortId &&
+          (_openingTemporaryModel?.scope != state.chatScope || _openingTemporaryModel?.confirmed == true)) {
         return true;
       }
-      showToast('DSH 的模型切换会保存主机默认值，临时聊天继续使用原模型', tone: ToastTone.info);
+      if (state.isTemporaryChat && state.activeSessionId == null) {
+        return _pickOpeningTemporaryModel(client, (
+          provider: nextProvider, id: nextModelId, name: resolvedName,
+          short: resolvedShort, effort: nextEffortLabel, effortId: nextEffortId,
+        ), silent: silent);
+      }
+      if (!silent) showToast('首条消息发出后暂不能在同一临时对话切模型。当前对话与原模型保持不变。', tone: ToastTone.info);
       return false;
     }
     if (state.activeSessionId != null &&
@@ -19871,9 +19966,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final temporary = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
     final tempGeneration = temporary ? state.sessionRenderGen : null;
-    if (temporary &&
-        !const {'/temp', '/temp off', '/exit', '/new', '/temp on', '/incognito', '/ephemeral',
-          '/fork', '/export', '/status'}.contains(trimmed)) {
+    final openingModel = temporary && state.activeSessionId == null &&
+        _openingTemporaryModel?.scope == state.chatScope ? _openingTemporaryModel : null;
+    const localTemporaryControls = {
+      '/temp', '/temp off', '/exit', '/new', '/temp on', '/incognito',
+      '/ephemeral', '/fork', '/export', '/status',
+    };
+    if (openingModel != null && !localTemporaryControls.contains(trimmed)) {
+      final client = _liveClient;
+      var confirmed = false;
+      if (openingModel.confirmed && client != null) {
+        try {
+          confirmed = await _confirmOpeningTemporaryModel(
+            client, openingModel.scope, openingModel.model, openingModel.selection,
+          );
+        } catch (_) {}
+      }
+      if (!mounted || !confirmed || state.chatScope != openingModel.scope ||
+          _openingTemporaryModel?.selection != openingModel.selection) {
+        if (mounted && state.chatScope == openingModel.scope) {
+          showToast('DSH 尚未确认这次选择。请核对模型后再发送，草稿已保留。', tone: ToastTone.warn);
+        }
+        return false;
+      }
+    }
+    if (temporary && !localTemporaryControls.contains(trimmed)) {
       final chat = state.liveCapabilities?.domains['chat'];
       if ((_liveClient?.isVanillaDirect ?? false) ||
           (_liveClient == null && _bootstrapClient != null) ||

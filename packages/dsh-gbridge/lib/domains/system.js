@@ -1604,9 +1604,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'plugins' });
 
   // ---------------- Settings (Schemastery), Dynamic Manifest & Agent Presets ----------------
-  router.get('/settings/schema', async (_req, res, { peer }) => {
-    const description = await callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }));
-    sendJson(res, 200, { v: 1, description });
+  router.get('/settings/schema', async (_req, res, { peer, searchParams }) => {
+    const read = () => gateway.call('settings/describe', {}, { peer });
+    const fresh = searchParams.get('fresh') === 'true';
+    const description = fresh ? await read() : await callCoalesced('settings/describe', read);
+    sendJson(res, 200, { v: 1, description, ...(fresh ? { fresh: true } : {}) });
   }, { domain: 'settings' });
 
   router.get('/settings/manifest', async (_req, res, { peer }) => {

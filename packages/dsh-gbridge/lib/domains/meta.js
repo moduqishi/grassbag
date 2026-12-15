@@ -212,6 +212,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
 
   const settingsFeatures = featuresOf([
     ['schemastery', has('settings/describe')],
+    ['freshDefaultModelSettings', has('settings/describe') && has('settings/mutate')],
     ['presets', has('agentPresets/list')],
     ['models', Boolean(modelCatalogEndpoint(gateway))],
     ['providers', has('llm/listProviders') || has('llm/listConfigurableProviders')],

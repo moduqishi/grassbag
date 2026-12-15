@@ -1779,7 +1779,7 @@ class GbridgeClient {
   Future<Map<String, dynamic>> getSettingsSchema({bool forceFresh = false}) {
     final v = _vanilla;
     if (v != null) return v.getSettingsSchema(forceFresh: forceFresh);
-    return _transport.requestJson('GET', '$prefix/settings/schema');
+    return _transport.requestJson('GET', '$prefix/settings/schema', query: forceFresh ? const {'fresh': 'true'} : null);
   }
 
   Future<Map<String, dynamic>> getSettingsManifest() {

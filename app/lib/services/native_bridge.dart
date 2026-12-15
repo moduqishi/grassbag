@@ -49,6 +49,7 @@ class NativeRuntimeStatus {
     this.hasBundledRuntimePayloads = false,
     this.runtimeDelivery = 'remote',
     this.runtimeReleaseTag = '',
+    this.rebuildToken = '',
     this.runtimeTotalBytes = 0,
     int? runtimeDownloadBytes,
     this.hasPartialDownload = false,
@@ -117,6 +118,7 @@ class NativeRuntimeStatus {
       runtimeDelivery: m['runtimeDelivery']?.toString() ??
           (m['hasBundledRuntimePayloads'] == true ? 'bundled' : 'remote'),
       runtimeReleaseTag: m['runtimeReleaseTag']?.toString() ?? '',
+      rebuildToken: m['rebuildToken']?.toString() ?? '',
       runtimeTotalBytes: (m['runtimeTotalBytes'] as num?)?.toInt() ?? 0,
       runtimeDownloadBytes: (m['runtimeDownloadBytes'] as num?)?.toInt(),
       hasPartialDownload: m['hasPartialDownload'] == true,
@@ -187,6 +189,7 @@ class NativeRuntimeStatus {
   final bool hasBundledRuntimePayloads;
   final String runtimeDelivery;
   final String runtimeReleaseTag;
+  final String rebuildToken;
   final int runtimeTotalBytes;
   // Older hosts can omit the estimate. An explicit zero is meaningful:
   // Android found all bytes in its cache but has not verified the hashes yet.
@@ -243,6 +246,8 @@ class NativeRuntimeStatus {
       runtimeReleaseTag == other.runtimeReleaseTag &&
       dshBootstrapVersion == other.dshBootstrapVersion &&
       customRuntimeMirrorUrl == other.customRuntimeMirrorUrl &&
+      rebuildToken == other.rebuildToken &&
+      (rebuildToken.isEmpty || runtimeDelivery == other.runtimeDelivery) &&
       runtimeTotalBytes == other.runtimeTotalBytes &&
       _reportedDownloadBytes == other._reportedDownloadBytes &&
       hasPartialDownload == other.hasPartialDownload &&
@@ -324,6 +329,7 @@ class NativeRuntimeStatus {
       hasBundledRuntimePayloads: hasBundledRuntimePayloads,
       runtimeDelivery: runtimeDelivery,
       runtimeReleaseTag: runtimeReleaseTag,
+      rebuildToken: rebuildToken,
       runtimeTotalBytes: runtimeTotalBytes,
       runtimeDownloadBytes: _reportedDownloadBytes,
       hasPartialDownload: hasPartialDownload,
@@ -1046,10 +1052,13 @@ class GrassBagNativeBridge {
   }
 
   // Runtime & A/B Slots
-  Future<NativeRuntimeStatus?> getRuntimeStatus({bool forBootstrap = false}) async {
-    final res = await _safeInvoke<Map<Object?, Object?>>('runtime.status');
+  Future<NativeRuntimeStatus?> getRuntimeStatus({bool forBootstrap = false, bool forRebuild = false}) async {
+    final res = await _safeInvoke<Map<Object?, Object?>>(
+      'runtime.status',
+      forRebuild ? {'forRebuild': true} : null,
+    );
     if (res == null) return null;
-    if (!forBootstrap) return NativeRuntimeStatus.fromMap(res);
+    if (!forBootstrap && !forRebuild) return NativeRuntimeStatus.fromMap(res);
     // An error envelope is not an unmetered status. Older runtimes may omit
     // the size; if a download is possible we still need an actual network flag.
     if (res.isEmpty || res['ok'] == false || res['error'] != null) return null;
@@ -1057,9 +1066,31 @@ class GrassBagNativeBridge {
       final bytes = res[key];
       if (bytes != null && (bytes is! int || bytes < 0)) return null;
     }
-    final status = NativeRuntimeStatus.fromMap(res);
-    if (status.bootstrapMayDownload && res['isMeteredNetwork'] is! bool) return null;
-    return status;
+    if (forRebuild) {
+      // A legacy runtime can ignore forRebuild and return a normal zero-byte
+      // startup estimate. Require the native quote for the actual operation.
+      final token = res['rebuildToken'];
+      final total = res['runtimeTotalBytes'];
+      final remaining = res['runtimeDownloadBytes'];
+      final delivery = res['runtimeDelivery'];
+      if (token is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(token) ||
+          total is! int || remaining is! int || remaining > total ||
+          res['hasBundledRuntimePayloads'] != (total == 0) ||
+          res['hasPartialDownload'] != (remaining < total) ||
+          !const {'bundled', 'verified-cache', 'remote'}.contains(delivery) ||
+          (delivery == 'bundled') != (total == 0) ||
+          (delivery != 'remote' && (remaining != 0 || res['isMeteredNetwork'] != false)) ||
+          res['isMeteredNetwork'] is! bool || res['bootstrapActive'] is! bool) {
+        return null;
+      }
+    }
+    try {
+      final status = NativeRuntimeStatus.fromMap(res);
+      if (status.bootstrapMayDownload && res['isMeteredNetwork'] is! bool) return null;
+      return status;
+    } on TypeError {
+      return null;
+    }
   }
 
   Future<Map<String, dynamic>> bootstrapRuntime() => _safeInvokeMap('runtime.bootstrap');
@@ -1088,7 +1119,8 @@ class GrassBagNativeBridge {
 
   Future<Map<String, dynamic>> cleanRuntimeCache() => _safeInvokeMap('runtime.cleanCache');
 
-  Future<Map<String, dynamic>> rebuildContainer() => _safeInvokeMap('runtime.rebuildContainer');
+  Future<Map<String, dynamic>> rebuildContainer(String token) =>
+      _safeInvokeMap('runtime.rebuildContainer', {'rebuildToken': token});
 
   Future<List<String>> getEngineLogs() async {
     final res = await _safeInvoke<List<Object?>>('runtime.engineLogs');

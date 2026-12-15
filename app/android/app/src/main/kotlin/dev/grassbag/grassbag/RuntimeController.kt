@@ -7,6 +7,7 @@ import android.net.LinkProperties
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
@@ -2199,7 +2200,8 @@ class RuntimeController private constructor(
         meta: JSONObject,
         activeSlot: String,
         containerOk: Boolean,
-        slotOk: Boolean
+        slotOk: Boolean,
+        verifyCompleteCache: Boolean = false,
     ): RemoteDownloadEstimate {
         if (manifest == null) return RemoteDownloadEstimate(0L, 0L, false)
         val arts = manifest.optJSONObject("artifacts") ?: return RemoteDownloadEstimate(0L, 0L, false)
@@ -2229,10 +2231,16 @@ class RuntimeController private constructor(
             if (bundled.hasAsset(assetPath)) return // Offline bundled in APK: 0 remote bytes needed
             val expectedBytes = art.optLong("bytes", 0L).coerceAtLeast(0L)
             if (expectedBytes <= 0L) return
-            total += expectedBytes
             val filename = runtimeArtifactCacheName(art, manifest)
             val cached = File(runtimeDownloadsDir, filename)
             val part = File(runtimeDownloadsDir, "$filename.part")
+            // Only requested by an offline rebuild whose required files are
+            // all full length. Do not hash on the normal status/refresh path.
+            if (verifyCompleteCache && listOf(cached, part).any {
+                    it.isFile && it.length() == expectedBytes &&
+                        computeFileSha256(it).equals(art.optString("sha256"), ignoreCase = true)
+                }) return
+            total += expectedBytes
             if (cached.isFile && cached.length() == expectedBytes) {
                 hasPartial = true
                 return
@@ -2432,7 +2440,8 @@ class RuntimeController private constructor(
         customMirror: String,
         displayName: String,
         pctStart: Int,
-        pctSpan: Int
+        pctSpan: Int,
+        offlineOnly: Boolean,
     ): File {
         runtimeDownloadsDir.mkdirs()
         val filename = runtimeArtifactFilename(art)
@@ -2489,6 +2498,7 @@ class RuntimeController private constructor(
                         runCatching { partFile.delete() }
                     }
 
+                    check(!offlineOnly) { "已校验的本地安装包发生变化，请重新确认" }
                     var resumeFrom = if (partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
                 appendLog("[runtime] downloading $filename from $label ($urlStr, resume=$resumeFrom)")
                 val initialPct = if (expectedBytes > 0L && resumeFrom > 0L) {
@@ -2723,6 +2733,7 @@ class RuntimeController private constructor(
             } catch (c: BootstrapCancelledException) {
                 throw c
             } catch (t: Throwable) {
+                if (offlineOnly) throw t
                 if (bootstrapCancelRequested.get()) throw BootstrapCancelledException()
                 val msg = "$label: ${t.message ?: t.javaClass.simpleName}"
                 errors.add(msg)
@@ -3070,7 +3081,11 @@ class RuntimeController private constructor(
         done(if (snapshot != null) terminal + ("status" to snapshot) else terminal)
     }
 
-    fun bootstrapRuntime(alreadyAcquiredLock: Boolean = false, done: (Map<String, Any?>) -> Unit) {
+    fun bootstrapRuntime(
+        alreadyAcquiredLock: Boolean = false,
+        offlineOnly: Boolean = false,
+        done: (Map<String, Any?>) -> Unit,
+    ) {
         if (!alreadyAcquiredLock) admitRuntimeBootstrap()?.let { reason ->
             done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
             return
@@ -3334,7 +3349,8 @@ class RuntimeController private constructor(
                                             customMirror = customMirror,
                                             displayName = "Ubuntu + Node 24 容器",
                                             pctStart = 6,
-                                            pctSpan = 28
+                                            pctSpan = 28,
+                                            offlineOnly = offlineOnly,
                                         )
                                         downloadedFile = file
                                         { FileInputStream(file) }
@@ -3424,7 +3440,8 @@ class RuntimeController private constructor(
                                             customMirror = customMirror,
                                             displayName = "DSH $manifestDshVer 引擎",
                                             pctStart = 46,
-                                            pctSpan = 34
+                                            pctSpan = 34,
+                                            offlineOnly = offlineOnly,
                                         )
                                         downloadedFile = file
                                         { FileInputStream(file) }
@@ -5196,7 +5213,65 @@ class RuntimeController private constructor(
         return mapOf("ok" to true, "freedKb" to (freedBytes / 1024L), "status" to getStatus())
     }
 
-    fun rebuildContainerPreserveHome(done: (Map<String, Any?>) -> Unit) {
+    private fun rebuildNetwork(): Pair<Long, Boolean>? {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val network = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(network) ?: return null
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return null
+        val metered = cm.isActiveNetworkMetered
+        if (network != cm.activeNetwork) return null
+        return network.networkHandle to metered
+    }
+
+    // A rebuild clears the rootfs hash even for a healthy container. The normal
+    // startup estimate can therefore be zero while a rebuild needs both packages.
+    fun getRebuildStatus(): Map<String, Any>? = runCatching {
+        val manifest = bundled.loadManifest() ?: return null
+        val arts = manifest.optJSONObject("artifacts") ?: return null
+        val base = arts.optJSONObject("baseRootfs") ?: return null
+        val engine = arts.optJSONObject("engineInit") ?: return null
+        for (art in listOf(base, engine)) {
+            if (!BootstrapEngineSeed.validArtifact(art.optLong("bytes"), art.optString("sha256"))) return null
+        }
+        val meta = readMeta()
+        val slot = meta.optString("activeSlot", "slot-a")
+        val slotOk = isSlotExtracted(slot)
+        val budget = estimatePendingRemoteDownload(manifest, meta, slot, containerOk = false, slotOk = slotOk)
+        val bundledOnly = budget.totalBytes == 0L
+        val network = if (bundledOnly) null else rebuildNetwork()
+        if (!bundledOnly && network == null) {
+            if (budget.remainingBytes != 0L) return null
+            val unverified = estimatePendingRemoteDownload(
+                manifest, meta, slot, containerOk = false, slotOk = slotOk, verifyCompleteCache = true,
+            )
+            if (unverified.totalBytes != 0L) return null
+        }
+        val quote = linkedMapOf<String, Any>(
+            "runtimeTotalBytes" to budget.totalBytes,
+            "runtimeDownloadBytes" to budget.remainingBytes,
+            "hasPartialDownload" to budget.hasPartial,
+            "hasBundledRuntimePayloads" to bundledOnly,
+            "runtimeDelivery" to when {
+                bundledOnly -> "bundled"
+                network == null -> "verified-cache"
+                else -> "remote"
+            },
+            "isMeteredNetwork" to (network?.second ?: false),
+            "runtimeReleaseTag" to manifest.optString("runtimeTag", ""),
+            "customRuntimeMirrorUrl" to meta.optString("customRuntimeMirrorUrl", ""),
+            "activeSlot" to slot,
+            "slotExtracted" to slotOk,
+        )
+        // Opaque comparison only. Never persist or log network or mirror details.
+        val identity = JSONArray(quote.values).put(network?.first ?: 0L)
+            .put(base.optString("sha256")).put(engine.optString("sha256"))
+        quote["rebuildToken"] = sha256Hex(identity.toString().toByteArray())
+        quote["bootstrapActive"] = bootstrapRunning.get()
+        quote
+    }.getOrNull()
+
+    fun rebuildContainerPreserveHome(rebuildToken: String?, done: (Map<String, Any?>) -> Unit) {
         worker.execute {
             admitRuntimeBootstrap()?.let { reason ->
                 done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
@@ -5211,6 +5286,12 @@ class RuntimeController private constructor(
                 }
                 if (activeToolkitInstalls.get() > 0) {
                     terminal = mapOf("ok" to false, "error" to "当前有工具包正在安装，请等待安装完成后再重建容器")
+                    return@execute
+                }
+                // Recheck after admission, before closing terminals or touching the container.
+                val current = getRebuildStatus()
+                if (current == null || rebuildToken.isNullOrBlank() || current["rebuildToken"] != rebuildToken) {
+                    terminal = mapOf("ok" to false, "error" to "网络或下载情况已变，请重新确认")
                     return@execute
                 }
                 shells.keys.toList().forEach { closeLocalShell(it) }
@@ -5231,7 +5312,7 @@ class RuntimeController private constructor(
                     ptySupportedCache = null
                     cachedInstalledToolkits = null
                 }
-                bootstrapRuntime(alreadyAcquiredLock = true, done = done)
+                bootstrapRuntime(alreadyAcquiredLock = true, offlineOnly = current["runtimeDelivery"] != "remote", done = done)
                 handedOffToBootstrap = true
             } catch (e: Throwable) {
                 val msg = e.message ?: "rebuild_failed"

@@ -10345,6 +10345,24 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
   }
 }
 
+Future<bool> _confirmContainerRebuild(BuildContext context, NativeRuntimeStatus rt) {
+  final download = switch (rt.runtimeDelivery) {
+    'bundled' => '从安装包重建，无需下载。',
+    'verified-cache' => '本地安装包已校验，无需下载。',
+    _ when rt.hasCompleteBootstrapCache => '将校验缓存，校验失败时会重新下载受影响的文件。',
+    _ when rt.hasPartialDownload => '还需下载约 ${rt.formattedDownloadSize}。缓存校验失败时可能需要重新下载。',
+    _ => '预计下载约 ${rt.formattedDownloadSize}。',
+  };
+  return showGrassBagConfirmDialog(
+    context,
+    title: '保留 /root 重建容器？',
+    message: '将停止引擎、关闭终端并重建 Ubuntu。/root 下的项目、密钥和对话会保留，'
+        '容器内其他位置的改动可能丢失。\n\n$download${rt.isMeteredNetwork ? '当前网络按流量计费。' : ''}',
+    confirmLabel: '开始重建',
+    isDestructive: true,
+  );
+}
+
 /// Starts local Android Ubuntu + Node 24 + DSH bootstrap, prompting for explicit
 /// confirmation first when the thin APK needs an online download over a metered
 /// (cellular / hotspot) network, or always when triggered implicitly (e.g. tapping
@@ -10353,6 +10371,7 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   BuildContext context,
   WidgetRef ref, {
   bool requireConfirmForRemote = false,
+  bool rebuild = false,
   String? implicitContextHint,
   // Chat can be replaced while reading native status or awaiting consent.
   // Other entry points (e.g. Settings) intentionally don't require a chat.
@@ -10362,18 +10381,27 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
 }) async {
   final native = GrassBagNativeBridge.instance;
   final ctrl = ref.read(appProvider.notifier);
+  if (rebuild && !native.isAndroidNative) return;
   if (native.isAndroidNative) {
     // The same network must cover both reads AND the time spent deciding.
     final networkEpoch = ctrl.bootstrapNetworkEpoch;
     Future<NativeRuntimeStatus?> currentRequest() async {
-      final fresh = await ctrl.readBootstrapStatus();
-      if (!context.mounted) return null;
-      if (networkEpoch != ctrl.bootstrapNetworkEpoch) {
+      final fresh = await ctrl.readBootstrapStatus(forRebuild: rebuild);
+      if (!context.mounted || (rebuild && ModalRoute.of(context)?.isCurrent == false)) return null;
+      final offlineRebuild = rebuild && fresh != null && fresh.runtimeDelivery != 'remote';
+      if (!offlineRebuild && networkEpoch != ctrl.bootstrapNetworkEpoch) {
         ctrl.showToast('网络已切换，请重新确认', tone: ToastTone.info);
         return null;
       }
       if (fresh == null) {
-        ctrl.showToast('无法确认本机部署状态，请重试', tone: ToastTone.info);
+        ctrl.showToast(
+          rebuild ? '无法确认重建信息，请检查网络后重试' : '无法确认本机部署状态，请重试',
+          tone: rebuild ? ToastTone.warn : ToastTone.info,
+        );
+        return null;
+      }
+      if (rebuild && fresh.bootstrapActive) {
+        ctrl.showToast('本机环境正在准备中，请稍后重试', tone: ToastTone.info);
         return null;
       }
       if (stillApplicable?.call(fresh) == false || fresh.bootstrapActive) return null;
@@ -10384,7 +10412,9 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
     if (rt == null || !context.mounted) return;
     // A zero-byte estimate can mean unverified cached files. Native may
     // redownload a corrupt archive, and older engines can omit the estimate.
-    if (rt.bootstrapMayDownload && (rt.isMeteredNetwork || requireConfirmForRemote)) {
+    final confirmDownload = !rebuild && rt.bootstrapMayDownload && (rt.isMeteredNetwork || requireConfirmForRemote);
+    if (rebuild && (!await _confirmContainerRebuild(context, rt) || !context.mounted)) return;
+    if (confirmDownload) {
       final cached = rt.hasCompleteBootstrapCache;
       final title = rt.isMeteredNetwork
           ? '当前网络按流量计费'
@@ -10406,13 +10436,19 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
         confirmLabel: cached ? '校验并部署' : (rt.hasPartialDownload ? '继续下载' : '下载并部署'),
       );
       if (!ok || !context.mounted) return;
+    }
+    if (rebuild || confirmDownload) {
       // A cache file may have disappeared or the user may have changed the
       // mirror while the dialog was open. Never reuse the pre-dialog receipt.
       final approved = await currentRequest();
-      if (approved == null) return;
+      if (approved == null || !context.mounted) return;
       if (!rt.sameBootstrapRequest(approved)) {
         ctrl.showToast('下载情况已变，请核对后重试', tone: ToastTone.info);
         await ctrl.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+        return;
+      }
+      if (rebuild) {
+        await ctrl.rebuildLocalContainer(approved.rebuildToken);
         return;
       }
     }

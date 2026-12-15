@@ -7803,10 +7803,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   /// A newer refresh or engine event supersedes an in-flight approval read,
   /// even when both requests still look like a "resume" operation.
-  Future<NativeRuntimeStatus?> readBootstrapStatus() async {
+  Future<NativeRuntimeStatus?> readBootstrapStatus({bool forRebuild = false}) async {
     final seq = _nativeStatusSeq;
     final before = state.nativeRuntimeStatus;
-    final fresh = await GrassBagNativeBridge.instance.getRuntimeStatus(forBootstrap: true);
+    final fresh = await GrassBagNativeBridge.instance.getRuntimeStatus(
+      forBootstrap: true,
+      forRebuild: forRebuild,
+    );
     if (!mounted || fresh == null || seq != _nativeStatusSeq) return null;
     // A refresh already running at tap time can commit without changing seq.
     final latest = state.nativeRuntimeStatus;
@@ -17978,7 +17981,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     showToast('已清理客户端内存与渲染缓存');
   }
 
-  Future<void> rebuildLocalContainer() async {
+  Future<void> rebuildLocalContainer(String token) async {
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       showToast('正在保留 /root 重建 Ubuntu 容器…', tone: ToastTone.info);
@@ -17992,7 +17995,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           state = state.copyWith(connectionPhase: ConnectionPhase.connecting);
         }
       }
-      final res = await native.rebuildContainer();
+      final res = await native.rebuildContainer(token);
       if (!mounted) return;
       if (res['cancelled'] == true) {
         state = state.copyWith(

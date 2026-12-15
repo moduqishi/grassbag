@@ -3638,6 +3638,7 @@ class _HostDetailSection extends ConsumerStatefulWidget {
 class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
   bool _openingWebUi = false;
   bool _checkingLocalBridge = false;
+  bool _confirmingRebuild = false;
   LocalBridgeReleaseCheck? _lastBridgeCheck;
   String? _lastBridgeCheckScope;
 
@@ -4685,29 +4686,16 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: const Text('保留 /root 重建容器'),
-                  subtitle: Text(
-                    rt.hasBundledRuntimePayloads
-                        ? '重新解压干净 Ubuntu + Node 24 镜像，代码与对话零丢失'
-                        : '重新拉取干净 Ubuntu + Node 24 基础镜像（约 72 MB），代码与对话零丢失',
-                  ),
+                  subtitle: const Text('重装 Ubuntu，保留 /root 下的项目、密钥和对话'),
                   showChevron: true,
                   onTap: () async {
-                    final freshRt = GrassBagNativeBridge.instance.isAndroidNative
-                        ? (await GrassBagNativeBridge.instance.getRuntimeStatus() ?? rt)
-                        : rt;
-                    if (!context.mounted) return;
-                    final meteredNote = (!freshRt.hasBundledRuntimePayloads && freshRt.isMeteredNetwork)
-                        ? '\n\n注意：当前网络按流量计费，在线拉取基础镜像将消耗约 72 MB 流量。'
-                        : '';
-                    final ok = await showGrassBagConfirmDialog(
-                      context,
-                      title: '保留 /root 重建容器？',
-                      message: freshRt.hasBundledRuntimePayloads
-                          ? '将停止当前引擎并重新部署干净 Linux 根文件系统，/root 中的项目、密钥与历史对话均完好保留。'
-                          : '将停止当前引擎并重新在线下载约 72 MB 的 Ubuntu 根文件系统（已安装的 DSH 引擎分区保留），/root 中的项目、密钥与历史对话均完好保留。$meteredNote',
-                      confirmLabel: '开始重建',
-                    );
-                    if (ok) unawaited(ctrl.rebuildLocalContainer());
+                    if (_confirmingRebuild) return;
+                    _confirmingRebuild = true;
+                    try {
+                      await triggerLocalRuntimeBootstrapWithGuard(context, ref, rebuild: true);
+                    } finally {
+                      _confirmingRebuild = false;
+                    }
                   },
                 ),
                 GrassBagListTile(

@@ -50,6 +50,10 @@ class _Local {
   Map<String, Object> status = _status;
   Completer<Object?>? slowStatus;
   int checks = 0;
+  int rebuildReads = 0;
+  int networkEvents = 0;
+  Map<String, Object>? rebuild;
+  final rebuilds = <String>[];
 
   Future<Object?> handle(MethodCall call) async {
     if (call.method == 'runtime.setRuntimeMirror') {
@@ -58,6 +62,19 @@ class _Local {
       mirrorUrls.add(url);
       status = {...status, 'customRuntimeMirrorUrl': url};
       return {'ok': true, 'customRuntimeMirrorUrl': url};
+    }
+    if (call.method == 'device.localIps') {
+      networkEvents++;
+      return ['127.0.0.1'];
+    }
+    if (call.method == 'runtime.rebuildContainer') {
+      rebuilds.add(call.arguments['rebuildToken'] as String);
+      return bootstrap.future;
+    }
+    if (call.method == 'runtime.status' && call.arguments?['forRebuild'] == true) {
+      rebuildReads++;
+      if (slowStatus != null) return slowStatus!.future;
+      return rebuild;
     }
     if (call.method == 'runtime.status') {
       checks++;
@@ -364,6 +381,152 @@ void main() {
       await _close(t);
     });
   }
+
+  final rebuildQuote = <String, Object>{
+    'runtimeTotalBytes': 75760669,
+    'runtimeDownloadBytes': 75760669,
+    'hasBundledRuntimePayloads': false,
+    'hasPartialDownload': false,
+    'isMeteredNetwork': true,
+    'bootstrapActive': false,
+    'rebuildToken': 'a' * 64,
+    'runtimeDelivery': 'remote',
+  };
+
+  Future<Finder> openRebuild(WidgetTester t) async {
+    // Ordinary startup needs nothing; the forced rootfs estimate is separate.
+    local.status = {..._status, 'initialized': true, 'runtimeDownloadBytes': 0, 'isMeteredNetwork': false};
+    await _app(t, local);
+    final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(t);
+    final entry = find.text('保留 /root 重建容器');
+    await t.ensureVisible(entry);
+    await _pump(t);
+    expect(find.textContaining('约 72 MB'), findsNothing);
+    return entry;
+  }
+
+  testWidgets('Rebuild rejects stale approval on a network switch and requires a new tap', (t) async {
+    final messenger = t.binding.defaultBinaryMessenger;
+    final native = GrassBagNativeBridge.instance;
+    native.resetEventStream();
+    messenger.setMockMethodCallHandler(_events, (call) async => null);
+    addTearDown(() {
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, null);
+    });
+    final entry = await openRebuild(t);
+    local.rebuild = {...rebuildQuote, 'isMeteredNetwork': false};
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('预计下载约 72 MB'), findsOneWidget);
+    expect(find.textContaining('当前网络按流量计费'), findsNothing);
+    final before = local.networkEvents;
+    await messenger.handlePlatformMessage(
+      _events.name,
+      _events.codec.encodeSuccessEnvelope({'type': 'network_changed', 'data': {'reason': 'network_switched'}}),
+      (_) {},
+    );
+    await _pump(t);
+    expect(local.networkEvents, greaterThan(before));
+    expect(local.rebuilds, isEmpty);
+    // Even an old, otherwise identical reply cannot authorize the new network.
+    await t.tap(find.text('开始重建'));
+    await _pump(t);
+    expect(local.rebuildReads, 2);
+    expect(local.rebuilds, isEmpty);
+    expect(find.text('网络已切换，请重新确认'), findsOneWidget);
+    local.rebuild = {...rebuildQuote, 'rebuildToken': 'b' * 64};
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('当前网络按流量计费'), findsOneWidget);
+    expect(find.textContaining('停止引擎、关闭终端'), findsOneWidget);
+    expect(find.textContaining('/root 下的项目、密钥和对话会保留'), findsOneWidget);
+    expect(find.textContaining('其他位置的改动可能丢失'), findsOneWidget);
+    await t.tap(find.text('开始重建'));
+    await _pump(t);
+    expect(local.rebuildReads, 4);
+    expect(local.rebuilds, ['b' * 64]);
+    expect(local.calls, isNot(contains('runtime.bootstrap')));
+    local.bootstrap.complete({'cancelled': true});
+    await _pump(t);
+    await _close(t);
+  });
+
+  testWidgets('Rebuild refuses missing, legacy and superseded budgets without reusing startup status', (t) async {
+    final entry = await openRebuild(t);
+    for (final invalid in [null, local.status, {...rebuildQuote, 'runtimeTotalBytes': 0}]) {
+      local.rebuild = invalid;
+      await t.tap(entry);
+      await _pump(t);
+      expect(find.text('开始重建'), findsNothing);
+      expect(local.rebuilds, isEmpty);
+      if (invalid == null) expect(find.textContaining('请检查网络后重试'), findsOneWidget);
+    }
+    final resume = {...rebuildQuote, 'hasPartialDownload': true, 'runtimeDownloadBytes': 1048576};
+    for (final changed in [null, rebuildQuote, {...resume, 'rebuildToken': 'd' * 64}]) {
+      local.rebuild = resume;
+      await t.tap(entry);
+      await _pump(t);
+      expect(find.textContaining('还需下载约 1.0 MB'), findsOneWidget);
+      local.rebuild = changed;
+      await t.tap(find.text('开始重建'));
+      await _pump(t);
+      expect(local.rebuilds, isEmpty);
+    }
+    await _close(t);
+  });
+
+  testWidgets('Rebuild prices both packages, respects cancel and Back, and confirms offline installs', (t) async {
+    final entry = await openRebuild(t);
+    local.rebuild = {...rebuildQuote, 'runtimeTotalBytes': 230477749, 'runtimeDownloadBytes': 230477749};
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('预计下载约 220 MB'), findsOneWidget);
+    await t.tap(find.text('取消').hitTestable().last);
+    await _pump(t);
+    local.rebuild = {...rebuildQuote, 'hasPartialDownload': true, 'runtimeDownloadBytes': 0};
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('校验失败时会重新下载'), findsOneWidget);
+    expect(find.textContaining('下载约 0 MB'), findsNothing);
+    await t.binding.handlePopRoute();
+    await _pump(t);
+    expect(local.rebuilds, isEmpty);
+    local.rebuild = {
+      ...rebuildQuote,
+      'runtimeDelivery': 'verified-cache',
+      'hasPartialDownload': true,
+      'isMeteredNetwork': false,
+      'runtimeDownloadBytes': 0,
+    };
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('本地安装包已校验'), findsOneWidget);
+    await t.tap(find.text('取消').hitTestable().last);
+    await _pump(t);
+    local.rebuild = {
+      ...rebuildQuote,
+      'runtimeDelivery': 'bundled',
+      'runtimeTotalBytes': 0,
+      'runtimeDownloadBytes': 0,
+      'hasBundledRuntimePayloads': true,
+      'isMeteredNetwork': false,
+    };
+    await t.tap(entry);
+    await _pump(t);
+    expect(find.textContaining('无需下载'), findsOneWidget);
+    expect(local.rebuilds, isEmpty);
+    await t.tap(find.text('开始重建'));
+    await _pump(t);
+    expect(local.rebuilds, ['a' * 64]);
+    local.bootstrap.complete({'cancelled': true});
+    await _pump(t);
+    await _close(t);
+  });
 
   testWidgets('A malformed status cannot act like a free download', (t) async {
     await _app(t, local);

@@ -623,7 +623,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 null
             }
             "runtime.status" -> withRuntime(result) { rt ->
-                val res = rt.getStatus()
+                val res = if (call.argument<Boolean>("forRebuild") == true) rt.getRebuildStatus() else rt.getStatus()
                 replySafe(result) { it.success(res) }
             }
             "runtime.bootstrap" -> withRuntime(result) { rt ->
@@ -678,7 +678,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 replySafe(result) { it.success(res) }
             }
             "runtime.rebuildContainer" -> withRuntime(result) { rt ->
-                rt.rebuildContainerPreserveHome { res ->
+                rt.rebuildContainerPreserveHome(call.argument<String>("rebuildToken")) { res ->
                     replySafe(result) { it.success(res) }
                 }
             }

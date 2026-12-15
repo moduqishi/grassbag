@@ -68,6 +68,7 @@ class NativeRuntimeStatus {
     this.sdcardMounted = false,
     this.useSystemProxy = false,
     this.installedToolkits = const [],
+    this.toolkitInventoryComplete = false,
     this.deviceAbi = 'arm64-v8a',
     this.sdkInt = 35,
   });
@@ -137,6 +138,8 @@ class NativeRuntimeStatus {
       sdcardMounted: m['sdcardMounted'] == true,
       useSystemProxy: m['useSystemProxy'] == true,
       installedToolkits: toolkits,
+      toolkitInventoryComplete: m['toolkitInventoryComplete'] == true &&
+          rawToolkits is List && rawToolkits.every((value) => value is String),
       deviceAbi: m['deviceAbi']?.toString() ?? 'arm64-v8a',
       sdkInt: (m['sdkInt'] as num?)?.toInt() ?? 35,
     );
@@ -203,6 +206,7 @@ class NativeRuntimeStatus {
   final bool sdcardMounted;
   final bool useSystemProxy;
   final List<String> installedToolkits;
+  final bool toolkitInventoryComplete;
   final String deviceAbi;
   final int sdkInt;
 
@@ -249,6 +253,8 @@ class NativeRuntimeStatus {
     String? executorMode,
     String? configuredExecutorMode,
     String? customRuntimeMirrorUrl,
+    List<String>? installedToolkits,
+    bool? toolkitInventoryComplete,
   }) {
     return NativeRuntimeStatus(
       initialized: initialized ?? this.initialized,
@@ -264,6 +270,9 @@ class NativeRuntimeStatus {
       dshBootstrapVersion: dshBootstrapVersion,
       dshPrevVersion: dshPrevVersion,
       bridgeVersion: bridgeVersion,
+      localBridgeState: localBridgeState,
+      localBridgeInstalledVersion: localBridgeInstalledVersion,
+      localBridgeArchiveSha256: localBridgeArchiveSha256,
       containerVersion: containerVersion,
       executorMode: executorMode ?? this.executorMode,
       configuredExecutorMode: configuredExecutorMode ?? this.configuredExecutorMode,
@@ -291,7 +300,8 @@ class NativeRuntimeStatus {
       bridgeReady: bridgeReady ?? this.bridgeReady,
       sdcardMounted: sdcardMounted,
       useSystemProxy: useSystemProxy,
-      installedToolkits: installedToolkits,
+      installedToolkits: installedToolkits ?? this.installedToolkits,
+      toolkitInventoryComplete: toolkitInventoryComplete ?? this.toolkitInventoryComplete,
       deviceAbi: deviceAbi,
       sdkInt: sdkInt,
     );
@@ -314,6 +324,9 @@ class NativeRuntimeStatus {
         other.dshBootstrapVersion == dshBootstrapVersion &&
         other.dshPrevVersion == dshPrevVersion &&
         other.bridgeVersion == bridgeVersion &&
+        other.localBridgeState == localBridgeState &&
+        other.localBridgeInstalledVersion == localBridgeInstalledVersion &&
+        other.localBridgeArchiveSha256 == localBridgeArchiveSha256 &&
         other.containerVersion == containerVersion &&
         other.executorMode == executorMode &&
         other.configuredExecutorMode == configuredExecutorMode &&
@@ -343,6 +356,7 @@ class NativeRuntimeStatus {
         other.useSystemProxy == useSystemProxy &&
         other.deviceAbi == deviceAbi &&
         other.sdkInt == sdkInt &&
+        other.toolkitInventoryComplete == toolkitInventoryComplete &&
         listEquals(other.installedToolkits, installedToolkits);
   }
 
@@ -361,6 +375,9 @@ class NativeRuntimeStatus {
         dshBootstrapVersion,
         dshPrevVersion,
         bridgeVersion,
+        localBridgeState,
+        localBridgeInstalledVersion,
+        localBridgeArchiveSha256,
         containerVersion,
         executorMode,
         configuredExecutorMode,
@@ -390,6 +407,7 @@ class NativeRuntimeStatus {
         useSystemProxy,
         deviceAbi,
         sdkInt,
+        toolkitInventoryComplete,
         Object.hashAll(installedToolkits),
       ]);
 }

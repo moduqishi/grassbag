@@ -285,6 +285,7 @@ class RuntimeController private constructor(
     private val hasProotBin: Boolean = File(nativeLibDirFile, "libproot.so").exists()
     @Volatile
     private var cachedInstalledToolkits: List<String>? = null
+    @Volatile private var lastToolkitScanFailureElapsedMs: Long = 0
     private val coalesceScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "grassbag-event-coalesce").apply { isDaemon = true }
     }
@@ -1916,10 +1917,12 @@ class RuntimeController private constructor(
             cachedInstalledToolkits?.let { return it }
         }
         val found = mutableListOf<String>()
-        if (isContainerExtracted()) found.add("core-node")
+        val containerReady = isContainerExtracted()
+        if (containerReady) found.add("core-node")
         // Read usr/bin directory listing once (detects both regular files and container-relative
         // alternatives symlinks like /usr/bin/convert without throwing Os.lstat ErrnoExceptions!).
-        val binEntries = File(ubuntuRoot, "usr/bin").list()?.toHashSet() ?: emptySet()
+        val binEntriesRead = File(ubuntuRoot, "usr/bin").list()
+        val binEntries = binEntriesRead?.toHashSet() ?: emptySet()
         if (binEntries.contains("adb") || isContainerAdbReady()) {
             found.add("android-adb")
         }
@@ -1953,7 +1956,12 @@ class RuntimeController private constructor(
             found.add("media-office")
         }
         val immutable = found.toList()
-        cachedInstalledToolkits = immutable
+        if (containerReady && binEntriesRead != null) {
+            cachedInstalledToolkits = immutable
+            lastToolkitScanFailureElapsedMs = 0
+        } else if (forceRefresh) {
+            cachedInstalledToolkits = null
+        }
         return immutable
     }
 
@@ -2749,16 +2757,36 @@ class RuntimeController private constructor(
     private fun isColdBootWindow(): Boolean =
         engineState == "starting" || (SystemClock.elapsedRealtime() - createdAtElapsedMs) < 5_000L
 
-    private fun refreshToolkitsAsyncIfMissing() {
+    private fun refreshToolkitsAsyncIfMissing(delayMs: Long) {
         if (cachedInstalledToolkits != null) return
+        val lastFailure = lastToolkitScanFailureElapsedMs
+        if (lastFailure > 0 && SystemClock.elapsedRealtime() - lastFailure < 5_000L) return
         if (!toolkitsRefreshing.compareAndSet(false, true)) return
-        worker.execute {
-            try {
-                detectInstalledToolkits(forceRefresh = true)
-            } catch (_: Throwable) {
-            } finally {
-                toolkitsRefreshing.set(false)
-            }
+        try {
+            coalesceScheduler.schedule({
+                try {
+                    worker.execute {
+                        try {
+                            if (cachedInstalledToolkits == null) {
+                                detectInstalledToolkits(forceRefresh = true)
+                                if (cachedInstalledToolkits != null) {
+                                    emit("toolkit_inventory_ready", emptyMap())
+                                } else {
+                                    lastToolkitScanFailureElapsedMs = SystemClock.elapsedRealtime()
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            lastToolkitScanFailureElapsedMs = SystemClock.elapsedRealtime()
+                        } finally {
+                            toolkitsRefreshing.set(false)
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    toolkitsRefreshing.set(false)
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            toolkitsRefreshing.set(false)
         }
     }
 
@@ -2853,14 +2881,12 @@ class RuntimeController private constructor(
         } else ""
         val hasPayloads = bundled.hasBundledRuntimePayloads()
         val dlEstimate = estimatePendingRemoteDownload(manifest, m, activeSlot, containerOk, slotOk)
-        val toolkits = cachedInstalledToolkits ?: if (inColdBoot) {
-            // Avoid synchronously listing all of `/usr/bin` during cold boot; return fast baseline
-            // and refresh off the critical path once DSH finishes starting.
-            if (containerOk) listOf("core-node") else emptyList()
-        } else {
-            refreshToolkitsAsyncIfMissing()
-            if (containerOk) listOf("core-node") else emptyList()
+        val toolkitSnapshot = if (containerOk) cachedInstalledToolkits else null
+        if (containerOk && toolkitSnapshot == null) {
+            // Keep the directory listing asynchronous and off the cold-start path.
+            refreshToolkitsAsyncIfMissing(if (inColdBoot) 5_000L else 0L)
         }
+        val toolkits = toolkitSnapshot ?: if (containerOk) listOf("core-node") else emptyList()
         return mapOf(
             "initialized" to (m.optBoolean("initialized", false) && extracted),
             "containerExtracted" to containerOk,
@@ -2885,6 +2911,7 @@ class RuntimeController private constructor(
             "sdcardMounted" to m.optBoolean("sdcardMounted", false),
             "useSystemProxy" to m.optBoolean("useSystemProxy", false),
             "installedToolkits" to toolkits,
+            "toolkitInventoryComplete" to (containerOk && toolkitSnapshot != null),
             "hasTawcroot" to hasTawcrootBin,
             "hasProot" to hasProotBin,
             "hasBundledAssets" to bundled.hasBundledAssets(),

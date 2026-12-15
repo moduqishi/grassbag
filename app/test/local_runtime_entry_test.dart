@@ -287,6 +287,59 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('waiting for Android toolkit inventory neither shows reinstall nor loses the bridge version',
+      (t) async {
+    local.status = {
+      ..._status, 'containerExtracted': true, 'slotExtracted': true,
+      'homePath': '/root', 'localBridgeState': 'bundled',
+      'localBridgeInstalledVersion': '0.2.9', 'localBridgeArchiveSha256': 'a' * 64,
+      'installedToolkits': ['core-node'], 'toolkitInventoryComplete': false,
+    };
+    final native = GrassBagNativeBridge.instance;
+    native.resetEventStream();
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_events, (call) async => null);
+    addTearDown(() {
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, null);
+    });
+    final ctrl = await _app(t, local);
+    final initialCalls = List<String>.of(local.calls);
+    final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(t);
+    Finder action(String title, String label) => find.descendant(
+      of: find.ancestor(of: find.text(title), matching: find.byType(GrassBagListTile)).first,
+      matching: find.text(label),
+    );
+    const python = 'Python 3.12 与 pip 工具链';
+    const media = 'FFmpeg / ImageMagick / Pandoc';
+    expect(action(python, '尚未核对'), findsOneWidget);
+    expect(action(media, '尚未核对'), findsOneWidget);
+    expect(action(python, '安装'), findsNothing);
+    Future<void> nativeEvent(String type, Map<String, Object> data) async {
+      await messenger.handlePlatformMessage(_events.name,
+        _events.codec.encodeSuccessEnvelope({'type': type, 'data': data}), (_) {});
+      await _pump(t);
+    }
+    await nativeEvent('engine_web_url', {'dshWebUrl': 'http://127.0.0.1:13081/'});
+    expect(ctrl.state.nativeRuntimeStatus.localBridgeInstalledVersion, '0.2.9');
+    expect(ctrl.state.nativeRuntimeStatus.localBridgeState, LocalBridgeState.bundled);
+
+    local.status = {...local.status, 'installedToolkits': ['core-node', 'python-uv'],
+      'toolkitInventoryComplete': true};
+    await nativeEvent('toolkit_inventory_ready', {});
+    expect(ctrl.state.nativeRuntimeStatus.toolkitInventoryComplete, isTrue);
+    expect(action(python, '已安装'), findsOneWidget);
+    expect(action(python, '安装'), findsNothing);
+    expect(action(media, '安装'), findsOneWidget);
+    expect(ctrl.state.nativeRuntimeStatus.localBridgeInstalledVersion, '0.2.9');
+    expect(local.calls, initialCalls);
+    await _close(t);
+  });
+
   for (final narrow in [false, true]) {
     testWidgets(
         'Android local setup is actionable above an open IME and draft warning (narrow: $narrow)',

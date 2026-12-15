@@ -6413,6 +6413,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               );
             });
           }
+        } else if (evt.type == 'toolkit_inventory_ready' && native.isAndroidNative) {
+          // A read-only status receipt: do not restart, auto-connect or change a proxy.
+          unawaited(_refreshToolkitInventoryOnly(native));
         } else if (evt.type == 'engine_state') {
           unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
         } else if (evt.type == 'accessibility_state') {
@@ -7726,6 +7729,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return fut;
   }
 
+  Future<void> _refreshToolkitInventoryOnly(GrassBagNativeBridge native) async {
+    final seq = _nativeStatusSeq;
+    final status = await native.getRuntimeStatus();
+    if (!mounted || seq != _nativeStatusSeq || status?.toolkitInventoryComplete != true) return;
+    final ready = status!;
+    if (!state.nativeRuntimeStatus.containerExtracted ||
+        ready.activeSlot != state.nativeRuntimeStatus.activeSlot ||
+        ready.containerVersion != state.nativeRuntimeStatus.containerVersion ||
+        ready.homePath != state.nativeRuntimeStatus.homePath) {
+      return;
+    }
+    final installed = ready.installedToolkits.toSet();
+    state = state.copyWith(
+      nativeRuntimeStatus: state.nativeRuntimeStatus.copyWith(
+        installedToolkits: ready.installedToolkits,
+        toolkitInventoryComplete: true,
+      ),
+      containerToolkits: [
+        for (final toolkit in state.containerToolkits)
+          toolkit.copyWith(installed: installed.contains(toolkit.id)),
+      ],
+    );
+  }
+
   Future<void> _refreshNativeStatusImpl({
     int? connectGen,
     bool skipAutoConnect = false,
@@ -7761,9 +7788,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       nextToolkits = [
         for (final tk in state.containerToolkits)
           tk.copyWith(
-            installed: installedSet.contains(tk.id) ||
-                ((tk.id == 'core-node' || tk.id == 'android-adb' || tk.id == 'agent-cli') &&
-                    rt.containerExtracted),
+            installed: installedSet.contains(tk.id),
           ),
       ];
       nextHosts = [

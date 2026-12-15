@@ -4704,8 +4704,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             child: GrassBagActivityIndicator(radius: 7.5, color: t.primary),
                           )
                         : GrassBagSquircleIcon(
-                            icon: tk.installed ? CupertinoIcons.checkmark_alt_circle_fill : CupertinoIcons.cube_box,
-                            color: tk.installed ? t.ok : t.primary,
+                            icon: rt.installedToolkits.contains(tk.id) ? CupertinoIcons.checkmark_alt_circle_fill : CupertinoIcons.cube_box,
+                            color: rt.installedToolkits.contains(tk.id) ? t.ok : t.primary,
                             size: 32,
                             iconSize: 15,
                           ),
@@ -4713,9 +4713,14 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     subtitle: Text(
                       tk.installing ? '正在部署中（可在上方容器日志查看实时进度）…' : '${tk.desc} · ${tk.sizeLabel}',
                     ),
-                    trailing: tk.installed
+                    trailing: rt.installedToolkits.contains(tk.id)
                         ? Text('已安装', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.ok))
-                        : GrassBagSecondaryGlassButton(
+                        : !tk.installing && !rt.toolkitInventoryComplete
+                            ? Text(
+                                rt.containerExtracted ? '尚未核对' : '需要容器',
+                                style: TextStyle(fontSize: 12, color: t.text3),
+                              )
+                            : GrassBagSecondaryGlassButton(
                             label: tk.installing ? '部署中…' : '安装',
                             height: 32,
                             padding: const EdgeInsets.symmetric(horizontal: 11),

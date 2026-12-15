@@ -2302,7 +2302,9 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          expect(find.text('按需下载本机 Ubuntu + DSH 环境'), findsOneWidget);
+          expect(find.text('本机运行环境'), findsOneWidget);
+          expect(find.textContaining('还需约 116 MB'), findsOneWidget);
+          expect(find.textContaining('Ubuntu 24.04 · Node 24 · DSH'), findsOneWidget);
           expect(find.text('继续下载'), findsOneWidget);
           expect(tester.takeException(), isNull);
         } finally {

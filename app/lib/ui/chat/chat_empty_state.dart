@@ -1331,10 +1331,10 @@ class _LocalRuntimeBanner extends StatelessWidget {
     } else if (!rt.initialized) {
       if (onlineSetup) {
         final size = '${rt.hasPartialDownload ? "还需约" : "约"} ${rt.formattedDownloadSize}';
-        title = '按需下载本机 Ubuntu + DSH 环境';
+        title = '本机运行环境';
         subtitle = '$size · ${rt.isMeteredNetwork ? "移动数据网络" : "支持断点续传"}\nUbuntu 24.04 · Node 24 · ${rt.bootstrapCoreLabel}';
       } else {
-        title = '本机 Linux + DSH 容器尚未部署';
+        title = '本机运行环境待部署';
         subtitle = '已内置 Ubuntu 24.04、Node 24 和 ${rt.bootstrapCoreLabel}，无需下载';
       }
     } else if (hasErr) {

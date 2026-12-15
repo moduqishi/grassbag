@@ -164,6 +164,52 @@ void main() {
     SharedPreferencesStorePlatform.instance = store;
   });
 
+  testWidgets('Android settings search reaches the local runtime without activating it', (t) async {
+    final ctrl = await _app(t, local, size: const Size(360, 740), scale: 1.5, dark: true);
+    final originalHost = ctrl.state.activeHostId;
+    final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(onOpenWebUi: () {}),
+    )));
+    await _pump(t);
+    final search = find.descendant(of: find.byType(SettingsPage), matching: find.byType(EditableText));
+    for (final term in ['连接桥', '工具链', 'gBridge', 'DSH 引擎', '本机引擎']) {
+      await t.enterText(search, term);
+      await _pump(t);
+      expect(find.text('本机环境与更新').hitTestable(), findsOneWidget, reason: term);
+      expect(find.text('没有匹配的设置'), findsNothing, reason: term);
+    }
+    await t.tap(find.text('本机环境与更新'));
+    await _pump(t);
+    expect(find.text('gbridge 内置连接桥'), findsOneWidget);
+    expect(find.text('DSH 引擎版本'), findsOneWidget);
+    expect(find.text('随运行环境安装'), findsOneWidget);
+    expect(find.textContaining('当前 v'), findsNothing);
+    expect(find.textContaining('连接助手 v'), findsNothing);
+    expect(find.textContaining('runtime-arm64-r2'), findsNothing);
+
+    // A bootstrap target is not an installed version. A retained slot is.
+    const current = '0.2.2-rc.5';
+    local.status = {..._status, 'dshBootstrapVersion': '0.3.0-rc.2'};
+    ctrl.state = ctrl.state.copyWith(nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status));
+    await _pump(t);
+    expect(find.text('部署时安装 v0.3.0-rc.2'), findsOneWidget);
+    local.status = {...local.status, 'slotExtracted': true, 'dshVersion': current};
+    ctrl.state = ctrl.state.copyWith(
+      nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status),
+      hosts: [
+        for (final host in ctrl.state.hosts)
+          if (host.isLocal) host.copyWith(dshVersion: current, dshLatest: current) else host,
+      ],
+    );
+    await _pump(t);
+    expect(find.text('当前 v$current'), findsOneWidget);
+    expect(find.text('部署时安装 v0.3.0-rc.2'), findsNothing);
+    expect(ctrl.state.activeHostId, originalHost);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
   testWidgets('Android local engine places the built-in bridge next to the DSH version', (tester) async {
     final ctrl = await _app(tester, local);
     final navigator = tester.state<NavigatorState>(find.byType(Navigator).first);

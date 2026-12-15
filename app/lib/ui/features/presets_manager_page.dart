@@ -107,11 +107,16 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
 
     // Shipped ("内置") presets live in the built-in section even though they are managed locally.
     final localPresets = filtered.where((p) => p.isLocal && !p.bundled).toList(growable: false);
-    final bundledPresets = filtered.where((p) => p.bundled).toList(growable: false);
+    // Export operates on the catalog, never on the filtered rows.
+    final bundledCount = slice.presets.where((p) => p.bundled).length;
+    final hasExportablePresets = bundledCount > 0 || slice.presets.any((p) => p.isLocal);
     final otherPresets = filtered.where((p) => !p.isLocal || p.bundled).toList(growable: false);
     final hasPendingRestart = slice.presets.any((p) => p.pendingRestart);
     final connected = slice.connectionPhase == ConnectionPhase.connected;
-    final isDirectMode = slice.isDirectMode;
+    final canManage = connected && !slice.isDirectMode;
+    final countLabel = q.isNotEmpty
+        ? '找到 ${filtered.length} 个预设'
+        : '${slice.presets.length} 个预设${bundledCount == 0 ? '' : ' · $bundledCount 个内置'}';
 
     return GrassBagGlassPage(
       child: Scaffold(
@@ -134,23 +139,23 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                           padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
                           sliver: SliverList.list(
                             children: [
-                              if (slice.connectionPhase != ConnectionPhase.connected) ...[
+                              if (!connected) ...[
                                 GrassBagStatusBanner(
                                   tone: GrassBagBannerTone.warn,
                                   icon: CupertinoIcons.wifi_exclamationmark,
                                   title: '未连接到 DSH 主机',
-                                  message: '导入、编辑与切换角色预设需要连接运行中的 DSH 主机。',
+                                  message: '连接后可切换预设。',
                                   borderRadius: 18,
                                   padding: const EdgeInsets.all(12),
                                 ),
                                 const SizedBox(height: 12),
                               ],
-                              if (slice.isDirectMode) ...[
+                              if (connected && slice.isDirectMode) ...[
                                 const GrassBagStatusBanner(
                                   tone: GrassBagBannerTone.info,
                                   icon: CupertinoIcons.info_circle_fill,
-                                  title: '直连模式只读提示',
-                                  message: '当前为无助手直连模式，可浏览和切换预设；导入、编辑与导出本地预设需要在宿主机安装 dsh-gbridge 插件。',
+                                  title: '直连模式可浏览和切换预设',
+                                  message: '导入、编辑和导出需在主机安装 dsh-gbridge。',
                                   borderRadius: 18,
                                   padding: EdgeInsets.all(12),
                                 ),
@@ -162,8 +167,8 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
                                   title: '新导入或修改的预设待重启生效',
                                   message: slice.isLocalHost
-                                      ? '预设包已写入 DSH 扩展目录，重启本机引擎后即可在对话中立即可用。'
-                                      : '预设包已写入目标主机 DSH 扩展目录，在目标主机重启服务后即可在对话中使用。',
+                                      ? '已保存到本机，重启引擎后即可使用。'
+                                      : '已保存到远程主机，重启该主机的 DSH 服务后即可使用。',
                                   borderRadius: 18,
                                   padding: const EdgeInsets.all(12),
                                   trailing: slice.isLocalHost
@@ -181,115 +186,77 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                 const SizedBox(height: 12),
                               ],
 
-                              // Quick-action hero bar (Import local file / Create new preset)
-                              _PresetHeroActionsCard(
-                                glassTier: slice.glassTier,
-                                enabled: slice.connectionPhase == ConnectionPhase.connected && !slice.isDirectMode,
-                                canExportAll: localPresets.isNotEmpty || bundledPresets.isNotEmpty,
-                                exportingAll: _exportingAll,
-                                onImport: () => showImportPresetSheet(context, ref),
-                                onCreate: () => showEditLocalPresetSheet(context, ref),
-                                onExportAll: _exportAllZip,
-                              ),
-                              const SizedBox(height: 12),
+                              if (canManage) ...[
+                                _PresetActions(
+                                  glassTier: slice.glassTier,
+                                  onImport: () => showImportPresetSheet(context, ref),
+                                  onCreate: () => showEditLocalPresetSheet(context, ref),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
 
-                              // Search box when >= 4 presets
-                              if (slice.presets.length >= 4) ...[
+                              // A refresh may shrink the catalog. Don't hide a live filter.
+                              if (slice.presets.length >= 4 || _query.isNotEmpty) ...[
                                 GrassBagGlassSearchBar(
                                   controller: _searchCtrl,
                                   tier: slice.glassTier,
-                                  placeholder: '筛选预设名称、ID 或描述…',
+                                  placeholder: '搜索预设',
                                   onChanged: (v) => setState(() => _query = v),
                                 ),
                                 const SizedBox(height: 14),
                               ],
-
-                              // Local imported / custom presets section
-                              GrassBagGroupedSection(
-                                header: '本地导入与自定义预设 (${localPresets.length})',
-                                footer: localPresets.isEmpty
-                                    ? '支持直接导入桌面端导出的 preset-*.zip（如小码酱预设）、DSH 0.2.x 扩展包或单文件 .yml / .json / .md 提示词。'
-                                    : null,
-                                dividerIndent: 60,
-                                children: localPresets.isEmpty
-                                    ? [
-                                        if (_query.trim().isNotEmpty)
-                                          GrassBagListTile(
-                                            leading: GrassBagSquircleIcon(
-                                              icon: CupertinoIcons.search,
-                                              color: t.text3,
-                                              size: 34,
-                                              iconSize: 16,
-                                            ),
-                                            title: Text(
-                                              '未找到包含「${_query.trim()}」的本地预设',
-                                              style: TextStyle(fontWeight: FontWeight.w600, color: t.text2),
-                                            ),
-                                            subtitle: const Text('轻点清除搜索条件'),
-                                            onTap: () {
-                                              _searchCtrl.clear();
-                                              setState(() => _query = '');
-                                            },
-                                          )
-                                        else
-                                          GrassBagListTile(
-                                            leading: GrassBagSquircleIcon(
-                                              icon: CupertinoIcons.tray_arrow_down_fill,
-                                              color: t.primary,
-                                              size: 34,
-                                              iconSize: 16,
-                                            ),
-                                            title: Text('还没有本地预设', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                                            subtitle: const Text('点击导入本地 .zip / .yml / .md 预设包或新建自定义预设'),
-                                            showChevron: true,
-                                            onTap: () {
-                                              if (!connected || isDirectMode) {
-                                                ctrl.showToast(
-                                                  !connected
-                                                      ? '请先连接到主机后再导入本地预设'
-                                                      : '直连模式暂不支持导入预设，请安装连接助手',
-                                                  tone: ToastTone.warn,
-                                                );
-                                                return;
-                                              }
-                                              showImportPresetSheet(context, ref);
-                                            },
-                                          ),
-                                      ]
-                                    : [
-                                        for (final p in localPresets)
-                                          _buildPresetRow(
-                                            context,
-                                            p,
-                                            isActive: slice.activePresetId == p.id,
-                                            t: t,
-                                            ctrl: ctrl,
-                                          ),
-                                      ],
-                              ),
-                              const SizedBox(height: 16),
-
-                              // Built-in & plugin-provided presets section
-                              GrassBagGroupedSection(
-                                header: '内置与插件预设 (${otherPresets.length})',
-                                dividerIndent: 60,
-                                children: otherPresets.isEmpty
-                                    ? [
-                                        GrassBagListTile(
-                                          title: Text('无匹配的内置预设', style: TextStyle(color: t.text3)),
+                              if (q.isNotEmpty && filtered.isEmpty)
+                                GrassBagEmptyStateCard(
+                                  icon: CupertinoIcons.search,
+                                  title: '没有匹配的预设',
+                                  subtitle: '试试名称、ID 或描述',
+                                  actionLabel: '清除搜索',
+                                  actionIcon: CupertinoIcons.xmark_circle,
+                                  tier: slice.glassTier,
+                                  onAction: () {
+                                    _searchCtrl.clear();
+                                    setState(() => _query = '');
+                                  },
+                                )
+                              else ...[
+                                if (localPresets.isEmpty && q.isEmpty && canManage)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                                    child: Text('还没有本地预设', style: TextStyle(color: t.text2, fontSize: 13)),
+                                  ),
+                                if (localPresets.isNotEmpty) ...[
+                                  GrassBagGroupedSection(
+                                    header: '本地预设 (${localPresets.length})',
+                                    dividerIndent: 60,
+                                    children: [
+                                      for (final p in localPresets)
+                                        _buildPresetRow(
+                                          context,
+                                          p,
+                                          isActive: slice.activePresetId == p.id,
+                                          t: t,
                                         ),
-                                      ]
-                                    : [
-                                        for (final p in otherPresets)
-                                          _buildPresetRow(
-                                            context,
-                                            p,
-                                            isActive: slice.activePresetId == p.id,
-                                            t: t,
-                                            ctrl: ctrl,
-                                          ),
-                                      ],
-                              ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 16),
+                                ],
+                                if (otherPresets.isNotEmpty)
+                                  GrassBagGroupedSection(
+                                    header: '内置与插件预设 (${otherPresets.length})',
+                                    dividerIndent: 60,
+                                    children: [
+                                      for (final p in otherPresets)
+                                        _buildPresetRow(
+                                          context,
+                                          p,
+                                          isActive: slice.activePresetId == p.id,
+                                          t: t,
+                                        ),
+                                    ],
+                                  )
+                                else if (connected && filtered.isEmpty && !canManage)
+                                  Text('暂无可用预设', style: TextStyle(color: t.text2)),
+                              ],
                             ],
                           ),
                         ),
@@ -305,54 +272,24 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
               right: 0,
               child: GrassBagUnifiedHeader(
                 title: '预设管理',
-                subtitle: bundledPresets.isEmpty
-                    ? '${slice.presets.length} 个预设 · ${localPresets.length} 个本地'
-                    : '${slice.presets.length} 个预设 · ${localPresets.length} 个本地 · ${bundledPresets.length} 个内置',
+                subtitle: countLabel,
                 tier: slice.glassTier,
                 scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    GrassBagGlassCircleButton(
-                      icon: CupertinoIcons.tray_arrow_down,
-                      tooltip: '导入本地预设',
-                      tier: slice.glassTier,
-                      useOwnLayer: false,
-                      onTap: () {
-                        if (!connected || isDirectMode) {
-                          ctrl.showToast(
-                            !connected
-                                ? '请先连接到主机后再导入本地预设'
-                                : '直连模式暂不支持导入预设，请安装连接助手',
-                            tone: ToastTone.warn,
-                          );
-                          return;
-                        }
-                        showImportPresetSheet(context, ref);
-                      },
-                    ),
-                    const SizedBox(width: 8),
-                    GrassBagGlassCircleButton(
-                      icon: CupertinoIcons.add,
-                      tooltip: '新建本地预设',
-                      tier: slice.glassTier,
-                      useOwnLayer: false,
-                      onTap: () {
-                        if (!connected || isDirectMode) {
-                          ctrl.showToast(
-                            !connected
-                                ? '请先连接到主机后再新建本地预设'
-                                : '直连模式暂不支持新建预设，请安装连接助手',
-                            tone: ToastTone.warn,
-                          );
-                          return;
-                        }
-                        showEditLocalPresetSheet(context, ref);
-                      },
-                    ),
-                  ],
-                ),
+                trailing: canManage && hasExportablePresets
+                    ? (_exportingAll
+                        ? const SizedBox.square(
+                            dimension: 44,
+                            child: Center(child: CupertinoActivityIndicator()),
+                          )
+                        : GrassBagGlassCircleButton(
+                            icon: CupertinoIcons.square_arrow_up,
+                            tooltip: '导出全部本地预设',
+                            tier: slice.glassTier,
+                            useOwnLayer: false,
+                            onTap: _exportAllZip,
+                          ))
+                    : null,
               ),
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
@@ -368,7 +305,6 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     PresetOption p, {
     required bool isActive,
     required GrassBagTokens t,
-    required GrassBagController ctrl,
   }) {
     final iconColor = p.isBroken
         ? t.err
@@ -384,45 +320,33 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
             : (p.source == 'plugin' ? CupertinoIcons.cube_box_fill : CupertinoIcons.compass_fill));
 
     return GrassBagListTile(
+      selected: isActive,
+      showChevron: true,
       leading: GrassBagSquircleIcon(
         icon: iconData,
         color: iconColor,
         size: 36,
         iconSize: 17,
-        filled: isActive || p.isDefault,
+        filled: isActive,
       ),
-      title: Row(
+      title: Wrap(
+        spacing: 5,
+        runSpacing: 3,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Flexible(
-            child: Text(
-              p.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
-            ),
+          Text(
+            p.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontWeight: FontWeight.w600, color: isActive ? t.primary : t.text),
           ),
-          if (p.isDefault) ...[
-            const SizedBox(width: 6),
-            _PresetTag(label: '默认', color: t.primary, bg: t.primarySoft),
-          ],
-          if (p.bundled) ...[
-            const SizedBox(width: 5),
-            _PresetTag(label: '内置', color: t.primary, bg: t.primarySoft),
-          ] else if (p.isLocal) ...[
-            const SizedBox(width: 5),
-            _PresetTag(label: '本地', color: t.ok, bg: t.okSoft),
-          ] else if (p.source == 'plugin') ...[
-            const SizedBox(width: 5),
+          if (p.isDefault) _PresetTag(label: '默认', color: t.primary, bg: t.primarySoft),
+          if (p.bundled)
+            _PresetTag(label: '内置', color: t.primary, bg: t.primarySoft)
+          else if (p.source == 'plugin')
             _PresetTag(label: '插件', color: t.dusk, bg: t.dusk.withValues(alpha: 0.14)),
-          ],
-          if (p.pendingRestart) ...[
-            const SizedBox(width: 5),
-            _PresetTag(label: '待重启', color: t.warn, bg: t.warnSoft),
-          ],
-          if (p.isBroken) ...[
-            const SizedBox(width: 5),
-            _PresetTag(label: '异常', color: t.err, bg: t.errSoft),
-          ],
+          if (p.pendingRestart) _PresetTag(label: '待重启', color: t.warn, bg: t.warnSoft),
+          if (p.isBroken) _PresetTag(label: '异常', color: t.err, bg: t.errSoft),
         ],
       ),
       subtitle: Text(
@@ -431,124 +355,55 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
             : (p.desc.isNotEmpty
                 ? p.desc
                 : 'ID: ${p.id}${p.pluginCount != null ? ' · ${p.pluginCount} 个内置模块' : ''}'),
-        maxLines: 2,
+        maxLines: MediaQuery.textScalerOf(context).scale(12) > 15 ? 4 : 2,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(color: p.isBroken ? t.err : t.text2),
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (isActive)
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: Icon(CupertinoIcons.checkmark_circle_fill, size: 18, color: t.primary),
-            ),
-          Icon(CupertinoIcons.chevron_right, size: 15, color: t.text3),
-        ],
       ),
       onTap: () => showPresetDetailSheet(context, ref, p),
     );
   }
 }
 
-class _PresetHeroActionsCard extends StatelessWidget {
-  const _PresetHeroActionsCard({
+class _PresetActions extends StatelessWidget {
+  const _PresetActions({
     required this.glassTier,
-    required this.enabled,
-    this.canExportAll = false,
-    this.exportingAll = false,
     required this.onImport,
     required this.onCreate,
-    this.onExportAll,
   });
 
   final GrassBagGlassTier glassTier;
-  final bool enabled;
-  final bool canExportAll;
-  final bool exportingAll;
   final VoidCallback onImport;
   final VoidCallback onCreate;
-  final VoidCallback? onExportAll;
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GrassBagCard(
-      borderRadius: 20,
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return LayoutBuilder(builder: (context, constraints) {
+      final compact = constraints.maxWidth < 12 * MediaQuery.textScalerOf(context).scale(15) + 112;
+      return Row(
         children: [
-          Row(
-            children: [
-              GrassBagSquircleIcon(
-                icon: CupertinoIcons.sparkles,
-                color: t.primary,
-                size: 36,
-                iconSize: 18,
-                filled: true,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '智能体角色预设包',
-                      style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: t.text),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '支持导入 .zip / .tgz / .yml / .json / .md，自动封装为标准 DSH 预设包',
-                      style: TextStyle(fontSize: 12.5, color: t.text2, height: 1.35),
-                    ),
-                  ],
-                ),
-              ),
-              if (enabled && canExportAll && onExportAll != null) ...[
-                const SizedBox(width: 8),
-                GrassBagSecondaryGlassButton(
-                  label: exportingAll ? '导出中…' : '批量导出',
-                  icon: CupertinoIcons.square_arrow_up,
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  tier: glassTier,
-                  insideGlass: true,
-                  enabled: !exportingAll,
-                  onTap: exportingAll ? null : onExportAll,
-                ),
-              ],
-            ],
+          Expanded(
+            child: GrassBagPrimaryGlassButton(
+              label: compact ? '导入' : '导入本地预设',
+              icon: CupertinoIcons.tray_arrow_down,
+              height: 48,
+              tier: glassTier,
+              onTap: onImport,
+            ),
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagPrimaryGlassButton(
-                  label: '导入本地预设',
-                  icon: CupertinoIcons.tray_arrow_down_fill,
-                  height: 40,
-                  tier: glassTier,
-                  onTap: enabled ? onImport : null,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: '新建预设',
-                  icon: CupertinoIcons.plus_circle_fill,
-                  height: 40,
-                  tier: glassTier,
-                  insideGlass: true,
-                  accentForeground: true,
-                  onTap: enabled ? onCreate : null,
-                ),
-              ),
-            ],
+          const SizedBox(width: 10),
+          Expanded(
+            child: GrassBagSecondaryGlassButton(
+              label: compact ? '新建' : '新建预设',
+              icon: CupertinoIcons.add,
+              height: 48,
+              tier: glassTier,
+              accentForeground: true,
+              onTap: onCreate,
+            ),
           ),
         ],
-      ),
-    );
+      );
+    });
   }
 }
 

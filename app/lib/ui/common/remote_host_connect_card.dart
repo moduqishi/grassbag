@@ -689,7 +689,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             key: const ValueKey('pair-link-input'),
             controller: _addrCtrl,
             focusNode: _addrFocus,
-            placeholder: '粘贴电脑配对链接或 dsh web 启动链接',
+            placeholder: '连接地址',
             insideGlass: true,
             monospace: true,
             keyboardType: TextInputType.url,

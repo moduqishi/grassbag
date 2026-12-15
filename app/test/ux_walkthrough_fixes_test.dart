@@ -166,8 +166,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Disconnected host promotes "连接与主机" above "DSH 核心设置"
-      final hostGroupY = tester.getTopLeft(find.text('连接与主机')).dy;
+      // Promote the host shortcut above DSH settings only once on phones.
+      expect(find.text('本机与远程主机'), findsNothing);
+      final hostGroupY = tester.getTopLeft(find.byKey(const ValueKey('settings-hero-host-pill'))).dy;
       final coreGroupY = tester.getTopLeft(find.text('DSH 核心设置')).dy;
       expect(hostGroupY, lessThan(coreGroupY));
 

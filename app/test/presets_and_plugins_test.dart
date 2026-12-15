@@ -159,6 +159,52 @@ void main() {
     expect(find.text('还没有本地预设'), findsOneWidget);
   });
 
+  testWidgets('Preset search survives a shorter refresh, with one recovery and stable export scope', (tester) async {
+    tester.view.physicalSize = const Size(360, 740);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+    const catalog = [
+      PresetOption(id: 'day', name: '日常写作', desc: '润色文字', source: 'local'),
+      PresetOption(id: 'brief', name: '会议助手', desc: '整理要点', source: 'local'),
+      PresetOption(id: 'standard', name: '标准模式', desc: '日常任务'),
+      PresetOption(id: 'light', name: '轻量', desc: '日常问答'),
+    ];
+    await tester.pumpWidget(_wrapWithState(
+      (base) => base.copyWith(
+        glassTier: GrassBagGlassTier.solid,
+        connectionPhase: ConnectionPhase.connected,
+        presets: catalog,
+      ),
+      const PresetsManagerPage(),
+    ));
+    await tester.pumpAndSettle();
+    final search = find.byType(EditableText);
+    await tester.enterText(search, 'STANDARD');
+    await tester.pumpAndSettle();
+    expect(find.text('标准模式'), findsOneWidget);
+    expect(find.text('找到 1 个预设'), findsOneWidget);
+    expect(find.text('还没有本地预设'), findsNothing);
+    expect(find.byTooltip('导出全部本地预设'), findsOneWidget);
+
+    final scope = ProviderScope.containerOf(tester.element(find.byType(PresetsManagerPage)), listen: false);
+    final ctrl = scope.read(appProvider.notifier);
+    ctrl.state = ctrl.state.copyWith(presets: catalog.take(2).toList());
+    await tester.pumpAndSettle();
+    expect(search, findsOneWidget);
+    expect(find.text('没有匹配的预设'), findsOneWidget);
+    expect(find.text('清除搜索').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('导出全部本地预设'), findsOneWidget);
+    await tester.tap(find.text('清除搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('日常写作'), findsOneWidget);
+    expect(find.text('会议助手'), findsOneWidget);
+    expect(find.text('没有匹配的预设'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Preset detail sheet shows retry banner on null detail and blocks edit/select when broken', (
     tester,
   ) async {

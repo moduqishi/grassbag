@@ -808,7 +808,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '选择你的运行方式',
+                '选择运行方式',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 23,
@@ -820,10 +820,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 6),
               Text(
                 _isAndroidDevice
-                    ? '可在手机本机独立部署，也可随时免插件直连电脑上的 DeepSeek Harness'
+                    ? '本机无需电脑，直连无需插件。'
                     : (GrassBagAppleNativeUi.isIosOrIpad
-                        ? '扫码或粘贴链接，秒连 Mac / Windows / Linux 电脑上的 DeepSeek Harness'
-                        : '自动探测本机 Mac 上的 DSH Desktop / dsh web，或连接局域网与远程服务器'),
+                        ? '扫码或粘贴链接，连接电脑上的 DSH。'
+                        : '使用本机 DSH 服务，或连接远程主机。'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, height: 1.42, color: t.text2),
               ),
@@ -843,8 +843,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                             : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
                         subtitle: _isAndroidDevice
                             ? (localInstalled
-                                ? (localReady ? '引擎运行中' : '已安装 · 无需下载')
-                                : (isRemoteThin ? '按需下载 · 约 $downloadSizeLabel' : '内置 Ubuntu'))
+                                ? (localReady ? '引擎运行中' : '已安装')
+                                : (isRemoteThin ? '约 $downloadSizeLabel' : '内置 Ubuntu'))
                             : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
                         badge: localReady
                             ? '已就绪'
@@ -859,7 +859,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       child: _ModeChoiceCard(
                         icon: CupertinoIcons.desktopcomputer,
                         title: '连接远程电脑',
-                        subtitle: 'Mac / PC / 服务器',
+                        subtitle: '电脑或服务器',
                         badge: remoteConnected ? '已接入' : '免装插件',
                         badgeOk: remoteConnected,
                         selected: _selectedMode == 1,
@@ -921,7 +921,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                       children: [
                                         Text(
                                           _isAndroidDevice
-                                              ? '本机 Ubuntu + DSH 运行时'
+                                              ? '本机 DSH 环境'
                                               : '本地 DeepSeek Harness',
                                           style: TextStyle(
                                             fontSize: 15,
@@ -949,7 +949,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         : isRemoteThin
                                             ? (rt.hasPartialDownload
                                                 ? '上次下载未完成，还剩约 $downloadSizeLabel。可以从断点继续。'
-                                                : '首次使用需下载约 $downloadSizeLabel 的运行环境，支持断点续传和 SHA-256 校验。使用云端模型时仍需联网。')
+                                                : '下载支持断点续传和 SHA-256 校验。使用云端模型仍需联网。')
                                             : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
                                     : '当前非 Android 设备，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
                                 style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
@@ -1803,8 +1803,6 @@ class _ModeChoiceCard extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 14,
               fontWeight: FontWeight.w600,
@@ -1814,8 +1812,6 @@ class _ModeChoiceCard extends StatelessWidget {
           const SizedBox(height: 2),
           Text(
             subtitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 11.5, color: t.text3),
           ),
         ],

@@ -128,6 +128,9 @@ class AllFeaturesPage extends ConsumerWidget {
     final jobsSupported = domainSupported('jobs');
     final subagentsSupported = domainSupported('subagents');
     final sduiSupported = domainSupported('sdui');
+    final directSdui = state.activeHost.directMode ||
+        caps?.bridgeVersion == 'direct' ||
+        caps?.domains['sdui']?.reason == 'direct_mode';
 
     void notifyUnsupported(String featureName, String domain) {
       final isDirect = state.activeHost.directMode || caps?.bridgeVersion == 'direct';
@@ -159,11 +162,9 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'tray.fill',
             color: state.pendingInboxCount > 0 ? t.warn : t.primary,
             title: '待处理收件箱',
-            subtitle: state.pendingInboxCount > 0
-                ? '待审批、待回答、失败任务与未发送消息'
-                : '集中查看审批、提问、失败任务与未发送草稿',
+            subtitle: '审批、提问与重试',
             badgeText: state.pendingInboxCount > 0
-                ? '${state.pendingInboxCount} 项待处理'
+                ? '${state.pendingInboxCount} 项'
                 : null,
             badgeColor: t.warn,
             badgeBg: t.warnSoft,
@@ -184,7 +185,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'folder.fill',
             color: t.primary,
             title: '对话详情',
-            subtitle: '文件、改动、进度与用量',
+            subtitle: '文件、进度与用量',
             badgeText: state.workspaceDiffs.isNotEmpty
                 ? '${state.workspaceDiffs.length} 改动'
                 : null,
@@ -202,7 +203,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'terminal.fill',
             color: t.isDark ? const Color(0xFF94A3B8) : const Color(0xFF3E5368),
             title: '终端',
-            subtitle: '多标签 · 本地与远程命令行',
+            subtitle: '本机与远程命令行',
             onTap: onOpenTerminal,
           ),
           _FeatureTileSpec(
@@ -210,7 +211,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'arrow.triangle.branch',
             color: t.dusk,
             title: '协作子代理',
-            subtitle: subagentsSupported ? '并发任务流与实时补充指令' : '当前主机未启用子代理接口',
+            subtitle: subagentsSupported ? '分派任务，补充指令' : '主机未启用子代理',
             badgeText: !subagentsSupported
                 ? '不可用'
                 : (state.subagents.isNotEmpty ? '${state.subagents.length} 条' : null),
@@ -227,7 +228,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'globe',
             color: t.isDark ? const Color(0xFF45B9AA) : const Color(0xFF34766F),
             title: '官方网页版',
-            subtitle: '一键免密进入完整 Web 端',
+            subtitle: '打开 DSH 网页版',
             onTap: onOpenWebUi,
           ),
         ],
@@ -239,11 +240,8 @@ class AllFeaturesPage extends ConsumerWidget {
             icon: CupertinoIcons.cube_box_fill,
             symbol: 'shippingbox.fill',
             color: t.primary,
-            title: '小程序与应用工坊',
-            subtitle: '基于 UI 转接层定制与运行原生小程序',
-            badgeText: '原生定制',
-            badgeColor: t.primary,
-            badgeBg: t.primarySoft,
+            title: '小程序工坊',
+            subtitle: '用 AI 创建或导入',
             onTap: () => pushOrCall(
               null,
               (_) => MiniAppsCenterPage(onOpenHostSettings: onOpenHosts),
@@ -254,7 +252,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'square.stack.3d.up.fill',
             color: t.ok,
             title: '插件与市场',
-            subtitle: pluginsSupported ? '详情、有界面插件与市场安装' : '当前主机未开放插件管理',
+            subtitle: pluginsSupported ? '安装和管理插件' : '主机未开放插件管理',
             badgeText: !pluginsSupported
                 ? '不可用'
                 : (state.plugins.where((p) => !p.isHiddenCore && p.installed).isNotEmpty
@@ -271,7 +269,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'sparkles',
             color: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
             title: '预设管理',
-            subtitle: '本地 .zip/.yml/.md 导入、编辑与导出',
+            subtitle: '切换、编辑和导入',
             badgeText: state.presets.isNotEmpty ? '${state.presets.length} 预设' : null,
             badgeColor: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
             badgeBg: (t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E))
@@ -283,7 +281,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'clock.fill',
             color: t.warn,
             title: '定时任务',
-            subtitle: scheduleSupported ? '按计划周期自动触发执行' : '当前主机未启用定时任务域',
+            subtitle: scheduleSupported ? '按计划自动执行' : '主机未启用定时任务',
             badgeText: !scheduleSupported
                 ? '不可用'
                 : (state.activeScheduleCount > 0
@@ -300,7 +298,7 @@ class AllFeaturesPage extends ConsumerWidget {
             symbol: 'waveform.path.ecg',
             color: t.isDark ? const Color(0xFF34D399) : const Color(0xFF0E9F6E),
             title: '后台任务',
-            subtitle: jobsSupported ? '长耗时命令与实时日志流' : '当前主机未开放后台任务域',
+            subtitle: jobsSupported ? '查看进度和日志' : '主机未开放后台任务',
             badgeText: !jobsSupported
                 ? '不可用'
                 : (state.runningJobsCount > 0
@@ -318,10 +316,10 @@ class AllFeaturesPage extends ConsumerWidget {
             color: t.isDark ? const Color(0xFFF472B6) : const Color(0xFFC026D3),
             title: '诊断与扩展',
             subtitle: sduiSupported
-                ? '动态交互面板与系统诊断'
-                : '需安装连接助手插件（直连模式不可用）',
+                ? '扩展面板与诊断'
+                : (directSdui ? '直连不支持扩展面板' : '主机未启用扩展面板'),
             badgeText: !sduiSupported
-                ? '需装助手'
+                ? (directSdui ? '需装助手' : '不可用')
                 : (state.sduiSurfaces.isNotEmpty ? '${state.sduiSurfaces.length} 面板' : null),
             badgeColor: !sduiSupported
                 ? t.warn
@@ -345,10 +343,10 @@ class AllFeaturesPage extends ConsumerWidget {
             color: t.isDark ? const Color(0xFF818CF8) : const Color(0xFF4B67B4),
             title: '主机与环境',
             subtitle: state.activeHost.needsAuth
-                ? '待授权 · 点击连接远程设备'
+                ? '连接远程设备'
                 : (state.connectionPhase != ConnectionPhase.connected
-                    ? '未连接 · 检查本机或远程主机'
-                    : '本机容器与远程设备管理'),
+                    ? '检查主机连接'
+                    : '管理本机和远程设备'),
             badgeText: state.activeHost.needsAuth
                 ? '待授权'
                 : (hostNeedsAttention
@@ -368,7 +366,7 @@ class AllFeaturesPage extends ConsumerWidget {
               symbol: 'iphone',
               color: t.isDark ? const Color(0xFF4DA3E8) : const Color(0xFF2B7FC3),
               title: '操控手机',
-              subtitle: phoneReady ? '无障碍已就绪 · 安全护栏保护' : '去开启无障碍与安全护栏',
+              subtitle: '无障碍与安全护栏',
               badgeText: phoneReady ? '已就绪' : '待开启',
               badgeColor: phoneReady ? t.ok : t.warn,
               badgeBg: phoneReady ? t.okSoft : t.warnSoft,
@@ -383,8 +381,11 @@ class AllFeaturesPage extends ConsumerWidget {
     final botPad = metrics.bottomSafeInset;
     final textScaleFactor =
         MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
-    final cardExtent =
-        (isWide ? 124.0 : 122.0) * (1.0 + (textScaleFactor - 1.0) * 0.72);
+    final columns = isWide ? 4 : 2;
+    final tileWidth = ((isWide ? 780.0 : sz.width) - 32 - 10 * (columns - 1)) / columns;
+    // Reserve a second title line only if the six-character heading needs it.
+    final wrapTitle = tileWidth - 24 < 6 * 14.5 * textScaleFactor;
+    final cardExtent = 64 + (wrapTitle ? 80.0 : 60.0) * textScaleFactor;
 
     // Both renderers use the exact same filtered features, live badges,
     // connection checks and navigation closures. Never dispatch a command
@@ -414,7 +415,7 @@ class AllFeaturesPage extends ConsumerWidget {
         children.add(GbElementNode(
           id: GbNodeId('features:grid:$index'),
           kind: GbElement.grid,
-          props: {'columns': isWide ? 4 : 2, 'spacing': 10},
+          props: {'columns': columns, 'spacing': 10},
           children: [
             for (final tile in group.tiles)
               GbElementNode(
@@ -491,7 +492,7 @@ class AllFeaturesPage extends ConsumerWidget {
                             padding: const EdgeInsets.symmetric(horizontal: 16),
                             sliver: SliverGrid(
                               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: isWide ? 4 : 2,
+                                crossAxisCount: columns,
                                 mainAxisSpacing: 10,
                                 crossAxisSpacing: 10,
                                 mainAxisExtent: cardExtent,
@@ -550,7 +551,6 @@ class _FeatureGridCard extends StatelessWidget {
         padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -586,16 +586,19 @@ class _FeatureGridCard extends StatelessWidget {
                 ],
               ],
             ),
+            // Anchor titles to the icon, not to the number of caption lines.
+            SizedBox(height: MediaQuery.textScalerOf(context).scale(9).clamp(9.0, 14.0)),
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
                   spec.title,
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 14.5,
+                    height: 1.3,
                     fontWeight: FontWeight.w600,
                     letterSpacing: -0.2,
                     color: t.text,

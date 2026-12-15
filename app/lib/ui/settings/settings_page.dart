@@ -71,7 +71,8 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.mcp: 'mcp 工具 服务器 协议 stdio sse http server',
   SettingsSection.plugins: '插件 市场 扩展 模块 cordis plugin market',
   SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu dsh proot tawcroot',
-  SettingsSection.local: '本机 容器 插件 gbridge 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
+  SettingsSection.local:
+      '本机 容器 本机引擎 引擎更新 dsh引擎 dsh 引擎 内置连接桥 连接桥更新 gbridge 工具链 toolkit 备份 下载源 镜像 槽位 分区 ubuntu proot tawcroot mirror backup proxy',
   SettingsSection.appearance:
       '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 通透 着色 柔化 高光 dark light glass theme accent liquid frosted solid refraction dispersion tint diffusion highlights',
   SettingsSection.permissions:
@@ -974,7 +975,23 @@ class _SettingsNavList extends ConsumerWidget {
     final hostItem = deviceItems.first;
     final otherDeviceItems = deviceItems.skip(1).toList(growable: false);
 
+    // The local detail normally lives under Hosts. Make it searchable directly
+    // without adding a second permanent host row or switching the active host.
+    final searchLocal = q.isNotEmpty &&
+        GrassBagNativeBridge.instance.isAndroidNative &&
+        !manifestSections.any((section) => section.id == SettingsSection.local.manifestId);
     final groups = [
+      if (searchLocal)
+        ('本机', [
+          (
+            SettingsSection.local,
+            CupertinoIcons.device_phone_portrait,
+            t.primary,
+            SettingsSection.local.title,
+            'DSH 引擎、连接桥与工具链',
+            false,
+          ),
+        ]),
       if (hostDisconnected) ('连接与主机', [hostItem]),
       if (dynamicDshCore.isNotEmpty) ('DSH 核心设置', dynamicDshCore),
       if (dynamicDshCaps.isNotEmpty) ('DSH 能力与扩展', dynamicDshCaps),
@@ -1000,6 +1017,15 @@ class _SettingsNavList extends ConsumerWidget {
             it.$1,
     ];
     final hasAnySearchHit = q.isEmpty || matchedSections.isNotEmpty;
+    final configuredCount = state.providerCredentials.where((p) => p.configured).length;
+    final accountSummary = configuredCount == 0
+        ? state.accountSummaryLabel
+        : '${state.accountSummaryLabel} · $configuredCount 个渠道';
+    final useSubtitles = MediaQuery.textScalerOf(context).scale(15) > 18 ||
+        MediaQuery.sizeOf(context).width < 360;
+    bool summaryBelow(SettingsSection section) =>
+        useSubtitles || permissionSummary(section) || section == SettingsSection.local;
+
     Widget buildGrassBagMenu() => ListView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
@@ -1021,7 +1047,7 @@ class _SettingsNavList extends ConsumerWidget {
         // Layer-1 Fresnel search capsule inside scrolling ListView (zero scrolling GPU readback!)
         GrassBagGlassSearchBar(
           controller: searchCtrl,
-          placeholder: '搜索设置（如 无障碍、代理、中转、深色）',
+          placeholder: '搜索设置',
           tier: state.glassTier,
           insideGlass: true,
           onChanged: onQueryChanged,
@@ -1104,7 +1130,7 @@ class _SettingsNavList extends ConsumerWidget {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${state.accountSummaryLabel} · ${state.providerCredentials.where((p) => p.configured).length} 个渠道已就绪',
+                                accountSummary,
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontFeatures: const [FontFeature.tabularFigures()],
@@ -1120,64 +1146,66 @@ class _SettingsNavList extends ConsumerWidget {
                     ),
                   ),
                 ),
-                const SizedBox(height: 11),
-                GrassBagSpringTap(
-                  key: const ValueKey('settings-hero-host-pill'),
-                  onTap: () => onSelect(SettingsSection.hosts),
-                  pressedScale: 0.985,
-                  enablePointerGlow: false,
-                  haptic: true,
-                  child: GrassBagFresnelGlassSurface(
-                    borderRadius: 12,
-                    innerWell: true,
-                    interactive: true,
-                    tintColor: hostDisconnected ? t.warnSoft : null,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                    child: Row(
-                      children: [
-                        GrassBagStatusDot(
-                          size: 8,
-                          pulsing: state.hostIsConnecting(curHost),
-                          color: state.hostIsHealthy(curHost)
-                              ? t.ok
-                              : (curHost.needsAuth || state.hostIsConnecting(curHost)
-                                  ? t.primary
-                                  : (state.hostHasError(curHost) ? t.err : t.warn)),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            curHost.isLocal
-                                ? (state.hostIsHealthy(local)
-                                    ? (isSplit
-                                        ? '本机 · v${local.dshVersion} 运行中'
-                                        : '本机 · DSH v${local.dshVersion} 运行中')
-                                    : '本机 · ${state.hostStatusBadge(local)}')
-                                : '${curHost.name} · ${curHost.bridged ? '增强模式' : (curHost.directMode && curHost.online ? '原生直连' : (curHost.needsAuth ? '待授权' : (curHost.online ? '基础模式' : '未连接')))}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: hostDisconnected ? t.text : t.text2,
+                if (q.isEmpty) ...[
+                  const SizedBox(height: 11),
+                  GrassBagSpringTap(
+                    key: const ValueKey('settings-hero-host-pill'),
+                    onTap: () => onSelect(SettingsSection.hosts),
+                    pressedScale: 0.985,
+                    enablePointerGlow: false,
+                    haptic: true,
+                    child: GrassBagFresnelGlassSurface(
+                      borderRadius: 12,
+                      innerWell: true,
+                      interactive: true,
+                      tintColor: hostDisconnected ? t.warnSoft : null,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                      child: Row(
+                        children: [
+                          GrassBagStatusDot(
+                            size: 8,
+                            pulsing: state.hostIsConnecting(curHost),
+                            color: state.hostIsHealthy(curHost)
+                                ? t.ok
+                                : (curHost.needsAuth || state.hostIsConnecting(curHost)
+                                    ? t.primary
+                                    : (state.hostHasError(curHost) ? t.err : t.warn)),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              curHost.isLocal
+                                  ? (state.hostIsHealthy(local)
+                                      ? (isSplit
+                                          ? '本机 · v${local.dshVersion} 运行中'
+                                          : '本机 · DSH v${local.dshVersion} 运行中')
+                                      : '本机 · ${state.hostStatusBadge(local)}')
+                                  : '${curHost.name} · ${curHost.bridged ? '增强模式' : (curHost.directMode && curHost.online ? '原生直连' : (curHost.needsAuth ? '待授权' : (curHost.online ? '基础模式' : '未连接')))}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: hostDisconnected ? t.text : t.text2,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          hostDisconnected ? '去连接主机' : '主机管理',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: t.primary,
+                          const SizedBox(width: 8),
+                          Text(
+                            hostDisconnected ? '去连接主机' : '主机管理',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.primary,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 2),
-                        Icon(CupertinoIcons.chevron_right, size: 12.5, color: t.primary),
-                      ],
+                          const SizedBox(width: 2),
+                          Icon(CupertinoIcons.chevron_right, size: 12.5, color: t.primary),
+                        ],
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -1187,6 +1215,10 @@ class _SettingsNavList extends ConsumerWidget {
         for (final g in groups) ...[
           Builder(builder: (_) {
             final items = g.$2
+                // On phones the account card already contains this same shortcut.
+                // Keep the separate split-view selection and update indicator.
+                .where((it) => q.isNotEmpty || isSplit || it.$1 != SettingsSection.hosts ||
+                    (curHost.isLocal && local.hasLocalUpdates))
                 .where(
                   (it) => settingsSectionMatchesQuery(
                     it.$1,
@@ -1219,17 +1251,17 @@ class _SettingsNavList extends ConsumerWidget {
                       ),
                       title: Text(
                         item.$4,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        maxLines: summaryBelow(item.$1) ? null : 1,
+                        overflow: summaryBelow(item.$1) ? null : TextOverflow.ellipsis,
                       ),
                       // Never compress the active permission into a trailing ellipsis.
                       // The native item already uses a multiline subtitle for this same value.
-                      subtitle: permissionSummary(item.$1)
+                      subtitle: summaryBelow(item.$1)
                           ? Text(item.$5, softWrap: true,
                               style: TextStyle(color: item.$6 ? t.warn : t.text2, height: 1.4, fontSize: 13))
                           : null,
-                      showChevron: permissionSummary(item.$1) && !isSplit,
-                      trailing: permissionSummary(item.$1) ? null : Row(
+                      showChevron: summaryBelow(item.$1) && !isSplit,
+                      trailing: summaryBelow(item.$1) ? null : Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           if (item.$6)
@@ -1287,8 +1319,8 @@ class _SettingsNavList extends ConsumerWidget {
         if (!hasAnySearchHit)
           GrassBagEmptyStateCard(
             icon: CupertinoIcons.search,
-            title: '没有找到与「$query」匹配的设置项',
-            subtitle: '可尝试搜索模型、联网搜索、子智能体、MCP、主机或外观',
+            title: '没有匹配的设置',
+            subtitle: '试试模型、主机或外观',
             actionLabel: '清除搜索',
             actionIcon: CupertinoIcons.xmark_circle,
             tier: state.glassTier,
@@ -1363,7 +1395,7 @@ class _SettingsNavList extends ConsumerWidget {
         GbElementNode(
           id: const GbNodeId('settings:search'),
           kind: GbElement.search,
-          props: {'value': query, 'placeholder': isSplit ? '搜索设置' : '搜索设置，如模型、主机或外观'},
+          props: {'value': query, 'placeholder': '搜索设置'},
           handlers: {
             GbInput.change: changeQuery,
             GbInput.submit: (v) {
@@ -1379,7 +1411,7 @@ class _SettingsNavList extends ConsumerWidget {
             kind: GbElement.section,
             children: [
               item('settings:account', SettingsSection.account, 'DeepSeek 账号',
-                  '${state.accountSummaryLabel} · ${state.providerCredentials.where((p) => p.configured).length} 个渠道已就绪'),
+                  accountSummary),
               if (q.isEmpty)
                 item('settings:host', SettingsSection.hosts, hostDisconnected ? '去连接主机' : '主机管理',
                     hostItem.$5, warn: hostDisconnected, tint: hostItem.$3),
@@ -1401,7 +1433,7 @@ class _SettingsNavList extends ConsumerWidget {
       }
       if (!hasAnySearchHit) {
         rows.add(GbElementNode(id: const GbNodeId('settings:clear'), kind: GbElement.item,
-          props: {'icon': 'xmark.circle', 'title': '没有找到与「$query」匹配的设置项', 'subtitle': '清除搜索'},
+          props: {'icon': 'xmark.circle', 'title': '没有匹配的设置', 'subtitle': '清除搜索'},
           handlers: {GbInput.press: (_) => changeQuery('')}));
       }
       try {
@@ -2272,8 +2304,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                   : '本机环境（容器与 DSH 引擎）',
               footer: isAndroidLocal
                   ? (rt.hasBundledRuntimePayloads
-                      ? '本机内置 Ubuntu 容器初始化、启动器模式、A/B 更新、备份与运行日志已统一收敛到此处管理。'
-                      : '本机 Ubuntu + Node 24 + DSH 运行环境支持按需在线下载、多镜像加速与断点续传，可在详情页切换下载源。')
+                      ? '在详情中管理引擎、备份和日志。'
+                      : '支持断点续传，可在详情中切换下载源。')
                   : (GrassBagAppleNativeUi.isMacOs
                       ? '自动发现并连接这台 Mac 上运行的 DSH Desktop（:3081）或 dsh web（:3080）。'
                       : null),
@@ -2382,10 +2414,10 @@ class _SettingsDetailBody extends ConsumerWidget {
                                             : '正在部署 ${state.runtimeProgressPct}%…')
                                         : (!rt.hasBundledRuntimePayloads
                                             ? (rt.hasPartialDownload
-                                                ? '继续下载并部署（剩余 ${rt.formattedDownloadSize}）'
-                                                : '下载并部署本机环境（约 ${rt.formattedDownloadSize}）')
-                                            : '一键初始化并启动本机容器'))
-                                    : (rt.engineState == 'starting' ? '正在启动引擎…' : '启动本机 DSH 引擎'),
+                                                ? '继续下载'
+                                                : '下载并部署')
+                                            : '部署并启动'))
+                                    : (rt.engineState == 'starting' ? '正在启动…' : '启动引擎'),
                                 icon: !rt.initialized && !rt.hasBundledRuntimePayloads
                                     ? CupertinoIcons.cloud_download_fill
                                     : CupertinoIcons.bolt_fill,
@@ -3807,12 +3839,16 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           (rt.engineRunning || (host.bridgeMode == 'managed' && isConnected));
       final macStarting = isMacLocal && rt.engineState == 'starting';
 
-      final cleanDshVer = ManagedHost.sanitizeDshVersion(host.dshVersion);
+      // Until a slot exists, the fallback host version is not an installed
+      // version. A retained slot after rebuilding Linux still has its own core.
+      final awaitingInstall =
+          isAndroidLocal && !rt.initialized && !rt.slotExtracted && !rt.engineRunning;
+      final cleanDshVer = awaitingInstall ? null : ManagedHost.sanitizeDshVersion(host.dshVersion);
       final cleanDshLatest = ManagedHost.sanitizeDshVersion(host.dshLatest);
       final dshHasNew = cleanDshVer != null &&
           cleanDshLatest != null &&
           cleanDshVer != cleanDshLatest;
-      final updateCheck = isCurrent ? appState.updateCheck : null;
+      final updateCheck = isCurrent && !awaitingInstall ? appState.updateCheck : null;
       final engineLabel = isAndroidLocal
           ? switch (rt.engineState) {
               'running' => '本机 DSH 引擎运行中',
@@ -3835,6 +3871,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                               ? '等待连接外部本机 DSH'
                               : (macAnyHealthy ? '本机 DSH 核心已就绪' : '未安装本机 DSH 核心')))))
               : (isConnected ? '已连接到本机 DSH 主机' : '等待连接本机 DSH'));
+      final setupInfo = rt.hasBundledRuntimePayloads
+          ? '已内置安装包'
+          : [
+              if (rt.runtimeDownloadBytes > 0 || rt.runtimeTotalBytes > 0)
+                '${rt.hasPartialDownload ? '还需约' : '约'} ${rt.formattedDownloadSize}',
+              if (rt.isMeteredNetwork) '移动数据网络',
+            ].join(' · ');
       final engineSub = host.lastError != null && host.lastError!.isNotEmpty
           ? host.lastError!
           : (rt.engineError != null && rt.engineError!.isNotEmpty
@@ -3845,7 +3888,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
                       : (isMacLocal && macAnyHealthy
                           ? '已就绪，点击右侧按钮由 GrassBag 直接拉起并直连'
-                          : host.address))));
+                          : (awaitingInstall && setupInfo.isNotEmpty ? setupInfo : host.address)))));
       final safeContainerRaw = (!isAndroidLocal &&
               host.containerVersion.trim() == 'Ubuntu 24.04.5 · Node 24.22.3')
           ? ManagedHost.defaultLocalContainerEnv()
@@ -4095,12 +4138,12 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           ],
           const SizedBox(height: 18),
           GrassBagGroupedSection(
-            header: 'DSH 引擎版本与在线检测',
+            header: '版本与更新',
             footer: updateCheck?.error != null && updateCheck!.error!.isNotEmpty
                 ? '上次检测失败：${updateCheck.error}'
                 : (updateCheck != null
                     ? 'npm 默认发布版：v${updateCheck.latestVersion}${updateCheck.nextVersion != null && updateCheck.nextVersion != updateCheck.latestVersion ? ' · 预览版：v${updateCheck.nextVersion}' : ''}'
-                    : '点击右侧按钮向 npm 注册表实时检测 @deepseek-ai/dsh 是否有更新。'),
+                    : null),
             dividerIndent: 62,
             children: [
               GrassBagListTile(
@@ -4112,7 +4155,11 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 ),
                 title: Text('DSH 引擎版本', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                 subtitle: Text(
-                  cleanDshVer == null
+                  awaitingInstall
+                      ? (rt.dshBootstrapVersion.isEmpty
+                          ? '随运行环境安装'
+                          : '部署时安装 v${rt.dshBootstrapVersion}')
+                      : cleanDshVer == null
                       ? (host.dshVersion == '未启动'
                           ? (isMacLocal
                               ? '本机 DSH 核心未启动（点击上方「启动核心」即可零配置直连）'
@@ -4120,7 +4167,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           : '等待连接后自动识别')
                       : (dshHasNew
                           ? '当前 v$cleanDshVer → 可更新至 v$cleanDshLatest'
-                          : (host.helperVersion?.isNotEmpty == true
+                          : (!isAndroidLocal && host.helperVersion?.isNotEmpty == true
                               ? '当前 v$cleanDshVer · 连接助手 v${host.helperVersion}'
                               : '当前 v$cleanDshVer')),
                 ),
@@ -4201,7 +4248,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: Text('恢复到上一版本（v${rt.dshPrevVersion}）'),
-                  subtitle: const Text('新版异常时可原子切回 LKG 槽位，不影响对话资料'),
+                  subtitle: const Text('切回上个稳定版本，保留对话资料'),
                   onTap: () async {
                     final ok = await showGrassBagConfirmDialog(
                       context,
@@ -4408,7 +4455,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: const Text('容器启动器模式'),
-                  subtitle: const Text('高速模式启动快 8 倍；如真机受内核限制可切换 PRoot 兼容模式'),
+                  subtitle: const Text('启动失败时可试用 PRoot 兼容模式'),
                   trailing: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 148),
                     child: Row(
@@ -4500,7 +4547,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   subtitle: Text(
                     rt.hasBundledRuntimePayloads
                         ? '当前安装包已内置 ${rt.bootstrapCoreLabel} 离线环境'
-                        : '版本 ${rt.runtimeReleaseTag.isNotEmpty ? rt.runtimeReleaseTag : 'runtime-arm64-r2'} · 自动多镜像容灾与断点续传',
+                        : [if (rt.runtimeReleaseTag.isNotEmpty) rt.runtimeReleaseTag, '支持断点续传'].join(' · '),
                   ),
                   trailing: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 148),

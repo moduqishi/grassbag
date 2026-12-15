@@ -21,7 +21,22 @@ const hub = new StreamHub({ bootId: 'studio' });
 const socket = new EventEmitter();
 socket.sendJson = frame => line({ frame });
 socket.sendText = text => socket.sendJson(JSON.parse(text));
-socket.close = () => socket.emit('close');
+socket.closed = false;
+socket.close = () => {
+  if (socket.closed) return;
+  socket.closed = true;
+  socket.emit('close');
+};
+socket.terminate = socket.close;
+// The JSON pipe carries application frames only. A live WebSocket peer would
+// answer the hub's control-frame ping with a pong, including during long tests.
+socket.ping = () => {
+  if (socket.closed) return false;
+  queueMicrotask(() => {
+    if (!socket.closed) socket.emit('pong');
+  });
+  return true;
+};
 hub.attachClient(socket);
 const bridge = mountMiniAppTools(ctx, { hub });
 async function invoke(msg) {

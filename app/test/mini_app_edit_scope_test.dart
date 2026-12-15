@@ -121,8 +121,76 @@ void main() {
       expect(proposal['savePolicy'], isNot('direct'), reason: meta);
       expect(proposal['saved'], false);
     }
-    expect((await build(scope(), extra: {'appId': 'unrelated'}))['savePolicy'], 'review');
+    expect((await build(scope(text: '检查已有小程序'), extra: {'appId': 'unrelated'}))['savePolicy'], 'review');
     expect(registry.customApps, isEmpty);
+  });
+
+  test('an invented identity on an explicit new app is a repair, never a review or a write', () async {
+    final studio = GbMiniAppAiSkill.buildMainChatPrompt(userInstruction: '本机记录', isNewApp: true);
+    for (final auth in [scope(), scope(text: studio, newOnly: true), scope(text: 'Build a new mini-app')]) {
+      for (final extra in [
+        {'appId': 'focus-log'},
+        {'id': 'focus-log'},
+        {'baseRevision': 0},
+        {'appId': 'focus-log', 'baseRevision': 0},
+      ]) {
+        final result = await build(auth, extra: extra);
+        expect(result['code'], 'new_app_identity', reason: '$extra: $result');
+        expect(result['retryable'], true);
+        expect(result['saved'], false);
+        expect(result['error'], contains('设备分配'));
+        for (final key in ['proposalId', 'savePolicy', 'appId', 'testReport']) {
+          expect(result.containsKey(key), false);
+        }
+      }
+    }
+    expect(approvals, 0);
+    expect(registry.customApps, isEmpty);
+    final checked = await build(scope());
+    expect(checked['savePolicy'], 'direct');
+    final saved = await build(scope(), ticket: checked['proposalId']);
+    expect(saved['saved'], true);
+    final app = registry.customApps.single;
+    expect(saved['appId'], app.id);
+    expect(saved['revision'], app.updatedAtMs);
+    expect(app.id, isNot('focus-log'));
+    expect(approvals, 0);
+  });
+
+  test('new-app recovery cannot repurpose a stale edit, an existing target or an external copy', () async {
+    final checked = await build(scope());
+    await build(scope(), ticket: checked['proposalId']);
+    final app = registry.customApps.single;
+    for (final extra in [
+      {'appId': 'removed-app', 'baseRevision': app.updatedAtMs},
+      {'appId': app.id, 'baseRevision': 0},
+      {'appId': 'gb-import-example'},
+      {'appId': 'invented', 'id': app.id},
+      {'appId': '', 'id': 'gb-import-example'},
+    ]) {
+      final result = await build(scope(), extra: extra);
+      expect(result['saved'], false, reason: '$extra');
+      expect(result['retryable'], false, reason: '$extra');
+      expect(result.containsKey('proposalId'), false, reason: '$extra');
+    }
+    for (final auth in [
+      scope(full: false),
+      scope(editOnly: true),
+      scope(text: '修改之前做的小程序'),
+      scope(text: '把导入的小程序做一个修复'),
+      scope(text: '继续修改刚才的小程序', app: app),
+      scope(text: '给这个小程序新增一个按钮', app: app),
+    ]) {
+      final result = await build(auth, extra: {'appId': 'unrelated'});
+      expect(result['savePolicy'], 'review');
+    }
+    expect((await build(scope(readOnly: true), extra: {'appId': 'unrelated'}))['savePolicy'], 'check_only');
+    expect((await build(scope(text: '$create，不要保存'), extra: {'id': 'x'}))['savePolicy'], 'check_only');
+    expect((await build(scope(), extra: {'appId': 'x', 'deleteFiles': ['old.ts']}))['savePolicy'], 'review');
+    valid = false;
+    expect((await build(scope(), extra: {'appId': 'x'}))['savePolicy'], 'review');
+    expect(registry.customApps.single, same(app));
+    expect(approvals, 0);
   });
 
   test('revoked host, changed turn, read-only, duplicate ticket and stale revision cannot silently save',

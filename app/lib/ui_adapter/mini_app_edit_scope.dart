@@ -55,6 +55,29 @@ class MiniAppEditScope {
 
   bool get checkOnly => readOnly || _noSave.hasMatch(request);
 
+  static const createHint =
+      '新建用 miniapp_build({previewOnly:true,name,files})，由设备分配 ID，不传 appId、id、baseRevision。'
+      '按 savePolicy 处理；只有 saved=true 和 revision 才表示已保存。';
+  static final _freshRequest = RegExp(
+    r'(?:做|写|制作|开发|构建|创建|搭建|生成)\s*(?:一?[个款套]|全新|新的)|'
+    r'\b(?:build|create|make|implement)\s+an?\s+',
+    caseSensitive: false,
+  );
+  static final _specificTarget = RegExp(
+    r'导入|覆盖|已有|现有|已安装|之前|刚才|修改|修复|续改|appId|baseRevision|'
+    r'\b(?:import|replace|existing|edit|fix|update)\b',
+    caseSensitive: false,
+  );
+
+  bool get _requestsBuild => !editOnly && _app.hasMatch(request) && _create.hasMatch(request);
+
+  // A hint is not a grant. Only a fresh, unambiguous request can be steered
+  // towards a device ID. Never turn an unlinked edit into a new project.
+  bool get canSuggestNewBuild =>
+      full && !checkOnly && _requestsBuild && current() &&
+      (newOnly || (!_specificTarget.hasMatch(request) &&
+          (_newProject.hasMatch(request) || (project == null && _freshRequest.hasMatch(request)))));
+
   bool _matches(GbMiniAppPackage pkg) => pkg.id == project?.id && pkg.updatedAtMs == project?.updatedAtMs;
 
   // Restrict unattended edits to local-only source. Even a new declaration
@@ -76,7 +99,7 @@ class MiniAppEditScope {
   bool accepts(GbMiniAppPackage pkg, {required GbMiniAppPackage? original, required bool newId}) {
     if (!full || checkOnly || !current() || !localOnly(pkg)) return false;
     if (original == null) {
-      return !editOnly && newId && _app.hasMatch(request) && _create.hasMatch(request);
+      return newId && _requestsBuild;
     }
     if (newOnly || _newProject.hasMatch(request)) return false;
     return _matches(original) && _change.hasMatch(request) && localOnly(original);

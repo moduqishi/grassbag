@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'mini_app_edit_scope.dart';
 import 'mini_app_io.dart';
 import 'mini_app_test_runner.dart';
 import 'scripting_package_importer.dart';
@@ -855,6 +856,8 @@ Storage.get / Storage.set 使用同一项目和键名；编辑时保留键、默
       sb.writeln('要求：');
       if (preferScripting) {
         describeWorkflow();
+        sb.writeln(MiniAppEditScope.createHint);
+        sb.writeln('优先内置图标与本地素材。主操作有清晰文字和触控区域，键盘弹出、横屏和大字号时仍可滚动操作；离线重开保留本地进度。');
         sb.writeln(
           '- 包含可执行的 `runTests()` 验证核心行为。读取 testReport，按文件行号修复；最多两轮，不得以删除测试或降级功能求通过。',
         );

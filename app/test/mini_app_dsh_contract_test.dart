@@ -642,11 +642,26 @@ export default function App() {
 }
 export function runTests() { return add(0) === 1 && add(3) === 4 }
 ''';
-        final draft = await invoke('build', {
+        final createArgs = {
           'previewOnly': true,
           'name': '专注小记',
-          'files': {'index.tsx': code}
-        });
+          'files': {'index.tsx': code},
+        };
+        if (full) {
+          final mistaken = await invoke('build', {...createArgs, 'appId': 'focus-log'});
+          expect(mistaken['code'], 'new_app_identity', reason: 'policy: ${mistaken['savePolicy']}');
+          expect(mistaken['retryable'], true);
+          expect(mistaken.containsKey('proposalId'), false);
+          expect(f.lastProjection(), contains('设备分配'));
+          expect(f.lastProjection(), contains('baseRevision'));
+          expect(ctrl.chatProject, isNull);
+          expect(f.apps.customApps, isEmpty);
+          expect(find.text('审阅更改'), findsNothing);
+          expect(catalog['createHint'], contains('不传 appId'));
+        } else {
+          expect(catalog.containsKey('createHint'), false);
+        }
+        final draft = await invoke('build', createArgs);
         expect(draft['preview'], true, reason: draft.toString());
         expect(ctrl.chatProject, isNull);
         final approval = tool('build', {'proposalId': draft['proposalId']});
@@ -663,6 +678,33 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
         await waitFor(() => ctrl.chatProject != null);
         final saved = await approval;
         expect(saved['saved'], true);
+        if (full) {
+          final installed = f.apps.customApps.single;
+          expect(installed.id, isNot('focus-log'));
+          expect(saved['appId'], installed.id);
+          expect(saved['revision'], installed.updatedAtMs);
+          final persisted = (await GrassBagStorage.instance.loadCustomMiniApps()).single;
+          expect(persisted['id'], saved['appId']);
+          expect(persisted['updatedAtMs'], saved['revision']);
+          expect(persisted['files']['index.tsx'], code);
+          expect(find.text('审阅更改'), findsNothing);
+          expect(find.text('确认保存'), findsNothing);
+          final check = await invoke('test', {'appId': saved['appId']});
+          expect(check['ok'], true);
+          expect(check['report']['passed'], true);
+          final launch = await invoke('open', {'appId': saved['appId'], 'mode': 'run'});
+          expect(launch['requested'], true, reason: launch.toString());
+          await tick(9);
+          final runner = find.byType(GbMiniAppHostRunner);
+          expect(runner, findsOneWidget);
+          expect(tester.getSize(runner), const Size(390, 844));
+          expect(find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
+          expect(find.text('0 / 4 轮'), findsOneWidget);
+          await tap('完成一轮');
+          expect(find.text('1 / 4 轮'), findsOneWidget);
+          await tester.binding.handlePopRoute();
+          await tick(7);
+        }
         await answer('已保存「专注小记」。点「打开小程序」即可使用，想调整什么，直接在这里告诉我。');
         const next = '改成每天六轮，其他地方不动。';
         await tester.enterText(field, next);
@@ -674,13 +716,13 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
             tester.element(find.byKey(const ValueKey('active-chat-stage')));
         await tester.tap(card);
         await tick(7);
-        expect(find.text('0 / 4 轮'), findsOneWidget);
+        expect(find.text(full ? '1 / 4 轮' : '0 / 4 轮'), findsOneWidget);
         expect(find.byType(GbMiniAppHostRunner), findsOneWidget);
         expect(
             find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
         expect(tester.getSize(find.byType(GbMiniAppHostRunner)),
             const Size(390, 844));
-        await tap('完成一轮');
+        if (!full) await tap('完成一轮');
         await tap('完成一轮');
         expect(find.text('2 / 4 轮'), findsOneWidget);
         await tester.binding.handlePopRoute();

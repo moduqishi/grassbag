@@ -984,6 +984,7 @@ class GbMiniAppTestRunner {
       case 'list':
         return <String, dynamic>{
           'ok': true,
+          if (editScope?.canSuggestNewBuild == true) 'createHint': MiniAppEditScope.createHint,
           ...GbMiniAppSkillRegistry.instance.buildCatalogPayload(),
         };
 
@@ -1204,6 +1205,9 @@ class GbMiniAppTestRunner {
           payload['openAfter'] == true, direct: proposal.direct ? directAllowed : null);
     }
     final rawId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
+    if (payload['id'] != null && payload['id'].toString().trim() != rawId) {
+      return reject('appId 和 id 指向不同项目，未保存。请先确认目标。');
+    }
     final name = (payload['name'] ?? '').toString().trim();
     final description = (payload['description'] ?? payload['subtitle'] ?? '').toString().trim();
     final icon = (payload['icon'] ?? '').toString().trim();
@@ -1222,6 +1226,23 @@ class GbMiniAppTestRunner {
     }
     if (reviews != null && existing != null && !payload.containsKey('baseRevision')) {
       return reject('请先 miniapp_inspect，使用 app.revision 作为 baseRevision 修改已有项目。');
+    }
+    // Models sometimes invent a slug (or a zero revision) from the title.
+    // Do not issue a review ticket, silently strip identity or turn an edit
+    // into a create. A corrected preflight still goes through every check.
+    final base = payload['baseRevision'];
+    if (reviews != null &&
+        existing == null &&
+        (rawId.isNotEmpty || base == 0) &&
+        (base == null || base == 0) &&
+        (rawDeletes == null || rawDeletes is List && rawDeletes.isEmpty) &&
+        rawFiles is Map && rawFiles.isNotEmpty &&
+        editScope?.canSuggestNewBuild == true) {
+      return {
+        ...reject('尚未预检或保存。保留完整源码及测试，移除顶层 appId、id、baseRevision 后重新预检。'
+            '${MiniAppEditScope.createHint}', retryable: true),
+        'code': 'new_app_identity',
+      };
     }
     if (payload.containsKey('baseRevision') && payload['baseRevision'] != existing?.updatedAtMs) {
       return rawId.isEmpty

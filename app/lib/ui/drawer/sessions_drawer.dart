@@ -1791,8 +1791,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
-        // Grouped Sessions List (always keeps CustomScrollView + pull-to-refresh + keyboard dismiss;
-        // subtle scroll-coupled top hairline separator without any ShaderMask saveLayer!)
+        // Let history scroll under the filter controls without painting a hard line.
         Expanded(
           child: NotificationListener<ScrollStartNotification>(
             onNotification: (n) {
@@ -1801,21 +1800,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               }
               return false;
             },
-            child: GrassBagScrollProgressHost(
-            threshold: 18.0,
-            builder: (ctx, listScrollProgress) => Stack(
-              children: [
-                CustomScrollView(
-                  controller: _listScrollCtrl,
-                key: PageStorageKey<String>(
-                  'sessions-drawer-${state.activeHostId}-${state.sessionGroupMode.name}',
-                ),
-                cacheExtent: 700,
-                physics: const BouncingScrollPhysics(
-                  parent: AlwaysScrollableScrollPhysics(),
-                ),
-                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                slivers: [
+            child: CustomScrollView(
+              controller: _listScrollCtrl,
+              key: PageStorageKey<String>(
+                'sessions-drawer-${state.activeHostId}-${state.sessionGroupMode.name}',
+              ),
+              cacheExtent: 700,
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
+              ),
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              slivers: [
               CupertinoSliverRefreshControl(
                 onRefresh: () => ctrl.refreshSessionsList(silent: true),
               ),
@@ -2294,27 +2289,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           : const SizedBox.shrink(),
                     ),
                   ),
-                ],
-              ),
-                Positioned(
-                  top: 0,
-                  left: 14,
-                  right: 14,
-                  child: IgnorePointer(
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: listScrollProgress,
-                      builder: (_, p, __) => p <= 0.01
-                          ? const SizedBox.shrink()
-                          : Container(
-                              height: 0.6,
-                              color: t.sep.withValues(alpha: p.clamp(0.0, 1.0)),
-                            ),
-                    ),
-                  ),
-                ),
               ],
             ),
-          ),
           ),
         ),
 

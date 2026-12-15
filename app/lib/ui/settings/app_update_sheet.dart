@@ -745,6 +745,7 @@ class _MirrorRouteSelectorCard extends StatelessWidget {
 
     return GrassBagSheetSection(
       borderRadius: 16,
+      showDividers: false,
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
       children: [
         Row(

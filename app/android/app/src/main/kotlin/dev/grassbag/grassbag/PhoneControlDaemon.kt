@@ -472,6 +472,14 @@ class PhoneControlDaemon(
                         val turnId = if (caller == null || caller.isNull("turnId")) null else caller.optString("turnId").ifBlank { null }
                         val sessionId = if (caller == null || caller.isNull("sessionId")) null else caller.optString("sessionId").ifBlank { null }
 
+                        // PackageManager metadata does not target a display or acquire a
+                        // control turn. Count and wake locks belong only to actual controls.
+                        if (tool == "phone_apps") {
+                            val result = readLaunchableApps(args, sessionId, turnId, permissionPreset)
+                            writeJson(out, if (result.optBoolean("blocked", false)) 403 else 200, result)
+                            return
+                        }
+
                         // If user tapped 暂停 on the floating HUD, block on condition monitor (up to 3 min) until 继续 or 急停!
                         val wasPaused = SafetyGate.isPaused()
                         val hadActiveTurnBeforePause = wasPaused && SafetyGate.isTurnActiveForSession(sessionId, turnId)
@@ -830,6 +838,35 @@ class PhoneControlDaemon(
         return JSONObject().put("ok", true).put("count", arr.length()).put("apps", arr)
     }
 
+    private fun readLaunchableApps(
+        args: JSONObject,
+        sessionId: String?,
+        turnId: String?,
+        permissionPreset: String?
+    ): JSONObject {
+        if (SafetyGate.isEmergencyStoppedForCall(turnId)) {
+            return JSONObject().put("ok", false).put("blocked", true)
+                .put("reason", "emergency_stop_active")
+                .put("hint", "用户已触发急停，请立即停止本轮手机操控。")
+        }
+        return when (val verdict = SafetyGate.evaluateAction(
+            tool = "phone_apps",
+            targetPackage = "launcher",
+            sessionId = sessionId,
+            turnId = turnId,
+            permissionPreset = permissionPreset
+        )) {
+            is SafetyGate.ActionVerdict.Allow ->
+                listLaunchableApps(args.optCleanString("query", ""), args.optBoolean("refresh", false))
+            is SafetyGate.ActionVerdict.Deny ->
+                JSONObject().put("ok", false).put("blocked", true).put("reason", verdict.reason)
+                    .apply { if (!verdict.hint.isNullOrBlank()) put("hint", verdict.hint) }
+            // A different future policy must not be satisfied by starting a control HUD.
+            is SafetyGate.ActionVerdict.NeedConfirm ->
+                JSONObject().put("ok", false).put("blocked", true).put("reason", "requires_user_confirmation")
+        }
+    }
+
     private fun dispatchTool(
         tool: String,
         args: JSONObject,
@@ -839,6 +876,7 @@ class PhoneControlDaemon(
         userApproved: Boolean,
         fixedDisplayId: Int? = null
     ): JSONObject {
+        if (tool == "phone_apps") return readLaunchableApps(args, sessionId, turnId, permissionPreset)
         val overlay = PhoneOverlayController.getInstance(context)
         return when (tool) {
             "phone_virtual_display" -> {
@@ -1066,23 +1104,6 @@ class PhoneControlDaemon(
                     }
                 }
                 out
-            }
-            "phone_apps" -> {
-                val query = args.optCleanString("query", "")
-                val refresh = args.optBoolean("refresh", false)
-                val denied = gateAndConfirm(
-                    tool = tool,
-                    targetPackage = "launcher",
-                    targetAppLabel = "应用列表",
-                    actionSummary = "查询已安装应用列表",
-                    hudActionLabel = "查询应用列表",
-                    sessionId = sessionId,
-                    turnId = turnId,
-                    permissionPreset = permissionPreset,
-                    userApproved = userApproved
-                )
-                if (denied != null) return denied
-                listLaunchableApps(query, forceRefresh = refresh)
             }
             "phone_wait" -> {
                 val ms = args.optLong("ms", 1000L).coerceIn(100L, 10_000L)

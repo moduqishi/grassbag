@@ -319,7 +319,7 @@ export function renderPhoneToolOutput(toolName, value, { logger, onViolation } =
  * (`PhoneOverlayController`), so phone control works reliably outside GrassBag in BOTH
  * `workspace-write` and `danger-full-access` modes with zero DSH approval deadlock!
  */
-export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViolation } = {}) {
+export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViolation, request = httpRequest } = {}) {
   if (!socketPath || !token) {
     return { active: false, registered: 0, reason: 'not-android-host', dispose: () => {} };
   }
@@ -541,7 +541,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
       settled = true;
       reject(err);
     };
-    const req = httpRequest({
+    const req = request({
       socketPath,
       path,
       method: 'POST',
@@ -844,14 +844,19 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
           async execute(args, execCtx) {
             const fallbackSid = activeTurnBySession.size === 1 ? [...activeTurnBySession.keys()][0] : null;
             const sessionId = execCtx?.agent?.session?.id ?? execCtx?.session?.id ?? fallbackSid;
-            if (sessionId) {
-              phoneActiveSessions.add(sessionId);
-              const existing = activeTurnBySession.get(sessionId);
-              if (existing && typeof existing === 'object') {
-                existing.touchedAt = Date.now();
+            // Listing package metadata doesn't own the phone-control HUD or a
+            // phone turn. Its late response, failure or cancellation can't close
+            // a separate phone-control session through /v1/turn-end.
+            if (def.name !== 'phone_apps') {
+              if (sessionId) {
+                phoneActiveSessions.add(sessionId);
+                const existing = activeTurnBySession.get(sessionId);
+                if (existing && typeof existing === 'object') {
+                  existing.touchedAt = Date.now();
+                }
+              } else {
+                hasUsedPhoneToolInWave = true;
               }
-            } else {
-              hasUsedPhoneToolInWave = true;
             }
             const trackedEntry = sessionId ? activeTurnBySession.get(sessionId) : null;
             const trackedTurnId = typeof trackedEntry === 'object' && trackedEntry ? trackedEntry.turnId : trackedEntry;

@@ -262,24 +262,28 @@ export class StreamHub {
           this.logger?.warn?.('[gbridge] host $events pump ended:', err?.message || err);
         }
       } finally {
-        if (this._eventsHealthyTimer) {
-          clearTimeout(this._eventsHealthyTimer);
-          this._eventsHealthyTimer = null;
-        }
-        const staleClientId = this._eventsClientId;
-        if (this._eventsAbort === abort) {
+        // A retired iterator can finish after its replacement is already live.
+        // Only the current pump owns the shared peer, health timer and retry.
+        const wasCurrent = this._eventsAbort === abort;
+        if (wasCurrent) {
+          if (this._eventsHealthyTimer) {
+            clearTimeout(this._eventsHealthyTimer);
+            this._eventsHealthyTimer = null;
+          }
           this._eventsClientId = null;
           this._eventsAbort = null;
           this._eventsPeer = null;
         }
         for (const [id, item] of [...this.pendingInteractions.entries()]) {
-          if (item._pumpAbort === abort || (staleClientId && item.gatewayClientId === staleClientId)) {
+          // Client IDs can change or be reused; the request belongs to the
+          // exact pump that delivered it, even if that pump is now retired.
+          if (item._pumpAbort === abort) {
             item._waitAbort?.abort?.();
             this.pendingInteractions.delete(id);
             this.publish('host', 'interaction.resolved', { id, kind: item.kind, reason: 'host_disconnected' });
           }
         }
-        if (!signal.aborted && !this._disposed) {
+        if (wasCurrent && !signal.aborted && !this._disposed) {
           this._scheduleHostEventReconnect(nextHostEventRetryDelay());
         }
       }

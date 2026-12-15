@@ -30,6 +30,9 @@ import 'latex_math_view.dart';
 /// attachments so 42Hz streaming rebuilds never re-decode large payloads or OOM on photos.
 final Map<String, Uint8List> _decodedAttachmentBytesCache = <String, Uint8List>{};
 int _decodedAttachmentCacheBytes = 0;
+// Invalidate late isolate decodes and preview loads *before* clearing
+// private bytes. An ordinary memory-pressure eviction need not retire a view.
+int _attachmentLoadEpoch = 0;
 const int _kMaxAttachmentCacheEntries = 48;
 const int _kMaxAttachmentCacheBytes = 24 * 1024 * 1024;
 const int _kAsyncDecodeThresholdChars = 64 * 1024;
@@ -121,7 +124,8 @@ void _putCachedAttachmentBytes(String key, Uint8List bytes) {
 /// Clears module-level decoded attachment bytes & typewriter reveal caches on host switch
 /// (and optionally all parsed Markdown/code/LaTeX LRUs when closing a temporary chat)
 /// so cached images, code spans, or turn offsets never linger in memory.
-void clearTurnProcessCaches({bool includeMarkdownCaches = false}) {
+void clearTurnProcessCaches({bool includeMarkdownCaches = false, bool retireAttachmentLoads = false}) {
+  if (retireAttachmentLoads) _attachmentLoadEpoch++;
   _decodedAttachmentBytesCache.clear();
   _decodedAttachmentCacheBytes = 0;
   _AssistantBodyState._revealedProgressByTurn.clear();
@@ -181,11 +185,12 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
       return;
     }
     final key = widget.cacheKey;
+    final epoch = _attachmentLoadEpoch;
     compute(_decodeBase64Payload, widget.payload).then((decoded) {
+      if (!mounted || widget.cacheKey != key || epoch != _attachmentLoadEpoch) return;
       if (decoded.isNotEmpty) {
         _putCachedAttachmentBytes(key, decoded);
       }
-      if (!mounted || widget.cacheKey != key) return;
       setState(() {
         if (decoded.isEmpty) {
           _failed = true;
@@ -3817,7 +3822,7 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
   @override
   void didUpdateWidget(covariant _RemoteAttachmentThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.attachmentId != widget.attachmentId) {
+    if (oldWidget.attachmentId != widget.attachmentId || oldWidget.sessionId != widget.sessionId) {
       _bytes = null;
       _loading = true;
       _load();
@@ -3826,18 +3831,11 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
 
   Future<void> _load() async {
     final targetId = widget.attachmentId;
-    final reqHostId = ref.read(appProvider).activeHostId;
-    final cacheKey = 'remote:$reqHostId:$targetId';
-    final cached = _getCachedAttachmentBytes(cacheKey);
-    if (cached != null) {
-      if (mounted) {
-        setState(() {
-          _bytes = cached;
-          _loading = false;
-        });
-      }
-      return;
-    }
+    // Use only the controller's scoped cache. A second host-only LRU
+    // would bypass its session and lease checks.
+    final scope = ref.read(appProvider).chatScope;
+    final session = widget.sessionId;
+    final epoch = _attachmentLoadEpoch;
     final data = await ref.read(appProvider.notifier).downloadSessionAttachment(
           targetId,
           sessionId: widget.sessionId,
@@ -3847,12 +3845,11 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
           height: widget.height,
         );
     if (!mounted ||
+        epoch != _attachmentLoadEpoch ||
         widget.attachmentId != targetId ||
-        ref.read(appProvider).activeHostId != reqHostId) {
+        widget.sessionId != session ||
+        ref.read(appProvider).chatScope != scope) {
       return;
-    }
-    if (data != null && data.isNotEmpty) {
-      _putCachedAttachmentBytes(cacheKey, data);
     }
     setState(() {
       _bytes = data;
@@ -7929,6 +7926,7 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
 
   Future<void> _resolveBytes() async {
     final m = widget.imageMeta;
+    final epoch = _attachmentLoadEpoch;
     final rawBytes = m['bytes'];
     if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
       _bytes = rawBytes;
@@ -7946,10 +7944,10 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
       final decoded = cleanB64.length > _kAsyncDecodeThresholdChars
           ? await compute(_decodeBase64Payload, cleanB64)
           : _decodeBase64Payload(cleanB64);
+      if (!mounted || epoch != _attachmentLoadEpoch) return;
       if (decoded.isNotEmpty) {
         _putCachedAttachmentBytes(cacheKey, decoded);
       }
-      if (!mounted) return;
       setState(() {
         if (decoded.isEmpty) {
           _failed = true;
@@ -7977,7 +7975,7 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
           width: (m['width'] as num?)?.toInt(),
           height: (m['height'] as num?)?.toInt(),
         );
-    if (!mounted) return;
+    if (!mounted || epoch != _attachmentLoadEpoch) return;
     setState(() {
       if (dl == null || dl.isEmpty) {
         _failed = true;
@@ -16108,12 +16106,15 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   }
 
   Future<void> _loadLocalOrDataBytesIfNeeded() async {
+    final epoch = _attachmentLoadEpoch;
+    final url = widget.imageUrl;
+    bool current() => mounted && epoch == _attachmentLoadEpoch && widget.imageUrl == url;
     if (_isHttp) {
       final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
       if (!ctrl.isSameOriginAsActiveHost(widget.imageUrl)) return;
       setState(() => _loadingLocal = true);
       final bytes = await ctrl.fetchAuthenticatedHostBytes(widget.imageUrl);
-      if (!mounted) return;
+      if (!current()) return;
       setState(() {
         _loadingLocal = false;
         _localBytes = (bytes != null && bytes.isNotEmpty) ? bytes : null;
@@ -16134,8 +16135,8 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
       final decoded = b64.length > _kAsyncDecodeThresholdChars
           ? await compute(_decodeBase64Payload, b64)
           : _decodeBase64Payload(b64);
+      if (!current()) return;
       if (decoded.isNotEmpty) _putCachedAttachmentBytes(cacheKey, decoded);
-      if (!mounted) return;
       setState(() {
         _loadingLocal = false;
         _localBytes = decoded.isEmpty ? null : decoded;
@@ -16149,14 +16150,14 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
       final bytes = await ProviderScope.containerOf(context, listen: false)
           .read(appProvider.notifier)
           .readWorkspaceFileBytes(widget.imageUrl);
-      if (!mounted) return;
+      if (!current()) return;
       setState(() {
         _loadingLocal = false;
         _localBytes = (bytes != null && bytes.isNotEmpty) ? bytes : null;
         _hasError = _localBytes == null;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!current()) return;
       setState(() {
         _loadingLocal = false;
         _hasError = true;
@@ -17730,16 +17731,19 @@ class _WorkspaceImageMiniThumbState extends ConsumerState<_WorkspaceImageMiniThu
   }
 
   Future<void> _load() async {
-    final cacheKey = 'ws-deliv:${widget.path}';
+    final epoch = _attachmentLoadEpoch;
+    final path = widget.path;
+    final cacheKey = 'ws-deliv:$path';
     final hit = _getCachedAttachmentBytes(cacheKey);
     if (hit != null) {
       _bytes = hit;
       return;
     }
-    final dl = await ref.read(appProvider.notifier).readWorkspaceFileBytes(widget.path);
+    final dl = await ref.read(appProvider.notifier).readWorkspaceFileBytes(path);
+    if (!mounted || epoch != _attachmentLoadEpoch || widget.path != path) return;
     if (dl != null && dl.isNotEmpty) {
       _putCachedAttachmentBytes(cacheKey, dl);
-      if (mounted) setState(() => _bytes = dl);
+      setState(() => _bytes = dl);
     }
   }
 

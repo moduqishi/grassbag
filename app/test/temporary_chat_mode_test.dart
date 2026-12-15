@@ -37,6 +37,8 @@ class _MockEphemeralHost {
   final List<String> deletedNormalIds = [];
   final deleteResults = <String, Map<String, dynamic>>{};
   Completer<void>? holdInboxRead;
+  Completer<void>? holdAttachment;
+  final attachmentReads = <String?>[];
   int inboxReads = 0;
   final List<Map<String, dynamic>> uploadedFiles = [];
   final List<String> readFileScopes = [];
@@ -136,6 +138,15 @@ class _MockEphemeralHost {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((req) async {
       final path = req.uri.path;
+      if (path == '/gbridge/v1/attachments/synthetic') {
+        attachmentReads.add(req.uri.queryParameters['sessionId']);
+        final value = attachmentReads.length;
+        await holdAttachment?.future;
+        req.response.headers.contentType = ContentType.binary;
+        req.response.add([value]);
+        await req.response.close();
+        return;
+      }
       Future<void> resJson(Map<String, dynamic> data, {int status = 200}) async {
         req.response.statusCode = status;
         req.response.headers.contentType = ContentType.json;
@@ -812,6 +823,49 @@ void main() {
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
   }
+
+  for (final action in ['exit', 'reset', 'detach']) {
+    test('private attachment download ignores a late response after $action', () async {
+      final host = _MockEphemeralHost()..holdAttachment = Completer<void>();
+      addTearDown(() {
+        if (!host.holdAttachment!.isCompleted) host.holdAttachment!.complete();
+      });
+      final ctrl = await connectTemporary(host);
+      expect(await ctrl.sendPrompt('合成测试'), isTrue);
+      final sid = ctrl.state.activeSessionId!;
+      final first = ctrl.downloadSessionAttachment('synthetic', sessionId: sid);
+      final duplicate = ctrl.downloadSessionAttachment('synthetic', sessionId: sid);
+      await waitUntil(() => host.attachmentReads.isNotEmpty);
+      expect(host.attachmentReads, [sid]);
+      switch (action) {
+        case 'exit': ctrl.exitTemporaryChat(silent: true);
+        case 'reset': ctrl.startTemporaryChat(announce: false);
+        case 'detach': ctrl.handleAppDetached();
+      }
+      host.holdAttachment!.complete();
+      expect(await first, isNull, reason: 'late bytes must not return to the old viewer');
+      expect(await duplicate, isNull);
+      // The live host is unchanged. An ordinary request may not reuse the
+      // previous lease's result even if both keys are the same.
+      if (ctrl.state.isTemporaryChat) ctrl.exitTemporaryChat(silent: true);
+      expect(await ctrl.downloadSessionAttachment('synthetic', sessionId: sid), [2]);
+      expect(await ctrl.downloadSessionAttachment('synthetic', sessionId: sid), [2]);
+      expect(host.attachmentReads, [sid, sid]);
+    });
+  }
+
+  test('private attachment reads never borrow an ordinary LRU entry or another session', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '普通会话';
+    final ctrl = await connectOrdinary(host);
+    expect(await ctrl.downloadSessionAttachment('synthetic'), [1]);
+    expect(await ctrl.downloadSessionAttachment('synthetic'), [1]);
+    ctrl.startTemporaryChat(announce: false);
+    expect(await ctrl.sendPrompt('合成测试'), isTrue);
+    final sid = ctrl.state.activeSessionId!;
+    expect(await ctrl.downloadSessionAttachment('synthetic', sessionId: 'sess-saved-1'), isNull);
+    expect(await ctrl.downloadSessionAttachment('synthetic'), [2]);
+    expect(host.attachmentReads, ['sess-saved-1', sid]);
+  });
 
   for (final status in [422, 502]) {
     test('permission receipt: overlay rejects once with effective value on bridge HTTP $status', () async {

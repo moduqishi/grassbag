@@ -3366,7 +3366,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _attachmentDownloadCache.clear();
     _attachmentDownloadCacheBytes = 0;
     _inFlightAttachmentDownloads.clear();
-    clearTurnProcessCaches(includeMarkdownCaches: true);
+    clearTurnProcessCaches(includeMarkdownCaches: true, retireAttachmentLoads: true);
     _clearEphemeralFlutterImageCache();
     unawaited(
       GrassBagNativeBridge.instance.clearEphemeralTempFiles(
@@ -3393,7 +3393,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _attachmentDownloadCache.clear();
       _attachmentDownloadCacheBytes = 0;
       _inFlightAttachmentDownloads.clear();
-      clearTurnProcessCaches(includeMarkdownCaches: true);
+      clearTurnProcessCaches(includeMarkdownCaches: true, retireAttachmentLoads: true);
       _clearEphemeralFlutterImageCache();
       unawaited(GrassBagNativeBridge.instance.clearEphemeralTempFiles());
       return;
@@ -3436,7 +3436,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (cleanId.isEmpty) return null;
     final sid = sessionId ?? state.activeSessionId;
     final hostId = state.activeHostId;
-    final cacheKey = '$hostId:${sid ?? ''}:$cleanId';
+    final scope = state.chatScope;
+    final temporary = scope.temporary || isEphemeralSessionId(sid);
+    // A private viewer may only read the current private session. Never
+    // look up an ordinary cache hit before checking the owning scope.
+    if (temporary && (!scope.temporary || sid == null || sid != scope.session)) return null;
+    final lease = temporary ? _ephemeralLeases[sid] : null;
+    final cacheKey = jsonEncode([hostId, sid, temporary, cleanId]);
     final cached = _attachmentDownloadCache.remove(cacheKey);
     if (cached != null) {
       // Refresh LRU recency.
@@ -3447,7 +3453,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (inFlight != null) return inFlight;
     final client = _liveClient;
     if (client == null) return null;
-    final future = () async {
+    late final Future<Uint8List?> future;
+    future = () async {
       try {
         final bytes = await client.downloadAttachment(
           cleanId,
@@ -3457,8 +3464,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           width: width,
           height: height,
         );
-        if (bytes.isEmpty || !_isStillLive(client)) return null;
-        if (bytes.length <= _maxAttachmentCacheBytes) {
+        // Closing a private chat clears the in-flight map but needn't
+        // disconnect the host. A late callback must neither return the
+        // bytes nor replace a newer request for the same opaque ID.
+        if (bytes.isEmpty ||
+            !_isStillLive(client) ||
+            !identical(_inFlightAttachmentDownloads[cacheKey], future) ||
+            (temporary && (state.chatScope != scope || _ephemeralLeases[sid] != lease))) {
+          return null;
+        }
+        if (!temporary && bytes.length <= _maxAttachmentCacheBytes) {
           final prev = _attachmentDownloadCache.remove(cacheKey);
           if (prev != null) _attachmentDownloadCacheBytes -= prev.length;
           while ((_attachmentDownloadCache.length >= 24 ||

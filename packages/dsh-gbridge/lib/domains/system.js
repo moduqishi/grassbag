@@ -37,6 +37,7 @@ let clientUiDiskCacheLoadedPath = null;
 let clientUiDiskPersistTimer = null;
 const MODELS_PAYLOAD_MEM_CACHE = new WeakMap();
 const MODELS_INFLIGHT_MAP = new WeakMap(); // gateway -> Map<authenticated peer, Map<endpoint, Promise>>
+const MODELS_INVALIDATED = new WeakSet(); // Ignore pre-refresh disk snapshots until a fresh read.
 const NODE_MODULES_ROOTS_CACHE = new WeakMap(); // ctx -> { ts, roots }
 let fallbackRootsCache = null;
 let diskCacheTmpSeq = 0;
@@ -57,10 +58,25 @@ function resolveModelsDiskCachePath({ isLocalAndroid = false, ctx = null } = {})
   return join(dshHome, '.gbridge-models-cache.json');
 }
 
+function invalidatesModelCatalog(keys) {
+  return !keys || keys.length === 0 ||
+    keys.includes('session/modelCatalog') || keys.includes('models/catalog');
+}
+
+function invalidateModelsPayload(gateway) {
+  if (!gateway) return;
+  MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
+  // The per-peer in-flight map is the current catalog generation. Refreshes
+  // started after the host event must never adopt a pre-event promise.
+  MODELS_INFLIGHT_MAP.delete(gateway);
+  MODELS_INVALIDATED.add(gateway);
+}
+
 export function readCachedModelsPayload({ gateway = null, ctx = null, isLocalAndroid = false } = {}) {
   if (gateway && MODELS_PAYLOAD_MEM_CACHE.has(gateway)) {
     return MODELS_PAYLOAD_MEM_CACHE.get(gateway);
   }
+  if (gateway && MODELS_INVALIDATED.has(gateway)) return null;
   const cachePath = resolveModelsDiskCachePath({ isLocalAndroid, ctx });
   if (!cachePath || !existsSync(cachePath)) return null;
   try {
@@ -82,8 +98,10 @@ export function readCachedModelsPayload({ gateway = null, ctx = null, isLocalAnd
   return null;
 }
 
-export function writeCachedModelsPayload({ gateway = null, ctx = null, payload = null, isLocalAndroid = false } = {}) {
-  if (!payload || !payload.catalog || typeof payload.catalog !== 'object') return;
+export function writeCachedModelsPayload({
+  gateway = null, ctx = null, payload = null, isLocalAndroid = false, isCurrent = () => true,
+} = {}) {
+  if (!isCurrent() || !payload || !payload.catalog || typeof payload.catalog !== 'object') return;
   const hasRealModels =
     (Array.isArray(payload.catalog.groups) &&
       payload.catalog.groups.some((g) => Array.isArray(g?.models) && g.models.length > 0)) ||
@@ -93,6 +111,7 @@ export function writeCachedModelsPayload({ gateway = null, ctx = null, payload =
   if (!hasRealModels) return;
   if (gateway) {
     MODELS_PAYLOAD_MEM_CACHE.set(gateway, { ...payload, cached: false });
+    MODELS_INVALIDATED.delete(gateway);
   }
   const cachePath = resolveModelsDiskCachePath({ isLocalAndroid, ctx });
   if (!cachePath) return;
@@ -106,7 +125,7 @@ export function writeCachedModelsPayload({ gateway = null, ctx = null, payload =
   const tmpPath = `${cachePath}.tmp.${process.pid}.${++diskCacheTmpSeq}`;
   mkdir(dirname(cachePath), { recursive: true })
     .then(() => writeFile(tmpPath, serialized, 'utf8'))
-    .then(() => rename(tmpPath, cachePath))
+    .then(() => isCurrent() ? rename(tmpPath, cachePath) : unlink(tmpPath))
     .catch((err) => {
       ignoreCleanupError(err);
       unlink(tmpPath).catch(ignoreCleanupError);
@@ -501,6 +520,7 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
   }
   let byPeer = MODELS_INFLIGHT_MAP.get(gateway);
   if (!byPeer) MODELS_INFLIGHT_MAP.set(gateway, byPeer = new Map());
+  const isCurrent = () => MODELS_INFLIGHT_MAP.get(gateway) === byPeer;
   // Never let another admitted peer inherit the first caller's RPC result.
   let byEndpoint = byPeer.get(peer);
   if (!byEndpoint) byPeer.set(peer, byEndpoint = new Map());
@@ -512,13 +532,19 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
       gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
     ]);
     if (catalog.status === 'rejected') throw catalog.reason;
+    if (!isCurrent()) {
+      // Do not tell a caller (or overwrite caches with) a version the DSH host
+      // invalidated while this request was in flight. The host update also
+      // notifies connected clients to issue a fresh read.
+      throw new GbridgeError(409, 'gbridge/model_catalog_changed', 'DSH model catalog changed during refresh');
+    }
     const payload = {
       v: 1,
       catalog: catalog.value,
       providers: providers.status === 'fulfilled' ? providers.value : [],
       configurable: configurable.status === 'fulfilled' ? configurable.value : [],
     };
-    writeCachedModelsPayload({ gateway, ctx, payload, isLocalAndroid });
+    writeCachedModelsPayload({ gateway, ctx, payload, isLocalAndroid, isCurrent });
     return payload;
   })();
   byEndpoint.set(endpoint, run);
@@ -586,15 +612,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     return p;
   };
   gateway?.onInvalidateCache?.((keys) => {
-    if (!keys || keys.length === 0 || keys.includes('session/modelCatalog')) {
-      MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
-    }
+    if (invalidatesModelCatalog(keys)) invalidateModelsPayload(gateway);
   });
 
   const invalidateShortCache = (...keys) => {
-    if (gateway && (keys.length === 0 || keys.includes('session/modelCatalog'))) {
-      MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
-    }
+    if (invalidatesModelCatalog(keys)) invalidateModelsPayload(gateway);
     if (typeof gateway?.invalidateCache === 'function') {
       gateway.invalidateCache(...keys);
     }

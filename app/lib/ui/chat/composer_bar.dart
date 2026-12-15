@@ -2890,8 +2890,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     bool includeSwitchModelItem = false,
   }) {
     final ctrl = ref.read(appProvider.notifier);
-    final curEffortId = (snap.modelEffortId.isNotEmpty
-            ? snap.modelEffortId
+    final curEffortId = (snap.selectedModelEffortId.isNotEmpty
+            ? snap.selectedModelEffortId
             : activeEntry.defaultEffort)
         .trim()
         .toLowerCase();
@@ -2900,7 +2900,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         () {
           final optIdLower = opt.id.trim().toLowerCase();
           final isSelected = optIdLower == curEffortId ||
-              (curEffortId.isEmpty && opt.zhLabel == snap.modelEffort);
+              (curEffortId.isEmpty && opt.zhLabel == snap.selectedModelEffort);
           final isDefault = activeEntry.defaultEffort.trim().isNotEmpty &&
               optIdLower == activeEntry.defaultEffort.trim().toLowerCase();
           return GrassBagContextMenuItem(
@@ -2935,7 +2935,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   GrassBagLongPressMenuSpec? _buildEffortLongPressMenu(BuildContext context) {
     final snap = ref.read(appProvider);
-    final activeEntry = snap.effectiveActiveModelEntry;
+    final activeEntry = snap.selectedModelEntry;
     if (activeEntry == null || activeEntry.efforts.length < 2) return null;
     final t = GrassBagTokens.of(context);
     return GrassBagLongPressMenuSpec(
@@ -2954,7 +2954,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   void _openEffortQuickPicker(BuildContext anchorContext) {
     final snap = ref.read(appProvider);
-    final activeEntry = snap.effectiveActiveModelEntry;
+    final activeEntry = snap.selectedModelEntry;
     if (activeEntry == null || activeEntry.efforts.length < 2) return;
     if (_plusOpen) _setPlusOpen(false);
     final t = GrassBagTokens.of(context);
@@ -3506,7 +3506,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       );
     }
 
-    final activeEntry = snap.effectiveActiveModelEntry;
+    final activeEntry = snap.selectedModelEntry;
     if (activeEntry == null) {
       return GrassBagLongPressMenuSpec(
         headerTitle: '模型与渠道',
@@ -5638,7 +5638,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       appProvider.select(
         (s) {
           final host = s.activeHost;
-          final model = s.effectiveActiveModelEntry;
+          final model = s.selectedModelEntry;
           return (
             glassTier: s.glassTier,
             editorScope: _editorScope(s),
@@ -5683,28 +5683,28 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             canCycleEffort: model != null && model.efforts.length >= 2,
             enterToSend: s.enterToSend,
             busyEnterMode: s.busyEnterMode,
-            activeModelId: s.activeModelId,
-            modelShort: s.modelShort,
-            modelEffort: s.modelEffort,
+            activeModelId: s.selectedModelId,
+            modelShort: s.selectedModelShort,
+            modelEffort: s.selectedModelEffort,
             activeEffortDepth: () {
               if (model == null || model.efforts.isEmpty) return -1;
-              final curId = (s.modelEffortId.isNotEmpty
-                      ? s.modelEffortId
+              final curId = (s.selectedModelEffortId.isNotEmpty
+                      ? s.selectedModelEffortId
                       : model.defaultEffort)
                   .trim()
                   .toLowerCase();
               final matched = model.efforts
                   .where((e) =>
                       e.id.trim().toLowerCase() == curId ||
-                      (curId.isEmpty && e.zhLabel == s.modelEffort))
+                      (curId.isEmpty && e.zhLabel == s.selectedModelEffort))
                   .firstOrNull;
               return matched?.depthLevel ?? 2;
             }(),
             hasAvailableModels: s.hasAvailableModels,
             fallbackModelShort: model?.shortLabel ?? '',
             fallbackModelEffort: model != null
-                ? (s.modelEffort.isNotEmpty
-                    ? s.modelEffort
+                ? (s.selectedModelEffort.isNotEmpty
+                    ? s.selectedModelEffort
                     : (model.efforts
                             .where((e) => e.id == model.defaultEffort)
                             .firstOrNull

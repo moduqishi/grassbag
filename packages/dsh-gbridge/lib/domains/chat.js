@@ -793,7 +793,10 @@ export function registerChatAndInteractionsDomain(router, {
           );
         }
       }
-      if (typeof body.model === 'string' && body.model.trim() && typeof body.provider === 'string' && body.provider.trim() && gateway.has('session/selectModel')) {
+      // DSH selectModel also saves a host-wide default, even when routed to
+      // a private session. Never use it on the temporary creation path.
+      if (!isEphemeral && typeof body.model === 'string' && body.model.trim() &&
+          typeof body.provider === 'string' && body.provider.trim() && gateway.has('session/selectModel')) {
         const requestedProvider = body.provider.trim();
         const requestedModel = body.model.trim();
         const requestedEffort = typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
@@ -971,6 +974,29 @@ export function registerChatAndInteractionsDomain(router, {
     }
     if (ops.length > 0) await Promise.all(ops);
     sendJson(res, 200, { v: 1, sessionId: params.id, results });
+  }, { domain: 'chat' });
+
+  // A new composer selection must not reconfigure an already accepted
+  // inbox item. Use the official passive state; an unknown queue is not empty.
+  router.get('/sessions/:id/input-state', async (_req, res, { params, searchParams, peer }) => {
+    const ephemeral = searchParams.get('ephemeral') === 'true';
+    assertActiveEphemeralWorkDir(params.id, ephemeral);
+    if (!gateway.has('session/state')) {
+      throw new GbridgeError(409, 'gbridge/input_state_unavailable', '主机无法确认会话已空闲');
+    }
+    const state = await gateway.call('session/state', { sessionId: params.id }, { peer });
+    assertActiveEphemeralWorkDir(params.id, ephemeral);
+    if (typeof state?.running !== 'boolean' || !Array.isArray(state?.queue) ||
+        !Array.isArray(state?.pendingInput)) {
+      throw new GbridgeError(409, 'gbridge/input_state_unavailable', '主机无法确认会话已空闲');
+    }
+    sendJson(res, 200, {
+      v: 1,
+      sessionId: params.id,
+      running: state.running,
+      queued: state.queue.length,
+      pendingInput: state.pendingInput.length,
+    });
   }, { domain: 'chat' });
 
   // Normalized paginated turns for mobile ChatList

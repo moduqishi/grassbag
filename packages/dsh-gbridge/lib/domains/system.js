@@ -639,6 +639,10 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.put('/sessions/:id/model', async (req, res, { params, peer }) => {
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_model_selection_unsupported',
+        'DSH 模型切换会写入主机默认配置，临时会话未切换');
+    }
     const body = await readJsonBody(req);
     const selectArgs = {
       sessionId: params.id,

@@ -3569,6 +3569,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
               permissionTiers: s.permissionTiers,
               activePermissionId: s.activePermissionId,
               request: s.pendingChatPermission,
+              deferredPermission: s.nextChatControls?.permission,
               selection: s.composerPermission.id,
               allowedPrefixes: s.sessionAllowedCommandPrefixes,
             ),
@@ -3626,7 +3627,9 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             );
             if (!ok || !ctx.mounted) return;
           }
-          if (ref.read(appProvider).pendingChatPermission == state.request &&
+          final current = ref.read(appProvider);
+          if (current.pendingChatPermission == state.request &&
+              current.nextChatControls?.permission == state.deferredPermission &&
               ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
             unawaited(ctrl.setConversationPermission(tierItem.id));
           }
@@ -4095,12 +4098,12 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
         (s) => (
           modelGroups: s.modelGroups,
           routableProvidersCount: s.routableProviders.length,
-          activeModelProvider: s.activeModelProvider,
-          activeModelId: s.activeModelId,
-          modelName: s.modelName,
-          modelShort: s.modelShort,
-          modelEffort: s.modelEffort,
-          modelEffortId: s.modelEffortId,
+          activeModelProvider: s.selectedModelProvider,
+          activeModelId: s.selectedModelId,
+          modelName: s.selectedModelName,
+          modelShort: s.selectedModelShort,
+          modelEffort: s.selectedModelEffort,
+          modelEffortId: s.selectedModelEffortId,
           recentModelKeys: s.recentModelKeys,
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,

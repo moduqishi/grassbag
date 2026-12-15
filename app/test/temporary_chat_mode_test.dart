@@ -42,6 +42,12 @@ class _MockEphemeralHost {
   final List<String> readFileScopes = [];
   final List<Map<String, dynamic>> settingsWrites = [];
   final List<String> sentMessageSessionIds = [];
+  final turnControlTrace = <String>[];
+  int authoritativeQueued = 0;
+  bool authoritativeRunning = false;
+  bool noInputState = false;
+  bool failModelReceipt = false;
+
   final List<String> attemptIds = [];
   final decisions = <(String,String)>[];
   final answers = <Map<String, dynamic>>[];
@@ -258,6 +264,7 @@ class _MockEphemeralHost {
           final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
           final command = body['command']?.toString() ?? '';
           planControlCommands.add(command);
+          turnControlTrace.add('plan:$command');
           // The official command takes an optional user message, not an "on" token.
           if (command.startsWith('/plan ') && command != '/plan off') {
             planSideMessages.add(command.substring('/plan '.length));
@@ -280,6 +287,26 @@ class _MockEphemeralHost {
         return;
       }
 
+      if (req.method == 'GET' && path.endsWith('/input-state')) {
+        if (noInputState) {
+          await resJson({'error': {'code': 'gbridge/input_state_unavailable'}}, status: 409);
+        } else {
+          await resJson({
+            'sessionId': req.uri.pathSegments[3],
+            'running': authoritativeRunning,
+            'queued': authoritativeQueued,
+            'pendingInput': 0,
+          });
+        }
+        return;
+      }
+      if (req.method == 'PUT' && path.endsWith('/model')) {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        turnControlTrace.add('model:${body['model']}:${body['reasoningEffort']}');
+        await resJson({'v': 1, 'result': {'selected': failModelReceipt ? {'model': 'different'} : body}});
+        return;
+      }
+
       if (path == '/gbridge/v1/models') {
         await resJson({
           'v': 1, 'catalog': {
@@ -287,7 +314,12 @@ class _MockEphemeralHost {
           'routableProviders': ['deepseek'],
           'groups': [{
             'id': 'deepseek', 'name': 'DeepSeek', 'routable': true,
-            'models': [{'id': 'deepseek-chat', 'name': 'DeepSeek V3', 'provider': 'deepseek'}],
+            'models': [
+              {'id': 'deepseek-chat', 'name': 'DeepSeek V3', 'provider': 'deepseek'},
+              {'id': 'fixture-next', 'name': 'Next', 'provider': 'deepseek', 'reasoning': {
+                'defaultEffort': 'low', 'efforts': [{'id': 'low'}, {'id': 'high'}],
+              }},
+            ],
           }]},
         });
         return;
@@ -451,6 +483,7 @@ class _MockEphemeralHost {
         }
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
+        turnControlTrace.add('send:$lastPrompt');
         lastMessageLease = payload['ephemeralLease'] as String?;
         messageAttachments = (payload['attachments'] as List?)?.cast<Object?>() ?? [];
         referencePaths = [
@@ -568,6 +601,7 @@ class _MockEphemeralHost {
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         final segs = req.uri.pathSegments;
         permissionSelections.add((segs[segs.length - 2], payload['preset']?.toString() ?? ''));
+        turnControlTrace.add('permission:${payload['preset']}');
         permissionCalls++;
         await holdPermission?.future;
         if (refusePermission) {
@@ -817,6 +851,116 @@ void main() {
     });
   }
 
+  void seedNextTurnCatalog(GrassBagController ctrl) {
+    ctrl.state = ctrl.state.copyWith(modelGroups: const [
+      ModelCatalogGroup(id: 'deepseek', name: 'DeepSeek', models: [
+        ModelCatalogEntry(id: 'deepseek-chat', name: 'DeepSeek V3', providerId: 'deepseek', providerName: 'DeepSeek'),
+        ModelCatalogEntry(id: 'fixture-next', name: 'Next', providerId: 'deepseek', providerName: 'DeepSeek',
+          defaultEffort: 'low', efforts: [
+            ModelEffortOption(id: 'low', name: 'Low'),
+            ModelEffortOption(id: 'high', name: 'High'),
+          ]),
+      ]),
+    ]);
+  }
+
+  test('next-turn choices: busy model/provider, permission and plan stay local; old inbox waits', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧普通消息'
+      ..stableModelDefault = true;
+    final ctrl = await connectOrdinary(host);
+    seedNextTurnCatalog(ctrl);
+    final sid = ctrl.state.activeSessionId;
+    final modelBefore = ctrl.state.activeModelId;
+    final permissionBefore = ctrl.state.activePermissionId;
+    expect(await ctrl.sendPrompt('A'), isTrue);
+    expect(ctrl.state.isStreaming, isTrue);
+
+    expect(await ctrl.setModel('下一模型', '下一模型', provider: 'deepseek', modelId: 'fixture-next'), isTrue);
+    await ctrl.setConversationPermission('read-only');
+    expect(await ctrl.setPlanMode(true), isTrue);
+    expect(ctrl.state.selectedModelId, 'fixture-next');
+    expect(ctrl.state.activeModelId, modelBefore);
+    expect(ctrl.state.composerPermission.id, 'read-only');
+    expect(ctrl.state.activePermissionId, permissionBefore);
+    expect(ctrl.state.selectedPlanMode, isTrue);
+    expect(ctrl.state.planMode, isFalse);
+    expect(host.turnControlTrace, ['send:A']);
+    expect(await ctrl.sendPrompt('B'), isFalse);
+    expect(host.turnControlTrace, ['send:A']);
+
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    host.authoritativeQueued = 1;
+    expect(await ctrl.sendPrompt('B'), isFalse);
+    expect(host.turnControlTrace, ['send:A']);
+    host.authoritativeQueued = 0;
+    host.authoritativeRunning = true;
+    expect(await ctrl.sendPrompt('B'), isFalse);
+    expect(host.turnControlTrace, ['send:A']);
+    host.authoritativeRunning = false;
+    expect(await ctrl.sendPrompt('B'), isTrue);
+    expect(host.turnControlTrace, ['send:A', 'model:fixture-next:low', 'permission:read-only', 'plan:/plan', 'send:B']);
+    expect(host.attemptIds.toSet(), hasLength(2));
+    expect(host.sentMessageSessionIds, [sid, sid]);
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  test('next-turn choices: effort-only updates cannot affect the current tool response', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧普通消息'
+      ..stableModelDefault = true;
+    final ctrl = await connectOrdinary(host);
+    seedNextTurnCatalog(ctrl);
+    expect(await ctrl.setModel('Next', 'Next', provider: 'deepseek', modelId: 'fixture-next', effortId: 'low'), isTrue);
+    expect(await ctrl.sendPrompt('low A'), isTrue);
+    await ctrl.setReasoningEffort('high');
+    expect(ctrl.state.selectedModelEffortId, 'high');
+    expect(ctrl.state.modelEffortId, 'low');
+    expect(host.turnControlTrace, ['model:fixture-next:low', 'send:low A']);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    expect(await ctrl.sendPrompt('high B'), isTrue);
+    expect(host.turnControlTrace, ['model:fixture-next:low', 'send:low A', 'model:fixture-next:high', 'send:high B']);
+  });
+
+  test('next-turn choices: unknown idle state or mismatched model receipt never sends or replays', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧普通消息'
+      ..stableModelDefault = true
+      ..noInputState = true;
+    final ctrl = await connectOrdinary(host);
+    seedNextTurnCatalog(ctrl);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    expect(await ctrl.setModel('下一模型', '下一模型', provider: 'deepseek', modelId: 'fixture-next'), isTrue);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    expect(await ctrl.sendPrompt('should not send'), isFalse);
+    expect(host.turnControlTrace, isEmpty);
+    host.noInputState = false;
+    host.failModelReceipt = true;
+    expect(await ctrl.sendPrompt('should not send'), isFalse);
+    expect(host.turnControlTrace, ['model:fixture-next:low']);
+    expect(host.attemptIds, isEmpty);
+    ctrl.startNewChat();
+    expect(ctrl.state.nextChatControls, isNull);
+  });
+
+  test('next-turn choices: Temporary Chat plan and permission never write host defaults', () async {
+    final host = _MockEphemeralHost()..stableModelDefault = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('private A'), isTrue);
+    expect(ctrl.state.isStreaming, isTrue);
+    await ctrl.setPermission('read-only');
+    expect(await ctrl.setPlanMode(true), isTrue);
+    expect(host.turnControlTrace, ['send:private A']);
+    expect(await ctrl.setModel('不能改变主机默认', '不同', provider: 'deepseek', modelId: 'different'), isFalse);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    expect(await ctrl.sendPrompt('private B'), isTrue);
+    expect(host.turnControlTrace, ['send:private A', 'permission:read-only', 'plan:/plan', 'send:private B']);
+    expect(host.planCalls, [true]);
+    expect(host.settingsWrites, isEmpty);
+    ctrl.exitTemporaryChat(silent: true);
+    expect(ctrl.state.nextChatControls, isNull);
+  });
+
   void useSyntheticAndroidLocal(GrassBagController ctrl) {
     final host = ctrl.state.activeHost;
     ctrl.state = ctrl.state.copyWith(hosts: [
@@ -947,6 +1091,7 @@ void main() {
       useSyntheticAndroidLocal(ctrl);
       expect(await ctrl.sendPrompt('唯一的已有消息'), isTrue);
       final sid = ctrl.state.activeSessionId;
+      ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
       final ids = List<String>.of(host.attemptIds);
       final queued = List<Map<String, dynamic>>.of(host.queue);
       host.holdPlanReceipt = Completer<void>();
@@ -5213,6 +5358,8 @@ export default function App() {
     final sent = await ctrl.sendPrompt('在沙箱生成一个文件');
     expect(sent, isTrue);
     expect(container.read(appProvider).activeSessionId, 'ephem-live-1');
+    expect(mockHost.createPayloads.single['model'], isNull);
+    expect(mockHost.createPayloads.single['provider'], isNull);
 
     final ephemFile = await ctrl.readWorkspaceFileContent('scratch.md');
     expect(ephemFile, 'from-scope:ephem-live-1');

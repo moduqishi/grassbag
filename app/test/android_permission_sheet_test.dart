@@ -13,7 +13,7 @@ class _RecordingPermissions extends GrassBagController {
   final selected = <String>[];
 
   @override
-  Future<void> setPermission(String permId) async {
+  Future<void> setConversationPermission(String permId) async {
     // Capture the exact UI decision; the separate live-host tests still
     // exercise the real setter and its Temporary Chat boundaries.
     selected.add(permId);

@@ -1137,6 +1137,13 @@ bool get defaultEnterToSendForPlatform =>
 typedef ChatSessionScope = ({String host, String? session, bool temporary, int generation});
 typedef ChatPermissionRequest = ({ChatSessionScope scope, String preset, bool draft});
 typedef ChatPlanRequest = ({ChatSessionScope scope, bool enabled});
+typedef DeferredChatModel = ({
+  String provider, String id, String name, String short, String effort, String effortId,
+});
+typedef DeferredChatControls = ({
+  ChatSessionScope scope, DeferredChatModel? model, String? permission, bool? plan,
+});
+
 enum MiniAppLaunchDecision { requested, chatChanged, revisionChanged, unavailable }
 
 /// The device answers a chat tool only once its foreground route accepts or
@@ -1197,6 +1204,7 @@ class GrassBagAppState {
     this.activePermissionId = 'workspace-write',
     this.chatPermissionRequest,
     this.chatPlanRequest,
+    this.deferredChatControls,
     this.permissionTiers = kPermissionTiers,
     this.planMode = false,
     this.teamMode = false,
@@ -1412,6 +1420,7 @@ class GrassBagAppState {
   final String activePermissionId;
   final ChatPermissionRequest? chatPermissionRequest;
   final ChatPlanRequest? chatPlanRequest;
+  final DeferredChatControls? deferredChatControls;
   final List<PermissionTier> permissionTiers;
   final bool planMode;
   final bool teamMode;
@@ -1519,7 +1528,26 @@ class GrassBagAppState {
 
   ChatPlanRequest? get pendingChatPlan =>
       chatPlanRequest?.scope == chatScope ? chatPlanRequest : null;
-  bool get selectedPlanMode => pendingChatPlan?.enabled ?? planMode;
+  DeferredChatControls? get nextChatControls =>
+      deferredChatControls?.scope == chatScope ? deferredChatControls : null;
+
+  bool get selectedPlanMode => nextChatControls?.plan ?? pendingChatPlan?.enabled ?? planMode;
+  String get selectedModelProvider => nextChatControls?.model?.provider ?? activeModelProvider;
+  String get selectedModelId => nextChatControls?.model?.id ?? activeModelId;
+  String get selectedModelName => nextChatControls?.model?.name ?? modelName;
+  String get selectedModelShort => nextChatControls?.model?.short ?? modelShort;
+  String get selectedModelEffort => nextChatControls?.model?.effort ?? modelEffort;
+  String get selectedModelEffortId => nextChatControls?.model?.effortId ?? modelEffortId;
+
+  ModelCatalogEntry? get selectedModelEntry {
+    final next = nextChatControls?.model;
+    if (next == null) return effectiveActiveModelEntry;
+    return modelGroups
+        .where((group) => group.id == next.provider)
+        .expand((group) => group.models)
+        .where((model) => model.id == next.id)
+        .firstOrNull;
+  }
 
   final List<QueuedMessageItem> queuedMessages;
   final int backgroundQueueRevision;
@@ -1852,7 +1880,8 @@ class GrassBagAppState {
   // activePermissionId and, for native actions, the acknowledged session.
   PermissionTier get composerPermission {
     final request = pendingChatPermission;
-    final id = request?.draft == true ? request!.preset : activePermissionId;
+    final id = nextChatControls?.permission ??
+        (request?.draft == true ? request!.preset : activePermissionId);
     return effectivePermissionTiers.where((p) => p.id == id).firstOrNull ??
         kPermissionTiers.where((p) => p.id == id).firstOrNull ??
         PermissionTier(id: id, name: id == 'custom' ? '自定义权限' : '权限待确认', desc: '');
@@ -2238,6 +2267,8 @@ class GrassBagAppState {
     bool clearChatPermissionRequest = false,
     ChatPlanRequest? chatPlanRequest,
     bool clearChatPlanRequest = false,
+    DeferredChatControls? deferredChatControls,
+    bool clearDeferredChatControls = false,
     List<PermissionTier>? permissionTiers,
     bool? planMode,
     bool? teamMode,
@@ -2491,6 +2522,9 @@ class GrassBagAppState {
       activePermissionId: activePermissionId ?? this.activePermissionId,
       chatPermissionRequest: clearChatPermissionRequest ? null : chatPermissionRequest ?? this.chatPermissionRequest,
       chatPlanRequest: clearChatPlanRequest ? null : chatPlanRequest ?? this.chatPlanRequest,
+      deferredChatControls: clearDeferredChatControls || queueScopeChanged
+          ? deferredChatControls
+          : deferredChatControls ?? this.deferredChatControls,
       permissionTiers: permissionTiers ?? this.permissionTiers,
       planMode: planMode ?? this.planMode,
       teamMode: teamMode ?? this.teamMode,
@@ -3366,17 +3400,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Directly selects a specific thinking effort level for the active reasoning model
   /// (e.g. from the iOS Liquid Glass long-press effort menu on the composer model pill).
   Future<void> setReasoningEffort(String effortId) async {
-    final m = state.effectiveActiveModelEntry;
+    final m = state.selectedModelEntry;
     if (m == null || m.efforts.isEmpty) return;
     final clean = effortId.trim().toLowerCase();
     final target = m.efforts
         .where((e) => e.id.trim().toLowerCase() == clean)
         .firstOrNull;
     if (target == null) return;
-    final curId = (state.modelEffortId.isNotEmpty ? state.modelEffortId : m.defaultEffort)
+    final curId = (state.selectedModelEffortId.isNotEmpty ? state.selectedModelEffortId : m.defaultEffort)
         .trim()
         .toLowerCase();
-    if (curId == target.id.trim().toLowerCase() && state.modelEffort == target.zhLabel) {
+    if (curId == target.id.trim().toLowerCase() && state.selectedModelEffort == target.zhLabel) {
       return;
     }
     final ok = await setModel(
@@ -3395,9 +3429,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   /// One-tap cycling of thinking effort for the active reasoning model from the composer pill.
   Future<void> cycleReasoningEffort() async {
-    final m = state.effectiveActiveModelEntry;
+    final m = state.selectedModelEntry;
     if (m == null || m.efforts.length < 2) return;
-    final curId = (state.modelEffortId.isNotEmpty ? state.modelEffortId : m.defaultEffort)
+    final curId = (state.selectedModelEffortId.isNotEmpty ? state.selectedModelEffortId : m.defaultEffort)
         .trim()
         .toLowerCase();
     final idx = m.efforts.indexWhere((e) => e.id.trim().toLowerCase() == curId);
@@ -13600,6 +13634,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       mounted && state.chatScope == scope && state.activePermissionId == prior &&
       state.effectivePermissionTiers.contains(option);
 
+  bool _applyingDeferredChatControls = false;
+
+  bool get _chatControlsUnsafeToApply {
+    final sid = state.activeSessionId;
+    return state.isStreaming || state.isStopping || state.sendStage != SendStage.idle ||
+        _hasResidentQueue || (sid != null && _activeSendRunIdBySession.containsKey(sid));
+  }
+
+  void _stageChatControls({DeferredChatModel? model, String? permission, bool? plan}) {
+    final existing = state.nextChatControls;
+    state = state.copyWith(deferredChatControls: (
+      scope: state.chatScope,
+      model: model ?? existing?.model,
+      permission: permission ?? existing?.permission,
+      plan: plan ?? existing?.plan,
+    ));
+  }
+
   Future<void> setPermission(String permId) => _setPermission(permId);
 
   Future<void> setConversationPermission(String permId) {
@@ -13630,6 +13682,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final scope = state.chatScope;
     final sid = scope.session;
     final isTempScope = scope.temporary || isEphemeralSessionId(sid);
+    if (sid != null && (_chatControlsUnsafeToApply || state.nextChatControls != null)) {
+      _stageChatControls(permission: permId);
+      return;
+    }
     if (sid?.startsWith('pending-session-') == true) {
       showToast('对话正在创建，请稍候再切换权限', tone: ToastTone.warn);
       return;
@@ -13707,6 +13763,88 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!locallyScoped && !conversationOnly && !isTempScope && permId != 'auto') {
         unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
       }
+    }
+  }
+
+  Future<bool> _confirmDeferredControlsBeforeSend(DeferredChatControls requested) async {
+    final scope = requested.scope;
+    final sid = scope.session;
+    final client = _liveClient;
+    final hostGen = _hostConnectGen;
+    final bootId = state.liveCapabilities?.bootId;
+    bool sameAttempt() => mounted && client != null &&
+        _isStillLive(client, gen: hostGen) && state.chatScope == scope &&
+        state.liveCapabilities?.bootId == bootId && state.nextChatControls == requested;
+    bool current() => sameAttempt() && !_chatControlsUnsafeToApply;
+    if (_applyingDeferredChatControls || !current() || client == null || sid == null ||
+        sid.startsWith('pending-session-')) {
+      if (sameAttempt()) showToast('本轮或排队仍在处理，已保留草稿。结束后再发送即可使用新设置。', tone: ToastTone.info);
+      return false;
+    }
+    _applyingDeferredChatControls = true;
+    try {
+      Future<bool> idle() async => current() &&
+          await client.confirmIdleChatInput(sid, ephemeral: scope.temporary)
+              .timeout(const Duration(seconds: 3)) && current();
+      if (!await idle()) {
+        if (sameAttempt()) showToast('DSH 正在处理上一条或排队消息。新设置和草稿已保留。', tone: ToastTone.info);
+        return false;
+      }
+      final model = requested.model;
+      if (model != null && (state.activeModelProvider != model.provider ||
+          state.activeModelId != model.id || state.modelEffortId != model.effortId)) {
+        if (scope.temporary || isEphemeralSessionId(sid) || model.provider.isEmpty) {
+          throw const FormatException('这个会话不能安全应用所选模型');
+        }
+        final selected = await client.selectModel(sid, {
+          'provider': model.provider,
+          'model': model.id,
+          if (model.effortId.isNotEmpty) 'reasoningEffort': model.effortId,
+        });
+        if (!current()) return false;
+        final result = selected['result'];
+        final modelValue = result is Map ? result['selected'] : null;
+        if (modelValue is! Map || modelValue['provider'] != model.provider ||
+            modelValue['model'] != model.id ||
+            (model.effortId.isNotEmpty && modelValue['reasoningEffort'] != model.effortId)) {
+          throw const FormatException('DSH 未确认所选模型或思考深度');
+        }
+        _modelSelectionGen++;
+        state = state.copyWith(
+          activeModelProvider: model.provider, activeModelId: model.id, modelName: model.name,
+          modelShort: model.short, modelEffort: model.effort, modelEffortId: model.effortId,
+        );
+        _recordRecentModelKey(model.provider, model.id);
+      }
+      final permission = requested.permission;
+      if (permission != null && permission != state.activePermissionId) {
+        if (!await idle()) return false;
+        if (!state.effectivePermissionTiers.any((tier) => tier.id == permission)) {
+          throw const FormatException('当前主机已不提供所选权限');
+        }
+        await _setScopedSessionPermission(client, sid, permission);
+        if (!current()) return false;
+        _permissionSelectionGen++;
+        state = state.copyWith(activePermissionId: permission);
+        if (state.activeHost.isLocal) _syncNativeChatPermissionPreset(permission);
+      }
+      final plan = requested.plan;
+      if (plan != null && plan != state.planMode) {
+        if (!await idle()) return false;
+        await _setScopedPlanMode(client, sid, plan, ephemeral: scope.temporary || isEphemeralSessionId(sid));
+        if (!current()) return false;
+        _planSelectionGen++;
+        _pendingStreamPlanMode = null;
+        state = state.copyWith(planMode: plan);
+      }
+      if (!await idle()) return false;
+      state = state.copyWith(clearDeferredChatControls: true);
+      return true;
+    } catch (error) {
+      if (sameAttempt()) showError('DSH 未确认下一条的设置，草稿未发送', error: error);
+      return false;
+    } finally {
+      _applyingDeferredChatControls = false;
     }
   }
 
@@ -13830,6 +13968,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     final scope = state.chatScope;
     final sid = scope.session;
+    if (sid != null && client != null &&
+        (_chatControlsUnsafeToApply || state.nextChatControls != null)) {
+      _stageChatControls(plan: enabled);
+      return true;
+    }
     if (sid?.startsWith('pending-session-') == true) {
       showToast('对话正在创建，请稍候再切换计划模式', tone: ToastTone.warn);
       return false;
@@ -14399,8 +14542,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!silent) showToast('请先连接到运行中的 DSH 主机后再切换模型', tone: ToastTone.warn);
       return false;
     }
-    var nextProvider = (provider ?? state.activeModelProvider).trim();
-    var nextModelId = (modelId ?? state.activeModelId).trim();
+    var nextProvider = (provider ?? state.selectedModelProvider).trim();
+    var nextModelId = (modelId ?? state.selectedModelId).trim();
     var resolvedName = name;
     var resolvedShort = short;
     if (nextModelId.isEmpty) {
@@ -14434,7 +14577,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ? effortId.trim()
           : (effort != null && effort.trim().isNotEmpty
               ? _effortLabelToId(effort)
-              : (state.modelEffortId.isNotEmpty ? state.modelEffortId : targetEntry.defaultEffort));
+              : (state.selectedModelEffortId.isNotEmpty ? state.selectedModelEffortId : targetEntry.defaultEffort));
       final matchedOpt = targetEntry.efforts
           .where((e) => e.id.toLowerCase() == candidate.toLowerCase())
           .firstOrNull;
@@ -14449,6 +14592,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         nextEffortId = fallback.id;
         nextEffortLabel = fallback.zhLabel;
       }
+    }
+
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      if (nextProvider == state.activeModelProvider && nextModelId == state.activeModelId &&
+          nextEffortId == state.modelEffortId) {
+        return true;
+      }
+      showToast('DSH 的模型切换会保存主机默认值，临时聊天继续使用原模型', tone: ToastTone.info);
+      return false;
+    }
+    if (state.activeSessionId != null &&
+        (_chatControlsUnsafeToApply || state.nextChatControls != null)) {
+      _stageChatControls(model: (
+        provider: nextProvider, id: nextModelId, name: resolvedName, short: resolvedShort,
+        effort: nextEffortLabel, effortId: nextEffortId,
+      ));
+      return true;
     }
 
     final myGen = ++_modelSelectionGen;
@@ -18573,6 +18733,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool silent = false,
     void Function(QueueReceipt)? onUnconfirmedQueue,
   }) async {
+    if (state.nextChatControls != null) {
+      if (!silent) showToast('上一条或旧队列结束后再发送，草稿和新设置会保留。', tone: ToastTone.info);
+      return false;
+    }
     final trimmed = text.trim();
     final hasExplicit = explicitAttachments != null;
     final attached = hasExplicit
@@ -19803,9 +19967,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               title: isTempSlashCreate ? null : trimmed,
               presetId: safePresetId,
               permission: state.activePermissionId,
-              provider: effProvider.isEmpty ? null : effProvider,
-              model: effModelId.isEmpty ? null : effModelId,
-              reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
+              provider: isTempSlashCreate || effProvider.isEmpty ? null : effProvider,
+              model: isTempSlashCreate || effModelId.isEmpty ? null : effModelId,
+              reasoningEffort: isTempSlashCreate || effEffortId.isEmpty ? null : effEffortId,
               ephemeral: isTempSlashCreate,
             );
             sid = created.id;
@@ -19957,6 +20121,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } finally {
         _inFlightSendKeys.remove(slashLockKey);
       }
+    }
+
+    final deferred = state.nextChatControls;
+    if (deferred != null) {
+      if (requireHostAcceptance || mode == 'interrupt' || mode == 'steer') {
+        showToast('新设置将用于下一条独立消息。请保留草稿，待当前消息结束后再发送。', tone: ToastTone.info);
+        return false;
+      }
+      if (!await _confirmDeferredControlsBeforeSend(deferred)) return false;
     }
 
     if (state.isStreaming && (mode == 'queue' || mode == 'steer')) {
@@ -20262,9 +20435,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               // and lets AI auto-titling replace the local optimistic snippet after Turn 1.
               presetId: safePresetId,
               permission: state.activePermissionId,
-              provider: effProvider.isEmpty ? null : effProvider,
-              model: effModelId.isEmpty ? null : effModelId,
-              reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
+              provider: isEphemeralSend || effProvider.isEmpty ? null : effProvider,
+              model: isEphemeralSend || effModelId.isEmpty ? null : effModelId,
+              reasoningEffort: isEphemeralSend || effEffortId.isEmpty ? null : effEffortId,
               ephemeral: isEphemeralSend,
             );
             if (!_isStillLive(sendClient, gen: sendGen)) {
@@ -20411,7 +20584,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 createdAtMs: tempBranch.createdAtMs,
               );
             }
+            final pendingControls = stillOnTemp ? state.nextChatControls : null;
             state = state.copyWith(
+              deferredChatControls: pendingControls == null ? null : (
+                scope: (host: sendHostId, session: sessionId,
+                    temporary: pendingControls.scope.temporary, generation: pendingControls.scope.generation),
+                model: pendingControls.model, permission: pendingControls.permission, plan: pendingControls.plan,
+              ),
               activeSessionId: stillOnTemp ? sessionId : state.activeSessionId,
               sessions: updatedSessions,
               temporaryChatCwd: isEphemeralSend ? (created.cwd ?? state.temporaryChatCwd) : state.temporaryChatCwd,
@@ -20739,7 +20918,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (!isBrandNewSession) {
               sendClient.stream.subscribe('session:$sessionId', force: true);
               final effModel = state.effectiveActiveModelEntry;
-              if (effModel != null &&
+              if (!isEphemeralSend && deferred == null && effModel != null &&
                   state.routableProviders.isNotEmpty &&
                   !state.routableProviders.contains(state.activeModelProvider)) {
                 final autoEff = effModel.defaultEffort;
@@ -26199,7 +26378,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           autoFallbackModel != null &&
           identical(_liveClient, client) &&
           _modelSelectionGen == hydrateModelGen &&
-          _inFlightModelSelections == 0) {
+          _inFlightModelSelections == 0 &&
+          !_chatControlsUnsafeToApply && state.nextChatControls == null) {
         final syncKey =
             '${state.activeHostId}|${autoFallbackModel.providerId}|${autoFallbackModel.id}|$autoFallbackEffort';
         if (_lastAutoSyncedDefaultKey != syncKey) {

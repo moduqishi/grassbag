@@ -366,6 +366,24 @@ class GbridgeClient {
     );
   }
 
+  /// Returns an affirmative idle receipt only; unavailable state is not idle.
+  Future<bool> confirmIdleChatInput(String sessionId, {required bool ephemeral}) async {
+    final direct = _vanilla;
+    if (direct != null) {
+      if (ephemeral) return false;
+      final raw = await direct.rpc('session/state', {'request': {'sessionId': sessionId}});
+      return raw is Map && raw['running'] == false &&
+          raw['queue'] is List && (raw['queue'] as List).isEmpty &&
+          raw['pendingInput'] is List && (raw['pendingInput'] as List).isEmpty;
+    }
+    final raw = await _transport.requestJson(
+      'GET', '$prefix/sessions/${Uri.encodeComponent(sessionId)}/input-state',
+      query: {if (ephemeral) 'ephemeral': 'true'},
+    );
+    return raw['sessionId'] == sessionId && raw['running'] == false &&
+        raw['queued'] == 0 && raw['pendingInput'] == 0;
+  }
+
   Future<TurnsPage> getSessionTurns(
     String sessionId, {
     int limit = 40,

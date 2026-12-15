@@ -14,6 +14,21 @@ import '../common/archive_preview_utils.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/web_embed.dart';
 
+// Preparing a preset is local. Only an explicit submit on the same host and
+// chat can install it. Direct DSH Web is a transport, not a client platform.
+String? _presetWriteHint(GrassBagAppState state) {
+  if (state.connectionPhase == ConnectionPhase.connected) {
+    return state.activeHost.directMode ? '直连仅支持浏览和切换。保存需连接启用 dsh-gbridge 的主机。' : null;
+  }
+  if (state.activeHost.isLocal &&
+      GrassBagNativeBridge.instance.isAndroidNative &&
+      state.nativeStatusHydrated &&
+      !state.nativeRuntimeStatus.initialized) {
+    return '可先填写或选文件。保存前请部署并连接本机引擎。';
+  }
+  return '可先填写或选文件。连接 DSH 后再提交。';
+}
+
 /// Full Local Agent Preset Import & Management Page.
 class PresetsManagerPage extends ConsumerStatefulWidget {
   const PresetsManagerPage({super.key});
@@ -82,7 +97,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
           isLocalHost: s.activeHost.isLocal,
-          isDirectMode: s.activeHost.directMode,
+          writeHint: _presetWriteHint(s),
         ),
       ),
     );
@@ -113,7 +128,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     final otherPresets = filtered.where((p) => !p.isLocal || p.bundled).toList(growable: false);
     final hasPendingRestart = slice.presets.any((p) => p.pendingRestart);
     final connected = slice.connectionPhase == ConnectionPhase.connected;
-    final canManage = connected && !slice.isDirectMode;
+    final canManage = slice.writeHint == null;
     final countLabel = q.isNotEmpty
         ? '找到 ${filtered.length} 个预设'
         : '${slice.presets.length} 个预设${bundledCount == 0 ? '' : ' · $bundledCount 个内置'}';
@@ -139,25 +154,20 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                           padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
                           sliver: SliverList.list(
                             children: [
-                              if (!connected) ...[
+                              _PresetActions(
+                                glassTier: slice.glassTier,
+                                onImport: () => showImportPresetSheet(context, ref),
+                                onCreate: () => showEditLocalPresetSheet(context, ref),
+                              ),
+                              const SizedBox(height: 12),
+                              if (slice.writeHint case final hint?) ...[
                                 GrassBagStatusBanner(
-                                  tone: GrassBagBannerTone.warn,
-                                  icon: CupertinoIcons.wifi_exclamationmark,
-                                  title: '未连接到 DSH 主机',
-                                  message: '连接后可切换预设。',
+                                  tone: connected ? GrassBagBannerTone.info : GrassBagBannerTone.warn,
+                                  icon: connected ? CupertinoIcons.info_circle_fill : CupertinoIcons.wifi_exclamationmark,
+                                  title: connected ? 'DSH 直连模式' : '未连接到 DSH 主机',
+                                  message: hint,
                                   borderRadius: 18,
                                   padding: const EdgeInsets.all(12),
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-                              if (connected && slice.isDirectMode) ...[
-                                const GrassBagStatusBanner(
-                                  tone: GrassBagBannerTone.info,
-                                  icon: CupertinoIcons.info_circle_fill,
-                                  title: '直连模式可浏览和切换预设',
-                                  message: '导入、编辑和导出需在主机安装 dsh-gbridge。',
-                                  borderRadius: 18,
-                                  padding: EdgeInsets.all(12),
                                 ),
                                 const SizedBox(height: 12),
                               ],
@@ -182,15 +192,6 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                           onTap: () => unawaited(ctrl.restartLocalEngine()),
                                         )
                                       : null,
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-
-                              if (canManage) ...[
-                                _PresetActions(
-                                  glassTier: slice.glassTier,
-                                  onImport: () => showImportPresetSheet(context, ref),
-                                  onCreate: () => showEditLocalPresetSheet(context, ref),
                                 ),
                                 const SizedBox(height: 12),
                               ],
@@ -903,6 +904,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
 
 /// Modal sheet for importing a local preset file (`.zip`, `.tgz`, `.yml`, `.json`, `.md`) or pasted content.
 void showImportPresetSheet(BuildContext context, WidgetRef ref) {
+  final owner = ref.read(appProvider).chatScope;
   var isDirty = false;
   showGrassBagSheet<void>(
     context,
@@ -922,13 +924,15 @@ void showImportPresetSheet(BuildContext context, WidgetRef ref) {
       );
     },
     bodyBuilder: (sheetCtx) => _ImportPresetSheetBody(
+      owner: owner,
       onDirtyChanged: (v) => isDirty = v,
     ),
   );
 }
 
 class _ImportPresetSheetBody extends ConsumerStatefulWidget {
-  const _ImportPresetSheetBody({this.onDirtyChanged});
+  const _ImportPresetSheetBody({required this.owner, this.onDirtyChanged});
+  final ChatSessionScope owner;
   final ValueChanged<bool>? onDirtyChanged;
 
   @override
@@ -956,7 +960,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
 
   Future<void> _pickFile() async {
     final picked = await GrassBagNativeBridge.instance.pickAttachment(mime: '*/*');
-    if (!mounted || picked == null) return;
+    if (!mounted || picked == null || ref.read(appProvider).chatScope != widget.owner) return;
     if (picked.error != null && picked.error!.isNotEmpty) {
       ref.read(appProvider.notifier).showToast('读取文件失败：${picked.error}', tone: ToastTone.error);
       return;
@@ -966,6 +970,8 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
   }
 
   Future<void> _submit() async {
+    final current = ref.read(appProvider);
+    if (_busy || current.chatScope != widget.owner || _presetWriteHint(current) != null) return;
     final ctrl = ref.read(appProvider.notifier);
     if (_mode == 0) {
       final f = _picked;
@@ -1017,9 +1023,17 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
 
+    if (ref.watch(appProvider.select((s) => s.chatScope)) != widget.owner) {
+      return const Text('主机或对话已切换，请关闭后重新打开。');
+    }
+    final hint = ref.watch(appProvider.select(_presetWriteHint));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (hint != null) ...[
+          Text(hint, style: TextStyle(fontSize: 13, height: 1.4, color: t.warn)),
+          const SizedBox(height: 12),
+        ],
         GrassBagSegmentedControl(
           labels: const ['选择本地文件', '粘贴人设 / YAML'],
           selectedIndex: _mode,
@@ -1184,7 +1198,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
           height: 44,
           tier: tier,
           insideGlass: true,
-          onTap: _busy ? null : _submit,
+          onTap: _busy || hint != null ? null : _submit,
         ),
       ],
     );
@@ -1198,6 +1212,7 @@ void showEditLocalPresetSheet(
   PresetDetail? existing,
   PresetDetail? cloneFrom,
 }) {
+  final owner = ref.read(appProvider).chatScope;
   final isEdit = existing != null;
   final title = isEdit
       ? '编辑本地预设'
@@ -1223,6 +1238,7 @@ void showEditLocalPresetSheet(
       );
     },
     bodyBuilder: (sheetCtx) => _EditLocalPresetBody(
+      owner: owner,
       existing: existing,
       cloneFrom: cloneFrom,
       onDirtyChanged: (v) => isDirty = v,
@@ -1232,11 +1248,13 @@ void showEditLocalPresetSheet(
 
 class _EditLocalPresetBody extends ConsumerStatefulWidget {
   const _EditLocalPresetBody({
+    required this.owner,
     this.existing,
     this.cloneFrom,
     this.onDirtyChanged,
   });
 
+  final ChatSessionScope owner;
   final PresetDetail? existing;
   final PresetDetail? cloneFrom;
   final ValueChanged<bool>? onDirtyChanged;
@@ -1352,7 +1370,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
 
   Future<void> _importPromptFile() async {
     final picked = await GrassBagNativeBridge.instance.pickAttachment(mime: '*/*');
-    if (!mounted || picked == null) return;
+    if (!mounted || picked == null || ref.read(appProvider).chatScope != widget.owner) return;
     if (picked.error != null && picked.error!.isNotEmpty) {
       ref.read(appProvider.notifier).showToast('读取文件失败：${picked.error}', tone: ToastTone.error);
       return;
@@ -1383,6 +1401,8 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
   }
 
   Future<void> _save() async {
+    final current = ref.read(appProvider);
+    if (_busy || current.chatScope != widget.owner || _presetWriteHint(current) != null) return;
     final ctrl = ref.read(appProvider.notifier);
     final rawId = _idCtrl.text.trim();
     final name = _nameCtrl.text.trim();
@@ -1416,6 +1436,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
         rawYaml: _advancedYaml ? _rawYamlCtrl.text : null,
         setAsDefault: _setAsDefault,
       );
+      if (!mounted || ref.read(appProvider).chatScope != widget.owner) return;
       if (res != null) {
         final presetMap = res['preset'] is Map ? res['preset'] as Map : res;
         final createdId = (presetMap['id'] ?? resolvedId).toString().trim();
@@ -1439,9 +1460,17 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
 
+    if (ref.watch(appProvider.select((s) => s.chatScope)) != widget.owner) {
+      return const Text('主机或对话已切换，请关闭后重新打开。');
+    }
+    final hint = ref.watch(appProvider.select(_presetWriteHint));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (hint != null) ...[
+          Text(hint, style: TextStyle(fontSize: 13, height: 1.4, color: t.warn)),
+          const SizedBox(height: 12),
+        ],
         if (!_isEdit && widget.cloneFrom == null && !_advancedYaml) ...[
           Text('快速人设模板（一键填入可微调）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2)),
           const SizedBox(height: 6),
@@ -1600,7 +1629,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
           height: 44,
           tier: tier,
           insideGlass: true,
-          onTap: _busy ? null : _save,
+          onTap: _busy || hint != null ? null : _save,
         ),
       ],
     );

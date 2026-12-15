@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -62,6 +63,65 @@ Widget _wrapWithState(
 }
 
 void main() {
+  for (final mode in ['uninstalled', 'disconnected', 'direct', 'connected']) {
+    testWidgets('Preset actions are visible once and open both real forms: $mode', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 740);
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final online = mode == 'connected' || mode == 'direct';
+      final local = mode == 'uninstalled';
+      final host = ManagedHost(
+        id: 'desk', name: '电脑', isLocal: false, address: 'https://example.invalid',
+        directMode: mode == 'direct', online: online, bridged: mode == 'connected', latency: '--',
+      );
+      await tester.pumpWidget(_wrapWithState(
+        (s) => s.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          nativeStatusHydrated: true,
+          hosts: [s.localHost, host],
+          activeHostId: local ? s.localHost.id : host.id,
+          connectionPhase: online ? ConnectionPhase.connected : ConnectionPhase.disconnected,
+        ),
+        const PresetsManagerPage(),
+      ));
+      await tester.pumpAndSettle();
+      final controller = ProviderScope.containerOf(
+        tester.element(find.byType(PresetsManagerPage)), listen: false,
+      ).read(appProvider.notifier);
+      final hint = mode == 'direct' ? '直连仅支持' : local && !kIsWeb ? '部署并连接' : '连接 DSH 后';
+      if (mode != 'connected') expect(find.textContaining(hint), findsOneWidget);
+      for (final action in ['导入', '新建']) {
+        expect(find.text(action), findsOneWidget);
+        expect(find.text(action).hitTestable(), findsOneWidget);
+      }
+      Future<void> open(String action, String field, String submit) async {
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+        expect(find.text(field), findsOneWidget);
+        final primary = find.byWidgetPredicate((w) => w is GrassBagPrimaryGlassButton && w.label == submit);
+        expect(tester.widget<GrassBagPrimaryGlassButton>(primary).onTap != null, mode == 'connected');
+      }
+      await open('导入', '点击选择本地预设文件', '立即导入预设');
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await open('新建', '新建本地预设', '创建并启用预设');
+      final name = find.byWidgetPredicate((w) => w is GrassBagTextField && w.placeholder == '例如：小码酱 / 严谨架构师');
+      await tester.enterText(name, 'Only on this host');
+      if (!online) {
+        controller.state = controller.state.copyWith(connectionPhase: ConnectionPhase.connected);
+        await tester.pumpAndSettle();
+        expect(find.text('Only on this host'), findsOneWidget);
+      }
+      controller.state = controller.state.copyWith(activeHostId: local ? host.id : controller.state.localHost.id);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('主机或对话已切换'), findsOneWidget);
+      expect(find.text('Only on this host'), findsNothing);
+      expect(find.text('创建并启用预设'), findsNothing);
+    });
+  }
+
   testWidgets('PresetsManagerPage displays local vs builtin presets, restart banner, and broken status', (
     tester,
   ) async {

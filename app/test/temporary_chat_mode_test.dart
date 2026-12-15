@@ -5344,6 +5344,21 @@ export default function App() {
     await tester.pump(const Duration(seconds: 4));
   });
 
+  test('temporary model catalog refresh never writes a default the user did not choose', () async {
+    final host = _MockEphemeralHost()..stableModelDefault = true;
+    final ctrl = await connectTemporary(host);
+    await waitUntil(() => !ctrl.state.hydratingDomains);
+    expect(ctrl.state.isTemporaryChat, isTrue);
+    expect(ctrl.state.activeSessionId, isNull);
+    expect(host.settingsWrites, isEmpty);
+    host.stableModelDefault = false;
+    await ctrl.refreshModelCatalog();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(ctrl.state.hasAvailableModels, isTrue);
+    expect(host.settingsWrites.where((body) => body['ns'] == 'agent-default-model'), isEmpty);
+    expect(host.createPayloads, isEmpty);
+  });
+
   test('temporary opening model writes only ordinary defaults and requires confirmed next request', () async {
     final host = _MockEphemeralHost()
       ..ordinaryHistory = 'existing ordinary conversation'

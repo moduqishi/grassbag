@@ -14653,7 +14653,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String modelId,
     required String effortId,
   }) async {
-    if (!_isStillLive(client) || modelId.isEmpty) return;
+    final scope = state.chatScope;
+    bool sameOrdinaryScope() => _isStillLive(client) &&
+        state.chatScope == scope && !scope.temporary &&
+        !isEphemeralSessionId(scope.session) && !_chatControlsUnsafeToApply &&
+        state.nextChatControls == null;
+    if (!sameOrdinaryScope() || modelId.isEmpty) return;
     final ops = <Map<String, dynamic>>[
       if (provider.isNotEmpty) {'op': 'set', 'path': ['provider'], 'value': provider},
       {'op': 'set', 'path': ['model'], 'value': modelId},
@@ -14669,6 +14674,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       skipHydrate: true,
       suppressErrorToast: true,
       clientOverride: client,
+      shouldProceed: sameOrdinaryScope,
     );
   }
 
@@ -25566,6 +25572,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       var sessionsFailed = false;
       var workspacesFailed = false;
       final hydrateModelGen = _modelSelectionGen;
+      final modelCatalogScope = state.chatScope;
       final hydratePresetGen = _presetSelectionGen;
       final hydratePermissionGen = _permissionSelectionGen;
       var modelsFailed = false;
@@ -26633,6 +26640,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       if (!skipAutoDefaultSync &&
+          !modelCatalogScope.temporary &&
+          !isEphemeralSessionId(modelCatalogScope.session) &&
+          state.chatScope == modelCatalogScope &&
           autoFallbackModel != null &&
           identical(_liveClient, client) &&
           _modelSelectionGen == hydrateModelGen &&

@@ -1234,7 +1234,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           },
         ),
 
-        // Subtle Workspace Filter + Compact Action Cluster (leaves ≥145dp for workspace label!)
+        // Workspace filter and grouping controls share the drawer's actual width.
         GrassBagSmoothDisclosure(
           expanded: crossWorkspacePendingCount > 0,
           fade: false,
@@ -1292,192 +1292,195 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             child: child!,
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: GrassBagSpringTap(
-                      enablePointerGlow: false,
-                      haptic: true,
-                      onTap: () => showWorkspaceSheet(context, ref, forSidebarFilter: true),
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: true,
-                        interactive: true,
-                        tintColor: state.sidebarWorkspaceFilter != null ? t.primarySoft : null,
-                        padding: EdgeInsets.fromLTRB(
-                          10,
-                          4.5,
-                          state.sidebarWorkspaceFilter != null ? 4 : 9,
-                          4.5,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              state.sidebarWorkspaceFilter != null
-                                  ? CupertinoIcons.folder_fill
-                                  : CupertinoIcons.square_stack_3d_down_right,
-                              size: 13.5,
-                              color: state.sidebarWorkspaceFilter != null ? t.primary : t.text2,
-                            ),
-                            const SizedBox(width: 5),
-                            Flexible(
-                              child: Text(
-                                () {
-                                  final f = state.sidebarWorkspaceFilter;
-                                  if (f == null) return '全部工作区';
-                                  final normF = _normalizeDirPath(f);
-                                  final matchedWs = state.workspaces
-                                      .where(
-                                        (w) =>
-                                            w.id == f ||
-                                            w.path == f ||
-                                            w.name == f ||
-                                            (w.path.isNotEmpty && _normalizeDirPath(w.path) == normF),
-                                      )
-                                      .firstOrNull;
-                                  return matchedWs?.name ?? f;
-                                }(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.2,
-                                  fontWeight: state.sidebarWorkspaceFilter != null
-                                      ? FontWeight.w600
-                                      : FontWeight.w500,
-                                  color: state.sidebarWorkspaceFilter != null ? t.primary : t.text2,
-                                ),
-                              ),
-                            ),
-                            if (state.sidebarWorkspaceFilter != null) ...[
-                              const SizedBox(width: 4),
-                              Tooltip(
-                                message: '清除工作区筛选',
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () {
-                                    HapticFeedback.selectionClick();
-                                    ctrl.setSidebarWorkspaceFilter(null);
-                                  },
-                                  child: SizedBox(
-                                    width: 30,
-                                    height: 28,
-                                    child: Center(
-                                      child: Container(
-                                        width: 18,
-                                        height: 18,
-                                        decoration: BoxDecoration(
-                                          color: t.primary.withValues(alpha: t.isDark ? 0.24 : 0.16),
-                                          shape: BoxShape.circle,
-                                        ),
-                                        child: Icon(CupertinoIcons.xmark, size: 10, color: t.primary),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ] else ...[
-                              const SizedBox(width: 3),
-                              Icon(CupertinoIcons.chevron_down, size: 10.5, color: t.text3),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Tooltip(
-                      message: state.sessionGroupMode == SessionGroupMode.workspace
-                          ? '当前按目录分组，点击切换按时间'
-                          : '当前按时间分组，点击切换按目录',
+            padding: EdgeInsets.symmetric(horizontal: 14, vertical: widget.isTabletDocked ? 4 : 0),
+            child: LayoutBuilder(builder: (context, box) {
+              // Keep both labels at the user's font size. Lose decorative
+              // icons first; the grouping tooltip stays on its icon at the
+              // smallest widths. Base this on the drawer, not the screen.
+              final hit = widget.isTabletDocked ? 40.0 : 48.0;
+              final scale = MediaQuery.textScalerOf(context);
+              final labels = scale.scale(12.2) * 5 + scale.scale(11.5) * 3;
+              // Spacing, both pills' padding, workspace disclosure and a
+              // small allowance for glyph rounding. Icons use 36 more.
+              final compact = box.maxWidth < labels + hit + 96;
+              final iconOnly = box.maxWidth < labels + hit + 54;
+              return Row(
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
                       child: GrassBagSpringTap(
-                        pressedScale: 0.9,
+                        enablePointerGlow: false,
+                        minHitHeight: hit,
                         haptic: true,
-                        minHitWidth: 40,
-                        minHitHeight: 40,
-                        onTap: () => ctrl.setSessionGroupMode(
-                          state.sessionGroupMode == SessionGroupMode.workspace
-                              ? SessionGroupMode.date
-                              : SessionGroupMode.workspace,
-                        ),
+                        onTap: () => showWorkspaceSheet(context, ref, forSidebarFilter: true),
                         child: GrassBagFresnelGlassSurface(
                           isPill: true,
                           innerWell: true,
                           interactive: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 5),
+                          tintColor: state.sidebarWorkspaceFilter != null ? t.primarySoft : null,
+                          padding: EdgeInsets.fromLTRB(
+                            compact ? 7 : 10,
+                            4.5,
+                            state.sidebarWorkspaceFilter != null ? 4 : compact ? 6 : 9,
+                            4.5,
+                          ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                state.sessionGroupMode == SessionGroupMode.workspace
-                                    ? CupertinoIcons.folder
-                                    : CupertinoIcons.clock,
-                                size: 13.5,
-                                color: t.primary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                state.sessionGroupMode == SessionGroupMode.workspace
-                                    ? '按目录'
-                                    : '按时间',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.text2,
+                              if (!compact) ...[
+                                Icon(
+                                  state.sidebarWorkspaceFilter != null
+                                      ? CupertinoIcons.folder_fill
+                                      : CupertinoIcons.square_stack_3d_down_right,
+                                  size: 13.5,
+                                  color: state.sidebarWorkspaceFilter != null ? t.primary : t.text2,
+                                ),
+                                const SizedBox(width: 5),
+                              ],
+                              Flexible(
+                                child: Text(
+                                  chipWsItem?.name ?? state.sidebarWorkspaceFilter ?? '全部工作区',
+                                  maxLines: state.sidebarWorkspaceFilter == null ? 2 : 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.2,
+                                    fontWeight: state.sidebarWorkspaceFilter != null
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: state.sidebarWorkspaceFilter != null ? t.primary : t.text2,
+                                  ),
                                 ),
                               ),
+                              if (state.sidebarWorkspaceFilter != null) ...[
+                                const SizedBox(width: 4),
+                                Tooltip(
+                                  message: '清除工作区筛选',
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      ctrl.setSidebarWorkspaceFilter(null);
+                                    },
+                                    child: SizedBox(
+                                      width: 30,
+                                      height: 28,
+                                      child: Center(
+                                        child: Container(
+                                          width: 18,
+                                          height: 18,
+                                          decoration: BoxDecoration(
+                                            color: t.primary.withValues(alpha: t.isDark ? 0.24 : 0.16),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(CupertinoIcons.xmark, size: 10, color: t.primary),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ] else ...[
+                                const SizedBox(width: 3),
+                                Icon(CupertinoIcons.chevron_down, size: 10.5, color: t.text3),
+                              ],
                             ],
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Tooltip(
-                      message: _multiSelectMode ? '退出多选' : '批量多选',
-                      child: GrassBagSpringTap(
-                        pressedScale: 0.9,
-                        haptic: true,
-                        minHitWidth: 40,
-                        minHitHeight: 40,
-                        onTap: () => setState(() {
-                          if (!_multiSelectMode) {
-                            _multiSelectMode = true;
-                            _selectedIds.clear();
-                            if (_collapsedGroups.isNotEmpty) {
-                              _collapsedBeforeMultiSelect = Set<String>.of(_collapsedGroups);
-                              _collapsedGroups.clear();
-                              _collapsedGroupsVersion++;
-                            }
-                          } else {
-                            _exitMultiSelectRestoringCollapsed();
-                          }
-                        }),
-                        child: SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: Center(
-                            child: Icon(
-                              _multiSelectMode
-                                  ? CupertinoIcons.checkmark_circle_fill
-                                  : CupertinoIcons.checkmark_circle,
-                              size: 16,
-                              color: _multiSelectMode ? t.primary : t.text2,
+                  ),
+                  const SizedBox(width: 4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Tooltip(
+                        message: state.sessionGroupMode == SessionGroupMode.workspace
+                            ? '当前按目录分组，点击切换按时间'
+                            : '当前按时间分组，点击切换按目录',
+                        child: GrassBagSpringTap(
+                          pressedScale: 0.9,
+                          haptic: true,
+                          minHitWidth: hit,
+                          minHitHeight: hit,
+                          onTap: () => ctrl.setSessionGroupMode(
+                            state.sessionGroupMode == SessionGroupMode.workspace
+                                ? SessionGroupMode.date
+                                : SessionGroupMode.workspace,
+                          ),
+                          child: GrassBagFresnelGlassSurface(
+                            isPill: true,
+                            innerWell: true,
+                            interactive: true,
+                            padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 5),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (!compact || iconOnly)
+                                  Icon(
+                                    state.sessionGroupMode == SessionGroupMode.workspace
+                                        ? CupertinoIcons.folder
+                                        : CupertinoIcons.clock,
+                                    size: iconOnly ? 17 : 13.5,
+                                    color: t.primary,
+                                  ),
+                                if (!compact) const SizedBox(width: 4),
+                                if (!iconOnly)
+                                  Text(
+                                    state.sessionGroupMode == SessionGroupMode.workspace
+                                        ? '按目录'
+                                        : '按时间',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.text2,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: _multiSelectMode ? '退出多选' : '批量多选',
+                        child: GrassBagSpringTap(
+                          pressedScale: 0.9,
+                          haptic: true,
+                          minHitWidth: hit,
+                          minHitHeight: hit,
+                          onTap: () => setState(() {
+                            if (!_multiSelectMode) {
+                              _multiSelectMode = true;
+                              _selectedIds.clear();
+                              if (_collapsedGroups.isNotEmpty) {
+                                _collapsedBeforeMultiSelect = Set<String>.of(_collapsedGroups);
+                                _collapsedGroups.clear();
+                                _collapsedGroupsVersion++;
+                              }
+                            } else {
+                              _exitMultiSelectRestoringCollapsed();
+                            }
+                          }),
+                          child: SizedBox(
+                            width: 38,
+                            height: 38,
+                            child: Center(
+                              child: Icon(
+                                _multiSelectMode
+                                    ? CupertinoIcons.checkmark_circle_fill
+                                    : CupertinoIcons.checkmark_circle,
+                                size: 16,
+                                color: _multiSelectMode ? t.primary : t.text2,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              );
+            }),
           ),
         ),
         GrassBagSmoothDisclosure(
@@ -2401,7 +2404,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               ),
                               const SizedBox(height: 1),
                               Text(
-                                detail,
+                                // Keep a transfer estimate and its unit together
+                                // when Android's larger type wraps the status.
+                                localStep == AndroidRuntimeStep.download || localStep == AndroidRuntimeStep.resume
+                                    ? detail.replaceFirst(' MB', '\u00a0MB')
+                                    : detail,
                                 key: const ValueKey('drawer-host-status'),
                                 maxLines: compact ? 1 : 2,
                                 overflow: TextOverflow.ellipsis,

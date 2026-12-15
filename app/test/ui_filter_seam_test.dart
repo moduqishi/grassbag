@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
@@ -56,6 +57,80 @@ void main() {
   tearDown(() {
     GrassBagController.disableAutoAppUpdateCheck = false;
   });
+
+  for (final (width, scale) in [(304.0, 1.5), (252.0, 2.0)]) {
+    testWidgets(
+        'drawer keeps workspace and grouping usable at ${width}dp, ${scale}x type',
+        (tester) async {
+      _viewport(tester, Brightness.dark);
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final controller = _FixtureController();
+      final container = ProviderContainer(
+        overrides: [appProvider.overrideWith((_) => controller)],
+      );
+      addTearDown(container.dispose);
+      controller.state = container.read(appProvider).copyWith(
+            activeHostId: _desk.id,
+            hosts: [_desk],
+            connectionPhase: ConnectionPhase.connected,
+            sessionGroupMode: SessionGroupMode.workspace,
+            workspaces: const [
+              WorkspaceItem(
+                  id: 'ws-demo',
+                  name: '自定义工作区',
+                  path: '/work/demo',
+                  explicit: true),
+            ],
+          );
+      await tester.pumpWidget(_app(
+        container,
+        Brightness.dark,
+        SizedBox(
+          width: width,
+          child: SessionsSidebar(
+            isTabletDocked: false,
+            onOpenTerminal: () {},
+            onOpenFeatures: () {},
+            onOpenSettings: () {},
+            onOpenHostsSettings: () {},
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final workspace = find.text('全部工作区');
+      expect(workspace.hitTestable(), findsOneWidget);
+      expect(tester.renderObject<RenderParagraph>(workspace).didExceedMaxLines,
+          isFalse);
+      final group = find.byTooltip('当前按目录分组，点击切换按时间');
+      final select = find.byTooltip('批量多选');
+      for (final f in [group, select]) {
+        expect(tester.getSize(f).width, greaterThanOrEqualTo(48));
+        expect(tester.getSize(f).height, greaterThanOrEqualTo(48));
+      }
+      if (scale == 1.5) {
+        expect(find.text('按目录').hitTestable(), findsOneWidget);
+      }
+      await tester.tap(group);
+      await tester.pumpAndSettle();
+      expect(controller.state.sessionGroupMode, SessionGroupMode.date);
+      expect(find.byTooltip('当前按时间分组，点击切换按目录'), findsOneWidget);
+      await tester.tap(select);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('退出多选'));
+      await tester.pumpAndSettle();
+      controller.setSidebarWorkspaceFilter('ws-demo');
+      await tester.pumpAndSettle();
+      expect(find.text('自定义工作区'), findsOneWidget);
+      await tester.tap(find.byTooltip('清除工作区筛选'));
+      await tester.pumpAndSettle();
+      expect(controller.state.sidebarWorkspaceFilter, isNull);
+      expect(workspace.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 7));
+    });
+  }
 
   for (final tone in Brightness.values) {
     testWidgets(

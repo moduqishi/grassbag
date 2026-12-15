@@ -10363,9 +10363,15 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   final native = GrassBagNativeBridge.instance;
   final ctrl = ref.read(appProvider.notifier);
   if (native.isAndroidNative) {
+    // The same network must cover both reads AND the time spent deciding.
+    final networkEpoch = ctrl.bootstrapNetworkEpoch;
     Future<NativeRuntimeStatus?> currentRequest() async {
       final fresh = await ctrl.readBootstrapStatus();
       if (!context.mounted) return null;
+      if (networkEpoch != ctrl.bootstrapNetworkEpoch) {
+        ctrl.showToast('网络已切换，请重新确认', tone: ToastTone.info);
+        return null;
+      }
       if (fresh == null) {
         ctrl.showToast('无法确认本机部署状态，请重试', tone: ToastTone.info);
         return null;

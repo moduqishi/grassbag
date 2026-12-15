@@ -308,6 +308,63 @@ void main() {
     });
   }
 
+  for (final stage in ['first read', 'dialog', 'approval read']) {
+    testWidgets('Network switch invalidates deployment during $stage, then allows a fresh retry', (t) async {
+      final messenger = t.binding.defaultBinaryMessenger;
+      final native = GrassBagNativeBridge.instance;
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, (call) async => null);
+      addTearDown(() {
+        native.resetEventStream();
+        messenger.setMockMethodCallHandler(_events, null);
+      });
+      final old = {..._status, 'isMeteredNetwork': stage != 'first read'};
+      local.status = old;
+      await _app(t, local);
+      if (stage != 'first read') {
+        await t.tap(_primary(_download));
+        await _pump(t);
+        expect(find.text('当前网络按流量计费'), findsOneWidget);
+      }
+      final reads = local.checks;
+      final pending = Completer<Object?>();
+      if (stage != 'dialog') {
+        local.slowStatus = pending;
+        await t.tap(stage == 'first read' ? _primary(_download) : find.text('下载并部署'));
+        await t.pump();
+        expect(local.checks, reads + 1);
+        local.slowStatus = null;
+      }
+      local.status = _status;
+      await messenger.handlePlatformMessage(
+        _events.name,
+        _events.codec.encodeSuccessEnvelope({
+          'type': 'network_changed',
+          'data': {'reason': 'network_switched'},
+        }),
+        (_) {},
+      );
+      await _pump(t);
+      if (stage == 'dialog') {
+        await t.tap(find.text('下载并部署'));
+      } else {
+        pending.complete(old);
+      }
+      await _pump(t);
+      expect(find.text('网络已切换，请重新确认'), findsOneWidget);
+      expect(local.calls, isEmpty);
+      await t.tap(_primary(_download));
+      await _pump(t);
+      expect(find.text('当前网络按流量计费'), findsOneWidget);
+      await t.tap(find.text('下载并部署'));
+      await _pump(t);
+      expect(local.calls, ['runtime.bootstrap']);
+      local.bootstrap.complete({'cancelled': true});
+      await _pump(t);
+      await _close(t);
+    });
+  }
+
   testWidgets('A malformed status cannot act like a free download', (t) async {
     await _app(t, local);
     for (final invalid in <Map<String, Object>>[

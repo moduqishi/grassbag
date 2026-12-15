@@ -4841,6 +4841,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void>? _inFlightNativeStatus;
   int? _inFlightNativeStatusGen;
   int _nativeStatusSeq = 0;
+  int _bootstrapNetworkEpoch = 0;
+  int get bootstrapNetworkEpoch => _bootstrapNetworkEpoch;
   int _dshUpdateCheckSeq = 0;
   static const String _disconnectedSaveError = '主机连接已断开或切换，本次保存未完成，请重连后重试';
 
@@ -6543,6 +6545,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             unawaited(refreshPermissionsOnly());
           }
         } else if (evt.type == 'network_changed' || evt.type == 'network.changed') {
+          // Billing may change without a status refresh. Invalidate only
+          // deployment consent, not unrelated in-flight page refreshes.
+          _bootstrapNetworkEpoch++;
           clearDiscoveredLanHosts();
           unawaited(_refreshDeviceLocalIps());
           final live = _liveClient;

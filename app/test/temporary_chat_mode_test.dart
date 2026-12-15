@@ -1482,7 +1482,7 @@ void main() {
         // Actual loopback HTTP and the widget's fake timer don't share a
         // clock. Wait for the *state* from the real response while pumping
         // frames without advancing the debounce.
-        Future<void> waitForStop(bool Function() ready, String reason) async {
+        Future<void> waitForLoopback(bool Function() ready, String reason) async {
           for (var i = 0; i < 150 && !ready(); i++) {
             await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
             await tester.pump();
@@ -1493,7 +1493,7 @@ void main() {
         final sid = ctrl.state.activeSessionId;
         final paused = find.textContaining('已暂停 · 发新消息继续');
         await tester.tap(key('composer-action-btn'));
-        await waitForStop(() => host.cancelCalls.isNotEmpty, 'the host received Stop');
+        await waitForLoopback(() => host.cancelCalls.isNotEmpty, 'the host received Stop');
         expect(host.cancelCalls.single.sid, sid);
         expect(host.cancelCalls.single.temporary, temporary);
         expect(host.cancelCalls.single.body, {
@@ -1510,7 +1510,7 @@ void main() {
         expect(host.attemptIds, hasLength(before + ids.length));
 
         cancelReply.complete();
-        await waitForStop(
+        await waitForLoopback(
           () => !ctrl.state.isStreaming && !ctrl.state.isStopping,
           'the client applied the accepted Stop response',
         );
@@ -1576,7 +1576,16 @@ void main() {
         } else {
           // Only a NEW, deliberate message goes to DSH. It owns the
           // original A/B entries, including their IDs and attachments.
+          final beforeNextReply = host.messageReplies;
           await send(next);
+          // Fixed fake frames don't bound delivery to the loopback host.
+          // Require its reply and the editor's completed send, then retain all
+          // of the exact modes, request IDs and non-replay assertions below.
+          await waitForLoopback(
+            () => host.attemptIds.length > before + ids.length &&
+                host.messageReplies > beforeNextReply && draft().isEmpty,
+            'the host received the deliberate new send and the editor applied its reply',
+          );
           expect(host.modes.skip(before), ['queue', 'queue', 'auto']);
           expect(host.attemptIds, hasLength(before + 3));
           expect(host.attemptIds.toSet(), hasLength(before + 3));

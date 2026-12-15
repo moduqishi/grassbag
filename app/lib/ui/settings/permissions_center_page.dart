@@ -697,7 +697,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                     if (!ok || !context.mounted) return;
                   }
                   if (ctrl.canApplyPermissionChoice(openingScope, activePermissionId, tierOpt)) {
-                    unawaited(ctrl.setPermission(tierOpt.id));
+                    unawaited(ctrl.setConversationPermission(tierOpt.id));
                   }
                 },
               ),

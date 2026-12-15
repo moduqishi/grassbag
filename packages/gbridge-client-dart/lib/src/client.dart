@@ -1619,15 +1619,26 @@ class GbridgeClient {
     );
   }
 
-  Future<Map<String, dynamic>> setSessionPermission(String sessionId, String preset) {
-    if (_vanilla != null) {
-      return _vanilla!.executeSlashCommand(sessionId, command: '/permission $preset');
+  Future<Map<String, dynamic>> setSessionPermission(String sessionId, String preset) async {
+    final adapter = _vanilla;
+    final response = adapter != null
+        ? await adapter.executeSlashCommand(sessionId, command: '/permission $preset')
+        : await _transport.requestJson(
+            'PUT',
+            '$prefix/sessions/${Uri.encodeComponent(sessionId)}/permission',
+            body: {'preset': preset},
+          );
+    final envelope = response['result'];
+    final outcome = envelope is Map ? envelope['result'] ?? envelope : null;
+    if (response['ok'] == false || (outcome is Map &&
+        (outcome['kind'] == 'error' || outcome['ok'] == false))) {
+      throw GbridgeException(
+        status: 422,
+        code: 'gbridge/permission_error',
+        message: outcome is Map ? (outcome['text']?.toString() ?? 'DSH 拒绝切换会话权限') : 'DSH 拒绝切换会话权限',
+      );
     }
-    return _transport.requestJson(
-      'PUT',
-      '$prefix/sessions/${Uri.encodeComponent(sessionId)}/permission',
-      body: {'preset': preset},
-    );
+    return response;
   }
 
   // ---------------------------------------------------------------------------

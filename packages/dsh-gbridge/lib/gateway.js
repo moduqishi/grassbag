@@ -466,11 +466,7 @@ export class GatewayAdapter {
       const errObj = res?.error;
       const upstreamCode = typeof errObj?.code === 'string' ? errObj.code : 'unknown';
       const message = typeof errObj?.message === 'string' ? errObj.message : `DSH call ${endpoint} failed`;
-      const status = mapUpstreamStatus(upstreamCode);
-      throw new GbridgeError(status, 'gbridge/upstream_error', message, {
-        retryable: status >= 500,
-        details: { endpoint, upstreamCode, ...(errObj?.details ? { upstreamDetails: errObj.details } : {}) },
-      });
+      throw upstreamRpcError(endpoint, upstreamCode, message, errObj?.details);
     }
 
     if (typeof gw.invoke === 'function') {
@@ -479,9 +475,7 @@ export class GatewayAdapter {
         return await gw.invoke({ namespace, method, args: cleanArgs, signal, peer: effectivePeer });
       } catch (err) {
         const upstreamCode = typeof err?.code === 'string' ? err.code : 'unknown';
-        throw new GbridgeError(mapUpstreamStatus(upstreamCode), 'gbridge/upstream_error', err?.message || `DSH call ${endpoint} failed`, {
-          details: { endpoint, upstreamCode },
-        });
+        throw upstreamRpcError(endpoint, upstreamCode, err?.message || `DSH call ${endpoint} failed`, err?.details);
       }
     }
 
@@ -598,6 +592,17 @@ function rehydrateAttachments(value, attachments) {
     }
   }
   return root;
+}
+
+function upstreamRpcError(endpoint, upstreamCode, message, upstreamDetails) {
+  // DSH's configuration editor refusal is final for this write; it is not a
+  // model outage or a revision conflict that can be retried without its guard.
+  const rejected = String(upstreamCode).toLowerCase() === 'settings/rejected';
+  const status = rejected ? 422 : mapUpstreamStatus(upstreamCode);
+  return new GbridgeError(status, rejected ? 'gbridge/settings_rejected' : 'gbridge/upstream_error', message, {
+    retryable: status >= 500,
+    details: { endpoint, upstreamCode, ...(upstreamDetails ? { upstreamDetails } : {}) },
+  });
 }
 
 function mapUpstreamStatus(code) {

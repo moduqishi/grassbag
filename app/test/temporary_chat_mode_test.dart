@@ -75,6 +75,10 @@ class _MockEphemeralHost {
   bool returnQueue=false;
   bool advertiseNext = false;
   String? configuredPermission;
+  bool advertiseLocalAndroid = false;
+  int? overlayRejectionStatus;
+  bool retainDefaultOnWrite = false;
+  Completer<void>? holdPermissionDefault;
   bool stableModelDefault = false;
   int completedSpeechReads = 0;
   String? configuredRole;
@@ -164,7 +168,7 @@ class _MockEphemeralHost {
             'name': 'MacStudio',
             'platform': 'darwin',
             'arch': 'arm64',
-            'isLocalAndroid': false,
+            'isLocalAndroid': advertiseLocalAndroid,
           },
           'transport': {
             'wsPath': '/gbridge/v1/stream',
@@ -203,6 +207,12 @@ class _MockEphemeralHost {
         return;
       }
 
+      if (path == '/gbridge/v1/settings/schema' && configuredPermission != null) {
+        await resJson({'v': 1, 'description': {'writable': true, 'namespaces': [
+          {'ns': 'permission', 'schema': {}, 'revision': 7, 'value': {'defaultPreset': configuredPermission}},
+        ]}});
+        return;
+      }
       if (path == '/gbridge/v1/permissions/catalog') {
         permissionReads++;
         final observedDefault = configuredPermission;
@@ -279,7 +289,7 @@ class _MockEphemeralHost {
               'name': 'MacStudio',
               'platform': 'darwin',
               'arch': 'arm64',
-              'isLocalAndroid': false,
+              'isLocalAndroid': advertiseLocalAndroid,
             },
             'transport': {
               'wsPath': '/gbridge/v1/stream',
@@ -516,8 +526,23 @@ class _MockEphemeralHost {
         final raw = await utf8.decoder.bind(req).join();
         final value = jsonDecode(raw) as Map<String, dynamic>;
         settingsWrites.add(value);
-        if (stableModelDefault && value['ns'] == 'permission' && value['patch'] is Map) {
-          configuredPermission = (value['patch'] as Map)['defaultPreset']?.toString();
+        if (value['ns'] == 'permission' && value['patch'] is Map) {
+          await holdPermissionDefault?.future;
+          if (overlayRejectionStatus case final status?) {
+            await resJson({'error': {
+              'code': status == 502 ? 'gbridge/upstream_error' : 'gbridge/settings_rejected',
+              'message': 'Configuration for "permission" is overridden by a home patch or command-line overlay',
+              'details': {'endpoint': 'settings/update', 'upstreamCode': 'settings/rejected',
+                'upstreamDetails': {'ns': 'permission'}},
+            }}, status: status);
+            return;
+          }
+          if (!retainDefaultOnWrite) {
+            configuredPermission = (value['patch'] as Map)['defaultPreset']?.toString();
+          }
+          await resJson({'v': 1, 'result': {'ns': 'permission', 'schema': {}, 'revision': 8,
+            'value': {'defaultPreset': configuredPermission}}});
+          return;
         }
         await resJson({'v': 1, 'ok': true});
         return;
@@ -708,6 +733,106 @@ void main() {
     await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
+  }
+
+  for (final status in [422, 502]) {
+    test('permission receipt: overlay rejects once with effective value on bridge HTTP $status', () async {
+      final host = _MockEphemeralHost()
+        ..configuredPermission = 'workspace-write'
+        ..ordinaryHistory = '原对话'
+        ..overlayRejectionStatus = status
+        ..holdPermissionDefault = Completer<void>();
+      final ctrl = await connectOrdinary(host);
+      final prior = ctrl.state.activePermissionId;
+      final pending = ctrl.setPermission('danger-full-access');
+      await waitUntil(() => host.settingsWrites.isNotEmpty);
+      expect(host.settingsWrites, hasLength(1));
+      expect(ctrl.state.activePermissionId, prior, reason: 'no speculative elevation during the write');
+      expect(host.permissionSelections, isEmpty);
+      host.holdPermissionDefault!.complete();
+      await pending;
+      expect(host.settingsWrites, hasLength(1), reason: 'do not recover non-writable settings as a revision conflict');
+      expect(ctrl.state.activePermissionId, prior);
+      expect(ctrl.state.toast?.text, contains('主机配置覆盖'));
+      expect(ctrl.state.toast?.text, isNot(contains('模型服务暂时繁忙')));
+      expect(ctrl.state.dshNamespaces.singleWhere((n) => n.ns == 'permission').value['defaultPreset'],
+          'workspace-write');
+      expect(host.permissionSelections, isEmpty);
+    });
+  }
+
+  for (final mismatch in [false, true]) {
+    test('permission receipt: acknowledged effective default must match (mismatch=$mismatch)', () async {
+      final host = _MockEphemeralHost()
+        ..configuredPermission = 'workspace-write'
+        ..ordinaryHistory = '原对话'
+        ..retainDefaultOnWrite = mismatch;
+      final ctrl = await connectOrdinary(host);
+      final prior = ctrl.state.activePermissionId;
+      await ctrl.setPermission('read-only');
+      expect(host.settingsWrites, hasLength(1));
+      expect(ctrl.state.activePermissionId, mismatch ? prior : 'read-only');
+      expect(host.permissionSelections, mismatch ? isEmpty : [('sess-saved-1', 'read-only')]);
+      if (mismatch) expect(ctrl.state.toast?.text, contains('未确认权限切换'));
+    });
+  }
+
+  for (final rejected in [false, true]) {
+    test('permission receipt: Android container changes only the confirmed conversation (rejected=$rejected)', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseLocalAndroid = true
+        ..configuredPermission = 'workspace-write'
+        ..ordinaryHistory = '原对话'
+        ..overlayRejectionStatus = 422
+        ..refusePermission = rejected;
+      final ctrl = await connectOrdinary(host);
+      final living = ctrl.state.activeHost;
+      ctrl.state = ctrl.state.copyWith(hosts: [
+        for (final item in ctrl.state.hosts)
+          if (item.id == living.id) ManagedHost.fromJson({...item.toJson(), 'isLocal': true}) else item,
+      ]);
+      expect(ctrl.state.liveCapabilities?.host.isLocalAndroid, isTrue);
+      final prior = ctrl.state.activePermissionId;
+      await ctrl.setConversationPermission('read-only');
+      expect(host.settingsWrites, isEmpty);
+      expect(host.permissionSelections, [('sess-saved-1', 'read-only')]);
+      expect(host.configuredPermission, 'workspace-write');
+      expect(ctrl.state.activePermissionId, rejected ? prior : 'read-only');
+    });
+  }
+
+  for (final rejected in [false, true]) {
+    test('permission receipt: Android draft never sends before scoped receipt (rejected=$rejected)', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseLocalAndroid = true
+        ..configuredPermission = 'workspace-write'
+        ..ordinaryHistory = '原对话'
+        ..overlayRejectionStatus = 422
+        ..holdPermission = Completer<void>()
+        ..refusePermission = rejected;
+      final ctrl = await connectOrdinary(host);
+      ctrl.startNewChat();
+      final living = ctrl.state.activeHost;
+      ctrl.state = ctrl.state.copyWith(hosts: [
+        for (final item in ctrl.state.hosts)
+          if (item.id == living.id) ManagedHost.fromJson({...item.toJson(), 'isLocal': true}) else item,
+      ]);
+      final prior = ctrl.state.activePermissionId;
+      await ctrl.setConversationPermission('read-only');
+      expect(ctrl.state.activePermissionId, prior);
+      expect(host.settingsWrites, isEmpty);
+      expect(host.permissionSelections, isEmpty);
+      final send = ctrl.sendPrompt('确认前不要发送');
+      await waitUntil(() => host.permissionSelections.isNotEmpty);
+      expect(host.permissionSelections.single.$2, 'read-only');
+      expect(host.attemptIds, isEmpty);
+      expect(ctrl.state.activePermissionId, prior);
+      host.holdPermission!.complete();
+      expect(await send, !rejected);
+      expect(host.attemptIds, hasLength(rejected ? 0 : 1));
+      expect(host.settingsWrites, isEmpty);
+      expect(ctrl.state.activePermissionId, rejected ? prior : 'read-only');
+    });
   }
 
   for (final scenario in ['current', 'next-chat', 'enter-private', 'already-private']) {

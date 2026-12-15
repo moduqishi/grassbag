@@ -3621,7 +3621,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             if (!ok || !ctx.mounted) return;
           }
           if (ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
-            unawaited(ctrl.setPermission(tierItem.id));
+            unawaited(ctrl.setConversationPermission(tierItem.id));
           }
           if (ctx.mounted) Navigator.of(ctx).pop();
         }

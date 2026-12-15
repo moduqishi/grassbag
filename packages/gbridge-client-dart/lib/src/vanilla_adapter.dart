@@ -284,6 +284,7 @@ class VanillaDshAdapter {
 
   static int _mapCodeToStatus(String code) {
     final lower = code.toLowerCase();
+    if (lower == 'settings/rejected') return 422;
     if (lower.contains('not-found') || lower.contains('not_found')) return 404;
     if (lower.contains('invalid') || lower.contains('arguments')) return 400;
     if (lower.contains('unauthorized') || lower.contains('auth')) return 401;

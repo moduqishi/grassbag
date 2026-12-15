@@ -2814,6 +2814,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _modelSelectionGen = 0;
   int _presetSelectionGen = 0;
   int _permissionSelectionGen = 0;
+  ({ChatSessionScope scope, String preset})? _draftConversationPermission;
   int _inFlightModelSelections = 0;
   String? _lastAutoSyncedDefaultKey;
   int _marketSearchSeq = 0;
@@ -8854,6 +8855,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) classifyReadableError(String rawDetail, {String? code}) {
     final trimmed = rawDetail.trim();
     final combined = '${code ?? ''} $trimmed'.toLowerCase();
+    if (combined.contains('settings/rejected') || combined.contains('gbridge/settings_rejected')) {
+      final overridden = combined.contains('overridden by a home patch or command-line overlay');
+      return (
+        title: overridden ? 'DSH 配置只读' : 'DSH 拒绝此项修改',
+        guidance: overridden
+            ? '当前值由主机家目录补丁或启动参数覆盖，GrassBag 未改动这些配置。'
+            : '这项配置未保存，请查看 DSH 返回的原因。',
+        actionKind: null,
+        rawDetail: trimmed,
+      );
+    }
     if (combined.contains('account_signed_out') ||
         combined.contains('signed-out') ||
         combined.contains('登录过期') ||
@@ -9351,6 +9363,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _invalidateChatSelections() {
+    _draftConversationPermission = null;
     _permissionSelectionGen++;
     _presetSelectionGen++;
     _planSelectionGen++;
@@ -13552,56 +13565,161 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       mounted && state.chatScope == scope && state.activePermissionId == prior &&
       state.effectivePermissionTiers.contains(option);
 
-  Future<void> setPermission(String permId) async {
+  Future<void> setPermission(String permId) => _setPermission(permId);
+
+  Future<void> setConversationPermission(String permId) {
+    // The bundled Android profile deliberately owns a sandbox overlay. Its host
+    // default is immutable through settings/update; DSH's independent session
+    // command is still the authority for a user-approved conversation choice.
+    final localAndroid = GrassBagNativeBridge.instance.isAndroidNative &&
+        state.activeHost.isLocal && state.liveCapabilities?.host.isLocalAndroid == true;
+    return localAndroid ? _setPermission(permId, conversationOnly: true) : setPermission(permId);
+  }
+
+  Future<void> _setPermission(String permId, {bool conversationOnly = false}) async {
     final client = _liveClient;
     if (client == null) {
       showToast('请先连接到运行中的 DSH 主机后再修改权限策略', tone: ToastTone.warn);
       return;
     }
-    final perm = state.effectivePermissionTiers.firstWhere(
-      (p) => p.id == permId,
-      orElse: () => PermissionTier(id: permId, name: permId, desc: ''),
-    );
+    final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull;
+    if (perm == null) return;
     final myPermGen = ++_permissionSelectionGen;
+    _draftConversationPermission = null;
     final prev = state.activePermissionId;
-    final isTempScope = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
+    final scope = state.chatScope;
     final sid = state.activeSessionId;
+    final isTempScope = state.isTemporaryChat || isEphemeralSessionId(sid);
+    bool stillOwnsChoice() =>
+        _isStillLive(client) && myPermGen == _permissionSelectionGen && state.chatScope == scope;
     if (isTempScope) {
       _temporaryPermissionOverride = true;
     } else {
       _lastOrdinaryPermissionPick = myPermGen;
     }
-    state = state.copyWith(activePermissionId: permId);
-    // Zero-persistence Temporary Chat (and session-only `auto` preset) must never overwrite
-    // global persistent `permission.defaultPreset` in `settings.yml`!
-    if (!isTempScope && permId != 'auto') {
-      final err = await patchDshNamespace('permission', {'defaultPreset': permId}, silent: true, clientOverride: client);
-      if (!_isStillLive(client) || myPermGen != _permissionSelectionGen) return;
-      if (err != null) {
-        state = state.copyWith(activePermissionId: prev);
-        _syncNativeChatPermissionPreset(prev);
-        return;
-      }
+
+    // Temporary Chat and the session-only auto mode never write a host default.
+    // Persistent choices are not effective (including on Android) until DSH
+    // confirms what actually applies, not merely while an HTTP write is in flight.
+    if (conversationOnly && !isTempScope && sid == null) {
+      _draftConversationPermission = (scope: scope, preset: permId);
+      showToast('新对话将请求「${perm.name}」，主机默认权限不变', tone: ToastTone.info);
+      return;
     }
-    if (sid != state.activeSessionId) return;
+    if (conversationOnly && sid?.startsWith('pending-session-') == true) {
+      showToast('对话正在创建，请稍候再切换权限', tone: ToastTone.warn);
+      return;
+    }
+    if (!conversationOnly && !isTempScope && permId != 'auto') {
+      final applied = await _writePermissionDefault(client, permId, stillOwnsChoice);
+      if (!stillOwnsChoice() || !applied) return;
+    }
     if (sid != null && !sid.startsWith('pending-session-')) {
       try {
         await client.setSessionPermission(sid, permId);
-        if (!_isStillLive(client) || myPermGen != _permissionSelectionGen) return;
+        if (!stillOwnsChoice()) return;
       } catch (e) {
-        if (_isStillLive(client) && myPermGen == _permissionSelectionGen && sid == state.activeSessionId) {
-          state = state.copyWith(activePermissionId: prev);
+        if (stillOwnsChoice()) {
           _syncNativeChatPermissionPreset(prev);
           showError('同步当前会话权限失败', error: e);
         }
         return;
       }
     }
-    if (_isStillLive(client) && myPermGen == _permissionSelectionGen && sid == state.activeSessionId) {
+    if (stillOwnsChoice()) {
+      state = state.copyWith(activePermissionId: permId);
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
       _syncNativeChatPermissionPreset(permId);
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
     }
+  }
+
+  Future<bool> _writePermissionDefault(
+    GbridgeClient client,
+    String requested,
+    bool Function() stillOwnsChoice,
+  ) {
+    const ns = 'permission';
+    return _serializeNamespaceWrite<bool>('${state.activeHostId}:$ns', () async {
+      if (!stillOwnsChoice()) return false;
+      final known = state.dshNamespaces.where((n) => n.ns == ns).firstOrNull;
+
+      String labelFor(String id) =>
+          state.effectivePermissionTiers.where((p) => p.id == id).firstOrNull?.name ?? id;
+      String currentLabel([String? actual]) => actual == null
+          ? '当前会话仍为${labelFor(state.activePermissionId)}'
+          : '主机当前默认权限：${labelFor(actual)}';
+
+      if (known?.writable == false) {
+        final actual = known?.value['defaultPreset'];
+        showToast('DSH 将默认权限标记为只读', tone: ToastTone.warn,
+            detail: currentLabel(actual is String ? actual : null));
+        return false;
+      }
+
+      DshSettingsNamespace? parseDescriptor(Object? view) {
+        if (view is! Map || view['ns'] != ns || view['value'] is! Map) return null;
+        return parseDshSettingsNamespaces({
+          'namespaces': [view],
+        }).firstOrNull;
+      }
+
+      Future<DshSettingsNamespace?> readEffective() async {
+        try {
+          final response = await client.getSettingsSchema(forceFresh: true);
+          if (!stillOwnsChoice()) return null;
+          final description = response['description'];
+          if (description is! Map) return null;
+          return parseDshSettingsNamespaces(Map<String, dynamic>.from(description))
+              .where((n) => n.ns == ns).firstOrNull;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      void retainEffective(DshSettingsNamespace? view) {
+        if (view == null || !stillOwnsChoice()) return;
+        state = state.copyWith(dshNamespaces: [
+          for (final n in state.dshNamespaces) if (n.ns != ns) n,
+          view,
+        ]);
+      }
+
+      try {
+        final response = await client.patchSettings({
+          'ns': ns,
+          'patch': {'defaultPreset': requested},
+        });
+        if (!stillOwnsChoice()) return false;
+        final resultView = parseDescriptor(response['result']);
+        final view = resultView ?? await readEffective();
+        if (!stillOwnsChoice()) return false;
+        retainEffective(view);
+        final actual = view?.value['defaultPreset'];
+        if (actual != requested) {
+          showToast('DSH 未确认权限切换，仍保留当前会话权限', tone: ToastTone.warn,
+              detail: currentLabel(actual is String ? actual : null));
+          return false;
+        }
+        return true;
+      } catch (e) {
+        if (!stillOwnsChoice()) return false;
+        final detail = formatReadableError(e);
+        final classified = classifyReadableError(detail);
+        if (classified.title == 'DSH 配置只读') {
+          final view = await readEffective();
+          if (!stillOwnsChoice()) return false;
+          retainEffective(view);
+          final actual = view?.value['defaultPreset'] ?? known?.value['defaultPreset'];
+          showToast('权限由 DSH 主机配置覆盖，未切换', tone: ToastTone.warn,
+              detail: '${currentLabel(actual is String ? actual : null)}。'
+                  '由家目录补丁或启动参数覆盖；请在主机上检查对应配置。');
+        } else {
+          showError('切换 DSH 权限失败', error: e);
+        }
+        return false;
+      }
+    });
   }
 
   Future<bool> setPlanMode(bool enabled) async {
@@ -16015,8 +16133,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : {...existing.value, ...patch};
       var nextRev = (existing?.revision ?? 0) + 1;
 
-      // Frame-0 optimistic update for instant tactile switch/form responsiveness (rolled back on error).
-      if (!replace && existing != null) {
+      // Never show a permission change until the host accepts it.
+      if (ns != 'permission' && !replace && existing != null) {
         final optimisticList = List<DshSettingsNamespace>.of(state.dshNamespaces);
         final optIdx = optimisticList.indexWhere((e) => e.ns == ns);
         if (optIdx >= 0) {
@@ -19448,8 +19566,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('${h.name} · DSH v${h.dshVersion} · $nsCount 组配置 · $epCount RPC', tone: ToastTone.info);
       return true;
     }
+    final heldPermission = _draftConversationPermission;
+    final draftPermission = !temporary && state.activeSessionId == null &&
+            heldPermission?.scope == state.chatScope
+        ? heldPermission?.preset : null;
+    if (draftPermission != null && _liveClient == null) {
+      showToast('无法确认新对话权限，请重新连接本机 DSH 后发送', tone: ToastTone.warn);
+      return false;
+    }
     if (state.activeSessionId == null && _unconfirmedOrdinaryPermission != null &&
-        !(temporary && _temporaryPermissionOverride)) {
+        draftPermission == null && !(temporary && _temporaryPermissionOverride)) {
       showToast('未能确认主机的对话权限，请在「+」中重新选择操作权限后发送', tone: ToastTone.warn);
       return false;
     }
@@ -19548,7 +19674,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               cwd: (!isTempSlashCreate && activeWsItem?.explicit != true) ? activeCwd : null,
               title: isTempSlashCreate ? null : trimmed,
               presetId: safePresetId,
-              permission: state.activePermissionId,
+              permission: draftPermission == null ? state.activePermissionId : null,
               provider: effProvider.isEmpty ? null : effProvider,
               model: effModelId.isEmpty ? null : effModelId,
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
@@ -19560,6 +19686,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _destroyEphemeralSessionOnServer(sid, clientOverride: slashClient);
               }
               return false;
+            }
+            if (draftPermission != null) {
+              try {
+                await slashClient.setSessionPermission(sid, draftPermission);
+              } catch (e) {
+                if (sameSlashScope()) showError('未确认新对话权限，指令未发送', error: e);
+                return false;
+              }
+              if (!sameSlashScope() || state.chatScope != heldPermission?.scope) return false;
+              if (_draftConversationPermission == heldPermission) _draftConversationPermission = null;
+              _unconfirmedOrdinaryPermission = null;
+              state = state.copyWith(activePermissionId: draftPermission);
+              _syncNativeChatPermissionPreset(draftPermission);
             }
             if (isTempSlashCreate) {
               _ephemeralSessionIds.add(sid);
@@ -20006,7 +20145,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               // Omit eager title so DSH avoids a blocking pre-send `session/rename` RPC
               // and lets AI auto-titling replace the local optimistic snippet after Turn 1.
               presetId: safePresetId,
-              permission: state.activePermissionId,
+              permission: draftPermission == null ? state.activePermissionId : null,
               provider: effProvider.isEmpty ? null : effProvider,
               model: effModelId.isEmpty ? null : effModelId,
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
@@ -20019,6 +20158,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _destroyEphemeralSessionOnServer(created.id, clientOverride: sendClient);
               }
               return false;
+            }
+            if (draftPermission != null) {
+              await sendClient.setSessionPermission(created.id, draftPermission);
+              if (!_isStillLive(sendClient, gen: sendGen)) {
+                throw const GbridgeException(status: 409,
+                    code: 'gbridge/permission_context_retired', message: '原会话已切换');
+              }
+              if (_draftConversationPermission == heldPermission) _draftConversationPermission = null;
+              if (state.activeSessionId == prevTempId && state.sessionRenderGen == heldPermission?.scope.generation) {
+                _unconfirmedOrdinaryPermission = null;
+                state = state.copyWith(activePermissionId: draftPermission);
+                _syncNativeChatPermissionPreset(draftPermission);
+              }
             }
             if (created.setupWarnings.isNotEmpty) {
               final stepLabels = created.setupWarnings
@@ -20240,7 +20392,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 );
               }
             } else if (!requireHostAcceptance) {
-              showError('创建 DSH 会话失败', error: e);
+              showError(draftPermission == null ? '创建 DSH 会话失败' : '未确认新对话权限，消息未发送', error: e);
             }
             return false;
           }

@@ -21963,6 +21963,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         !interactionInCurrentChat(item)) {
       return false;
     }
+    if (q.allQuestions.any((question) => question.isApproval)) {
+      // A fixed decision must come from the exact rendered card. Neither
+      // a reused interaction ID nor a restored answer is consent.
+      if (!identical(expected, item) ||
+          !listEquals(q.allQuestions, _parseUserQuestionInteraction(item).allQuestions)) {
+        return false;
+      }
+      if (!skip && (q.allQuestions.length != 1 ||
+          !q.allQuestions.single.acceptsApprovalAnswer(answers))) {
+        return false;
+      }
+    }
     return _respondPending(item, action: skip ? 'skip' : null, answers: answers);
   }
 
@@ -21985,8 +21997,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     String? approvedPlanCallId;
+    var fixedApproval = false;
     if (question) {
-      final plans = _parseUserQuestionInteraction(item).allQuestions.where((q) => q.isPlanReview);
+      final questions = _parseUserQuestionInteraction(item).allQuestions;
+      fixedApproval = questions.any((q) => q.isApproval);
+      final plans = questions.where((q) => q.isPlanReview);
       for (final q in plans) {
         if (action == 'skip' && answers == null) continue;
         if (!interactionInCurrentChat(item) || !identical(_pendingInteractionsById[id], item)) return false;
@@ -22024,10 +22039,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         id,
         decision: action,
         answers: answers,
-        sessionId: question
+        // Do not let a fixed approval fall back to userQuestions/answer.
+        // Both transports use sessionId to opt into the late-answer path.
+        // A blocking approval belongs exclusively to this pending event.
+        sessionId: question && !fixedApproval
             ? item.sessionId ?? item.payload['sessionId']?.toString() ?? state.activeSessionId
             : null,
-        callId: question ? callId?.toString() : null,
+        callId: question && !fixedApproval ? callId?.toString() : null,
       );
       if (!sameHost()) return false;
       // The bridge emits settled:true, direct DSH emits ok:true. A different
@@ -22583,11 +22601,68 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return toolName != null && toolName.isNotEmpty ? '执行工具：$toolName' : '执行工作区敏感操作';
   }
 
+  // DSH approvals are one blocking, single-select question. 0.2 uses
+  // always, 0.3 uses a remember pair. Match declared labels, not order,
+  // translated text, display overrides or icons. A callId is optional.
+  static bool _matchesApprovalRequest(
+    PendingInteraction item,
+    Map<String, dynamic> question,
+    Map intent,
+    List<String> options,
+  ) {
+    final payload = item.payload;
+    final questions = payload['questions'];
+    final session = item.sessionId ?? payload['sessionId'];
+    bool present(Object? value) => value is String && value.trim().isNotEmpty;
+    if (item.kind != 'user_questions' || !present(session) || !present(item.id) ||
+        !present(question['id']) || !present(question['question']) ||
+        questions is! List || questions.length != 1 ||
+        (item.event != null && item.event != 'user-questions/request' &&
+            item.event != 'ui/ask-user-questions')) {
+      return false;
+    }
+    final calls = <String>{};
+    for (final source in [payload, question, intent]) {
+      if (source['wait'] != null || source['timeout'] != null ||
+          source['timed'] == true || source['state'] == 'continued' ||
+          (source['sessionId'] != null && source['sessionId'] != session) ||
+          (source['agentId'] != null && source['agentId'] != session)) {
+        return false;
+      }
+      final call = source['callId'];
+      if (call == null) continue;
+      if (call is! String || call.trim().isEmpty) return false;
+      calls.add(call);
+    }
+    if (calls.length > 1) return false;
+
+    final actions = <Object?>[intent['approve'], intent['reject']];
+    if (intent.containsKey('always')) actions.add(intent['always']);
+    if (intent.containsKey('remember')) {
+      final remember = intent['remember'];
+      if (remember is! Map || intent.containsKey('always')) return false;
+      actions.addAll([remember['approve'], remember['reject']]);
+    }
+    final offered = question['options'];
+    if (offered is! List || offered.length != actions.length ||
+        options.length != actions.length || options.toSet().length != options.length ||
+        !actions.every(present) || actions.toSet().length != actions.length) {
+      return false;
+    }
+    for (var i = 0; i < offered.length; i++) {
+      final raw = offered[i];
+      final label = raw is Map ? raw['label'] : raw;
+      if (label != options[i] || !actions.contains(label)) return false;
+    }
+    return true;
+  }
+
   static UserQuestionItem _parseSingleQuestion(
     Map<String, dynamic> qMap,
-    Map<String, dynamic> rootPayload,
+    PendingInteraction item,
     int index,
   ) {
+    final rootPayload = item.payload;
     final qId = (qMap['id'] ?? qMap['questionId'] ?? rootPayload['questionId'] ?? 'q-$index').toString();
     final title = (qMap['header'] ?? qMap['title'] ?? rootPayload['title'] ?? '需要你的确认').toString();
     final prompt = (qMap['question'] ?? qMap['prompt'] ?? rootPayload['question'] ?? '请选择或填写回复').toString();
@@ -22622,6 +22697,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         rootPayload['multiple'] == true;
     final intent = qMap['intent'];
     String? stringValue(Object? value) => value is String ? value : null;
+    final approval = intent is Map && intent['kind'] == 'approval';
+    final subject = approval ? intent['subject'] : null;
     final intentCallId = intent is Map ? stringValue(intent['callId']) : null;
     final wait = rootPayload['wait'];
     final wireCallId = (wait is Map ? wait['callId'] : null) ?? rootPayload['callId'];
@@ -22631,13 +22708,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       prompt: prompt,
       detail: stringValue(qMap['detail']),
       intentKind: intent is Map ? stringValue(intent['kind']) : null,
-      callId: intentCallId,
-      reviewBindingMatches: wireCallId == null || wireCallId == intentCallId,
+      callId: approval ? intentCallId ?? stringValue(qMap['callId'] ?? wireCallId) : intentCallId,
+      reviewBindingMatches: approval
+          ? !isMulti && _matchesApprovalRequest(item, qMap, intent, opts)
+          : wireCallId == null || wireCallId == intentCallId,
       approveOption: intent is Map ? stringValue(intent['approve']) : null,
+      rejectOption: approval ? stringValue(intent['reject']) : null,
+      approvalSubject: subject is Map ? stringValue(subject['name']) : null,
       options: opts,
       optionDescriptions: descs,
       multiSelect: isMulti,
-      allowFreeText: opts.isEmpty ? true : allowFreeText,
+      allowFreeText: !approval && (opts.isEmpty || allowFreeText),
     );
   }
 
@@ -22653,12 +22734,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       for (var i = 0; i < rawQuestions.length; i++) {
         final rawQ = rawQuestions[i];
         if (rawQ is Map) {
-          parsedList.add(_parseSingleQuestion(Map<String, dynamic>.from(rawQ), p, i));
+          parsedList.add(_parseSingleQuestion(Map<String, dynamic>.from(rawQ), item, i));
         }
       }
     }
     if (parsedList.isEmpty) {
-      parsedList.add(_parseSingleQuestion(p, p, 0));
+      parsedList.add(_parseSingleQuestion(p, item, 0));
     }
     final first = parsedList.first;
     return ActiveUserQuestion(

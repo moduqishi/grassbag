@@ -1011,6 +1011,8 @@ class UserQuestionItem {
     this.intentKind,
     this.callId,
     this.approveOption,
+    this.rejectOption,
+    this.approvalSubject,
     this.reviewBindingMatches = true,
     this.multiSelect = false,
     this.allowFreeText = true,
@@ -1025,15 +1027,43 @@ class UserQuestionItem {
   final String? intentKind;
   final String? callId;
   final String? approveOption;
+  final String? rejectOption;
+  final String? approvalSubject;
   final bool reviewBindingMatches;
 
-  bool get isPlanReview => intentKind == 'plan-review' || id == 'plan-review';
+  bool get isApproval => intentKind == 'approval';
+  bool get acceptsFreeText => !isApproval && (allowFreeText || options.isEmpty);
+
+  // A blank or controls-only string is not a human-readable scope. The
+  // host's detail is authoritative, never a previous message or icon.
+  static final _readable = RegExp(r'[\p{L}\p{N}]', unicode: true);
+  bool get hasReviewableScope =>
+      isApproval && reviewBindingMatches && _readable.hasMatch(detail ?? '');
+
+  bool get isPlanReview => !isApproval && (intentKind == 'plan-review' || id == 'plan-review');
   bool get hasReviewablePlan =>
       isPlanReview && reviewBindingMatches && detail?.trim().isNotEmpty == true &&
       callId?.trim().isNotEmpty == true && options.contains(approveOption);
 
-  bool permitsSelection(String option) => !isPlanReview ||
-      hasReviewablePlan || option == 'Keep planning';
+  bool permitsSelection(String option) {
+    if (isApproval) {
+      // With no scope only the host's non-persistent refusal is safe.
+      return reviewBindingMatches && options.contains(option) &&
+          (option == rejectOption || hasReviewableScope);
+    }
+    return !isPlanReview || hasReviewablePlan || option == 'Keep planning';
+  }
+
+  bool acceptsApprovalAnswer(Object? value) {
+    if (!isApproval || value is! Map || value.length != 1) return false;
+    final entries = value['answers'];
+    if (entries is! List || entries.length != 1) return false;
+    final entry = entries.single;
+    if (entry is! Map || entry.length != 2 || entry['id'] != id) return false;
+    final selected = entry['selected'];
+    return selected is List && selected.length == 1 &&
+        selected.single is String && permitsSelection(selected.single as String);
+  }
 
   final bool multiSelect;
   final bool allowFreeText;
@@ -1049,6 +1079,8 @@ class UserQuestionItem {
         other.intentKind == intentKind &&
         other.callId == callId &&
         other.approveOption == approveOption &&
+        other.rejectOption == rejectOption &&
+        other.approvalSubject == approvalSubject &&
         other.reviewBindingMatches == reviewBindingMatches &&
         other.multiSelect == multiSelect &&
         other.allowFreeText == allowFreeText &&
@@ -1065,6 +1097,8 @@ class UserQuestionItem {
         intentKind,
         callId,
         approveOption,
+        rejectOption,
+        approvalSubject,
         reviewBindingMatches,
         multiSelect,
         allowFreeText,

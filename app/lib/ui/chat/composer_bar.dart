@@ -6097,15 +6097,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Keep floating "Scroll to latest" droplet OUTSIDE _ComposerHeightReporter when no
-                // status pills row is active; when status pills ARE active it shares their row inline!
-                if (!hasStatusPills && maxDockH >= 140.0) scrollDropletWidget(),
-
-                // Android reverses one shared glass plate instead of stacking
-                // a new plate over an outgoing +, suggestion, or queue popover.
+                // The measured dock (including an expanded question) takes
+                // priority. Navigation and popovers share only what remains.
                 Flexible(
                   fit: FlexFit.loose,
-                  child: _ComposerOverlaySwitcher(
+                  child: _ComposerAccessorySpace(
+                    navigation: !hasStatusPills && maxDockH >= 140.0 ? scrollDropletWidget() : null,
+                    child: _ComposerOverlaySwitcher(
                     tier: state.glassTier,
                     child: showSuggestions
                         ? Consumer(
@@ -7300,6 +7298,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                           ),
                         )
                       : const SizedBox.shrink(key: ValueKey('composer-overlay-empty')),
+                    ),
                   ),
                 ),
 
@@ -9966,6 +9965,28 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 }
 
+// Keep the floating 42dp navigation control and its 10dp gap outside
+// the height reporter. With a keyboard and large text the question may
+// fill the entire dock. Never push the response row behind the keyboard.
+class _ComposerAccessorySpace extends StatelessWidget {
+  const _ComposerAccessorySpace({required this.navigation, required this.child});
+
+  final Widget? navigation;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (_, room) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (navigation != null && room.maxHeight >= 52) navigation!,
+            Flexible(child: child),
+          ],
+        ),
+      );
+}
+
 /// Zero-overhead RenderProxyBox height reporter so the chat ListView tail spacer and bottom
 /// scrim always track the real live composer height (1 line -> 5 lines + attachments + queue).
 class _ComposerHeightReporter extends SingleChildRenderObjectWidget {
@@ -11660,7 +11681,9 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                       final pickedSet = _selectedById.putIfAbsent(q.id, () => <String>{});
                       final ctrl = _ctrlFor(q.id);
                       return Column(
-                        key: _keyForQuestion(q.id),
+                        key: q.isApproval && !q.reviewBindingMatches
+                            ? ValueKey(qi)
+                            : _keyForQuestion(q.id),
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -11681,7 +11704,15 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                               ),
                             ),
                           ),
-                          if (q.isPlanReview) ...[
+                          if (q.isApproval && !q.hasReviewableScope) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              q.reviewBindingMatches
+                                  ? '未收到本次申请的具体范围，无法批准。请让助手重新提交。'
+                                  : '申请信息不匹配，无法在这里处理。请到主机核对。',
+                              style: TextStyle(fontSize: 14, height: 1.5, color: t.text),
+                            ),
+                          ] else if (q.isPlanReview) ...[
                             const SizedBox(height: 10),
                             if (q.hasReviewablePlan)
                               SelectableText(
@@ -11691,6 +11722,17 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                             else
                               Text('没有收到本次计划的正文，无法批准。请让助手重新提交计划。',
                                   style: TextStyle(fontSize: 13, color: t.text2)),
+                          ] else if (q.detail?.trim().isNotEmpty == true) ...[
+                            const SizedBox(height: 8),
+                            if (q.approvalSubject?.trim().isNotEmpty == true &&
+                                !q.prompt.contains(q.approvalSubject!)) ...[
+                              Text('申请对象：${q.approvalSubject}',
+                                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text)),
+                              const SizedBox(height: 4),
+                            ],
+                            // Plain text inside the question's own scroll flow.
+                            // No URL fetches, markdown execution or clipped preview.
+                            Text(q.detail!, style: TextStyle(fontSize: 14, height: 1.5, color: t.text)),
                           ],
                           const SizedBox(height: 10),
                           if (q.options.isNotEmpty)
@@ -11705,10 +11747,13 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                                         ? q.optionDescriptions[i]
                                         : '';
                                     final picked = pickedSet.contains(opt);
-                                    return GrassBagSpringTap(
+                                    final chip = GrassBagSpringTap(
+                                      minHitWidth: q.isApproval ? 48 : null,
+                                      minHitHeight: q.isApproval ? 48 : null,
                                       enablePointerGlow: false,
                                       haptic: true,
                                       onTap: () {
+                                        if (_submitting) return;
                                         setState(() {
                                           if (q.multiSelect) {
                                             if (!pickedSet.add(opt)) pickedSet.remove(opt);
@@ -11788,10 +11833,15 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                                         ),
                                       ),
                                     );
+                                    return Semantics(
+                                      button: true,
+                                      selected: picked,
+                                      child: chip,
+                                    );
                                   }(),
                               ],
                             ),
-                          if (q.allowFreeText || q.options.isEmpty) ...[
+                          if (q.acceptsFreeText) ...[
                             if (q.options.isNotEmpty) const SizedBox(height: 9),
                             GrassBagTextField(
                               controller: ctrl,
@@ -11819,7 +11869,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                               onSubmitted: (_) {
                                 if (qi < items.length - 1) {
                                   final nextQ = items[qi + 1];
-                                  if (nextQ.allowFreeText || nextQ.options.isEmpty) {
+                                  if (nextQ.acceptsFreeText) {
                                     _focusFor(nextQ.id).requestFocus();
                                   }
                                 } else {
@@ -11881,7 +11931,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                                         alignment: 0.25,
                                       );
                                     }
-                                    if (item.allowFreeText || item.options.isEmpty) {
+                                    if (item.acceptsFreeText) {
                                       _focusFor(item.id).requestFocus();
                                     }
                                     break;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
@@ -73,6 +74,8 @@ class _MockEphemeralHost {
   bool returnQueue=false;
   bool advertiseNext = false;
   String? configuredPermission;
+  bool stableModelDefault = false;
+  int completedSpeechReads = 0;
   String? configuredRole;
   bool advertiseReadOnly = true;
   int permissionReads = 0;
@@ -81,6 +84,7 @@ class _MockEphemeralHost {
   Completer<void>? holdPermission;
   bool refusePermission = false;
   int permissionCalls = 0;
+  final permissionSelections = <(String, String)>[];
   int roleCalls = 0;
   final planCalls = <bool>[];
   int teamCalls = 0;
@@ -244,7 +248,9 @@ class _MockEphemeralHost {
 
       if (path == '/gbridge/v1/models') {
         await resJson({
-          'v': 1, 'catalog': {'routableProviders': ['deepseek'],
+          'v': 1, 'catalog': {
+          if (stableModelDefault) 'default': {'provider': 'deepseek', 'model': 'deepseek-chat'},
+          'routableProviders': ['deepseek'],
           'groups': [{
             'id': 'deepseek', 'name': 'DeepSeek', 'routable': true,
             'models': [{'id': 'deepseek-chat', 'name': 'DeepSeek V3', 'provider': 'deepseek'}],
@@ -500,12 +506,19 @@ class _MockEphemeralHost {
 
       if (req.method == 'PATCH' && path.startsWith('/gbridge/v1/settings')) {
         final raw = await utf8.decoder.bind(req).join();
-        settingsWrites.add(jsonDecode(raw) as Map<String, dynamic>);
+        final value = jsonDecode(raw) as Map<String, dynamic>;
+        settingsWrites.add(value);
+        if (stableModelDefault && value['ns'] == 'permission' && value['patch'] is Map) {
+          configuredPermission = (value['patch'] as Map)['defaultPreset']?.toString();
+        }
         await resJson({'v': 1, 'ok': true});
         return;
       }
 
       if (req.method == 'PUT' && path.endsWith('/permission')) {
+        final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        final segs = req.uri.pathSegments;
+        permissionSelections.add((segs[segs.length - 2], payload['preset']?.toString() ?? ''));
         permissionCalls++;
         await holdPermission?.future;
         if (refusePermission) {
@@ -561,6 +574,7 @@ class _MockEphemeralHost {
 
       if (path == '/gbridge/v1/speech/config') {
         await resJson({'v': 1, 'configured': true});
+        completedSpeechReads++;
         return;
       }
       if (path.endsWith('/ephemeral') && retainOnReload) {
@@ -4920,6 +4934,132 @@ export default function App() {
       expect(await ctrl.sendPrompt('普通任务'), isTrue);
       expect(host.createPayloads.last['permission'], 'workspace-write');
     });
+  }
+
+  for (final temporary in [false, true]) {
+    testWidgets(
+      'temporary options: Android confirmation has one accessible Cancel and never applies on dismiss (temporary: $temporary)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        addTearDown(tester.view.reset);
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '合成历史'
+          ..stableModelDefault = true
+          ..configuredPermission = 'workspace-write'
+          ..configuredRole = 'standard'
+          ..retainOnReload = true;
+        final scope = ProviderContainer();
+        final ctrl = (await tester.runAsync(() async {
+          final c = temporary
+              ? await connectTemporary(host, provided: scope)
+              : await connectOrdinary(host, provided: scope);
+          await waitUntil(() => host.permissionReads > 0);
+          if (temporary) expect(await c.sendPrompt('合成临时对话'), isTrue);
+          return c;
+        }))!;
+        final sid = ctrl.state.activeSessionId;
+        expect(sid, isNotNull);
+        expect(ctrl.state.isTemporaryChat, temporary);
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pumpWidget(UncontrolledProviderScope(
+            container: scope,
+            child: const GrassBagApp(skipLaunchGate: true),
+          ));
+
+          Future<void> tick() async {
+            for (var index = 0; index < 5; index++) {
+              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+              await tester.pump(const Duration(milliseconds: 105));
+            }
+            expect(tester.takeException(), isNull);
+          }
+
+          await tick();
+          await finishQueueHydration(tester, ctrl);
+          await tester.tap(find.byKey(const ValueKey('composer-plus-btn')).hitTestable());
+          await tick();
+          await tester.tap(find.byKey(const ValueKey('composer-plus-permission')).hitTestable());
+          await tick();
+
+          const warning = '开启高权限模式「完全权限」？';
+          Future<void> beginConfirmation() async {
+            await tester.tap(find.text('完全权限').hitTestable());
+            await tick();
+            expect(find.text(warning).hitTestable(), findsOneWidget);
+            expect(find.textContaining('无需逐条询问'), findsOneWidget);
+            final actionable = tester.semantics
+                .simulatedAccessibilityTraversal()
+                .map((node) => node.getSemanticsData())
+                .where((data) => data.hasAction(SemanticsAction.tap))
+                .where((data) => data.label.split('\n').any(
+                    (label) => label == '取消' || label == '确认开启'))
+                .map((data) => data.label);
+            expect(actionable, unorderedEquals(['取消', '确认开启']));
+            expect(ctrl.state.activePermissionId, 'workspace-write');
+          }
+
+          final cancellation = <Future<void> Function()>[
+            () async => tester.semantics.tap(find.semantics.byLabel('取消')),
+            () => tester.tap(find.text('取消').hitTestable()),
+            () => tester.tapAt(const Offset(12, 92)),
+            () => tester.binding.handlePopRoute(),
+          ];
+          for (final dismiss in cancellation) {
+            await beginConfirmation();
+            await dismiss();
+            await tick();
+            expect(find.text(warning), findsNothing);
+            expect(find.text('操作权限').hitTestable(), findsOneWidget);
+            expect(ctrl.state.activeSessionId, sid);
+            expect(ctrl.state.activePermissionId, 'workspace-write');
+            expect(host.permissionCalls, 0);
+            expect(host.settingsWrites, isEmpty);
+          }
+
+          // Scope ownership and affirmative semantics still reach precisely
+          // the same mock DSH session, not another or a browser setting.
+          await beginConfirmation();
+          final speechBeforeConfirm = host.completedSpeechReads;
+          tester.semantics.tap(find.semantics.byLabel('确认开启'));
+          await tick();
+          await tester.runAsync(() => waitUntil(() =>
+              host.permissionCalls == 1 &&
+              ctrl.state.toast?.text == '操作权限：完全权限'));
+          expect(ctrl.state.toast?.text, '操作权限：完全权限');
+          await tick();
+          expect(host.permissionSelections, [(sid, 'danger-full-access')]);
+          expect(host.settingsWrites, hasLength(temporary ? 0 : 1));
+          if (!temporary) {
+            expect(host.settingsWrites.single['ns'], 'permission');
+            expect(host.settingsWrites.single['patch'], {'defaultPreset': 'danger-full-access'});
+            // An actual ordinary preference write starts another two-wave
+            // hydration. Let its observed second-wave loopback request finish
+            // before disposing the HTTP test server (the first wave read
+            // already made speechConfigured true).
+            for (var i = 0; i < 12 && host.completedSpeechReads <= speechBeforeConfirm; i++) {
+              await tick();
+            }
+            expect(host.completedSpeechReads, greaterThan(speechBeforeConfirm));
+            await tick();
+          }
+          expect(find.text(warning), findsNothing);
+          expect(find.text('操作权限').hitTestable(), findsNothing);
+          if (temporary) {
+            ctrl.exitTemporaryChat(silent: true);
+            await tick();
+            expect(ctrl.state.activePermissionId, 'workspace-write');
+            expect(host.settingsWrites, isEmpty);
+          }
+        } finally {
+          semantics.dispose();
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 16));
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   }
 
   testWidgets('temporary options: confirming a retired high-access prompt never changes ordinary settings',

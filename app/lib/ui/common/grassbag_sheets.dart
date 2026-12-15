@@ -759,6 +759,24 @@ bool isCenteredFormSheetOrDesktopDialog(Size sz) {
   return sz.width >= 840 && sz.height >= 520;
 }
 
+class _GrassBagConfirmationRoute extends RawDialogRoute<bool> {
+  _GrassBagConfirmationRoute({
+    required this.exposeBarrierSemantics,
+    required super.pageBuilder,
+    required super.barrierLabel,
+    required super.barrierColor,
+    required super.transitionDuration,
+    required super.transitionBuilder,
+  }) : super(barrierDismissible: true);
+
+  final bool exposeBarrierSemantics;
+
+  // Android already has a visible, accessible Cancel button. The full-screen
+  // scrim still receives physical taps but must not become a second action.
+  @override
+  bool get semanticsDismissible => exposeBarrierSemantics;
+}
+
 Future<bool> showGrassBagConfirmDialog(
   BuildContext context, {
   required String title,
@@ -796,12 +814,12 @@ Future<bool> showGrassBagConfirmDialog(
     if (nativeChoice != null) return nativeChoice;
     if (!context.mounted) return false;
   }
+  final androidActions = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   HapticFeedback.mediumImpact();
   _grassBagOpenSheetDepth.value++;
   try {
-    final result = await showGeneralDialog<bool>(
-      context: context,
-      barrierDismissible: true,
+    final route = _GrassBagConfirmationRoute(
+      exposeBarrierSemantics: !androidActions,
       barrierLabel: cancelLabel,
       // Measured iOS 26 / iOS 27 native UIAlertController barrier dimming
       barrierColor: t.isDark ? const Color(0x77000000) : const Color(0x35000000),
@@ -826,14 +844,21 @@ Future<bool> showGrassBagConfirmDialog(
           required VoidCallback onTap,
           VoidCallback? hapticAction,
         }) {
+          void activate() {
+            (hapticAction ?? GrassBagHaptics.selection)();
+            onTap();
+          }
+
           return Semantics(
             button: true,
             label: label,
+            container: androidActions,
+            // On Android both the label above and the painted Text would
+            // otherwise be announced. Route both input paths to one action.
+            excludeSemantics: androidActions,
+            onTap: androidActions ? activate : null,
             child: GrassBagSpringTap(
-              onTap: () {
-                (hapticAction ?? GrassBagHaptics.selection)();
-                onTap();
-              },
+              onTap: activate,
               pressedScale: 0.965,
               enablePointerGlow: false,
               haptic: false,
@@ -1034,6 +1059,7 @@ Future<bool> showGrassBagConfirmDialog(
       },
       transitionBuilder: (_, __, ___, child) => child,
     );
+    final result = await Navigator.of(context, rootNavigator: true).push<bool>(route);
     return result == true;
   } finally {
     _grassBagOpenSheetDepth.value = math.max(0, _grassBagOpenSheetDepth.value - 1);

@@ -209,9 +209,18 @@ class AppReleaseInfo {
     return lower.startsWith('runtime-') || lower.startsWith('runtime/');
   }
 
+  static bool _isStandaloneAssetTag(String tag) {
+    final lower = tag.toLowerCase();
+    return isRuntimeAssetTag(lower) ||
+        lower.startsWith('gbridge-') ||
+        lower.startsWith('gbridge/') ||
+        lower.startsWith('dsh-gbridge-') ||
+        lower.startsWith('dsh-gbridge/');
+  }
+
   static AppReleaseInfo? fromGitHubReleaseJson(Map<String, dynamic> json) {
     final tag = json['tag_name']?.toString().trim() ?? '';
-    if (tag.isEmpty || isRuntimeAssetTag(tag)) return null;
+    if (tag.isEmpty || _isStandaloneAssetTag(tag)) return null;
 
     final parsedTag = parseAppVersion(tag);
     final versionName = parsedTag?.versionString ?? tag.replaceFirst(RegExp(r'^v'), '');
@@ -247,6 +256,9 @@ class AppReleaseInfo {
           continue;
         }
         if (!lower.endsWith('.apk')) continue;
+        final assetState = map['state']?.toString().toLowerCase();
+        if (assetState != null && assetState != 'uploaded') continue;
+        if (map['browser_download_url']?.toString().trim().isNotEmpty != true) continue;
         fallback ??= map;
         if (lower.contains('arm64') || lower.contains('grassbag')) {
           preferred = map;
@@ -727,6 +739,7 @@ class AppUpdateService {
   Future<AppReleaseCheckResult> fetchLatestRelease({
     Duration timeout = const Duration(seconds: 12),
     String? customMirrorUrl,
+    bool requireAndroidApk = false,
   }) async {
     final cleanSlug = repoSlug.trim();
     if (cleanSlug.isEmpty || !cleanSlug.contains('/')) {
@@ -744,12 +757,12 @@ class AppUpdateService {
       try {
         final decoded = jsonDecode(resp.body);
         if (decoded is Map<String, dynamic>) {
-          final info = AppReleaseInfo.fromGitHubReleaseJson(decoded);
+          final info = _publishedAppRelease(decoded, requireApk: requireAndroidApk);
           if (info != null) {
             return AppReleaseCheckResult(release: info);
           }
-          // If `/releases/latest` ever points to a non-app runtime asset release, fall back
-          // to scanning recent releases (also mirror-first) so app update checks never break.
+          // A runtime or gbridge-only release may surface through GitHub or a
+          // mirror. It isn't an App update and must not mask an available APK.
           final listUrl = 'https://api.github.com/repos/$cleanSlug/releases?per_page=10';
           final listAttempt = await _fetchFirstValidJson(
             listUrl,
@@ -761,15 +774,21 @@ class AppUpdateService {
           if (listResp != null && listResp.statusCode == 200) {
             final listDecoded = jsonDecode(listResp.body);
             if (listDecoded is List) {
-              for (final item in listDecoded) {
-                if (item is! Map) continue;
-                final map = Map<String, dynamic>.from(item);
-                if (map['draft'] == true || map['prerelease'] == true) continue;
-                final fallbackInfo = AppReleaseInfo.fromGitHubReleaseJson(map);
-                if (fallbackInfo != null && fallbackInfo.apkDownloadUrl != null) {
-                  return AppReleaseCheckResult(release: fallbackInfo);
+              AppReleaseInfo? newest;
+              for (final item in listDecoded.whereType<Map<String, dynamic>>()) {
+                final candidate = _publishedAppRelease(item, requireApk: true);
+                if (candidate == null) continue;
+                if (newest == null || isRemoteReleaseNewer(
+                  currentVersion: newest.versionName,
+                  currentBuild: newest.buildNumber ?? 0,
+                  remote: candidate,
+                )) {
+                  newest = candidate;
                 }
               }
+              return newest == null
+                  ? const AppReleaseCheckResult(noReleasePublished: true)
+                  : AppReleaseCheckResult(release: newest);
             }
           }
         }
@@ -800,6 +819,16 @@ class AppUpdateService {
     return AppReleaseCheckResult(
       error: '无法连接更新源：${_friendlyNetworkError(latestAttempt.error ?? '网络异常')}',
     );
+  }
+
+  AppReleaseInfo? _publishedAppRelease(
+    Map<String, dynamic> json, {
+    required bool requireApk,
+  }) {
+    if (json['draft'] == true || json['prerelease'] == true) return null;
+    final info = AppReleaseInfo.fromGitHubReleaseJson(json);
+    if (info == null || (requireApk && info.apkDownloadUrl == null)) return null;
+    return info;
   }
 
   /// Fetches and verifies the trusted SHA-256 digest for [release]'s APK from `SHA256SUMS.txt`

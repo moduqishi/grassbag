@@ -188,6 +188,68 @@ void main() {
       expect(limitedRes.error, contains('受限'));
     });
 
+    test('a standalone bridge never hides a signed App release or pretends to be an APK', () async {
+      Map<String, dynamic> release(String tag, {String? apkState, bool draft = false}) => {
+        'tag_name': tag,
+        'draft': draft,
+        'assets': [
+          {'name': 'dsh-gbridge.tgz', 'size': 481805, 'state': 'uploaded'},
+          if (apkState != null)
+            {
+              'name': 'grassbag-$tag+12-arm64-v8a.apk',
+              'browser_download_url': 'https://github.com/moduqishi/grassbag/releases/download/$tag/grassbag-$tag+12-arm64-v8a.apk',
+              'state': apkState,
+            },
+        ],
+      };
+      var latest = release('gbridge-android-r4');
+      var listed = [
+        latest,
+        release('dsh-gbridge-desktop-r5'),
+        release('runtime-arm64-r4'),
+        release('v1.4.1'),
+        release('v1.4.9', apkState: 'new'),
+        release('v2.0.0', apkState: 'uploaded', draft: true),
+        release('v1.3.2', apkState: 'uploaded'),
+        release('v1.4.0', apkState: 'uploaded'),
+      ];
+      final requests = <Uri>[];
+      final service = AppUpdateService(
+        fetcher: (uri, {timeout = const Duration(seconds: 12)}) async {
+          requests.add(uri);
+          return AppUpdateHttpResponse(
+            statusCode: 200,
+            body: jsonEncode(uri.path.endsWith('/latest') ? latest : listed),
+          );
+        },
+      );
+      expect(AppReleaseInfo.fromGitHubReleaseJson(latest), isNull);
+      expect(AppReleaseInfo.fromGitHubReleaseJson(listed[1]), isNull);
+      expect(AppReleaseInfo.fromGitHubReleaseJson(listed[2]), isNull);
+      final withApp = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(withApp.ok, isTrue);
+      expect(withApp.release?.tagName, 'v1.4.0');
+      expect(withApp.release?.apkName, 'grassbag-v1.4.0+12-arm64-v8a.apk');
+      expect(requests, hasLength(2));
+
+      // A version-shaped release tag or a package still being uploaded is not
+      // an installable Android update. No fake new-version/missing-APK state.
+      latest = release('v1.4.1');
+      final withoutApkAsLatest = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(withoutApkAsLatest.release?.tagName, 'v1.4.0');
+      listed = listed.take(6).toList();
+      final onlyBridgeOrIncomplete = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(onlyBridgeOrIncomplete.ok, isTrue);
+      expect(onlyBridgeOrIncomplete.noReleasePublished, isTrue);
+      expect(onlyBridgeOrIncomplete.release, isNull);
+
+      latest = release('v1.4.2', apkState: 'uploaded');
+      requests.clear();
+      final appContainingBridge = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(appContainingBridge.release?.tagName, 'v1.4.2');
+      expect(requests, hasLength(1)); // One App offer, no separate bridge request.
+    });
+
     test('APK download prioritizes China mirrors (5 mirrors -> GitHub) and fails over automatically', () async {
       const rawApkUrl =
           'https://github.com/moduqishi/grassbag/releases/download/v0.2.2/grassbag-v0.2.2+13-arm64-v8a.apk';

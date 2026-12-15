@@ -28227,10 +28227,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } catch (_) {}
       }
       const pinnedGbridgeSha = String.fromEnvironment('GRASSBAG_GBRIDGE_SHA256');
+      const pinnedGbridgeTag = String.fromEnvironment('GRASSBAG_GBRIDGE_RELEASE_TAG');
       final result = await client.bootstrap.installHelperBundleDetailed(
         packageSpec: packageSpec.trim().isEmpty ? kOfficialGbridgeAcceleratedUrl : packageSpec.trim(),
         registryUrl: registryUrl,
         expectedSha256: pinnedGbridgeSha.isEmpty ? null : pinnedGbridgeSha,
+        officialReleaseTag: pinnedGbridgeTag,
         fetchRemoteBytes: (remoteUri) async {
           final origin = Uri(
             scheme: remoteUri.scheme,
@@ -29762,6 +29764,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final customMirror = state.nativeRuntimeStatus.customRuntimeMirrorUrl;
     final res = await _appUpdateService.fetchLatestRelease(
       customMirrorUrl: customMirror.isNotEmpty ? customMirror : null,
+      requireAndroidApk: GrassBagNativeBridge.instance.isAndroidNative,
     );
     if (!mounted) return res;
 

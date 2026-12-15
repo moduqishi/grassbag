@@ -356,6 +356,134 @@ void main() {
       expect(res.capabilities?.bootId, 'boot-sha-verified');
     });
 
+    test('a released App continues to install its pinned helper after latest moves', () async {
+      final publishedWithApp = Uint8List.fromList(utf8.encode('dsh-gbridge from GrassBag v1.3.0'));
+      final newerRelease = Uint8List.fromList(utf8.encode('dsh-gbridge from GrassBag v1.3.2'));
+      final requested = <Uri>[];
+      final submitted = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        if (req.uri.path != '/api/pluginManager/installBundle') {
+          req.response.statusCode = 404;
+          await req.response.close();
+          return;
+        }
+        final request = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        final args = (request['payload'] as Map)['args'] as Map;
+        submitted.add(args['spec'] as String);
+        req.response
+          ..headers.contentType = ContentType.json
+          ..write('{"result":{"ok":true,"value":{"application":"restart-required"}}}');
+        await req.response.close();
+      });
+      final client = GbridgeClient(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:' + server.port.toString())),
+        autoReconnect: false,
+      );
+      addTearDown(client.dispose);
+      final pinnedSha = sha256HexBytes(publishedWithApp);
+      Future<Uint8List> fetch(Uri uri) async {
+        requested.add(uri);
+        if (uri.path.endsWith('/releases/download/v1.3.0/dsh-gbridge.tgz') &&
+            uri.host != 'gh-proxy.com') {
+          return publishedWithApp;
+        }
+        return newerRelease;
+      }
+
+      // Old resolver: the digest check correctly refuses to install another
+      // release, but every choice resolves the same moving /latest URL.
+      await expectLater(
+        client.bootstrap.installHelperBundleDetailed(
+          expectedSha256: pinnedSha,
+          fetchRemoteBytes: fetch,
+        ),
+        throwsA(isA<GbridgeException>().having((error) => error.code, 'code', 'bootstrap/checksum_mismatch')),
+      );
+      expect(requested.map((uri) => uri.toString()), kOfficialGbridgeInstallSpecs);
+      expect(submitted, isEmpty);
+      requested.clear();
+
+      final result = await client.bootstrap.installHelperBundleDetailed(
+        expectedSha256: pinnedSha,
+        officialReleaseTag: 'v1.3.0',
+        fetchRemoteBytes: fetch,
+      );
+      final pinnedSpecs = [
+        for (final spec in kOfficialGbridgeInstallSpecs)
+          spec.replaceFirst('/releases/latest/download/', '/releases/download/v1.3.0/'),
+      ];
+      expect(requested.map((uri) => uri.toString()), pinnedSpecs.take(2));
+      expect(submitted, [pinnedSpecs[1]]);
+      expect(result.installedSpec, pinnedSpecs[1]);
+      expect(result.restartRequired, isTrue);
+      requested.clear();
+      submitted.clear();
+
+      // The user's "GitHub direct" choice remains the first line.
+      await client.bootstrap.installHelperBundleDetailed(
+        packageSpec: kOfficialGbridgeDirectUrl,
+        expectedSha256: pinnedSha,
+        officialReleaseTag: 'v1.3.0',
+        fetchRemoteBytes: fetch,
+      );
+      expect(requested.map((uri) => uri.toString()), [pinnedSpecs.last]);
+      expect(submitted, [pinnedSpecs.last]);
+      requested.clear();
+      submitted.clear();
+
+      // Another valid tag is not enough: all lines still need the exact digest;
+      // do not retry the moving URL when that tag has no matching bytes.
+      await expectLater(
+        client.bootstrap.installHelperBundleDetailed(
+          expectedSha256: pinnedSha,
+          officialReleaseTag: 'v1.3.2',
+          fetchRemoteBytes: fetch,
+        ),
+        throwsA(isA<GbridgeException>().having((error) => error.code, 'code', 'bootstrap/checksum_mismatch')),
+      );
+      expect(requested, hasLength(3));
+      expect(
+        requested.map((uri) => uri.path),
+        everyElement(endsWith('/releases/download/v1.3.2/dsh-gbridge.tgz')),
+      );
+      expect(submitted, isEmpty);
+
+      requested.clear();
+      for (final options in [
+        (tag: 'runtime-arm64-r3', sha: pinnedSha, fetch: fetch),
+        (tag: 'v1.3.0', sha: '', fetch: fetch),
+        (tag: 'v1.3.0', sha: pinnedSha, fetch: null),
+      ]) {
+        await expectLater(
+          client.bootstrap.installHelperBundleDetailed(
+            officialReleaseTag: options.tag,
+            expectedSha256: options.sha,
+            fetchRemoteBytes: options.fetch,
+          ),
+          throwsA(isA<GbridgeException>().having((error) => error.code, 'code', 'bootstrap/invalid_release_pin')),
+        );
+      }
+      expect(requested, isEmpty);
+      expect(submitted, isEmpty);
+
+      // Preserve an explicitly selected user package URL as-is. It still must
+      // pass the same digest when a caller supplies one.
+      const custom = 'https://fixture.example.invalid/releases/latest/download/owned.tgz';
+      await client.bootstrap.installHelperBundleDetailed(
+        packageSpec: custom,
+        officialReleaseTag: 'v1.3.0',
+        expectedSha256: pinnedSha,
+        fetchRemoteBytes: (uri) async {
+          requested.add(uri);
+          return publishedWithApp;
+        },
+      );
+      expect(requested.map((uri) => uri.toString()), [custom]);
+      expect(submitted, [custom]);
+    });
+
     test('VanillaDshAdapter reports honest direct-mode capabilities and degrades 404 domains', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));

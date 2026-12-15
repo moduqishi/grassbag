@@ -525,7 +525,10 @@ class RemoteBootstrapClient {
   ///
   /// When [packageSpec] is omitted, empty, or the bare alias `'dsh-gbridge'`, automatically
   /// tries [kOfficialGbridgeInstallSpecs] (China-accelerated GitHub Release `.tgz` mirrors
-  /// falling back to direct GitHub Release `.tgz`).
+  /// falling back to direct GitHub Release `.tgz`). The release build can supply
+  /// [officialReleaseTag] and its [expectedSha256] to keep the download matched to
+  /// the package pinned by this app, even after GitHub's latest release changes.
+  /// Explicit custom package specs are not rewritten.
   ///
   /// Properly inspects DSH `0.2.2+` `ChangeResult` (`applied` / `restart-required` / `failed`),
   /// recovers transient timeouts via `pluginManager/waitForInstall`, and surfaces exact
@@ -534,6 +537,7 @@ class RemoteBootstrapClient {
     String packageSpec = kOfficialGbridgeAcceleratedUrl,
     String? registryUrl,
     String? expectedSha256,
+    String? officialReleaseTag,
     Future<Uint8List> Function(Uri uri)? fetchRemoteBytes,
     Duration pollTimeout = const Duration(seconds: 35),
     Duration pollInterval = const Duration(milliseconds: 900),
@@ -546,20 +550,40 @@ class RemoteBootstrapClient {
         trimmedSpec == kOfficialGbridgeAcceleratedUrl ||
         trimmedSpec == kOfficialGbridgeDirectUrl ||
         kOfficialGbridgeInstallSpecs.contains(trimmedSpec);
-    final candidateSpecs = useOfficialMirrors
-        ? (trimmedSpec == kOfficialGbridgeDirectUrl
-            ? <String>[
-                kOfficialGbridgeDirectUrl,
-                for (final s in kOfficialGbridgeInstallSpecs)
-                  if (s != kOfficialGbridgeDirectUrl) s,
-              ]
-            : kOfficialGbridgeInstallSpecs)
-        : <String>[trimmedSpec];
+    var resolvedExpectedSha = expectedSha256?.trim().toLowerCase();
+    if (resolvedExpectedSha == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(resolvedExpectedSha)) {
+      resolvedExpectedSha = null;
+    }
+    final releaseTag = officialReleaseTag?.trim() ?? '';
+    final useReleasePin = useOfficialMirrors && releaseTag.isNotEmpty;
+    if (useReleasePin &&
+        (!RegExp(r'^v?\d{1,9}\.\d{1,9}\.\d{1,9}$').hasMatch(releaseTag) ||
+            resolvedExpectedSha == null ||
+            fetchRemoteBytes == null)) {
+      throw const GbridgeException(
+        status: 422,
+        code: 'bootstrap/invalid_release_pin',
+        message: '此 App 未提供有效的连接助手发行版本和校验信息，未向电脑发送安装请求。',
+      );
+    }
+    final officialSpecs = trimmedSpec == kOfficialGbridgeDirectUrl
+        ? <String>[
+            kOfficialGbridgeDirectUrl,
+            for (final spec in kOfficialGbridgeInstallSpecs)
+              if (spec != kOfficialGbridgeDirectUrl) spec,
+          ]
+        : kOfficialGbridgeInstallSpecs;
+    final candidateSpecs = useReleasePin
+        ? [
+            for (final spec in officialSpecs)
+              spec.replaceFirst(
+                '/releases/latest/download/',
+                '/releases/download/$releaseTag/',
+              ),
+          ]
+        : (useOfficialMirrors ? officialSpecs : <String>[trimmedSpec]);
 
-    String? resolvedExpectedSha =
-        (expectedSha256 != null && RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(expectedSha256.trim()))
-            ? expectedSha256.trim().toLowerCase()
-            : null;
     if (resolvedExpectedSha == null && useOfficialMirrors && fetchRemoteBytes != null) {
       try {
         onProgress?.call('正在获取官方 dsh-gbridge.tgz SHA-256 校验摘要…');
@@ -711,6 +735,7 @@ class RemoteBootstrapClient {
     String packageSpec = kOfficialGbridgeAcceleratedUrl,
     String? registryUrl,
     String? expectedSha256,
+    String? officialReleaseTag,
     Future<Uint8List> Function(Uri uri)? fetchRemoteBytes,
     Duration pollTimeout = const Duration(seconds: 45),
     Duration pollInterval = const Duration(milliseconds: 900),
@@ -720,6 +745,7 @@ class RemoteBootstrapClient {
       packageSpec: packageSpec,
       registryUrl: registryUrl,
       expectedSha256: expectedSha256,
+      officialReleaseTag: officialReleaseTag,
       fetchRemoteBytes: fetchRemoteBytes,
       pollTimeout: pollTimeout,
       pollInterval: pollInterval,

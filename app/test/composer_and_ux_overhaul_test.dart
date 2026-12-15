@@ -119,6 +119,22 @@ Future<HttpServer> _startMockGbridgeServer({
   return server;
 }
 
+class _PresetRecorder extends GrassBagController {
+  final selected = <String>[];
+  final details = <String>[];
+
+  @override
+  Future<void> setPreset(String presetId, {bool alsoSetDefault = true}) async {
+    selected.add(presetId);
+  }
+
+  @override
+  Future<PresetDetail?> readPresetDetail(String presetId) async {
+    details.add(presetId);
+    return null;
+  }
+}
+
 void main() {
   setUpAll(() {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -652,6 +668,65 @@ void main() {
       expect(find.byKey(const ValueKey('drawer-multiselect-cancel-btn')), findsNothing);
       expect(find.text('Beta 会话一'), findsNothing);
     });
+
+    for (final brightness in Brightness.values) {
+      testWidgets('role picker: one tonal selection, aligned details and keyboard access ($brightness)',
+          (tester) async {
+        tester.view.physicalSize = brightness == Brightness.light
+            ? const Size(390, 844)
+            : const Size(412, 915);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final ctrl = _PresetRecorder();
+        final container = ProviderContainer(overrides: [appProvider.overrideWith((_) => ctrl)]);
+        addTearDown(container.dispose);
+        ctrl.state = container.read(appProvider).copyWith(
+          activePresetId: 'standard',
+          presets: const [
+            PresetOption(id: 'standard', name: '标准助手', desc: '日常任务'),
+            PresetOption(id: 'minimal', name: '极简轻量', desc: '简洁回复'),
+          ],
+        );
+        await tester.pumpWidget(_wrapTestApp(
+          Consumer(builder: (context, ref, _) => TextButton(
+            onPressed: () => showPresetSheet(context, ref),
+            child: const Text('打开预设'),
+          )),
+          container: container,
+          brightness: brightness,
+        ));
+        await tester.tap(find.text('打开预设'));
+        await tester.pumpAndSettle();
+        expect(find.byIcon(CupertinoIcons.checkmark_circle_fill), findsNothing);
+        expect(find.byKey(const ValueKey('opt-idle')), findsNothing);
+        final info = find.byIcon(CupertinoIcons.info_circle);
+        expect(info, findsNWidgets(2));
+        expect(tester.getCenter(info.first).dx, tester.getCenter(info.last).dx);
+        expect(tester.getSemantics(info.first), isSemantics(isButton: true, hasTapAction: true));
+        final title = find.text('标准助手');
+        final other = find.text('极简轻量');
+        expect(tester.getSemantics(title),
+            isSemantics(isSelected: true, isButton: true, hasTapAction: true));
+        expect(tester.getSemantics(other), isSemantics(isSelected: false));
+        final focus = Focus.of(tester.element(other));
+        focus.requestFocus();
+        await tester.pumpAndSettle();
+        expect(focus.hasPrimaryFocus, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(find.text('角色预设'), findsNothing);
+        expect(ctrl.selected, ['minimal']);
+
+        await tester.tap(find.text('打开预设'));
+        await tester.pumpAndSettle();
+        await tester.tap(info.first);
+        await tester.pumpAndSettle();
+        expect(ctrl.details, ['standard']);
+        expect(ctrl.selected, ['minimal']);
+
+        expect(tester.takeException(), isNull);
+      });
+    }
 
     testWidgets('showModelSheet surfaces 最近使用 recent models strip and selects top search match on Enter', (tester) async {
       await HttpOverrides.runWithHttpOverrides(() async {

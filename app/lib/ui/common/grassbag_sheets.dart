@@ -3468,28 +3468,19 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                                     : (presets[i].isLocal ? '本地' : null)))),
                     subtitle: presets[i].isBroken ? '异常：${presets[i].broken}' : presets[i].desc,
                     selected: state.activePresetId == presets[i].id,
-                    trailingExtra: Tooltip(
-                      message: '查看预设详情与系统提示词',
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          final targetPreset = presets[i];
-                          GrassBagHaptics.selection();
-                          Navigator.of(ctx).pop();
-                          showPresetDetailSheet(context, ref, targetPreset);
-                        },
-                        child: SizedBox(
-                          width: 34,
-                          height: 34,
-                          child: Center(
-                            child: Icon(
-                              CupertinoIcons.info_circle,
-                              size: 16,
-                              color: t.text3,
-                            ),
-                          ),
-                        ),
-                      ),
+                    tonalSelectionOnly: true,
+                    trailingExtra: IconButton(
+                      tooltip: '查看预设详情与系统提示词',
+                      enableFeedback: false,
+                      icon: const Icon(CupertinoIcons.info_circle),
+                      iconSize: 16,
+                      color: t.text3,
+                      onPressed: () {
+                        final targetPreset = presets[i];
+                        GrassBagHaptics.selection();
+                        Navigator.of(ctx).pop();
+                        showPresetDetailSheet(context, ref, targetPreset);
+                      },
                     ),
                     onTap: () {
                       final targetPreset = presets[i];
@@ -7601,6 +7592,7 @@ class _SheetOptionRow extends StatelessWidget {
     this.warnTone = false,
     this.monoSubtitle = false,
     this.trailingExtra,
+    this.tonalSelectionOnly = false,
   });
 
   final IconData icon;
@@ -7613,13 +7605,14 @@ class _SheetOptionRow extends StatelessWidget {
   final bool warnTone;
   final bool monoSubtitle;
   final Widget? trailingExtra;
+  final bool tonalSelectionOnly;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final accent = warnTone ? t.warn : t.primary;
 
-    return Padding(
+    final row = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
       child: GrassBagSpringTap(
         onTap: onTap,
@@ -7675,7 +7668,7 @@ class _SheetOptionRow extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 14.5,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: selected && tonalSelectionOnly ? FontWeight.w700 : FontWeight.w600,
                             letterSpacing: -0.2,
                             color: t.text,
                           ),
@@ -7721,7 +7714,7 @@ class _SheetOptionRow extends StatelessWidget {
               const SizedBox(width: 4),
               trailingExtra!,
             ],
-            SizedBox(
+            if (!tonalSelectionOnly) SizedBox(
               width: 27,
               height: 21,
               child: AnimatedSwitcher(
@@ -7752,6 +7745,31 @@ class _SheetOptionRow extends StatelessWidget {
         ),
       ),
     ),
+    );
+    if (!tonalSelectionOnly) return row;
+    // The detail button is a distinct focus target, not a second selection.
+    return Semantics(
+      container: true,
+      button: true,
+      selected: selected,
+      child: FocusableActionDetector(
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+            onTap();
+            return null;
+          }),
+        },
+        child: Builder(
+          builder: (context) => DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Focus.of(context).hasPrimaryFocus ? Border.all(color: accent, width: 2) : null,
+            ),
+            child: row,
+          ),
+        ),
+      ),
     );
   }
 }

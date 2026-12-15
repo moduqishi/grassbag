@@ -29,6 +29,22 @@ on:
         required: false
         default: '0.2.2-rc.5'
         type: string
+      reuse_locked_base:
+        description: Reuse the Ubuntu / Node base already pinned in runtime-lock.json
+        default: false
+        type: boolean
+      fresh_only:
+        description: Seed only absent DSH slots when a later APK opts in
+        default: false
+        type: boolean
+      expected_engine_sha256:
+        description: Expected SHA-256 from the independently verified engine archive
+        default: ''
+        type: string
+      expected_engine_bytes:
+        description: Expected bytes from the independently verified engine archive
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -75,28 +91,51 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: ${{ inputs.node_version }}
 
       - name: Cache upstream ARM64 downloads
         uses: actions/cache@v4
         with:
           path: |
             runtime/.staging/dl
-            runtime/.staging/dsh-linux-arm64
-          key: grassbag-runtime-v2-ubuntu-${{ inputs.ubuntu_release }}-node-${{ inputs.node_version }}-dsh-${{ inputs.dsh_version }}
+            ~/.npm
+          key: grassbag-runtime-v3-ubuntu-${{ inputs.ubuntu_release }}-node-${{ inputs.node_version }}-dsh-${{ inputs.dsh_version }}
 
       - name: Build full ARM64 runtime bundles
         env:
           UBUNTU_RELEASE: ${{ inputs.ubuntu_release }}
           NODE_VERSION: ${{ inputs.node_version }}
           DSH_VERSION: ${{ inputs.dsh_version }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+          RELEASE_REPO: ${{ github.repository }}
+          REUSE_LOCKED_BASE: ${{ inputs.reuse_locked_base }}
+          FRESH_ONLY: ${{ inputs.fresh_only }}
+          EXPECTED_SHA: ${{ inputs.expected_engine_sha256 }}
+          EXPECTED_BYTES: ${{ inputs.expected_engine_bytes }}
         run: |
           OUT_DIR="${RUNNER_TEMP}/runtime-release"
-          bash runtime/scripts/build-runtime-bundle.sh \
-            --full --fetch \
-            --runtime-tag "${{ inputs.runtime_tag }}" \
-            --github-repo "${{ github.repository }}" \
-            --out "${OUT_DIR}"
+          args=(--full --payloads-only --fetch --runtime-tag "$RUNTIME_TAG" --github-repo "$RELEASE_REPO")
+          if [[ "$FRESH_ONLY" == true ]]; then
+            [[ "$REUSE_LOCKED_BASE" == true && "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ &&
+              "$EXPECTED_BYTES" =~ ^[1-9][0-9]{0,8}$ ]] || {
+              echo "::error::A fresh-only release requires a verified base and exact independent engine SHA-256 and bytes."
+              exit 1
+            }
+            args+=(--fresh-only)
+          fi
+          if [[ "$REUSE_LOCKED_BASE" == true ]]; then
+            old_tag=$(node -p 'require("./runtime/runtime-lock.json").runtimeTag')
+            [[ "$old_tag" =~ ^runtime-[a-z0-9][a-z0-9._-]*$ ]]
+            pinned_base="${RUNNER_TEMP}/verified-pinned-base.gbag"
+            curl --fail --location --silent --show-error --proto '=https' --connect-timeout 15 --max-time 240 \
+              "https://github.com/$RELEASE_REPO/releases/download/$old_tag/base-arm64.gbag" --output "$pinned_base"
+            args+=(--reuse-base "$pinned_base")
+          fi
+          bash runtime/scripts/build-runtime-bundle.sh "${args[@]}" --out "$OUT_DIR"
+          if [[ -n "$EXPECTED_SHA" || -n "$EXPECTED_BYTES" ]]; then
+            printf '%s  %s\n' "$EXPECTED_SHA" "$OUT_DIR/engine-init.gbag" | sha256sum -c -
+            [[ "$(stat -c%s "$OUT_DIR/engine-init.gbag")" == "$EXPECTED_BYTES" ]]
+          fi
 
           (
             cd "${OUT_DIR}"
@@ -138,6 +177,7 @@ jobs:
             "${OUT_DIR}/runtime-manifest.json" \
             "${OUT_DIR}/SHA256SUMS.txt" \
             --repo "${RELEASE_REPO}" \
+            --target "$GITHUB_SHA" \
             --title "GrassBag Android Runtime (${RUNTIME_TAG})" \
             --notes-file "${NOTES}" \
             --latest=false

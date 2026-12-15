@@ -16,6 +16,9 @@
 # Options:
 #   --fetch                  Download upstream Ubuntu/Node & npm install DSH if missing (--full)
 #   --update-lock            Rewrite `runtime/runtime-lock.json` with newly built hashes (--full)
+#   --reuse-base <gbag>      Reuse a local base only if it matches the committed lock byte-for-byte
+#   --payloads-only          Build the two heavy payloads without APK-only overlays (--full, release staging)
+#   --fresh-only             Initialize absent slots only; do not replace an existing DSH core (--full)
 #   --runtime-tag <tag>      Override immutable release tag (default from runtime-lock.json)
 #   --github-repo <o/r>      Override GitHub repository slug (default from runtime-lock.json)
 #   --out <dir> | <dir>      Output directory (default: app/android/app/src/main/assets/runtime)
@@ -28,6 +31,9 @@ LOCK_FILE="$ROOT_DIR/runtime/runtime-lock.json"
 MODE="thin"
 FETCH_MISSING=0
 UPDATE_LOCK=0
+PAYLOADS_ONLY=0
+FRESH_ONLY=0
+REUSE_BASE=""
 OUT_DIR=""
 RUNTIME_TAG_OVERRIDE=""
 GITHUB_REPO_OVERRIDE=""
@@ -48,6 +54,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --update-lock)
       UPDATE_LOCK=1
+      shift
+      ;;
+    --reuse-base)
+      REUSE_BASE="${2:?--reuse-base requires a verified local base archive}"
+      shift 2
+      ;;
+    --payloads-only)
+      PAYLOADS_ONLY=1
+      shift
+      ;;
+    --fresh-only)
+      FRESH_ONLY=1
       shift
       ;;
     --runtime-tag)
@@ -108,6 +126,42 @@ NODE_VERSION="${NODE_VERSION:-24.22.3}"
 CONTAINER_VERSION="${CONTAINER_VERSION:-$(read_lock_field containerVersion)}"
 CONTAINER_VERSION="${CONTAINER_VERSION:-Ubuntu ${UBUNTU_RELEASE} · r2}"
 ADDON_BUILTIN_VERSION="${ADDON_BUILTIN_VERSION:-0.1.10}"
+ENGINE_INSTALL_POLICY=""
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# A thin APK must describe the exact bytes behind the committed immutable tag.
+# Environment variables may configure full builds, never relabel remote payloads.
+if [[ "$MODE" == "thin" ]]; then
+  [[ -f "$LOCK_FILE" ]] || fail "Missing $LOCK_FILE for --thin"
+  [[ -z "$REUSE_BASE" && "$PAYLOADS_ONLY" == 0 && "$FRESH_ONLY" == 0 && "$UPDATE_LOCK" == 0 ]] ||
+    fail "--reuse-base, --payloads-only, --fresh-only and --update-lock require --full"
+  for field in arch runtimeTag githubRepo containerVersion nodeVersion dshVersion dshSpec; do
+    case "$field" in
+      arch) supplied="$ARCH" ;;
+      runtimeTag) supplied="$RUNTIME_TAG" ;;
+      githubRepo) supplied="$GITHUB_REPO" ;;
+      containerVersion) supplied="$CONTAINER_VERSION" ;;
+      nodeVersion) supplied="$NODE_VERSION" ;;
+      dshVersion) supplied="$DSH_VERSION" ;;
+      dshSpec) supplied="$DSH_SPEC" ;;
+    esac
+    [[ -n "$supplied" && "$supplied" == "$(read_lock_field "$field")" ]] ||
+      fail "--thin cannot override $field from runtime/runtime-lock.json"
+  done
+  for artifact in baseRootfs engineInit; do
+    hash="$(read_lock_field "artifacts.$artifact.sha256")"
+    bytes="$(read_lock_field "artifacts.$artifact.bytes")"
+    [[ "$hash" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]{0,8}$ && "$bytes" -le 536870912 ]] ||
+      fail "Invalid pinned artifact size or SHA-256: $artifact"
+  done
+  ENGINE_INSTALL_POLICY="$(read_lock_field engineInstallPolicy)"
+elif [[ "$FRESH_ONLY" == "1" ]]; then
+  ENGINE_INSTALL_POLICY="fresh-only"
+fi
+[[ -z "$ENGINE_INSTALL_POLICY" || "$ENGINE_INSTALL_POLICY" == "fresh-only" ]] ||
+  fail "Unknown DSH seed policy: $ENGINE_INSTALL_POLICY"
+[[ "$ARCH" == arm64 && "$DSH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ &&
+   "$DSH_SPEC" == "@deepseek-ai/dsh@$DSH_VERSION" ]] || fail "An exact ARM64 DSH release is required"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -121,6 +175,15 @@ file_bytes() {
   stat -f%z "$1" 2>/dev/null || stat -c%s "$1"
 }
 
+if [[ -n "$REUSE_BASE" ]]; then
+  [[ -f "$REUSE_BASE" && "$ARCH" == "$(read_lock_field arch)" &&
+     "$NODE_VERSION" == "$(read_lock_field nodeVersion)" &&
+     "$(read_lock_field containerVersion)" == "Ubuntu $UBUNTU_RELEASE · "* &&
+     "$(sha256_file "$REUSE_BASE")" == "$(read_lock_field artifacts.baseRootfs.sha256)" &&
+     "$(file_bytes "$REUSE_BASE")" == "$(read_lock_field artifacts.baseRootfs.bytes)" ]] ||
+    fail "The reused ARM64 base does not match the committed Ubuntu/Node/size/SHA-256"
+fi
+
 mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -132,7 +195,11 @@ fi
 
 echo "[GrassBag Runtime] Mode: $MODE | Output: $OUT_DIR | Tag: $RUNTIME_TAG"
 
-# 1. Always package tiny APK-coupled shims & droid-* CLI wrappers (~160 KB)
+SHIMS_SHA=""; SHIMS_BYTES=0
+ADB_SHA=""; ADB_BYTES=0
+AGENT_CLI_SHA=""; AGENT_CLI_BYTES=0
+if [[ "$PAYLOADS_ONLY" == "0" ]]; then
+# 1. Package tiny APK-coupled shims & droid-* CLI wrappers (~160 KB)
 SHIMS_TAR="$OUT_DIR/shims.gbag"
 tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} --exclude='*.test.mjs' -C "$ROOT_DIR/runtime/shims" -czf "$SHIMS_TAR" .
 SHIMS_SHA="$(sha256_file "$SHIMS_TAR")"
@@ -152,6 +219,7 @@ bash "$ROOT_DIR/runtime/scripts/build-agent-cli-overlay.sh" "$AGENT_CLI_TAR" "$S
 AGENT_CLI_SHA="$(sha256_file "$AGENT_CLI_TAR")"
 AGENT_CLI_BYTES="$(file_bytes "$AGENT_CLI_TAR")"
 echo "[GrassBag Runtime] agent-cli-arm64.gbag: $AGENT_CLI_BYTES bytes"
+fi
 
 # 2. Always package tiny APK-coupled dsh-gbridge zero-patch bridge (~100 KB, production files only)
 BRIDGE_STAGE="$WORK_DIR/dsh-gbridge"
@@ -175,10 +243,13 @@ cat > "$BRIDGE_STAGE/cordis.patch.yml" <<'EOF'
     name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js
 EOF
 GBRIDGE_TAR="$OUT_DIR/gbridge.gbag"
-tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BRIDGE_STAGE" -czf "$GBRIDGE_TAR" .
-GBRIDGE_SHA="$(sha256_file "$GBRIDGE_TAR")"
-GBRIDGE_BYTES="$(file_bytes "$GBRIDGE_TAR")"
-echo "[GrassBag Runtime] gbridge.gbag: $GBRIDGE_BYTES bytes"
+GBRIDGE_SHA=""; GBRIDGE_BYTES=0
+if [[ "$PAYLOADS_ONLY" == "0" ]]; then
+  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BRIDGE_STAGE" -czf "$GBRIDGE_TAR" .
+  GBRIDGE_SHA="$(sha256_file "$GBRIDGE_TAR")"
+  GBRIDGE_BYTES="$(file_bytes "$GBRIDGE_TAR")"
+  echo "[GrassBag Runtime] gbridge.gbag: $GBRIDGE_BYTES bytes"
+fi
 
 BRIDGE_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('$ROOT_DIR/packages/dsh-gbridge/package.json','utf8')).version" 2>/dev/null || echo '0.2.0')"
 
@@ -209,6 +280,7 @@ else
   UBUNTU_TAR="$STAGING_DIR/dl/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
   NODE_TAR="$STAGING_DIR/dl/node-v${NODE_VERSION}-linux-arm64.tar.xz"
   DSH_LINUX_DIR="$STAGING_DIR/dsh-linux-arm64"
+  DSH_PIN="$ROOT_DIR/runtime/pins/dsh-$DSH_VERSION.package-lock.json"
 
   TAR_EXTRACT_FLAGS=()
   if tar --version 2>/dev/null | grep -qi gnu; then
@@ -217,6 +289,7 @@ else
 
   if [[ "$FETCH_MISSING" == "1" ]]; then
     mkdir -p "$STAGING_DIR/dl"
+    if [[ -z "$REUSE_BASE" ]]; then
     if [[ ! -f "$UBUNTU_TAR" ]]; then
       UBUNTU_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/${UBUNTU_SERIES}/release/ubuntu-base-${UBUNTU_RELEASE}-base-arm64.tar.gz"
       echo "[GrassBag Runtime] Downloading Ubuntu ${UBUNTU_RELEASE} ARM64 base..."
@@ -229,11 +302,13 @@ else
       curl -fsSL --retry 3 --retry-delay 2 "$NODE_URL" -o "${NODE_TAR}.part"
       mv "${NODE_TAR}.part" "$NODE_TAR"
     fi
+    fi
     STAGED_DSH_VER=""
     if [[ -f "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json" ]]; then
       STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
     fi
-    if [[ ! -d "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh" || "$STAGED_DSH_VER" != "$DSH_VERSION" ]]; then
+    if [[ ! -f "$DSH_LINUX_DIR/package-lock.json" || "$STAGED_DSH_VER" != "$DSH_VERSION" ||
+          ( -f "$DSH_PIN" && ! -f "$DSH_LINUX_DIR/.verified-pin-$(sha256_file "$DSH_PIN")" ) ]]; then
       echo "[GrassBag Runtime] Installing ${DSH_SPEC} for linux/arm64 (cached: ${STAGED_DSH_VER:-none})..."
       rm -rf "$DSH_LINUX_DIR"
       mkdir -p "$DSH_LINUX_DIR"
@@ -244,37 +319,57 @@ else
   "private": true,
   "type": "commonjs",
   "dependencies": {
-    "@deepseek-ai/dsh": "${DSH_VERSION}",
-    "node-addon-require-builtin-linux-arm64-gnu": "^${ADDON_BUILTIN_VERSION}"
+    "@deepseek-ai/dsh": "${DSH_VERSION}"
+  },
+  "optionalDependencies": {
+    "node-addon-require-builtin-linux-arm64-gnu": "${ADDON_BUILTIN_VERSION}"
   }
 }
 EOF
       (
         cd "$DSH_LINUX_DIR"
-        npm install --os=linux --cpu=arm64 --omit=dev --ignore-scripts --no-audit --no-fund --force
+        node -e 'if (process.versions.node !== process.argv[1]) throw Error("Use the pinned Node version to resolve ARM64 DSH")' "$NODE_VERSION"
+        args=(--os=linux --cpu=arm64 --libc=glibc --omit=dev --ignore-scripts --no-audit --no-fund --strict-ssl --engine-strict --registry=https://registry.npmjs.org/)
+        if [[ -f "$DSH_PIN" ]]; then
+          cp "$DSH_PIN" package-lock.json
+        else
+          npm install --package-lock-only "${args[@]}"
+        fi
+        node "$ROOT_DIR/runtime/scripts/verify-engine-lock.mjs" package-lock.json "$DSH_VERSION" "$ADDON_BUILTIN_VERSION"
+        npm ci "${args[@]}"
+        if [[ -f "$DSH_PIN" ]]; then
+          touch ".verified-pin-$(sha256_file "$DSH_PIN")"
+        fi
       )
     fi
   fi
 
-  if [[ ! -f "$UBUNTU_TAR" ]]; then
-    echo "ERROR: Missing $UBUNTU_TAR (pass --fetch to download automatically)" >&2
-    exit 1
+  if [[ -f "$DSH_PIN" ]]; then
+    cmp -s "$DSH_PIN" "$DSH_LINUX_DIR/package-lock.json" ||
+      fail "Staged npm dependencies do not match the exact reviewed lock for $DSH_VERSION"
   fi
-  if [[ ! -f "$NODE_TAR" ]]; then
-    echo "ERROR: Missing $NODE_TAR (pass --fetch to download automatically)" >&2
-    exit 1
+  node "$ROOT_DIR/runtime/scripts/verify-engine-lock.mjs"     "$DSH_LINUX_DIR/package-lock.json" "$DSH_VERSION" "$ADDON_BUILTIN_VERSION"
+  if [[ -z "$REUSE_BASE" ]]; then
+    [[ -f "$UBUNTU_TAR" ]] || fail "Missing $UBUNTU_TAR (pass --fetch to download)"
+    [[ -f "$NODE_TAR" ]] || fail "Missing $NODE_TAR (pass --fetch to download)"
   fi
   if [[ ! -d "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh" ]]; then
     echo "ERROR: Missing $DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh (pass --fetch to install automatically)" >&2
     exit 1
   fi
+  [[ -f "$DSH_LINUX_DIR/node_modules/node-addon-require-builtin-linux-arm64-gnu/package.json" ]] ||
+    fail "The verified stage is missing the Linux ARM64 glibc native addon"
   ACTUAL_STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
   if [[ "$ACTUAL_STAGED_DSH_VER" != "$DSH_VERSION" ]]; then
     echo "ERROR: Staged @deepseek-ai/dsh version ($ACTUAL_STAGED_DSH_VER) != expected $DSH_VERSION (pass --fetch to update)" >&2
     exit 1
   fi
 
-  # 3. Build base-arm64.gbag (Ubuntu ARM64 + Node ARM64)
+  # 3. Package a byte-identical previously reviewed base, or build a new base.
+  BASE_TAR="$OUT_DIR/base-arm64.gbag"
+  if [[ -n "$REUSE_BASE" ]]; then
+    cp "$REUSE_BASE" "$BASE_TAR"
+  else
   BASE_STAGE="$WORK_DIR/base-arm64"
   mkdir -p "$BASE_STAGE"
   echo "[GrassBag Runtime] Staging Ubuntu $UBUNTU_RELEASE ARM64..."
@@ -325,9 +420,9 @@ export REQUESTS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 export GIT_SSL_CAINFO="/etc/ssl/certs/ca-certificates.crt"
 EOF
 
-  BASE_TAR="$OUT_DIR/base-arm64.gbag"
   echo "[GrassBag Runtime] Compressing base-arm64.gbag..."
   tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BASE_STAGE" -czf "$BASE_TAR" .
+  fi
   BASE_SHA="$(sha256_file "$BASE_TAR")"
   BASE_BYTES="$(file_bytes "$BASE_TAR")"
   echo "[GrassBag Runtime] base-arm64.gbag: $((BASE_BYTES / 1024 / 1024)) MiB ($BASE_BYTES bytes)"
@@ -337,7 +432,12 @@ EOF
   mkdir -p "$ENGINE_STAGE"
   echo "[GrassBag Runtime] Staging REAL $DSH_SPEC (Linux ARM64)..."
   cp -a "$DSH_LINUX_DIR/package.json" "$ENGINE_STAGE/"
-  cp -a "$DSH_LINUX_DIR/node_modules" "$ENGINE_STAGE/node_modules"
+  # Pruning removes directory entries only and never modifies linked files; avoid
+  # duplicating hundreds of MB on the common same-filesystem build runner.
+  if ! cp -al "$DSH_LINUX_DIR/node_modules" "$ENGINE_STAGE/node_modules" 2>/dev/null; then
+    rm -rf "$ENGINE_STAGE/node_modules"
+    cp -a "$DSH_LINUX_DIR/node_modules" "$ENGINE_STAGE/node_modules"
+  fi
 
   rm -rf \
     "$ENGINE_STAGE/node_modules/@deepseek-ai/libreoffice-kit-wasm" \
@@ -357,14 +457,13 @@ EOF
   find "$ENGINE_STAGE/node_modules/@deepseek-ai" -maxdepth 2 -type d \( -name "src" -o -name "docs" \) -exec rm -rf {} +
 
   # Deduplicate nested `zod` copies (67x `@deepseek-ai/*/node_modules/zod@4.6.6` = 40,256 files / 351 MB!)
-  # when root `node_modules/zod` exists with the same major.minor (4.6.x) and identical exports.
+  # when root `node_modules/zod` has the exact same reviewed version and exports.
   if [[ -f "$ENGINE_STAGE/node_modules/zod/package.json" ]]; then
     node -e '
       const fs = require("node:fs");
       const path = require("node:path");
       const rootDir = path.join(process.argv[1], "node_modules");
       const rootZod = JSON.parse(fs.readFileSync(path.join(rootDir, "zod", "package.json"), "utf8"));
-      const rootMM = String(rootZod.version || "").split(".").slice(0, 2).join(".");
       const rootExports = JSON.stringify(rootZod.exports || {});
       let removed = 0;
       const scopeDir = path.join(rootDir, "@deepseek-ai");
@@ -375,8 +474,7 @@ EOF
           if (!fs.existsSync(pkgPath)) continue;
           try {
             const nested = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-            const nestedMM = String(nested.version || "").split(".").slice(0, 2).join(".");
-            if (nestedMM === rootMM && JSON.stringify(nested.exports || {}) === rootExports) {
+            if (nested.version === rootZod.version && JSON.stringify(nested.exports || {}) === rootExports) {
               fs.rmSync(nestedZodDir, { recursive: true, force: true });
               removed += 1;
             }
@@ -393,12 +491,12 @@ EOF
   cp -a "$BRIDGE_STAGE" "$ENGINE_STAGE/dsh-gbridge"
 
   ENGINE_TAR="$OUT_DIR/engine-init.gbag"
-  if [[ "${SKIP_ENGINE_INIT:-0}" == "1" && -f "$ENGINE_TAR" ]]; then
-    echo "[GrassBag Runtime] Reusing existing engine-init.gbag (SKIP_ENGINE_INIT=1)"
-  else
-    echo "[GrassBag Runtime] Compressing engine-init.gbag..."
-    tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$ENGINE_STAGE" -czf "$ENGINE_TAR" .
+  echo "[GrassBag Runtime] Compressing engine-init.gbag..."
+  ENGINE_TAR_FLAGS=()
+  if tar --version 2>/dev/null | grep -qi gnu; then
+    ENGINE_TAR_FLAGS=(--sort=name --mtime=@0)
   fi
+  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"}     ${ENGINE_TAR_FLAGS[@]+"${ENGINE_TAR_FLAGS[@]}"} -C "$ENGINE_STAGE" -czf "$ENGINE_TAR" .
   ENGINE_SHA="$(sha256_file "$ENGINE_TAR")"
   ENGINE_BYTES="$(file_bytes "$ENGINE_TAR")"
   echo "[GrassBag Runtime] engine-init.gbag: $((ENGINE_BYTES / 1024 / 1024)) MiB ($ENGINE_BYTES bytes)"
@@ -415,6 +513,7 @@ EOF
         nodeVersion: process.argv[6],
         dshVersion: process.argv[7],
         dshSpec: process.argv[8],
+        ...(process.argv[13] ? { engineInstallPolicy: process.argv[13] } : {}),
         mirrorPrefixes: ['https://gh-proxy.com/', 'https://ghfast.top/'],
         artifacts: {
           baseRootfs: {
@@ -431,7 +530,7 @@ EOF
       };
       fs.writeFileSync(process.argv[1], JSON.stringify(lock, null, 2) + '\n', 'utf8');
     " "$LOCK_FILE" "$ARCH" "$RUNTIME_TAG" "$GITHUB_REPO" "$CONTAINER_VERSION" \
-      "$NODE_VERSION" "$DSH_VERSION" "$DSH_SPEC" "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES"
+      "$NODE_VERSION" "$DSH_VERSION" "$DSH_SPEC" "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES" "$ENGINE_INSTALL_POLICY"
     echo "[GrassBag Runtime] Updated $LOCK_FILE"
   fi
 fi
@@ -443,7 +542,7 @@ node -e "
     manifestOut, lockFile, arch, runtimeTag, githubRepo, containerVersion,
     nodeVersion, dshVersion, dshSpec, bridgeVersion, delivery,
     shimsSha, shimsBytes, adbSha, adbBytes, agentCliSha, agentCliBytes,
-    gbridgeSha, gbridgeBytes, baseSha, baseBytes, engineSha, engineBytes,
+    gbridgeSha, gbridgeBytes, baseSha, baseBytes, engineSha, engineBytes, engineInstallPolicy, payloadsOnly,
   ] = process.argv.slice(1);
 
   let mirrorPrefixes = ['https://gh-proxy.com/', 'https://ghfast.top/'];
@@ -472,9 +571,11 @@ node -e "
     nodeVersion,
     dshVersion,
     dshSpec,
+    ...(engineInstallPolicy ? { engineInstallPolicy } : {}),
     bridgeVersion,
     mirrorPrefixes,
     artifacts: {
+      ...(payloadsOnly === '1' ? {} : {
       shims: {
         asset: 'runtime/shims.gbag',
         filename: 'shims.gbag',
@@ -503,6 +604,7 @@ node -e "
         sha256: gbridgeSha,
         bytes: Number(gbridgeBytes),
       },
+      }),
       baseRootfs: {
         asset: 'runtime/base-arm64.gbag',
         filename: 'base-arm64.gbag',
@@ -527,7 +629,7 @@ node -e "
   "$CONTAINER_VERSION" "$NODE_VERSION" "$DSH_VERSION" "$DSH_SPEC" "$BRIDGE_VERSION" \
   "$DELIVERY_MODE" "$SHIMS_SHA" "$SHIMS_BYTES" "$ADB_SHA" "$ADB_BYTES" \
   "$AGENT_CLI_SHA" "$AGENT_CLI_BYTES" "$GBRIDGE_SHA" "$GBRIDGE_BYTES" \
-  "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES"
+  "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES" "$ENGINE_INSTALL_POLICY" "$PAYLOADS_ONLY"
 
 echo "[GrassBag Runtime] Manifest written to $OUT_DIR/runtime-manifest.json"
 ls -lh "$OUT_DIR"

@@ -33,8 +33,6 @@ env:
   FLUTTER_WORKDIR: app
   VERSION_STATE_BRANCH: release-version
   UBUNTU_RELEASE: '24.04.5'
-  NODE_VERSION: '24.22.3'
-  DSH_VERSION: '0.2.2-rc.5'
 
 jobs:
   prepare_release:

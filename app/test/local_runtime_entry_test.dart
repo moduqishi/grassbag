@@ -14,6 +14,7 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
+import 'package:grassbag/ui/settings/permissions_center_page.dart';
 import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -42,6 +43,8 @@ class _RefuseDraft extends InMemorySharedPreferencesStore {
 
 class _Local {
   final calls = <String>[];
+  final mirrorUrls = <String>[];
+  bool rejectMirror = false;
   late var bootstrap = Completer<Object?>();
   late final engine = Completer<Object?>();
   Map<String, Object> status = _status;
@@ -49,6 +52,13 @@ class _Local {
   int checks = 0;
 
   Future<Object?> handle(MethodCall call) async {
+    if (call.method == 'runtime.setRuntimeMirror') {
+      final url = call.arguments['url'] as String;
+      if (rejectMirror) return {'ok': false, 'error': '下载源设置不可写'};
+      mirrorUrls.add(url);
+      status = {...status, 'customRuntimeMirrorUrl': url};
+      return {'ok': true, 'customRuntimeMirrorUrl': url};
+    }
     if (call.method == 'runtime.status') {
       checks++;
       if (slowStatus != null) return slowStatus!.future;
@@ -163,6 +173,358 @@ void main() {
     GrassBagStorage.instance.resetCacheForTest();
     SharedPreferencesStorePlatform.instance = store;
   });
+
+  const cachedFiles = {
+    'runtimeTotalBytes': 220 * 1024 * 1024,
+    'runtimeDownloadBytes': 0,
+    'hasPartialDownload': true,
+  };
+
+  test('runtime estimates distinguish complete bytes, unknown metadata and partial downloads', () {
+    final cached = NativeRuntimeStatus.fromMap(cachedFiles);
+    expect(cached.cachedRuntimePendingVerification, isTrue);
+    expect(cached.requiresOnlineDownload, isFalse);
+    expect(cached.runtimeDownloadSummary, '已缓存，待校验');
+    expect(cached.copyWith().cachedRuntimePendingVerification, isTrue);
+    final legacy = NativeRuntimeStatus.fromMap({...cachedFiles}..remove('runtimeDownloadBytes'));
+    expect(legacy, isNot(cached));
+    expect(legacy.copyWith().cachedRuntimePendingVerification, isFalse);
+    expect(legacy.runtimeDownloadSummary, '下载量待确认');
+    expect(const NativeRuntimeStatus().runtimeDownloadSummary, '下载量待确认');
+    expect(const NativeRuntimeStatus(runtimeTotalBytes: 2097152).runtimeDownloadSummary, '约 2.0 MB');
+    final partial = NativeRuntimeStatus.fromMap({...cachedFiles, 'runtimeDownloadBytes': 3145728});
+    expect(partial.runtimeDownloadSummary, '还需约 3.0 MB');
+    expect(partial.cachedRuntimePendingVerification, isFalse);
+    expect(cached.copyWith(initialized: true).cachedRuntimePendingVerification, isFalse);
+  });
+
+  testWidgets('Android cached archives still require verification and never claim a full redownload', (t) async {
+    local.status = {...cachedFiles, 'isMeteredNetwork': false};
+    final ctrl = await _app(t, local);
+    expect(ctrl.state.hostStatusBadge(ctrl.state.localHost), '待校验');
+    expect(ctrl.state.hostStatusLabel(ctrl.state.localHost), '已缓存，待校验');
+    expect(find.textContaining('220 MB'), findsNothing);
+    expect(find.textContaining('已缓存，待校验'), findsOneWidget);
+    expect(_primary('校验部署').hitTestable(), findsOneWidget);
+    expect(local.calls, isEmpty);
+    await t.tap(_primary('校验部署'));
+    await _pump(t);
+    expect(local.calls, ['runtime.bootstrap']);
+    local.bootstrap.complete({'ok': false, 'error': '校验不通过'});
+    await _pump(t);
+    await _close(t);
+  });
+
+  testWidgets('cache eviction refreshes the action rather than starting a metered download', (t) async {
+    local.status = {...cachedFiles, 'isMeteredNetwork': false};
+    await _app(t, local, size: const Size(360, 740), scale: 1.5);
+    local.status = {..._status, 'hasPartialDownload': true, 'runtimeDownloadBytes': 91 * 1024 * 1024};
+    await t.tap(_primary('校验部署'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    expect(find.textContaining('还需约 91 MB'), findsOneWidget);
+    await t.tap(_primary('继续下载'));
+    await _pump(t);
+    expect(find.textContaining('还需下载约 91 MB'), findsOneWidget);
+    await t.tap(find.text('暂不下载'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  for (final cached in [false, true]) {
+    testWidgets('metered network warns before a possible download (cached: $cached)', (t) async {
+      local.status = {if (cached) ...cachedFiles, 'isMeteredNetwork': true};
+      await _app(t, local);
+      await t.tap(_primary(cached ? '校验部署' : _download));
+      await _pump(t);
+      expect(find.text('当前网络按流量计费'), findsOneWidget);
+      expect(find.textContaining(cached ? '校验失败时会重新下载' : '下载量暂无法确认'), findsOneWidget);
+      expect(find.textContaining('下载可能产生流量费用'), findsOneWidget);
+      expect(find.textContaining('188 MB'), findsNothing);
+      expect(find.textContaining('220 MB'), findsNothing);
+      expect(local.calls, isEmpty);
+      await t.tap(find.text(cached ? '暂不部署' : '暂不下载'));
+      await _pump(t);
+      expect(local.calls, isEmpty);
+      await _close(t);
+    });
+  }
+
+  test('Repair can fetch a replacement without changing the installed state', () {
+    const installed = {
+      'initialized': true,
+      'slotExtracted': true,
+      'containerExtracted': true,
+      'runtimeDownloadBytes': 0,
+      'isMeteredNetwork': true,
+    };
+    final healthy = NativeRuntimeStatus.fromMap({...installed, 'runtimeTotalBytes': 0});
+    expect(healthy.bootstrapMayDownload, isFalse);
+    final repair = NativeRuntimeStatus.fromMap({
+      ...installed, 'runtimeTotalBytes': 75760669, 'hasPartialDownload': true,
+    });
+    expect(repair.initialized, isTrue);
+    expect(repair.bootstrapMayDownload, isTrue);
+    expect(repair.hasCompleteBootstrapCache, isTrue);
+    expect(repair.cachedRuntimePendingVerification, isFalse);
+  });
+
+  for (final change in ['meter', 'amount', 'mirror', 'unavailable']) {
+    testWidgets('A late status cannot authorize deployment after a newer $change refresh', (t) async {
+      const mb = 1024 * 1024;
+      final old = <String, Object>{
+        ..._status, 'runtimeTotalBytes': 230477749, 'runtimeDownloadBytes': mb,
+        'hasPartialDownload': true, 'isMeteredNetwork': change != 'meter',
+      };
+      local.status = old;
+      final c = await _app(t, local);
+      if (change != 'meter') {
+        await t.tap(_primary('继续下载'));
+        await _pump(t);
+        expect(find.textContaining('还需下载约 1.0 MB'), findsOneWidget);
+      }
+      final before = local.checks;
+      final pending = local.slowStatus = Completer<Object?>();
+      await t.tap(find.text('继续下载').hitTestable());
+      await t.pump();
+      expect(local.checks, before + 1);
+      local.slowStatus = change == 'unavailable' ? (Completer<Object?>()..complete(null)) : null;
+      local.status = {
+        ...old,
+        if (change == 'meter') 'isMeteredNetwork': true,
+        if (change == 'amount') 'runtimeDownloadBytes': 91 * mb,
+        if (change == 'mirror') 'customRuntimeMirrorUrl': 'https://example.invalid/other',
+      };
+      await c.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+      await _pump(t);
+      expect(local.checks, greaterThan(before + 1));
+      local.slowStatus = null;
+      pending.complete(old);
+      await _pump(t);
+      expect(local.calls, isEmpty);
+      expect(_primary('继续下载').hitTestable(), findsOneWidget);
+      await _close(t);
+    });
+  }
+
+  testWidgets('A malformed status cannot act like a free download', (t) async {
+    await _app(t, local);
+    for (final invalid in <Map<String, Object>>[
+      {}, {'ok': false}, {'runtimeDownloadBytes': 1}, {..._status, 'runtimeDownloadBytes': 'unknown'},
+    ]) {
+      local.status = invalid;
+      await t.tap(_primary(_download));
+      await _pump(t);
+      expect(local.calls, isEmpty);
+      expect(find.text('当前网络按流量计费'), findsNothing);
+    }
+    await _close(t);
+  });
+
+  testWidgets('Changing from 1 MB to a full download invalidates consent and refreshes the card', (t) async {
+    const whole = 230477749;
+    local.status = {..._status, 'runtimeTotalBytes': whole, 'runtimeDownloadBytes': 1048576, 'hasPartialDownload': true};
+    await _app(t, local);
+    await t.tap(_primary('继续下载'));
+    await _pump(t);
+    expect(find.textContaining('还需下载约 1.0 MB'), findsOneWidget);
+    final checks = local.checks;
+    local.status = {..._status, 'runtimeTotalBytes': whole, 'runtimeDownloadBytes': whole};
+    await t.tap(find.text('继续下载').hitTestable());
+    await _pump(t);
+    expect(local.checks, greaterThan(checks));
+    expect(local.calls, isEmpty);
+    expect(_primary(_download).hitTestable(), findsOneWidget);
+    await t.tap(_primary(_download));
+    await _pump(t);
+    expect(find.textContaining('预计下载约 220 MB'), findsOneWidget);
+    await t.tap(find.text('暂不下载'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  for (final afterConsent in [false, true]) {
+    testWidgets('Failed status read never inherits a cached exemption (after consent: $afterConsent)', (t) async {
+      local.status = {...cachedFiles, 'isMeteredNetwork': afterConsent};
+      await _app(t, local);
+      if (afterConsent) {
+        await t.tap(_primary('校验部署'));
+        await _pump(t);
+        expect(find.text('当前网络按流量计费'), findsOneWidget);
+      }
+      local.slowStatus = Completer<Object?>()..complete(null);
+      await t.tap(afterConsent ? find.text('校验并部署') : _primary('校验部署'));
+      await _pump(t);
+      expect(local.calls, isEmpty);
+      expect(find.text('无法确认本机部署状态，请重试'), findsOneWidget);
+      local.slowStatus = null;
+      local.status = {...cachedFiles, 'isMeteredNetwork': true};
+      await t.tap(_primary('校验部署'));
+      await _pump(t);
+      expect(find.text('当前网络按流量计费'), findsOneWidget);
+      await t.tap(find.text('校验并部署'));
+      await _pump(t);
+      expect(local.calls, ['runtime.bootstrap']);
+      local.bootstrap.complete({'cancelled': true});
+      await _pump(t);
+      await _close(t);
+    });
+  }
+
+  testWidgets('Bundled packages do not need download consent on a metered network', (t) async {
+    local.status = {..._status, 'hasBundledRuntimePayloads': true, 'runtimeDownloadBytes': 0};
+    await _app(t, local);
+    await t.tap(_primary('一键部署'));
+    await _pump(t);
+    expect(find.text('当前网络按流量计费'), findsNothing);
+    expect(local.calls, ['runtime.bootstrap']);
+    local.bootstrap.complete({'cancelled': true});
+    await _pump(t);
+    await _close(t);
+  });
+
+  Future<Finder> pairingSetup(WidgetTester t) async {
+    await _app(t, local, size: const Size(390, 844));
+    showWirelessAdbPairingSheet(t.element(_primary(_download)), GrassBagGlassTier.solid);
+    await _pump(t);
+    final button = find.text('初始化本机容器（含预装 ADB）');
+    await t.ensureVisible(button);
+    await _pump(t);
+    expect(button.hitTestable(), findsOneWidget);
+    return button;
+  }
+
+  testWidgets('ADB setup stays open on decline and Back; one explicit approval starts once', (t) async {
+    final button = await pairingSetup(t);
+    for (final action in ['cancel', 'back', 'approve']) {
+      final before = local.checks;
+      final pending = local.slowStatus = Completer<Object?>();
+      await t.tap(button);
+      await t.pump();
+      expect(button.hitTestable(), findsOneWidget);
+      await t.tap(button);
+      await t.pump();
+      expect(local.checks - before, 1);
+      local.slowStatus = null;
+      pending.complete(local.status);
+      await _pump(t);
+      expect(find.text('当前网络按流量计费'), findsOneWidget);
+      expect(local.calls, isEmpty);
+      if (action == 'back') {
+        await t.binding.handlePopRoute();
+      } else {
+        await t.tap(find.text(action == 'approve' ? '下载并部署' : '暂不下载'));
+      }
+      await _pump(t);
+      if (action != 'approve') {
+        expect(button.hitTestable(), findsOneWidget);
+        expect(local.calls, isEmpty);
+      }
+    }
+    expect(button, findsNothing);
+    expect(local.calls, ['runtime.bootstrap']);
+    local.bootstrap.complete({'cancelled': true});
+    await _pump(t);
+    await _close(t);
+  });
+
+  testWidgets('Closing ADB setup drops a delayed unmetered result', (t) async {
+    final button = await pairingSetup(t);
+    final pending = local.slowStatus = Completer<Object?>();
+    await t.tap(button);
+    await t.pump();
+    await t.binding.handlePopRoute();
+    await _pump(t);
+    expect(button, findsNothing);
+    local.slowStatus = null;
+    pending.complete({..._status, 'isMeteredNetwork': false});
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('a rejected download route preserves the custom source and supports explicit retry', (t) async {
+    const original = 'https://example.invalid/offline-assets';
+    local.status = {'customRuntimeMirrorUrl': original, 'runtimeReleaseTag': 'runtime-arm64-r3'};
+    final ctrl = await _app(t, local);
+    final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(t);
+    final source = find.text('运行环境下载源');
+    await t.ensureVisible(source);
+    await _pump(t);
+    await t.tap(source);
+    await _pump(t);
+    expect(find.text(original), findsOneWidget);
+    local.rejectMirror = true;
+    await t.tap(find.text('线路一'));
+    await _pump(t);
+    expect(find.text('下载源设置不可写'), findsOneWidget);
+    expect(find.text(original), findsOneWidget);
+    expect(ctrl.state.nativeRuntimeStatus.customRuntimeMirrorUrl, original);
+    expect(local.mirrorUrls, isEmpty);
+    local.rejectMirror = false;
+    await t.tap(find.text('线路二'));
+    await _pump(t);
+    expect(local.mirrorUrls, ['https://ghfast.top']);
+    expect(ctrl.state.nativeRuntimeStatus.customRuntimeMirrorUrl, 'https://ghfast.top');
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  for (final tag in ['  ', 'runtime-arm64-r3']) {
+    testWidgets('runtime mirror never invents a tag or persists an old direct URL ($tag)', (t) async {
+      local.status = {'runtimeReleaseTag': tag};
+      await _app(t, local);
+      final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+      unawaited(navigator.push(MaterialPageRoute<void>(
+        builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+      )));
+      await _pump(t);
+      expect(find.textContaining('188 MB'), findsNothing);
+      final source = find.text('运行环境下载源');
+      await t.ensureVisible(source);
+      await _pump(t);
+      await t.tap(source);
+      await _pump(t);
+      expect(find.textContaining('runtime-arm64-r2'), findsNothing);
+      expect(find.textContaining('签名'), findsNothing);
+      expect(find.textContaining('安装前校验 SHA-256'), findsOneWidget);
+      final direct = find.text('GitHub 官方直连');
+      if (tag.trim().isEmpty) {
+        expect(find.textContaining('版本待确认'), findsOneWidget);
+        expect(direct, findsOneWidget);
+        expect(find.text('线路一'), findsOneWidget);
+        expect(find.text('线路二'), findsOneWidget);
+        await t.ensureVisible(direct);
+        await _pump(t);
+        await t.tap(direct);
+        await _pump(t);
+        expect(local.mirrorUrls, isEmpty);
+        expect(find.text('未读到版本，点按重试'), findsOneWidget);
+        local.status = {'runtimeReleaseTag': 'runtime-arm64-r4'};
+        await t.tap(direct);
+        await _pump(t);
+        expect(find.text('runtime-arm64-r4'), findsOneWidget);
+        expect(local.mirrorUrls, isEmpty);
+        await t.tap(direct);
+        await _pump(t);
+        expect(local.mirrorUrls, ['https://github.com/moduqishi/grassbag/releases/download/runtime-arm64-r4']);
+      } else {
+        await t.ensureVisible(direct);
+        await _pump(t);
+        await t.tap(direct);
+        await _pump(t);
+        expect(local.mirrorUrls, ['https://github.com/moduqishi/grassbag/releases/download/$tag']);
+      }
+      expect(local.calls, isEmpty);
+      await _close(t);
+    });
+  }
 
   testWidgets('Android settings search reaches the local runtime without activating it', (t) async {
     final ctrl = await _app(t, local, size: const Size(360, 740), scale: 1.5, dark: true);
@@ -416,7 +778,7 @@ void main() {
       if (narrow) {
         await tester.tapAt(Offset(open.center.dx, open.bottom - 3));
         await _pump(tester);
-        expect(find.text('正在使用移动数据网络'), findsOneWidget);
+        expect(find.text('当前网络按流量计费'), findsOneWidget);
         final cancel = find.text('暂不下载');
         expect(cancel.hitTestable(), findsOneWidget);
         await tester.tap(cancel);
@@ -435,7 +797,7 @@ void main() {
     final button = _primary(_download);
     await tester.tap(button);
     await _pump(tester);
-    expect(find.text('正在使用移动数据网络'), findsOneWidget);
+    expect(find.text('当前网络按流量计费'), findsOneWidget);
     expect(local.calls, isEmpty);
     await tester.tap(find.text('暂不下载'));
     await _pump(tester);
@@ -532,7 +894,7 @@ void main() {
       local.bootstrap = Completer<Object?>();
       await t.tap(_primary('继续下载'));
       await _pump(t);
-      expect(find.textContaining('预计消耗 剩余 91 MB'), findsOneWidget);
+      expect(find.textContaining('还需下载约 91 MB'), findsOneWidget);
       await t.tap(find.text('继续下载').hitTestable());
       await _pump(t);
     }
@@ -734,7 +1096,7 @@ void main() {
     final ctrl = await _app(tester, local);
     await tester.tap(_primary(_download));
     await _pump(tester);
-    expect(find.text('正在使用移动数据网络'), findsOneWidget);
+    expect(find.text('当前网络按流量计费'), findsOneWidget);
     ctrl.startTemporaryChat(announce: false);
     await _pump(tester);
     await tester.tap(find.text('下载并部署'));
@@ -787,7 +1149,7 @@ void main() {
     expect(local.calls, isEmpty);
     await t.tap(action);
     await _pump(t);
-    expect(find.text('正在使用移动数据网络'), findsOneWidget);
+    expect(find.text('当前网络按流量计费'), findsOneWidget);
     expect(local.calls, isEmpty);
     await t.tap(find.text('暂不下载'));
     await _pump(t);

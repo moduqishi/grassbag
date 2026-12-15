@@ -50,7 +50,7 @@ class NativeRuntimeStatus {
     this.runtimeDelivery = 'remote',
     this.runtimeReleaseTag = '',
     this.runtimeTotalBytes = 0,
-    this.runtimeDownloadBytes = 0,
+    int? runtimeDownloadBytes,
     this.hasPartialDownload = false,
     this.isMeteredNetwork = false,
     this.customRuntimeMirrorUrl = '',
@@ -71,7 +71,7 @@ class NativeRuntimeStatus {
     this.toolkitInventoryComplete = false,
     this.deviceAbi = 'arm64-v8a',
     this.sdkInt = 35,
-  });
+  }) : _reportedDownloadBytes = runtimeDownloadBytes;
 
   factory NativeRuntimeStatus.fromMap(Map<Object?, Object?> m) {
     final rawToolkits = m['installedToolkits'];
@@ -118,7 +118,7 @@ class NativeRuntimeStatus {
           (m['hasBundledRuntimePayloads'] == true ? 'bundled' : 'remote'),
       runtimeReleaseTag: m['runtimeReleaseTag']?.toString() ?? '',
       runtimeTotalBytes: (m['runtimeTotalBytes'] as num?)?.toInt() ?? 0,
-      runtimeDownloadBytes: (m['runtimeDownloadBytes'] as num?)?.toInt() ?? 0,
+      runtimeDownloadBytes: (m['runtimeDownloadBytes'] as num?)?.toInt(),
       hasPartialDownload: m['hasPartialDownload'] == true,
       isMeteredNetwork: m['isMeteredNetwork'] == true,
       customRuntimeMirrorUrl: m['customRuntimeMirrorUrl']?.toString() ?? '',
@@ -188,7 +188,10 @@ class NativeRuntimeStatus {
   final String runtimeDelivery;
   final String runtimeReleaseTag;
   final int runtimeTotalBytes;
-  final int runtimeDownloadBytes;
+  // Older hosts can omit the estimate. An explicit zero is meaningful:
+  // Android found all bytes in its cache but has not verified the hashes yet.
+  final int? _reportedDownloadBytes;
+  int get runtimeDownloadBytes => _reportedDownloadBytes ?? 0;
   final bool hasPartialDownload;
   final bool isMeteredNetwork;
   final String customRuntimeMirrorUrl;
@@ -217,16 +220,55 @@ class NativeRuntimeStatus {
   /// True when the thin APK requires downloading container/DSH bundles online.
   bool get requiresOnlineDownload => !hasBundledRuntimePayloads && runtimeDownloadBytes > 0;
 
-  /// Human-readable pending download size (e.g. `188 MB`), falling back to total or `188 MB`.
+  // Repair of an installed slot can also fetch a replacement rootfs. This
+  // describes a bootstrap request, not the health of the running installation.
+  bool get bootstrapMayDownload =>
+      !hasBundledRuntimePayloads &&
+      (!initialized || runtimeTotalBytes > 0 || runtimeDownloadBytes > 0 || hasPartialDownload);
+
+  bool get cachedRuntimePendingVerification => !initialized && hasCompleteBootstrapCache;
+
+  bool get hasCompleteBootstrapCache =>
+      !hasBundledRuntimePayloads &&
+      hasPartialDownload &&
+      runtimeTotalBytes > 0 &&
+      _reportedDownloadBytes == 0;
+
+  /// Consent covers the download shown, not a later cache miss, route or release.
+  /// Ignore unrelated changes like log, service or toolkit status updates.
+  bool sameBootstrapRequest(NativeRuntimeStatus other) =>
+      initialized == other.initialized &&
+      bootstrapActive == other.bootstrapActive &&
+      hasBundledRuntimePayloads == other.hasBundledRuntimePayloads &&
+      runtimeReleaseTag == other.runtimeReleaseTag &&
+      dshBootstrapVersion == other.dshBootstrapVersion &&
+      customRuntimeMirrorUrl == other.customRuntimeMirrorUrl &&
+      runtimeTotalBytes == other.runtimeTotalBytes &&
+      _reportedDownloadBytes == other._reportedDownloadBytes &&
+      hasPartialDownload == other.hasPartialDownload &&
+      isMeteredNetwork == other.isMeteredNetwork;
+
+  /// Remaining bytes, never the full archive size on a partial transfer.
+  /// A legacy host reporting only its total can still estimate a fresh install.
   String get formattedDownloadSize {
-    final bytes = runtimeDownloadBytes > 0
-        ? runtimeDownloadBytes
-        : (runtimeTotalBytes > 0 ? runtimeTotalBytes : 197125416);
+    if (cachedRuntimePendingVerification) return '0 MB';
+    final bytes = _reportedDownloadBytes ?? (hasPartialDownload ? 0 : runtimeTotalBytes);
+    if (bytes <= 0) return '';
     final mb = bytes / (1024.0 * 1024.0);
     if (mb < 1.0) return '< 1 MB';
     if (mb < 10.0) return '${mb.toStringAsFixed(1)} MB';
     return '${mb.round()} MB';
   }
+
+  String get runtimeDownloadSummary {
+    if (cachedRuntimePendingVerification) return '已缓存，待校验';
+    final size = formattedDownloadSize;
+    if (size.isEmpty) return '下载量待确认';
+    return hasPartialDownload ? '还需约 $size' : '约 $size';
+  }
+
+  String get runtimeDownloadBadge =>
+      cachedRuntimePendingVerification ? '待校验' : (hasPartialDownload ? '待续传' : '待下载');
 
   /// Short display label for the configured download mirror setting.
   String get runtimeMirrorDisplayLabel {
@@ -283,7 +325,7 @@ class NativeRuntimeStatus {
       runtimeDelivery: runtimeDelivery,
       runtimeReleaseTag: runtimeReleaseTag,
       runtimeTotalBytes: runtimeTotalBytes,
-      runtimeDownloadBytes: runtimeDownloadBytes,
+      runtimeDownloadBytes: _reportedDownloadBytes,
       hasPartialDownload: hasPartialDownload,
       isMeteredNetwork: isMeteredNetwork,
       customRuntimeMirrorUrl: customRuntimeMirrorUrl ?? this.customRuntimeMirrorUrl,
@@ -337,7 +379,7 @@ class NativeRuntimeStatus {
         other.runtimeDelivery == runtimeDelivery &&
         other.runtimeReleaseTag == runtimeReleaseTag &&
         other.runtimeTotalBytes == runtimeTotalBytes &&
-        other.runtimeDownloadBytes == runtimeDownloadBytes &&
+        other._reportedDownloadBytes == _reportedDownloadBytes &&
         other.hasPartialDownload == hasPartialDownload &&
         other.isMeteredNetwork == isMeteredNetwork &&
         other.customRuntimeMirrorUrl == customRuntimeMirrorUrl &&
@@ -388,7 +430,7 @@ class NativeRuntimeStatus {
         runtimeDelivery,
         runtimeReleaseTag,
         runtimeTotalBytes,
-        runtimeDownloadBytes,
+        _reportedDownloadBytes,
         hasPartialDownload,
         isMeteredNetwork,
         customRuntimeMirrorUrl,
@@ -1004,9 +1046,20 @@ class GrassBagNativeBridge {
   }
 
   // Runtime & A/B Slots
-  Future<NativeRuntimeStatus?> getRuntimeStatus() async {
+  Future<NativeRuntimeStatus?> getRuntimeStatus({bool forBootstrap = false}) async {
     final res = await _safeInvoke<Map<Object?, Object?>>('runtime.status');
-    return res == null ? null : NativeRuntimeStatus.fromMap(res);
+    if (res == null) return null;
+    if (!forBootstrap) return NativeRuntimeStatus.fromMap(res);
+    // An error envelope is not an unmetered status. Older runtimes may omit
+    // the size; if a download is possible we still need an actual network flag.
+    if (res.isEmpty || res['ok'] == false || res['error'] != null) return null;
+    for (final key in ['runtimeTotalBytes', 'runtimeDownloadBytes']) {
+      final bytes = res[key];
+      if (bytes != null && (bytes is! int || bytes < 0)) return null;
+    }
+    final status = NativeRuntimeStatus.fromMap(res);
+    if (status.bootstrapMayDownload && res['isMeteredNetwork'] is! bool) return null;
+    return status;
   }
 
   Future<Map<String, dynamic>> bootstrapRuntime() => _safeInvokeMap('runtime.bootstrap');

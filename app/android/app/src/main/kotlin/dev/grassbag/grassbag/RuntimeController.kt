@@ -7,7 +7,6 @@ import android.net.LinkProperties
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
@@ -2189,12 +2188,8 @@ class RuntimeController private constructor(
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@runCatching false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val net = cm.activeNetwork ?: return@runCatching false
-                val caps = cm.getNetworkCapabilities(net) ?: return@runCatching cm.isActiveNetworkMetered
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return@runCatching true
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return@runCatching false
-            }
+            // A hotspot can be metered and a cellular plan can be unmetered.
+            // Respect Android's current policy, not the transport type.
             cm.isActiveNetworkMetered
         }.getOrDefault(false)
     }
@@ -2921,7 +2916,9 @@ class RuntimeController private constructor(
             "runtimeTotalBytes" to dlEstimate.totalBytes,
             "runtimeDownloadBytes" to dlEstimate.remainingBytes,
             "hasPartialDownload" to dlEstimate.hasPartial,
-            "isMeteredNetwork" to (dlEstimate.remainingBytes > 0L && isMeteredNetwork()),
+            // Zero remaining also describes unverified cache and unknown sizes.
+            // Report the network independently; deciding to prompt belongs to the caller.
+            "isMeteredNetwork" to isMeteredNetwork(),
             "customRuntimeMirrorUrl" to m.optString("customRuntimeMirrorUrl", ""),
             "bootstrapActive" to bootstrapRunning.get(),
             "homePath" to homeDir.absolutePath,

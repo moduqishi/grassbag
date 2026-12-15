@@ -17,6 +17,7 @@ enum AndroidRuntimeStep {
   switchingCore,
   download('下载部署'),
   resume('继续下载'),
+  verifyCache('校验部署'),
   unpack('一键部署'),
   starting,
   start('启动'),
@@ -46,6 +47,7 @@ enum AndroidRuntimeStep {
     if (!s.nativeStatusHydrated) return checking;
     if (!rt.initialized) {
       if (rt.hasBundledRuntimePayloads) return unpack;
+      if (rt.cachedRuntimePendingVerification) return verifyCache;
       return rt.hasPartialDownload ? resume : download;
     }
     final phase = s.connectionPhase;
@@ -128,6 +130,7 @@ class _AndroidRuntimeActionState extends ConsumerState<AndroidRuntimeAction> {
         return ctrl.probeAndRefreshHost(now.activeHostId);
       case AndroidRuntimeStep.download:
       case AndroidRuntimeStep.resume:
+      case AndroidRuntimeStep.verifyCache:
       case AndroidRuntimeStep.unpack:
         // Pause must stay available while the deployment future is pending.
         if (_checking) return;
@@ -156,7 +159,8 @@ class _AndroidRuntimeActionState extends ConsumerState<AndroidRuntimeAction> {
       // In particular, a button for a bundled payload must not start a download.
       refreshNeeded = fresh.initialized ||
           fresh.bootstrapActive ||
-          fresh.hasBundledRuntimePayloads != (step == AndroidRuntimeStep.unpack);
+          fresh.hasBundledRuntimePayloads != (step == AndroidRuntimeStep.unpack) ||
+          fresh.cachedRuntimePendingVerification != (step == AndroidRuntimeStep.verifyCache);
       return !refreshNeeded;
     }
 

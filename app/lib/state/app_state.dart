@@ -2109,9 +2109,8 @@ class GrassBagAppState {
       }
       if (!rt.initialized) {
         if (!rt.hasBundledRuntimePayloads) {
-          return rt.hasPartialDownload
-              ? '待继续下载 · 剩余 ${rt.formattedDownloadSize}'
-              : '未下载环境 · 约 ${rt.formattedDownloadSize}';
+          if (rt.cachedRuntimePendingVerification) return rt.runtimeDownloadSummary;
+          return '${rt.hasPartialDownload ? '待续传' : '未下载环境'} · ${rt.runtimeDownloadSummary}';
         }
         return '容器未初始化 · 待部署';
       }
@@ -2163,9 +2162,7 @@ class GrassBagAppState {
         return runtimeProgressCanCancel ? '下载中 $runtimeProgressPct%' : '部署中 $runtimeProgressPct%';
       }
       if (!rt.initialized) {
-        return !rt.hasBundledRuntimePayloads
-            ? (rt.hasPartialDownload ? '待续传' : '待下载')
-            : '未初始化';
+        return !rt.hasBundledRuntimePayloads ? rt.runtimeDownloadBadge : '未初始化';
       }
       if (rt.engineState == 'starting') return '启动中';
       if (rt.engineState == 'error') return '启动异常';
@@ -7797,6 +7794,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _pendingStreamReduced = false;
     _pendingStreamTelemetryChanged = false;
     _lastLiveTpsEmitAt = null;
+  }
+
+  /// A newer refresh or engine event supersedes an in-flight approval read,
+  /// even when both requests still look like a "resume" operation.
+  Future<NativeRuntimeStatus?> readBootstrapStatus() async {
+    final seq = _nativeStatusSeq;
+    final before = state.nativeRuntimeStatus;
+    final fresh = await GrassBagNativeBridge.instance.getRuntimeStatus(forBootstrap: true);
+    if (!mounted || fresh == null || seq != _nativeStatusSeq) return null;
+    // A refresh already running at tap time can commit without changing seq.
+    final latest = state.nativeRuntimeStatus;
+    if (!before.sameBootstrapRequest(latest) && !fresh.sameBootstrapRequest(latest)) return null;
+    return fresh;
   }
 
   Future<void> refreshNativeStatus({

@@ -2413,12 +2413,12 @@ class _SettingsDetailBody extends ConsumerWidget {
                                             ? '正在下载 ${state.runtimeProgressPct}%…'
                                             : '正在部署 ${state.runtimeProgressPct}%…')
                                         : (!rt.hasBundledRuntimePayloads
-                                            ? (rt.hasPartialDownload
-                                                ? '继续下载'
-                                                : '下载并部署')
+                                            ? (rt.cachedRuntimePendingVerification
+                                                ? '校验部署'
+                                                : rt.hasPartialDownload ? '继续下载' : '下载并部署')
                                             : '部署并启动'))
                                     : (rt.engineState == 'starting' ? '正在启动…' : '启动引擎'),
-                                icon: !rt.initialized && !rt.hasBundledRuntimePayloads
+                                icon: !rt.initialized && !rt.hasBundledRuntimePayloads && !rt.cachedRuntimePendingVerification
                                     ? CupertinoIcons.cloud_download_fill
                                     : CupertinoIcons.bolt_fill,
                                 height: 38,
@@ -3857,7 +3857,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               _ => rt.initialized
                   ? '本机容器已就绪（点击启动）'
                   : (!rt.hasBundledRuntimePayloads
-                      ? (rt.hasPartialDownload ? '本机运行环境待续传' : '本机运行环境尚未下载')
+                      ? (rt.cachedRuntimePendingVerification
+                          ? '本机运行环境待校验'
+                          : rt.hasPartialDownload ? '本机运行环境待续传' : '本机运行环境尚未下载')
                       : '本机引擎未初始化'),
             }
           : (isMacLocal
@@ -3874,9 +3876,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final setupInfo = rt.hasBundledRuntimePayloads
           ? '已内置安装包'
           : [
-              if (rt.runtimeDownloadBytes > 0 || rt.runtimeTotalBytes > 0)
-                '${rt.hasPartialDownload ? '还需约' : '约'} ${rt.formattedDownloadSize}',
-              if (rt.isMeteredNetwork) '移动数据网络',
+              rt.cachedRuntimePendingVerification ? '已缓存，校验失败可能重新下载' : rt.runtimeDownloadSummary,
+              if (rt.isMeteredNetwork) '按流量计费',
             ].join(' · ');
       final engineSub = host.lastError != null && host.lastError!.isNotEmpty
           ? host.lastError!
@@ -4016,7 +4017,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             ? (isDeployingNow
                                 ? '${appState.runtimeProgressPct}%'
                                 : (!rt.hasBundledRuntimePayloads
-                                    ? (rt.hasPartialDownload ? '继续下载' : '下载部署')
+                                    ? (rt.cachedRuntimePendingVerification
+                                        ? '校验部署'
+                                        : rt.hasPartialDownload ? '继续下载' : '下载部署')
                                     : '一键部署'))
                             : (rt.engineRunning
                                 ? '重启'
@@ -4643,17 +4646,19 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     rt.initialized
                         ? '校验 / 修复本机容器'
                         : (!rt.hasBundledRuntimePayloads
-                            ? (rt.hasPartialDownload ? '继续下载并部署本机容器' : '下载并部署本机容器')
+                            ? (rt.cachedRuntimePendingVerification
+                                ? '校验并部署本机容器'
+                                : rt.hasPartialDownload ? '继续下载并部署本机容器' : '下载并部署本机容器')
                             : '一键初始化本机容器'),
                   ),
                   subtitle: Text(
-                    '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? '按需在线下载 Ubuntu 24.04.5 + Node 24 + DSH（约 ${rt.formattedDownloadSize}）' : '离线解压 Ubuntu 24.04.5 + Node 24 + DSH')}',
+                    '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? 'Ubuntu 24.04.5 + Node 24 + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 Ubuntu 24.04.5 + Node 24 + DSH')}',
                   ),
                   trailing: _SmallPill(
                     label: rt.initialized
                         ? '已就绪'
                         : (!rt.hasBundledRuntimePayloads
-                            ? (rt.hasPartialDownload ? '待续传' : '待下载')
+                            ? rt.runtimeDownloadBadge
                             : '待部署'),
                     bg: rt.initialized ? t.okSoft : t.primarySoft,
                     fg: rt.initialized ? t.ok : t.primary,
@@ -4692,7 +4697,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                         : rt;
                     if (!context.mounted) return;
                     final meteredNote = (!freshRt.hasBundledRuntimePayloads && freshRt.isMeteredNetwork)
-                        ? '\n\n注意：当前正使用移动数据网络，在线拉取基础镜像将消耗约 72 MB 流量。'
+                        ? '\n\n注意：当前网络按流量计费，在线拉取基础镜像将消耗约 72 MB 流量。'
                         : '';
                     final ok = await showGrassBagConfirmDialog(
                       context,

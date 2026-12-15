@@ -781,7 +781,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final progress = (runtimeProgressPct / 100.0).clamp(0.0, 1.0);
     final isBootstrappingNow = localStep == _LocalStep.deploying;
     final isRemoteThin = _isAndroidDevice && !rt.hasBundledRuntimePayloads;
-    final downloadSizeLabel = rt.formattedDownloadSize;
+    final cached = rt.cachedRuntimePendingVerification;
+    final downloadAction = cached
+        ? '校验并部署'
+        : (rt.hasPartialDownload ? '继续下载' : '下载并部署');
+    final estimate = rt.formattedDownloadSize;
+    final downloadLabel = cached || estimate.isEmpty
+        ? downloadAction
+        : '$downloadAction（${rt.runtimeDownloadSummary}）';
     final localHasError = localStep == _LocalStep.failed;
     final notice = _engineNotice(
       localStep, rt, activeHost,
@@ -844,7 +851,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                         subtitle: _isAndroidDevice
                             ? (localInstalled
                                 ? (localReady ? '引擎运行中' : '已安装')
-                                : (isRemoteThin ? '约 $downloadSizeLabel' : '内置 Ubuntu'))
+                                : (isRemoteThin ? rt.runtimeDownloadSummary : '内置 Ubuntu'))
                             : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
                         badge: localReady
                             ? '已就绪'
@@ -947,8 +954,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                     ? (localInstalled
                                         ? '工作区和工具在手机上运行，无需电脑。使用云端模型仍需联网。'
                                         : isRemoteThin
-                                            ? (rt.hasPartialDownload
-                                                ? '上次下载未完成，还剩约 $downloadSizeLabel。可以从断点继续。'
+                                            ? (cached
+                                                ? '校验失败可能重新下载。使用云端模型仍需联网。'
                                                 : '下载支持断点续传和 SHA-256 校验。使用云端模型仍需联网。')
                                             : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
                                     : '当前非 Android 设备，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
@@ -1030,11 +1037,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         ? '正在部署本机环境…'
                                         : (localHasError
                                             ? '重试部署本机环境'
-                                            : (isRemoteThin
-                                                ? (rt.hasPartialDownload
-                                                    ? '继续下载并部署（剩余 $downloadSizeLabel）'
-                                                    : '下载并部署（约 $downloadSizeLabel）')
-                                                : '一键部署本机容器')),
+                                            : (isRemoteThin ? downloadLabel : '一键部署本机容器')),
                                     icon: isRemoteThin
                                         ? CupertinoIcons.cloud_download_fill
                                         : CupertinoIcons.rocket_fill,

@@ -10357,37 +10357,61 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   // Chat can be replaced while reading native status or awaiting consent.
   // Other entry points (e.g. Settings) intentionally don't require a chat.
   bool Function(NativeRuntimeStatus)? stillApplicable,
+  // A hosting sheet can close once the user has actually approved deployment.
+  VoidCallback? onApproved,
 }) async {
   final native = GrassBagNativeBridge.instance;
   final ctrl = ref.read(appProvider.notifier);
-  final fallbackRt = ref.read(appProvider).nativeRuntimeStatus;
   if (native.isAndroidNative) {
-    final fresh = await native.getRuntimeStatus();
-    final rt = fresh ?? fallbackRt;
-    if (stillApplicable?.call(rt) == false) return;
-    final needsRemote = !rt.hasBundledRuntimePayloads && rt.runtimeDownloadBytes > 0;
-    if (needsRemote && (rt.isMeteredNetwork || requireConfirmForRemote)) {
-      if (!context.mounted) return;
-      final sizeLabel = rt.hasPartialDownload
-          ? '剩余 ${rt.formattedDownloadSize}'
-          : '约 ${rt.formattedDownloadSize}';
-      final title = rt.isMeteredNetwork ? '正在使用移动数据网络' : '下载本机运行环境？';
+    Future<NativeRuntimeStatus?> currentRequest() async {
+      final fresh = await ctrl.readBootstrapStatus();
+      if (!context.mounted) return null;
+      if (fresh == null) {
+        ctrl.showToast('无法确认本机部署状态，请重试', tone: ToastTone.info);
+        return null;
+      }
+      if (stillApplicable?.call(fresh) == false || fresh.bootstrapActive) return null;
+      return fresh;
+    }
+
+    final rt = await currentRequest();
+    if (rt == null || !context.mounted) return;
+    // A zero-byte estimate can mean unverified cached files. Native may
+    // redownload a corrupt archive, and older engines can omit the estimate.
+    if (rt.bootstrapMayDownload && (rt.isMeteredNetwork || requireConfirmForRemote)) {
+      final cached = rt.hasCompleteBootstrapCache;
+      final title = rt.isMeteredNetwork
+          ? '当前网络按流量计费'
+          : (cached ? '校验并部署本机环境？' : '下载本机运行环境？');
       final prefix = (implicitContextHint != null && implicitContextHint.isNotEmpty)
           ? '$implicitContextHint。'
           : '';
-      final netNotice = rt.isMeteredNetwork
-          ? '当前为移动数据网络，预计消耗 $sizeLabel 流量'
-          : '预计下载 $sizeLabel（支持国内镜像加速与断点续传，部署完成后可离线使用）';
+      final amount = rt.formattedDownloadSize.isEmpty
+          ? '下载量暂无法确认'
+          : '${rt.hasPartialDownload ? '还需' : '预计'}下载约 ${rt.formattedDownloadSize}';
+      final detail = cached
+          ? '先校验已缓存的安装包。校验失败时会重新下载受影响的文件。'
+          : '本机环境包含 Ubuntu、Node 24 和 DSH。$amount，支持断点续传。';
       final ok = await showGrassBagConfirmDialog(
         context,
         title: title,
-        message: '$prefix本机运行需先下载 Ubuntu + Node 24 + DSH 核心，$netNotice，确认开始下载吗？',
-        cancelLabel: '暂不下载',
-        confirmLabel: rt.hasPartialDownload ? '继续下载' : '下载并部署',
+        message: '$prefix$detail${rt.isMeteredNetwork ? '下载可能产生流量费用。' : ''}是否继续？',
+        cancelLabel: cached ? '暂不部署' : '暂不下载',
+        confirmLabel: cached ? '校验并部署' : (rt.hasPartialDownload ? '继续下载' : '下载并部署'),
       );
-      if (!ok || stillApplicable?.call(rt) == false) return;
+      if (!ok || !context.mounted) return;
+      // A cache file may have disappeared or the user may have changed the
+      // mirror while the dialog was open. Never reuse the pre-dialog receipt.
+      final approved = await currentRequest();
+      if (approved == null) return;
+      if (!rt.sameBootstrapRequest(approved)) {
+        ctrl.showToast('下载情况已变，请核对后重试', tone: ToastTone.info);
+        await ctrl.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+        return;
+      }
     }
   }
+  onApproved?.call();
   await ctrl.bootstrapLocalRuntime();
 }
 
@@ -10395,15 +10419,13 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
 /// download source (mirror failover presets or custom HTTP/HTTPS base URL).
 void showRuntimeMirrorSheet(BuildContext context, WidgetRef ref) {
   final rt = ref.read(appProvider).nativeRuntimeStatus;
-  final tagText = rt.runtimeReleaseTag.isNotEmpty ? rt.runtimeReleaseTag : 'runtime-arm64-r2';
   showGrassBagSheet<void>(
     context,
     title: '运行环境下载源',
-    subtitle: '当前锁定版本 $tagText · 下载前自动校验 SHA-256 签名',
+    subtitle: '安装前校验 SHA-256',
     icon: CupertinoIcons.cloud_download_fill,
     bodyBuilder: (sheetCtx) => _RuntimeMirrorSheetBody(
       initialMirror: rt.customRuntimeMirrorUrl,
-      releaseTag: tagText,
       onClose: () => Navigator.of(sheetCtx).pop(),
     ),
   );
@@ -10412,12 +10434,10 @@ void showRuntimeMirrorSheet(BuildContext context, WidgetRef ref) {
 class _RuntimeMirrorSheetBody extends ConsumerStatefulWidget {
   const _RuntimeMirrorSheetBody({
     required this.initialMirror,
-    required this.releaseTag,
     required this.onClose,
   });
 
   final String initialMirror;
-  final String releaseTag;
   final VoidCallback onClose;
 
   @override
@@ -10427,30 +10447,42 @@ class _RuntimeMirrorSheetBody extends ConsumerStatefulWidget {
 class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody> {
   late final TextEditingController _ctrl;
   bool _saving = false;
+  bool _readingTag = false;
+  bool _retriedTag = false;
+  bool get _busy => _saving || _readingTag;
   String? _errorText;
 
-  List<({String label, String sub, String url})> get _presets => [
-        (
-          label: '自动择优（推荐）',
-          sub: '依次尝试 gh-proxy.com → ghfast.top → GitHub 官方源',
-          url: '',
-        ),
-        (
-          label: 'gh-proxy.com 国内加速',
-          sub: '优先通过 gh-proxy.com 代理拉取，失败自动回退',
-          url: 'https://gh-proxy.com',
-        ),
-        (
-          label: 'ghfast.top 国内加速',
-          sub: '优先通过 ghfast.top 代理拉取，失败自动回退',
-          url: 'https://ghfast.top',
-        ),
+  // Keep the official route discoverable before the manifest arrives.
+  // Never store a guessed URL or select a route automatically after a retry.
+  List<({String label, String? sub, String? url})> _presets(String tag) => [
+        (label: '自动择优（推荐）', sub: '下载失败时自动切换线路', url: ''),
+        (label: '线路一', sub: null, url: 'https://gh-proxy.com'),
+        (label: '线路二', sub: null, url: 'https://ghfast.top'),
         (
           label: 'GitHub 官方直连',
-          sub: '直接访问 github.com Releases（适合海外或已开代理网络）',
-          url: 'https://github.com/moduqishi/grassbag/releases/download/${widget.releaseTag}',
+          sub: tag.isNotEmpty
+              ? tag
+              : _readingTag
+                  ? '正在读取版本…'
+                  : _retriedTag ? '未读到版本，点按重试' : '版本待确认，点按重试',
+          url: tag.isEmpty ? null : 'https://github.com/moduqishi/grassbag/releases/download/$tag',
         ),
       ];
+
+  Future<void> _refreshTag() async {
+    if (_busy) return;
+    setState(() => _readingTag = true);
+    try {
+      await ref.read(appProvider.notifier).refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _readingTag = false;
+          _retriedTag = true;
+        });
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -10465,7 +10497,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
   }
 
   Future<void> _applyMirror(String url) async {
-    if (_saving) return;
+    if (_busy) return;
     setState(() {
       _saving = true;
       _errorText = null;
@@ -10486,7 +10518,9 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
-    final currentClean = widget.initialMirror.trim().replaceAll(RegExp(r'/+$'), '');
+    final tag = ref.watch(appProvider.select((s) => s.nativeRuntimeStatus.runtimeReleaseTag.trim()));
+    final currentClean = ref.watch(appProvider.select((s) => s.nativeRuntimeStatus.customRuntimeMirrorUrl))
+        .trim().replaceAll(RegExp(r'/+$'), '');
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -10494,21 +10528,23 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
         GrassBagSheetSection(
           dividerIndent: 56,
           children: [
-            for (final preset in _presets)
+            for (final preset in _presets(tag))
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
-                  icon: preset.url.isEmpty ? CupertinoIcons.sparkles : CupertinoIcons.cloud_download_fill,
-                  color: preset.url.isEmpty ? t.primary : t.ok,
+                  icon: preset.url == '' ? CupertinoIcons.sparkles : CupertinoIcons.cloud_download_fill,
+                  color: preset.url == '' ? t.primary : t.ok,
                   size: 30,
                   iconSize: 15,
                   filled: currentClean == preset.url,
                 ),
                 title: Text(preset.label),
-                subtitle: Text(preset.sub),
+                subtitle: preset.sub == null ? null : Text(preset.sub!),
                 trailing: currentClean == preset.url
                     ? Icon(CupertinoIcons.checkmark_circle_fill, size: 18, color: t.primary)
                     : null,
-                onTap: _saving ? null : () => unawaited(_applyMirror(preset.url)),
+                onTap: _busy
+                    ? null
+                    : () => unawaited(preset.url == null ? _refreshTag() : _applyMirror(preset.url!)),
               ),
           ],
         ),
@@ -10516,14 +10552,14 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
         Padding(
           padding: const EdgeInsets.only(left: 4),
           child: Text(
-            '自定义镜像前缀或局域网下载地址',
+            '自定义镜像或局域网地址',
             style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text2),
           ),
         ),
         const SizedBox(height: 6),
         GrassBagTextField(
           controller: _ctrl,
-          placeholder: '如 https://mirror.example.com 或 http://192.168.1.10:8000',
+          placeholder: 'https://mirror.example.com',
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.done,
           insideGlass: true,
@@ -10544,7 +10580,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
         ],
         const SizedBox(height: 6),
         Text(
-          '留空并保存即恢复自动择优；自定义地址支持直链目录或 GitHub 反代前缀，失败时仍自动回退至内置备用源。',
+          '支持直链目录或 GitHub 代理前缀。失败时切换备用源；留空保存可恢复自动模式。',
           style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
         ),
         const SizedBox(height: 12),
@@ -10556,7 +10592,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
                 height: 42,
                 tier: tier,
                 insideGlass: true,
-                enabled: !_saving,
+                enabled: !_busy,
                 onTap: () => unawaited(_applyMirror('')),
               ),
             ),
@@ -10568,7 +10604,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
                 height: 42,
                 tier: tier,
                 insideGlass: true,
-                enabled: !_saving,
+                enabled: !_busy,
                 onTap: () => unawaited(_applyMirror(_ctrl.text)),
               ),
             ),

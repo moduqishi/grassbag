@@ -2995,8 +2995,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             tabletWorkbenchWidth: s.tabletWorkbenchWidth,
             nativeInitialized: s.nativeRuntimeStatus.initialized,
             nativeHasBundledPayloads: s.nativeRuntimeStatus.hasBundledRuntimePayloads,
-            nativeHasPartialDownload: s.nativeRuntimeStatus.hasPartialDownload,
-            nativeDownloadSize: s.nativeRuntimeStatus.formattedDownloadSize,
+            nativeDownloadSummary: s.nativeRuntimeStatus.runtimeDownloadSummary,
             nativeStatusHydrated: s.nativeStatusHydrated,
             nativeEngineState: s.nativeRuntimeStatus.engineState,
             localStep: AndroidRuntimeStep.read(s),
@@ -4190,6 +4189,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                               AndroidRuntimeStep.reconnect => '本机引擎已启动，连接中断',
                               AndroidRuntimeStep.retry => '本机 DSH 引擎启动异常',
                               AndroidRuntimeStep.start => '本机 DSH 引擎已停止',
+                              AndroidRuntimeStep.verifyCache => '本机运行环境已缓存',
+                              AndroidRuntimeStep.resume => '本机运行环境待续传',
                               _ => isRemoteThin ? '本机运行环境尚未下载' : '本机 Linux 容器尚未初始化',
                             };
                             final sub = isExtracting
@@ -4207,9 +4208,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         : isStopped
                                             ? '点击启动引擎即可继续在本机容器内对话'
                                             : (isRemoteThin
-                                                ? (shellSlice.nativeHasPartialDownload
-                                                    ? '上次下载已保留断点，点击可继续下载（剩余 ${shellSlice.nativeDownloadSize}）'
-                                                    : '按需下载 Ubuntu + Node + DSH（约 ${shellSlice.nativeDownloadSize}）')
+                                                ? (localStep == AndroidRuntimeStep.verifyCache
+                                                    ? '校验失败可能重新下载'
+                                                    : '${shellSlice.nativeDownloadSummary} · 支持断点续传')
                                                 : '点击一键部署内置 Ubuntu + Node + DSH 引擎');
                             return Row(
                               children: [

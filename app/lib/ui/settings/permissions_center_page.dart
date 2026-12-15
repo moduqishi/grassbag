@@ -227,6 +227,27 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
   final TextEditingController _codeCtrl = TextEditingController();
   final TextEditingController _pairPortCtrl = TextEditingController();
   final TextEditingController _connectPortCtrl = TextEditingController();
+  bool _checkingBootstrap = false;
+
+  Future<void> _prepareContainer() async {
+    if (_checkingBootstrap) return;
+    _checkingBootstrap = true;
+    final route = ModalRoute.of(context);
+    try {
+      await triggerLocalRuntimeBootstrapWithGuard(
+        context,
+        ref,
+        stillApplicable: (rt) =>
+            mounted &&
+            route?.isCurrent == true &&
+            !rt.containerExtracted &&
+            !ref.read(appProvider).adbPrivilege.containerExtracted,
+        onApproved: () => Navigator.of(context).pop(),
+      );
+    } finally {
+      _checkingBootstrap = false;
+    }
+  }
 
   @override
   void initState() {
@@ -318,10 +339,7 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
             tier: tier,
             insideGlass: true,
             enabled: !rt.bootstrapActive,
-            onTap: () {
-              Navigator.of(context).pop();
-              unawaited(ctrl.bootstrapLocalRuntime());
-            },
+            onTap: () => unawaited(_prepareContainer()),
           ),
           if (adb.shizukuInstalled) ...[
             const SizedBox(height: 8),

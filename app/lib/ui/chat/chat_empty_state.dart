@@ -1330,9 +1330,11 @@ class _LocalRuntimeBanner extends StatelessWidget {
           (step.updatingCore ? '正在准备新版核心…' : '正在准备本机运行环境…');
     } else if (!rt.initialized) {
       if (onlineSetup) {
-        final size = '${rt.hasPartialDownload ? "还需约" : "约"} ${rt.formattedDownloadSize}';
         title = '本机运行环境';
-        subtitle = '$size · ${rt.isMeteredNetwork ? "移动数据网络" : "支持断点续传"}\nUbuntu 24.04 · Node 24 · ${rt.bootstrapCoreLabel}';
+        final note = rt.cachedRuntimePendingVerification
+            ? '校验失败可能重新下载'
+            : (rt.isMeteredNetwork ? '按流量计费' : '支持断点续传');
+        subtitle = '${rt.runtimeDownloadSummary} · $note\nUbuntu 24.04 · Node 24 · ${rt.bootstrapCoreLabel}';
       } else {
         title = '本机运行环境待部署';
         subtitle = '已内置 Ubuntu 24.04、Node 24 和 ${rt.bootstrapCoreLabel}，无需下载';

@@ -13582,7 +13582,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('请先连接到运行中的 DSH 主机后再修改权限策略', tone: ToastTone.warn);
       return;
     }
-    final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull;
+    // 'auto' can be staged before a Temporary Chat has a host session. It is
+    // not a persistent default or evidence that the host has applied it.
+    final temporaryDraftAuto = permId == 'auto' && state.isTemporaryChat &&
+        state.activeSessionId == null;
+    final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull ??
+        (temporaryDraftAuto ? const PermissionTier(id: 'auto', name: '自动', desc: '') : null);
     if (perm == null) return;
     final myPermGen = ++_permissionSelectionGen;
     _draftConversationPermission = null;
@@ -13629,7 +13634,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (stillOwnsChoice()) {
       state = state.copyWith(activePermissionId: permId);
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
-      _syncNativeChatPermissionPreset(permId);
+      // Draft-only choices must not grant native phone actions before DSH has a session.
+      if (!isTempScope || sid != null) _syncNativeChatPermissionPreset(permId);
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
       if (!conversationOnly && !isTempScope && permId != 'auto') {
         // Update other permission surfaces after a confirmed default write.

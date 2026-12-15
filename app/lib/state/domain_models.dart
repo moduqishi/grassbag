@@ -165,7 +165,7 @@ class SessionGoalRecord {
     required this.status, // active | paused | completed | blocked
     this.progressPct = 0,
     this.revision = 0,
-    this.activation = 'armed', // armed | disarmed
+    this.activation = 'disarmed', // armed | disarmed
     this.roundsStarted = 0,
     this.maxGoalRounds,
     this.blockedReasonCode,
@@ -200,9 +200,11 @@ class SessionGoalRecord {
     final maxRounds = (maxRoundsRaw != null && maxRoundsRaw > 0) ? maxRoundsRaw : null;
     final rawStatus = (m['phase'] ?? m['status'] ?? 'active').toString().toLowerCase();
     final normStatus = rawStatus == 'complete' ? 'completed' : rawStatus;
-    final activation = (m['activation']?.toString().toLowerCase() ??
-            (normStatus == 'active' ? 'armed' : 'disarmed'))
-        .trim();
+    // A durable GoalProjection contains phase, but never confers the live
+    // worker's activation. Only an explicit live DSH receipt can arm it.
+    final activation = normStatus == 'active' && m['activation'] == 'armed'
+        ? 'armed'
+        : 'disarmed';
     final blockedObj = m['blockedReason'];
     String? blockedCode = m['blockedReasonCode']?.toString();
     String? blockedMsg = m['blockedReasonMessage']?.toString();
@@ -213,14 +215,10 @@ class SessionGoalRecord {
       blockedMsg ??= blockedObj.trim();
     }
 
-    var pct = (m['progressPct'] as num?)?.toInt() ?? 0;
-    if (pct == 0) {
-      if (normStatus == 'completed') {
-        pct = 100;
-      } else if (maxRounds != null && maxRounds > 0 && roundsStarted > 0) {
-        pct = ((roundsStarted / maxRounds) * 100).round().clamp(5, 95);
-      }
-    }
+    // Round limits describe budget, not how much work was completed.
+    final pct = normStatus == 'completed'
+        ? 100
+        : ((m['progressPct'] as num?)?.toInt() ?? 0).clamp(0, 100);
     return SessionGoalRecord(
       id: m['id']?.toString() ?? 'goal-active',
       title: title,
@@ -228,7 +226,7 @@ class SessionGoalRecord {
       status: normStatus,
       progressPct: pct,
       revision: (m['revision'] as num?)?.toInt() ?? 0,
-      activation: activation.isEmpty ? 'armed' : activation,
+      activation: activation,
       roundsStarted: roundsStarted,
       maxGoalRounds: maxRounds,
       blockedReasonCode: blockedCode,
@@ -248,13 +246,37 @@ class SessionGoalRecord {
   final String? blockedReasonCode;
   final String? blockedReasonMessage;
 
+  /// Both public adapters wrap DSH's CreateGoalResult as {result: {ref}}.
+  static bool hasCreationReceipt(Map<String, dynamic> response) {
+    final result = response['result'];
+    final ref = result is Map ? result['ref'] : null;
+    return ref is Map &&
+        ref['id'] is String && (ref['id'] as String).trim().isNotEmpty &&
+        ref['revision'] is int && (ref['revision'] as int) >= 1;
+  }
+
+  /// A same-session lightweight projection refresh cannot erase the live
+  /// activation for the exact same ref. A changed id or revision needs a new
+  /// live receipt before the app can say that DSH is continuing work.
+  SessionGoalRecord withMatchingLiveActivation(List<SessionGoalRecord> current) {
+    if (status != 'active' || id.isEmpty || revision <= 0) return this;
+    for (final previous in current) {
+      if (previous.id == id && previous.revision == revision && previous.isArmed) {
+        return copyWith(activation: 'armed');
+      }
+    }
+    return this;
+  }
+
+  bool get isDraft => status == 'draft';
   bool get isCompleted => status == 'completed';
   bool get isPaused => status == 'paused';
   bool get isBlocked => status == 'blocked';
   bool get isDisarmed => status == 'active' && activation == 'disarmed';
-  bool get isArmed => status == 'active' && activation != 'disarmed';
+  bool get isArmed => status == 'active' && activation == 'armed';
 
   String get statusLabel {
+    if (isDraft) return '目标草稿';
     if (isCompleted) return '已达成';
     if (isBlocked) return '已阻塞';
     if (isPaused) return '已暂停';

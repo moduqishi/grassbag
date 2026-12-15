@@ -10751,10 +10751,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final parsedGoalsFromApi = (includeWorkbench && !lightPostTurnSync)
           ? _parseGoalsResponse(goalResp)
           : const <SessionGoalRecord>[];
-      final parsedGoals = parsedGoalsFromApi.isNotEmpty
+      final hasGoalReceipt = goalResp.containsKey('goal') || goalResp.containsKey('goals');
+      final projectedGoals = projValues is Map<String, dynamic> && projValues.containsKey('goal')
+          ? _parseGoalProjection(projValues['goal'])
+          : null;
+      final parsedGoals = hasGoalReceipt
           ? parsedGoalsFromApi
-          : (projValues is Map<String, dynamic> && projValues.containsKey('goal')
-              ? _parseGoalProjection(projValues['goal'])
+          : (projectedGoals != null
+              ? (lightPostTurnSync
+                  ? [
+                      for (final projected in projectedGoals)
+                        projected.withMatchingLiveActivation(state.goals),
+                    ]
+                  : projectedGoals)
               : ((includeWorkbench && !lightPostTurnSync)
                   ? const <SessionGoalRecord>[]
                   : state.goals));
@@ -14873,33 +14882,54 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     showToast('已添加待办项');
   }
 
+  int _goalReadGeneration = 0;
   Future<void> _refreshSessionGoalsOnly(String sessionId) async {
     final client = _liveClient;
-    if (client == null || state.activeSessionId != sessionId) return;
+    if (client == null || state.isTemporaryChat || state.activeSessionId != sessionId) return;
+    final generation = ++_goalReadGeneration;
+    final hostGen = _hostConnectGen;
+    final renderGen = state.sessionRenderGen;
     try {
       final resp = await client.getSessionGoals(sessionId);
-      if (!mounted || !identical(_liveClient, client) || state.activeSessionId != sessionId) return;
+      if (!_isStillLive(client, gen: hostGen) || state.isTemporaryChat ||
+          state.activeSessionId != sessionId || state.sessionRenderGen != renderGen ||
+          generation != _goalReadGeneration) {
+        return;
+      }
       state = state.copyWith(goals: _parseGoalsResponse(resp));
     } catch (_) {}
   }
 
+  Future<void> _createConfirmedGoal(
+    GbridgeClient client,
+    String sessionId, {
+    required String title,
+    required String criteria,
+  }) async {
+    final response = await client.mutateSessionGoal(
+      sessionId,
+      action: 'create',
+      payload: {'objective': title, 'criteria': criteria},
+    );
+    if (!SessionGoalRecord.hasCreationReceipt(response)) {
+      throw const GbridgeException(
+        status: 409,
+        code: 'gbridge/goal_creation_unconfirmed',
+        message: 'DSH 没有确认目标已创建。请先查看当前目标，不要重复创建。',
+      );
+    }
+  }
+
   Future<String?> addGoal(String title, String criteria) async {
+    if (state.isTemporaryChat) return '临时聊天不保存长期目标';
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) return '请输入目标名称';
-    final cleanCriteria = criteria.trim().isEmpty ? '持续执行直至全部验收标准达成' : criteria.trim();
+    final cleanCriteria = criteria.trim();
     final client = _liveClient;
     final sid = state.activeSessionId;
     if (client != null && sid != null && !sid.startsWith('pending-session-')) {
       try {
-        await client.mutateSessionGoal(
-          sid,
-          action: 'create',
-          payload: {
-            'objective': cleanTitle,
-            'title': cleanTitle,
-            'criteria': cleanCriteria,
-          },
-        );
+        await _createConfirmedGoal(client, sid, title: cleanTitle, criteria: cleanCriteria);
         if (!_isStillLive(client)) return null;
         await _refreshSessionGoalsOnly(sid);
         if (!_isStillLive(client)) return null;
@@ -14919,14 +14949,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       id: 'goal-${DateTime.now().millisecondsSinceEpoch}',
       title: cleanTitle,
       criteria: cleanCriteria,
-      status: 'active',
+      status: 'draft',
     );
-    state = state.copyWith(goals: [goal, ...state.goals]);
-    showToast('已暂存长期目标（发送首条消息后同步至 DSH）');
+    // DSH allows one active goal per conversation. Before the first turn
+    // this is a single editable composer draft, not running work.
+    state = state.copyWith(goals: [goal]);
+    showToast('已存为目标草稿，发送时交给 DSH');
     return null;
   }
 
   Future<String?> editGoal(String id, String title, String criteria) async {
+    if (state.isTemporaryChat) return '临时聊天不保存长期目标';
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) return '请输入目标名称';
     final cleanCriteria = criteria.trim();
@@ -14971,6 +15004,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> updateGoalStatus(String id, String status) async {
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
+    if (state.isTemporaryChat || target == null || target.isDraft) return;
     final prevGoals = state.goals;
     state = state.copyWith(
       goals: [
@@ -14989,7 +15023,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           action: act,
           payload: {
             'goalId': id,
-            if (target != null && target.revision > 0)
+            if (target.revision > 0)
               'ref': {'id': target.id, 'revision': target.revision},
           },
         );
@@ -15008,6 +15042,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> deleteGoal(String id) async {
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
+    if (state.isTemporaryChat || target == null) return;
+    if (target.isDraft) {
+      state = state.copyWith(goals: state.goals.where((g) => g.id != id).toList(growable: false));
+      return;
+    }
     final prevGoals = state.goals;
     state = state.copyWith(goals: state.goals.where((g) => g.id != id).toList(growable: false));
     final sid = state.activeSessionId;
@@ -15017,7 +15056,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           sid,
           action: 'clear',
           payload: {
-            if (target != null && target.revision > 0)
+            if (target.revision > 0)
               'ref': {'id': target.id, 'revision': target.revision},
           },
         );
@@ -20226,9 +20265,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : (includePendingAttachments
               ? List<ComposerAttachment>.of(state.pendingAttachments)
               : const <ComposerAttachment>[]);
-      final stagedGoals = state.activeSessionId == null
-          ? List<SessionGoalRecord>.of(state.goals)
-          : const <SessionGoalRecord>[];
+      final stagedGoal = !state.isTemporaryChat && state.activeSessionId == null
+          ? state.goals.where((goal) => goal.isDraft).firstOrNull
+          : null;
+      Object? firstGoalFailure;
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final turnId = 'client-turn-$nowMs-$_deliveryNonce-$sendRunId';
@@ -20660,24 +20700,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             } else {
               _cacheSessionTurns(sessionId, nextTurns);
             }
-            final postCreateTasks = <Future<Object?>>[];
-            for (final g in stagedGoals) {
-              postCreateTasks.add(
-                sendClient
-                    .mutateSessionGoal(
-                      sessionId,
-                      action: 'create',
-                      payload: {
-                        'objective': g.title,
-                        'title': g.title,
-                        'criteria': g.criteria,
-                      },
-                    )
-                    .catchError((_) => <String, dynamic>{}),
-              );
-            }
-            if (postCreateTasks.isNotEmpty) {
-              await Future.wait<Object?>(postCreateTasks);
+            if (stagedGoal != null) {
+              try {
+                await _createConfirmedGoal(
+                  sendClient, sessionId,
+                  title: stagedGoal.title, criteria: stagedGoal.criteria,
+                );
+                if (_isStillLive(sendClient, gen: sendGen) && state.activeSessionId == sessionId) {
+                  unawaited(_refreshSessionGoalsOnly(sessionId));
+                }
+              } catch (e) {
+                // An interrupted receipt might still mean DSH accepted the goal.
+                // Never replay a create or silently send this as an ordinary prompt.
+                firstGoalFailure = e;
+                if (_isStillLive(sendClient, gen: sendGen) && state.activeSessionId == sessionId) {
+                  unawaited(_refreshSessionGoalsOnly(sessionId));
+                }
+              }
               if (!_isStillLive(sendClient, gen: sendGen)) return false;
               if (_cancelledSendRunIds.contains(sendRunId)) {
                 return !requireHostAcceptance && state.activeSessionId == sessionId &&
@@ -20804,7 +20843,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       // 2. Prepare DSH V4 multimodal image payloads & upload binary files with real `sessionId`
       List<Map<String, dynamic>> uploadedRefs;
-      if (sendClient != null && attached.isNotEmpty) {
+      if (firstGoalFailure != null) {
+        // Flow to the ordinary send failure handler without an upload or POST.
+        uploadedRefs = const [];
+      } else if (sendClient != null && attached.isNotEmpty) {
         List<Map<String, dynamic>>? prepared;
         try {
           prepared = await _prepareAttachmentsForUpload(
@@ -20936,6 +20978,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               state.turns.any((t) => t.stableKey == initialTurn.stableKey);
         }
         try {
+          if (firstGoalFailure != null) throw firstGoalFailure;
           // Do not race a stop in flight. The stop already has its own timeout.
           final pendingCancel = _inFlightCancelBySession[sessionId];
           if (pendingCancel != null) {
@@ -21176,7 +21219,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   : '临时消息发送失败，请确认草稿后重试');
             }
           } else if (!requireHostAcceptance) {
-            showError('发送消息失败（已保留草稿）', error: e);
+            showError(firstGoalFailure != null
+                ? '未确认长期目标，消息未发送（已保留草稿）'
+                : '发送消息失败（已保留草稿）', error: e);
           }
           return false;
         }
@@ -27843,8 +27888,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _scheduleLiveDomainsRefresh();
       } else if (type == 'goal.changed') {
         final sid = state.activeSessionId;
-        if (sid != null && !sid.startsWith('pending-session-')) {
-          unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+        final args = data['args'];
+        final event = args is List && args.isNotEmpty ? args.first : null;
+        if (sid != null && !state.isTemporaryChat &&
+            event is Map && event['sessionId'] == sid) {
+          unawaited(_refreshSessionGoalsOnly(sid));
         }
       } else if (type == 'host.ready') {
         if (DateTime.now().millisecondsSinceEpoch - _lastStage0HydrateMs > 2500) {

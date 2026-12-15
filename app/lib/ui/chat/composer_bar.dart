@@ -12467,37 +12467,39 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                           message: curGoal.blockedReasonMessage!,
                         ),
                       ],
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: GrassBagSecondaryGlassButton(
-                              label: curGoal.isArmed ? '暂停目标' : '恢复执行',
-                              height: 36,
-                              tier: s.glassTier,
-                              insideGlass: true,
-                              accentForeground: !curGoal.isArmed,
-                              onTap: () => c.updateGoalStatus(
-                                curGoal.id,
-                                curGoal.isArmed ? 'paused' : 'active',
+                      if (!curGoal.isDraft) ...[
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: GrassBagSecondaryGlassButton(
+                                label: curGoal.isArmed ? '暂停目标' : '恢复执行',
+                                height: 36,
+                                tier: s.glassTier,
+                                insideGlass: true,
+                                accentForeground: !curGoal.isArmed,
+                                onTap: () => c.updateGoalStatus(
+                                  curGoal.id,
+                                  curGoal.isArmed ? 'paused' : 'active',
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: GrassBagPrimaryGlassButton(
-                              label: '标记达成',
-                              height: 36,
-                              tier: s.glassTier,
-                              insideGlass: true,
-                              onTap: () {
-                                c.updateGoalStatus(curGoal.id, 'completed');
-                                Navigator.of(ctx).pop();
-                              },
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: GrassBagPrimaryGlassButton(
+                                label: '标记达成',
+                                height: 36,
+                                tier: s.glassTier,
+                                insideGlass: true,
+                                onTap: () {
+                                  c.updateGoalStatus(curGoal.id, 'completed');
+                                  Navigator.of(ctx).pop();
+                                },
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                   if (s.todos.isNotEmpty) const SizedBox(height: 12),
@@ -12627,7 +12629,7 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                 ),
               ),
             ),
-            if (activeGoal != null) ...[
+            if (activeGoal != null && !activeGoal.isDraft) ...[
               const SizedBox(width: 2),
               Tooltip(
                 message: activeGoal.isArmed ? '暂停目标' : '继续目标',

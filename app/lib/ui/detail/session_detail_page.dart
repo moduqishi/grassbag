@@ -3058,8 +3058,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 GrassBagProgressBar(
                   value: g.isCompleted
                       ? 1.0
-                      : (g.maxGoalRounds != null && g.maxGoalRounds! > 0
-                          ? (g.progressPct / 100.0).clamp(0.04, 0.96)
+                      : (g.progressPct > 0
+                          ? g.progressPct / 100.0
                           : (g.isArmed ? null : 0.0)),
                   height: 5,
                   trackColor: t.fill2,
@@ -3078,7 +3078,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           if (!g.isCompleted) ...[
-                            GrassBagSpringTap(
+                            if (!g.isDraft) GrassBagSpringTap(
                               onTap: () => ctrl.updateGoalStatus(
                                 g.id,
                                 g.isArmed ? 'paused' : 'active',
@@ -3105,7 +3105,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 ),
                               ),
                             ),
-                            GrassBagSpringTap(
+                            if (!g.isDraft) GrassBagSpringTap(
                               onTap: () => ctrl.updateGoalStatus(g.id, 'completed'),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),

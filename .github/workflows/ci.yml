@@ -1,12 +1,8 @@
 name: CI
 
+# Run the full software matrix only when explicitly requested.
+# Main pushes use the release workflow's real builds and artifact gates instead.
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 concurrency:

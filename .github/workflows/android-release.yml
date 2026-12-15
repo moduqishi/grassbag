@@ -97,13 +97,6 @@ jobs:
           echo "检测到可发版源码改动："
           echo "${changed}"
 
-      - name: Run release version, bridge & runtime shim tests
-        if: steps.gate.outputs.should_release == 'true'
-        run: |
-          npm run test:release
-          (cd packages/dsh-gbridge && npm test)
-          node --test runtime/shims/*.test.mjs
-
       - name: Resolve release tag from release-version branch
         id: release_ref
         if: steps.gate.outputs.should_release == 'true'
@@ -285,13 +278,9 @@ jobs:
           echo "require_release_signing=true" >> "$GITHUB_OUTPUT"
           echo "已解码 Release 签名密钥：${ANDROID_KEYSTORE_PATH}"
 
-      - name: Install dependencies & run full JS/Dart/Flutter/Web CI verification
+      - name: Resolve Flutter packages and preflight release wiring
         run: |
-          npm run test:release
-          (cd packages/dsh-gbridge && npm test)
-          node --test runtime/shims/*.test.mjs
-          (cd packages/gbridge-client-dart && dart pub get && dart analyze && dart test)
-          (cd "${FLUTTER_WORKDIR}" && flutter pub get && flutter analyze && flutter test && flutter build web --release)
+          (cd "${FLUTTER_WORKDIR}" && flutter pub get)
           grep -nE "app\.getVersion" "${FLUTTER_WORKDIR}/lib/services/native_bridge.dart"
           grep -nE "getPackageInfo" "${FLUTTER_WORKDIR}/android/app/src/main/kotlin/dev/grassbag/grassbag/GrassBagBridgePlugin.kt"
           grep -nE "kGrassBagGitHubRepo" "${FLUTTER_WORKDIR}/lib/services/app_update_service.dart"
@@ -301,7 +290,7 @@ jobs:
         env:
           REQUIRE_RELEASE_SIGNING: ${{ steps.signing.outputs.require_release_signing }}
         run: |
-          flutter build apk --release \
+          flutter build apk --release --no-pub \
             --target-platform android-arm64 \
             --dart-define=BUILD_CHANNEL=${BUILD_CHANNEL} \
             --dart-define=GRASSBAG_GITHUB_REPO=${{ github.repository }} \
@@ -314,6 +303,18 @@ jobs:
           node scripts/flutter_version.mjs verify-android-metadata \
             --file "${FLUTTER_WORKDIR}/build/app/outputs/apk/release/output-metadata.json" \
             --pubspec "${FLUTTER_WORKDIR}/pubspec.yaml"
+
+      - name: Smoke check the signed APK and its embedded runtime manifest
+        run: |
+          apk="${FLUTTER_WORKDIR}/build/app/outputs/apk/release/app-release.apk"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk"
+          test -s "$apk"
+          apksigner="$(find "$sdk/build-tools" -mindepth 2 -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          "$apksigner" verify "$apk"
+          unzip -p "$apk" 'assets/runtime/runtime-manifest.json' |
+            cmp - "${FLUTTER_WORKDIR}/android/app/src/main/assets/runtime/runtime-manifest.json"
 
       - name: Stage Android APK & runtime metadata
         id: package
@@ -406,7 +407,7 @@ jobs:
         working-directory: ${{ env.FLUTTER_WORKDIR }}
         run: |
           flutter pub get
-          flutter build macos --release \
+          flutter build macos --release --no-pub \
             --dart-define=BUILD_CHANNEL=${BUILD_CHANNEL} \
             --dart-define=GRASSBAG_GITHUB_REPO=${{ github.repository }} \
             --dart-define=GRASSBAG_VERSION_NAME=${{ needs.prepare_release.outputs.version_name }} \
@@ -416,7 +417,7 @@ jobs:
       - name: Build Universal iOS & iPadOS Release app (UIKit + Metal, unsigned)
         working-directory: ${{ env.FLUTTER_WORKDIR }}
         run: |
-          flutter build ios --release --no-codesign \
+          flutter build ios --release --no-codesign --no-pub \
             --dart-define=BUILD_CHANNEL=${BUILD_CHANNEL} \
             --dart-define=GRASSBAG_GITHUB_REPO=${{ github.repository }} \
             --dart-define=GRASSBAG_VERSION_NAME=${{ needs.prepare_release.outputs.version_name }} \

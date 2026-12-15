@@ -40,8 +40,8 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Allows AI agents to launch, observe, and control apps on a secondary virtual display
  * (`displayId > 0`) without stealing focus from the user's physical screen (`Display.DEFAULT_DISPLAY`),
- * while streaming live 60/120fps preview to [VirtualDisplayMonitorOverlay] and capturing
- * sub-10ms screenshots without hitting `AccessibilityService.takeScreenshot`'s 1-second OS throttle.
+ * while displaying only the selected source in [VirtualDisplayMonitorOverlay].
+ * The normal render path retains one producer; screenshot readback occurs only on request.
  */
 object VirtualDisplayController {
     private const val TAG = "GrassBagVDisp"
@@ -87,13 +87,23 @@ object VirtualDisplayController {
     private var previewBitmapProvider: ((Int, Int) -> Bitmap?)? = null
     @Volatile
     private var attachedSurface: Surface? = null
-    private val lastFrameLock = Any()
+    private val lastFrameLock = Object()
     private var lastFrameBitmap: Bitmap? = null
     private val frameEpoch = VirtualDisplayFrameEpoch()
     @Volatile
-    private var displayLifecycle: Any? = null
+    private var frameRelay: VirtualDisplayFrameRelay? = null
+    private var relayPreview: VirtualDisplayFrameRelay.Preview? = null
+    private var previewEpoch = 0L
+    private class DisplayLifecycle {
+        var callbackPaused = false
+        var effectivePaused = false
+    }
+    @Volatile
+    private var displayLifecycle: DisplayLifecycle? = null
+    private var lifecycleManager: DisplayManager? = null
+    private var lifecycleListener: DisplayManager.DisplayListener? = null
 
-    data class FrameTicket internal constructor(val displayId: Int, val epoch: Long)
+    data class FrameTicket internal constructor(val displayId: Int, val epoch: Long, val previewEpoch: Long)
 
     @Volatile
     private var currentDisplayId: Int = Display.INVALID_DISPLAY
@@ -195,12 +205,22 @@ object VirtualDisplayController {
     internal fun inputFrameTicket(displayId: Int): FrameTicket? = synchronized(lock) {
         val selected = virtualDisplay?.display
         if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
-            selected?.displayId != displayId || !selected.isValid || selected.state != Display.STATE_ON
+            selected?.displayId != displayId || !selected.isValid
         ) return@synchronized null
         synchronized(lastFrameLock) {
-            if (attachedSurface?.isValid == true && frameEpoch.ready) FrameTicket(displayId, frameEpoch.generation)
+            observeDisplayStateLocked(selected)
+            if (selected.state == Display.STATE_ON && hasCurrentFrameLocked()) FrameTicket(displayId, frameEpoch.generation, previewEpoch)
             else null
         }
+    }
+
+    private fun hasCurrentFrameLocked(): Boolean {
+        if (attachedSurface?.isValid != true || !frameEpoch.ready) return false
+        val relay = frameRelay ?: return true // Existing ImageReader / direct TextureView fallback.
+        if (!relay.hasSource(frameEpoch.generation)) return false
+        if (activePreviewSurface == null) return true
+        val preview = relayPreview ?: return false
+        return preview.surface === activePreviewSurface && relay.hasPreviewProof(preview, frameEpoch.generation)
     }
 
     internal fun isInputFrameCurrent(ticket: FrameTicket): Boolean = inputFrameTicket(ticket.displayId) == ticket
@@ -309,12 +329,20 @@ object VirtualDisplayController {
             val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                 ?: return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "error", "display_manager_unavailable")
 
-            val thread = HandlerThread("gb-vdisp-reader").apply { start() }
-            val handler = Handler(thread.looper)
-            val reader = createFrameReader(w, h, handler)
-
-            val targetSurface = reader.surface
-            val lifecycle = Any()
+            val relay = VirtualDisplayFrameRelay.create(w, h) { engine, timestamp ->
+                synchronized(lastFrameLock) {
+                    if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
+                    observeDisplayStateLocked(virtualDisplay?.display)
+                    if (!frameEpoch.publish(timestamp)) return@synchronized null
+                    lastFrameLock.notifyAll()
+                    frameEpoch.generation
+                }
+            }
+            val thread = if (relay == null) HandlerThread("gb-vdisp-reader").apply { start() } else null
+            val handler = relay?.handler ?: Handler(checkNotNull(thread).looper)
+            val reader = if (relay == null) createFrameReader(w, h, handler) else null
+            val targetSurface = relay?.producer ?: checkNotNull(reader).surface
+            val lifecycle = DisplayLifecycle()
             val callback = object : VirtualDisplay.Callback() {
                 override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
                 override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
@@ -322,8 +350,9 @@ object VirtualDisplayController {
             }
             val created = createVirtualDisplayWithFallbackLadder(dm, w, h, dpi, targetSurface, callback, handler)
             if (created == null) {
-                runCatching { reader.close() }
-                runCatching { thread.quitSafely() }
+                runCatching { relay?.close() }
+                runCatching { reader?.close() }
+                runCatching { thread?.quitSafely() }
                 lastError = lastError ?: "无法创建虚拟屏幕（系统限制）"
                 return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
             }
@@ -333,28 +362,33 @@ object VirtualDisplayController {
                 .getOrDefault(Display.INVALID_DISPLAY)
             if (dispId == Display.INVALID_DISPLAY || dispId == Display.DEFAULT_DISPLAY) {
                 runCatching { vd.release() }
-                runCatching { reader.close() }
-                runCatching { thread.quitSafely() }
+                runCatching { relay?.close() }
+                runCatching { reader?.close() }
+                runCatching { thread?.quitSafely() }
                 lastError = "虚拟屏幕分配 Display ID 失败"
                 return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
             }
 
             virtualDisplay = vd
-            displayLifecycle = lifecycle
+            currentDisplayId = dispId
             synchronized(lastFrameLock) {
+                displayLifecycle = lifecycle
                 imageReader = reader
+                frameRelay = relay
                 attachedSurface = targetSurface
                 frameEpoch.setPaused(false)
+                observeDisplayStateLocked(vd.display)
+                relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
             }
+            watchDisplayState(dm, lifecycle, dispId, handler)
             readerThread = thread
-            readerHandler = handler
-            currentDisplayId = dispId
+            readerHandler = handler.takeIf { reader != null }
             currentWidth = w
             currentHeight = h
             currentDensityDpi = dpi
             currentTier = tier
             lastError = null
-            Log.i(TAG, "VirtualDisplay created: id=$dispId ${w}x${h}@${dpi}dpi tier=$tier")
+            Log.i(TAG, "VirtualDisplay created: id=$dispId ${w}x${h}@${dpi}dpi tier=$tier renderer=${if (relay == null) "direct" else "stable"}")
             StartResult(true, dispId, w, h, dpi, tier)
         }
 
@@ -375,7 +409,9 @@ object VirtualDisplayController {
             val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 val sourceEpoch = synchronized(lastFrameLock) {
-                    frameEpoch.generation.takeIf { imageReader === r && attachedSurface === r.surface }
+                    if (imageReader !== r || attachedSurface !== r.surface) return@synchronized null
+                    observeDisplayStateLocked(virtualDisplay?.display)
+                    frameEpoch.generation
                 } ?: return@setOnImageAvailableListener
                 val timestamp = img.timestamp.takeIf { it > 0 } ?: return@setOnImageAvailableListener
                 val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
@@ -462,29 +498,57 @@ object VirtualDisplayController {
         return null
     }
 
-    /**
-     * Attaches or detaches the live floating monitor [TextureView]'s surface.
-     * When detached (e.g. monitor docked to side pill), seamlessly switches back to the offscreen
-     * [ImageReader] surface so background app execution and screenshots never stall!
-     */
+    /** Attach a preview consumer without moving a working relay producer. */
     fun attachPreviewSurface(
         surface: Surface,
         displayId: Int = activeDisplayId(),
+        onFrameProven: (() -> Unit)? = null,
         bitmapProvider: (Int, Int) -> Bitmap?
     ): Boolean = synchronized(lock) {
-        if (displayId <= Display.DEFAULT_DISPLAY || activeDisplayId() != displayId ||
-            !selectSurfaceLocked(surface)
-        ) return@synchronized false
-        activePreviewSurface = surface
-        previewBitmapProvider = bitmapProvider
+        if (displayId <= Display.DEFAULT_DISPLAY || activeDisplayId() != displayId || !surface.isValid) {
+            return@synchronized false
+        }
+        val relay = frameRelay
+        if (relay != null) {
+            synchronized(lastFrameLock) previewLock@{
+                if (activePreviewSurface === surface) return@previewLock
+                val preview = VirtualDisplayFrameRelay.Preview(surface) {
+                    synchronized(lastFrameLock) { lastFrameLock.notifyAll() }
+                    if (onFrameProven != null) mainHandler.post {
+                        if (notePreviewFrame(displayId, surface, 0L)) onFrameProven()
+                    }
+                }
+                relayPreview?.let { relay.detach(it) }
+                relayPreview = preview
+                activePreviewSurface = surface
+                previewBitmapProvider = null
+                previewEpoch++
+                lastFrameLock.notifyAll()
+                relay.attach(preview)
+            }
+        } else {
+            if (!selectSurfaceLocked(surface)) return@synchronized false
+            synchronized(lastFrameLock) {
+                activePreviewSurface = surface
+                previewBitmapProvider = bitmapProvider
+                previewEpoch++
+            }
+        }
         true
     }
 
     internal fun notePreviewFrame(displayId: Int, surface: Surface, timestampNanos: Long): Boolean =
         synchronized(lastFrameLock) {
             if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
-                activePreviewSurface !== surface || attachedSurface !== surface || !surface.isValid
+                activePreviewSurface !== surface || !surface.isValid
             ) return@synchronized false
+            observeDisplayStateLocked(virtualDisplay?.display)
+            if (frameRelay != null) {
+                // A TextureView callback can legitimately report zero while
+                // its private output already contains the relayed buffer.
+                return@synchronized hasCurrentFrameLocked()
+            }
+            if (attachedSurface !== surface) return@synchronized false
             frameEpoch.publish(timestampNanos)
         }
 
@@ -492,15 +556,27 @@ object VirtualDisplayController {
         synchronized(lock) {
             // A destroyed TextureView from an earlier window must not detach a new one.
             if (activePreviewSurface !== surface) return
+            val relay = frameRelay
+            if (relay != null) {
+                synchronized(lastFrameLock) {
+                    relayPreview?.let { relay.detach(it) }
+                    relayPreview = null
+                    activePreviewSurface = null
+                    previewBitmapProvider = null
+                    previewEpoch++
+                    lastFrameLock.notifyAll()
+                }
+                return
+            }
             activePreviewSurface = null
             previewBitmapProvider = null
-            // Use a new consumer identity rather than trusting queued images
-            // from the old reader when switching away and back to headless.
+            // Legacy direct Surface handoff still uses a new consumer identity.
             val retired = imageReader
             val next = readerHandler?.let { handler ->
                 runCatching { createFrameReader(currentWidth, currentHeight, handler) }.getOrNull()
             }
             synchronized(lastFrameLock) {
+                previewEpoch++
                 if (next != null && selectSurfaceLocked(next.surface)) {
                     imageReader = next
                 } else {
@@ -526,12 +602,48 @@ object VirtualDisplayController {
         return true
     }
 
-    private fun updateProducerLifecycle(lifecycle: Any, paused: Boolean) {
+    private fun watchDisplayState(dm: DisplayManager, lifecycle: DisplayLifecycle, displayId: Int, handler: Handler) {
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) = Unit
+            override fun onDisplayChanged(id: Int) {
+                if (id != displayId) return
+                synchronized(lastFrameLock) {
+                    if (displayLifecycle === lifecycle) observeDisplayStateLocked(virtualDisplay?.display)
+                }
+            }
+            override fun onDisplayRemoved(id: Int) {
+                if (id != displayId) return
+                synchronized(lastFrameLock) {
+                    if (displayLifecycle === lifecycle) observeDisplayStateLocked(null)
+                }
+            }
+        }
+        if (runCatching { dm.registerDisplayListener(listener, handler) }.isSuccess) {
+            lifecycleManager = dm
+            lifecycleListener = listener
+        }
+    }
+
+    private fun updateProducerLifecycle(lifecycle: DisplayLifecycle, paused: Boolean) {
         synchronized(lastFrameLock) {
             if (displayLifecycle !== lifecycle) return
-            frameEpoch.setPaused(paused)
-            if (paused) recycleFrameLocked()
+            lifecycle.callbackPaused = paused
+            observeDisplayStateLocked(virtualDisplay?.display)
         }
+    }
+
+    private fun observeDisplayStateLocked(display: Display?) {
+        val lifecycle = displayLifecycle ?: return
+        // setSurface(null) can turn the display OFF without delivering
+        // VirtualDisplay.Callback.onPaused(). Honor both independent signals.
+        val paused = lifecycle.callbackPaused || display?.displayId != currentDisplayId ||
+            !display.isValid || display.state != Display.STATE_ON
+        if (paused == lifecycle.effectivePaused) return
+        lifecycle.effectivePaused = paused
+        frameEpoch.setPaused(paused)
+        frameRelay?.setProducerEpoch(frameEpoch.generation.takeUnless { paused })
+        if (paused) recycleFrameLocked()
+        lastFrameLock.notifyAll()
     }
 
     private fun resetSurfaceLocked() {
@@ -548,15 +660,27 @@ object VirtualDisplayController {
         val prevId = currentDisplayId
         currentDisplayId = Display.INVALID_DISPLAY
         displayLifecycle = null
+        val listener = lifecycleListener
+        if (listener != null) runCatching { lifecycleManager?.unregisterDisplayListener(listener) }
+        lifecycleListener = null
+        lifecycleManager = null
         attachedSurface = null
         activePreviewSurface = null
         previewBitmapProvider = null
-        synchronized(lastFrameLock) {
+        val relay = synchronized(lastFrameLock) {
+            val old = frameRelay
+            old?.setProducerEpoch(null)
+            relayPreview = null
+            frameRelay = null
             frameEpoch.setPaused(false)
             resetSurfaceLocked()
+            previewEpoch++
+            lastFrameLock.notifyAll()
+            old
         }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+        runCatching { relay?.close() }
         runCatching { imageReader?.close() }
         imageReader = null
         runCatching { readerThread?.quitSafely() }
@@ -1046,28 +1170,66 @@ object VirtualDisplayController {
             .put("hint", "在虚拟屏上发送返回/主页键需要 Shizuku 或无线 ADB 通道；可改用点击界面内返回按钮。")
     }
 
-    /** Captures a frame only from the selected, currently attached virtual display surface. */
+    private data class CaptureSource(
+        val surface: Surface,
+        val provider: ((Int, Int) -> Bitmap?)?,
+        val relay: VirtualDisplayFrameRelay?,
+        val dimensions: Pair<Int, Int>,
+        val epoch: Long,
+        val previewEpoch: Long,
+    )
+
+    /** Captures a frame only from the selected, currently verified virtual display. */
     fun captureScreenshotBase64(
         maxWidth: Int = 720,
         quality: Int = 68,
         expectedDisplayId: Int = activeDisplayId()
     ): JSONObject {
         val dispId = expectedDisplayId
-        val (surface, provider, source) = synchronized(lock) {
+        val source = synchronized(lock) {
             if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
-            val surface = attachedSurface?.takeIf { it.isValid } ?: return noFrameError(dispId)
-            val provider = previewBitmapProvider.takeIf { surface === activePreviewSurface }
-            Triple(surface, provider, synchronized(lastFrameLock) { displaySize() to frameEpoch.generation })
+            synchronized(lastFrameLock) {
+                observeDisplayStateLocked(virtualDisplay?.display)
+                val surface = attachedSurface?.takeIf { it.isValid } ?: return noFrameError(dispId)
+                CaptureSource(surface, previewBitmapProvider.takeIf { surface === activePreviewSurface },
+                    frameRelay, displaySize(), frameEpoch.generation, previewEpoch)
+            }
         }
-        val (dimensions, sourceEpoch) = source
-        val (drawW, drawH) = dimensions
+        val (drawW, drawH) = source.dimensions
+        val surface = source.surface
+        val sourceEpoch = source.epoch
+        val provider = source.provider
+        fun sameScopeLocked(): Boolean =
+            currentDisplayId == dispId && source.previewEpoch == previewEpoch && frameEpoch.generation == sourceEpoch &&
+                attachedSurface === surface && surface.isValid && virtualDisplay?.display?.state == Display.STATE_ON
         fun belongsToCurrentSource(): Boolean = synchronized(lastFrameLock) {
-            currentDisplayId == dispId && frameEpoch.matches(sourceEpoch) &&
-                attachedSurface === surface && surface.isValid
+            sameScopeLocked() && hasCurrentFrameLocked()
+        }
+        fun awaitRelayFrame(): Boolean = synchronized(lastFrameLock) {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                // Preserve the existing short window for a post-launch
+                // screenshot, but wake on a real frame / cancellation instead
+                // of repeatedly querying pixels or waiting a fixed delay.
+                val end = SystemClock.uptimeMillis() + 120L
+                while (sameScopeLocked() && !hasCurrentFrameLocked()) {
+                    val remaining = end - SystemClock.uptimeMillis()
+                    if (remaining <= 0L) break
+                    try {
+                        lastFrameLock.wait(remaining)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return@synchronized false
+                    }
+                }
+            }
+            sameScopeLocked() && hasCurrentFrameLocked()
         }
         val targetW = minOf(maxWidth.coerceIn(320, 1080), drawW)
         val targetH = (drawH.toFloat() * targetW / drawW.coerceAtLeast(1)).toInt().coerceAtLeast(1)
-        val capturedBmp = if (provider != null) {
+        val capturedBmp = if (source.relay != null) {
+            if (!awaitRelayFrame()) return noFrameError(dispId)
+            source.relay.capture(sourceEpoch, targetW, targetH)
+        } else if (provider != null) {
             if (!belongsToCurrentSource()) return noFrameError(dispId)
             capturePreviewBitmap(surface, targetW, targetH) { width, height ->
                 if (belongsToCurrentSource()) provider(width, height) else null

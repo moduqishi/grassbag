@@ -63,7 +63,7 @@ import kotlin.math.sin
  * - Live hardware-accelerated `TextureView` preview of the background virtual display (`displayId > 0`)
  * - Integrated real-time AI gesture telemetry overlay (tap ripples, long-press rings, swipe trails, typing pill)
  * - 3 smoothly switchable viewport sizes (Compact 148dp / Standard 188dp / Large 256dp)
- * - Magnetic edge-docked Liquid Glass pill mode (detaches TextureView to offscreen ImageReader seamlessly)
+ * - Magnetic edge-docked Liquid Glass pill mode (retains the underlying virtual display)
  * - Interactive Takeover toggle (`接管`): directly tap/swipe inside the floating monitor to control the virtual app
  * - 1-tap `主屏` (move app to Display 0), `暂停/继续`, and `急停` controls
  */
@@ -606,7 +606,9 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 val surface = PreviewSurface(Surface(st))
                 listenerSurface = surface
                 frameAvailable = false
-                if (VirtualDisplayController.attachPreviewSurface(surface.surface, previewDisplayId) { reqW, reqH ->
+                if (VirtualDisplayController.attachPreviewSurface(
+                        surface.surface, previewDisplayId, onFrameProven = { revealVerifiedFrame(surface) }
+                    ) { reqW, reqH ->
                         if (textureView === tv && frameAvailable && tv.isAvailable) {
                             runCatching { tv.getBitmap(reqW, reqH) }.getOrNull()
                         } else {
@@ -642,7 +644,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 if (textureView !== tv || ownedSurface !== source ||
                     !VirtualDisplayController.notePreviewFrame(previewDisplayId, source.surface, st.timestamp)
                 ) return
-                if (frameAvailable) return
+                revealVerifiedFrame(source)
+            }
+
+            private fun revealVerifiedFrame(source: PreviewSurface) {
+                if (textureView !== tv || ownedSurface !== source || listenerSurface !== source || frameAvailable) return
                 frameAvailable = true
                 val standby = standbyOverlay ?: return
                 standby.animate().alpha(0f).setDuration(220L)

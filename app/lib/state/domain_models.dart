@@ -985,6 +985,11 @@ class UserQuestionItem {
     required this.prompt,
     required this.options,
     this.optionDescriptions = const [],
+    this.detail,
+    this.intentKind,
+    this.callId,
+    this.approveOption,
+    this.reviewBindingMatches = true,
     this.multiSelect = false,
     this.allowFreeText = true,
   });
@@ -994,6 +999,20 @@ class UserQuestionItem {
   final String prompt;
   final List<String> options;
   final List<String> optionDescriptions;
+  final String? detail;
+  final String? intentKind;
+  final String? callId;
+  final String? approveOption;
+  final bool reviewBindingMatches;
+
+  bool get isPlanReview => intentKind == 'plan-review' || id == 'plan-review';
+  bool get hasReviewablePlan =>
+      isPlanReview && reviewBindingMatches && detail?.trim().isNotEmpty == true &&
+      callId?.trim().isNotEmpty == true && options.contains(approveOption);
+
+  bool permitsSelection(String option) => !isPlanReview ||
+      hasReviewablePlan || option == 'Keep planning';
+
   final bool multiSelect;
   final bool allowFreeText;
 
@@ -1004,6 +1023,11 @@ class UserQuestionItem {
         other.id == id &&
         other.title == title &&
         other.prompt == prompt &&
+        other.detail == detail &&
+        other.intentKind == intentKind &&
+        other.callId == callId &&
+        other.approveOption == approveOption &&
+        other.reviewBindingMatches == reviewBindingMatches &&
         other.multiSelect == multiSelect &&
         other.allowFreeText == allowFreeText &&
         listEquals(other.options, options) &&
@@ -1015,6 +1039,11 @@ class UserQuestionItem {
         id,
         title,
         prompt,
+        detail,
+        intentKind,
+        callId,
+        approveOption,
+        reviewBindingMatches,
         multiSelect,
         allowFreeText,
         Object.hashAll(options),

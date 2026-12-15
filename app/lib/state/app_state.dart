@@ -21756,6 +21756,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       return false;
     }
+    String? approvedPlanCallId;
+    if (question) {
+      final plans = _parseUserQuestionInteraction(item).allQuestions.where((q) => q.isPlanReview);
+      for (final q in plans) {
+        if (action == 'skip' && answers == null) continue;
+        if (!interactionInCurrentChat(item) || !identical(_pendingInteractionsById[id], item)) return false;
+        final entries = answers is Map ? answers['answers'] : null;
+        if (entries is! List) return false;
+        var approves = false;
+        for (final entry in entries) {
+          if (entry is! Map || entry['id'] != q.id) continue;
+          final selected = entry['selected'];
+          if (selected is! List || selected.any((option) => option is! String ||
+              !q.options.contains(option) || !q.permitsSelection(option))) {
+            return false;
+          }
+          approves = approves || selected.contains(q.approveOption);
+        }
+        if (!approves) continue;
+        final wait = item.payload['wait'];
+        final wireCallId = (wait is Map ? wait['callId'] : null) ?? item.payload['callId'];
+        if (wireCallId != null && wireCallId.toString() != q.callId) return false;
+        approvedPlanCallId = q.callId;
+      }
+    }
     final key = (client, id);
     if (_responsesInFlight.containsKey(key)) return false;
     _responsesInFlight[key] = _interactionDigest(item);
@@ -21766,7 +21791,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     var expired = false;
     try {
       final wait = item.payload['wait'];
-      final callId = (wait is Map ? wait['callId'] : null) ?? item.payload['callId'];
+      final callId = approvedPlanCallId ?? (wait is Map ? wait['callId'] : null) ?? item.payload['callId'];
       final response = await client.respondInteraction(
         id,
         decision: action,
@@ -22367,16 +22392,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         rootPayload['multiSelect'] == true ||
         rootPayload['is_multi_select'] == true ||
         rootPayload['multiple'] == true;
+    final intent = qMap['intent'];
+    String? stringValue(Object? value) => value is String ? value : null;
+    final intentCallId = intent is Map ? stringValue(intent['callId']) : null;
+    final wait = rootPayload['wait'];
+    final wireCallId = (wait is Map ? wait['callId'] : null) ?? rootPayload['callId'];
     return UserQuestionItem(
       id: qId,
       title: title,
       prompt: prompt,
+      detail: stringValue(qMap['detail']),
+      intentKind: intent is Map ? stringValue(intent['kind']) : null,
+      callId: intentCallId,
+      reviewBindingMatches: wireCallId == null || wireCallId == intentCallId,
+      approveOption: intent is Map ? stringValue(intent['approve']) : null,
       options: opts,
       optionDescriptions: descs,
       multiSelect: isMulti,
       allowFreeText: opts.isEmpty ? true : allowFreeText,
     );
   }
+
+  @visibleForTesting
+  static ActiveUserQuestion parseUserQuestionForTest(PendingInteraction item) =>
+      _parseUserQuestionInteraction(item);
 
   static ActiveUserQuestion _parseUserQuestionInteraction(PendingInteraction item) {
     final p = item.payload;

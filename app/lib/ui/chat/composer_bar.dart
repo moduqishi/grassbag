@@ -11410,6 +11410,16 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
   }
 }
 
+@visibleForTesting
+Widget buildUserQuestionTakeoverForTest(ActiveUserQuestion question) =>
+    _UserQuestionTakeoverCard(
+      question: question,
+      tier: GrassBagGlassTier.solid,
+      maxHeight: 320,
+      onSubmit: (_) async => true,
+      onCancel: () async => true,
+    );
+
 class _UserQuestionTakeoverCard extends StatefulWidget {
   const _UserQuestionTakeoverCard({
     super.key,
@@ -11550,7 +11560,8 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
     return missing;
   }
 
-  bool get _canSubmit => _items.isNotEmpty && _unansweredCount == 0 && !_submitting;
+  bool get _canSubmit => _items.isNotEmpty && _unansweredCount == 0 && !_submitting &&
+      _items.every((q) => (_selectedById[q.id] ?? const <String>{}).every(q.permitsSelection));
 
   Future<void> _confirm() async {
     if (!_canSubmit) return;
@@ -11670,6 +11681,17 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                               ),
                             ),
                           ),
+                          if (q.isPlanReview) ...[
+                            const SizedBox(height: 10),
+                            if (q.hasReviewablePlan)
+                              SelectableText(
+                                q.detail!,
+                                style: TextStyle(fontSize: 14, height: 1.5, color: t.text),
+                              )
+                            else
+                              Text('没有收到本次计划的正文，无法批准。请让助手重新提交计划。',
+                                  style: TextStyle(fontSize: 13, color: t.text2)),
+                          ],
                           const SizedBox(height: 10),
                           if (q.options.isNotEmpty)
                             Wrap(
@@ -11677,7 +11699,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                               runSpacing: 8,
                               children: [
                                 for (var i = 0; i < q.options.length; i++)
-                                  () {
+                                  if (q.permitsSelection(q.options[i])) () {
                                     final opt = q.options[i];
                                     final desc = i < q.optionDescriptions.length
                                         ? q.optionDescriptions[i]

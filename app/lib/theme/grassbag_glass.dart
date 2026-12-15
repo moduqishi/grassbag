@@ -1985,8 +1985,8 @@ class GrassBagGlass extends StatelessWidget {
   /// uses its full progress; the foreground cannot get ahead of the backdrop.
   final Curve? androidInkRevealGate;
 
-  /// Separate a control's own text from live messages moving under it.
-  /// This changes only Regular body density, not the sampler or bevel.
+  /// Separate foreground text from live messages under Android's Regular
+  /// toolbar or a text-rich sheet. This changes density, not the optics.
   final bool androidForegroundLegibility;
 
   final Clip clipBehavior;
@@ -2191,7 +2191,8 @@ class GrassBagGlass extends StatelessWidget {
               opticalStrength: opticalStrength,
               reduceDispersion: reduceDispersion,
             );
-      if (androidForegroundLegibility && kyantStyle.regularSamples > 0) {
+      if (androidForegroundLegibility &&
+          (kyantStyle.regularSamples > 0 || (useSheetSettings && !isDialog))) {
         kyantStyle = kyantStyle.copyWith(
           surfaceColor: kyantStyle.surfaceColor.withValues(alpha: 0.85),
         );

@@ -1085,6 +1085,7 @@ Future<T?> showGrassBagSheet<T>(
   bool scrollableBody = true,
   bool shrinkWrapBody = false,
   bool compactChrome = false,
+  bool androidReadableSurface = false,
   GlassMorphAnchor? morphFrom,
   Rect? morphFromRect,
   Future<bool> Function()? onWillDismiss,
@@ -1151,6 +1152,7 @@ Future<T?> showGrassBagSheet<T>(
               scrollableBody: scrollableBody,
               shrinkWrapBody: shrinkWrapBody,
               compactChrome: compactChrome,
+              androidReadableSurface: androidReadableSurface,
               onWillDismiss: onWillDismiss,
               bodyBuilder: bodyBuilder,
             );
@@ -1201,6 +1203,7 @@ class _IntrinsicLiquidGlassSheet extends StatefulWidget {
     this.scrollableBody = true,
     this.shrinkWrapBody = false,
     this.compactChrome = false,
+    this.androidReadableSurface = false,
     this.onWillDismiss,
   });
 
@@ -1218,6 +1221,7 @@ class _IntrinsicLiquidGlassSheet extends StatefulWidget {
   final bool shrinkWrapBody;
   // Smaller chrome for frequent, short lists; route, motion and keyboard stay shared.
   final bool compactChrome;
+  final bool androidReadableSurface;
   final Future<bool> Function()? onWillDismiss;
 
   @override
@@ -1498,6 +1502,9 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
     // through to the modal dismiss barrier underneath!
     final sheetCard = GestureDetector(
       behavior: HitTestBehavior.opaque,
+      // Catch blank taps without making the entire heading an accessibility
+      // button. The close control needs one separate, truthful target.
+      excludeFromSemantics: widget.androidReadableSurface,
       onTap: () {},
       child: GrassBagGlass(
       tier: widget.tier,
@@ -1505,6 +1512,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       elevated: !widget.compactChrome,
       interactiveGlow: false,
       useSheetSettings: true,
+      androidForegroundLegibility: widget.androidReadableSurface,
       clipBehavior: Clip.antiAlias,
       padding: widget.compactChrome
           ? const EdgeInsets.fromLTRB(12, 2, 12, 8)
@@ -1566,7 +1574,13 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                       ),
                     ),
                   ],
-                  if (widget.compactChrome)
+                  if (widget.androidReadableSurface)
+                    _AndroidReadableSheetHeader(
+                      title: widget.title,
+                      subtitle: widget.subtitle,
+                      onClose: () => unawaited(_requestDismiss()),
+                    )
+                  else if (widget.compactChrome)
                     Row(
                       key: const ValueKey('compact-sheet-header'),
                       children: [
@@ -1786,7 +1800,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
               ),
               // In a compact list, a fixed separate rule is enough. Standard sheets
               // retain the existing scroll-coupled header.
-              if (widget.compactChrome)
+              if (widget.compactChrome || widget.androidReadableSurface)
                 Divider(height: 1, thickness: 0.65, color: t.sep)
               else if (widget.scrollableBody)
                 ValueListenableBuilder<double>(
@@ -1881,6 +1895,9 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
               child: Builder(
                 builder: (scrimCtx) => GestureDetector(
                   behavior: HitTestBehavior.translucent,
+                  // A distinct close button represents this action to
+                  // assistive tech. The full-screen scrim is touch-only.
+                  excludeFromSemantics: widget.androidReadableSurface,
                   onTap: () {
                     // Stage 1: If an on-screen software keyboard is open, tapping outside the sheet
                     // unfocuses the keyboard first instead of destroying typed input!
@@ -3535,12 +3552,14 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
 
 void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? morphFrom}) {
   final openingScope = ref.read(appProvider).chatScope;
+  final useAndroidList = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   showGrassBagSheet(
     context,
     title: '操作权限',
     subtitle: '控制助手读写文件与执行终端命令的授权边界',
     icon: CupertinoIcons.shield_lefthalf_fill,
     preferredHeight: 392,
+    androidReadableSurface: useAndroidList,
     morphFrom: morphFrom,
     bodyBuilder: (ctx) => Consumer(
       builder: (ctx, ref, _) {
@@ -3589,51 +3608,84 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             ? state.permissionTiers
             : ref.read(appProvider).effectivePermissionTiers;
         final prefixes = state.allowedPrefixes.toList(growable: false)..sort();
+        Future<void> selectTier(PermissionTier tierItem) async {
+          if (tierItem.risky && state.activePermissionId != tierItem.id) {
+            final ok = await showGrassBagConfirmDialog(
+              ctx,
+              title: '开启高权限模式「${tierItem.name}」？',
+              message:
+                  '${tierItem.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区环境可信。',
+              confirmLabel: '确认开启',
+              isDestructive: true,
+            );
+            if (!ok || !ctx.mounted) return;
+          }
+          if (ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
+            unawaited(ctrl.setPermission(tierItem.id));
+          }
+          if (ctx.mounted) Navigator.of(ctx).pop();
+        }
+
+        Future<void> clearPrefixes() async {
+          if (prefixes.length >= 2) {
+            final ok = await showGrassBagConfirmDialog(
+              ctx,
+              title: '撤销全部自动放行规则？',
+              message: '撤销后，本会话执行上述 ${prefixes.length} 类命令时将重新询问确认。',
+              confirmLabel: '全部撤销',
+              isDestructive: true,
+            );
+            if (!ok) return;
+          }
+          ctrl.clearAllowedCommandPrefixesForActiveSession();
+        }
+
+        Widget tierRow(PermissionTier tier) {
+          final visual = resolvePermissionVisual(tier);
+          final isSelected = state.activePermissionId == tier.id;
+          return useAndroidList
+              ? _AndroidPermissionTierRow(
+                  tier: tier,
+                  icon: visual.$1,
+                  selected: isSelected,
+                  onTap: () => selectTier(tier),
+                )
+              : _SheetOptionRow(
+                  icon: visual.$1,
+                  iconColor: visual.$2,
+                  title: tier.name,
+                  badge: tier.isDefault ? '默认' : (tier.risky ? '高权限' : null),
+                  subtitle: tier.desc,
+                  selected: isSelected,
+                  warnTone: tier.risky,
+                  onTap: () => selectTier(tier),
+                );
+        }
+
+        final tierRows = [
+          for (int i = 0; i < permTiers.length; i++) ...[
+            tierRow(permTiers[i]),
+            if (i < permTiers.length - 1)
+              Divider(
+                height: 0.5,
+                indent: useAndroidList ? 42 : 62,
+                endIndent: useAndroidList ? 8 : 14,
+                color: t.sep,
+              ),
+          ],
+        ];
         return Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _SheetSectionCard(
-              children: [
-                for (int i = 0; i < permTiers.length; i++) ...[
-                  () {
-                    final visual = resolvePermissionVisual(permTiers[i]);
-                    return _SheetOptionRow(
-                      icon: visual.$1,
-                      iconColor: visual.$2,
-                      title: permTiers[i].name,
-                      badge: permTiers[i].isDefault
-                          ? '默认'
-                          : (permTiers[i].risky ? '高权限' : null),
-                      subtitle: permTiers[i].desc,
-                      selected: state.activePermissionId == permTiers[i].id,
-                      warnTone: permTiers[i].risky,
-                      onTap: () async {
-                        final tierItem = permTiers[i];
-                        if (tierItem.risky && state.activePermissionId != tierItem.id) {
-                          final ok = await showGrassBagConfirmDialog(
-                            ctx,
-                            title: '开启高权限模式「${tierItem.name}」？',
-                            message:
-                                '${tierItem.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区环境可信。',
-                            confirmLabel: '确认开启',
-                            isDestructive: true,
-                          );
-                          if (!ok || !ctx.mounted) return;
-                        }
-                        if (ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
-                          unawaited(ctrl.setPermission(tierItem.id));
-                        }
-                        if (ctx.mounted) Navigator.of(ctx).pop();
-                      },
-                    );
-                  }(),
-                  if (i < permTiers.length - 1)
-                    Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
-                ],
-              ],
-            ),
-            if (prefixes.isNotEmpty) ...[
+            if (useAndroidList) ...tierRows else _SheetSectionCard(children: tierRows),
+            if (prefixes.isNotEmpty && useAndroidList)
+              _AndroidPermissionRules(
+                prefixes: prefixes,
+                clear: clearPrefixes,
+                revoke: ctrl.revokeAllowedCommandPrefix,
+              ),
+            if (prefixes.isNotEmpty && !useAndroidList) ...[
               const SizedBox(height: 12),
               _SheetSectionCard(
                 children: [
@@ -3662,19 +3714,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
                               enablePointerGlow: false,
                               haptic: true,
                               minHitHeight: 34,
-                              onTap: () async {
-                                if (prefixes.length >= 2) {
-                                  final ok = await showGrassBagConfirmDialog(
-                                    ctx,
-                                    title: '撤销全部自动放行规则？',
-                                    message: '撤销后，本会话执行上述 ${prefixes.length} 类命令时将重新询问确认。',
-                                    confirmLabel: '全部撤销',
-                                    isDestructive: true,
-                                  );
-                                  if (!ok) return;
-                                }
-                                ctrl.clearAllowedCommandPrefixesForActiveSession();
-                              },
+                              onTap: clearPrefixes,
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                                 child: Text(
@@ -3740,6 +3780,229 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
       },
     ),
   );
+}
+
+/// Flat controls inside one optical shell. The Android route retains the
+/// same keyboard frame, drag/dismiss handling and permission callbacks.
+class _AndroidReadableSheetHeader extends StatelessWidget {
+  const _AndroidReadableSheetHeader({
+    required this.title,
+    required this.subtitle,
+    required this.onClose,
+  });
+
+  final String title;
+  final String? subtitle;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(6, 1, 0, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  key: const ValueKey('android-readable-sheet-title'),
+                  container: true,
+                  header: true,
+                  child: Text(
+                    title,
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.text),
+                  ),
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(subtitle!, style: TextStyle(fontSize: 12.5, height: 1.35, color: t.text2)),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          Semantics(
+            key: const ValueKey('android-readable-sheet-close'),
+            container: true,
+            excludeSemantics: true,
+            button: true,
+            label: '关闭',
+            onTap: onClose,
+            child: IconButton(
+              tooltip: '关闭',
+              constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+              onPressed: onClose,
+              icon: Icon(CupertinoIcons.xmark, color: t.text2, size: 16),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AndroidPermissionTierRow extends StatelessWidget {
+  const _AndroidPermissionTierRow({
+    required this.tier,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final PermissionTier tier;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final meta = [if (tier.isDefault) '默认', if (tier.risky) '高权限'];
+    return Semantics(
+      key: ValueKey('android-permission-tier-${tier.id}'),
+      container: true,
+      excludeSemantics: true,
+      checked: selected,
+      inMutuallyExclusiveGroup: true,
+      label: [tier.name, ...meta, if (tier.desc.isNotEmpty) tier.desc].join('\n'),
+      onTap: onTap,
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.993,
+        haptic: true,
+        minHitHeight: 48,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 6, 10),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 24,
+                child: Icon(
+                  icon,
+                  size: 19,
+                  color: tier.risky ? t.warn : t.text2,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          tier.name,
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text),
+                        ),
+                        if (meta.isNotEmpty)
+                          Text(
+                            meta.join(' · '),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: tier.risky ? t.warn : t.text2,
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (tier.desc.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(tier.desc, style: TextStyle(fontSize: 12.5, height: 1.36, color: t.text2)),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 22,
+                child: selected ? Icon(CupertinoIcons.check_mark, size: 17, color: t.primary) : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AndroidPermissionRules extends StatelessWidget {
+  const _AndroidPermissionRules({required this.prefixes, required this.clear, required this.revoke});
+
+  final List<String> prefixes;
+  final VoidCallback clear;
+  final ValueChanged<String> revoke;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 6),
+        Divider(height: 1, indent: 6, endIndent: 6, color: t.sep),
+        Padding(
+          padding: const EdgeInsetsDirectional.only(start: 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    '本会话已自动放行 (${prefixes.length})',
+                    style: TextStyle(fontSize: 13, color: t.text, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: t.err,
+                  minimumSize: const Size(48, 48),
+                ),
+                onPressed: clear,
+                child: const Text('全部撤销'),
+              ),
+            ],
+          ),
+        ),
+        for (final prefix in prefixes)
+          Semantics(
+            container: true,
+            excludeSemantics: true,
+            button: true,
+            label: '撤销自动放行：$prefix',
+            onTap: () => revoke(prefix),
+            child: GrassBagSpringTap(
+              onTap: () => revoke(prefix),
+              pressedScale: 0.993,
+              haptic: true,
+              minHitHeight: 48,
+              child: Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 6, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        prefix,
+                        style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text2),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Icon(CupertinoIcons.xmark, size: 15, color: t.text2),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 void showModelSheet(

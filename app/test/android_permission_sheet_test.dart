@@ -1,0 +1,193 @@
+import 'dart:ui' show SemanticsAction;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/main.dart';
+import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _RecordingPermissions extends GrassBagController {
+  final selected = <String>[];
+
+  @override
+  Future<void> setPermission(String permId) async {
+    // Capture the exact UI decision; the separate live-host tests still
+    // exercise the real setter and its Temporary Chat boundaries.
+    selected.add(permId);
+  }
+}
+
+Finder _key(String label) => find.byKey(ValueKey(label));
+Finder _tier(String id) => _key('android-permission-tier-$id');
+Finder get _close => _key('android-readable-sheet-close');
+
+Future<_RecordingPermissions> _openApp(WidgetTester t,
+    {bool narrow = false}) async {
+  t.view.devicePixelRatio = 1;
+  t.view.physicalSize = narrow ? const Size(320, 680) : const Size(412, 915);
+  if (narrow) t.platformDispatcher.textScaleFactorTestValue = 2;
+  addTearDown(t.view.reset);
+  addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+  final ctrl = _RecordingPermissions();
+  ctrl.state = ctrl.state.copyWith(
+    onboardingCompleted: true,
+    glassTier: GrassBagGlassTier.solid,
+    activeSessionId: 'permission-test-session',
+    activePermissionId: 'workspace-write',
+  );
+  await t.pumpWidget(ProviderScope(
+    overrides: [appProvider.overrideWith((_) => ctrl)],
+    child: const GrassBagApp(skipLaunchGate: true),
+  ));
+  await t.pumpAndSettle();
+  return ctrl;
+}
+
+Future<void> _menu(WidgetTester t) async {
+  await t.tap(_key('composer-plus-btn'));
+  await t.pumpAndSettle();
+  final permission = _key('composer-plus-permission');
+  await t.ensureVisible(permission);
+  await t.pumpAndSettle();
+  expect(permission.hitTestable(), findsOneWidget);
+  await t.tap(permission.hitTestable());
+  await t.pumpAndSettle();
+  expect(_close.hitTestable(), findsOneWidget);
+}
+
+void main() {
+  setUp(() {
+    GrassBagController.disableAutoAppUpdateCheck = true;
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+  });
+
+  testWidgets(
+    'Android permission sheet separates close and marked radio rows and requires explicit high privilege',
+    (t) async {
+      final ctrl = await _openApp(t);
+      final semantics = t.ensureSemantics();
+      try {
+        await _menu(t);
+        final heading = t
+            .getSemantics(_key('android-readable-sheet-title'))
+            .getSemanticsData();
+        expect(heading.label, '操作权限');
+        expect(heading.hasAction(SemanticsAction.tap), isFalse);
+        final close = t.getSemantics(_close).getSemanticsData();
+        expect(close.hasAction(SemanticsAction.tap), isTrue);
+        expect(close.label, '关闭');
+        expect(t.getSize(_close).shortestSide, greaterThanOrEqualTo(48));
+        for (final tier in kPermissionTiers) {
+          final finder = _tier(tier.id);
+          final data = t.getSemantics(finder).getSemanticsData();
+          final properties = t.widget<Semantics>(finder).properties;
+          expect(data.label, contains(tier.name));
+          expect(data.label, contains(tier.desc));
+          expect(properties.inMutuallyExclusiveGroup, isTrue);
+          expect(properties.checked, tier.id == 'workspace-write');
+          expect(t.getSize(finder).shortestSide, greaterThanOrEqualTo(48));
+          if (tier.risky) expect(data.label, contains('高权限'));
+        }
+        await t.tap(_close);
+        await t.pumpAndSettle();
+        expect(_close, findsNothing);
+        expect(ctrl.selected, isEmpty);
+
+        await _menu(t);
+        await t.tap(_tier('danger-full-access'));
+        await t.pumpAndSettle();
+        expect(find.text('开启高权限模式「完全权限」？'), findsOneWidget);
+        expect(find.textContaining('无需逐条询问'), findsOneWidget);
+        expect(ctrl.selected, isEmpty);
+        await t.tap(find.text('取消'));
+        await t.pumpAndSettle();
+        expect(_close, findsOneWidget);
+        expect(ctrl.selected, isEmpty);
+
+        await t.tap(_tier('danger-full-access'));
+        await t.pumpAndSettle();
+        await t.tap(find.text('确认开启'));
+        await t.pumpAndSettle();
+        expect(ctrl.selected, ['danger-full-access']);
+        expect(_close, findsNothing);
+      } finally {
+        semantics.dispose();
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump(const Duration(seconds: 12));
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'Android narrow permission sheet and per-session rules are reachable at 2x text with keyboard',
+    (t) async {
+      final ctrl = await _openApp(t, narrow: true);
+      ctrl.state = ctrl.state.copyWith(
+        sessionAllowedCommandPrefixes: const {
+          'git status',
+          'list local notes',
+          'show saved recipes',
+        },
+      );
+      final edit = find.byType(EditableText).first;
+      const draft = 'Existing synthetic local draft';
+      try {
+        await t.enterText(edit, draft);
+        await _menu(t);
+        // The real '+' hands off focus and dismisses Gboard. Exercise
+        // the sheet during insets delivery, before that keyboard settles.
+        t.view.viewInsets = const FakeViewPadding(bottom: 262);
+        await t.pumpAndSettle();
+        expect(t.takeException(), isNull);
+        expect(t.getRect(_close).bottom, lessThanOrEqualTo(680 - 262));
+
+        // The existing list scrolls below the title instead of cutting
+        // off the risk description at large type or above the IME.
+        final risky = _tier('danger-full-access');
+        await t.ensureVisible(risky);
+        await t.pumpAndSettle();
+        expect(risky.hitTestable(), findsOneWidget);
+
+        final prefix = find.text('git status');
+        await t.ensureVisible(prefix);
+        await t.pumpAndSettle();
+        await t.tap(prefix.hitTestable());
+        await t.pumpAndSettle();
+        expect(ctrl.state.sessionAllowedCommandPrefixes,
+            {'list local notes', 'show saved recipes'});
+        expect(ctrl.selected, isEmpty);
+
+        final revokeAll = find.widgetWithText(TextButton, '全部撤销');
+        await t.ensureVisible(revokeAll);
+        await t.pumpAndSettle();
+        await t.tap(revokeAll.hitTestable());
+        await t.pumpAndSettle();
+        expect(find.text('撤销全部自动放行规则？'), findsOneWidget);
+        await t.tap(find.text('取消').hitTestable());
+        await t.pumpAndSettle();
+        expect(ctrl.state.sessionAllowedCommandPrefixes, hasLength(2));
+
+        await t.tap(revokeAll.hitTestable());
+        await t.pumpAndSettle();
+        await t.tap(find.text('全部撤销').hitTestable().last);
+        await t.pumpAndSettle();
+        expect(ctrl.state.sessionAllowedCommandPrefixes, isEmpty);
+        expect(ctrl.selected, isEmpty);
+
+        await t.tap(_close);
+        await t.pumpAndSettle();
+        expect(t.widget<EditableText>(edit).controller.text, draft);
+        expect(t.takeException(), isNull);
+      } finally {
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump(const Duration(seconds: 12));
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+}

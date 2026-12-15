@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -46,6 +47,7 @@ void main() {
   String? pending;
   String pinResult = 'requested';
   Completer<String?>? delay;
+  Completer<String?>? historyGate;
   setUp(() {
     GrassBagController.disableAutoAppUpdateCheck = true;
     SharedPreferences.setMockInitialValues({});
@@ -56,8 +58,14 @@ void main() {
     calls.clear();
     pending = null;
     delay = null;
+    historyGate = null;
     pinResult = 'requested';
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'storage.readJson' &&
+          call.arguments['name'] == 'offline_history_v1.json' &&
+          historyGate != null) {
+        return historyGate!.future;
+      }
       if (call.method.startsWith('miniapp.')) calls.add(call);
       if (call.method == 'miniapp.pinHome') return pinResult;
       if (call.method == 'miniapp.takeHome') {
@@ -593,6 +601,134 @@ void main() {
     expect(retired.first.arguments, {'prefix': MiniAppHome.prefix(first.id)});
     await end(t);
   });
+
+  testWidgets('cold Android shortcut survives restoring cached ordinary chat identity', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final pkg = await install();
+    final key = await MiniAppHome.ticket(pkg);
+    await store.saveMiniAppKv(pkg.id, {'count': 7});
+    const sessionId = 'offline-startup-fixture';
+    expect(await store.saveHostContexts({
+      'local': {'lastSessionId': sessionId},
+    }), isTrue);
+    final history = Completer<String?>();
+    final ticket = Completer<String?>();
+    historyGate = history;
+    delay = ticket;
+    final ctrl = await app(t, fullGate: true);
+    try {
+      for (var i = 0; i < 4 && !calls.any((c) => c.method == 'miniapp.takeHome'); i++) {
+        await frames(t);
+      }
+      expect(calls.where((c) => c.method == 'miniapp.takeHome'), isNotEmpty);
+      final starting = ctrl.state.chatScope;
+      expect(starting.session, isNull);
+      expect(starting.temporary, isFalse);
+      history.complete(jsonEncode({
+        'local': {
+          'savedAt': 1000,
+          'sessions': {
+            sessionId: {
+              'id': sessionId,
+              'title': '启动恢复样例',
+              'turns': [
+                {'turnId': 'one', 'userText': '归档样例', 'assistantText': '已保存'},
+              ],
+            },
+          },
+        },
+      }));
+      await t.idle();
+      expect(ctrl.state.activeSessionId, sessionId, reason: 'The real startup loader must restore the saved ordinary conversation.');
+      expect(ctrl.state.sessionRenderGen, starting.generation,
+          reason: 'Restoring a cached ID is not new user navigation.');
+      delay = null;
+      ticket.complete(key);
+      await frames(t);
+      expect(runner, findsOneWidget);
+      expect(find.text('轮次7'), findsOneWidget);
+    } finally {
+      if (!history.isCompleted) history.complete(null);
+      if (!ticket.isCompleted) ticket.complete(null);
+      historyGate = null;
+      delay = null;
+      await end(t);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final change in ['next-chat', 'private-roundtrip', 'queued-while-private']) {
+    testWidgets('pending Android launcher wake keeps its original context ($change)', (t) async {
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final pkg = await install();
+      final key = await MiniAppHome.ticket(pkg);
+      await store.saveMiniAppKv(pkg.id, {'count': 7});
+      final ctrl = await app(t);
+      try {
+        if (change == 'next-chat') {
+          ctrl.state = ctrl.state.copyWith(activeSessionId: 'ordinary-origin');
+          await frames(t);
+        }
+        final origin = ctrl.state.chatScope;
+        final delayed = Completer<String?>();
+        delay = delayed;
+        int reads() => calls.where((c) => c.method == 'miniapp.takeHome').length;
+        final before = reads();
+        ctrl.onMiniAppHomeWake!();
+        await t.idle();
+        expect(reads(), before + 1, reason: 'The native ticket read must already be awaiting a reply.');
+        expect(runner, findsNothing);
+
+        if (change == 'next-chat') {
+          ctrl.startNewChat();
+          expect(ctrl.state.activeSessionId, isNull);
+        } else {
+          ctrl.startTemporaryChat(announce: false);
+          expect(ctrl.state.isTemporaryChat, isTrue);
+          if (change == 'queued-while-private') {
+            pending = key;
+            ctrl.onMiniAppHomeWake!();
+            await t.idle();
+            expect(reads(), before + 1, reason: 'The second wake must be coalesced, not take the ticket early.');
+          }
+          ctrl.exitTemporaryChat(silent: true);
+          expect(ctrl.state.isTemporaryChat, isFalse);
+          expect(ctrl.state.activeSessionId, origin.session);
+        }
+        expect(ctrl.state.activeHostId, origin.host);
+        expect(ctrl.state.chatScope, isNot(origin));
+        if (change == 'queued-while-private') {
+          // The shell may also wake on resume after leaving Temporary Chat.
+          // It cannot relabel the existing private request as ordinary.
+          ctrl.onMiniAppHomeWake!();
+          await t.idle();
+          expect(reads(), before + 1);
+        }
+
+        delay = null;
+        delayed.complete(change == 'queued-while-private' ? null : key);
+        await frames(t);
+        expect(runner, findsNothing, reason: 'A launcher wake must not open after its original context has changed.');
+        expect(find.byType(GbMiniAppHostRunner, skipOffstage: false), findsNothing);
+        expect(find.text(change == 'queued-while-private'
+            ? '请在普通会话中重新打开桌面快捷方式'
+            : '界面已切换，请从桌面重新打开小程序'), findsOneWidget);
+        expect(pending, isNull);
+        expect(await store.loadMiniAppKv(pkg.id), {'count': 7});
+
+        // An empty resume must not replay the rejected wake, but a fresh tap
+        // from the current ordinary conversation may still open saved data.
+        await wake(t, ctrl, null);
+        expect(runner, findsNothing);
+        await wake(t, ctrl, key);
+        expect(runner, findsOneWidget);
+        expect(find.text('轮次7'), findsOneWidget);
+        await back(t);
+      } finally {
+        delay = null;
+        await end(t);
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   testWidgets(
       'temporary, modal, payload and host change block shortcut without deferred replay',

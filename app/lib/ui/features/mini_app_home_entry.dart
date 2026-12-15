@@ -8,6 +8,8 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../ui_adapter/ui_adapter.dart';
 
+typedef _HomeWakeScope = ({String host, bool temporary, int generation});
+
 /// Serializes launcher wakes without blocking the navigator for the lifetime
 /// of a project. A rejected wake is consumed, never revived on a later resume.
 final class MiniAppHomeEntry {
@@ -21,7 +23,16 @@ final class MiniAppHomeEntry {
   Route<void>? _homeRoute;
   String? _homeTicket;
   bool _readingHome = false;
-  bool _readHomeAgain = false;
+  _HomeWakeScope? _queuedWakeScope;
+
+  // Cold start may fill the saved conversation ID without changing the
+  // interaction context. Capture the host and navigation generation, never
+  // the conversation itself. User navigation and privacy changes retire it.
+  static _HomeWakeScope _scopeOf(GrassBagAppState state) => (
+        host: state.activeHostId,
+        temporary: state.isTemporaryChat,
+        generation: state.sessionRenderGen,
+      );
 
   Future<void> consume(BuildContext context, WidgetRef ref) async {
     final native = GrassBagNativeBridge.instance;
@@ -34,44 +45,53 @@ final class MiniAppHomeEntry {
         (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
       return;
     }
+    final scope = _scopeOf(ref.read(appProvider));
     if (_readingHome) {
-      _readHomeAgain = true;
+      // The native inbox has one latest-tap slot, with no identity on a wake.
+      // Do not let a later resume attach an older queued tap to a new context.
+      _queuedWakeScope ??= scope;
       return;
     }
+    await _takeInScope(context, ref, scope);
+  }
+
+  Future<void> _takeInScope(
+    BuildContext context,
+    WidgetRef ref,
+    _HomeWakeScope scope,
+  ) async {
     _readingHome = true;
-    try {
-      // Do not retain chat contents or history in the route builder.
-      final host = ref.read(appProvider).activeHostId;
-      final wasTemporary = ref.read(appProvider).isTemporaryChat;
-      final ticket = await native.takeMiniAppHome();
-      if (ticket == null || !context.mounted) return;
-      bool scoped() {
-        if (!context.mounted || wasTemporary) return false;
-        final now = ref.read(appProvider);
-        final lifecycle = WidgetsBinding.instance.lifecycleState;
-        return !now.isTemporaryChat &&
-            host == now.activeHostId &&
-            (lifecycle == null || lifecycle == AppLifecycleState.resumed);
+    void warn(String message) {
+      if (context.mounted) {
+        ref.read(appProvider.notifier).showToast(message, tone: ToastTone.warn);
       }
+    }
 
-      void warn(String message) {
-        if (context.mounted) {
-          ref
-              .read(appProvider.notifier)
-              .showToast(message, tone: ToastTone.warn);
-        }
-      }
-
-      if (!scoped()) {
+    bool refuseStaleWake() {
+      if (!context.mounted) return true;
+      final current = _scopeOf(ref.read(appProvider));
+      if (scope.temporary || current.temporary) {
         warn('请在普通会话中重新打开桌面快捷方式');
-        return;
+        return true;
       }
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (current != scope ||
+          (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+        warn('界面已切换，请从桌面重新打开小程序');
+        return true;
+      }
+      return false;
+    }
+
+    try {
+      final ticket = await GrassBagNativeBridge.instance.takeMiniAppHome();
+      if (ticket == null || refuseStaleWake()) return;
       final registry = GbMiniAppRegistry.instance;
       await registry.ensureLoaded();
       final pkg = await MiniAppHome.resolve(registry.customApps, ticket);
       final permissions = GbMiniAppPermissionManager.instance;
       if (pkg != null) await permissions.ensureLoaded();
-      if (!context.mounted || !scoped()) return;
+      if (!context.mounted || refuseStaleWake()) return;
       if (pkg == null || !identical(registry.findById(pkg.id), pkg)) {
         warn('桌面入口已失效，请在工坊重新添加');
         return;
@@ -95,7 +115,7 @@ final class MiniAppHomeEntry {
       beforeOpen();
       final route = GrassBagPageRoute<void>(
         settings: const RouteSettings(name: '/miniapp/home'),
-        builder: (_) => _InstalledMiniAppHome(pkg: pkg, hostId: host),
+        builder: (_) => _InstalledMiniAppHome(pkg: pkg, hostId: scope.host),
       );
       _homeRoute = route;
       _homeTicket = ticket;
@@ -106,16 +126,13 @@ final class MiniAppHomeEntry {
         }
       }));
     } catch (_) {
-      if (context.mounted) {
-        ref
-            .read(appProvider.notifier)
-            .showToast('暂时无法打开，请稍后从桌面重试', tone: ToastTone.warn);
-      }
+      warn('暂时无法打开，请稍后从桌面重试');
     } finally {
       _readingHome = false;
-      if (_readHomeAgain && context.mounted) {
-        _readHomeAgain = false;
-        unawaited(consume(context, ref));
+      final queuedScope = _queuedWakeScope;
+      _queuedWakeScope = null;
+      if (queuedScope != null && context.mounted) {
+        unawaited(_takeInScope(context, ref, queuedScope));
       }
     }
   }

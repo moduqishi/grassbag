@@ -92,6 +92,10 @@ class _MockEphemeralHost {
   final permissionSelections = <(String, String)>[];
   int roleCalls = 0;
   final planCalls = <bool>[];
+  final planControlCommands = <String>[];
+  final planSideMessages = <String>[];
+  Completer<void>? holdPlanReceipt;
+  bool rejectPlanReceipt = false;
   int teamCalls = 0;
 
   bool wrongOrder = false;
@@ -251,6 +255,18 @@ class _MockEphemeralHost {
       if (req.method == 'POST' && (path.endsWith('/commands') || path.endsWith('/team'))) {
         if (path.endsWith('/commands')) {
           planCalls.add(req.uri.queryParameters['ephemeral'] == 'true');
+          final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+          final command = body['command']?.toString() ?? '';
+          planControlCommands.add(command);
+          // The official command takes an optional user message, not an "on" token.
+          if (command.startsWith('/plan ') && command != '/plan off') {
+            planSideMessages.add(command.substring('/plan '.length));
+          }
+          await holdPlanReceipt?.future;
+          if (rejectPlanReceipt) {
+            await resJson({'v': 1, 'ok': false, 'kind': 'error', 'text': 'synthetic plan rejection'});
+            return;
+          }
         } else {
           teamCalls++;
         }
@@ -801,37 +817,197 @@ void main() {
     });
   }
 
+  void useSyntheticAndroidLocal(GrassBagController ctrl) {
+    final host = ctrl.state.activeHost;
+    ctrl.state = ctrl.state.copyWith(hosts: [
+      for (final item in ctrl.state.hosts)
+        if (item.id == host.id) ManagedHost.fromJson({...item.toJson(), 'isLocal': true}) else item,
+    ]);
+  }
+
+  testWidgets('permission UI: Android home shows the real updated default without creating a chat', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost()
+      ..advertiseLocalAndroid = true
+      ..configuredPermission = 'workspace-write'
+      ..configuredRole = 'standard'
+      ..stableModelDefault = true
+      ..ordinaryHistory = '合成聊天';
+    final scope = ProviderContainer();
+    final ctrl = (await tester.runAsync(() async {
+      final c = await connectOrdinary(host, provided: scope);
+      await waitUntil(() => host.permissionReads > 0 && c.state.presets.length == 3);
+      c.startNewChat();
+      useSyntheticAndroidLocal(c);
+      return c;
+    }))!;
+    ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: scope, child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    Future<void> frame() async {
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+        await tester.pump(const Duration(milliseconds: 110));
+      }
+      expect(tester.takeException(), isNull);
+    }
+    try {
+      await frame();
+      final home = find.byType(ChatEmptyState);
+      expect(home, findsOneWidget);
+      final before = ctrl.state.activePermission;
+      expect(before.id, 'workspace-write');
+      await tester.tap(find.descendant(of: home, matching: find.text(before.name)).hitTestable());
+      await frame();
+      await tester.tap(find.byKey(const ValueKey('android-permission-tier-read-only')).hitTestable());
+      await frame();
+      expect(find.descendant(of: home, matching: find.text('只读模式')), findsOneWidget);
+      expect(ctrl.state.activePermissionId, 'read-only');
+      expect(host.permissionSelections, isEmpty);
+      expect(host.configuredPermission, 'read-only');
+      expect(host.settingsWrites, hasLength(1));
+      expect(host.createPayloads, isEmpty);
+      expect(host.attemptIds, isEmpty);
+      await tester.runAsync(() => ctrl.setConversationPermission('workspace-write'));
+      await frame();
+      expect(find.descendant(of: home, matching: find.text(before.name)), findsOneWidget);
+      expect(find.descendant(of: home, matching: find.textContaining('待应用')), findsNothing);
+    } finally {
+      ctrl.startNewChat();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  test('permission UI: rapid Android live reversal serializes host writes without a stale result', () async {
+    final host = _MockEphemeralHost()
+      ..advertiseLocalAndroid = true
+      ..configuredPermission = 'workspace-write'
+      ..ordinaryHistory = '合成聊天'
+      ..holdPermission = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    useSyntheticAndroidLocal(ctrl);
+    final first = ctrl.setConversationPermission('read-only');
+    await waitUntil(() => host.permissionSelections.isNotEmpty);
+    final latest = ctrl.setConversationPermission('workspace-write');
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(host.permissionSelections, [('sess-saved-1', 'read-only')]);
+    } finally {
+      host.holdPermission!.complete();
+      await Future.wait([first, latest]);
+    }
+    expect(host.permissionSelections, [('sess-saved-1', 'read-only'), ('sess-saved-1', 'workspace-write')]);
+    expect(ctrl.state.activePermissionId, 'workspace-write');
+    expect(host.settingsWrites, isEmpty);
+  });
+
+  for (final temporary in [false, true]) {
+    for (final rejected in [false, true]) {
+      test('permission UI: first plan uses control only and waits for DSH (temp=$temporary, reject=$rejected)', () async {
+        final host = _MockEphemeralHost()
+          ..advertiseLocalAndroid = true
+          ..ordinaryHistory = '合成聊天'
+          ..holdPlanReceipt = Completer<void>()
+          ..rejectPlanReceipt = rejected;
+        final ctrl = temporary ? await connectTemporary(host) : await connectOrdinary(host);
+        if (!temporary) ctrl.startNewChat();
+        useSyntheticAndroidLocal(ctrl);
+        expect(await ctrl.setPlanMode(true), isTrue);
+        expect(host.planControlCommands, isEmpty);
+        final future = ctrl.sendPrompt('唯一的合成用户消息');
+        await waitUntil(() => host.planControlCommands.isNotEmpty);
+        try {
+          expect(host.planControlCommands, ['/plan']);
+          expect(host.planSideMessages, isEmpty);
+          expect(host.planCalls, [temporary]);
+          expect(host.attemptIds, isEmpty);
+        } finally {
+          host.holdPlanReceipt!.complete();
+        }
+        expect(await future, !rejected);
+        expect(host.attemptIds, hasLength(rejected ? 0 : 1));
+        expect(host.lastPrompt, rejected ? isNull : '唯一的合成用户消息');
+        expect(host.settingsWrites, isEmpty);
+        if (temporary && rejected) {
+          await waitUntil(() => host.deletedEphemeralIds.isNotEmpty);
+        }
+      });
+    }
+
+    test('permission UI: live plan reversal is control only without another send (temp=$temporary)', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseLocalAndroid = true
+        ..ordinaryHistory = '合成聊天';
+      final ctrl = temporary ? await connectTemporary(host) : await connectOrdinary(host);
+      if (!temporary) ctrl.startNewChat();
+      useSyntheticAndroidLocal(ctrl);
+      expect(await ctrl.sendPrompt('唯一的已有消息'), isTrue);
+      final sid = ctrl.state.activeSessionId;
+      final ids = List<String>.of(host.attemptIds);
+      final queued = List<Map<String, dynamic>>.of(host.queue);
+      host.holdPlanReceipt = Completer<void>();
+      final enter = ctrl.setPlanMode(true);
+      await waitUntil(() => host.planControlCommands.isNotEmpty);
+      final exit = ctrl.setPlanMode(false);
+      try {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect(host.planControlCommands, ['/plan']);
+        expect(ctrl.state.selectedPlanMode, isFalse);
+      } finally {
+        host.holdPlanReceipt!.complete();
+      }
+      expect(await enter, isFalse); // Superseded, not a transport failure.
+      expect(await exit, isTrue);
+      expect(host.planControlCommands, ['/plan', '/plan off']);
+      expect(host.planCalls, [temporary, temporary]);
+      expect(host.planSideMessages, isEmpty);
+      expect(host.attemptIds, ids);
+      expect(host.queue, queued);
+      expect(ctrl.state.activeSessionId, sid);
+      expect(ctrl.state.planMode, isFalse);
+      expect(host.settingsWrites, isEmpty);
+    });
+  }
+
   for (final rejected in [false, true]) {
-    test('permission receipt: Android draft never sends before scoped receipt (rejected=$rejected)', () async {
+    test('permission receipt: Android home confirms a real default immediately, without empty history (reject=$rejected)', () async {
       final host = _MockEphemeralHost()
         ..advertiseLocalAndroid = true
         ..configuredPermission = 'workspace-write'
         ..ordinaryHistory = '原对话'
-        ..overlayRejectionStatus = 422
-        ..holdPermission = Completer<void>()
-        ..refusePermission = rejected;
+        ..overlayRejectionStatus = (rejected ? 422 : null)
+        ..holdPermissionDefault = Completer<void>();
       final ctrl = await connectOrdinary(host);
       ctrl.startNewChat();
-      final living = ctrl.state.activeHost;
-      ctrl.state = ctrl.state.copyWith(hosts: [
-        for (final item in ctrl.state.hosts)
-          if (item.id == living.id) ManagedHost.fromJson({...item.toJson(), 'isLocal': true}) else item,
-      ]);
+      useSyntheticAndroidLocal(ctrl);
       final prior = ctrl.state.activePermissionId;
-      await ctrl.setConversationPermission('read-only');
+      final choose = ctrl.setConversationPermission('read-only');
+      await waitUntil(() => host.settingsWrites.isNotEmpty);
       expect(ctrl.state.activePermissionId, prior);
-      expect(host.settingsWrites, isEmpty);
-      expect(host.permissionSelections, isEmpty);
-      final send = ctrl.sendPrompt('确认前不要发送');
-      await waitUntil(() => host.permissionSelections.isNotEmpty);
-      expect(host.permissionSelections.single.$2, 'read-only');
+      expect(ctrl.state.composerPermission.id, prior);
+      expect(host.configuredPermission, 'workspace-write');
+      expect(await ctrl.sendPrompt('权限未确认前不发'), isFalse);
+      expect(host.createPayloads, isEmpty);
       expect(host.attemptIds, isEmpty);
-      expect(ctrl.state.activePermissionId, prior);
-      host.holdPermission!.complete();
-      expect(await send, !rejected);
-      expect(host.attemptIds, hasLength(rejected ? 0 : 1));
-      expect(host.settingsWrites, isEmpty);
+      expect(host.permissionSelections, isEmpty);
+      host.holdPermissionDefault!.complete();
+      await choose;
       expect(ctrl.state.activePermissionId, rejected ? prior : 'read-only');
+      expect(ctrl.state.composerPermission.id, rejected ? prior : 'read-only');
+      expect(host.configuredPermission, rejected ? 'workspace-write' : 'read-only');
+      expect(host.settingsWrites, hasLength(1));
+      expect(host.permissionSelections, isEmpty);
+      expect(host.createPayloads, isEmpty);
+      if (rejected) {
+        expect(ctrl.state.toast?.text, contains('主机配置覆盖'));
+      } else {
+        expect(await ctrl.sendPrompt('只按已确认的权限发送'), isTrue);
+        expect(host.createPayloads.single['permission'], 'read-only');
+      }
     });
   }
 

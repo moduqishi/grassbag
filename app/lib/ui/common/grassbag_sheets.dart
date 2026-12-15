@@ -3568,6 +3568,8 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             (s) => (
               permissionTiers: s.permissionTiers,
               activePermissionId: s.activePermissionId,
+              request: s.pendingChatPermission,
+              selection: s.composerPermission.id,
               allowedPrefixes: s.sessionAllowedCommandPrefixes,
             ),
           ),
@@ -3609,6 +3611,10 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             : ref.read(appProvider).effectivePermissionTiers;
         final prefixes = state.allowedPrefixes.toList(growable: false)..sort();
         Future<void> selectTier(PermissionTier tierItem) async {
+          if (state.request?.preset == tierItem.id) {
+            Navigator.of(ctx).pop();
+            return;
+          }
           if (tierItem.risky && state.activePermissionId != tierItem.id) {
             final ok = await showGrassBagConfirmDialog(
               ctx,
@@ -3620,7 +3626,8 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             );
             if (!ok || !ctx.mounted) return;
           }
-          if (ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
+          if (ref.read(appProvider).pendingChatPermission == state.request &&
+              ctrl.canApplyPermissionChoice(openingScope, state.activePermissionId, tierItem)) {
             unawaited(ctrl.setConversationPermission(tierItem.id));
           }
           if (ctx.mounted) Navigator.of(ctx).pop();
@@ -3642,7 +3649,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
 
         Widget tierRow(PermissionTier tier) {
           final visual = resolvePermissionVisual(tier);
-          final isSelected = state.activePermissionId == tier.id;
+          final isSelected = state.selection == tier.id;
           return useAndroidList
               ? _AndroidPermissionTierRow(
                   tier: tier,

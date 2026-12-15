@@ -80,7 +80,6 @@ class ChatEmptyState extends ConsumerWidget {
           hostNeedsAuth: s.activeHost.needsAuth,
           hostLastError: s.activeHost.lastError,
           hostLastErrorCode: s.activeHost.lastErrorCode,
-          activePermission: s.activePermission,
           activePreset: s.activePreset,
           activeWorkspace: s.activeWorkspaceDisplayName,
           connectionPhase: s.connectionPhase,
@@ -101,7 +100,6 @@ class ChatEmptyState extends ConsumerWidget {
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final perm = state.activePermission;
     final tip = kEmptyTips[state.tipIndex % kEmptyTips.length];
     final rt = state.nativeRuntimeStatus;
     final isAndroidNative = GrassBagNativeBridge.instance.isAndroidNative;
@@ -487,14 +485,20 @@ class ChatEmptyState extends ConsumerWidget {
                   margin: const EdgeInsets.symmetric(horizontal: 5),
                   color: t.sep,
                 ),
-                _SetupItem(
-                  icon: perm.risky
-                      ? CupertinoIcons.exclamationmark_shield_fill
-                      : CupertinoIcons.shield,
-                  label: perm.name,
-                  warnTone: perm.risky,
-                  onTap: () => showPermissionSheet(context, ref),
-                ),
+                Consumer(builder: (context, ref, _) {
+                  final permission = ref.watch(appProvider.select(
+                    (s) => (label: s.composerPermissionLabel, risky: s.composerPermission.risky),
+                  ));
+                  return _SetupItem(
+                    key: const ValueKey('empty-chat-permission'),
+                    icon: permission.risky
+                        ? CupertinoIcons.exclamationmark_shield_fill
+                        : CupertinoIcons.shield,
+                    label: permission.label,
+                    warnTone: permission.risky,
+                    onTap: () => showPermissionSheet(context, ref),
+                  );
+                }),
                 Container(
                   width: 0.6,
                   height: 14,

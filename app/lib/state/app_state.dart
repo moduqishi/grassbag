@@ -1135,6 +1135,8 @@ bool get defaultEnterToSendForPlatform =>
     defaultTargetPlatform == TargetPlatform.linux;
 
 typedef ChatSessionScope = ({String host, String? session, bool temporary, int generation});
+typedef ChatPermissionRequest = ({ChatSessionScope scope, String preset, bool draft});
+typedef ChatPlanRequest = ({ChatSessionScope scope, bool enabled});
 enum MiniAppLaunchDecision { requested, chatChanged, revisionChanged, unavailable }
 
 /// The device answers a chat tool only once its foreground route accepts or
@@ -1193,6 +1195,8 @@ class GrassBagAppState {
     this.sidebarWorkspaceFilter,
     this.activePresetId = 'standard',
     this.activePermissionId = 'workspace-write',
+    this.chatPermissionRequest,
+    this.chatPlanRequest,
     this.permissionTiers = kPermissionTiers,
     this.planMode = false,
     this.teamMode = false,
@@ -1406,6 +1410,8 @@ class GrassBagAppState {
   final String? sidebarWorkspaceFilter;
   final String activePresetId;
   final String activePermissionId;
+  final ChatPermissionRequest? chatPermissionRequest;
+  final ChatPlanRequest? chatPlanRequest;
   final List<PermissionTier> permissionTiers;
   final bool planMode;
   final bool teamMode;
@@ -1504,6 +1510,16 @@ class GrassBagAppState {
     temporary: isTemporaryChat, generation: sessionRenderGen,
   );
   ChatQueueScope get queueScope => chatScope;
+
+  ChatPermissionRequest? get pendingChatPermission {
+    final request = chatPermissionRequest;
+    if (request == null) return null;
+    return request.scope == chatScope ? request : null;
+  }
+
+  ChatPlanRequest? get pendingChatPlan =>
+      chatPlanRequest?.scope == chatScope ? chatPlanRequest : null;
+  bool get selectedPlanMode => pendingChatPlan?.enabled ?? planMode;
 
   final List<QueuedMessageItem> queuedMessages;
   final int backgroundQueueRevision;
@@ -1831,6 +1847,18 @@ class GrassBagAppState {
         (p) => p.id == activePermissionId,
         orElse: () => effectivePermissionTiers.first,
       );
+
+  // Labels may describe a draft request; authorizing decisions still use
+  // activePermissionId and, for native actions, the acknowledged session.
+  PermissionTier get composerPermission {
+    final request = pendingChatPermission;
+    final id = request?.draft == true ? request!.preset : activePermissionId;
+    return effectivePermissionTiers.where((p) => p.id == id).firstOrNull ??
+        kPermissionTiers.where((p) => p.id == id).firstOrNull ??
+        PermissionTier(id: id, name: id == 'custom' ? '自定义权限' : '权限待确认', desc: '');
+  }
+
+  String get composerPermissionLabel => composerPermission.name;
 
   bool get hasAvailableModels => modelGroups.any((g) => g.models.isNotEmpty);
 
@@ -2206,6 +2234,10 @@ class GrassBagAppState {
     bool clearSidebarWorkspaceFilter = false,
     String? activePresetId,
     String? activePermissionId,
+    ChatPermissionRequest? chatPermissionRequest,
+    bool clearChatPermissionRequest = false,
+    ChatPlanRequest? chatPlanRequest,
+    bool clearChatPlanRequest = false,
     List<PermissionTier>? permissionTiers,
     bool? planMode,
     bool? teamMode,
@@ -2457,6 +2489,8 @@ class GrassBagAppState {
           : (sidebarWorkspaceFilter ?? this.sidebarWorkspaceFilter),
       activePresetId: activePresetId ?? this.activePresetId,
       activePermissionId: activePermissionId ?? this.activePermissionId,
+      chatPermissionRequest: clearChatPermissionRequest ? null : chatPermissionRequest ?? this.chatPermissionRequest,
+      chatPlanRequest: clearChatPlanRequest ? null : chatPlanRequest ?? this.chatPlanRequest,
       permissionTiers: permissionTiers ?? this.permissionTiers,
       planMode: planMode ?? this.planMode,
       teamMode: teamMode ?? this.teamMode,
@@ -2814,7 +2848,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _modelSelectionGen = 0;
   int _presetSelectionGen = 0;
   int _permissionSelectionGen = 0;
-  ({ChatSessionScope scope, String preset})? _draftConversationPermission;
   int _inFlightModelSelections = 0;
   String? _lastAutoSyncedDefaultKey;
   int _marketSearchSeq = 0;
@@ -9363,7 +9396,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _invalidateChatSelections() {
-    _draftConversationPermission = null;
+    if (state.chatPermissionRequest != null || state.chatPlanRequest != null) {
+      state = state.copyWith(clearChatPermissionRequest: true, clearChatPlanRequest: true);
+    }
     _permissionSelectionGen++;
     _presetSelectionGen++;
     _planSelectionGen++;
@@ -13568,15 +13603,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> setPermission(String permId) => _setPermission(permId);
 
   Future<void> setConversationPermission(String permId) {
-    // The bundled Android profile deliberately owns a sandbox overlay. Its host
-    // default is immutable through settings/update; DSH's independent session
-    // command is still the authority for a user-approved conversation choice.
     final localAndroid = GrassBagNativeBridge.instance.isAndroidNative &&
         state.activeHost.isLocal && state.liveCapabilities?.host.isLocalAndroid == true;
-    return localAndroid ? _setPermission(permId, conversationOnly: true) : setPermission(permId);
+    // The ordinary home had always selected the host's default. On a blank
+    // home there is no DSH session to switch, so write/read the real default;
+    // never create an empty chat or defer a failed write until the first send.
+    // Once a local session exists, its strict per-session endpoint is enough.
+    return _setPermission(permId,
+        conversationOnly: localAndroid && state.activeSessionId != null,
+        locallyScoped: localAndroid);
   }
 
-  Future<void> _setPermission(String permId, {bool conversationOnly = false}) async {
+  Future<void> _setPermission(String permId, {bool conversationOnly = false, bool locallyScoped = false}) async {
     final client = _liveClient;
     if (client == null) {
       showToast('请先连接到运行中的 DSH 主机后再修改权限策略', tone: ToastTone.warn);
@@ -13589,58 +13627,97 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull ??
         (temporaryDraftAuto ? const PermissionTier(id: 'auto', name: '自动', desc: '') : null);
     if (perm == null) return;
-    final myPermGen = ++_permissionSelectionGen;
-    _draftConversationPermission = null;
-    final prev = state.activePermissionId;
     final scope = state.chatScope;
-    final sid = state.activeSessionId;
-    final isTempScope = state.isTemporaryChat || isEphemeralSessionId(sid);
-    bool stillOwnsChoice() =>
-        _isStillLive(client) && myPermGen == _permissionSelectionGen && state.chatScope == scope;
+    final sid = scope.session;
+    final isTempScope = scope.temporary || isEphemeralSessionId(sid);
+    if (sid?.startsWith('pending-session-') == true) {
+      showToast('对话正在创建，请稍候再切换权限', tone: ToastTone.warn);
+      return;
+    }
+    final myPermGen = ++_permissionSelectionGen;
+    final hostGen = _hostConnectGen;
+    bool sameScope() => _isStillLive(client, gen: hostGen) && state.chatScope == scope;
+    bool stillOwnsChoice() => sameScope() && myPermGen == _permissionSelectionGen;
     if (isTempScope) {
       _temporaryPermissionOverride = true;
     } else {
       _lastOrdinaryPermissionPick = myPermGen;
     }
 
-    // Temporary Chat and the session-only auto mode never write a host default.
-    // Persistent choices are not effective (including on Android) until DSH
-    // confirms what actually applies, not merely while an HTTP write is in flight.
-    if (conversationOnly && !isTempScope && sid == null) {
-      _draftConversationPermission = (scope: scope, preset: permId);
-      showToast('新对话将请求「${perm.name}」，主机默认权限不变', tone: ToastTone.info);
+    if (sid == null && isTempScope) {
+      // An empty Temporary Chat must not write a host default or create a
+      // durable session merely because its controls were used.
+      state = state.copyWith(activePermissionId: permId,
+          chatPermissionRequest: (scope: scope, preset: permId, draft: true));
       return;
     }
-    if (conversationOnly && sid?.startsWith('pending-session-') == true) {
-      showToast('对话正在创建，请稍候再切换权限', tone: ToastTone.warn);
+    if (sid == null && permId == 'auto') {
+      showToast('「自动」只能在已打开的对话里切换，默认权限不变', tone: ToastTone.info);
       return;
     }
+    state = state.copyWith(chatPermissionRequest: (scope: scope, preset: permId, draft: false));
     if (!conversationOnly && !isTempScope && permId != 'auto') {
       final applied = await _writePermissionDefault(client, permId, stillOwnsChoice);
-      if (!stillOwnsChoice() || !applied) return;
+      if (!stillOwnsChoice()) return;
+      if (!applied) {
+        _permissionSelectionGen++;
+        state = state.copyWith(clearChatPermissionRequest: true);
+        return;
+      }
     }
-    if (sid != null && !sid.startsWith('pending-session-')) {
+
+    if (sid != null) {
+      // A generation check alone cannot protect the DSH host from out-of-order
+      // PUTs. Serialize each session; a superseded write not yet started is skipped.
       try {
-        await client.setSessionPermission(sid, permId);
-        if (!stillOwnsChoice()) return;
+        final applied = await _serializeNamespaceWrite(
+          'chat-permission:$hostGen:$sid', () async {
+            if (!stillOwnsChoice()) return false;
+            await _setScopedSessionPermission(client, sid, permId);
+            if (!sameScope()) return false;
+            // If a later request is queued, keep showing it; remember THIS
+            // receipt so rejection of the later request retains the host truth.
+            state = state.copyWith(activePermissionId: permId);
+            _syncNativeChatPermissionPreset(permId);
+            return true;
+          },
+        );
+        if (!stillOwnsChoice() || !applied) return;
       } catch (e) {
         if (stillOwnsChoice()) {
-          _syncNativeChatPermissionPreset(prev);
+          _permissionSelectionGen++;
+          state = state.copyWith(clearChatPermissionRequest: true);
           showError('同步当前会话权限失败', error: e);
         }
         return;
       }
     }
     if (stillOwnsChoice()) {
-      state = state.copyWith(activePermissionId: permId);
+      _permissionSelectionGen++;
+      final refreshConfirmedLocalDefault = locallyScoped && sid == null && !isTempScope;
+      state = state.copyWith(activePermissionId: permId, clearChatPermissionRequest: true,
+          permissionTiers: refreshConfirmedLocalDefault ? [
+            for (final tier in state.effectivePermissionTiers)
+              PermissionTier(id: tier.id, name: tier.name, desc: tier.desc,
+                  risky: tier.risky, isDefault: tier.id == permId),
+          ] : null);
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
-      // Draft-only choices must not grant native phone actions before DSH has a session.
-      if (!isTempScope || sid != null) _syncNativeChatPermissionPreset(permId);
+      if (sid == null && !isTempScope) _syncNativeChatPermissionPreset(permId);
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
-      if (!conversationOnly && !isTempScope && permId != 'auto') {
-        // Update other permission surfaces after a confirmed default write.
+      if (!locallyScoped && !conversationOnly && !isTempScope && permId != 'auto') {
         unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
       }
+    }
+  }
+
+  Future<void> _setScopedSessionPermission(GbridgeClient client, String sid, String preset) async {
+    final receipt = await client.setSessionPermission(sid, preset);
+    if ((receipt['sessionId'] != null && receipt['sessionId'] != sid) ||
+        (receipt['preset'] != null && receipt['preset'] != preset) ||
+        (receipt['ok'] != true && receipt['preset'] == null &&
+         receipt['kind'] != 'success')) {
+      throw const GbridgeException(status: 409,
+          code: 'gbridge/permission_receipt_mismatch', message: 'DSH 未确认这条会话的所选权限');
     }
   }
 
@@ -13732,28 +13809,69 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
+  Future<void> _setScopedPlanMode(GbridgeClient client, String sid, bool enabled, {required bool ephemeral}) async {
+    // Official DSH parses /plan [off|message]. In particular "/plan on"
+    // sends the literal user message "on", so never emit it to the host.
+    final reply = await client.executeSlashCommand(sid,
+        command: enabled ? '/plan' : '/plan off', ephemeral: ephemeral);
+    final body = reply['result'];
+    final outcome = body is Map ? body['result'] ?? body : null;
+    if (reply['ok'] == false || reply['kind'] == 'error' ||
+        (outcome is Map && (outcome['kind'] == 'error' || outcome['ok'] == false)) ||
+        (reply['ok'] != true && reply['kind'] != 'success' &&
+         (outcome is! Map || outcome['kind'] != 'success'))) {
+      throw GbridgeException(status: 422, code: 'gbridge/plan_mode_not_confirmed',
+          message: reply['text']?.toString().trim().isNotEmpty == true
+              ? reply['text'].toString() : 'DSH 未确认计划模式');
+    }
+  }
+
   Future<bool> setPlanMode(bool enabled) async {
     final client = _liveClient;
-    final selectionGen = ++_planSelectionGen;
-    final prev = state.planMode;
-    state = state.copyWith(planMode: enabled);
-    final sid = state.activeSessionId;
-    if (client != null && sid != null && !sid.startsWith('pending-session-')) {
-      try {
-        await client.executeSlashCommand(
-          sid,
-          command: enabled ? '/plan on' : '/plan off',
-          ephemeral: state.isTemporaryChat || isEphemeralSessionId(sid),
-        );
-        if (!_isStillLive(client) || selectionGen != _planSelectionGen || state.activeSessionId != sid) return false;
-      } catch (e) {
-        if (!_isStillLive(client) || selectionGen != _planSelectionGen || state.activeSessionId != sid) return false;
-        state = state.copyWith(planMode: prev);
-        showError('切换计划模式失败', error: e);
-        return false;
-      }
+    final scope = state.chatScope;
+    final sid = scope.session;
+    if (sid?.startsWith('pending-session-') == true) {
+      showToast('对话正在创建，请稍候再切换计划模式', tone: ToastTone.warn);
+      return false;
     }
-    showToast(enabled ? '已开启计划模式' : '已关闭计划模式', tone: ToastTone.info);
+    final selectionGen = ++_planSelectionGen;
+    if (sid == null) {
+      state = state.copyWith(planMode: enabled, clearChatPlanRequest: true);
+      return true;
+    }
+    if (client == null) {
+      showToast('连接 DSH 后才能切换当前会话的计划模式', tone: ToastTone.warn);
+      return false;
+    }
+    final hostGen = _hostConnectGen;
+    bool sameScope() => _isStillLive(client, gen: hostGen) && state.chatScope == scope;
+    bool current() => sameScope() && selectionGen == _planSelectionGen;
+    if (state.pendingChatPlan == null && state.planMode == enabled) return true;
+    state = state.copyWith(chatPlanRequest: (scope: scope, enabled: enabled));
+    try {
+      final applied = await _serializeNamespaceWrite(
+        'chat-plan:$hostGen:$sid', () async {
+          if (!current()) return false;
+          await _setScopedPlanMode(client, sid, enabled,
+              ephemeral: scope.temporary || isEphemeralSessionId(sid));
+          if (!sameScope()) return false;
+          state = state.copyWith(planMode: enabled);
+          return true;
+        },
+      );
+      if (!current() || !applied) return false;
+      _planSelectionGen++;
+      _pendingStreamPlanMode = null;
+      state = state.copyWith(clearChatPlanRequest: true);
+    } catch (e) {
+      if (!current()) return false;
+      _planSelectionGen++;
+      state = state.copyWith(clearChatPlanRequest: true);
+      showError('切换计划模式失败', error: e);
+      return false;
+    }
+    showToast(state.isStreaming ? '计划模式将在下一步切换' : enabled ? '已开启计划模式' : '已关闭计划模式',
+        tone: ToastTone.info);
     return true;
   }
 
@@ -19534,7 +19652,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return true;
     }
     if (trimmed == '/plan') {
-      await setPlanMode(!state.planMode);
+      await setPlanMode(!state.selectedPlanMode);
       return true;
     }
     if (trimmed == '/plan on') {
@@ -19576,16 +19694,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('${h.name} · DSH v${h.dshVersion} · $nsCount 组配置 · $epCount RPC', tone: ToastTone.info);
       return true;
     }
-    final heldPermission = _draftConversationPermission;
-    final draftPermission = !temporary && state.activeSessionId == null &&
-            heldPermission?.scope == state.chatScope
-        ? heldPermission?.preset : null;
-    if (draftPermission != null && _liveClient == null) {
-      showToast('无法确认新对话权限，请重新连接本机 DSH 后发送', tone: ToastTone.warn);
+    if (state.pendingChatPermission?.draft == false || state.pendingChatPlan != null) {
+      showToast('正在确认会话模式，消息尚未发送', tone: ToastTone.info);
+      return false;
+    }
+    if (state.activeSessionId == null && state.planMode && _liveClient == null) {
+      showToast('尚未连接 DSH，无法确认计划模式，消息未发送', tone: ToastTone.warn);
       return false;
     }
     if (state.activeSessionId == null && _unconfirmedOrdinaryPermission != null &&
-        draftPermission == null && !(temporary && _temporaryPermissionOverride)) {
+        !(temporary && _temporaryPermissionOverride)) {
       showToast('未能确认主机的对话权限，请在「+」中重新选择操作权限后发送', tone: ToastTone.warn);
       return false;
     }
@@ -19684,7 +19802,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               cwd: (!isTempSlashCreate && activeWsItem?.explicit != true) ? activeCwd : null,
               title: isTempSlashCreate ? null : trimmed,
               presetId: safePresetId,
-              permission: draftPermission == null ? state.activePermissionId : null,
+              permission: state.activePermissionId,
               provider: effProvider.isEmpty ? null : effProvider,
               model: effModelId.isEmpty ? null : effModelId,
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
@@ -19696,19 +19814,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _destroyEphemeralSessionOnServer(sid, clientOverride: slashClient);
               }
               return false;
-            }
-            if (draftPermission != null) {
-              try {
-                await slashClient.setSessionPermission(sid, draftPermission);
-              } catch (e) {
-                if (sameSlashScope()) showError('未确认新对话权限，指令未发送', error: e);
-                return false;
-              }
-              if (!sameSlashScope() || state.chatScope != heldPermission?.scope) return false;
-              if (_draftConversationPermission == heldPermission) _draftConversationPermission = null;
-              _unconfirmedOrdinaryPermission = null;
-              state = state.copyWith(activePermissionId: draftPermission);
-              _syncNativeChatPermissionPreset(draftPermission);
             }
             if (isTempSlashCreate) {
               _ephemeralSessionIds.add(sid);
@@ -20132,6 +20237,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final prevTempId = sessionId;
           final createCompleter = Completer<String?>();
           _pendingSessionCreateCompleters[prevTempId] = createCompleter;
+          String? provisionalSessionForPlan;
           try {
             final effModel = state.effectiveActiveModelEntry;
             final effProvider = (effModel != null && effModel.providerId.isNotEmpty)
@@ -20155,7 +20261,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               // Omit eager title so DSH avoids a blocking pre-send `session/rename` RPC
               // and lets AI auto-titling replace the local optimistic snippet after Turn 1.
               presetId: safePresetId,
-              permission: draftPermission == null ? state.activePermissionId : null,
+              permission: state.activePermissionId,
               provider: effProvider.isEmpty ? null : effProvider,
               model: effModelId.isEmpty ? null : effModelId,
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
@@ -20169,18 +20275,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               }
               return false;
             }
-            if (draftPermission != null) {
-              await sendClient.setSessionPermission(created.id, draftPermission);
+            if (initialPlanMode) {
+              provisionalSessionForPlan = created.id;
+              try {
+                await _setScopedPlanMode(sendClient, created.id, true, ephemeral: isEphemeralSend);
+              } catch (_) {
+                throw const GbridgeException(status: 422, code: 'gbridge/plan_mode_not_confirmed',
+                    message: 'DSH 未确认计划模式，消息未发送');
+              }
               if (!_isStillLive(sendClient, gen: sendGen)) {
-                throw const GbridgeException(status: 409,
-                    code: 'gbridge/permission_context_retired', message: '原会话已切换');
+                if (isEphemeralSend) _destroyEphemeralSessionOnServer(created.id, clientOverride: sendClient);
+                throw const GbridgeException(status: 409, code: 'gbridge/permission_context_retired',
+                    message: '原会话已切换');
               }
-              if (_draftConversationPermission == heldPermission) _draftConversationPermission = null;
-              if (state.activeSessionId == prevTempId && state.sessionRenderGen == heldPermission?.scope.generation) {
-                _unconfirmedOrdinaryPermission = null;
-                state = state.copyWith(activePermissionId: draftPermission);
-                _syncNativeChatPermissionPreset(draftPermission);
-              }
+              provisionalSessionForPlan = null;
             }
             if (created.setupWarnings.isNotEmpty) {
               final stepLabels = created.setupWarnings
@@ -20337,13 +20445,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               _cacheSessionTurns(sessionId, nextTurns);
             }
             final postCreateTasks = <Future<Object?>>[];
-            if (initialPlanMode) {
-              postCreateTasks.add(
-                sendClient
-                    .executeSlashCommand(sessionId, command: '/plan on', ephemeral: isEphemeralSend)
-                    .catchError((_) => <String, dynamic>{}),
-              );
-            }
             for (final g in stagedGoals) {
               postCreateTasks.add(
                 sendClient
@@ -20371,6 +20472,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _pendingSessionCreateCompleters.remove(prevTempId);
             if (isEphemeralSend) {
               _ephemeralSessionIds.remove(prevTempId);
+              if (provisionalSessionForPlan != null) {
+                _destroyEphemeralSessionOnServer(provisionalSessionForPlan, clientOverride: sendClient);
+              }
             }
             if (!createCompleter.isCompleted) createCompleter.complete(null);
             if (!_isStillLive(sendClient, gen: sendGen)) return false;
@@ -20398,11 +20502,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _noticeTemporarySendFailure(
                   e is GbridgeException && e.code == 'gbridge/ephemeral_unsupported'
                       ? GbridgeException.ephemeralUnsupported.message
-                      : '临时会话创建失败，未发送。请重新发送',
+                      : e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
+                          ? 'DSH 未确认计划模式，消息未发送'
+                          : '临时会话创建失败，未发送。请重新发送',
                 );
               }
             } else if (!requireHostAcceptance) {
-              showError(draftPermission == null ? '创建 DSH 会话失败' : '未确认新对话权限，消息未发送', error: e);
+              showError(e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
+                  ? '未应用计划模式，消息未发送'
+                  : '创建 DSH 会话失败', error: e);
             }
             return false;
           }
@@ -25560,7 +25668,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final blank = next.activeSessionId == null;
       final ordinary = blank && !next.isTemporaryChat;
       final applyPermission = ordinary && _permissionSelectionGen == hydratePermissionGen &&
-          _unconfirmedOrdinaryPermission == null;
+          next.pendingChatPermission == null && _unconfirmedOrdinaryPermission == null;
       final applyPreset = ordinary && _presetSelectionGen == hydratePresetGen;
       final seedPermission = blank && !applyPermission && !_temporaryPermissionOverride &&
           _lastOrdinaryPermissionPick <= hydratePermissionGen &&

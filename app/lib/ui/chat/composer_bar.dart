@@ -3637,7 +3637,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final snap = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final perm = snap.activePermission;
+    final perm = snap.composerPermission;
     final isMobileCameraCapable = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
             defaultTargetPlatform == TargetPlatform.iOS);
@@ -3679,7 +3679,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           selected: snap.planMode,
           accentColor: t.dusk,
           badge: snap.planMode ? '已开启' : null,
-          onTap: () => unawaited(ctrl.setPlanMode(!snap.planMode)),
+          onTap: () => unawaited(ctrl.setPlanMode(!snap.selectedPlanMode)),
         ),
         GrassBagContextMenuItem(
           label: snap.isTemporaryChat ? '引用沙箱文件 (@)' : '引用工作区文件 (@)',
@@ -3924,7 +3924,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           icon: CupertinoIcons.list_bullet_indent,
           selected: snap.planMode,
           accentColor: t.dusk,
-          onTap: () => unawaited(ctrl.setPlanMode(!snap.planMode)),
+          onTap: () => unawaited(ctrl.setPlanMode(!snap.selectedPlanMode)),
         ),
       ],
     );
@@ -10266,8 +10266,9 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
       appProvider.select(
         (s) => (
           activePreset: s.activePreset,
-          activePermission: s.activePermission,
-          planMode: s.planMode,
+          activePermission: s.composerPermission,
+          permissionLabel: s.composerPermissionLabel,
+          planMode: s.selectedPlanMode,
           teamMode: s.teamMode,
           isTemporaryChat: s.isTemporaryChat,
           hostIsLocal: s.activeHost.isLocal,
@@ -10324,9 +10325,9 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           AndroidPlusAction('permission', '操作权限',
               perm.risky ? CupertinoIcons.exclamationmark_shield : CupertinoIcons.lock_shield,
               routed(() => showPermissionSheet(context, ref)),
-              detail: perm.name, warning: perm.risky),
+              detail: slice.permissionLabel, warning: perm.risky),
           AndroidPlusAction('plan', '计划模式', CupertinoIcons.list_bullet_indent,
-              () => inScope(() => unawaited(ctrl.setPlanMode(!ref.read(appProvider).planMode))),
+              () => inScope(() => unawaited(ctrl.setPlanMode(!ref.read(appProvider).selectedPlanMode))),
               value: slice.planMode),
         ],
         additionalActions: [
@@ -10570,7 +10571,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       haptic: true,
                       borderRadius: 12,
                       onTap: () {
-                        unawaited(ctrl.setPlanMode(!slice.planMode));
+                        unawaited(ctrl.setPlanMode(!ref.read(appProvider).selectedPlanMode));
                       },
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),

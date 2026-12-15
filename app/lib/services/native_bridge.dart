@@ -7,6 +7,20 @@ import 'package:flutter/services.dart';
 import '../data/grassbag_storage.dart';
 import '../ui/web/web_embed.dart';
 
+enum LocalBridgeState {
+  unknown,
+  missing,
+  bundled,
+  different;
+
+  String get description => switch (this) {
+    unknown => '暂无法确认当前插件版本',
+    missing => '尚未安装，随本机引擎初始化',
+    bundled => '当前使用 App 随附版本',
+    different => '本机版本与本 App 随附版本不同',
+  };
+}
+
 @immutable
 class NativeRuntimeStatus {
   const NativeRuntimeStatus({
@@ -23,6 +37,7 @@ class NativeRuntimeStatus {
     this.dshBootstrapVersion = '',
     this.dshPrevVersion = '',
     this.bridgeVersion = '0.1.0',
+    this.localBridgeState = LocalBridgeState.unknown,
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
     this.executorMode = 'proot',
     this.configuredExecutorMode = 'proot',
@@ -75,6 +90,12 @@ class NativeRuntimeStatus {
       dshBootstrapVersion: m['dshBootstrapVersion']?.toString() ?? '',
       dshPrevVersion: m['dshPrevVersion']?.toString() ?? '',
       bridgeVersion: m['bridgeVersion']?.toString() ?? '0.1.0',
+      localBridgeState: switch (m['localBridgeState']) {
+        'missing' => LocalBridgeState.missing,
+        'bundled' => LocalBridgeState.bundled,
+        'different' => LocalBridgeState.different,
+        _ => LocalBridgeState.unknown,
+      },
       containerVersion: m['containerVersion']?.toString() ?? 'Ubuntu 24.04.5 · Node 24.22.3',
       executorMode: execMode,
       configuredExecutorMode: m['configuredExecutorMode']?.toString() ?? execMode,
@@ -124,6 +145,7 @@ class NativeRuntimeStatus {
   final String dshBootstrapVersion;
   final String dshPrevVersion;
   final String bridgeVersion;
+  final LocalBridgeState localBridgeState;
   final String containerVersion;
   final String executorMode;
   final String configuredExecutorMode;

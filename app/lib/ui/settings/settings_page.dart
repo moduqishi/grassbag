@@ -70,7 +70,7 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.mcp: 'mcp 工具 服务器 协议 stdio sse http server',
   SettingsSection.plugins: '插件 市场 扩展 模块 cordis plugin market',
   SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu dsh proot tawcroot',
-  SettingsSection.local: '本机 容器 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
+  SettingsSection.local: '本机 容器 插件 gbridge 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
   SettingsSection.appearance:
       '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 通透 着色 柔化 高光 dark light glass theme accent liquid frosted solid refraction dispersion tint diffusion highlights',
   SettingsSection.permissions:
@@ -4313,6 +4313,38 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             ),
           ],
           if (isAndroidLocal) ...[
+            const SizedBox(height: 16),
+            GrassBagGroupedSection(
+              header: '本机插件',
+              dividerIndent: 62,
+              footer: '目前通过 App 更新安装新版。本机插件与电脑配对插件独立。',
+              children: [
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.link,
+                    color: t.primary,
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: const Text('gbridge 桥接插件'),
+                  subtitle: Text(rt.localBridgeState.description),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.arrow_down_circle,
+                    color: t.primary,
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: const Text('检查 App 更新'),
+                  showChevron: true,
+                  onTap: () {
+                    unawaited(showAppUpdateSheet(context, ref));
+                    unawaited(ctrl.checkForAppUpdate());
+                  },
+                ),
+              ],
+            ),
             const SizedBox(height: 16),
             GrassBagGroupedSection(
               header: '本机容器初始化与维护',

@@ -11,6 +11,7 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
+import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
@@ -158,6 +159,31 @@ void main() {
     SharedPreferences.resetStatic();
     GrassBagStorage.instance.resetCacheForTest();
     SharedPreferencesStorePlatform.instance = store;
+  });
+
+  testWidgets('Android local engine exposes plugin state and only the App update path', (tester) async {
+    final ctrl = await _app(tester, local);
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(tester);
+    final row = find.text('gbridge 桥接插件');
+    expect(row, findsOneWidget);
+    expect(find.text('暂无法确认当前插件版本'), findsOneWidget);
+    ctrl.state = ctrl.state.copyWith(
+      nativeRuntimeStatus: NativeRuntimeStatus.fromMap({'localBridgeState': 'bundled'}),
+    );
+    await _pump(tester);
+    expect(find.text('当前使用 App 随附版本'), findsOneWidget);
+    final check = find.text('检查 App 更新');
+    await tester.ensureVisible(check);
+    await _pump(tester);
+    await tester.tap(check);
+    await _pump(tester);
+    expect(find.text('应用版本与更新'), findsOneWidget);
+    expect(local.calls, isEmpty);
+    await _close(tester);
   });
 
   for (final narrow in [false, true]) {

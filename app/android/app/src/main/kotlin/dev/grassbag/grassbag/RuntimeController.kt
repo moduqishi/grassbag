@@ -2791,6 +2791,16 @@ class RuntimeController private constructor(
         val effectiveExec = activeExecutorUsed ?: configuredExec
         val canRollback = lkgSlot != activeSlot && isSlotExtracted(lkgSlot)
         val manifest = bundled.loadManifest()
+        val bundledBridgeSha = manifest?.optJSONObject("artifacts")
+            ?.optJSONObject("gbridge")?.optString("sha256").orEmpty()
+        val installedBridgeSha = m.optString("gbridgeSha256_$activeSlot", "")
+        val activeSlotDir = if (activeSlot == "slot-b") slotB else slotA
+        val localBridgeState = when {
+            !extracted || !File(activeSlotDir, "dsh-gbridge/lib/index.js").isFile -> "missing"
+            installedBridgeSha.isEmpty() || bundledBridgeSha.isEmpty() -> "unknown"
+            installedBridgeSha == bundledBridgeSha -> "bundled"
+            else -> "different"
+        }
         val hasPayloads = bundled.hasBundledRuntimePayloads()
         val dlEstimate = estimatePendingRemoteDownload(manifest, m, activeSlot, containerOk, slotOk)
         val toolkits = cachedInstalledToolkits ?: if (inColdBoot) {
@@ -2815,6 +2825,7 @@ class RuntimeController private constructor(
                 ?: m.optString("dshVersion", "").ifBlank { "检测中" } else "未安装"),
             "dshBootstrapVersion" to manifest?.optString("dshVersion", "").orEmpty(),
             "dshPrevVersion" to (if (canRollback) m.optString("dshPrevVersion", "") else ""),
+            "localBridgeState" to localBridgeState,
             "bridgeVersion" to m.optString("bridgeVersion", manifest?.optString("bridgeVersion", "0.2.0") ?: "0.2.0"),
             "containerVersion" to m.optString("containerVersion", manifest?.optString("containerVersion", "Ubuntu 24.04.5 · Node 24.22.3") ?: "Ubuntu 24.04.5 · Node 24.22.3"),
             "executorMode" to effectiveExec,

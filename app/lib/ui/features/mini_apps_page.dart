@@ -46,22 +46,37 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     unawaited(GbMiniAppPermissionManager.instance.ensureLoaded());
   }
 
-  void _launchApp(GbMiniAppPackage pkg) {
-    if (pkg.isScripting && ScriptingPackageImporter.isExtensionOnly(pkg.entryFile)) {
-      ref.read(appProvider.notifier).showToast('系统扩展仅支持查看和编辑源码', tone: ToastTone.info);
-      unawaited(_openEditor(pkg));
+  void _launchApp(GbMiniAppPackage pkg, {bool replaceCurrent = false}) {
+    if (!mounted) return;
+    final installed = _registry.findById(pkg.id);
+    if (!identical(installed, pkg)) {
+      ref.read(appProvider.notifier).showToast(
+        installed == null ? '小程序已删除，无法打开' : '小程序已更新，请从工坊重新打开',
+        tone: ToastTone.warn,
+      );
       return;
     }
-    Navigator.of(context).push(
-      GrassBagPageRoute<void>(
-        builder: (_) => GbMiniAppHostRunner(
-          package: pkg,
-          onOpenHostSettings: widget.onOpenHostSettings,
-          onEditSchema: () => _openEditor(pkg, replaceCurrent: false),
-          onAiTune: (ctxPrompt) => _handOffMiniAppToMainChat(pkg, ctxPrompt),
-        ),
+    if (pkg.isScripting && ScriptingPackageImporter.isExtensionOnly(pkg.entryFile)) {
+      ref.read(appProvider.notifier).showToast('系统扩展仅支持查看和编辑源码', tone: ToastTone.info);
+      unawaited(_openEditor(pkg, replaceCurrent: replaceCurrent));
+      return;
+    }
+    final route = GrassBagPageRoute<void>(
+      builder: (_) => GbMiniAppHostRunner(
+        package: pkg,
+        installedOnly: true,
+        onReopenInstalled: (latest) => _launchApp(latest, replaceCurrent: true),
+        onOpenHostSettings: widget.onOpenHostSettings,
+        onEditSchema: () => _openEditor(pkg, replaceCurrent: false),
+        onAiTune: (ctxPrompt) => _handOffMiniAppToMainChat(pkg, ctxPrompt),
       ),
     );
+    final nav = Navigator.of(context);
+    if (replaceCurrent) {
+      unawaited(nav.pushReplacement(route));
+    } else {
+      unawaited(nav.push(route));
+    }
   }
 
   Future<void> _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) async {

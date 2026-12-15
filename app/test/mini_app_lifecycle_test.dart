@@ -258,6 +258,98 @@ void main() {
     expect(registry.previousVersion('backup-2'), isNull);
   });
 
+  testWidgets('saved from the active runner’s editor does not resume the retired source',
+      (t) async {
+    const older = '旧版计数';
+    const newer = '新版计数';
+    final installed = await t.runAsync(() => GbMiniAppTestRunner.handleDshMiniAppRpc(
+      op: 'build',
+      payload: {
+        'appId': _tsId,
+        'name': _tsName,
+        'files': {'index.tsx': _source(older)},
+      },
+      approveBuild: (_) async => true,
+    ));
+    expect(installed?['saved'], true);
+    final initial = registry.findById(_tsId)!;
+    await openApp(t);
+    try {
+      await _tap(t, find.text(_tsName).first);
+      expect(find.text('$older · 0'), findsOneWidget);
+      await _tap(t, find.text('增加次数'));
+      expect(find.text('$older · 1'), findsOneWidget);
+      await _tap(t, find.byTooltip('小程序菜单'));
+      await _tap(t, find.text('编辑源码'));
+      final ide = find.byType(MiniAppStudioIdePage);
+      expect(ide, findsOneWidget);
+      final editor = find.descendant(of: ide, matching: find.byType(TextField)).last;
+      expect(t.widget<TextField>(editor).controller!.text, contains('function Counter'));
+      await t.enterText(editor, _source(newer));
+      await _frames(t);
+      await _tap(t, find.text('保存'));
+      final saved = registry.findById(_tsId)!;
+      expect(saved.updatedAtMs, greaterThan(initial.updatedAtMs));
+      expect(saved.files['index.tsx'], contains(newer));
+      await _back(t);
+      expect(ide, findsNothing);
+      expect(find.text('$older · 1'), findsNothing,
+          reason: 'Changing the installed revision in the runner’s own editor must retire its old UI.');
+      expect(find.text('小程序已有新版本'), findsOneWidget);
+      expect(find.text('$newer · 1'), findsNothing, reason: 'Do not execute source until the user opens it.');
+      expect(await storage.loadMiniAppKv(_tsId), {'count': 1});
+      await _tap(t, find.text('打开已保存的版本'));
+      expect(find.text('$newer · 1'), findsOneWidget);
+      await _tap(t, find.text('增加次数'));
+      await _back(t);
+      expect(find.byType(MiniAppsCenterPage), findsOneWidget);
+      await _tap(t, find.text(_tsName).first);
+      expect(find.text('$newer · 2'), findsOneWidget);
+
+      // A removed installed app cannot be relaunched, including the still
+      // visible fullscreen route. Its real data cleanup remains authoritative.
+      await t.runAsync(() => registry.deleteCustomApp(_tsId));
+      await _frames(t);
+      expect(find.text('小程序已删除'), findsOneWidget);
+      expect(find.text('打开已保存的版本'), findsNothing);
+      expect(find.text('增加次数'), findsNothing);
+      await _back(t);
+      expect(find.text(_tsName), findsNothing);
+      expect(await storage.loadMiniAppKv(_tsId), isEmpty);
+    } finally {
+      await _end(t);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+
+  testWidgets('a deleted workshop entry never launches a stale installed program',
+      (t) async {
+    await registry.upsertCustomApp(GbMiniAppPackage(
+      id: _tsId,
+      name: _tsName,
+      initialPage: '',
+      pages: const {},
+      runtimeKind: GbMiniAppRuntimeKind.scripting,
+      entryFile: 'index.tsx',
+      files: {'index.tsx': _source('已安装')},
+    ));
+    await openApp(t);
+    try {
+      await openMenu(t, _tsName);
+      expect(find.text('立即运行'), findsOneWidget);
+      // A separate authorized edit surface finishes deletion after this
+      // option was built. Do not apply it to a detached preview.
+      await t.runAsync(() => registry.deleteCustomApp(_tsId));
+      await _tap(t, find.text('立即运行'));
+      expect(find.text('小程序已删除，无法打开'), findsOneWidget);
+      expect(find.byType(GbMiniAppHostRunner), findsNothing);
+      expect(await storage.loadMiniAppKv(_tsId), isEmpty);
+    } finally {
+      await _end(t);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+
   testWidgets('saved AI revisions reopen one TSX store; imports and temporary runs do not inherit it',
       (t) async {
     const older = '初稿';

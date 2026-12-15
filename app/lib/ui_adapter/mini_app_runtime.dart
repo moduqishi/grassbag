@@ -539,6 +539,8 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
     this.embedded = false,
     this.homeShortcut = false,
     this.fromChat = false,
+    this.installedOnly = false,
+    this.onReopenInstalled,
     this.onEditSchema,
     this.onAiTune,
     this.onSendPrompt,
@@ -551,6 +553,9 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
   final bool embedded;
   final bool homeShortcut;
   final bool fromChat;
+  /// Workshop routes run only the precise installed object they opened.
+  final bool installedOnly;
+  final ValueChanged<GbMiniAppPackage>? onReopenInstalled;
   final VoidCallback? onEditSchema;
   final ValueChanged<String>? onAiTune;
   final FutureOr<void> Function(String prompt)? onSendPrompt;
@@ -602,8 +607,37 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   // Bound once when the runner opens. Leaving Temporary Chat must never
   // convert an in-memory form or its delayed callbacks into a normal writer.
   late final bool _privateRun;
+  late final bool _tracksInstalled;
+  late final ChatSessionScope _openingScope;
   bool _retired = false;
-  bool _ownsStorage() => !_privateRun && !_retired;
+  bool _revisionRetired = false;
+  bool _installationRemoved = false;
+
+  GbMiniAppRegistry get _registry => GbMiniAppRegistry.instance;
+
+  bool _isInstalled(GbMiniAppPackage package) =>
+      identical(_registry.findById(package.id), package);
+
+  bool _canUseRunner() => mounted && !_retired && !_revisionRetired &&
+      (!_tracksInstalled || _isInstalled(widget.package));
+
+  bool _ownsStorage() => !_privateRun && !_retired && !_revisionRetired &&
+      (!_tracksInstalled || _isInstalled(widget.package));
+
+  void _onInstalledRevisionChanged() {
+    final current = _registry.findById(widget.package.id);
+    if (!_revisionRetired && identical(current, widget.package)) return;
+    // Immediately stop this exact program, even behind its source editor.
+    // The old route remains as an explanation, never a live stale preview.
+    if (!_revisionRetired) {
+      _revisionRetired = true;
+      _disposeScripting();
+      _ownedController?.dispose();
+      _ownedController = null;
+    }
+    if (current == null) _installationRemoved = true;
+    if (mounted) setState(() {});
+  }
 
   void _reportSaveFailure(MiniAppStateWrite result) {
     if (!mounted || !_ownsStorage()) return;
@@ -618,7 +652,17 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   void initState() {
     super.initState();
-    _privateRun = ref.read(appProvider).isTemporaryChat;
+    final opening = ref.read(appProvider);
+    _privateRun = opening.isTemporaryChat;
+    _openingScope = opening.chatScope;
+    _tracksInstalled = widget.installedOnly || widget.fromChat;
+    if (_tracksInstalled) {
+      _registry.addListener(_onInstalledRevisionChanged);
+      final current = _registry.findById(widget.package.id);
+      _revisionRetired = !identical(current, widget.package);
+      _installationRemoved = current == null;
+      if (_revisionRetired) return;
+    }
     if (widget.package.isScripting) {
       _bootScriptingEngine(widget.package);
     } else if (widget.controller == null) {
@@ -664,7 +708,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   final _handoff = MiniAppChatHandoff();
 
   Future<bool> _sendToChat(String text, GbMiniAppPackage package) async {
-    if (!mounted || _retired || widget.homeShortcut) return false;
+    if (!_canUseRunner() || widget.homeShortcut) return false;
     final ctrl = ref.read(appProvider.notifier);
     final installed = identical(GbMiniAppRegistry.instance.findById(package.id), package);
     var canContinue = false;
@@ -674,7 +718,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       source: ref.read(appProvider),
       controller: ctrl,
       context: context,
-      current: () => mounted && !_retired && identical(package, widget.package) &&
+      current: () => _canUseRunner() && identical(package, widget.package) &&
           (!installed || identical(GbMiniAppRegistry.instance.findById(package.id), package)),
       toast: (message, tone) => ctrl.showToast(message, tone: tone),
       onSendPrompt: widget.onSendPrompt,
@@ -687,6 +731,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   }
 
   void _bootScriptingEngine(GbMiniAppPackage pkg) {
+    if (!_canUseRunner()) return;
     _disposeScripting();
     _lastScriptingSignature = _scriptingSignatureFor(pkg);
     // Capture only the ordinary owner, not the conversation or its contents.
@@ -695,7 +740,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     final chatHost = chatOwner?.read(appProvider).activeHostId;
     final chatSession = chatOwner?.read(appProvider).activeSessionId;
     bool current() {
-      if (!identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg)) return false;
+      if (!_isInstalled(pkg)) return false;
       if (chatOwner == null) return true;
       try {
         final state = chatOwner.read(appProvider);
@@ -729,7 +774,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         : MiniAppHostBridge(
       package: pkg,
       progressPublisher: publisher,
-      stillInstalled: widget.fromChat || (!widget.embedded && current()) ? current : null,
+      // A stale installed route never falls back to detached-program privileges.
+      stillInstalled: _tracksInstalled || (!widget.embedded && current()) ? current : null,
       contextGetter: () => mounted ? context : null,
       readAppState: () => mounted ? ref.read(appProvider) : null,
       readAppController: () => mounted ? ref.read(appProvider.notifier) : null,
@@ -774,7 +820,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     unawaited(() async {
       await bridge.hydrate();
       if (_scriptingEngine == engine && !engine.disposed &&
-          (!(widget.homeShortcut || widget.fromChat) || current())) {
+          (!(widget.homeShortcut || _tracksInstalled) || current())) {
         await engine.start();
       }
     }());
@@ -783,6 +829,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   void didUpdateWidget(covariant GbMiniAppHostRunner oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_revisionRetired) return;
     if (widget.package.isScripting) {
       if (_ownedController != null) {
         _ownedController?.dispose();
@@ -823,6 +870,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
 
   @override
   void dispose() {
+    if (_tracksInstalled) _registry.removeListener(_onInstalledRevisionChanged);
     _homeWindow?.leave(this);
     _disposeScripting();
     _ownedController?.dispose();
@@ -865,6 +913,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     GbUiAction action,
     Map<String, dynamic> hostMap,
   ) async {
+    if (!_canUseRunner()) return null;
     final appCtrl = ref.read(appProvider.notifier);
     final package = widget.package;
     return _ctrl.executeAction(
@@ -1007,6 +1056,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     int errorCount = 0,
     bool canDismissModal = false,
   }) async {
+    if (!_canUseRunner()) return;
     final pkg = widget.package;
     final hasWidgetMode = isScripting && _hasWidgetEntry(pkg);
     final dialogCtx = hostContext ?? context;
@@ -1026,6 +1076,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             color: t.primary,
             onTap: () {
               Navigator.of(sheetCtx).pop();
+              if (!_canUseRunner()) return;
               if (isScripting) {
                 final eng = _scriptingEngine;
                 if (eng != null) unawaited(eng.start());
@@ -1042,6 +1093,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               badgeDot: hasError,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
+                if (!_canUseRunner()) return;
                 final engine = _scriptingEngine;
                 final errText = engine?.lastError?.trim() ?? '';
                 final errLogs = engine?.consoleEntries
@@ -1063,6 +1115,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               color: const Color(0xFF5856D6),
               onTap: () {
                 Navigator.of(sheetCtx).pop();
+                if (!_canUseRunner()) return;
                 widget.onEditSchema!();
               },
             ),
@@ -1073,6 +1126,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               color: const Color(0xFF34C759),
               onTap: () {
                 Navigator.of(sheetCtx).pop();
+                if (!_canUseRunner()) return;
                 unawaited(showMiniAppPermissionsSheet(context, pkg, tier: tier));
               },
             ),
@@ -1084,6 +1138,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               badgeDot: hasError,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
+                if (!_canUseRunner()) return;
                 unawaited(_showScriptingConsoleSheet(tier));
               },
             ),
@@ -1143,6 +1198,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     ),
                     onTap: () {
                       Navigator.of(sheetCtx).pop();
+                      if (!_canUseRunner()) return;
                       setState(() {
                         _previewWidgetEntry = !_previewWidgetEntry;
                         _layoutSignal++;
@@ -1589,6 +1645,67 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     );
   }
 
+  Widget _buildRetiredRevision(BuildContext context, GrassBagAppState appState) {
+    final latest = _installationRemoved ? null : _registry.findById(widget.package.id);
+    final action = widget.onReopenInstalled;
+    final canReopen = latest != null && action != null && !_privateRun &&
+        !_retired && appState.chatScope == _openingScope;
+    return GrassBagGlassPage(
+      child: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  GrassBagUiAdapter.of(context).buildEmptyState(
+                    context,
+                    title: _installationRemoved ? '小程序已删除' : '小程序已有新版本',
+                    subtitle: _installationRemoved
+                        ? '旧版本已停止，不能再次打开。'
+                        : (canReopen ? '旧版本已停止，打开已保存的版本可继续使用。' : '旧版本已停止，请从工坊打开当前版本。'),
+                    icon: CupertinoIcons.cube_box,
+                    tier: appState.glassTier,
+                  ),
+                  const SizedBox(height: 18),
+                  if (canReopen) ...[
+                    GrassBagPrimaryGlassButton(
+                      label: '打开已保存的版本',
+                      height: 48,
+                      tier: appState.glassTier,
+                      onTap: () {
+                        if (!mounted || _retired ||
+                            ref.read(appProvider).chatScope != _openingScope ||
+                            ModalRoute.isCurrentOf(context) != true ||
+                            !_isInstalled(latest)) {
+                          return;
+                        }
+                        action(latest);
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  GrassBagSecondaryGlassButton(
+                    label: '返回',
+                    height: 48,
+                    tier: appState.glassTier,
+                    onTap: () {
+                      if (ModalRoute.isCurrentOf(context) == true) {
+                        unawaited(Navigator.of(context).maybePop());
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final appState = ref.watch(appProvider);
@@ -1606,6 +1723,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         if (route != null && route.isActive) route.navigator?.removeRoute(route);
       });
     }
+    if (_revisionRetired) return _buildRetiredRevision(context, appState);
     if (widget.package.isScripting) {
       return _buildScriptingRunner(context, appState);
     }
@@ -1636,7 +1754,9 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                 node: page.body,
                 tier: appState.glassTier,
                 exprContext: expr,
-                onStateChange: (k, v) => _ctrl.setStateValue(k, v),
+                onStateChange: (k, v) {
+                  if (_canUseRunner()) _ctrl.setStateValue(k, v);
+                },
                 onAction: (action) => _handleAction(action, hostMap),
                 onCopied: (label) => ref
                     .read(appProvider.notifier)

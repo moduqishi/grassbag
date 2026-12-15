@@ -1615,7 +1615,16 @@ class GrassBagNativeBridge {
     );
   }
 
-  Future<PickedAttachment?> takePhotoAttachment() async {
+  Future<PickedAttachment?> takePhotoAttachment({bool temporary = false}) async {
+    if (temporary && isAndroidNative) {
+      return PickedAttachment(
+        name: 'photo.jpg',
+        mimeType: 'image/jpeg',
+        size: 0,
+        bytes: Uint8List(0),
+        error: '临时聊天暂不支持拍照：系统相机会写入照片文件。',
+      );
+    }
     if (!isAndroidNative && !isIosNative) {
       return PickedAttachment(
         name: 'photo.jpg',
@@ -1625,7 +1634,7 @@ class GrassBagNativeBridge {
         error: '当前平台暂不支持直接调起相机拍照，请直接粘贴或上传图片文件',
       );
     }
-    final res = await _safeInvoke<Map<Object?, Object?>>('picker.takePhoto');
+    final res = await _safeInvoke<Map<Object?, Object?>>('picker.takePhoto', {'temporary': temporary});
     if (res == null) return null;
     final err = res['error']?.toString();
     if (err != null && err.isNotEmpty) {

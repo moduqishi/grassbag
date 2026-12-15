@@ -12866,7 +12866,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final native = GrassBagNativeBridge.instance;
     if (native.hasNativeChannel) {
       final picked = source == 'camera'
-          ? await native.takePhotoAttachment()
+          ? await native.takePhotoAttachment(temporary: startWasTemp)
           : await native.pickAttachment(mime: source == 'gallery' ? 'image/*' : '*/*');
       if (picked != null && mounted) {
         if (!scopeStillMatches()) {

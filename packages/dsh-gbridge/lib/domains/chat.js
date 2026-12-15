@@ -29,6 +29,7 @@ import {
 } from '../http-util.js';
 import { ensureExplicitWorkspaceForPath, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { inspectEndpointParamMeta } from '../gateway.js';
+import { modelCatalogEndpoint } from '../model-catalog.js';
 import {
   InboxSpliceTracker,
   extractQueueFromInboxProjection,
@@ -821,8 +822,9 @@ export function registerChatAndInteractionsDomain(router, {
                   // Fall through to catalog routable-model recovery.
                 }
               }
-              if (gateway.has('session/modelCatalog')) {
-                const catalog = await gateway.call('session/modelCatalog', {}, { peer }).catch(() => null);
+              const catalogEndpoint = modelCatalogEndpoint(gateway);
+              if (catalogEndpoint) {
+                const catalog = await gateway.call(catalogEndpoint, {}, { peer }).catch(() => null);
                 const routable = new Set(Array.isArray(catalog?.routableProviders) ? catalog.routableProviders : []);
                 const groups = Array.isArray(catalog?.groups) ? catalog.groups : [];
                 const isGroupRoutable = (gid) => routable.size === 0 || routable.has(gid);

@@ -572,7 +572,7 @@ class VanillaDshAdapter {
                 } catch (_) {}
               }
               try {
-                final catRaw = await rpc('session/modelCatalog', const {});
+                final catRaw = await _readModelCatalog();
                 final cat = _asMap(catRaw);
                 final routable = _asList(cat['routableProviders']).map((e) => e.toString()).toSet();
                 final groups = _asList(cat['groups']);
@@ -2312,9 +2312,30 @@ class VanillaDshAdapter {
   // ---------------------------------------------------------------------------
   // Models, Providers, Presets, Settings, Credentials, Account
   // ---------------------------------------------------------------------------
+  String? _knownModelCatalogEndpoint;
+
+  Future<dynamic> _readModelCatalog() async {
+    const modern = 'models/catalog';
+    const legacy = 'session/modelCatalog';
+    final preferred = _knownModelCatalogEndpoint ?? modern;
+    try {
+      final catalog = await rpc(preferred, const {});
+      _knownModelCatalogEndpoint = preferred;
+      return catalog;
+    } on GbridgeException catch (e) {
+      final unsupported = e.status == 404 || e.status == 501 ||
+          e.code == 'gateway/method-unavailable' || e.code == 'gateway/lookup-not-found';
+      if (!unsupported) rethrow;
+      final alternate = preferred == modern ? legacy : modern;
+      final catalog = await rpc(alternate, const {});
+      _knownModelCatalogEndpoint = alternate;
+      return catalog;
+    }
+  }
+
   Future<Map<String, dynamic>> getModels({String? sessionId}) async {
     final results = await Future.wait<dynamic>([
-      rpc('session/modelCatalog', const {}),
+      _readModelCatalog(),
       _cachedRead<dynamic>('llm/listProviders', () => rpc('llm/listProviders', const {}))
           .catchError((_) => const <dynamic>[]),
       _cachedRead<dynamic>(

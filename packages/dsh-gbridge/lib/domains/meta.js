@@ -8,6 +8,7 @@ import { buildSessionsListData } from './chat.js';
 import { supportsQueueNext } from '../inbox-queue.js';
 import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from './system.js';
+import { modelCatalogEndpoint } from '../model-catalog.js';
 
 const TICKET_TTL_MS = 60_000;
 let cachedDiscoveredDshVersion = null;
@@ -212,7 +213,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
   const settingsFeatures = featuresOf([
     ['schemastery', has('settings/describe')],
     ['presets', has('agentPresets/list')],
-    ['models', has('session/modelCatalog')],
+    ['models', Boolean(modelCatalogEndpoint(gateway))],
     ['providers', has('llm/listProviders') || has('llm/listConfigurableProviders')],
     ['credentials', has('credentials/describe')],
     ['account', has('account/getState')],
@@ -412,7 +413,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
     };
     let modelsDeferred = false;
     const resolveBootstrapModels = async () => {
-      if (!gateway.has('session/modelCatalog')) return null;
+      if (!modelCatalogEndpoint(gateway)) return null;
       const livePromise = fetchModelsPayload({ gateway, peer, ctx, isLocalAndroid });
       // Guard against unhandled rejection if the timeout wins right as `livePromise` rejects.
       livePromise.catch(() => {});

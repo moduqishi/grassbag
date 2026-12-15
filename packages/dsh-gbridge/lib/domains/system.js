@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
+import { modelCatalogEndpoint } from '../model-catalog.js';
 
 let _presetManagerPromise = null;
 function loadPresetManager() {
@@ -35,7 +36,7 @@ const CLIENT_UI_INSPECT_CACHE = new Map();
 let clientUiDiskCacheLoadedPath = null;
 let clientUiDiskPersistTimer = null;
 const MODELS_PAYLOAD_MEM_CACHE = new WeakMap();
-const MODELS_INFLIGHT_MAP = new WeakMap(); // gateway -> Map<sessionKey, Promise>
+const MODELS_INFLIGHT_MAP = new WeakMap(); // gateway -> Map<authenticated peer, Map<endpoint, Promise>>
 const NODE_MODULES_ROOTS_CACHE = new WeakMap(); // ctx -> { ts, roots }
 let fallbackRootsCache = null;
 let diskCacheTmpSeq = 0;
@@ -494,14 +495,19 @@ export function buildAccountClientMeta(input) {
 }
 
 export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAndroid = false } = {}) {
-  const inflightKey = '__global__';
-  let byKey = gateway ? MODELS_INFLIGHT_MAP.get(gateway) : null;
-  if (byKey && byKey.has(inflightKey)) {
-    return byKey.get(inflightKey);
+  const endpoint = modelCatalogEndpoint(gateway);
+  if (!endpoint) {
+    throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose a model catalog');
   }
+  let byPeer = MODELS_INFLIGHT_MAP.get(gateway);
+  if (!byPeer) MODELS_INFLIGHT_MAP.set(gateway, byPeer = new Map());
+  // Never let another admitted peer inherit the first caller's RPC result.
+  let byEndpoint = byPeer.get(peer);
+  if (!byEndpoint) byPeer.set(peer, byEndpoint = new Map());
+  if (byEndpoint.has(endpoint)) return byEndpoint.get(endpoint);
   const run = (async () => {
     const [catalog, providers, configurable] = await Promise.allSettled([
-      gateway.call('session/modelCatalog', {}, { peer }),
+      gateway.call(endpoint, {}, { peer }),
       gateway.has('llm/listProviders') ? gateway.call('llm/listProviders', {}, { peer }) : [],
       gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
     ]);
@@ -515,20 +521,13 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAnd
     writeCachedModelsPayload({ gateway, ctx, payload, isLocalAndroid });
     return payload;
   })();
-  if (gateway) {
-    if (!byKey) {
-      byKey = new Map();
-      MODELS_INFLIGHT_MAP.set(gateway, byKey);
-    }
-    byKey.set(inflightKey, run);
-    // CRITICAL: NEVER use detached `run.finally(...)` here! In Node.js, `.finally()` returns a
-    // brand-new Promise that re-throws `run`'s rejection, firing `unhandledRejection` and causing
-    // DSH's `installFailLoud` handler to exit(1) whenever `session/modelCatalog` rejects!
-    const cleanup = () => {
-      if (byKey.get(inflightKey) === run) byKey.delete(inflightKey);
-    };
-    run.then(cleanup, cleanup);
-  }
+  byEndpoint.set(endpoint, run);
+  // A detached finally() rethrows a rejected catalog and can stop DSH's host.
+  const cleanup = () => {
+    if (byEndpoint.get(endpoint) === run) byEndpoint.delete(endpoint);
+    if (!byEndpoint.size) byPeer.delete(peer);
+  };
+  run.then(cleanup, cleanup);
   return run;
 }
 
@@ -1725,7 +1724,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       ...BUILTIN_SECTION_NAMESPACES.models.filter((n) => nsSet.has(n)),
       ...customNamespaces.filter((n) => n.startsWith('llm-')),
     ];
-    if (modelNs.length > 0 || gateway.has('session/modelCatalog')) {
+    if (modelNs.length > 0 || modelCatalogEndpoint(gateway)) {
       sections.push({
         id: 'models',
         group: 'dsh',

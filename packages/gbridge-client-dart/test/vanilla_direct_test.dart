@@ -7,6 +7,56 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:test/test.dart';
 
 void main() {
+  for (final mode in ['modern', 'legacy', 'denied', 'empty']) {
+    test('direct model catalog negotiates only unsupported endpoints ($mode)', () async {
+      final calls = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        final msg = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+        final method = msg['method'];
+        final isCatalog = method == 'models/catalog' || method == 'session/modelCatalog';
+        if (isCatalog) {
+          calls.add(method.toString());
+          expect((msg['payload'] as Map)['args'], isEmpty);
+        }
+        final deny = isCatalog && mode == 'denied';
+        final missing = method == 'models/catalog' && mode == 'legacy';
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({
+          'type': 'server-response',
+          'rpcId': msg['rpcId'],
+          'result': deny || missing
+              ? {'ok': false, 'error': {
+                  'code': deny ? 'remote-access/denied' : 'gateway/lookup-not-found',
+                  'message': deny ? 'fixture denied' : 'fixture endpoint absent',
+                }}
+              : {'ok': true, 'value': isCatalog ? {'groups': [
+                  if (mode != 'empty') {'id': 'fixture', 'models': [{'id': 'test-only'}]},
+                ]} : []},
+        }));
+        await req.response.close();
+      });
+      final client = GbridgeClient(HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}')), autoReconnect: false)
+        ..enableVanillaDirectMode(dshVersion: 'fixture');
+      addTearDown(client.dispose);
+      if (mode == 'denied') {
+        await expectLater(client.getModels(), throwsA(isA<GbridgeException>()));
+        expect(calls, ['models/catalog']);
+      } else {
+        final first = await client.getModels();
+        final second = await client.getModels();
+        final groups = (first['catalog'] as Map)['groups'] as List;
+        expect(groups, hasLength(mode == 'empty' ? 0 : 1));
+        expect(second['catalog'], first['catalog']);
+        expect(calls, mode == 'legacy'
+            ? ['models/catalog', 'session/modelCatalog', 'session/modelCatalog']
+            : ['models/catalog', 'models/catalog']);
+      }
+    });
+  }
+
   group('parseRemoteHostInput', () {
     test('extracts URL and token from `dsh web:` terminal output', () {
       final parsed = parseRemoteHostInput(
@@ -349,6 +399,10 @@ void main() {
           } else if (method == 'session/prompt') {
             receivedPrompts.add(args);
             value = {'accepted': true};
+          } else if (method == 'models/catalog') {
+            req.response.statusCode = 404;
+            await req.response.close();
+            return;
           } else if (method == 'session/modelCatalog') {
             value = {
               'groups': [
@@ -1762,6 +1816,9 @@ void main() {
               {'id': 'standard'},
               {'id': 'minimal'},
             ];
+          } else if (method == 'models/catalog') {
+            fail('gateway/lookup-not-found', 'new model catalog is not registered');
+            return;
           } else if (method == 'session/modelCatalog') {
             if (args.isNotEmpty) {
               fail('gateway/arguments-invalid', 'session/modelCatalog takes 0 arguments');

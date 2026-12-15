@@ -20,6 +20,7 @@ class NativeRuntimeStatus {
     this.lkgSlot = 'slot-a',
     this.canRollback = false,
     this.dshVersion = '0.2.2-rc.5',
+    this.dshBootstrapVersion = '',
     this.dshPrevVersion = '',
     this.bridgeVersion = '0.1.0',
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
@@ -71,6 +72,7 @@ class NativeRuntimeStatus {
       lkgSlot: m['lkgSlot']?.toString() ?? 'slot-a',
       canRollback: m['canRollback'] == true,
       dshVersion: m['dshVersion']?.toString() ?? '0.2.2-rc.5',
+      dshBootstrapVersion: m['dshBootstrapVersion']?.toString() ?? '',
       dshPrevVersion: m['dshPrevVersion']?.toString() ?? '',
       bridgeVersion: m['bridgeVersion']?.toString() ?? '0.1.0',
       containerVersion: m['containerVersion']?.toString() ?? 'Ubuntu 24.04.5 · Node 24.22.3',
@@ -119,6 +121,7 @@ class NativeRuntimeStatus {
   final String lkgSlot;
   final bool canRollback;
   final String dshVersion;
+  final String dshBootstrapVersion;
   final String dshPrevVersion;
   final String bridgeVersion;
   final String containerVersion;
@@ -151,6 +154,10 @@ class NativeRuntimeStatus {
   final List<String> installedToolkits;
   final String deviceAbi;
   final int sdkInt;
+
+  /// Planned deployment target, kept distinct from the installed core.
+  String get bootstrapCoreLabel =>
+      dshBootstrapVersion.isEmpty ? 'DSH' : 'DSH v$dshBootstrapVersion';
 
   /// True when the thin APK requires downloading container/DSH bundles online.
   bool get requiresOnlineDownload => !hasBundledRuntimePayloads && runtimeDownloadBytes > 0;
@@ -203,6 +210,7 @@ class NativeRuntimeStatus {
       lkgSlot: lkgSlot,
       canRollback: canRollback,
       dshVersion: dshVersion ?? this.dshVersion,
+      dshBootstrapVersion: dshBootstrapVersion,
       dshPrevVersion: dshPrevVersion,
       bridgeVersion: bridgeVersion,
       containerVersion: containerVersion,
@@ -252,6 +260,7 @@ class NativeRuntimeStatus {
         other.lkgSlot == lkgSlot &&
         other.canRollback == canRollback &&
         other.dshVersion == dshVersion &&
+        other.dshBootstrapVersion == dshBootstrapVersion &&
         other.dshPrevVersion == dshPrevVersion &&
         other.bridgeVersion == bridgeVersion &&
         other.containerVersion == containerVersion &&
@@ -298,6 +307,7 @@ class NativeRuntimeStatus {
         lkgSlot,
         canRollback,
         dshVersion,
+        dshBootstrapVersion,
         dshPrevVersion,
         bridgeVersion,
         containerVersion,

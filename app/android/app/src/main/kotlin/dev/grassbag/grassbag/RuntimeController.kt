@@ -2211,17 +2211,10 @@ class RuntimeController private constructor(
             )
         val engineSha = engineArt?.optString("sha256", "") ?: ""
         val storedEngineSha = meta.optString("engineInitSha256", "")
-        val needEngine = engineArt != null && (
-            !slotOk ||
-                (!meta.optBoolean("userUpgradedAb", false) && (
-                    (manifestDshVer.isNotEmpty() &&
-                        meta.optString("bundledDshVersion", "").isNotEmpty() &&
-                        manifestDshVer != meta.optString("bundledDshVersion", "")) ||
-                        (engineSha.isNotEmpty() &&
-                            storedEngineSha.isNotEmpty() &&
-                            engineSha != storedEngineSha)
-                    ))
-            )
+        val needEngine = engineArt != null && BootstrapEngineSeed.needsEngine(
+            slotOk, manifest.optString("engineInstallPolicy"), meta.optBoolean("userUpgradedAb", false),
+            manifestDshVer, meta.optString("bundledDshVersion", ""), engineSha, storedEngineSha,
+        )
 
         var total = 0L
         var remaining = 0L
@@ -2234,7 +2227,7 @@ class RuntimeController private constructor(
             val expectedBytes = art.optLong("bytes", 0L).coerceAtLeast(0L)
             if (expectedBytes <= 0L) return
             total += expectedBytes
-            val filename = art.optString("filename", "").ifBlank { File(assetPath).name }
+            val filename = runtimeArtifactCacheName(art, manifest)
             val cached = File(runtimeDownloadsDir, filename)
             val part = File(runtimeDownloadsDir, "$filename.part")
             if (cached.isFile && cached.length() == expectedBytes) {
@@ -2323,12 +2316,22 @@ class RuntimeController private constructor(
     private fun runtimeArtifactFilename(art: JSONObject): String =
         art.optString("filename", "").ifBlank { File(art.optString("asset", "")).name }
 
-    private fun runtimeReplacementFile(art: JSONObject): File =
-        File(runtimeDownloadsDir, "${runtimeArtifactFilename(art)}.part.restart")
+    private fun runtimeArtifactCacheName(art: JSONObject, manifest: JSONObject): String {
+        val name = runtimeArtifactFilename(art)
+        val hash = art.optString("sha256").lowercase()
+        return if (name == "engine-init.gbag" &&
+            manifest.optString("engineInstallPolicy") == BootstrapEngineSeed.FRESH_ONLY &&
+            BootstrapEngineSeed.validArtifact(art.optLong("bytes"), hash)) {
+            "$name-${hash.take(16)}"
+        } else name
+    }
 
-    private fun discardAbandonedRuntimeReplacements(vararg artifacts: JSONObject?) {
+    private fun runtimeReplacementFile(art: JSONObject, manifest: JSONObject): File =
+        File(runtimeDownloadsDir, "${runtimeArtifactCacheName(art, manifest)}.part.restart")
+
+    private fun discardAbandonedRuntimeReplacements(manifest: JSONObject, vararg artifacts: JSONObject?) {
         for (art in artifacts.filterNotNull()) {
-            runCatching { runtimeReplacementFile(art).delete() }
+            runCatching { runtimeReplacementFile(art, manifest).delete() }
         }
     }
 
@@ -2432,9 +2435,13 @@ class RuntimeController private constructor(
         val filename = runtimeArtifactFilename(art)
         val wantSha = art.optString("sha256", "").trim().lowercase()
         val expectedBytes = art.optLong("bytes", 0L).coerceAtLeast(0L)
-        val finalFile = File(runtimeDownloadsDir, filename)
-        val partFile = File(runtimeDownloadsDir, "$filename.part")
-        val restartFile = runtimeReplacementFile(art)
+        check(BootstrapEngineSeed.validArtifact(expectedBytes, wantSha)) {
+            "运行时包缺少有效的大小或 SHA-256，已拒绝下载"
+        }
+        val cacheName = runtimeArtifactCacheName(art, manifest)
+        val finalFile = File(runtimeDownloadsDir, cacheName)
+        val partFile = File(runtimeDownloadsDir, "$cacheName.part")
+        val restartFile = runtimeReplacementFile(art, manifest)
 
         if (finalFile.isFile) {
             val sizeOk = expectedBytes <= 0L || finalFile.length() == expectedBytes
@@ -2804,7 +2811,9 @@ class RuntimeController private constructor(
             "activeSlot" to activeSlot,
             "lkgSlot" to lkgSlot,
             "canRollback" to canRollback,
-            "dshVersion" to (lastCapabilitiesDshVersion ?: m.optString("dshVersion", manifest?.optString("dshVersion", "0.2.2-rc.5") ?: "0.2.2-rc.5")),
+            "dshVersion" to (if (slotOk) lastCapabilitiesDshVersion
+                ?: m.optString("dshVersion", "").ifBlank { "检测中" } else "未安装"),
+            "dshBootstrapVersion" to manifest?.optString("dshVersion", "").orEmpty(),
             "dshPrevVersion" to (if (canRollback) m.optString("dshPrevVersion", "") else ""),
             "bridgeVersion" to m.optString("bridgeVersion", manifest?.optString("bridgeVersion", "0.2.0") ?: "0.2.0"),
             "containerVersion" to m.optString("containerVersion", manifest?.optString("containerVersion", "Ubuntu 24.04.5 · Node 24.22.3") ?: "Ubuntu 24.04.5 · Node 24.22.3"),
@@ -3003,17 +3012,11 @@ class RuntimeController private constructor(
                 val preEngSha = preEngArt?.optString("sha256", "") ?: ""
                 val preStoredEngSha = preCheckMeta.optString("engineInitSha256", "")
                 val preManifestVer = preCheckManifest?.optString("dshVersion", "0.2.2-rc.5") ?: "0.2.2-rc.5"
-                val preNeedEngine = preEngArt != null && (
-                    !isSlotExtracted(preCheckSlot) ||
-                        (!preCheckMeta.optBoolean("userUpgradedAb", false) && (
-                            (preManifestVer.isNotEmpty() &&
-                                preCheckMeta.optString("bundledDshVersion", "").isNotEmpty() &&
-                                preManifestVer != preCheckMeta.optString("bundledDshVersion", "")) ||
-                                (preEngSha.isNotEmpty() &&
-                                    preStoredEngSha.isNotEmpty() &&
-                                    preEngSha != preStoredEngSha)
-                            ))
-                    )
+                val preNeedEngine = preEngArt != null && BootstrapEngineSeed.needsEngine(
+                    isSlotExtracted(preCheckSlot), preCheckManifest?.optString("engineInstallPolicy").orEmpty(),
+                    preCheckMeta.optBoolean("userUpgradedAb", false), preManifestVer,
+                    preCheckMeta.optString("bundledDshVersion", ""), preEngSha, preStoredEngSha,
+                )
                 if (preNeedRootfs || preNeedEngine) {
                     stopEngineSync(keepForegroundService = true)
                 }
@@ -3045,17 +3048,17 @@ class RuntimeController private constructor(
                             )
                         val engineSha = engineArt?.optString("sha256", "") ?: ""
                         val storedEngineSha = st.optString("engineInitSha256", "")
-                        val needEngineCheck = engineArt != null && (
-                            !isSlotExtracted(activeSlot) ||
-                                (!st.optBoolean("userUpgradedAb", false) && (
-                                    (manifestDshVer.isNotEmpty() &&
-                                        st.optString("bundledDshVersion", "").isNotEmpty() &&
-                                        manifestDshVer != st.optString("bundledDshVersion", "")) ||
-                                        (engineSha.isNotEmpty() &&
-                                            storedEngineSha.isNotEmpty() &&
-                                            engineSha != storedEngineSha)
-                                    ))
-                            )
+                        val engineInstallPolicy = manifest.optString("engineInstallPolicy")
+                        val needEngineCheck = engineArt != null && BootstrapEngineSeed.needsEngine(
+                            isSlotExtracted(activeSlot), engineInstallPolicy, st.optBoolean("userUpgradedAb", false),
+                            manifestDshVer, st.optString("bundledDshVersion", ""), engineSha, storedEngineSha,
+                        )
+                        for (art in listOfNotNull(baseArt, engineArt)) {
+                            check(BootstrapEngineSeed.validArtifact(art.optLong("bytes"), art.optString("sha256"))) {
+                                "初始化清单中的运行时包缺少有效的大小或 SHA-256，未部署"
+                            }
+                        }
+                        check(baseArt != null && engineArt != null) { "初始化清单缺少容器底包或 DSH 引擎包" }
 
                         val rootfsIsBundled = baseArt != null && bundled.hasAsset(baseArt.optString("asset", ""))
                         val engineIsBundled = engineArt != null && bundled.hasAsset(engineArt.optString("asset", ""))
@@ -3064,7 +3067,7 @@ class RuntimeController private constructor(
 
                         // A killed process can leave an unverified full replacement. Reclaim just
                         // these artifacts' scratch before measuring free space; .part stays resumable.
-                        discardAbandonedRuntimeReplacements(baseArt, engineArt)
+                        discardAbandonedRuntimeReplacements(manifest, baseArt, engineArt)
 
                         if (needRootfsCheck || needEngineCheck) {
                             val availBytes = runCatching { StatFs(ctx.filesDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
@@ -3204,6 +3207,7 @@ class RuntimeController private constructor(
                                         reportParallelProgress()
                                     }
                                 } ?: error("无法读取 ${engineArt.optString("asset")}")
+                                verifyStagedCore(targetSlotDir, manifestDshVer)
                                 extractingFlag.delete()
                                 File(targetSlotDir, ".extract-complete").writeText(wantSha.ifBlank { "ok" })
                             }
@@ -3366,11 +3370,7 @@ class RuntimeController private constructor(
                                                 sendProgress("engine", pct, "正在部署 DSH 引擎 (${read / (1024 * 1024)} / ${tot / (1024 * 1024)} MB)…")
                                             }
                                         }
-                                        val hasDshPayload = File(stageSlot, "node_modules/@deepseek-ai/dsh").exists() ||
-                                            File(stageSlot, "package.json").exists()
-                                        if (!hasDshPayload) {
-                                            error("新引擎槽位缺少 DSH 核心文件，已中止激活并保留现有槽位")
-                                        }
+                                        verifyStagedCore(stageSlot, manifestDshVer)
                                         extractingFlag.delete()
                                         File(stageSlot, ".extract-complete").writeText(wantSha.ifBlank { "ok" })
                                         val movedOld = if (targetSlotDir.exists()) targetSlotDir.renameTo(oldSlotBackup) else false
@@ -3403,7 +3403,8 @@ class RuntimeController private constructor(
                                     st.put("dshVersion", manifestDshVer)
                                 } else {
                                     sendProgress("engine", 88, "DSH 引擎槽位 $activeSlot 核心已就绪")
-                                    if (st.optString("bundledDshVersion", "").isEmpty()) {
+                                    if (engineInstallPolicy != BootstrapEngineSeed.FRESH_ONLY &&
+                                        st.optString("bundledDshVersion", "").isEmpty()) {
                                         st.put("bundledDshVersion", manifestDshVer)
                                     }
                                 }

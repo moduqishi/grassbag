@@ -895,6 +895,19 @@ void main() {
     expect(local.calls, [...automaticBoot, 'runtime.cancelBootstrap']);
     await _close(t);
   });
+
+  test('Android deployment target is not the installed DSH version', () {
+    final before = NativeRuntimeStatus.fromMap({
+      'dshVersion': '未安装', 'dshBootstrapVersion': '0.3.0-rc.2',
+    });
+    expect(before.dshVersion, '未安装');
+    expect(before.bootstrapCoreLabel, 'DSH v0.3.0-rc.2');
+    final after = before.copyWith(dshVersion: '0.2.2-rc.5');
+    expect(after.dshVersion, '0.2.2-rc.5');
+    expect(after.bootstrapCoreLabel, before.bootstrapCoreLabel);
+    expect(before, isNot(after));
+    expect(const NativeRuntimeStatus().bootstrapCoreLabel, 'DSH');
+  });
 }
 
 void _pair(GrassBagController ctrl) {

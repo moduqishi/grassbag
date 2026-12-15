@@ -3718,9 +3718,9 @@ class _LocalDrawerStatus extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = GrassBagTokens.of(context);
-    final (size, pct, msg) = ref.watch(appProvider.select((s) => (
+    final (size, pct, msg, core) = ref.watch(appProvider.select((s) => (
       s.nativeRuntimeStatus.formattedDownloadSize, s.runtimeProgressPct,
-      s.runtimeProgressMsg,
+      s.runtimeProgressMsg, s.nativeRuntimeStatus.bootstrapCoreLabel,
     )));
     final progress = pct > 0 && pct < 100 ? ' $pct%' : '…';
     final (title, detail) = switch (step) {
@@ -3728,9 +3728,9 @@ class _LocalDrawerStatus extends ConsumerWidget {
       AndroidRuntimeStep.pausable => ('正在下载本机环境$progress', '暂停后可以继续下载'),
       AndroidRuntimeStep.deploying => ('正在部署本机环境$progress', ''),
       AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => ('正在更新本机 DSH', msg),
-      AndroidRuntimeStep.download => ('尚未部署本机环境', '下载约 $size 后，即可在手机上运行 DSH'),
+      AndroidRuntimeStep.download => ('尚未部署本机环境', '下载约 $size 后，即可在手机上运行 $core'),
       AndroidRuntimeStep.resume => ('本机环境下载已暂停', '还需约 $size，已下载的部分会保留'),
-      AndroidRuntimeStep.unpack => ('尚未部署本机环境', '安装包已内置运行环境，无需下载'),
+      AndroidRuntimeStep.unpack => ('尚未部署本机环境', '安装包已内置 $core，无需下载'),
       AndroidRuntimeStep.starting => ('正在启动本机引擎…', '启动后会自动同步对话'),
       AndroidRuntimeStep.start => ('本机引擎未启动', '本机环境已就绪，无需下载'),
       AndroidRuntimeStep.retry => ('本机引擎启动失败', '重试不会重新下载运行环境'),

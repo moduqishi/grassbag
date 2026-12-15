@@ -1,12 +1,12 @@
 {
   "schemaVersion": 4,
   "arch": "arm64",
-  "runtimeTag": "runtime-arm64-r2",
+  "runtimeTag": "runtime-arm64-r3",
   "githubRepo": "moduqishi/grassbag",
   "containerVersion": "Ubuntu 24.04.5 · r2",
   "nodeVersion": "24.22.3",
-  "dshVersion": "0.2.2-rc.5",
-  "dshSpec": "@deepseek-ai/dsh@0.2.2-rc.5",
+  "dshVersion": "0.3.0-rc.2",
+  "dshSpec": "@deepseek-ai/dsh@0.3.0-rc.2",
   "mirrorPrefixes": [
     "https://gh-proxy.com/",
     "https://ghfast.top/"
@@ -19,8 +19,9 @@
     },
     "engineInit": {
       "filename": "engine-init.gbag",
-      "sha256": "6e0e562b22207c5a665216ff99be9b61063dd2e8baf905f7f2b24a1a020f3c7d",
-      "bytes": 121364747
+      "sha256": "1b3914b3c471ffc9d94f5671967da30a204ef6edb577001206893c15d27f59eb",
+      "bytes": 154717080
     }
-  }
+  },
+  "engineInstallPolicy": "fresh-only"
 }

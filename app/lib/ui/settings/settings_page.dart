@@ -4417,7 +4417,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   title: const Text('运行环境下载源'),
                   subtitle: Text(
                     rt.hasBundledRuntimePayloads
-                        ? '当前安装包已内置离线环境；也可配置自定义镜像备用'
+                        ? '当前安装包已内置 ${rt.bootstrapCoreLabel} 离线环境'
                         : '版本 ${rt.runtimeReleaseTag.isNotEmpty ? rt.runtimeReleaseTag : 'runtime-arm64-r2'} · 自动多镜像容灾与断点续传',
                   ),
                   trailing: ConstrainedBox(

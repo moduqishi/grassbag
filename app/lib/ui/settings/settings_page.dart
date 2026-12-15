@@ -3604,6 +3604,26 @@ class _HostDetailSection extends ConsumerStatefulWidget {
 
 class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
   bool _openingWebUi = false;
+  bool _checkingLocalBridge = false;
+
+  Future<void> _checkLocalBridge() async {
+    if (_checkingLocalBridge) return;
+    setState(() => _checkingLocalBridge = true);
+    final ctrl = ref.read(appProvider.notifier);
+    try {
+      final result = await ctrl.checkLocalBridgeUpdate();
+      if (!mounted || !widget.host.isLocal) return;
+      if (result.app != null) {
+        ctrl.showToast(result.message, tone: ToastTone.info);
+        await showAppUpdateSheet(context, ref);
+      } else {
+        ctrl.showToast(result.message, tone: result.error ? ToastTone.warn : ToastTone.info);
+      }
+    } finally {
+      if (mounted) setState(() => _checkingLocalBridge = false);
+    }
+  }
+
 
   @override
   void initState() {
@@ -4119,17 +4139,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: const Text('gbridge 内置连接桥'),
-                  subtitle: Text('${rt.localBridgeState.description} · 随 App 更新'),
+                  subtitle: Text(rt.localBridgeIdentityLabel),
                   trailing: GrassBagSecondaryGlassButton(
-                    label: '检查 App 更新',
+                    label: _checkingLocalBridge ? '检查中…' : '检查连接桥',
                     height: 30,
                     padding: const EdgeInsets.symmetric(horizontal: 11),
                     tier: tier,
                     insideGlass: true,
-                    onTap: () {
-                      unawaited(showAppUpdateSheet(context, ref));
-                      unawaited(ctrl.checkForAppUpdate());
-                    },
+                    enabled: !_checkingLocalBridge,
+                    onTap: _checkingLocalBridge ? null : () => unawaited(_checkLocalBridge()),
                   ),
                 ),
               if (isAndroidLocal && rt.canRollback && rt.dshPrevVersion.isNotEmpty)

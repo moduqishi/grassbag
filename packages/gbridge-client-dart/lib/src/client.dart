@@ -1790,7 +1790,10 @@ class GbridgeClient {
 
   Future<Map<String, dynamic>> checkSystemUpdate() {
     if (_vanilla != null) {
-      return Future.value(const {'v': 1, 'hasUpdate': false, 'directMode': true});
+      return Future.value(const {
+        'v': 1, 'hasUpdate': false, 'directMode': true,
+        'error': 'DSH 直连未提供核心更新检测，请在主机上检查。',
+      });
     }
     return _transport.requestJson('GET', '$prefix/system/check-update');
   }

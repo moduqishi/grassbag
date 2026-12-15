@@ -12,6 +12,7 @@ import 'package:xterm/xterm.dart';
 
 import '../data/grassbag_storage.dart';
 import '../services/app_update_service.dart';
+import '../services/dsh_registry_update.dart';
 import '../services/models_dev_service.dart';
 import '../services/native_bridge.dart';
 import '../theme/android_glass_tuning.dart';
@@ -7770,8 +7771,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           h.isLocal
               ? h.copyWith(
                   dshVersion: rt.dshVersion,
-                  dshLatest: (state.activeHost.isLocal && state.updateCheck?.hasUpdate == true)
-                      ? state.updateCheck!.recommendedVersion
+                  dshLatest: rt.dshVersion == h.dshVersion
+                      ? ManagedHost.sanitizeDshVersion(h.dshLatest) ?? rt.dshVersion
                       : rt.dshVersion,
                   dshPrevVersion: rt.canRollback ? rt.dshPrevVersion : '',
                   helperVersion: rt.bridgeVersion,
@@ -28885,50 +28886,66 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> checkForDshUpdates({bool silent = false}) async {
     if (state.checkingUpdate) return;
     final client = _liveClient;
-    if (client == null) {
+    final native = GrassBagNativeBridge.instance;
+    final useLocalRegistry = native.isAndroidNative && state.activeHost.isLocal;
+    if (client == null && !useLocalRegistry) {
       if (!silent) showToast('请先连接到 DSH 主机后再检查更新', tone: ToastTone.warn);
       return;
     }
     final targetHostId = state.activeHostId;
     final checkSeq = ++_dshUpdateCheckSeq;
+    bool current() => mounted && checkSeq == _dshUpdateCheckSeq &&
+        state.activeHostId == targetHostId && (useLocalRegistry || identical(_liveClient, client));
     state = state.copyWith(checkingUpdate: true);
     try {
-      final resp = await client.checkSystemUpdate();
-      if (!mounted || !identical(_liveClient, client)) return;
-      final parsed = DshUpdateCheckResult.fromJson(resp);
-      final targetHost = state.hosts.firstWhere(
-        (h) => h.id == targetHostId,
-        orElse: () => state.activeHost,
-      );
-      final nextLatest = parsed.hasUpdate ? parsed.recommendedVersion : targetHost.dshVersion;
+      final DshUpdateCheckResult parsed;
+      if (useLocalRegistry) {
+        // Query the public registry from the App, not from the DSH process.
+        // The latter may be stopped or its container DNS path unavailable.
+        final status = await native.getRuntimeStatus().timeout(const Duration(seconds: 3));
+        if (!current()) return;
+        parsed = await const DshRegistryUpdate().check(
+          status?.slotExtracted == true ? status!.dshVersion : '',
+        );
+      } else {
+        parsed = DshUpdateCheckResult.fromJson(await client!.checkSystemUpdate());
+      }
+      if (!current()) return;
+      final hasReceipt = parsed.error?.isNotEmpty != true && parsed.currentVersion.isNotEmpty &&
+          parsed.latestVersion.isNotEmpty && parsed.currentVersion != 'unknown';
       state = state.copyWith(
         checkingUpdate: false,
-        updateCheck: parsed,
-        hosts: [
+        updateCheck: hasReceipt ? parsed : DshUpdateCheckResult(
+          currentVersion: parsed.currentVersion, latestVersion: '', recommendedVersion: '',
+          hasUpdate: false, checkedAt: parsed.checkedAt,
+          error: parsed.error ?? 'DSH 未返回可核对的版本',
+        ),
+        hosts: hasReceipt ? [
           for (final h in state.hosts)
             h.id == targetHostId
                 ? h.copyWith(
-                    dshVersion: parsed.currentVersion.isNotEmpty && parsed.currentVersion != 'unknown'
-                        ? parsed.currentVersion
-                        : h.dshVersion,
-                    dshLatest: nextLatest,
+                    dshVersion: parsed.currentVersion,
+                    dshLatest: parsed.hasUpdate ? parsed.recommendedVersion : parsed.currentVersion,
                   )
                 : h,
-        ],
+        ] : null,
       );
-      if (!silent) {
-        if (parsed.error != null && parsed.error!.isNotEmpty) {
-          showError('检查更新失败', error: parsed.error);
-        } else if (parsed.hasUpdate) {
-          showToast('发现 DSH 新版本 v${parsed.recommendedVersion}（当前 v${parsed.currentVersion}）', tone: ToastTone.info);
-        } else {
-          showToast('当前 DSH v${parsed.currentVersion} 已是最新版本');
-        }
+      if (silent) return;
+      if (!hasReceipt) {
+        showError('检查 DSH 更新失败', error: state.updateCheck?.error);
+      } else if (parsed.hasUpdate) {
+        showToast('发现 DSH 新版本 v${parsed.recommendedVersion}（当前 v${parsed.currentVersion}）', tone: ToastTone.info);
+      } else {
+        showToast('当前 DSH v${parsed.currentVersion} 无需更新');
       }
-    } catch (e) {
-      if (!_isStillLive(client)) return;
-      state = state.copyWith(checkingUpdate: false);
-      if (!silent) showError('检查更新失败', error: e);
+    } catch (error) {
+      if (!current()) return;
+      final failure = DshUpdateCheckResult(
+        currentVersion: '', latestVersion: '', recommendedVersion: '', hasUpdate: false,
+        error: formatReadableError(error),
+      );
+      state = state.copyWith(checkingUpdate: false, updateCheck: failure);
+      if (!silent) showError('检查 DSH 更新失败', error: error);
     } finally {
       if (mounted && checkSeq == _dshUpdateCheckSeq && state.checkingUpdate) {
         state = state.copyWith(checkingUpdate: false);
@@ -29931,6 +29948,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted) return;
       unawaited(checkForAppUpdate(manual: false));
     });
+  }
+
+  Future<LocalBridgeReleaseCheck> checkLocalBridgeUpdate() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) {
+      return const LocalBridgeReleaseCheck('此入口只检测 Android 本机连接桥。', error: true);
+    }
+    try {
+      final status = await native.getRuntimeStatus().timeout(const Duration(seconds: 3));
+      if (!mounted || status == null) {
+        return const LocalBridgeReleaseCheck('暂无法读取本机连接桥安装状态。', error: true);
+      }
+      if (status.localBridgeState == LocalBridgeState.missing) {
+        return const LocalBridgeReleaseCheck('尚未安装本机连接桥。请先初始化本机 DSH 引擎。');
+      }
+      final result = await _appUpdateService.checkOfficialAndroidBridge(
+        installedArchiveSha256: status.localBridgeArchiveSha256,
+        isBundledActiveSlot: status.localBridgeState == LocalBridgeState.bundled,
+        currentAppVersion: state.appVersion,
+        currentAppBuild: state.appBuildNumber,
+      );
+      final candidate = result.app;
+      if (!mounted || candidate == null) return result;
+      final latestSlot = await native.getRuntimeStatus().timeout(const Duration(seconds: 3));
+      if (!mounted || latestSlot?.activeSlot != status.activeSlot ||
+          latestSlot?.localBridgeArchiveSha256 != status.localBridgeArchiveSha256) {
+        return const LocalBridgeReleaseCheck('本机活动槽已变化，请重新检查连接桥。', error: true);
+      }
+      if (candidate.versionKey == state.skippedAppUpdateVersion) {
+        return const LocalBridgeReleaseCheck('包含新连接桥的 App 版本已被跳过。当前无可信独立更新包。');
+      }
+      final versionChanged = state.appUpdateInfo?.versionKey != candidate.versionKey;
+      state = state.copyWith(
+        appUpdateInfo: candidate,
+        clearAppUpdateError: true,
+        lastAppUpdateCheckedAt: DateTime.now(),
+        appUpdateBannerDismissed: versionChanged ? false : state.appUpdateBannerDismissed,
+        clearAppUpdateLocalApkPath: versionChanged,
+      );
+      return result;
+    } catch (_) {
+      return const LocalBridgeReleaseCheck('无法读取本机连接桥状态或官方发行信息，请重试。', error: true);
+    }
   }
 
   Future<AppReleaseCheckResult> checkForAppUpdate({bool manual = true}) async {

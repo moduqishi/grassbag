@@ -38,6 +38,8 @@ class NativeRuntimeStatus {
     this.dshPrevVersion = '',
     this.bridgeVersion = '0.1.0',
     this.localBridgeState = LocalBridgeState.unknown,
+    this.localBridgeInstalledVersion = '',
+    this.localBridgeArchiveSha256 = '',
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
     this.executorMode = 'proot',
     this.configuredExecutorMode = 'proot',
@@ -96,6 +98,14 @@ class NativeRuntimeStatus {
         'different' => LocalBridgeState.different,
         _ => LocalBridgeState.unknown,
       },
+      localBridgeInstalledVersion: switch (m['localBridgeInstalledVersion']) {
+        final String v when _bridgePackageVersion.hasMatch(v) => v,
+        _ => '',
+      },
+      localBridgeArchiveSha256: switch (m['localBridgeArchiveSha256']) {
+        final String v when _bridgeArchiveSha256.hasMatch(v) => v,
+        _ => '',
+      },
       containerVersion: m['containerVersion']?.toString() ?? 'Ubuntu 24.04.5 · Node 24.22.3',
       executorMode: execMode,
       configuredExecutorMode: m['configuredExecutorMode']?.toString() ?? execMode,
@@ -146,6 +156,25 @@ class NativeRuntimeStatus {
   final String dshPrevVersion;
   final String bridgeVersion;
   final LocalBridgeState localBridgeState;
+  static final _bridgePackageVersion =
+      RegExp(r'^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:[+-][0-9A-Za-z.+-]{1,64})?$');
+  static final _bridgeArchiveSha256 = RegExp(r'^[0-9a-f]{64}$');
+
+  final String localBridgeInstalledVersion;
+  final String localBridgeArchiveSha256;
+
+  String get localBridgeIdentityLabel {
+    final installed = localBridgeInstalledVersion.trim();
+    if (installed.isEmpty || localBridgeState == LocalBridgeState.missing) {
+      return localBridgeState.description;
+    }
+    return switch (localBridgeState) {
+      LocalBridgeState.bundled => '已安装 v$installed · App 随附构建',
+      LocalBridgeState.different => '已安装 v$installed · 与 App 随附构建不同',
+      LocalBridgeState.unknown => '已安装 v$installed · 当前构建未核对',
+      LocalBridgeState.missing => localBridgeState.description,
+    };
+  }
   final String containerVersion;
   final String executorMode;
   final String configuredExecutorMode;

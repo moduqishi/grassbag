@@ -13,6 +13,21 @@ void main() {
     }
   });
 
+  test('only interprets well-formed package version and slot archive identity', () {
+    final actual = NativeRuntimeStatus.fromMap({
+      'localBridgeInstalledVersion': '0.2.9-rc.1',
+      'localBridgeArchiveSha256': 'a' * 64,
+    });
+    expect(actual.localBridgeInstalledVersion, '0.2.9-rc.1');
+    expect(actual.localBridgeArchiveSha256, 'a' * 64);
+    final dirty = NativeRuntimeStatus.fromMap({
+      'localBridgeInstalledVersion': '../0.2.9',
+      'localBridgeArchiveSha256': 360,
+    });
+    expect(dirty.localBridgeInstalledVersion, isEmpty);
+    expect(dirty.localBridgeArchiveSha256, isEmpty);
+  });
+
   test('reports missing, bundled and different active-slot states separately', () {
     for (final state in [
       LocalBridgeState.missing,

@@ -154,6 +154,14 @@ int _compareSemVerPrerelease(String a, String b) {
 }
 
 @immutable
+class LocalBridgeReleaseCheck {
+  const LocalBridgeReleaseCheck(this.message, {this.app, this.error = false});
+  final String message;
+  final AppReleaseInfo? app;
+  final bool error;
+}
+
+@immutable
 class AppReleaseInfo {
   const AppReleaseInfo({
     required this.tagName,
@@ -734,6 +742,86 @@ class AppUpdateService {
       sawNotFound: officialNotFound || allNotFound,
       sawRateLimit: sawRateLimit,
     );
+  }
+
+  /// Read-only official release inspection. A desktop plugin archive is
+  /// not the Android overlay; no standalone bridge bytes are downloaded.
+  Future<LocalBridgeReleaseCheck> checkOfficialAndroidBridge({
+    required String installedArchiveSha256,
+    required bool isBundledActiveSlot,
+    required String currentAppVersion,
+    required int currentAppBuild,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    const noStandalone = '当前未提供经验证的独立连接桥更新包。';
+    final cleanSlug = repoSlug.trim();
+    if (!RegExp(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$').hasMatch(cleanSlug)) {
+      return const LocalBridgeReleaseCheck('无法识别官方更新仓库。', error: true);
+    }
+    final marker = RegExp(
+      r'^<!-- grassbag-android-bridge-v1 apk=([a-f0-9]{64}) bridge=([a-f0-9]{64}) version=([0-9]+\.[0-9]+\.[0-9]+(?:[+-][0-9A-Za-z.+-]{1,64})?) -->$',
+      multiLine: true,
+    );
+    try {
+      final endpoint = Uri.https('api.github.com', '/repos/$cleanSlug/releases', {'per_page': '10'});
+      final body = await _fetcher(endpoint, timeout: timeout).timeout(timeout);
+      if (body.statusCode != 200) {
+        return LocalBridgeReleaseCheck('官方发行查询失败（HTTP ${body.statusCode}）。请稍后重试。', error: true);
+      }
+      if (body.body.length > 1024 * 1024) {
+        return const LocalBridgeReleaseCheck('官方发行数据过大，未能核对。', error: true);
+      }
+      final releases = jsonDecode(body.body);
+      if (releases is! List) {
+        return const LocalBridgeReleaseCheck('官方发行数据格式异常，未能核对。', error: true);
+      }
+      AppReleaseInfo? app;
+      Map<String, dynamic>? selected;
+      for (final raw in releases.whereType<Map<String, dynamic>>()) {
+        if (raw['draft'] == true || raw['prerelease'] == true) continue;
+        final info = _publishedAppRelease(raw, requireApk: true);
+        if (info == null) continue;
+        if (app == null || isRemoteReleaseNewer(
+          currentVersion: app.versionName, currentBuild: app.buildNumber ?? 0, remote: info,
+        )) {
+          app = info;
+          selected = raw;
+        }
+      }
+      if (app == null || selected == null) return const LocalBridgeReleaseCheck(noStandalone);
+      final markers = marker.allMatches(app.body).take(2).toList();
+      final asset = (selected['assets'] as List?)?.whereType<Map<String, dynamic>>()
+          .where((a) => a['name'] == app!.apkName).singleOrNull;
+      if (markers.length != 1 || asset == null) {
+        return const LocalBridgeReleaseCheck('官方 APK 未公布可核对的内置桥构建信息。$noStandalone');
+      }
+      final coverage = markers.single;
+      final apkSha = coverage[1]!;
+      final url = Uri.tryParse(asset['browser_download_url']?.toString() ?? '');
+      final path = url?.pathSegments ?? const [];
+      final officialPath = path.length == 6 && '${path[0]}/${path[1]}' == cleanSlug &&
+          path[2] == 'releases' && path[3] == 'download' && path[4] == app.tagName && path[5] == app.apkName;
+      if (asset['digest'] != 'sha256:$apkSha' || app.apkSha256 != apkSha ||
+          url?.scheme != 'https' || url?.host != 'github.com' || !officialPath) {
+        return const LocalBridgeReleaseCheck('官方 APK 与连接桥说明的校验记录不匹配，未提供更新。', error: true);
+      }
+      if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(installedArchiveSha256)) {
+        return const LocalBridgeReleaseCheck('已查询官方发行，但当前槽没有历史构建校验记录，无法比较。$noStandalone');
+      }
+      if (installedArchiveSha256 == coverage[2]) {
+        return const LocalBridgeReleaseCheck('官方新版 APK 随附的连接桥与已安装构建相同。$noStandalone');
+      }
+      if (isBundledActiveSlot && isRemoteReleaseNewer(
+        currentVersion: currentAppVersion, currentBuild: currentAppBuild, remote: app,
+      )) {
+        return LocalBridgeReleaseCheck('GrassBag v${app.versionLabel} 已包含另一版内置连接桥。', app: app);
+      }
+      return const LocalBridgeReleaseCheck('当前槽的构建与官方 APK 随附构建不同，不能替它判断升降级。$noStandalone');
+    } on TimeoutException {
+      return const LocalBridgeReleaseCheck('官方连接桥查询超时，请稍后重试。', error: true);
+    } catch (_) {
+      return const LocalBridgeReleaseCheck('无法读取官方连接桥发布信息，请检查网络后重试。', error: true);
+    }
   }
 
   Future<AppReleaseCheckResult> fetchLatestRelease({

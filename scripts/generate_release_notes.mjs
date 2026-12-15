@@ -140,6 +140,16 @@ function main() {
     );
   }
 
+  // Mirror the runtime manifest already verified against the signed APK.
+  // This public metadata is used only for update comparison, never as a
+  // standalone plug-in installation signature or authorization.
+  const bridgeSha = runtime?.artifacts?.gbridge?.sha256 ?? '';
+  const bridgeVersion = runtime?.bridgeVersion ?? '';
+  if (/^[a-f0-9]{64}$/.test(apkSha) && /^[a-f0-9]{64}$/.test(bridgeSha)
+      && /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:[+-][0-9A-Za-z.+-]{1,64})?$/.test(bridgeVersion)) {
+    lines.push('', `<!-- grassbag-android-bridge-v1 apk=${apkSha} bridge=${bridgeSha} version=${bridgeVersion} -->`);
+  }
+
   lines.push('', '## 更新内容', '');
   if (commits.length === 0) {
     lines.push('- 初始版本发布与构建验证。');

@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/main.dart' show GrassBagApp;
+import 'package:grassbag/services/app_update_service.dart';
+import 'package:grassbag/services/app_update_transport.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
@@ -175,19 +177,27 @@ void main() {
         .ancestor(of: find.text('DSH 引擎版本'), matching: find.byType(GrassBagGroupedSection))
         .first;
     expect(find.descendant(of: coreGroup, matching: row), findsOneWidget);
-    expect(find.text('暂无法确认当前插件版本 · 随 App 更新'), findsOneWidget);
-    ctrl.state = ctrl.state.copyWith(
-      nativeRuntimeStatus: NativeRuntimeStatus.fromMap({'localBridgeState': 'bundled'}),
-    );
+    expect(find.text('暂无法确认当前插件版本'), findsOneWidget);
+    local.status = {'localBridgeState': 'unknown', 'localBridgeInstalledVersion': '0.2.9'};
+    ctrl.state = ctrl.state.copyWith(nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status));
+    var officialRegistryReads = 0;
+    ctrl.configureAppUpdateServiceForTest(AppUpdateService(
+      fetcher: (uri, {timeout = const Duration(seconds: 6)}) async {
+        expect(uri.host, 'api.github.com');
+        officialRegistryReads++;
+        return const AppUpdateHttpResponse(statusCode: 200, body: '[]');
+      },
+    ));
     await _pump(tester);
-    expect(find.text('当前使用 App 随附版本 · 随 App 更新'), findsOneWidget);
-    final check = find.text('检查 App 更新');
+    expect(find.text('已安装 v0.2.9 · 当前构建未核对'), findsOneWidget);
+    final check = find.text('检查连接桥');
     expect(check, findsOneWidget);
     await tester.ensureVisible(check);
     await _pump(tester);
     await tester.tap(check);
     await _pump(tester);
-    expect(find.text('应用版本与更新'), findsOneWidget);
+    expect(officialRegistryReads, 1);
+    expect(find.text('应用版本与更新'), findsNothing);
     expect(local.calls, isEmpty);
     await _close(tester);
   });

@@ -2774,6 +2774,52 @@ class RuntimeController private constructor(
         return cacheDir.list()?.isEmpty() != false
     }
 
+    private data class LocalBridgeVersionProbe(
+        val path: String,
+        val modifiedAt: Long,
+        val length: Long,
+        val version: String,
+    )
+
+    @Volatile private var localBridgeVersionProbe: LocalBridgeVersionProbe? = null
+    private val bridgePackageVersionPattern = Regex("""[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}([+-][0-9A-Za-z.+-]{1,64})?""")
+    private val bridgeArchiveDigestPattern = Regex("[0-9a-f]{64}")
+
+    // This is the active slot's local package, not the version expected by the
+    // APK or the desktop pairing archive. Never walk the slot or hash content here.
+    private fun readInstalledLocalBridgeVersion(slot: File): String = runCatching {
+        val directory = File(slot, "dsh-gbridge").canonicalFile
+        if (directory.parentFile != slot.canonicalFile) return@runCatching ""
+        val file = File(directory, "package.json").canonicalFile
+        if (file.parentFile != directory || !file.isFile) return@runCatching ""
+        val length = file.length()
+        if (length <= 0L || length > 8192L) return@runCatching ""
+        val modifiedAt = file.lastModified()
+        localBridgeVersionProbe?.let { existing ->
+            if (existing.path == file.path && existing.modifiedAt == modifiedAt && existing.length == length) {
+                return@runCatching existing.version
+            }
+        }
+        val bytes = ByteArray(length.toInt())
+        file.inputStream().use { stream ->
+            var n = 0
+            while (n < bytes.size) {
+                val read = stream.read(bytes, n, bytes.size - n)
+                if (read <= 0) return@runCatching ""
+                n += read
+            }
+            if (stream.read() != -1) return@runCatching ""
+        }
+        if (file.lastModified() != modifiedAt || file.length() != length) return@runCatching ""
+        val packageJson = JSONObject(bytes.toString(Charsets.UTF_8))
+        val version = packageJson.optString("version", "")
+        if (packageJson.optString("name", "") != "dsh-gbridge" ||
+            !bridgePackageVersionPattern.matches(version)
+        ) return@runCatching ""
+        localBridgeVersionProbe = LocalBridgeVersionProbe(file.path, modifiedAt, length, version)
+        version
+    }.getOrDefault("")
+
     fun getStatus(): Map<String, Any?> {
         val m = readMeta()
         val inColdBoot = isColdBootWindow()
@@ -2794,6 +2840,7 @@ class RuntimeController private constructor(
         val bundledBridgeSha = manifest?.optJSONObject("artifacts")
             ?.optJSONObject("gbridge")?.optString("sha256").orEmpty()
         val installedBridgeSha = m.optString("gbridgeSha256_$activeSlot", "")
+            .lowercase().takeIf { bridgeArchiveDigestPattern.matches(it) }.orEmpty()
         val activeSlotDir = if (activeSlot == "slot-b") slotB else slotA
         val localBridgeState = when {
             !extracted || !File(activeSlotDir, "dsh-gbridge/lib/index.js").isFile -> "missing"
@@ -2801,6 +2848,9 @@ class RuntimeController private constructor(
             installedBridgeSha == bundledBridgeSha -> "bundled"
             else -> "different"
         }
+        val localBridgeInstalledVersion = if (localBridgeState != "missing" && !inColdBoot) {
+            readInstalledLocalBridgeVersion(activeSlotDir)
+        } else ""
         val hasPayloads = bundled.hasBundledRuntimePayloads()
         val dlEstimate = estimatePendingRemoteDownload(manifest, m, activeSlot, containerOk, slotOk)
         val toolkits = cachedInstalledToolkits ?: if (inColdBoot) {
@@ -2826,6 +2876,8 @@ class RuntimeController private constructor(
             "dshBootstrapVersion" to manifest?.optString("dshVersion", "").orEmpty(),
             "dshPrevVersion" to (if (canRollback) m.optString("dshPrevVersion", "") else ""),
             "localBridgeState" to localBridgeState,
+            "localBridgeInstalledVersion" to localBridgeInstalledVersion,
+            "localBridgeArchiveSha256" to if (localBridgeState == "missing") "" else installedBridgeSha,
             "bridgeVersion" to m.optString("bridgeVersion", manifest?.optString("bridgeVersion", "0.2.0") ?: "0.2.0"),
             "containerVersion" to m.optString("containerVersion", manifest?.optString("containerVersion", "Ubuntu 24.04.5 · Node 24.22.3") ?: "Ubuntu 24.04.5 · Node 24.22.3"),
             "executorMode" to effectiveExec,

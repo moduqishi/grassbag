@@ -8,6 +8,7 @@ import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, se
 import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
+import { checkDshRegistryUpdate } from '../dsh-update-check.js';
 
 let _presetManagerPromise = null;
 function loadPresetManager() {
@@ -444,30 +445,6 @@ const DEFAULT_CREDENTIAL_REFS = [
   'TAVILY_API_KEY',
   'EXA_API_KEY',
 ];
-
-function parseSemver(v) {
-  const m = String(v || '').trim().replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/);
-  if (!m) return null;
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    pre: m[4] || null,
-  };
-}
-
-function compareSemver(a, b) {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return String(a || '').localeCompare(String(b || ''));
-  if (pa.major !== pb.major) return pa.major - pb.major;
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
-  if (!pa.pre && !pb.pre) return 0;
-  if (!pa.pre) return 1; // release > prerelease
-  if (!pb.pre) return -1;
-  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true });
-}
 
 function pickLocalizedText(val, fallback = '') {
   if (typeof val === 'string') return val;
@@ -1828,74 +1805,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/system/check-update', async (_req, res) => {
-    const currentVersion = detectDshVersion(ctx);
-    const updateSources = [
-      { label: 'npmmirror', url: 'https://registry.npmmirror.com/-/package/%40deepseek-ai%2Fdsh/dist-tags', isDistTags: true },
-      { label: 'npmjs', url: 'https://registry.npmjs.org/@deepseek-ai/dsh', isDistTags: false },
-    ];
-    let distTags = null;
-    let lastError = null;
-    let sourceUsed = '';
-    for (const src of updateSources) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        const resp = await fetch(src.url, {
-          headers: { accept: 'application/vnd.npm.install-v1+json, application/json' },
-          signal: controller.signal,
-        });
-        if (!resp.ok) {
-          lastError = `${src.label} returned HTTP ${resp.status}`;
-          continue;
-        }
-        const data = await resp.json();
-        const candidateTags = src.isDistTags
-          ? (data && typeof data === 'object' ? data : null)
-          : (data && typeof data['dist-tags'] === 'object' ? data['dist-tags'] : null);
-        if (candidateTags && (typeof candidateTags.latest === 'string' || typeof candidateTags.next === 'string')) {
-          distTags = candidateTags;
-          sourceUsed = src.label;
-          break;
-        }
-        lastError = `${src.label} returned empty dist-tags`;
-      } catch (err) {
-        lastError = err?.name === 'AbortError' ? '检查更新超时，请检查网络连接' : String(err?.message || err);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-    if (!distTags) {
-      sendJson(res, 200, {
-        v: 1,
-        currentVersion,
-        latestVersion: currentVersion,
-        nextVersion: null,
-        hasUpdate: false,
-        checkedAt: Date.now(),
-        error: lastError || '检查更新失败，请检查网络连接',
-      });
-      return;
-    }
-    const latestTag = typeof distTags.latest === 'string' ? distTags.latest : null;
-    const nextTag = typeof distTags.next === 'string' ? distTags.next : null;
-    const isPrerelease = currentVersion.includes('-');
-    const candidates = [latestTag, ...(isPrerelease ? [nextTag] : [])].filter(Boolean);
-    let recommended = currentVersion;
-    for (const c of candidates) {
-      if (compareSemver(c, recommended) > 0) recommended = c;
-    }
-    const hasUpdate = compareSemver(recommended, currentVersion) > 0;
-    sendJson(res, 200, {
-      v: 1,
-      currentVersion,
-      latestVersion: latestTag ?? currentVersion,
-      nextVersion: nextTag,
-      recommendedVersion: recommended,
-      distTags,
-      source: sourceUsed,
-      hasUpdate,
-      checkedAt: Date.now(),
-    });
+    sendJson(res, 200, await checkDshRegistryUpdate(detectDshVersion(ctx)));
   }, { domain: 'meta' });
 
   router.patch('/settings', async (req, res, { peer }) => {

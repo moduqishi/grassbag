@@ -13631,6 +13631,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!isTempScope) _unconfirmedOrdinaryPermission = null;
       _syncNativeChatPermissionPreset(permId);
       showToast('操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
+      if (!conversationOnly && !isTempScope && permId != 'auto') {
+        // Update other permission surfaces after a confirmed default write.
+        unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
+      }
     }
   }
 

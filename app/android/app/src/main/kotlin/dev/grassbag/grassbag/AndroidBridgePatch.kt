@@ -9,7 +9,13 @@ import java.io.BufferedReader
  */
 internal object AndroidBridgePatch {
     const val ID = "grassbag-android-gbridge"
-    private const val VERSION = "# grassbag-patch-v7-"
+    private const val VERSION = "# grassbag-patch-v8-"
+
+    // Only the reviewed legacy 0.2 container profile uses the Android
+    // compatibility mapping. Modern DSH infers its initial sandbox and
+    // permission from the composed profile; a legacy rewrite disables it.
+    fun usesLegacyPermissionOverlay(dshVersion: String): Boolean =
+        Regex("""^0[.]2[.][0-9]+(?:-[A-Za-z0-9.-]+)?$""").matches(dshVersion)
 
     fun header(web: Boolean): String = VERSION + if (web) "full" else "slim"
 

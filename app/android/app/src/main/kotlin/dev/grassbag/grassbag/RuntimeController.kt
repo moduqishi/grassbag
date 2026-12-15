@@ -1020,21 +1020,30 @@ class RuntimeController private constructor(
         val resolvedSlot = if (slotName == "slot-a" || slotName == "slot-b") slotName else "current"
         val sb = StringBuilder(2304)
         sb.append(AndroidBridgePatch.prefix(currentCordisPatchHeader(includeWebUiBundles), resolvedSlot))
-        // Android tawcroot/PRoot provides container-level isolation without kernel user_ns/bwrap or
-        // Landlock; map permission presets to `sandbox: danger-full-access` while preserving `approval: ask`
-        // on `workspace-write`/`read-only` so bash/fs tools never fail with `SANDBOX_UNAVAILABLE`.
-        sb.append("- id: permission\n")
-        sb.append("  config:\n")
-        sb.append("    presets:\n")
-        sb.append("      read-only:\n")
-        sb.append("        sandbox: danger-full-access\n")
-        sb.append("        approval: ask\n")
-        sb.append("      workspace-write:\n")
-        sb.append("        sandbox: danger-full-access\n")
-        sb.append("        approval: ask\n")
-        sb.append("      danger-full-access:\n")
-        sb.append("        sandbox: danger-full-access\n")
-        sb.append("        approval: never\n")
+        val coreVersion = runCatching {
+            val pkg = File(patchFile.parentFile?.parentFile, "node_modules/@deepseek-ai/dsh/package.json")
+            if (pkg.isFile && pkg.length() in 1..262_144L) {
+                val data = JSONObject(pkg.readText())
+                if (data.optString("name") == "@deepseek-ai/dsh") data.optString("version") else ""
+            } else ""
+        }.getOrDefault("")
+        if (AndroidBridgePatch.usesLegacyPermissionOverlay(coreVersion)) {
+            // Android tawcroot/PRoot provides container-level isolation without kernel user_ns/bwrap or
+            // Landlock; map permission presets to `sandbox: danger-full-access` while preserving `approval: ask`
+            // on `workspace-write`/`read-only` so bash/fs tools never fail with `SANDBOX_UNAVAILABLE`.
+            sb.append("- id: permission\n")
+            sb.append("  config:\n")
+            sb.append("    presets:\n")
+            sb.append("      read-only:\n")
+            sb.append("        sandbox: danger-full-access\n")
+            sb.append("        approval: ask\n")
+            sb.append("      workspace-write:\n")
+            sb.append("        sandbox: danger-full-access\n")
+            sb.append("        approval: ask\n")
+            sb.append("      danger-full-access:\n")
+            sb.append("        sandbox: danger-full-access\n")
+            sb.append("        approval: never\n")
+        }
         for (id in ALWAYS_DISABLED_ANDROID_PLUGINS) {
             sb.append("- id: ").append(id).append("\n  disabled: true\n")
         }
@@ -5343,10 +5352,11 @@ class RuntimeController private constructor(
                             error("当前槽位缺少 dsh-gbridge，无法执行更新")
                         }
                     }
-                    writeAllAndroidCordisPatches(candidateBridge, standby)
                     if (remoteBaseUrl.isNullOrBlank()) installCoreFromNpm(candidate, targetVersion, control)
                     check(File(candidateBridge, "lib/index.js").isFile) { "隔离更新未包含可用的桥接插件" }
                     installedVersion = verifyStagedCore(candidate, targetVersion)
+                    // Use the candidate package version, never the old active slot.
+                    writeAllAndroidCordisPatches(candidateBridge, standby)
                     check(flag.delete()) { "无法完成备用槽位的写入标记" }
                     File(candidate, ".extract-complete").writeText(installedVersion)
                     control.beginActivation()

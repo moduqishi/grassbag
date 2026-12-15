@@ -1,5 +1,6 @@
 import { miniAppRoute } from './miniapp-protocol.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isPlainObject } from './http-util.js';
 import { inspectEndpointParamMeta } from './gateway.js';
 import { extractFailureInfo } from './normalizer.js';
@@ -450,6 +451,12 @@ export class StreamHub {
         createdAt: Date.now(),
         _waitAbort: null,
       };
+      if (typeof frame.eventId === 'string' && frame.eventId.trim() &&
+          isRepeatedPhoneApproval(this.pendingInteractions.get(eventId), item)) {
+        // Reuse the pending card, its timestamp and any explicit decision in
+        // progress. This is presentation dedup, not an approval or a response.
+        return;
+      }
       // Claim timed `ask_user_question` waits (`userQuestions/attachWait`) so DSH pauses its
       // 120s Host countdown while the user is actively viewing/typing on GrassBag!
       const waitInfo = item.payload?.wait;
@@ -2052,6 +2059,28 @@ function extractJobStatusFromItem(item) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed || null;
+}
+
+function isRepeatedPhoneApproval(previous, next) {
+  if (!previous || previous.kind !== 'approval' || next.kind !== 'approval' ||
+      previous.event !== next.event || previous.eventId !== next.eventId ||
+      !next._pumpAbort || previous._pumpAbort !== next._pumpAbort ||
+      !next.gatewayClientId || previous.gatewayClientId !== next.gatewayClientId ||
+      !next.gatewayPeer || previous.gatewayPeer !== next.gatewayPeer ||
+      typeof next.sessionId !== 'string' || !next.sessionId.trim() ||
+      previous.sessionId !== next.sessionId || !isPlainObject(next.payload) ||
+      (next.payload.sessionId != null && next.payload.sessionId !== next.sessionId)) {
+    return false;
+  }
+  const tool = next.payload.toolName ?? next.payload.tool ?? next.payload.name;
+  if (typeof tool !== 'string' || !/^phone_[a-z0-9_]+$/.test(tool.trim().toLowerCase())) return false;
+  // Compare the full host payload, including target, arguments and scope.
+  // If an unexpected payload can't be compared, show the request as before.
+  try {
+    return isDeepStrictEqual(previous.payload, next.payload);
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeInteraction(item) {

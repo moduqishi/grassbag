@@ -277,7 +277,7 @@ object SafetyGate {
     fun isPaused(): Boolean = paused.get()
 
     fun setPaused(value: Boolean) {
-        val prev = paused.getAndSet(value)
+        val prev = MainHudPauseGeneration.shared.setLatch(paused, value)
         synchronized(pauseLock) {
             pauseLock.notifyAll()
         }
@@ -465,7 +465,7 @@ object SafetyGate {
     }
 
     fun triggerEmergencyStop(): List<String> {
-        emergencyStopped.set(true)
+        MainHudPauseGeneration.shared.setLatch(emergencyStopped, true)
         emergencyStoppedAtMs = System.currentTimeMillis()
         setPaused(false)
         val affectedSessionIds = synchronized(turnPolicyLock) {

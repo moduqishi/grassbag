@@ -64,6 +64,40 @@ class PhoneControlDaemon(
     private var usedMainDisplayInTurn: Boolean = false
     @Volatile
     private var usedVirtualDisplayInTurn: Boolean = false
+    // In-process request lifetime; synchronous batch recursion inherits the same sample.
+    private val mainHudTicket = ThreadLocal<MainHudPauseGeneration.Ticket>()
+
+    // The ticket is captured on daemon ingress, not sampled inside a main-thread / IME callback.
+    private fun mainHudWriteGuard(tool: String, displayId: Int, turnId: String?): (() -> Boolean)? {
+        if (displayId != Display.DEFAULT_DISPLAY) return null
+        return MainHudPauseGeneration.shared.guard(mainHudTicket.get(), displayId, tool) {
+            SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId)
+        }
+    }
+
+    private fun staleMainHudWrite(tool: String, displayId: Int, turnId: String?): JSONObject? {
+        if (mainHudWriteGuard(tool, displayId, turnId)?.invoke() != false) {
+            return null
+        }
+        return JSONObject()
+            .put("ok", false)
+            .put("blocked", true)
+            .put("reason", if (SafetyGate.isEmergencyStoppedForCall(turnId)) "emergency_stop_active"
+                else MainHudPauseGeneration.FENCED_TRANSPORT_ERROR)
+            .put("hint", "暂停或急停前的主屏操作已失效。请重新读取主屏，再按当前画面选择动作。")
+    }
+
+    private fun fencedTransportResult(
+        result: AdbPrivilegeController.ShellExecResult,
+        tool: String,
+        displayId: Int,
+        turnId: String?
+    ): JSONObject? {
+        if (result.exitCode != MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return null
+        return staleMainHudWrite(tool, displayId, turnId)
+            ?: JSONObject().put("ok", false).put("blocked", true)
+                .put("reason", MainHudPauseGeneration.FENCED_TRANSPORT_ERROR)
+    }
 
     private inline fun requireTargetDisplayId(
         args: JSONObject,
@@ -325,8 +359,11 @@ class PhoneControlDaemon(
         while (running.get() && serverSocket === ss) {
             try {
                 val client = ss.accept() ?: break
+                val ingressTicket = MainHudPauseGeneration.shared.sample {
+                    SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall()
+                }
                 try {
-                    exec.execute { handleClient(client) }
+                    exec.execute { handleClient(client, ingressTicket) }
                 } catch (_: Throwable) {
                     runCatching { client.close() }
                     if (!running.get() || exec.isShutdown) break
@@ -338,7 +375,7 @@ class PhoneControlDaemon(
         }
     }
 
-    private fun handleClient(client: LocalSocket) {
+    private fun handleClient(client: LocalSocket, ingressTicket: MainHudPauseGeneration.Ticket) {
         client.use { sock ->
             try {
                 // Generous timeout covering 35s confirmation cards & 180s handoff cards.
@@ -481,6 +518,7 @@ class PhoneControlDaemon(
                         }
 
                         // If user tapped 暂停 on the floating HUD, block on condition monitor (up to 3 min) until 继续 or 急停!
+                        val entryTicket = ingressTicket
                         val wasPaused = SafetyGate.isPaused()
                         val hadActiveTurnBeforePause = wasPaused && SafetyGate.isTurnActiveForSession(sessionId, turnId)
                         if (wasPaused) {
@@ -541,6 +579,7 @@ class PhoneControlDaemon(
 
                         inFlightToolCalls.incrementAndGet()
                         val res = try {
+                            mainHudTicket.set(entryTicket)
                             dispatchTool(
                                 tool = tool,
                                 args = args,
@@ -550,6 +589,7 @@ class PhoneControlDaemon(
                                 userApproved = userApproved
                             )
                         } finally {
+                            mainHudTicket.remove()
                             lastToolDoneAtMs = System.currentTimeMillis()
                             if (inFlightToolCalls.decrementAndGet() <= 0 && lastReportedActiveTurns == 0) {
                                 // If turn-end arrived just as the final tool finished, sweep immediately!
@@ -616,6 +656,7 @@ class PhoneControlDaemon(
         outShowedPrompt: AtomicBoolean? = null,
         displayId: Int = Display.DEFAULT_DISPLAY
     ): JSONObject? {
+        staleMainHudWrite(tool, displayId, turnId)?.let { return it }
         val verdict = SafetyGate.evaluateAction(
             tool = tool,
             targetPackage = targetPackage,
@@ -674,6 +715,7 @@ class PhoneControlDaemon(
                 )
                 return when (decision) {
                     PhoneOverlayController.ConfirmDecision.ALLOW_ONCE -> {
+                        staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                         SafetyGate.recordAudit(tool, targetPackage ?: "screen", true, "allowed:native_overlay_once")
                         if (isVirtual) {
                             noteVirtualAction(resolvedApp)
@@ -689,6 +731,7 @@ class PhoneControlDaemon(
                         null
                     }
                     PhoneOverlayController.ConfirmDecision.ALLOW_TURN -> {
+                        staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                         SafetyGate.grantTurnAllow(sessionId, turnId)
                         if (isVirtual) {
                             noteVirtualAction(resolvedApp)
@@ -1281,6 +1324,7 @@ class PhoneControlDaemon(
                     }
                 }
                 val dur = if (isLong) args.optLong("durationMs", 650L).coerceIn(400L, 1800L) else 35L
+                staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                 var tapRes = if (displayId != Display.DEFAULT_DISPLAY) {
                     VirtualDisplayController.injectTap(
                         x.toFloat(), y.toFloat(), dur, elemLabel, expectedDisplayId = displayId, expectedFrame = inputFrame
@@ -1288,7 +1332,8 @@ class PhoneControlDaemon(
                         if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
                     }
                 } else {
-                    svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel, displayId = displayId).apply {
+                    svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel, displayId = displayId,
+                        canWriteMain = mainHudWriteGuard(tool, displayId, turnId)).apply {
                         if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
                     }
                 }
@@ -1297,10 +1342,13 @@ class PhoneControlDaemon(
                     !SafetyGate.isEmergencyStoppedForCall(turnId) &&
                     AdbPrivilegeController.activePrivilegeChannel() != "none"
                 ) {
+                    staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                     val xi = x.toInt()
                     val yi = y.toInt()
                     val cmd = if (isLong) "input swipe $xi $yi $xi $yi $dur" else "input tap $xi $yi"
-                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L)
+                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L,
+                        beforeDispatch = mainHudWriteGuard(tool, displayId, turnId))
+                    fencedTransportResult(shRes, tool, displayId, turnId)?.let { return it }
                     if (shRes.ok) {
                         tapRes = JSONObject()
                             .put("ok", true)
@@ -1366,6 +1414,7 @@ class PhoneControlDaemon(
                 val perSwipePages = pages / repeats
                 var lastRes = JSONObject().put("ok", true)
                 for (step in 0 until repeats) {
+                    staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                     if (SafetyGate.isEmergencyStopped()) break
                     val vec = svc.computeScrollVectors(direction, perSwipePages, nodeId, displayId)
                     lastRes = if (displayId != Display.DEFAULT_DISPLAY) {
@@ -1374,7 +1423,8 @@ class PhoneControlDaemon(
                             expectedDisplayId = displayId, expectedFrame = inputFrame
                         )
                     } else {
-                        svc.executeSwipeGesture(vec[0], vec[1], vec[2], vec[3], durationMs = 230L, displayId = displayId)
+                        svc.executeSwipeGesture(vec[0], vec[1], vec[2], vec[3], durationMs = 230L, displayId = displayId,
+                            canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                     }
                     if (!lastRes.optBoolean("ok", false)) break
                     if (step + 1 < repeats) runCatching { Thread.sleep(110L) }
@@ -1442,21 +1492,26 @@ class PhoneControlDaemon(
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                     }
                 }
+                staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                 var swipeRes = if (displayId != Display.DEFAULT_DISPLAY) {
                     VirtualDisplayController.injectSwipe(
                         x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur,
                         expectedDisplayId = displayId, expectedFrame = inputFrame
                     )
                 } else {
-                    svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, displayId = displayId)
+                    svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, displayId = displayId,
+                        canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                 }
                 if (!swipeRes.optBoolean("ok", false) &&
                     displayId == Display.DEFAULT_DISPLAY &&
                     !SafetyGate.isEmergencyStoppedForCall(turnId) &&
                     AdbPrivilegeController.activePrivilegeChannel() != "none"
                 ) {
+                    staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                     val cmd = "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} ${dur.coerceIn(80L, 2000L)}"
-                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L)
+                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L,
+                        beforeDispatch = mainHudWriteGuard(tool, displayId, turnId))
+                    fencedTransportResult(shRes, tool, displayId, turnId)?.let { return it }
                     if (shRes.ok) {
                         swipeRes = JSONObject()
                             .put("ok", true)
@@ -1503,9 +1558,10 @@ class PhoneControlDaemon(
                     displayId = displayId
                 )
                 if (denied != null) return denied
+                staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                 val res = if (inputFrame != null) {
                     VirtualDisplayController.injectSystemKey(action, expectedDisplayId = displayId, expectedFrame = inputFrame)
-                } else svc.executeSystemAction(action, displayId = displayId)
+                } else svc.executeSystemAction(action, displayId = displayId, canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                 if (args.optBoolean("observe", true) && res.optBoolean("ok", false)) {
                     attachPostActionObservation(
                         target = res,
@@ -1591,7 +1647,9 @@ class PhoneControlDaemon(
                 } else {
                     overlay.showTypeFx(preview)
                 }
-                var typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame)
+                staleMainHudWrite(tool, displayId, turnId)?.let { return it }
+                var typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame,
+                    canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                 // Codex-style smart target focus: if direct setText didn't find a focused field and the caller
                 // provided nodeId or (x, y), tap to focus the field and immediately retry setText in ONE turn!
                 if (!typeRes.optBoolean("ok", false) &&
@@ -1605,10 +1663,14 @@ class PhoneControlDaemon(
                             expectedDisplayId = displayId, expectedFrame = inputFrame
                         )
                     } else {
-                        svc.executeTapGesture(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel, displayId = displayId)
+                        staleMainHudWrite(tool, displayId, turnId)?.let { return it }
+                        svc.executeTapGesture(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel, displayId = displayId,
+                            canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                     }
                     svc.awaitUiSettled(displayId = displayId, minWaitMs = 90L, quietMs = 80L, maxWaitMs = 300L)
-                    typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame)
+                    staleMainHudWrite(tool, displayId, turnId)?.let { return it }
+                    typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId, virtualFrame = inputFrame,
+                    canWriteMain = mainHudWriteGuard(tool, displayId, turnId))
                 }
                 if (args.optBoolean("observe", true) && typeRes.optBoolean("ok", false)) {
                     attachPostActionObservation(
@@ -1689,6 +1751,7 @@ class PhoneControlDaemon(
                     } else {
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                        staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                         val err = runCatching { openOnMain(launchCtx, intent) }.exceptionOrNull()
                         if (err != null) JSONObject().put("ok", false).put("reason", "activity_launch_failed:${err.message}")
                         else JSONObject().put("ok", true).put("opened", url).put("resolvedPackage", resolvedPkg)
@@ -1746,11 +1809,15 @@ class PhoneControlDaemon(
                         ?: return JSONObject().put("ok", false).put("reason", "launch_intent_missing")
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                    staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                     val launchErr = runCatching { openOnMain(launchCtx, intent) }.exceptionOrNull()
                     if (launchErr != null) {
                         val comp = intent.component?.flattenToShortString()
                         if (comp != null && AdbPrivilegeController.activePrivilegeChannel() != "none") {
-                            val sh = AdbPrivilegeController.execPrivilegedShellSync("am start --display 0 -n $comp", timeoutMs = 5_000L)
+                            staleMainHudWrite(tool, displayId, turnId)?.let { return it }
+                            val sh = AdbPrivilegeController.execPrivilegedShellSync("am start --display 0 -n $comp",
+                                timeoutMs = 5_000L, beforeDispatch = mainHudWriteGuard(tool, displayId, turnId))
+                            fencedTransportResult(sh, tool, displayId, turnId)?.let { return it }
                             if (sh.ok) {
                                 JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg).put("via", sh.channel)
                             } else {
@@ -1834,8 +1901,10 @@ class PhoneControlDaemon(
                     // The approval wait above may outlive a mode switch. The
                     // second check and dispatch are atomic with virtual selection.
                     VirtualDisplayController.dispatchMainOnlySystemIntent(requestedDisplay, fixedDisplayId) {
-                        launchCtx.startActivity(intent)
-                        result
+                        staleMainHudWrite(tool, Display.DEFAULT_DISPLAY, turnId) ?: run {
+                            launchCtx.startActivity(intent)
+                            result
+                        }
                     } ?: unavailableOnVirtual()
                 runCatching {
                     when (kind) {

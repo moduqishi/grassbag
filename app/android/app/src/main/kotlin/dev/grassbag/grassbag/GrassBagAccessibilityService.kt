@@ -1158,7 +1158,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         durationMs: Long = 35L,
         targetLabel: String? = null,
         displayId: Int = Display.DEFAULT_DISPLAY,
-        virtualFrame: VirtualDisplayController.FrameTicket? = null
+        virtualFrame: VirtualDisplayController.FrameTicket? = null,
+        canWriteMain: (() -> Boolean)? = null
     ): JSONObject {
         val (cx, cy) = clampPoint(x, y, displayId)
         val clampedDur = durationMs.coerceIn(28L, 1800L)
@@ -1173,7 +1174,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             builder.setDisplayId(displayId)
         }
         val gesture = builder.build()
-        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId, virtualFrame)
+        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId, virtualFrame, canWriteMain)
             .put("x", cx).put("y", cy)
     }
 
@@ -1184,7 +1185,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         y2: Float,
         durationMs: Long = 240L,
         displayId: Int = Display.DEFAULT_DISPLAY,
-        virtualFrame: VirtualDisplayController.FrameTicket? = null
+        virtualFrame: VirtualDisplayController.FrameTicket? = null,
+        canWriteMain: (() -> Boolean)? = null
     ): JSONObject {
         val (cx1, cy1) = clampPoint(x1, y1, displayId)
         val (cx2, cy2) = clampPoint(x2, y2, displayId)
@@ -1211,7 +1213,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
             maxOf(cx1, cx2),
             maxOf(cy1, cy2),
             displayId,
-            virtualFrame
+            virtualFrame,
+            canWriteMain
         ).put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
     }
 
@@ -1257,7 +1260,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         maxX: Float = 9999f,
         maxY: Float = 9999f,
         displayId: Int = Display.DEFAULT_DISPLAY,
-        virtualFrame: VirtualDisplayController.FrameTicket? = null
+        virtualFrame: VirtualDisplayController.FrameTicket? = null,
+        canWriteMain: (() -> Boolean)? = null
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
         val toggleHud = displayId == Display.DEFAULT_DISPLAY && overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
@@ -1283,7 +1287,10 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 },
                 null
             )
-            val dispatched = if (displayId == Display.DEFAULT_DISPLAY) submit() else {
+            val dispatched = if (displayId == Display.DEFAULT_DISPLAY) {
+                if (canWriteMain?.invoke() == false) return staleMainHudAction()
+                submit()
+            } else {
                 val frame = virtualFrame?.takeIf { it.displayId == displayId }
                     ?: return VirtualDisplayController.inputFrameError(displayId)
                 VirtualDisplayController.withCurrentInputFrame(frame, ::submit)
@@ -1305,7 +1312,15 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun executeSystemAction(action: String, displayId: Int = Display.DEFAULT_DISPLAY): JSONObject {
+    private fun staleMainHudAction(): JSONObject = JSONObject()
+        .put("ok", false).put("blocked", true).put("reason", MainHudPauseGeneration.FENCED_TRANSPORT_ERROR)
+        .put("hint", "暂停或急停前的主屏操作已失效。请重新读取主屏，再按当前画面选择动作。")
+
+    fun executeSystemAction(
+        action: String,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        canWriteMain: (() -> Boolean)? = null
+    ): JSONObject {
         if (displayId != Display.DEFAULT_DISPLAY) {
             return VirtualDisplayController.injectSystemKey(action, expectedDisplayId = displayId)
         }
@@ -1322,6 +1337,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
         if (globalAction == -1) {
             return JSONObject().put("ok", false).put("reason", "unsupported_key_action:$action")
         }
+        if (canWriteMain?.invoke() == false) return staleMainHudAction()
         val ok = performGlobalAction(globalAction)
         return JSONObject().put("ok", ok).put("action", normAction)
     }
@@ -1389,7 +1405,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         submit: Boolean = false,
         nodeId: String? = null,
         displayId: Int = Display.DEFAULT_DISPLAY,
-        virtualFrame: VirtualDisplayController.FrameTicket? = null
+        virtualFrame: VirtualDisplayController.FrameTicket? = null,
+        canWriteMain: (() -> Boolean)? = null
     ): JSONObject {
         val frame = if (displayId == Display.DEFAULT_DISPLAY) null else {
             val current = VirtualDisplayController.inputFrameTicket(displayId)
@@ -1397,8 +1414,17 @@ class GrassBagAccessibilityService : AccessibilityService() {
             if (virtualFrame != null && virtualFrame != current) return VirtualDisplayController.inputFrameError(displayId)
             current
         }
-        fun onFrame(action: () -> Boolean): Boolean? = if (frame == null) action()
-            else VirtualDisplayController.withCurrentInputFrame(frame, action)
+        val mainFenceRejected = AtomicBoolean(false)
+        fun onFrame(action: () -> Boolean): Boolean? {
+            if (frame != null) return VirtualDisplayController.withCurrentInputFrame(frame, action)
+            if (displayId == Display.DEFAULT_DISPLAY && canWriteMain?.invoke() == false) {
+                mainFenceRejected.set(true)
+                return null
+            }
+            return action()
+        }
+        fun inputChangedError() = if (mainFenceRejected.get()) staleMainHudAction()
+            else VirtualDisplayController.inputFrameError(displayId)
         val root = findActiveAppRoot(retries = 3, displayId = displayId)
             ?: return JSONObject().put("ok", false).put("reason", "active_window_unavailable")
         val cached = nodeId?.takeIf { it.isNotBlank() }?.let { lastScreenNodes[it] }
@@ -1419,40 +1445,60 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             var ok = onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
-                ?: return VirtualDisplayController.inputFrameError(displayId)
+                ?: return inputChangedError()
             if (!ok && text.isNotEmpty()) {
                 val clipSet = AtomicBoolean(false)
                 val previousClip = AtomicReference<ClipData?>(null)
                 val clipLatch = CountDownLatch(1)
-                mainHandler.post {
-                    runCatching {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (cm != null) onFrame {
-                            previousClip.set(runCatching { cm.primaryClip }.getOrNull())
-                            cm.setPrimaryClip(ClipData.newPlainText("grassbag_input", text))
-                            clipSet.set(true)
-                            true
-                        }
-                    }
-                    clipLatch.countDown()
-                }
-                if (runCatching { clipLatch.await(1500, TimeUnit.MILLISECONDS) }.getOrDefault(false) && clipSet.get()) {
-                    ok = runCatching { onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_PASTE) } == true }
-                        .getOrDefault(false)
-                    // Restore user's prior clipboard after target app reads it; never wipe if previousClip
-                    // was unreadable (Android 10+ background clipboard privacy returns null!).
+                // A main-thread clipboard write must not outlive the daemon's expired request.
+                // Do not introduce this gate or change sequencing for existing virtual operations.
+                val pendingMainClipboard = if (canWriteMain != null && displayId == Display.DEFAULT_DISPLAY)
+                    AtomicBoolean(true) else null
+                val clipDeadlineMs = if (pendingMainClipboard != null) android.os.SystemClock.elapsedRealtime() + 1500L else 0L
+                val privateClipLabel = if (pendingMainClipboard != null)
+                    "grassbag_input_" + java.util.UUID.randomUUID().toString() else "grassbag_input"
+                fun restoreOwnedClipboard() {
                     mainHandler.postDelayed({
                         runCatching {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching
                             val curLabel = cm.primaryClipDescription?.label?.toString()
                             val prev = previousClip.get()
-                            if (curLabel == "grassbag_input" && prev != null) {
-                                cm.setPrimaryClip(prev)
-                            }
+                            if (curLabel == privateClipLabel && prev != null) cm.setPrimaryClip(prev)
                         }
                     }, 350L)
                 }
+                mainHandler.post {
+                    runCatching {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (cm != null) {
+                            val prev = runCatching { cm.primaryClip }.getOrNull()
+                            onFrame {
+                                if (pendingMainClipboard != null &&
+                                    (android.os.SystemClock.elapsedRealtime() >= clipDeadlineMs ||
+                                        !pendingMainClipboard.compareAndSet(true, false))
+                                ) return@onFrame false
+                                previousClip.set(prev)
+                                cm.setPrimaryClip(ClipData.newPlainText(privateClipLabel, text))
+                                clipSet.set(true)
+                                true
+                            }
+                        }
+                    }
+                    // If a guarded main operation timed out during the system clipboard write,
+                    // restore the prior clip even though the daemon may no longer reach paste.
+                    if (pendingMainClipboard != null && clipSet.get()) restoreOwnedClipboard()
+                    clipLatch.countDown()
+                }
+                val clipReady = runCatching { clipLatch.await(1500, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                if (!clipReady) pendingMainClipboard?.set(false)
+                if (clipReady && clipSet.get()) {
+                    ok = runCatching { onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_PASTE) } == true }
+                        .getOrDefault(false)
+                    // Keep existing restore scheduling for other callers / virtual screen.
+                    if (pendingMainClipboard == null) restoreOwnedClipboard()
+                }
             }
+            if (mainFenceRejected.get()) return staleMainHudAction()
             var submitted = false
             if (ok && submit) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1468,7 +1514,10 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     ).optBoolean("ok", false)
                 }
             }
+            // SET_TEXT may have completed before the user paused. Never imply it did not;
+            // expose the suppressed follow-up Enter rather than retrying the entire input.
             return JSONObject().put("ok", ok).put("length", text.length).put("submitted", submitted)
+                .apply { if (mainFenceRejected.get()) put("submitSkippedByPauseOrStop", true) }
         } finally {
             if (focused != null && focused !== root) recycleCompat(focused)
             recycleCompat(root)

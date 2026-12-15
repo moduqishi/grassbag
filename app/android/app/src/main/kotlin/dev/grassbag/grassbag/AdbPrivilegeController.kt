@@ -909,7 +909,8 @@ object AdbPrivilegeController {
         serviceName: String,
         args: Array<String>,
         timeoutMs: Long = 5_000L,
-        skipAuthRecheck: Boolean = false
+        skipAuthRecheck: Boolean = false,
+        beforeDispatch: (() -> Boolean)? = null
     ): ShellExecResult {
         if (!skipAuthRecheck && !isShizukuAuthorized()) {
             return ShellExecResult(
@@ -988,6 +989,7 @@ object AdbPrivilegeController {
                     // ShellCallback.writeToParcel(null, data) writes a null strong binder
                     data.writeStrongBinder(null)
                     receiver.writeToParcel(data, 0)
+                    MainHudPauseGeneration.requireTransportAllowed(beforeDispatch)
                     ShizukuBinderWrapper(rawService).transact(BINDER_SHELL_COMMAND_TRANSACTION, data, reply, 0)
                     reply.readException()
                 } finally {
@@ -1024,6 +1026,7 @@ object AdbPrivilegeController {
                 runCatching { tOut.join(200) }
                 runCatching { tErr.join(200) }
                 val err = transactOutcome.error
+                if (err is MainHudPauseGeneration.TransportRevoked) return rejectedMainDispatch("shizuku")
                 if (err is SecurityException) {
                     resetShizukuStaticPermissionCache()
                 }
@@ -1067,7 +1070,8 @@ object AdbPrivilegeController {
     private fun execViaShizukuRishSync(
         shellCmd: String,
         timeoutMs: Long = 20_000L,
-        skipAuthRecheck: Boolean = false
+        skipAuthRecheck: Boolean = false,
+        beforeDispatch: (() -> Boolean)? = null
     ): ShellExecResult {
         if (!skipAuthRecheck && !isShizukuAuthorized()) {
             return ShellExecResult(
@@ -1139,6 +1143,7 @@ object AdbPrivilegeController {
                         data.writeStringArray(arrayOf("-c", shellCmd))
                         data.writeStringArray(DEFAULT_RISH_ENV)
                         data.writeString("/data/local/tmp")
+                        MainHudPauseGeneration.requireTransportAllowed(beforeDispatch)
                         val accepted = binder.transact(TRANSACTION_RISH_CREATE_HOST, data, reply, 0)
                         if (!accepted) {
                             throw UnsupportedOperationException("rish_transaction_unsupported")
@@ -1176,6 +1181,7 @@ object AdbPrivilegeController {
                     runCatching { stdoutPipe[0].close() }
                     runCatching { stderrPipe[0].close() }
                     val err = createOutcome.error
+                    if (err is MainHudPauseGeneration.TransportRevoked) return rejectedMainDispatch("shizuku")
                     if (err is SecurityException) {
                         resetShizukuStaticPermissionCache()
                     }
@@ -1301,9 +1307,14 @@ object AdbPrivilegeController {
      * `RishService` (`TRANSACTION_createHost = 30000`). Avoids touching `proc.outputStream`
      * (redirecting `</dev/null` in shell instead) and uses `ShizukuRemoteProcess.waitForTimeout`.
      */
-    private fun execViaLegacyShizukuRemoteProcessSync(shellCmd: String, timeoutMs: Long): ShellExecResult {
+    private fun execViaLegacyShizukuRemoteProcessSync(
+        shellCmd: String,
+        timeoutMs: Long,
+        beforeDispatch: (() -> Boolean)? = null
+    ): ShellExecResult {
         val createOutcome = runBoundedShizukuIpc(minOf(timeoutMs, 3_000L)) {
             val method = resolveShizukuNewProcessMethod()
+            MainHudPauseGeneration.requireTransportAllowed(beforeDispatch)
             method.invoke(
                 null,
                 arrayOf("/system/bin/sh", "-c", "$shellCmd </dev/null"),
@@ -1325,6 +1336,7 @@ object AdbPrivilegeController {
             }
             is BoundedIpcOutcome.Failed -> {
                 val cause = createOutcome.error
+                if (cause is MainHudPauseGeneration.TransportRevoked) return rejectedMainDispatch("shizuku")
                 return ShellExecResult(
                     ok = false,
                     exitCode = -1,
@@ -1438,7 +1450,11 @@ object AdbPrivilegeController {
         }
     }
 
-    fun execViaShizukuSync(shellCmd: String, timeoutMs: Long = 20_000L): ShellExecResult {
+    fun execViaShizukuSync(
+        shellCmd: String,
+        timeoutMs: Long = 20_000L,
+        beforeDispatch: (() -> Boolean)? = null
+    ): ShellExecResult {
         if (!isShizukuAuthorized()) {
             return ShellExecResult(
                 ok = false,
@@ -1456,21 +1472,24 @@ object AdbPrivilegeController {
                 serviceName = directSvc.first,
                 args = directSvc.second,
                 timeoutMs = minOf(timeoutMs, 10_000L),
-                skipAuthRecheck = true
+                skipAuthRecheck = true,
+                beforeDispatch = beforeDispatch
             )
+            if (directRes.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return directRes
             if (directRes.ok || (directRes.exitCode > 0 && directRes.error?.contains("未找到系统服务") != true)) {
                 return directRes
             }
         }
 
         // Primary general shell path: native RishService (`TRANSACTION_createHost = 30000`)
-        val rishRes = execViaShizukuRishSync(shellCmd, timeoutMs = timeoutMs, skipAuthRecheck = true)
+        val rishRes = execViaShizukuRishSync(shellCmd, timeoutMs = timeoutMs, skipAuthRecheck = true,
+            beforeDispatch = beforeDispatch)
         if (rishRes.exitCode != -2 && rishRes.error != "rish_transaction_unsupported") {
             return rishRes
         }
 
         // Legacy fallback only for custom forks lacking RishService
-        return execViaLegacyShizukuRemoteProcessSync(shellCmd, timeoutMs)
+        return execViaLegacyShizukuRemoteProcessSync(shellCmd, timeoutMs, beforeDispatch)
     }
 
     // -------------------------------------------------------------------------
@@ -2229,7 +2248,11 @@ object AdbPrivilegeController {
     // Unified Privileged Execution & 1-Tap Grant All Permissions
     // -------------------------------------------------------------------------
 
-    private fun execViaWirelessAdbIfConnectedSync(shellCmd: String, timeoutMs: Long): ShellExecResult? {
+    private fun execViaWirelessAdbIfConnectedSync(
+        shellCmd: String,
+        timeoutMs: Long,
+        beforeDispatch: (() -> Boolean)? = null
+    ): ShellExecResult? {
         val rt = ensureRuntime() ?: return null
         if (!rt.isContainerAdbReady()) return null
         var serial = refreshConnectedAdbDevicesSync(rt, force = false)
@@ -2240,7 +2263,8 @@ object AdbPrivilegeController {
         if (serial.isBlank()) return null
         val res = rt.execContainerAdbCommandSync(
             adbArgs = listOf("-s", serial, "shell", shellCmd),
-            timeoutMs = timeoutMs
+            timeoutMs = timeoutMs,
+            beforeDispatch = beforeDispatch
         )
         return ShellExecResult(
             ok = res.ok,
@@ -2319,13 +2343,24 @@ object AdbPrivilegeController {
         }
     }
 
-    fun execPrivilegedShellSync(shellCmd: String, timeoutMs: Long = 22_000L): ShellExecResult {
+    private fun rejectedMainDispatch(channel: String = "none") = ShellExecResult(
+        ok = false, exitCode = MainHudPauseGeneration.FENCED_TRANSPORT_EXIT,
+        stdout = "", stderr = "", channel = channel, error = MainHudPauseGeneration.FENCED_TRANSPORT_ERROR
+    )
+
+    fun execPrivilegedShellSync(
+        shellCmd: String,
+        timeoutMs: Long = 22_000L,
+        beforeDispatch: (() -> Boolean)? = null
+    ): ShellExecResult {
+        if (beforeDispatch?.invoke() == false) return rejectedMainDispatch()
         var shizukuFailErr: String? = null
         // 1. Prefer direct Shizuku execution when authorized & healthy; automatically fall through
         //    to Wireless ADB if Shizuku is frozen/unhealthy!
         if (isShizukuAuthorized()) {
             if (probeShizukuHealthSync(force = false)) {
-                val shizukuRes = execViaShizukuSync(shellCmd, timeoutMs)
+                val shizukuRes = execViaShizukuSync(shellCmd, timeoutMs, beforeDispatch)
+                if (shizukuRes.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return shizukuRes
                 if (shizukuRes.ok || shizukuRes.exitCode > 0) {
                     return shizukuRes
                 }
@@ -2336,7 +2371,8 @@ object AdbPrivilegeController {
         }
 
         // 2. Fall back to connected local Wireless ADB inside the Ubuntu container
-        execViaWirelessAdbIfConnectedSync(shellCmd, timeoutMs)?.let { return it }
+        if (beforeDispatch?.invoke() == false) return rejectedMainDispatch()
+        execViaWirelessAdbIfConnectedSync(shellCmd, timeoutMs, beforeDispatch)?.let { return it }
 
         return ShellExecResult(
             ok = false,

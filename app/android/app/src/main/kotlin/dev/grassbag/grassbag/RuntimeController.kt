@@ -321,9 +321,9 @@ class RuntimeController private constructor(
         }
     }
 
-    private fun spawnProcess(pb: ProcessBuilder): Process {
+    private fun spawnProcess(pb: ProcessBuilder, beforeDispatch: (() -> Boolean)? = null): Process {
         val result = processSpawner.submit<Result<Process>> {
-            runCatching { pb.start() }
+            runCatching { MainHudPauseGeneration.dispatch(beforeDispatch) { pb.start() } }
         }.get()
         return result.getOrThrow()
     }
@@ -1791,7 +1791,8 @@ class RuntimeController private constructor(
      */
     fun execContainerAdbCommandSync(
         adbArgs: List<String>,
-        timeoutMs: Long = 22_000L
+        timeoutMs: Long = 22_000L,
+        beforeDispatch: (() -> Boolean)? = null
     ): ContainerExecResult {
         if (!isContainerExtracted()) {
             return ContainerExecResult(
@@ -1825,8 +1826,25 @@ class RuntimeController private constructor(
                 allowBackgroundDaemon = true,
                 mergeStderr = false
             )
+            if (beforeDispatch?.invoke() == false) {
+                return ContainerExecResult(
+                    ok = false,
+                    exitCode = MainHudPauseGeneration.FENCED_TRANSPORT_EXIT,
+                    stdout = "",
+                    stderr = "",
+                    error = MainHudPauseGeneration.FENCED_TRANSPORT_ERROR
+                ) to execTag
+            }
             val proc = try {
-                spawnProcess(pb)
+                spawnProcess(pb, beforeDispatch)
+            } catch (_: MainHudPauseGeneration.TransportRevoked) {
+                return ContainerExecResult(
+                    ok = false,
+                    exitCode = MainHudPauseGeneration.FENCED_TRANSPORT_EXIT,
+                    stdout = "",
+                    stderr = "",
+                    error = MainHudPauseGeneration.FENCED_TRANSPORT_ERROR
+                ) to execTag
             } catch (t: Throwable) {
                 return ContainerExecResult(
                     ok = false,
@@ -1899,7 +1917,9 @@ class RuntimeController private constructor(
         }
 
         val (first, usedExec) = runOnce(forceProot = null)
-        if (!first.ok && first.exitCode != -1 && usedExec == "tawcroot" && hasProotBin) {
+        if (!first.ok && first.exitCode != -1 && first.exitCode != MainHudPauseGeneration.FENCED_TRANSPORT_EXIT &&
+            usedExec == "tawcroot" && hasProotBin
+        ) {
             val diag = "${first.stdout}\n${first.stderr}\n${first.error.orEmpty()}"
             if (diag.contains("Function not implemented", ignoreCase = true) ||
                 diag.contains("Operation not permitted", ignoreCase = true) ||

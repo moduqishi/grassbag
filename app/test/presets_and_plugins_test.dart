@@ -63,6 +63,43 @@ Widget _wrapWithState(
 }
 
 void main() {
+  testWidgets('Preset shortcuts stay available past the card and keep offline writes disabled', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(_wrapWithState(
+      (s) => s.copyWith(
+        glassTier: GrassBagGlassTier.solid,
+        nativeStatusHydrated: true,
+        connectionPhase: ConnectionPhase.disconnected,
+        presets: List.generate(14, (i) => PresetOption(
+          id: 'builtin-$i', name: '角色 $i', desc: '说明', source: 'builtin',
+        )),
+      ),
+      const PresetsManagerPage(),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('智能体角色预设包'), findsOneWidget);
+
+    Future<void> check(Finder action, String field, String submit) async {
+      expect(action.hitTestable(), findsOneWidget);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      expect(find.text(field), findsOneWidget);
+      final button = find.byWidgetPredicate((w) => w is GrassBagPrimaryGlassButton && w.label == submit);
+      expect(tester.widget<GrassBagPrimaryGlassButton>(button).onTap, isNull);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    }
+
+    await check(find.text('还没有本地预设'), '点击选择本地预设文件', '立即导入预设');
+    await tester.drag(find.byType(CustomScrollView).first, const Offset(0, -670));
+    await tester.pumpAndSettle();
+    expect(find.text('智能体角色预设包').hitTestable(), findsNothing);
+    await check(find.byTooltip('导入本地预设'), '点击选择本地预设文件', '立即导入预设');
+    await check(find.byTooltip('新建本地预设'), '新建本地预设', '创建并启用预设');
+  });
+
   for (final mode in ['uninstalled', 'disconnected', 'direct', 'connected']) {
     testWidgets('Preset actions are visible once and open both real forms: $mode', (tester) async {
       tester.view.devicePixelRatio = 1;

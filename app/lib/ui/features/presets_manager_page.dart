@@ -18,15 +18,15 @@ import '../web/web_embed.dart';
 // chat can install it. Direct DSH Web is a transport, not a client platform.
 String? _presetWriteHint(GrassBagAppState state) {
   if (state.connectionPhase == ConnectionPhase.connected) {
-    return state.activeHost.directMode ? '直连仅支持浏览和切换。保存需连接启用 dsh-gbridge 的主机。' : null;
+    return state.activeHost.directMode ? '直连仅支持浏览和切换。保存需启用 dsh-gbridge。' : null;
   }
   if (state.activeHost.isLocal &&
       GrassBagNativeBridge.instance.isAndroidNative &&
       state.nativeStatusHydrated &&
       !state.nativeRuntimeStatus.initialized) {
-    return '可先填写或选文件。保存前请部署并连接本机引擎。';
+    return '可先编辑，保存前请部署并连接本机引擎。';
   }
-  return '可先填写或选文件。连接 DSH 后再提交。';
+  return '可先编辑，连接 DSH 后再保存。';
 }
 
 /// Full Local Agent Preset Import & Management Page.
@@ -131,7 +131,11 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     final canManage = slice.writeHint == null;
     final countLabel = q.isNotEmpty
         ? '找到 ${filtered.length} 个预设'
-        : '${slice.presets.length} 个预设${bundledCount == 0 ? '' : ' · $bundledCount 个内置'}';
+        : bundledCount > 0
+            ? '${slice.presets.length} 个预设 · $bundledCount 个内置'
+            : '${slice.presets.length} 个预设 · ${localPresets.length} 个本地';
+    void openImport() => showImportPresetSheet(context, ref);
+    void openCreate() => showEditLocalPresetSheet(context, ref);
 
     return GrassBagGlassPage(
       child: Scaffold(
@@ -154,12 +158,6 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                           padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
                           sliver: SliverList.list(
                             children: [
-                              _PresetActions(
-                                glassTier: slice.glassTier,
-                                onImport: () => showImportPresetSheet(context, ref),
-                                onCreate: () => showEditLocalPresetSheet(context, ref),
-                              ),
-                              const SizedBox(height: 12),
                               if (slice.writeHint case final hint?) ...[
                                 GrassBagStatusBanner(
                                   tone: connected ? GrassBagBannerTone.info : GrassBagBannerTone.warn,
@@ -196,12 +194,21 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                 const SizedBox(height: 12),
                               ],
 
+                              _PresetHeroActionsCard(
+                                glassTier: slice.glassTier,
+                                onImport: openImport,
+                                onCreate: openCreate,
+                                onExportAll: canManage && hasExportablePresets ? _exportAllZip : null,
+                                exportingAll: _exportingAll,
+                              ),
+                              const SizedBox(height: 12),
+
                               // A refresh may shrink the catalog. Don't hide a live filter.
                               if (slice.presets.length >= 4 || _query.isNotEmpty) ...[
                                 GrassBagGlassSearchBar(
                                   controller: _searchCtrl,
                                   tier: slice.glassTier,
-                                  placeholder: '搜索预设',
+                                  placeholder: '筛选预设名称、ID 或描述…',
                                   onChanged: (v) => setState(() => _query = v),
                                 ),
                                 const SizedBox(height: 14),
@@ -220,16 +227,24 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   },
                                 )
                               else ...[
-                                if (localPresets.isEmpty && q.isEmpty && canManage)
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                                    child: Text('还没有本地预设', style: TextStyle(color: t.text2, fontSize: 13)),
-                                  ),
-                                if (localPresets.isNotEmpty) ...[
+                                if (localPresets.isNotEmpty || q.isEmpty) ...[
                                   GrassBagGroupedSection(
-                                    header: '本地预设 (${localPresets.length})',
+                                    header: '本地导入与自定义预设 (${localPresets.length})',
                                     dividerIndent: 60,
                                     children: [
+                                      if (localPresets.isEmpty)
+                                        GrassBagListTile(
+                                          leading: GrassBagSquircleIcon(
+                                            icon: CupertinoIcons.tray_arrow_down_fill,
+                                            color: t.primary,
+                                            size: 34,
+                                            iconSize: 16,
+                                          ),
+                                          title: Text('还没有本地预设', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                                          subtitle: const Text('可导入桌面端导出的预设包'),
+                                          showChevron: true,
+                                          onTap: openImport,
+                                        ),
                                       for (final p in localPresets)
                                         _buildPresetRow(
                                           context,
@@ -277,20 +292,26 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                 tier: slice.glassTier,
                 scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
-                trailing: canManage && hasExportablePresets
-                    ? (_exportingAll
-                        ? const SizedBox.square(
-                            dimension: 44,
-                            child: Center(child: CupertinoActivityIndicator()),
-                          )
-                        : GrassBagGlassCircleButton(
-                            icon: CupertinoIcons.square_arrow_up,
-                            tooltip: '导出全部本地预设',
-                            tier: slice.glassTier,
-                            useOwnLayer: false,
-                            onTap: _exportAllZip,
-                          ))
-                    : null,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GrassBagGlassCircleButton(
+                      icon: CupertinoIcons.tray_arrow_down,
+                      tooltip: '导入本地预设',
+                      tier: slice.glassTier,
+                      useOwnLayer: false,
+                      onTap: openImport,
+                    ),
+                    const SizedBox(width: 8),
+                    GrassBagGlassCircleButton(
+                      icon: CupertinoIcons.add,
+                      tooltip: '新建本地预设',
+                      tier: slice.glassTier,
+                      useOwnLayer: false,
+                      onTap: openCreate,
+                    ),
+                  ],
+                ),
               ),
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
@@ -365,46 +386,105 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
   }
 }
 
-class _PresetActions extends StatelessWidget {
-  const _PresetActions({
+class _PresetHeroActionsCard extends StatelessWidget {
+  const _PresetHeroActionsCard({
     required this.glassTier,
+    this.exportingAll = false,
     required this.onImport,
     required this.onCreate,
+    this.onExportAll,
   });
 
   final GrassBagGlassTier glassTier;
+  final bool exportingAll;
   final VoidCallback onImport;
   final VoidCallback onCreate;
+  final VoidCallback? onExportAll;
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(builder: (context, constraints) {
-      final compact = constraints.maxWidth < 12 * MediaQuery.textScalerOf(context).scale(15) + 112;
-      return Row(
+    final t = GrassBagTokens.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 12 * MediaQuery.textScalerOf(context).scale(15) + 156;
+    return GrassBagCard(
+      borderRadius: 20,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: GrassBagPrimaryGlassButton(
-              label: compact ? '导入' : '导入本地预设',
-              icon: CupertinoIcons.tray_arrow_down,
-              height: 48,
-              tier: glassTier,
-              onTap: onImport,
-            ),
+          Row(
+            children: [
+              GrassBagSquircleIcon(
+                icon: CupertinoIcons.sparkles,
+                color: t.primary,
+                size: 36,
+                iconSize: 18,
+                filled: true,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '智能体角色预设包',
+                      style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: t.text),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '支持 ZIP、TGZ、YML、JSON 和 Markdown',
+                      style: TextStyle(fontSize: 12.5, color: t.text2, height: 1.35),
+                    ),
+                  ],
+                ),
+              ),
+              if (onExportAll != null) ...[
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: '导出全部本地预设',
+                  excludeFromSemantics: true,
+                  child: GrassBagSecondaryGlassButton(
+                    label: exportingAll ? '导出中…' : (compact ? '导出' : '批量导出'),
+                    icon: CupertinoIcons.square_arrow_up,
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tier: glassTier,
+                    insideGlass: true,
+                    enabled: !exportingAll,
+                    onTap: exportingAll ? null : onExportAll,
+                  ),
+                ),
+              ],
+            ],
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: GrassBagSecondaryGlassButton(
-              label: compact ? '新建' : '新建预设',
-              icon: CupertinoIcons.add,
-              height: 48,
-              tier: glassTier,
-              accentForeground: true,
-              onTap: onCreate,
-            ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagPrimaryGlassButton(
+                  label: compact ? '导入' : '导入本地预设',
+                  icon: CupertinoIcons.tray_arrow_down_fill,
+                  height: 40,
+                  tier: glassTier,
+                  onTap: onImport,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: compact ? '新建' : '新建预设',
+                  icon: CupertinoIcons.plus_circle_fill,
+                  height: 40,
+                  tier: glassTier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: onCreate,
+                ),
+              ),
+            ],
           ),
         ],
-      );
-    });
+      ),
+    );
   }
 }
 

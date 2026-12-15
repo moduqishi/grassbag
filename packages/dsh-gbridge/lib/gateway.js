@@ -598,8 +598,11 @@ function upstreamRpcError(endpoint, upstreamCode, message, upstreamDetails) {
   // DSH's configuration editor refusal is final for this write; it is not a
   // model outage or a revision conflict that can be retried without its guard.
   const rejected = String(upstreamCode).toLowerCase() === 'settings/rejected';
-  const status = rejected ? 422 : mapUpstreamStatus(upstreamCode);
-  return new GbridgeError(status, rejected ? 'gbridge/settings_rejected' : 'gbridge/upstream_error', message, {
+  const staleGoal = endpoint.startsWith('goals/') && upstreamCode === 'GOAL_STALE_REVISION';
+  const status = rejected ? 422 : staleGoal ? 409 : mapUpstreamStatus(upstreamCode);
+  return new GbridgeError(status, rejected ? 'gbridge/settings_rejected'
+    : staleGoal ? 'gbridge/goal_revision_conflict' : 'gbridge/upstream_error',
+  staleGoal ? '目标已变化，请确认当前目标后再操作。' : message, {
     retryable: status >= 500,
     details: { endpoint, upstreamCode, ...(upstreamDetails ? { upstreamDetails } : {}) },
   });

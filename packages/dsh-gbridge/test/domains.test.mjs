@@ -434,7 +434,7 @@ test('DSH 0.2.2-rc.5 strict Zod adapters: schedules, goals, diffs, archive-delet
   const delCall = calls.find((c) => c.ep === 'schedule/edit' && c.args.request.action === 'delete');
   assert.equal(delCall.args.request.id, 'sc-9');
 
-  // 3. Goals create + pause auto-resolves ref { id, revision }
+  // 3. Goals create + pause use the displayed exact ref { id, revision }
   const gCreate = await jsonReq(port, '/sessions/s-1/goals', {
     method: 'POST',
     body: { action: 'create', title: 'Fix all bugs', criteria: 'Zero errors' },
@@ -444,7 +444,7 @@ test('DSH 0.2.2-rc.5 strict Zod adapters: schedules, goals, diffs, archive-delet
   assert.equal(gcCall.args.agentId, 's-1');
   assert.ok(gcCall.args.request.objective.includes('Fix all bugs'));
 
-  const gPause = await jsonReq(port, '/sessions/s-1/goals', { method: 'POST', body: { action: 'pause' } });
+  const gPause = await jsonReq(port, '/sessions/s-1/goals', { method: 'POST', body: { action: 'pause', ref: { id: 'g-1', revision: 3 } } });
   assert.equal(gPause.status, 200);
   const gpCall = calls.find((c) => c.ep === 'goals/pause');
   assert.deepEqual(gpCall.args.ref, { id: 'g-1', revision: 3 });

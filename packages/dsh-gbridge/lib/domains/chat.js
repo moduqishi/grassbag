@@ -2223,19 +2223,16 @@ export function registerChatAndInteractionsDomain(router, {
       return;
     }
 
-    // Mutating actions require `ref: { id, revision }`; auto-resolve from live goals/get if caller didn't supply exact revision.
-    let ref = body.ref && typeof body.ref === 'object' && body.ref.id && typeof body.ref.revision === 'number'
-      ? { id: String(body.ref.id), revision: Number(body.ref.revision) }
-      : null;
-    if (!ref && gateway.has('goals/get')) {
-      const current = await gateway.call('goals/get', { agentId: params.id }, { peer }).catch(() => null);
-      if (current === null || current === undefined) {
-        throw new GbridgeError(404, 'goals/not_found', 'no active goal found on this session');
-      }
-      if (current.id && typeof current.revision === 'number') {
-        ref = { id: String(current.id), revision: Number(current.revision) };
-      }
+    // A user action refers to the exact Goal shown at selection time. Never
+    // resolve a missing or stale ref from a different Goal that replaced it.
+    const candidate = body.ref;
+    if (!candidate || typeof candidate !== 'object' ||
+        typeof candidate.id !== 'string' || !candidate.id.trim() ||
+        !Number.isSafeInteger(candidate.revision) || candidate.revision < 1 ||
+        (body.goalId !== undefined && body.goalId !== candidate.id)) {
+      throw new GbridgeError(409, 'gbridge/goal_ref_required', '目标状态已变化或未取得版本，请刷新后再操作。');
     }
+    const ref = { id: candidate.id, revision: candidate.revision };
 
     if (action === 'edit') {
       const requestObj = {};
@@ -2247,7 +2244,7 @@ export function registerChatAndInteractionsDomain(router, {
       }
       const result = await gateway.call('goals/edit', {
         agentId: params.id,
-        ...(ref ? { ref } : {}),
+        ref,
         request: requestObj,
       }, { peer });
       sendJson(res, 200, { v: 1, result });
@@ -2256,7 +2253,7 @@ export function registerChatAndInteractionsDomain(router, {
 
     const result = await gateway.call(`goals/${action}`, {
       agentId: params.id,
-      ...(ref ? { ref } : {}),
+      ref,
     }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'chat' });

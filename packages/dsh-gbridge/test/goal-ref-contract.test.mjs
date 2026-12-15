@@ -1,0 +1,87 @@
+import { GatewayAdapter } from '../lib/gateway.js';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { registerChatAndInteractionsDomain } from '../lib/domains/chat.js';
+const current = {id:'replacement-B',revision:3};
+const previous = {id:'previous-A',revision:1};
+const peer = Object.freeze({name:'synthetic-only'});
+function sample() {
+  let post;
+  const calls=[];
+  const router={get(){},put(){},patch(){},delete(){},post(path,handle){if(path==='/sessions/:id/goals')post=handle;}};
+  registerChatAndInteractionsDomain(router,{
+    ctx:{},hub:{},normalizer:{},gateway:{
+      has:(ep)=>ep==='goals/get',
+      async call(ep,args,opt){
+        assert.equal(opt.peer,peer);
+        assert.equal(args.agentId,'isolated-session');
+        calls.push([ep,args]);
+        if (ep==='goals/get') return current;
+        if (ep==='goals/create') return {ref:current};
+        if (args.ref.id!==current.id || args.ref.revision!==current.revision) {
+          throw Object.assign(new Error('synthetic stale revision'),{code:'GOAL_STALE_REVISION'});
+        }
+        return {ref:args.ref};
+      }
+    }
+  });
+  const invoke=async body=>{
+    let status, payload;
+    await post(Readable.from([Buffer.from(JSON.stringify(body))]),{
+      writeHead(x){status=x;},end(x){payload=JSON.parse(x);}
+    },{params:{id:'isolated-session'},peer});
+    return {status,payload};
+  };
+  return {invoke,calls};
+}
+for (const action of ['edit','pause','resume','complete','clear']) {
+  test(`${action} missing goal revision fails before any read or mutation`, async ()=>{
+    const s=sample();
+    await assert.rejects(s.invoke({action,goalId:previous.id}),e=>e.status===409);
+    assert.deepEqual(s.calls,[]);
+  });
+  test(`${action} old ref goes to DSH once without retarget/retry`, async ()=>{
+    const s=sample();
+    await assert.rejects(s.invoke({action,ref:previous}),{code:'GOAL_STALE_REVISION'});
+    assert.deepEqual(s.calls.map(([ep,req])=>[ep,req.ref]),[[`goals/${action}`,previous]]);
+  });
+  test(`${action} current ref succeeds once for the original target`, async ()=>{
+    const s=sample();
+    assert.equal((await s.invoke({action,ref:current,objective:'Synthetic only'})).status,200);
+    assert.deepEqual(s.calls.map(([ep,req])=>[ep,req.ref]),[[`goals/${action}`,current]]);
+  });
+}
+test('typed create requires no goal ref',async()=>{
+  const s=sample();
+  const r=await s.invoke({action:'create',objective:'Synthetic only'});
+  assert.equal(r.status,200);
+  assert.deepEqual(r.payload.result.ref,current);
+});
+
+test('malformed references and mismatched claims neither read nor write',async()=>{
+  for (const payload of [
+    {ref:{id:'',revision:1}},
+    {ref:{id:123,revision:1}},
+    {ref:{id:'replacement-B',revision:0}},
+    {ref:{id:'replacement-B',revision:1.5}},
+    {ref:{id:'replacement-B',revision:'1'}},
+    {ref:{id:'replacement-B',revision:Number.MAX_SAFE_INTEGER+1}},
+    {ref:current,goalId:'previous-A'},
+  ]) {
+    const s=sample();
+    await assert.rejects(s.invoke({action:'pause',...payload}),e=>e.status===409);
+    assert.deepEqual(s.calls,[]);
+  }
+});
+
+test('official stale revision is an explicit terminal bridge conflict', async () => {
+  const upstream = {
+    claimsEndpoint: () => true,
+    dispatchRpc: async () => ({ok:false,error:{code:'GOAL_STALE_REVISION',message:'stale'}}),
+  };
+  const gateway = new GatewayAdapter({get: key => key === 'typertGateway' ? upstream : null});
+  await assert.rejects(gateway.call('goals/pause', {agentId:'isolated-session',ref:previous}),
+    e => e.status === 409 && e.code === 'gbridge/goal_revision_conflict' &&
+      e.retryable === false && e.details.upstreamCode === 'GOAL_STALE_REVISION');
+});

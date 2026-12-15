@@ -285,6 +285,7 @@ class VanillaDshAdapter {
   static int _mapCodeToStatus(String code) {
     final lower = code.toLowerCase();
     if (lower == 'settings/rejected') return 422;
+    if (lower == 'goal_stale_revision') return 409;
     if (lower.contains('not-found') || lower.contains('not_found')) return 404;
     if (lower.contains('invalid') || lower.contains('arguments')) return 400;
     if (lower.contains('unauthorized') || lower.contains('auth')) return 401;
@@ -1307,22 +1308,20 @@ class VanillaDshAdapter {
     required String action,
     Map<String, dynamic> payload = const {},
   }) async {
-    Future<Map<String, dynamic>> resolveGoalRef() async {
+    Map<String, dynamic> requireGoalRef() {
       final raw = payload['ref'];
-      if (raw is Map && raw['id'] != null && raw['revision'] is num && (raw['revision'] as num) > 0) {
-        return {'id': raw['id'].toString(), 'revision': (raw['revision'] as num).toInt()};
+      final id = raw is Map ? raw['id'] : null;
+      final revision = raw is Map ? raw['revision'] : null;
+      if (id is! String || id.trim().isEmpty || revision is! int ||
+          revision < 1 || revision > 9007199254740991 ||
+          (payload.containsKey('goalId') && payload['goalId'] != id)) {
+        throw const GbridgeException(
+          status: 409,
+          code: 'gbridge/goal_ref_required',
+          message: '目标状态已变化或未取得版本，请刷新后再操作。',
+        );
       }
-      final current = await rpc('goals/get', {'agentId': sessionId}).catchError((_) => null);
-      final cm = _asMap(current);
-      final cid = cm['id']?.toString() ?? '';
-      final crev = cm['revision'];
-      if (cid.isNotEmpty && crev is num) {
-        return {'id': cid, 'revision': crev.toInt()};
-      }
-      return {
-        'id': (payload['goalId'] ?? payload['id'] ?? '').toString(),
-        if (payload['revision'] is num) 'revision': (payload['revision'] as num).toInt(),
-      };
+      return {'id': id, 'revision': revision};
     }
 
     final ep = 'goals/$action';
@@ -1344,7 +1343,7 @@ class VanillaDshAdapter {
         },
       };
     } else if (action == 'edit') {
-      final ref = await resolveGoalRef();
+      final ref = requireGoalRef();
       final reqMap = payload['request'] is Map ? _asMap(payload['request']) : payload;
       final nextObj = (reqMap['objective'] ?? payload['objective'] ?? payload['title'] ?? '').toString().trim();
       final rawCriteria = (payload['criteria'] ?? '').toString().trim();
@@ -1362,7 +1361,7 @@ class VanillaDshAdapter {
         },
       };
     } else {
-      final ref = await resolveGoalRef();
+      final ref = requireGoalRef();
       args = {
         'agentId': sessionId,
         'ref': ref,

@@ -8948,6 +8948,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) classifyReadableError(String rawDetail, {String? code}) {
     final trimmed = rawDetail.trim();
     final combined = '${code ?? ''} $trimmed'.toLowerCase();
+    if (combined.contains('gbridge/goal_ref_required') ||
+        combined.contains('gbridge/goal_revision_conflict') ||
+        combined.contains('goal_stale_revision')) {
+      return (
+        title: '目标已变化',
+        guidance: '请核对当前目标后重新操作；未修改其他目标。',
+        actionKind: null,
+        rawDetail: trimmed,
+      );
+    }
     if (combined.contains('settings/rejected') || combined.contains('gbridge/settings_rejected')) {
       final overridden = combined.contains('overridden by a home patch or command-line overlay');
       return (
@@ -14965,6 +14975,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final cleanCriteria = criteria.trim();
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
+    if (target == null || (!target.isDraft && target.revision < 1)) {
+      return '目标已变化，请刷新并核对后再编辑';
+    }
     final prevGoals = state.goals;
     state = state.copyWith(
       goals: [
@@ -14973,15 +14986,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ],
     );
     final sid = state.activeSessionId;
-    if (client != null && sid != null && !sid.startsWith('pending-session-')) {
+    if (!target.isDraft && client != null && sid != null && !sid.startsWith('pending-session-')) {
       try {
         await client.mutateSessionGoal(
           sid,
           action: 'edit',
           payload: {
             'objective': cleanCriteria.isNotEmpty ? '$cleanTitle\n验收标准：$cleanCriteria' : cleanTitle,
-            if (target != null && target.revision > 0)
-              'ref': {'id': target.id, 'revision': target.revision},
+            'goalId': target.id,
+            'ref': {'id': target.id, 'revision': target.revision},
           },
         );
         if (!_isStillLive(client)) return null;
@@ -15005,6 +15018,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
     if (state.isTemporaryChat || target == null || target.isDraft) return;
+    if (target.revision < 1) {
+      showToast('目标状态尚未确认，请刷新后再操作', tone: ToastTone.warn);
+      return;
+    }
     final prevGoals = state.goals;
     state = state.copyWith(
       goals: [
@@ -15023,8 +15040,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           action: act,
           payload: {
             'goalId': id,
-            if (target.revision > 0)
-              'ref': {'id': target.id, 'revision': target.revision},
+            'ref': {'id': target.id, 'revision': target.revision},
           },
         );
         if (!_isStillLive(client)) return;
@@ -15047,6 +15063,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(goals: state.goals.where((g) => g.id != id).toList(growable: false));
       return;
     }
+    if (target.revision < 1) {
+      showToast('目标状态尚未确认，请刷新后再清除', tone: ToastTone.warn);
+      return;
+    }
     final prevGoals = state.goals;
     state = state.copyWith(goals: state.goals.where((g) => g.id != id).toList(growable: false));
     final sid = state.activeSessionId;
@@ -15056,8 +15076,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           sid,
           action: 'clear',
           payload: {
-            if (target.revision > 0)
-              'ref': {'id': target.id, 'revision': target.revision},
+            'goalId': target.id,
+            'ref': {'id': target.id, 'revision': target.revision},
           },
         );
         if (!_isStillLive(client)) return;

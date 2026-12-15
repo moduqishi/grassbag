@@ -4125,6 +4125,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final title = switch (localStep) {
                               AndroidRuntimeStep.pausable => '正在下载本机环境$progress',
                               AndroidRuntimeStep.deploying => '正在部署本机容器$progress',
+                              AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '正在更新本机 DSH',
                               AndroidRuntimeStep.starting => '正在启动本机 DSH 核心…',
                               AndroidRuntimeStep.reconnect => '本机引擎已启动，连接中断',
                               AndroidRuntimeStep.retry => '本机 DSH 引擎启动异常',
@@ -4134,7 +4135,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final sub = isExtracting
                                 ? (shellSlice.runtimeProgressMsg.isNotEmpty
                                     ? shellSlice.runtimeProgressMsg
-                                    : (isRemoteThin
+                                    : localStep.updatingCore
+                                        ? '正在准备新版核心…'
+                                        : (isRemoteThin
                                         ? '支持镜像加速与断点续传，部署完成后可离线使用'
                                         : '首次解压仅需一次，完成后即可离线使用'))
                                 : isBooting

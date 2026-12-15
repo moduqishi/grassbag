@@ -58,6 +58,10 @@ class _Local {
       calls.add(call.method);
       return engine.future;
     }
+    if (call.method == 'runtime.cancelBootstrap' && status['slotExtracted'] == true) {
+      calls.add(call.method);
+      return {'ok': true, 'cancelling': true, 'kind': 'dsh-upgrade'};
+    }
     if (call.method == 'runtime.cancelBootstrap' ||
         call.method == 'runtime.startEngine' ||
         call.method == 'runtime.ensureHealthy') {
@@ -835,6 +839,60 @@ void main() {
     expect(_caption('重试连接'), findsNothing);
     expect(_primary(_download), findsNothing);
     expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Android core update uses real elapsed feedback and never shows a 48% download',
+      (t) async {
+    local.status = {..._status, 'initialized': true, 'slotExtracted': true,
+      'dshVersion': '0.2.2-rc.5', 'runtimeDownloadBytes': 0};
+    final native = GrassBagNativeBridge.instance;
+    native.resetEventStream();
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_events, (call) async => null);
+    addTearDown(() {
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, null);
+    });
+    final ctrl = await _app(t, local);
+    final automaticBoot = List<String>.of(local.calls);
+    Future<void> progress(String stage, int percent, String message, bool canCancel) async {
+      await messenger.handlePlatformMessage(
+        _events.name,
+        _events.codec.encodeSuccessEnvelope({
+          'type': 'runtime_progress',
+          'data': {'stage': stage, 'percent': percent, 'message': message, 'canCancel': canCancel},
+        }), (_) {},
+      );
+      await _pump(t);
+    }
+
+    await progress('upgrade_npm', 48, '正在镜像下载并解包 DSH · 已等待 15 秒', true);
+    expect(find.text('正在更新本机 DSH'), findsOneWidget);
+    expect(find.textContaining('已等待 15 秒'), findsOneWidget);
+    expect(find.textContaining('48%'), findsNothing);
+    expect(find.bySemanticsLabel('取消更新'), findsOneWidget);
+    expect(ctrl.state.hostStatusBadge(ctrl.state.localHost), '更新 DSH 中');
+    expect(ctrl.state.nativeRuntimeStatus.dshVersion, '0.2.2-rc.5');
+    expect(local.calls, automaticBoot);
+
+    await _openDrawer(t);
+    expect(_caption('正在更新本机 DSH'), findsOneWidget);
+    final drawerCancel = _caption('取消更新').hitTestable();
+    expect(drawerCancel, findsOneWidget);
+    await t.tap(drawerCancel);
+    await _pump(t);
+    expect(local.calls, [...automaticBoot, 'runtime.cancelBootstrap']);
+    expect(find.textContaining('正在取消更新'), findsOneWidget);
+
+    // A late already-started slot switch must never offer cancellation.
+    await progress('upgrade_switch', 82, '已校验，正在切换并验证启动…', false);
+    expect(_caption('正在更新本机 DSH'), findsOneWidget);
+    expect(_caption('取消更新'), findsNothing);
+    expect(find.textContaining('82%'), findsNothing);
+    await progress('cancelled', 0, '已取消 DSH 更新', false);
+    expect(_caption('正在更新本机 DSH'), findsNothing);
+    expect(local.calls, [...automaticBoot, 'runtime.cancelBootstrap']);
     await _close(t);
   });
 }

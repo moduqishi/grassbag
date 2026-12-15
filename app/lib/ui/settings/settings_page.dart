@@ -3712,6 +3712,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             dshNamespaces: s.dshNamespaces,
             runtimeProgressPct: s.runtimeProgressPct,
             runtimeProgressMsg: s.runtimeProgressMsg,
+            runtimeProgressStage: s.runtimeProgressStage,
             runtimeProgressCanCancel: s.runtimeProgressCanCancel,
             containerToolkits: s.containerToolkits,
             useSystemProxy: s.useSystemProxy,
@@ -3723,6 +3724,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final macCatalog = appState.macDshCatalog;
       final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
       final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
+      final coreUpdateRunning = isAndroidLocal && appState.runtimeProgressStage.startsWith('upgrade_');
       final macConfiguredMode = (macCatalog['configuredMode']?.toString().trim().isNotEmpty == true)
           ? macCatalog['configuredMode'].toString().trim().toLowerCase()
           : (rt.configuredExecutorMode.isNotEmpty &&
@@ -3839,7 +3841,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       macInstallingCli;
                   if (isDeployingNow && appState.runtimeProgressCanCancel) {
                     return GrassBagSecondaryGlassButton(
-                      label: '暂停',
+                      label: coreUpdateRunning ? '取消更新' : '暂停',
                       height: 34,
                       padding: const EdgeInsets.symmetric(horizontal: 14),
                       tier: tier,
@@ -4001,21 +4003,23 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           appState.runtimeProgressMsg.isNotEmpty
                               ? appState.runtimeProgressMsg
                               : '正在部署本机容器…',
-                          maxLines: 1,
+                          maxLines: coreUpdateRunning ? 2 : 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 12, color: t.text2),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '${appState.runtimeProgressPct}%',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
-                      ),
+                      if (!coreUpdateRunning) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          '${appState.runtimeProgressPct}%',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 6),
                   GrassBagProgressBar(
-                    value: (appState.runtimeProgressPct / 100.0).clamp(0.0, 1.0),
+                    value: coreUpdateRunning ? null : (appState.runtimeProgressPct / 100.0).clamp(0.0, 1.0),
                     height: 5,
                     trackColor: t.fill2,
                     color: t.primary,
@@ -4039,7 +4043,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             footer: updateCheck?.error != null && updateCheck!.error!.isNotEmpty
                 ? '上次检测失败：${updateCheck.error}'
                 : (updateCheck != null
-                    ? 'npm 最新稳定版：v${updateCheck.latestVersion}${updateCheck.nextVersion != null ? ' · 预览版：v${updateCheck.nextVersion}' : ''}'
+                    ? 'npm 默认发布版：v${updateCheck.latestVersion}${updateCheck.nextVersion != null && updateCheck.nextVersion != updateCheck.latestVersion ? ' · 预览版：v${updateCheck.nextVersion}' : ''}'
                     : '点击右侧按钮向 npm 注册表实时检测 @deepseek-ai/dsh 是否有更新。'),
             dividerIndent: 62,
             children: [

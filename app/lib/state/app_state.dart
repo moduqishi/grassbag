@@ -2037,9 +2037,13 @@ class GrassBagAppState {
     return false;
   }
 
+  bool get runtimeDshUpdating => runtimeProgressStage.startsWith('upgrade_') &&
+      runtimeProgressPct > 0 && runtimeProgressPct < 100;
+
   String hostStatusLabel(ManagedHost host) {
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
       final rt = nativeRuntimeStatus;
+      if (runtimeDshUpdating) return '正在更新本机 DSH…';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
         return runtimeProgressCanCancel
             ? '正在下载运行环境 $runtimeProgressPct%…'
@@ -2096,6 +2100,7 @@ class GrassBagAppState {
   String hostStatusBadge(ManagedHost host) {
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
       final rt = nativeRuntimeStatus;
+      if (runtimeDshUpdating) return '更新 DSH 中';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
         return runtimeProgressCanCancel ? '下载中 $runtimeProgressPct%' : '部署中 $runtimeProgressPct%';
       }
@@ -8189,9 +8194,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> cancelLocalRuntimeBootstrap() async {
     final native = GrassBagNativeBridge.instance;
     if (!native.isAndroidNative) return;
-    await native.cancelRuntimeBootstrap();
-    if (!mounted) return;
-    showToast('正在暂停下载，将保留断点进度…', tone: ToastTone.info);
+    final result = await native.cancelRuntimeBootstrap();
+    if (!mounted || result['cancelling'] != true) return;
+    showToast(
+      result['kind'] == 'dsh-upgrade'
+          ? '正在取消更新，当前 DSH 核心不变…'
+          : '正在暂停下载，将保留断点进度…',
+      tone: ToastTone.info,
+    );
   }
 
   Future<String?> setLocalRuntimeMirrorUrl(String url) async {
@@ -28500,9 +28510,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state = state.copyWith(
           runtimeProgressPct: 0,
           runtimeProgressMsg: '',
+          runtimeProgressStage: '',
+          runtimeProgressCanCancel: false,
           hosts: [for (final h in state.hosts) h.isLocal ? h.copyWith(updatingDsh: false) : h],
         );
-        showError('本机 DSH 更新失败', error: res['error'] ?? 'A/B 槽位安装未通过，已保留原版本');
+        if (res['cancelled'] == true) {
+          showToast('已取消 DSH 更新，当前核心不变', tone: ToastTone.info);
+        } else {
+          showError('本机 DSH 更新失败', error: res['error'] ?? 'A/B 槽位安装未通过，已保留原版本');
+        }
         return;
       }
       final newVer = state.nativeRuntimeStatus.dshVersion;

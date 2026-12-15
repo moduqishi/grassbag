@@ -13,6 +13,8 @@ enum AndroidRuntimeStep {
   checking,
   deploying,
   pausable('暂停'),
+  upgrading('取消更新'),
+  switchingCore,
   download('下载部署'),
   resume('继续下载'),
   unpack('一键部署'),
@@ -24,7 +26,8 @@ enum AndroidRuntimeStep {
 
   const AndroidRuntimeStep([this.action]);
   final String? action;
-  bool get deployingNow => this == deploying || this == pausable;
+  bool get updatingCore => this == upgrading || this == switchingCore;
+  bool get deployingNow => this == deploying || this == pausable || updatingCore;
   bool get transient => this == checking || this == starting || this == connecting;
   bool get failure => this == retry || this == reconnect;
 
@@ -35,6 +38,7 @@ enum AndroidRuntimeStep {
       return null;
     }
     final rt = s.nativeRuntimeStatus;
+    if (s.runtimeDshUpdating) return s.runtimeProgressCanCancel ? upgrading : switchingCore;
     if (rt.bootstrapActive || (s.runtimeProgressPct > 0 && s.runtimeProgressPct < 100)) {
       return s.runtimeProgressCanCancel ? pausable : deploying;
     }
@@ -115,6 +119,7 @@ class _AndroidRuntimeActionState extends ConsumerState<AndroidRuntimeAction> {
     final ctrl = ref.read(appProvider.notifier);
     switch (step) {
       case AndroidRuntimeStep.pausable:
+      case AndroidRuntimeStep.upgrading:
         return ctrl.cancelLocalRuntimeBootstrap();
       case AndroidRuntimeStep.start:
       case AndroidRuntimeStep.retry:
@@ -181,7 +186,7 @@ class _AndroidRuntimeActionState extends ConsumerState<AndroidRuntimeAction> {
       label: label,
       onTap: _activate,
       excludeSemantics: true,
-      child: widget.step == AndroidRuntimeStep.pausable
+      child: widget.step == AndroidRuntimeStep.pausable || widget.step == AndroidRuntimeStep.upgrading
           ? GrassBagSecondaryGlassButton(
               label: label,
               height: height,

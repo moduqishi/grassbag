@@ -1321,8 +1321,9 @@ class _LocalRuntimeBanner extends StatelessWidget {
     final String title;
     final String subtitle;
     if (deploying) {
-      title = '$progressTitle本机运行环境$progressLabel';
-      subtitle = progressMsg.isNotEmpty ? progressMsg : '正在准备本机运行环境…';
+      title = step.updatingCore ? '正在更新本机 DSH' : '$progressTitle本机运行环境$progressLabel';
+      subtitle = progressMsg.isNotEmpty ? progressMsg :
+          (step.updatingCore ? '正在准备新版核心…' : '正在准备本机运行环境…');
     } else if (!rt.initialized) {
       if (onlineSetup) {
         final size = '${rt.hasPartialDownload ? "还需约" : "约"} ${rt.formattedDownloadSize}';

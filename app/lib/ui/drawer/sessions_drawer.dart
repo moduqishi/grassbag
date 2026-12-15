@@ -2341,6 +2341,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       AndroidRuntimeStep.checking => '状态待确认',
                       AndroidRuntimeStep.deploying => '部署中',
                       AndroidRuntimeStep.pausable => '下载中',
+                      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '更新 DSH 中',
                       AndroidRuntimeStep.starting => '启动中',
                       AndroidRuntimeStep.connecting => '连接中',
                       AndroidRuntimeStep.reconnect => '连接中断',
@@ -3717,17 +3718,16 @@ class _LocalDrawerStatus extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = GrassBagTokens.of(context);
-    final (size, pct) = ref.watch(
-      appProvider.select(
-        (s) =>
-            (s.nativeRuntimeStatus.formattedDownloadSize, s.runtimeProgressPct),
-      ),
-    );
+    final (size, pct, msg) = ref.watch(appProvider.select((s) => (
+      s.nativeRuntimeStatus.formattedDownloadSize, s.runtimeProgressPct,
+      s.runtimeProgressMsg,
+    )));
     final progress = pct > 0 && pct < 100 ? ' $pct%' : '…';
     final (title, detail) = switch (step) {
       AndroidRuntimeStep.checking => ('等待本机环境信息', ''),
       AndroidRuntimeStep.pausable => ('正在下载本机环境$progress', '暂停后可以继续下载'),
       AndroidRuntimeStep.deploying => ('正在部署本机环境$progress', ''),
+      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => ('正在更新本机 DSH', msg),
       AndroidRuntimeStep.download => ('尚未部署本机环境', '下载约 $size 后，即可在手机上运行 DSH'),
       AndroidRuntimeStep.resume => ('本机环境下载已暂停', '还需约 $size，已下载的部分会保留'),
       AndroidRuntimeStep.unpack => ('尚未部署本机环境', '安装包已内置运行环境，无需下载'),

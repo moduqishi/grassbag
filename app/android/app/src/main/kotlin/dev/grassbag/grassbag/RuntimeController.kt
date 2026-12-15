@@ -273,6 +273,8 @@ class RuntimeController private constructor(
     @Volatile
     private var lastNetGenKey: String = ""
     private val activeToolkitInstalls = java.util.concurrent.atomic.AtomicInteger(0)
+    private val runtimeMutationAdmission = Any()
+    private val activeCoreUpgrade = AtomicReference<CoreUpgradeControl?>(null)
     private val upgradeInProgress = AtomicBoolean(false)
     private val bootstrapRunning = AtomicBoolean(false)
     private val bootstrapCancelRequested = AtomicBoolean(false)
@@ -2256,10 +2258,16 @@ class RuntimeController private constructor(
         return mapOf("ok" to true, "customRuntimeMirrorUrl" to clean, "status" to getStatus())
     }
 
-    fun cancelBootstrap(): Map<String, Any?> {
-        bootstrapCancelRequested.set(true)
-        runCatching { activeDownloadConn.getAndSet(null)?.disconnect() }
-        return mapOf("ok" to true, "cancelling" to bootstrapRunning.get())
+    fun cancelBootstrap(): Map<String, Any?> = synchronized(runtimeMutationAdmission) {
+        activeCoreUpgrade.get()?.let { upgrade ->
+            return@synchronized mapOf("ok" to true, "cancelling" to upgrade.cancel(), "kind" to "dsh-upgrade")
+        }
+        val active = bootstrapRunning.get()
+        if (active) {
+            bootstrapCancelRequested.set(true)
+            runCatching { activeDownloadConn.getAndSet(null)?.disconnect() }
+        }
+        mapOf("ok" to true, "cancelling" to active)
     }
 
     private fun resolveArtifactDownloadUrls(
@@ -2914,32 +2922,54 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun admitRuntimeBootstrap(): String? = synchronized(runtimeMutationAdmission) {
+        when {
+            upgradeInProgress.get() -> "当前有版本升级或回滚任务在进行中，请稍候完成"
+            activeToolkitInstalls.get() > 0 -> "当前有工具包正在安装，请等待完成后再部署"
+            !bootstrapRunning.compareAndSet(false, true) -> "本机环境正在下载或部署中，请稍候…"
+            else -> {
+                bootstrapCancelRequested.set(false)
+                null
+            }
+        }
+    }
+
+    private fun admitCoreChange(upgrade: CoreUpgradeControl? = null): String? =
+        synchronized(runtimeMutationAdmission) {
+            when {
+                bootstrapRunning.get() -> "当前正在下载或部署运行环境，请等待完成"
+                !upgradeInProgress.compareAndSet(false, true) -> "已有版本升级或回滚任务正在进行中，请稍候完成"
+                else -> {
+                    activeCoreUpgrade.set(upgrade)
+                    null
+                }
+            }
+        }
+
+    private fun finishCoreChange() = synchronized(runtimeMutationAdmission) {
+        activeCoreUpgrade.set(null)
+        upgradeInProgress.set(false)
+    }
+
     private fun finishRuntimeBootstrap(
         terminal: Map<String, Any?>,
         done: (Map<String, Any?>) -> Unit
     ) {
         // The MethodChannel reply can synchronously trigger a new status read or retry.
         // Finish this owner's writes before admitting another operation or saying it ended.
-        bootstrapCancelRequested.set(false)
-        bootstrapRunning.set(false)
+        synchronized(runtimeMutationAdmission) {
+            bootstrapCancelRequested.set(false)
+            bootstrapRunning.set(false)
+        }
         val snapshot = runCatching { getStatus() }.getOrNull()
         done(if (snapshot != null) terminal + ("status" to snapshot) else terminal)
     }
 
     fun bootstrapRuntime(alreadyAcquiredLock: Boolean = false, done: (Map<String, Any?>) -> Unit) {
-        if (!alreadyAcquiredLock && upgradeInProgress.get()) {
-            done(mapOf("ok" to false, "error" to "当前有版本升级或回滚任务在进行中，请稍候完成", "status" to getStatus()))
+        if (!alreadyAcquiredLock) admitRuntimeBootstrap()?.let { reason ->
+            done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
             return
         }
-        if (!alreadyAcquiredLock && activeToolkitInstalls.get() > 0) {
-            done(mapOf("ok" to false, "error" to "当前有工具包正在安装，请等待完成后重试", "status" to getStatus()))
-            return
-        }
-        if (!alreadyAcquiredLock && !bootstrapRunning.compareAndSet(false, true)) {
-            done(mapOf("ok" to false, "error" to "本机环境正在下载或部署中，请稍候…", "status" to getStatus()))
-            return
-        }
-        bootstrapCancelRequested.set(false)
         worker.execute {
             var terminal: Map<String, Any?> = mapOf("ok" to false, "error" to "bootstrap_failed")
             val extractedOk: Boolean
@@ -5071,8 +5101,8 @@ class RuntimeController private constructor(
 
     fun rebuildContainerPreserveHome(done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            if (!bootstrapRunning.compareAndSet(false, true)) {
-                done(mapOf("ok" to false, "error" to "当前已有运行环境下载或部署任务在进行中，请先等待完成或暂停后再重试", "status" to getStatus()))
+            admitRuntimeBootstrap()?.let { reason ->
+                done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
                 return@execute
             }
             var handedOffToBootstrap = false
@@ -5119,278 +5149,301 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun verifyStagedCore(slot: File, expected: String): String {
+        val packageDir = File(slot, "node_modules/@deepseek-ai/dsh")
+        val pkgFile = File(packageDir, "package.json")
+        check(pkgFile.isFile && pkgFile.length() in 1..262_144L &&
+            File(packageDir, "lib/bin.js").isFile &&
+            File(slot, "node_modules/@deepseek-ai/dsh-app-boot/lib/index.js").isFile) {
+            "暂存的 DSH 引擎缺少启动文件，未切换当前版本"
+        }
+        val pkg = JSONObject(pkgFile.readText())
+        val version = pkg.optString("version")
+        check(pkg.optString("name") == "@deepseek-ai/dsh" && version == expected) {
+            "暂存引擎不是指定的 DSH $expected，未切换当前版本"
+        }
+        return version
+    }
+
+    private fun installCoreFromNpm(candidate: File, version: String, control: CoreUpgradeControl) {
+        val spec = "@deepseek-ai/dsh@$version"
+        val prefix = "/opt/dsh-slots/${candidate.name}"
+        val sources = listOf(
+            "国内镜像" to "https://registry.npmmirror.com",
+            "npm 官方源" to "https://registry.npmjs.org",
+        )
+        installCoreWithSourceFallback(sources, control) { index, source ->
+            val error: String
+            if (index > 0) {
+                // The mirror can leave a lockfile pinned to its own URLs.
+                TarGzExtractor.deleteTreeNoFollow(File(candidate, "node_modules"))
+                for (name in listOf("package.json", "package-lock.json")) {
+                    val file = File(candidate, name)
+                    check(!file.exists() || file.delete()) { "无法清理前一路线的安装清单" }
+                }
+            }
+
+            val (label, registry) = source
+            val stageOrdinal = if (index == 0) 48 else 54
+            val message = if (index == 0) "正在通过国内镜像下载并解包 DSH"
+                else "镜像未完成，正在通过 npm 官方源下载并解包 DSH"
+            sendProgress("upgrade_npm", stageOrdinal, message, mapOf("canCancel" to true), force = true)
+            appendLog("[upgrade] staging $spec from $label")
+            val pb = buildProotProcess(
+                listOf(
+                    "/usr/local/bin/npm", "install", "--registry=$registry",
+                    "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error", "--engine-strict",
+                    "--fetch-retries=1", "--fetch-retry-mintimeout=2000",
+                    "--fetch-retry-maxtimeout=6000", "--fetch-timeout=90000",
+                    "--prefix", prefix, spec,
+                ),
+                prefix,
+            ).first
+            val process = spawnProcess(pb)
+            val tail = LinkedList<String>()
+            val reader = Thread({
+                runCatching {
+                    BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).useLines { lines ->
+                        lines.forEach { line ->
+                            appendLog("[upgrade] $line")
+                            synchronized(tail) {
+                                tail.add(line)
+                                while (tail.size > 12) tail.removeFirst()
+                            }
+                        }
+                    }
+                }
+            }, "gb-upgrade-reader").apply { isDaemon = true; start() }
+            val outcome = try {
+                awaitCoreInstall(
+                    waitForExit = { process.waitFor(it, TimeUnit.MILLISECONDS) },
+                    isCancelled = control::isCancelled,
+                    onWaiting = { elapsed ->
+                        sendProgress(
+                            "upgrade_npm", stageOrdinal, "$message · 已等待 ${elapsed / 1000} 秒",
+                            mapOf("canCancel" to true),
+                        )
+                    },
+                )
+            } catch (t: Throwable) {
+                killSubprocessGroup(process)
+                runCatching { process.inputStream.close() }
+                runCatching { reader.join(1000) }
+                throw t
+            }
+            if (outcome != CoreInstallWait.EXITED) {
+                killSubprocessGroup(process)
+                runCatching { process.inputStream.close() }
+                runCatching { reader.join(1000) }
+                if (outcome == CoreInstallWait.CANCELLED) throw CoreUpgradeCancelled()
+                error = "$label 安装 $spec 超时（超过 5 分钟）"
+            } else {
+                runCatching { reader.join(1500) }
+                val code = process.exitValue()
+                if (code == 0) {
+                    try {
+                        verifyStagedCore(candidate, version)
+                        return@installCoreWithSourceFallback null
+                    } catch (failure: Exception) {
+                        error = "$label 返回的核心不符：${failure.message}"
+                    }
+                } else {
+                    val reason = synchronized(tail) { tail.joinToString("\n") }
+                    error = "$label 安装 $spec 失败 (code=$code)：$reason"
+                }
+            }
+            appendLog("[upgrade] $error")
+            error
+        }
+    }
+
     fun performAbUpgrade(targetVersion: String, remoteBaseUrl: String?, done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            if (bootstrapRunning.get()) {
-                done(mapOf("ok" to false, "error" to "当前正在下载或部署运行环境，请等待完成后再升级", "status" to getStatus()))
+            val control = CoreUpgradeControl()
+            admitCoreChange(control)?.let { reason ->
+                done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
                 return@execute
             }
-            if (!upgradeInProgress.compareAndSet(false, true)) {
-                done(mapOf("ok" to false, "error" to "已有版本升级或回滚任务正在进行中，请稍候完成", "status" to getStatus()))
-                return@execute
-            }
-            var stagedTargetDir: File? = null
+
+            var result: Map<String, Any?> = mapOf("ok" to false, "error" to "upgrade_failed")
+            var files: CoreUpgradeFiles? = null
+            var restoreMetadata: (() -> Unit)? = null
             var startedFg = false
-            var switchedMeta = false
-            var revertMetaFn: (() -> Unit)? = null
-            var prevVersionForRollback = ""
-            var prevSlotForRollback = ""
-            var installedVer = targetVersion
-            var standbyName = ""
+            var switched = false
+
+            fun removeFailedCandidate() {
+                files?.discard(readMeta().optString("activeSlot", "slot-a"))
+            }
+
             try {
-                // Hold bootstrapLock ONLY while preparing & atomically switching the standby slot;
-                // release BEFORE calling startEngineSync() to prevent AB-BA deadlock with syncFastOverlaysIfNeeded().
+                check(Regex("""[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?""").matches(targetVersion)) {
+                    "请先选择一个明确的 DSH 版本"
+                }
+                var installedVersion = ""
+                var previousVersion = ""
+                var standby = ""
+                // Serialize the staging transaction, but release the lock before restarting.
                 synchronized(bootstrapLock) {
-                    val availBytes = runCatching { StatFs(ctx.filesDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
-                    if (availBytes < 750L * 1024L * 1024L) {
-                        error("手机可用存储空间不足（当前 ${availBytes / (1024L * 1024L)} MB，A/B 槽位升级至少需要 750 MB）")
+                    control.requireStaging()
+                    val free = runCatching { StatFs(ctx.filesDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+                    check(free >= 750L * 1024 * 1024) {
+                        "手机空间不足（当前 ${free / (1024 * 1024)} MB，更新至少需要 750 MB）"
                     }
                     GrassBagEngineService.startOrUpdate(
-                        ctx,
-                        "正在执行 DSH A/B 槽位升级",
-                        "部署 @deepseek-ai/dsh@$targetVersion 到备用槽位，请保持应用运行…",
-                        wakeLockMs = 10 * 60 * 1000L
+                        ctx, "正在执行 DSH A/B 槽位升级",
+                        "正在隔离目录准备 DSH $targetVersion，当前核心仍保留…",
+                        wakeLockMs = 10 * 60 * 1000L,
                     )
                     startedFg = true
+                    val state = readMeta()
+                    val current = state.optString("activeSlot", "slot-a")
+                    standby = if (current == "slot-a") "slot-b" else "slot-a"
+                    val currentDir = if (current == "slot-a") slotA else slotB
+                    val standbyDir = if (standby == "slot-a") slotA else slotB
+                    previousVersion = lastCapabilitiesDshVersion ?: state.optString("dshVersion")
+                    val oldLkg = state.optString("lkgSlot", current)
+                    val oldPrevious = state.optString("dshPrevVersion")
+                    val oldManual = state.optBoolean("userUpgradedAb", false)
+                    val oldBridgeSha = state.optString("gbridgeSha256_$standby", "")
+                    val suffix = UUID.randomUUID().toString()
+                    val candidate = File(slotsRoot, "$standby.stage-upgrade-$suffix")
+                    files = CoreUpgradeFiles(candidate, standbyDir, File(slotsRoot, "$standby.old-upgrade-$suffix"),
+                        TarGzExtractor::deleteTreeNoFollow)
+                    sendProgress("upgrade_prepare", 30, "准备隔离的更新目录，原核心和回滚槽均保留…", mapOf("canCancel" to true))
+                    check(candidate.mkdir()) { "无法建立隔离的 DSH 更新目录" }
+                    val flag = File(candidate, ".extracting").apply { writeText("1") }
 
-                    val st = readMeta()
-                    val cur = st.optString("activeSlot", "slot-a")
-                    val standby = if (cur == "slot-a") "slot-b" else "slot-a"
-                    val curDir = if (cur == "slot-a") slotA else slotB
-                    val targetDir = if (standby == "slot-a") slotA else slotB
-                    stagedTargetDir = targetDir
-                    standbyName = standby
-                    val prevVersion = lastCapabilitiesDshVersion ?: st.optString("dshVersion", "0.2.2-rc.5")
-                    prevVersionForRollback = prevVersion
-                    prevSlotForRollback = cur
-                    val prevLkgSlot = st.optString("lkgSlot", cur)
-                    val prevDshPrevVersion = st.optString("dshPrevVersion", "")
-                    val prevUserUpgradedAb = st.optBoolean("userUpgradedAb", false)
-
-                    sendProgress("snapshot", 15, "为 ~/.dsh 生成回滚快照…")
-                    File(slotsRoot, "snapshot-${System.currentTimeMillis()}.json").writeText(
-                        JSONObject().put("slot", cur).put("version", prevVersion).toString(2)
-                    )
-
-                    sendProgress("stage", 30, "准备备用槽位 $standby ($targetVersion)…")
-                    TarGzExtractor.deleteTreeNoFollow(targetDir)
-                    targetDir.mkdirs()
-                    val extractingFlag = File(targetDir, ".extracting").apply { writeText("1") }
-
+                    val candidateBridge = File(candidate, "dsh-gbridge")
                     if (!remoteBaseUrl.isNullOrBlank()) {
                         val remote = RemoteHttpAssetSource(remoteBaseUrl)
                         val art = remote.loadManifest()?.optJSONObject("artifacts")?.optJSONObject("engineInit")
                             ?: error("远程清单未包含 engineInit 构件")
+                        val hash = art.optString("sha256")
+                        val size = art.optLong("bytes", 0L)
+                        check(Regex("[0-9a-fA-F]{64}").matches(hash) && size in 1..(512L * 1024 * 1024)) {
+                            "远程引擎包没有有效的大小和 SHA-256，未安装"
+                        }
                         remote.openStream(art.optString("asset"))?.use { ins ->
-                            TarGzExtractor.extractStream(ins, targetDir, art.optString("sha256"), art.optLong("bytes", 0L), freshDir = true)
+                            TarGzExtractor.extractStream(ins, candidate, hash, size, freshDir = true)
                         } ?: error("无法下载远程引擎包")
-                        // Ensure dsh-gbridge exists inside standby slot BEFORE isSlotExtracted() runs in startEngineSync()!
-                        val standbyBridge = File(targetDir, "dsh-gbridge")
-                        if (!File(standbyBridge, "lib/index.js").exists()) {
-                            val curBridge = File(curDir, "dsh-gbridge")
-                            if (curBridge.exists()) {
-                                curBridge.copyRecursively(standbyBridge, overwrite = true)
-                            } else {
-                                val bundledBridge = bundled.loadManifest()?.optJSONObject("artifacts")?.optJSONObject("gbridge")
-                                if (bundledBridge != null) {
-                                    standbyBridge.mkdirs()
-                                    bundled.openStream(bundledBridge.optString("asset"))?.use { ins ->
-                                        TarGzExtractor.extractStream(ins, standbyBridge, bundledBridge.optString("sha256"), bundledBridge.optLong("bytes", 0L), freshDir = true)
-                                    }
-                                }
-                            }
-                            writeAllAndroidCordisPatches(standbyBridge, standby)
-                        }
-                    } else {
-                        // Preserve our zero-patch dsh-gbridge into standby slot, then run REAL npm install!
-                        val curBridge = File(curDir, "dsh-gbridge")
-                        val standbyBridge = File(targetDir, "dsh-gbridge")
-                        if (curBridge.exists()) {
-                            curBridge.copyRecursively(standbyBridge, overwrite = true)
+                    }
+                    if (!File(candidateBridge, "lib/index.js").isFile) {
+                        val currentBridge = File(currentDir, "dsh-gbridge")
+                        if (File(currentBridge, "lib/index.js").isFile) {
+                            currentBridge.copyRecursively(candidateBridge, overwrite = true)
+                        } else if (!remoteBaseUrl.isNullOrBlank()) {
+                            val bundledBridge = bundled.loadManifest()?.optJSONObject("artifacts")?.optJSONObject("gbridge")
+                                ?: error("当前槽位与 APK 均缺少 dsh-gbridge")
+                            candidateBridge.mkdirs()
+                            bundled.openStream(bundledBridge.optString("asset"))?.use { ins ->
+                                TarGzExtractor.extractStream(ins, candidateBridge, bundledBridge.optString("sha256"),
+                                    bundledBridge.optLong("bytes", 0L), freshDir = true)
+                            } ?: error("无法加载 APK 内的 dsh-gbridge")
                         } else {
-                            error("当前槽位缺少 dsh-gbridge，无法执行增量更新")
-                        }
-                        writeAllAndroidCordisPatches(standbyBridge, standby)
-
-                        val pkgSpec = "@deepseek-ai/dsh@$targetVersion"
-                        val registries = listOf(
-                            "国内镜像 (npmmirror)" to "https://registry.npmmirror.com",
-                            "npm 官方源" to "https://registry.npmjs.org"
-                        )
-                        var installSucceeded = false
-                        var lastInstallErr = ""
-                        for ((regIdx, regPair) in registries.withIndex()) {
-                            val (regLabel, regUrl) = regPair
-                            sendProgress(
-                                "download",
-                                if (regIdx == 0) 48 else 54,
-                                "正在通过 $regLabel 安装 $pkgSpec 到备用槽位 $standby…"
-                            )
-                            appendLog("[upgrade] npm install --registry=$regUrl --no-audit --no-fund --prefix /opt/dsh-slots/$standby $pkgSpec")
-                            val pb = buildProotProcess(
-                                listOf(
-                                    "/usr/local/bin/npm",
-                                    "install",
-                                    "--registry=$regUrl",
-                                    "--no-audit",
-                                    "--no-fund",
-                                    "--loglevel=error",
-                                    "--prefix",
-                                    "/opt/dsh-slots/$standby",
-                                    pkgSpec
-                                ),
-                                "/opt/dsh-slots/$standby"
-                            ).first
-                            val proc = spawnProcess(pb)
-                            val outputTail = LinkedList<String>()
-                            val reader = Thread({
-                                runCatching {
-                                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { br ->
-                                        while (true) {
-                                            val line = br.readLine() ?: break
-                                            appendLog("[upgrade] $line")
-                                            synchronized(outputTail) {
-                                                outputTail.add(line)
-                                                while (outputTail.size > 12) outputTail.removeFirst()
-                                            }
-                                        }
-                                    }
-                                }
-                            }, "gb-upgrade-reader").apply { isDaemon = true; start() }
-                            val exitedInTime = proc.waitFor(5, java.util.concurrent.TimeUnit.MINUTES)
-                            if (!exitedInTime) {
-                                killSubprocessGroup(proc)
-                                runCatching { proc.inputStream.close() }
-                                runCatching { reader.join(1000) }
-                                lastInstallErr = "$regLabel 安装 $pkgSpec 超时（超过 5 分钟）"
-                                appendLog("[upgrade] $lastInstallErr")
-                                continue
-                            }
-                            runCatching { reader.join(1500) }
-                            val exitCode = proc.exitValue()
-                            if (exitCode == 0) {
-                                installSucceeded = true
-                                break
-                            }
-                            val reason = synchronized(outputTail) { outputTail.joinToString("\n") }
-                                .ifBlank { "npm exited with code $exitCode" }
-                            lastInstallErr = "$regLabel 安装 $pkgSpec 失败 (code=$exitCode)：$reason"
-                            appendLog("[upgrade] $lastInstallErr")
-                        }
-                        if (!installSucceeded) {
-                            error(lastInstallErr.ifBlank { "npm 安装 $pkgSpec 失败，请检查网络连接后重试" })
+                            error("当前槽位缺少 dsh-gbridge，无法执行更新")
                         }
                     }
+                    writeAllAndroidCordisPatches(candidateBridge, standby)
+                    if (remoteBaseUrl.isNullOrBlank()) installCoreFromNpm(candidate, targetVersion, control)
+                    check(File(candidateBridge, "lib/index.js").isFile) { "隔离更新未包含可用的桥接插件" }
+                    installedVersion = verifyStagedCore(candidate, targetVersion)
+                    check(flag.delete()) { "无法完成备用槽位的写入标记" }
+                    File(candidate, ".extract-complete").writeText(installedVersion)
+                    control.beginActivation()
 
-                    // Verify real installed @deepseek-ai/dsh binary & package.json version before switching!
-                    val dshBin = File(targetDir, "node_modules/@deepseek-ai/dsh/lib/bin.js")
-                    val dshPkg = File(targetDir, "node_modules/@deepseek-ai/dsh/package.json")
-                    if (!dshBin.exists() || !dshPkg.exists()) {
-                        error("备用槽位校验失败：未找到 @deepseek-ai/dsh/lib/bin.js")
-                    }
-                    installedVer = runCatching { JSONObject(dshPkg.readText()).optString("version", targetVersion) }
-                        .getOrDefault(targetVersion)
-                    runCatching { extractingFlag.delete() }
-                    runCatching { File(targetDir, ".extract-complete").writeText(installedVer) }
-
-                    revertMetaFn = {
-                        runCatching {
-                            updateMeta { fresh ->
-                                fresh.put("activeSlot", cur)
-                                fresh.put("lkgSlot", prevLkgSlot)
-                                fresh.put("dshVersion", prevVersion)
-                                fresh.put("dshPrevVersion", prevDshPrevVersion)
-                                fresh.put("userUpgradedAb", prevUserUpgradedAb)
-                            }
-                            updateRelativeSymlink(File(slotsRoot, "current"), cur)
-                            updateRelativeSymlink(File(slotsRoot, "lkg"), prevLkgSlot)
+                    checkNotNull(files).promote()
+                    restoreMetadata = {
+                        updateMeta { fresh ->
+                            fresh.put("activeSlot", current)
+                            fresh.put("lkgSlot", oldLkg)
+                            fresh.put("dshVersion", previousVersion)
+                            fresh.put("dshPrevVersion", oldPrevious)
+                            fresh.put("userUpgradedAb", oldManual)
+                            if (oldBridgeSha.isNotEmpty()) fresh.put("gbridgeSha256_$standby", oldBridgeSha)
+                            else fresh.remove("gbridgeSha256_$standby")
                         }
+                        updateRelativeSymlink(File(slotsRoot, "current"), current)
+                        updateRelativeSymlink(File(slotsRoot, "lkg"), oldLkg)
                     }
-
-                    sendProgress("switch", 82, "预检通过 (v$installedVer)，原子切换至 $standby 并重启本机引擎…")
+                    sendProgress("upgrade_switch", 82, "已校验 DSH $installedVersion，正在切换并验证启动…")
+                    switched = true
                     updateMeta { fresh ->
-                        fresh.put("lkgSlot", cur)
-                        fresh.put("dshPrevVersion", prevVersion)
+                        fresh.put("lkgSlot", current)
+                        fresh.put("dshPrevVersion", previousVersion)
                         fresh.put("activeSlot", standby)
-                        fresh.put("dshVersion", installedVer)
+                        fresh.put("dshVersion", installedVersion)
                         fresh.put("userUpgradedAb", true)
                         if (remoteBaseUrl.isNullOrBlank()) {
-                            val curBridgeSha = fresh.optString("gbridgeSha256_$cur", fresh.optString("gbridgeSha256", ""))
-                            if (curBridgeSha.isNotEmpty()) fresh.put("gbridgeSha256_$standby", curBridgeSha)
+                            val sha = fresh.optString("gbridgeSha256_$current", fresh.optString("gbridgeSha256", ""))
+                            if (sha.isNotEmpty()) fresh.put("gbridgeSha256_$standby", sha)
                         } else {
                             fresh.remove("gbridgeSha256_$standby")
                         }
                     }
                     updateRelativeSymlink(File(slotsRoot, "current"), standby)
-                    updateRelativeSymlink(File(slotsRoot, "lkg"), cur)
-                    switchedMeta = true
+                    updateRelativeSymlink(File(slotsRoot, "lkg"), current)
                 }
 
                 stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
-                val res = startEngineSync()
-                if (res["ok"] != true) {
-                    // Automatic LKG rollback on healthcheck failure: restore metadata + symlinks & remove broken slot!
-                    appendLog("[upgrade] 新版本启动失败，自动回滚至 LKG 槽位 $prevSlotForRollback (v$prevVersionForRollback)…")
+                val launched = startEngineSync()
+                if (launched["ok"] != true) {
                     stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
                     synchronized(bootstrapLock) {
-                        revertMetaFn?.invoke()
-                        switchedMeta = false
-                        stagedTargetDir?.let { runCatching { TarGzExtractor.deleteTreeNoFollow(it) } }
-                        stagedTargetDir = null
+                        restoreMetadata?.invoke()
+                        switched = false
+                        removeFailedCandidate()
                     }
-                    val rbRes = startEngineSync()
-                    if (rbRes["ok"] != true && !isEngineAlive() && activeToolkitInstalls.get() <= 0) {
+                    val restored = startEngineSync()
+                    if (restored["ok"] != true && !isEngineAlive() && activeToolkitInstalls.get() <= 0) {
                         GrassBagEngineService.stop(ctx)
                     }
-                    val errMsg = "v$installedVer 启动自检未通过，已自动回滚至 v$prevVersionForRollback：${res["error"]}"
-                    sendProgress("error", 0, errMsg)
-                    done(mapOf("ok" to false, "error" to errMsg, "status" to getStatus()))
-                    return@execute
+                    error("DSH $installedVersion 未通过启动自检，已切回 $previousVersion：${launched["error"]}")
                 }
-                stagedTargetDir = null
-                switchedMeta = false
-                sendProgress("ready", 100, "已切换至 $standbyName (v$installedVer)")
-                done(mapOf("ok" to true, "engineStarted" to true, "version" to installedVer, "status" to getStatus()))
-            } catch (err: Throwable) {
+                switched = false
+                runCatching { files?.accept() }.onFailure {
+                    appendLog("[upgrade] could not reclaim obsolete backup: ${it.message}")
+                }
+                sendProgress("ready", 100, "已切换至 $standby (v$installedVersion)")
+                result = mapOf("ok" to true, "engineStarted" to true, "version" to installedVersion)
+            } catch (e: Throwable) {
                 synchronized(bootstrapLock) {
-                    if (switchedMeta) {
-                        revertMetaFn?.invoke()
-                        switchedMeta = false
-                    }
-                    stagedTargetDir?.let { runCatching { TarGzExtractor.deleteTreeNoFollow(it) } }
+                    runCatching {
+                        if (switched) restoreMetadata?.invoke()
+                        removeFailedCandidate()
+                    }.onFailure { appendLog("[upgrade] cleanup incomplete: ${it.message}") }
                 }
                 if (startedFg) {
                     if (isEngineAlive() && engineState == "running") {
-                        val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
-                        val exec = activeExecutorUsed ?: effectiveExecutorMode()
+                        val version = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion")
                         GrassBagEngineService.startOrUpdate(
-                            ctx,
-                            "GrassBag 本机引擎运行中",
-                            "DSH $ver ($exec) · 后台保活中",
-                            releaseWakeLock = true
+                            ctx, "GrassBag 本机引擎运行中",
+                            "DSH $version · 后台保活中", releaseWakeLock = true,
                         )
                     } else if (activeToolkitInstalls.get() <= 0) {
                         GrassBagEngineService.stop(ctx)
                     }
                 }
-                val msg = err.message ?: "upgrade_failed"
-                appendLog("[upgrade] ERROR: $msg")
-                sendProgress("error", 0, "升级失败：$msg")
-                done(mapOf("ok" to false, "error" to msg, "status" to getStatus()))
+                val message = e.message ?: "upgrade_failed"
+                if (e is CoreUpgradeCancelled) {
+                    sendProgress("cancelled", 0, message)
+                    result = mapOf("ok" to false, "cancelled" to true, "error" to message)
+                } else {
+                    appendLog("[upgrade] ERROR: $message")
+                    sendProgress("error", 0, "升级失败：$message")
+                    result = mapOf("ok" to false, "error" to message)
+                }
             } finally {
-                upgradeInProgress.set(false)
+                finishCoreChange()
+                val status = runCatching { getStatus() }.getOrNull()
+                done(if (status != null) result + ("status" to status) else result)
             }
         }
     }
 
     fun rollbackLkg(done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            if (bootstrapRunning.get()) {
-                done(mapOf("ok" to false, "error" to "当前正在下载或部署运行环境，请等待完成后再回滚", "status" to getStatus()))
-                return@execute
-            }
-            if (!upgradeInProgress.compareAndSet(false, true)) {
-                done(mapOf("ok" to false, "error" to "已有版本升级或回滚任务正在进行中，请稍候完成", "status" to getStatus()))
+            admitCoreChange()?.let { reason ->
+                done(mapOf("ok" to false, "error" to reason, "status" to getStatus()))
                 return@execute
             }
             try {
@@ -5465,7 +5518,7 @@ class RuntimeController private constructor(
                 sendProgress("error", 0, "回滚失败：$msg")
                 done(mapOf("ok" to false, "error" to msg, "status" to getStatus()))
             } finally {
-                upgradeInProgress.set(false)
+                finishCoreChange()
             }
         }
     }

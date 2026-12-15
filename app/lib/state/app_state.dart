@@ -29970,12 +29970,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         currentAppBuild: state.appBuildNumber,
       );
       final candidate = result.app;
-      if (!mounted || candidate == null) return result;
+      if (!mounted || (candidate == null && !result.sameBuild)) return result;
       final latestSlot = await native.getRuntimeStatus().timeout(const Duration(seconds: 3));
       if (!mounted || latestSlot?.activeSlot != status.activeSlot ||
           latestSlot?.localBridgeArchiveSha256 != status.localBridgeArchiveSha256) {
         return const LocalBridgeReleaseCheck('本机活动槽已变化，请重新检查连接桥。', error: true);
       }
+      if (candidate == null) return result;
       if (candidate.versionKey == state.skippedAppUpdateVersion) {
         return const LocalBridgeReleaseCheck('包含新连接桥的 App 版本已被跳过。当前无可信独立更新包。');
       }

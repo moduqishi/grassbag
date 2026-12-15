@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+import '../../services/app_update_service.dart' show LocalBridgeReleaseCheck;
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/android_glass_tuning.dart';
@@ -3605,14 +3606,49 @@ class _HostDetailSection extends ConsumerStatefulWidget {
 class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
   bool _openingWebUi = false;
   bool _checkingLocalBridge = false;
+  LocalBridgeReleaseCheck? _lastBridgeCheck;
+  String? _lastBridgeCheckScope;
+
+  String _bridgeCheckScope(NativeRuntimeStatus status) =>
+      '${status.activeSlot}:${status.localBridgeState.name}:${status.localBridgeArchiveSha256}';
+
+  Widget _runtimeCheckButton({
+    required GrassBagGlassTier tier,
+    required bool checking,
+    required bool latest,
+    required bool failed,
+    required VoidCallback onCheck,
+    String? alternateLabel,
+  }) => GrassBagSecondaryGlassButton(
+    label: alternateLabel ?? (checking
+        ? '检查中…'
+        : latest
+            ? '已是最新'
+            : failed ? '检查失败' : '检查更新'),
+    height: 30,
+    padding: const EdgeInsets.symmetric(horizontal: 11),
+    tier: tier,
+    insideGlass: true,
+    enabled: !checking,
+    accentForeground: !checking && !latest,
+    onTap: checking ? null : onCheck,
+  );
 
   Future<void> _checkLocalBridge() async {
     if (_checkingLocalBridge) return;
     setState(() => _checkingLocalBridge = true);
     final ctrl = ref.read(appProvider.notifier);
+    final scope = _bridgeCheckScope(ref.read(appProvider).nativeRuntimeStatus);
     try {
       final result = await ctrl.checkLocalBridgeUpdate();
-      if (!mounted || !widget.host.isLocal) return;
+      if (!mounted || !widget.host.isLocal ||
+          _bridgeCheckScope(ref.read(appProvider).nativeRuntimeStatus) != scope) {
+        return;
+      }
+      setState(() {
+        _lastBridgeCheck = result;
+        _lastBridgeCheckScope = scope;
+      });
       if (result.app != null) {
         ctrl.showToast(result.message, tone: ToastTone.info);
         await showAppUpdateSheet(context, ref);
@@ -4111,45 +4147,51 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                                 }
                               },
                       )
-                    : GrassBagSecondaryGlassButton(
-                        label: !isCurrent
-                            ? '切换后检测'
-                            : (appState.checkingUpdate
-                                ? '检测中…'
-                                : (updateCheck != null && !updateCheck.hasUpdate && updateCheck.error == null
-                                    ? '已是最新'
-                                    : '检查更新')),
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                    : _runtimeCheckButton(
                         tier: tier,
-                        insideGlass: true,
-                        enabled: !isCurrent || !appState.checkingUpdate,
-                        accentForeground: isCurrent && (updateCheck == null || updateCheck.error != null),
-                        onTap: !isCurrent
+                        checking: isCurrent && appState.checkingUpdate,
+                        latest: isCurrent && updateCheck != null &&
+                            !updateCheck.hasUpdate && updateCheck.error == null &&
+                            cleanDshVer == updateCheck.currentVersion,
+                        failed: isCurrent && updateCheck?.error?.isNotEmpty == true,
+                        alternateLabel: isCurrent ? null : '切换后检测',
+                        onCheck: !isCurrent
                             ? () => ctrl.showToast('请先切换到本机后再检查本机 DSH 更新', tone: ToastTone.info)
-                            : (appState.checkingUpdate ? null : () => ctrl.checkForDshUpdates()),
+                            : () => unawaited(ctrl.checkForDshUpdates()),
                       ),
               ),
               if (isAndroidLocal)
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.link,
-                    color: t.primary,
-                    size: 34,
-                    iconSize: 16,
-                  ),
-                  title: const Text('gbridge 内置连接桥'),
-                  subtitle: Text(rt.localBridgeIdentityLabel),
-                  trailing: GrassBagSecondaryGlassButton(
-                    label: _checkingLocalBridge ? '检查中…' : '检查连接桥',
-                    height: 30,
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                    tier: tier,
-                    insideGlass: true,
-                    enabled: !_checkingLocalBridge,
-                    onTap: _checkingLocalBridge ? null : () => unawaited(_checkLocalBridge()),
-                  ),
-                ),
+                Builder(builder: (context) {
+                  final result = _lastBridgeCheckScope == _bridgeCheckScope(rt)
+                      ? _lastBridgeCheck : null;
+                  final offer = result?.app;
+                  final includesBridge = offer != null && appState.appUpdateInfo?.versionKey == offer.versionKey;
+                  return GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.link,
+                      color: t.primary,
+                      size: 34,
+                      iconSize: 16,
+                    ),
+                    title: const Text('gbridge 内置连接桥'),
+                    subtitle: Text(rt.localBridgeIdentityLabel),
+                    trailing: _runtimeCheckButton(
+                      tier: tier,
+                      checking: _checkingLocalBridge,
+                      latest: result?.sameBuild == true,
+                      failed: result?.error == true,
+                      alternateLabel: !_checkingLocalBridge && includesBridge ? '更新 App' : null,
+                      onCheck: () {
+                        if (includesBridge &&
+                            ref.read(appProvider).appUpdateInfo?.versionKey == offer.versionKey) {
+                          unawaited(showAppUpdateSheet(context, ref));
+                        } else {
+                          unawaited(_checkLocalBridge());
+                        }
+                      },
+                    ),
+                  );
+                }),
               if (isAndroidLocal && rt.canRollback && rt.dshPrevVersion.isNotEmpty)
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(

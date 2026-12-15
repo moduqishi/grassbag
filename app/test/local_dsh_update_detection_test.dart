@@ -91,7 +91,10 @@ void main() {
   test('only an official App APK with exact coverage can replace a separate bridge notice', () async {
     final offer = await checkBridge([appRelease()]);
     expect(offer.app?.tagName, 'v1.3.8');
-    expect((await checkBridge([appRelease()], installed: _bridgeHash)).app, isNull);
+    final same = await checkBridge([appRelease()], installed: _bridgeHash);
+    expect(same.app, isNull);
+    expect(same.sameBuild, isTrue);
+    expect(offer.sameBuild, isFalse);
     expect((await checkBridge([appRelease()], installed: '')).message, contains('历史构建校验记录'));
     expect((await checkBridge([appRelease()], bundled: false)).app, isNull);
     expect((await checkBridge([appRelease()], appVersion: '1.3.8', appBuild: 129)).app, isNull);
@@ -100,6 +103,7 @@ void main() {
   test('missing coverage, mismatched asset and desktop archives never claim an Android bridge update', () async {
     final wrong = await checkBridge([appRelease(advertisedDigest: _beforeHash)]);
     expect(wrong.error, isTrue);
+    expect(wrong.sameBuild, isFalse);
     expect(wrong.app, isNull);
     expect((await checkBridge([appRelease(marker: false)])).message, contains('未公布'));
     final desktop = await checkBridge([

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -190,7 +191,10 @@ void main() {
     ));
     await _pump(tester);
     expect(find.text('已安装 v0.2.9 · 当前构建未核对'), findsOneWidget);
-    final check = find.text('检查连接桥');
+    final check = find.descendant(
+      of: find.ancestor(of: row, matching: find.byType(GrassBagListTile)).first,
+      matching: find.text('检查更新'),
+    );
     expect(check, findsOneWidget);
     await tester.ensureVisible(check);
     await _pump(tester);
@@ -198,6 +202,87 @@ void main() {
     await _pump(tester);
     expect(officialRegistryReads, 1);
     expect(find.text('应用版本与更新'), findsNothing);
+    expect(local.calls, isEmpty);
+    await _close(tester);
+  });
+
+
+  testWidgets('local DSH and bridge share check states, but only verified receipts count', (tester) async {
+    final ctrl = await _app(tester, local);
+    const current = '0.3.0-rc.2';
+    final digest = 'a' * 64;
+    final apkSha = 'b' * 64;
+    local.status = {
+      ..._status, 'slotExtracted': true, 'dshVersion': current,
+      'localBridgeState': 'bundled', 'localBridgeInstalledVersion': '0.2.9',
+      'localBridgeArchiveSha256': digest, 'activeSlot': 'slot-a',
+    };
+    const releaseRoot = 'https://github.com/moduqishi/grassbag/releases/download/v1.3.8';
+    const apk = 'grassbag-v1.3.8+129-arm64-v8a.apk';
+    var reads = 0;
+    var offline = false;
+    final delayed = Completer<AppUpdateHttpResponse>();
+    AppUpdateHttpResponse proof() => AppUpdateHttpResponse(statusCode: 200, body: jsonEncode([
+      {'tag_name': 'v1.3.8', 'published_at': '2026-12-15T18:00:00Z',
+        'body': '- APK SHA-256: `$apkSha`\n'
+          '<!-- grassbag-android-bridge-v1 apk=$apkSha bridge=$digest version=0.2.9 -->',
+        'assets': [
+          {'name': apk, 'browser_download_url': '$releaseRoot/grassbag-v1.3.8%2B129-arm64-v8a.apk',
+            'digest': 'sha256:$apkSha'},
+          {'name': 'SHA256SUMS.txt', 'browser_download_url': '$releaseRoot/SHA256SUMS.txt'},
+        ],
+      },
+    ]));
+    ctrl.configureAppUpdateServiceForTest(AppUpdateService(fetcher: (uri, {timeout = const Duration(seconds: 6)}) async {
+      reads++;
+      if (offline) return const AppUpdateHttpResponse(statusCode: 503, body: '');
+      return reads == 1 ? delayed.future : proof();
+    }));
+    ctrl.state = ctrl.state.copyWith(
+      nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status),
+      hosts: [
+        for (final host in ctrl.state.hosts)
+          if (host.isLocal) host.copyWith(dshVersion: current, dshLatest: current) else host,
+      ],
+      updateCheck: const DshUpdateCheckResult(
+        currentVersion: current, latestVersion: current, recommendedVersion: current, hasUpdate: false,
+      ),
+    );
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(navigator.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(tester);
+    Finder action(String row, String label) => find.descendant(
+      of: find.ancestor(of: find.text(row), matching: find.byType(GrassBagListTile)).first,
+      matching: find.text(label),
+    );
+    const core = 'DSH 引擎版本';
+    const bridge = 'gbridge 内置连接桥';
+    expect(action(core, '已是最新'), findsOneWidget);
+    expect(action(bridge, '检查更新'), findsOneWidget);
+    await tester.ensureVisible(action(bridge, '检查更新'));
+    await tester.tap(action(bridge, '检查更新'));
+    await tester.pump();
+    expect(action(bridge, '检查中…'), findsOneWidget);
+    expect(action(core, '已是最新'), findsOneWidget);
+    delayed.complete(proof());
+    await _pump(tester);
+    expect(action(bridge, '已是最新'), findsOneWidget);
+    expect(reads, 1);
+    expect(find.text('应用版本与更新'), findsNothing);
+
+    offline = true;
+    await tester.tap(action(bridge, '已是最新'));
+    await _pump(tester);
+    expect(action(core, '已是最新'), findsOneWidget);
+    expect(action(bridge, '检查失败'), findsOneWidget);
+    expect(reads, 2);
+
+    local.status = {...local.status, 'activeSlot': 'slot-b'};
+    ctrl.state = ctrl.state.copyWith(nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status));
+    await _pump(tester);
+    expect(action(bridge, '检查更新'), findsOneWidget);
     expect(local.calls, isEmpty);
     await _close(tester);
   });

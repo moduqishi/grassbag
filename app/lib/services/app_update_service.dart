@@ -155,10 +155,11 @@ int _compareSemVerPrerelease(String a, String b) {
 
 @immutable
 class LocalBridgeReleaseCheck {
-  const LocalBridgeReleaseCheck(this.message, {this.app, this.error = false});
+  const LocalBridgeReleaseCheck(this.message, {this.app, this.error = false, this.sameBuild = false});
   final String message;
   final AppReleaseInfo? app;
   final bool error;
+  final bool sameBuild;
 }
 
 @immutable
@@ -809,7 +810,7 @@ class AppUpdateService {
         return const LocalBridgeReleaseCheck('已查询官方发行，但当前槽没有历史构建校验记录，无法比较。$noStandalone');
       }
       if (installedArchiveSha256 == coverage[2]) {
-        return const LocalBridgeReleaseCheck('官方新版 APK 随附的连接桥与已安装构建相同。$noStandalone');
+        return const LocalBridgeReleaseCheck('官方 APK 随附的连接桥与已安装构建相同。$noStandalone', sameBuild: true);
       }
       if (isBundledActiveSlot && isRemoteReleaseNewer(
         currentVersion: currentAppVersion, currentBuild: currentAppBuild, remote: app,

@@ -1135,6 +1135,30 @@ bool get defaultEnterToSendForPlatform =>
     defaultTargetPlatform == TargetPlatform.linux;
 
 typedef ChatSessionScope = ({String host, String? session, bool temporary, int generation});
+enum MiniAppLaunchDecision { requested, chatChanged, revisionChanged, unavailable }
+
+/// The device answers a chat tool only once its foreground route accepts or
+/// refuses the request. This one-shot result is never saved with chat data.
+final class MiniAppChatLaunch {
+  MiniAppChatLaunch(this.scope, this.stillCurrent);
+
+  final ChatSessionScope scope;
+  final bool Function()? stillCurrent;
+  final _decision = Completer<MiniAppLaunchDecision>();
+
+  bool get pending => !_decision.isCompleted;
+  Future<MiniAppLaunchDecision> get decision => _decision.future;
+
+  void finish(MiniAppLaunchDecision outcome) {
+    if (pending) _decision.complete(outcome);
+  }
+}
+
+typedef MiniAppLaunchTicket = ({
+  GbMiniAppPackage package,
+  bool openInStudioIde,
+  MiniAppChatLaunch? chatLaunch,
+});
 typedef ChatQueueScope = ChatSessionScope;
 typedef _QueuedEnvelopeKey = QueueReceiptKey;
 
@@ -8343,28 +8367,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return queue.first;
   }
 
-  GbMiniAppPackage? consumePendingLaunchMiniApp() {
+  MiniAppChatLaunch? _pendingMiniAppChatLaunch;
+
+  GbMiniAppPackage? consumePendingLaunchMiniApp() =>
+      consumePendingLaunchMiniAppWithMode()?.package;
+
+  MiniAppLaunchTicket? consumePendingLaunchMiniAppWithMode() {
     final cur = state.pendingLaunchMiniApp;
-    if (cur == null) return null;
-    if (mounted) {
-      state = state.copyWith(clearPendingLaunchMiniApp: true);
-    }
-    return cur;
+    if (cur == null || !mounted) return null;
+    final ticket = (
+      package: cur,
+      openInStudioIde: state.pendingLaunchMiniAppOpenIde,
+      chatLaunch: _pendingMiniAppChatLaunch,
+    );
+    _pendingMiniAppChatLaunch = null;
+    state = state.copyWith(clearPendingLaunchMiniApp: true);
+    return ticket;
   }
 
-  ({GbMiniAppPackage package, bool openInStudioIde})? consumePendingLaunchMiniAppWithMode() {
-    final cur = state.pendingLaunchMiniApp;
-    if (cur == null) return null;
-    final openIde = state.pendingLaunchMiniAppOpenIde;
-    if (mounted) {
-      state = state.copyWith(clearPendingLaunchMiniApp: true);
-    }
-    return (package: cur, openInStudioIde: openIde);
-  }
-
-  /// Requests the shell to launch [package] (either running it or opening Studio IDE).
+  /// Manual/other local launch entry points keep their own policy.
   void requestLaunchMiniApp(GbMiniAppPackage package, {bool openInStudioIde = false}) {
-    if (!mounted) return;
+    if (mounted) _queueMiniAppLaunch(package, openInStudioIde);
+  }
+
+  Future<MiniAppLaunchDecision> requestChatMiniAppLaunch(
+    GbMiniAppPackage package, {
+    required bool openInStudioIde,
+    bool Function()? stillCurrent,
+  }) {
+    if (!mounted) return Future.value(MiniAppLaunchDecision.unavailable);
+    if (state.isTemporaryChat) return Future.value(MiniAppLaunchDecision.chatChanged);
+    final launch = MiniAppChatLaunch(state.chatScope, stillCurrent);
+    _queueMiniAppLaunch(package, openInStudioIde, chatLaunch: launch);
+    return launch.decision.timeout(const Duration(seconds: 2), onTimeout: () {
+      // A stalled/inactive shell cannot open the program later after refusing it.
+      launch.finish(MiniAppLaunchDecision.unavailable);
+      if (mounted && identical(_pendingMiniAppChatLaunch, launch)) {
+        _pendingMiniAppChatLaunch = null;
+        state = state.copyWith(clearPendingLaunchMiniApp: true);
+      }
+      return MiniAppLaunchDecision.unavailable;
+    });
+  }
+
+  void _queueMiniAppLaunch(GbMiniAppPackage package, bool openInStudioIde,
+      {MiniAppChatLaunch? chatLaunch}) {
+    _pendingMiniAppChatLaunch?.finish(MiniAppLaunchDecision.unavailable);
+    _pendingMiniAppChatLaunch = chatLaunch;
     state = state.copyWith(
       pendingLaunchMiniApp: package,
       pendingLaunchMiniAppOpenIde: openInStudioIde,
@@ -29932,6 +29981,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   @override
   void dispose() {
+    _pendingMiniAppChatLaunch?.finish(MiniAppLaunchDecision.unavailable);
+    _pendingMiniAppChatLaunch = null;
     GbMiniAppSkillRegistry.instance.removeListener(_onMiniAppSkillsChanged);
     _miniAppCatalogSyncTimer?.cancel();
     _miniAppReviews.clear();

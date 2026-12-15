@@ -305,12 +305,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       unawaited(_reviewPendingMiniApps());
       _onHomeWake();
       final pendingApp = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
-      if (pendingApp != null) {
-        _openImportedMiniApp(
-          pendingApp.package,
-          openInStudioIde: pendingApp.openInStudioIde,
-        );
-      }
+      if (pendingApp != null) _openQueuedMiniApp(pendingApp);
     });
   }
 
@@ -337,6 +332,36 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     } finally {
       _reviewingMiniApp = false;
     }
+  }
+
+  void _openQueuedMiniApp(MiniAppLaunchTicket ticket) {
+    final launch = ticket.chatLaunch;
+    if (!mounted) {
+      launch?.finish(MiniAppLaunchDecision.unavailable);
+      return;
+    }
+    if (launch == null) {
+      _openImportedMiniApp(ticket.package, openInStudioIde: ticket.openInStudioIde);
+      return;
+    }
+    if (!launch.pending) return;
+    final state = ref.read(appProvider);
+    if (launch.scope != state.chatScope || state.isTemporaryChat ||
+        launch.stillCurrent?.call() == false) {
+      launch.finish(MiniAppLaunchDecision.chatChanged);
+      return;
+    }
+    if (!_canEditChatProject()) {
+      launch.finish(MiniAppLaunchDecision.unavailable);
+      return;
+    }
+    if (!identical(GbMiniAppRegistry.instance.findById(ticket.package.id), ticket.package)) {
+      _reviewController.showToast('小程序已更新或删除，请从工坊重新打开', tone: ToastTone.warn);
+      launch.finish(MiniAppLaunchDecision.revisionChanged);
+      return;
+    }
+    _openImportedMiniApp(ticket.package, openInStudioIde: ticket.openInStudioIde, fromChat: true);
+    launch.finish(MiniAppLaunchDecision.requested);
   }
 
   void _openImportedMiniApp(GbMiniAppPackage pkg, {bool openInStudioIde = false, bool fromChat = false}) {
@@ -2862,12 +2887,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (next != null && next != prev) {
         final pending = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
         if (pending != null) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            _openImportedMiniApp(
-              pending.package,
-              openInStudioIde: pending.openInStudioIde,
-            );
-          });
+          WidgetsBinding.instance.addPostFrameCallback((_) => _openQueuedMiniApp(pending));
         }
       }
     });

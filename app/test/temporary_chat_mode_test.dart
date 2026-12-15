@@ -22,6 +22,7 @@ import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/chat_empty_state.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:grassbag/ui/features/mini_app_studio_ide.dart';
 import 'package:grassbag/ui/common/pending_inbox_sheet.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -109,6 +110,7 @@ class _MockEphemeralHost {
   int messageReplies = 0;
   String currentBootId = 'boot-ephem-test';
   WebSocket? activeWs;
+  final miniAppReplies = <Map<String, dynamic>>[];
   int _ephemCounter = 0;
 
   Future<void> start() async {
@@ -143,6 +145,12 @@ class _MockEphemeralHost {
             ws.add(jsonEncode({'op': 'pong', 'id': msg['id']}));
           }
         });
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/gbridge/v1/miniapps/rpc-result') {
+        miniAppReplies.add(jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>);
+        await resJson({'v': 1, 'ok': true});
         return;
       }
 
@@ -700,6 +708,115 @@ void main() {
     await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
+  }
+
+  for (final scenario in ['current', 'next-chat', 'enter-private', 'already-private']) {
+    testWidgets('miniapp_open terminal device receipt follows the presentation ($scenario)', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()..ordinaryHistory = '离线小程序练习';
+      final container = ProviderContainer();
+      final registry = GbMiniAppRegistry.instance;
+      void resetRegistry() {
+        registry.resetForTest();
+        GbMiniAppSkillRegistry.instance.resetForTest();
+        GbMiniAppPermissionManager.instance.resetForTest();
+      }
+      resetRegistry();
+      addTearDown(resetRegistry);
+      const appId = 'miniapp-open-receipt-fixture';
+      final startedPrivate = scenario == 'already-private';
+      final ctrl = (await tester.runAsync(() async {
+        final c = startedPrivate
+            ? await connectTemporary(host, provided: container)
+            : await connectOrdinary(host, provided: container);
+        if (startedPrivate) expect(await c.sendPrompt('只验证临时会话隔离'), isTrue);
+        await registry.upsertCustomApp(const GbMiniAppPackage(
+          id: appId,
+          name: '离线示例',
+          initialPage: 'home',
+          pages: {
+            'home': GbMiniAppPageSpec(id: 'home', title: '离线示例', body: {'type': 'column'})
+          },
+        ));
+        return c;
+      }))!;
+      ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
+      final pending = Completer<void>();
+      final watch = container.listen(
+        appProvider.select((s) => s.pendingLaunchMiniApp),
+        (_, item) {
+          if (item?.id == appId && !pending.isCompleted) pending.complete();
+        },
+      );
+      addTearDown(watch.close);
+      final attemptIds = List<String>.of(host.attemptIds);
+      final callId = 'open-receipt-$scenario';
+      final ide = find.byType(MiniAppStudioIdePage);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true),
+      ));
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+        await tester.pump(const Duration(milliseconds: 140));
+      }
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      final origin = ctrl.state.chatScope;
+      expect(origin.session, isNotNull);
+      expect(ctrl.state.isTemporaryChat, startedPrivate);
+      if (!startedPrivate) expect(ctrl.canEditChatProject?.call(), isTrue);
+      try {
+        await tester.runAsync(() async {
+          host.activeWs!.add(jsonEncode({
+            'op': 'event', 'seq': 111, 'channel': 'host', 'type': 'miniapp.rpc',
+            'data': {
+              'callId': callId, 'op': 'open', 'protocol': 2, 'sessionId': origin.session,
+              'payload': {'appId': appId, 'mode': 'ide'},
+            },
+          }));
+        });
+        // Real socket I/O and widget microtasks have different clocks. Let
+        // both deliver the request while withholding the presentation frame.
+        for (var i = 0; i < 100 && !pending.isCompleted && host.miniAppReplies.isEmpty; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.idle();
+        }
+        expect(pending.isCompleted, !startedPrivate, reason: 'The decoder must reach the queued request.');
+        expect(ide, findsNothing);
+        if (scenario == 'next-chat') ctrl.startNewChat();
+        if (scenario == 'enter-private') ctrl.startTemporaryChat(announce: false);
+        if (scenario == 'next-chat' || scenario == 'enter-private') {
+          expect(ctrl.state.chatScope, isNot(origin));
+        }
+
+        await tester.pump();
+        for (var i = 0; i < 90 && host.miniAppReplies.isEmpty; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.pump();
+        }
+        await tester.pump(const Duration(milliseconds: 420));
+        expect(host.miniAppReplies, hasLength(1));
+        final reply = host.miniAppReplies.single;
+        expect(reply['callId'], callId);
+        final shouldOpen = scenario == 'current';
+        expect(ide, shouldOpen ? findsOneWidget : findsNothing);
+        expect(reply['ok'], shouldOpen, reason: 'A rejected presentation must not send a positive tool receipt.');
+        expect(reply['result']['requested'], shouldOpen ? true : isNot(true));
+        if (!shouldOpen) {
+          expect(reply['result']['retryable'], false);
+          expect(reply['error'], isNotEmpty);
+          expect(find.byType(GbMiniAppHostRunner), findsNothing);
+        }
+        expect(host.attemptIds, attemptIds);
+        expect(await GrassBagStorage.instance.loadMiniAppState(appId), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 15));
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
   for (final temporary in [false, true]) {

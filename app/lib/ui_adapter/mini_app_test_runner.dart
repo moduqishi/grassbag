@@ -1108,7 +1108,21 @@ class GbMiniAppTestRunner {
             return {'ok': false, 'retryable': false, 'error': '请点对话中的「打开小程序」或从工坊打开；未自动启动。'};
           }
         } else {
-          appController.requestLaunchMiniApp(pkg, openInStudioIde: mode != 'run');
+          final decision = await appController.requestChatMiniAppLaunch(
+            pkg,
+            openInStudioIde: mode != 'run',
+            stillCurrent: stillCurrent,
+          );
+          if (decision != MiniAppLaunchDecision.requested) {
+            final (code, error) = switch (decision) {
+              MiniAppLaunchDecision.chatChanged =>
+                ('open_chat_changed', '原对话已改变，未打开小程序。'),
+              MiniAppLaunchDecision.revisionChanged =>
+                ('open_revision_changed', '小程序已更新或删除，未打开。请重新确认当前版本。'),
+              _ => ('open_unavailable', '当前界面没有接受打开请求，未打开小程序。请在 GrassBag 中手动打开。'),
+            };
+            return {'ok': false, 'requested': false, 'retryable': false, 'code': code, 'error': error};
+          }
         }
         return {
           'ok': true,

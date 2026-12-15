@@ -136,7 +136,7 @@ void main() {
     perms.resetForTest();
   });
 
-  Future<GrassBagController> openApp(WidgetTester t) async {
+  Future<GrassBagController> openApp(WidgetTester t, {bool openWorkshop = true}) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(412, 915);
     addTearDown(t.view.reset);
@@ -148,9 +148,11 @@ void main() {
     await t.pumpWidget(
         UncontrolledProviderScope(container: container, child: const GrassBagApp(skipLaunchGate: true)));
     await _frames(t);
-    final navigator = Navigator.of(t.element(find.byType(GrassBagShell)));
-    unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const MiniAppsCenterPage())));
-    await _frames(t);
+    if (openWorkshop) {
+      final navigator = Navigator.of(t.element(find.byType(GrassBagShell)));
+      unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const MiniAppsCenterPage())));
+      await _frames(t);
+    }
     return ctrl;
   }
 
@@ -321,6 +323,114 @@ void main() {
     }
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+
+  for (final revisionChanged in [false, true]) {
+    testWidgets('ordinary chat miniapp_open cannot hijack the screen after '
+        '${revisionChanged ? 'the installed revision changes' : 'leaving its originating conversation'}',
+        (t) async {
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await registry.upsertCustomApp(_journal('原版'));
+      final ctrl = await openApp(t, openWorkshop: false);
+      try {
+        ctrl.state = ctrl.state.copyWith(activeSessionId: 'ordinary-lab-origin');
+        await _frames(t);
+        final opening = ctrl.state.chatScope;
+
+        Future<Map<String, dynamic>> request(String mode) {
+          final scope = ctrl.state.chatScope;
+          return GbMiniAppTestRunner.handleDshMiniAppRpc(
+            op: 'open',
+            payload: {'appId': _jsonId, 'mode': mode},
+            appState: ctrl.state,
+            appController: ctrl,
+            stillCurrent: () => ctrl.state.chatScope == scope,
+          );
+        }
+
+        final originalRequest = request('ide');
+        await t.idle(); // Deliver the queued request, not its presentation frame.
+        expect(find.byType(MiniAppStudioIdePage), findsNothing);
+        if (revisionChanged) {
+          final installed = registry.findById(_jsonId)!;
+          expect(await registry.saveIfCurrent(_journal('当前版'), revision: installed.updatedAtMs),
+              true);
+          expect(registry.findById(_jsonId), isNot(same(installed)));
+          expect(ctrl.state.chatScope, opening);
+        } else {
+          ctrl.startNewChat();
+          expect(ctrl.state.chatScope, isNot(opening));
+        }
+        await _frames(t);
+        final rejected = await originalRequest;
+        expect(rejected['requested'], false);
+        expect(rejected['retryable'], false);
+        expect(rejected['code'], revisionChanged ? 'open_revision_changed' : 'open_chat_changed');
+        expect(find.byType(MiniAppStudioIdePage), findsNothing,
+            reason: 'Opening on the next frame cannot retain old navigation authority.');
+        expect(find.byType(GbMiniAppHostRunner), findsNothing);
+
+        // A fresh request from the viewed ordinary chat still opens the real
+        // fullscreen runner. Going back and reopening keeps the saved data.
+        ctrl.state = ctrl.state.copyWith(activeSessionId: 'ordinary-lab-current');
+        await _frames(t);
+        final valid = ctrl.state.chatScope;
+        final edition = revisionChanged ? '当前版' : '原版';
+        Future<void> openThroughChat(String mode) async {
+          final result = request(mode);
+          await _frames(t);
+          expect((await result)['requested'], true);
+        }
+
+        await openThroughChat('ide');
+        expect(find.byType(MiniAppStudioIdePage), findsOneWidget);
+        await _back(t);
+        expect(ctrl.state.chatScope, valid);
+        await openThroughChat('run');
+        expect(find.byType(GbMiniAppHostRunner), findsOneWidget);
+        expect(find.text('$edition · 0'), findsOneWidget);
+        await _tap(t, find.text('记一次'));
+        await _back(t);
+        expect(ctrl.state.chatScope, valid);
+        await openThroughChat('run');
+        expect(find.text('$edition · 1'), findsOneWidget);
+      } finally {
+        await _end(t);
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets('an unpresented miniapp_open expires and never replays when the shell appears', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await registry.upsertCustomApp(_journal('过期测试'));
+    final ctrl = GrassBagController();
+    final container = ProviderContainer(overrides: [appProvider.overrideWith((_) => ctrl)]);
+    addTearDown(container.dispose);
+    container.read(appProvider);
+    await _frames(t);
+    ctrl.setGlassTier(GrassBagGlassTier.solid);
+    ctrl.state = ctrl.state.copyWith(onboardingCompleted: true, activeSessionId: 'ordinary-no-shell');
+
+    final result = GbMiniAppTestRunner.handleDshMiniAppRpc(
+      op: 'open', payload: {'appId': _jsonId, 'mode': 'ide'},
+      appState: ctrl.state, appController: ctrl,
+    );
+    await t.idle();
+    expect(ctrl.state.pendingLaunchMiniApp?.id, _jsonId);
+    await t.pump(const Duration(seconds: 3));
+    final refused = await result;
+    expect(refused['code'], 'open_unavailable');
+    expect(refused['requested'], false);
+    expect(refused['retryable'], false);
+    expect(ctrl.state.pendingLaunchMiniApp, isNull);
+
+    await t.pumpWidget(
+        UncontrolledProviderScope(container: container, child: const GrassBagApp(skipLaunchGate: true)));
+    await _frames(t);
+    expect(find.byType(GrassBagShell), findsOneWidget);
+    expect(find.byType(MiniAppStudioIdePage), findsNothing);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    await _end(t);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('a deleted workshop entry never launches a stale installed program',
       (t) async {

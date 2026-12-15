@@ -161,22 +161,28 @@ void main() {
     SharedPreferencesStorePlatform.instance = store;
   });
 
-  testWidgets('Android local engine exposes plugin state and only the App update path', (tester) async {
+  testWidgets('Android local engine places the built-in bridge next to the DSH version', (tester) async {
     final ctrl = await _app(tester, local);
     final navigator = tester.state<NavigatorState>(find.byType(Navigator).first);
     unawaited(navigator.push(MaterialPageRoute<void>(
       builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
     )));
     await _pump(tester);
-    final row = find.text('gbridge 桥接插件');
+    final row = find.text('gbridge 内置连接桥');
     expect(row, findsOneWidget);
-    expect(find.text('暂无法确认当前插件版本'), findsOneWidget);
+    expect(find.text('本机插件'), findsNothing);
+    final coreGroup = find
+        .ancestor(of: find.text('DSH 引擎版本'), matching: find.byType(GrassBagGroupedSection))
+        .first;
+    expect(find.descendant(of: coreGroup, matching: row), findsOneWidget);
+    expect(find.text('暂无法确认当前插件版本 · 随 App 更新'), findsOneWidget);
     ctrl.state = ctrl.state.copyWith(
       nativeRuntimeStatus: NativeRuntimeStatus.fromMap({'localBridgeState': 'bundled'}),
     );
     await _pump(tester);
-    expect(find.text('当前使用 App 随附版本'), findsOneWidget);
+    expect(find.text('当前使用 App 随附版本 · 随 App 更新'), findsOneWidget);
     final check = find.text('检查 App 更新');
+    expect(check, findsOneWidget);
     await tester.ensureVisible(check);
     await _pump(tester);
     await tester.tap(check);

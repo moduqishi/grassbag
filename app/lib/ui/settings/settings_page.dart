@@ -4110,6 +4110,28 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             : (appState.checkingUpdate ? null : () => ctrl.checkForDshUpdates()),
                       ),
               ),
+              if (isAndroidLocal)
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.link,
+                    color: t.primary,
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: const Text('gbridge 内置连接桥'),
+                  subtitle: Text('${rt.localBridgeState.description} · 随 App 更新'),
+                  trailing: GrassBagSecondaryGlassButton(
+                    label: '检查 App 更新',
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () {
+                      unawaited(showAppUpdateSheet(context, ref));
+                      unawaited(ctrl.checkForAppUpdate());
+                    },
+                  ),
+                ),
               if (isAndroidLocal && rt.canRollback && rt.dshPrevVersion.isNotEmpty)
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -4313,38 +4335,6 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             ),
           ],
           if (isAndroidLocal) ...[
-            const SizedBox(height: 16),
-            GrassBagGroupedSection(
-              header: '本机插件',
-              dividerIndent: 62,
-              footer: '目前通过 App 更新安装新版。本机插件与电脑配对插件独立。',
-              children: [
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.link,
-                    color: t.primary,
-                    size: 34,
-                    iconSize: 16,
-                  ),
-                  title: const Text('gbridge 桥接插件'),
-                  subtitle: Text(rt.localBridgeState.description),
-                ),
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.arrow_down_circle,
-                    color: t.primary,
-                    size: 34,
-                    iconSize: 16,
-                  ),
-                  title: const Text('检查 App 更新'),
-                  showChevron: true,
-                  onTap: () {
-                    unawaited(showAppUpdateSheet(context, ref));
-                    unawaited(ctrl.checkForAppUpdate());
-                  },
-                ),
-              ],
-            ),
             const SizedBox(height: 16),
             GrassBagGroupedSection(
               header: '本机容器初始化与维护',

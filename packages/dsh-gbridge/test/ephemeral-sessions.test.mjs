@@ -991,7 +991,7 @@ test('DELETE /sessions/:id physically deletes persistent session files, child su
   assert.deepEqual(remainingIds, ['sess-keep']);
 });
 
-test('completeness audit: ephemeral purge protects shared attachments, clears session_projcache, ignores symlink cycles, survives Cordis hot-reload, and StreamHub uses openStream for attachWait', async (t) => {
+test('completeness audit: ephemeral purge protects shared attachments, clears session_projcache, ignores symlink cycles, survives Cordis hot-reload, and an unattended timed question stays host-owned', async (t) => {
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'gb-audit-complete-'));
   const dshHome = join(sandboxRoot, 'dsh-home');
   const ephemRoot = join(sandboxRoot, 'ephem');
@@ -1056,13 +1056,13 @@ test('completeness audit: ephemeral purge protects shared attachments, clears se
     ephemeralOrphanTtlMs: 60_000,
   });
 
-  // 1. Verify StreamHub timed userQuestions wait claim uses `gateway.openStream(...)`
+  // 1. Relaying a question with no connected UI must not suspend DSH's timer.
   core1.hub.startHostEventPump();
-  await new Promise((r) => setTimeout(r, 40));
-  assert.deepEqual(openStreamCalledWith, {
-    agentId: 'sess-normal-keep',
-    callId: 'call-timed-99',
-  });
+  await new Promise((r) => setImmediate(r));
+  const [question] = core1.hub.listPendingInteractions();
+  assert.equal(question.id, 'uq-timed-1');
+  assert.deepEqual(question.payload.wait, { timed: true, callId: 'call-timed-99' });
+  assert.equal(openStreamCalledWith, null);
 
   // 2. Create Temporary Chat and track both a shared attachment and an exclusive attachment BEFORE write
   const createRes = createHttpRes();

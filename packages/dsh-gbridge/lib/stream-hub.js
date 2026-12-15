@@ -279,7 +279,6 @@ export class StreamHub {
           // Client IDs can change or be reused; the request belongs to the
           // exact pump that delivered it, even if that pump is now retired.
           if (item._pumpAbort === abort) {
-            item._waitAbort?.abort?.();
             this.pendingInteractions.delete(id);
             this.publish('host', 'interaction.resolved', { id, kind: item.kind, reason: 'host_disconnected' });
           }
@@ -449,42 +448,12 @@ export class StreamHub {
         sessionId: frame.agentId ?? frame.request?.sessionId ?? null,
         payload: frame.request ?? frame.payload ?? frame,
         createdAt: Date.now(),
-        _waitAbort: null,
       };
       if (typeof frame.eventId === 'string' && frame.eventId.trim() &&
           isRepeatedPhoneApproval(this.pendingInteractions.get(eventId), item)) {
         // Reuse the pending card, its timestamp and any explicit decision in
         // progress. This is presentation dedup, not an approval or a response.
         return;
-      }
-      // Claim timed `ask_user_question` waits (`userQuestions/attachWait`) so DSH pauses its
-      // 120s Host countdown while the user is actively viewing/typing on GrassBag!
-      const waitInfo = item.payload?.wait;
-      if (
-        kind === 'user_questions' &&
-        waitInfo?.timed === true &&
-        waitInfo?.callId &&
-        item.sessionId &&
-        this.gateway?.has('userQuestions/attachWait')
-      ) {
-        const waitAbort = new AbortController();
-        item._waitAbort = waitAbort;
-        Promise.resolve().then(async () => {
-          try {
-            const stream = await this.gateway.openStream(
-              'userQuestions/attachWait',
-              { agentId: String(item.sessionId), callId: String(waitInfo.callId) },
-              { signal: waitAbort.signal, peer: item.gatewayPeer },
-            );
-            if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
-              for await (const _ of stream) {
-                if (waitAbort.signal.aborted || this._disposed) break;
-              }
-            }
-          } catch {
-            // Best-effort wait claim; safe to ignore if host already settled or doesn't need claim.
-          }
-        });
       }
       // Honor prior session-wide "本次均允许" (`always`) for the exact same session & concrete tool!
       // NEVER record/match wildcard '*' or auto-approve `phone_*` tools across turns.
@@ -510,6 +479,9 @@ export class StreamHub {
           return;
         }
       }
+      // Relay the typed question, but leave the deadline with DSH. attachWait
+      // suspends its timer; neither the hub nor a v1 subscription is a foreground
+      // UI that can honor remainingMs. DSH cancels the waterfall on timeout.
       this.pendingInteractions.set(eventId, item);
       this.publish('host', 'interaction.requested', sanitizeInteraction(item));
       return;
@@ -518,7 +490,6 @@ export class StreamHub {
       const eventId = String(frame.eventId || '');
       const removed = eventId ? this.pendingInteractions.get(eventId) : null;
       if (removed) {
-        removed._waitAbort?.abort?.();
         this.pendingInteractions.delete(eventId);
         this.publish('host', 'interaction.resolved', { id: eventId, reason: frame.reason || 'settled_elsewhere' });
       }
@@ -683,7 +654,6 @@ export class StreamHub {
           set.add(toolKey);
         }
       }
-      item._waitAbort?.abort?.();
       this.pendingInteractions.delete(id);
       this.publish('host', 'interaction.resolved', { id, kind: item.kind, settledBy: 'gbridge' });
       return { id, settled: true };
@@ -1984,7 +1954,6 @@ export class StreamHub {
     }
     for (const [intId, item] of [...this.pendingInteractions.entries()]) {
       if (item && String(item.sessionId || '') === sid) {
-        item._waitAbort?.abort?.();
         this.pendingInteractions.delete(intId);
         this.publish('host', 'interaction.resolved', { id: intId, reason: 'session_removed' });
       }
@@ -2003,9 +1972,6 @@ export class StreamHub {
       this._eventsHealthyTimer = null;
     }
     if (this._eventsAbort) this._eventsAbort.abort();
-    for (const item of this.pendingInteractions.values()) {
-      item?._waitAbort?.abort?.();
-    }
     for (const entry of this.upstreamStreams.values()) {
       if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);

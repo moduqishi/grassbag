@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { StreamHub } from '../lib/stream-hub.js';
@@ -77,3 +78,48 @@ for (const reuseClientId of [false, true]) {
     }
   });
 }
+
+test('a connected observer does not own the DSH countdown, and only an explicit answer settles a question', async t => {
+  const peer = { id: 'owner' };
+  const claims = [], replies = [], frames = [];
+  const hub = new StreamHub({
+    gateway: {
+      has: endpoint => endpoint === 'userQuestions/attachWait',
+      async openStream(...args) { claims.push(args); },
+      async respondRemoteEvent(...args) { replies.push(args); },
+    },
+  });
+  t.after(() => hub.dispose());
+  hub._eventsPeer = peer;
+  hub._handleHostEventFrame({ type: 'ready', clientId: 'upstream' });
+  const connect = () => {
+    const socket = new EventEmitter();
+    socket.sendJson = frame => frames.push(frame);
+    socket.sendText = text => frames.push(JSON.parse(text));
+    socket.close = () => socket.emit('close');
+    hub.attachClient(socket, { peer });
+    socket.emit('message', JSON.stringify({ op: 'hello', channels: ['host'] }));
+    return socket;
+  };
+  const first = connect();
+  const send = (agentId, eventId) => hub._handleHostEventFrame({
+    type: 'waterfall', event: 'user-questions/request', agentId, eventId,
+    request: { questions: [{ id: 'topic', question: 'Topic?', options: [{ label: 'Books' }, { label: 'Music' }] }], wait: { timed: true, callId: 'same-call' } },
+  });
+  send('one', 'expires');
+  send('two', 'answered');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames.filter(f => f.type === 'interaction.requested').map(f => f.data.id), ['expires', 'answered']);
+  first.close();
+  connect();
+  hub._handleHostEventFrame({ type: 'cancel', eventId: 'expires' });
+  assert.deepEqual(hub.listPendingInteractions().map(p => p.sessionId), ['two']);
+  assert.deepEqual(claims, []);
+  assert.deepEqual(replies, []);
+  const answers = [{ id: 'topic', selected: ['Books'] }];
+  assert.equal(await hub.respondInteraction('expires', { answers }), null);
+  await hub.respondInteraction('answered', { answers });
+  assert.deepEqual(replies, [['upstream', 'answered', { kind: 'result', value: { answers } }, undefined, peer]]);
+  assert.equal(replies[0][4], peer);
+  assert.deepEqual(hub.listPendingInteractions(), []);
+});

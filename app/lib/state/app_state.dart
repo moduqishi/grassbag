@@ -10062,10 +10062,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> loadOlderTurns() async {
     final client = _liveClient;
+    final scope = state.chatScope;
     final sid = state.activeSessionId;
     final cursor = state.turnsNextCursor;
     if (client == null || sid == null || cursor == null || cursor.isEmpty) return;
-    if (state.loadingOlderTurns || !state.hasMoreTurns) return;
+    if (state.isTemporaryChat || isEphemeralSessionId(sid) ||
+        state.loadingSession || state.loadingOlderTurns || !state.hasMoreTurns) {
+      return;
+    }
+    bool stillSamePage() => _isStillLive(client) && state.chatScope == scope &&
+        state.turnsNextCursor == cursor;
     state = state.copyWith(loadingOlderTurns: true);
     try {
       final page = await client.getSessionTurns(
@@ -10074,12 +10080,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         before: cursor,
         withProjections: false,
       );
-      if (!_isStillLive(client) || state.activeSessionId != sid) return;
+      if (!stillSamePage()) return;
       final currentTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
       final existingIds = currentTurns.map((t) => t.turnId).toSet();
       final older = page.turns.where((t) => !existingIds.contains(t.turnId)).toList(growable: false);
       final merged = [...older, ...currentTurns];
-      final nextHasMore = page.hasMore && older.isNotEmpty;
+      final nextHasMore = page.hasMore && older.isNotEmpty &&
+          page.nextCursor != null && page.nextCursor!.isNotEmpty && page.nextCursor != cursor;
       final nextCursor = nextHasMore ? page.nextCursor : null;
       _cacheSessionTurns(sid, merged);
       _sessionPaginationMemory[sid] = (hasMore: nextHasMore, nextCursor: nextCursor);
@@ -10092,9 +10099,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         loadingOlderTurns: false,
       );
     } catch (e) {
-      if (!_isStillLive(client) || state.activeSessionId != sid) return;
+      if (!stillSamePage()) return;
       state = state.copyWith(loadingOlderTurns: false);
       showError('加载更早对话记录失败', error: e);
+    } finally {
+      if (_isStillLive(client) && state.chatScope == scope && state.loadingOlderTurns) {
+        state = state.copyWith(loadingOlderTurns: false);
+      }
     }
   }
 

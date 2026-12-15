@@ -88,6 +88,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   final _showScrollToBottomNotifier = ValueNotifier<bool>(false);
   final _hasNewBelowNotifier = ValueNotifier<bool>(false);
   final _prependedOlderCountNotifier = ValueNotifier<int>(0);
+  final _olderHistoryNeedsRetry = ValueNotifier<bool>(false);
+  bool _olderHistoryQueued = false;
+  bool _olderHistoryArmed = true;
+  ChatSessionScope? _olderHistoryRequestScope;
   final _composerHeightNotifier = ValueNotifier<double>(108.0);
   final _inChatSearchCtrl = TextEditingController();
   final _inChatSearchFocus = FocusNode();
@@ -519,6 +523,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _showScrollToBottomNotifier.dispose();
     _hasNewBelowNotifier.dispose();
     _prependedOlderCountNotifier.dispose();
+    _olderHistoryNeedsRetry.dispose();
     _composerHeightNotifier.dispose();
     _topBannerStackHeight.dispose();
     _topScrollEdgeProgress.dispose();
@@ -959,48 +964,83 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
+  bool _canReadOlderHistory(GrassBagAppState state) =>
+      !state.isTemporaryChat && state.activeSessionId != null &&
+      !state.loadingSession && !state.loadingOlderTurns && state.hasMoreTurns &&
+      state.turnsNextCursor?.isNotEmpty == true && state.isDshConnected;
+
+  double _olderPrefetchDistance(ScrollMetrics metrics) =>
+      math.min(240.0, metrics.viewportDimension * 0.32);
+
+  void _scheduleOlderHistory(ScrollMetrics metrics) {
+    if (_isProgrammaticScroll || _selectionAutoScrolling ||
+        _hasActiveChatSelectionNotifier.value || _inChatSearchOpen) {
+      return;
+    }
+    if (!_olderHistoryArmed || _olderHistoryQueued || _olderHistoryNeedsRetry.value ||
+        metrics.extentBefore > _olderPrefetchDistance(metrics)) {
+      return;
+    }
+    final state = ref.read(appProvider);
+    if (!_canReadOlderHistory(state) || _olderHistoryRequestScope == state.chatScope) return;
+    _olderHistoryArmed = false;
+    _olderHistoryQueued = true;
+    final scope = state.chatScope;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _olderHistoryQueued = false;
+      if (ref.read(appProvider).chatScope != scope || !_scrollCtrl.hasClients ||
+          _scrollCtrl.positions.length != 1 || _isProgrammaticScroll ||
+          _selectionAutoScrolling || _inChatSearchOpen) {
+        return;
+      }
+      final live = _scrollCtrl.position;
+      if (live.extentBefore <= _olderPrefetchDistance(live)) {
+        unawaited(_handleLoadOlderTurns());
+      }
+    });
+  }
+
+  void _resetOlderHistoryTrigger() {
+    _olderHistoryArmed = true;
+    _olderHistoryNeedsRetry.value = false;
+    _scrollCtrl.clearPendingHistoryShift();
+  }
+
   Future<void> _handleLoadOlderTurns() async {
     final startState = ref.read(appProvider);
-    final targetSid = startState.activeSessionId;
-    final prevLen = startState.turns.length;
+    final scope = startState.chatScope;
+    if (!_canReadOlderHistory(startState) || _olderHistoryRequestScope == scope ||
+        startState.turns.isEmpty) {
+      return;
+    }
+    _olderHistoryRequestScope = scope;
+    final firstKey = startState.turns.first.stableKey;
+    final cursor = startState.turnsNextCursor;
     final prevPrepended = _prependedOlderCountNotifier.value;
-    final prevPixels = (_scrollCtrl.hasClients && _scrollCtrl.positions.length == 1)
-        ? _scrollCtrl.position.pixels
-        : null;
-    // Pause streaming auto-follow so loading older history NEVER yanks the user back to bottom!
+    _olderHistoryNeedsRetry.value = false;
     _userScrolledAway = true;
     _scrollCtrl.allowImeAnchor = false;
     _disarmStreamBottomPin();
-    await ref.read(appProvider.notifier).loadOlderTurns();
-    if (!mounted) return;
-    final afterState = ref.read(appProvider);
-    if (afterState.activeSessionId != targetSid) return;
-    final added = afterState.turns.length - prevLen;
-    if (added > 0) {
-      // Shift newly prepended older turns into the upward-growing sliver above `_centerSliverKey`.
-      // On the very first `0 -> N` transition, `listTopPad` moves from `_centerSliverKey` to the
-      // negative sliver; compensate scroll offset by exact `-_lastListTopPad` so the visible
-      // reading anchor stays invariant to the sub-pixel (zero ~130px jump!).
-      final topPadShift = prevPrepended == 0 ? _lastListTopPad : 0.0;
-      final nextPrepended = prevPrepended + added;
-      _prependedOlderCountNotifier.value = nextPrepended;
-      if (topPadShift > 0.0 && prevPixels != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) return;
-          final pos = _scrollCtrl.position;
-          // Respect manual scrolling performed while older turns were loading over network.
-          if (_userDraggingList || (pos.pixels - prevPixels).abs() > 24.0) return;
-          final target = (prevPixels - topPadShift).clamp(pos.minScrollExtent, pos.maxScrollExtent);
-          if ((pos.pixels - target).abs() > 0.5) {
-            _isProgrammaticScroll = true;
-            try {
-              _scrollCtrl.jumpTo(target);
-            } finally {
-              _isProgrammaticScroll = false;
-            }
-          }
-        });
+    try {
+      await ref.read(appProvider.notifier).loadOlderTurns();
+      if (!mounted || ref.read(appProvider).chatScope != scope) return;
+      final after = ref.read(appProvider);
+      // Calculate the number of prepended rows from the old first row, not
+      // total length: new live messages may append while the page is in flight.
+      final added = after.turns.indexWhere((turn) => turn.stableKey == firstKey);
+      if (added > 0) {
+        if (prevPrepended == 0) {
+          // The top inset moves to the negative sliver on the first prepend.
+          // Consume its exact delta in layout, not in an after-paint jump.
+          _scrollCtrl.queueHistoryShift(_lastListTopPad);
+        }
+        _prependedOlderCountNotifier.value = prevPrepended + added;
+      } else if (after.hasMoreTurns && after.turnsNextCursor == cursor) {
+        _olderHistoryNeedsRetry.value = true;
       }
+    } finally {
+      if (_olderHistoryRequestScope == scope) _olderHistoryRequestScope = null;
     }
   }
 
@@ -1816,6 +1856,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _handleScrollNotification(ScrollNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) return false;
     _updateScrollEdgeProgress(notification.metrics);
+    final metrics = notification.metrics;
+    if (metrics.extentBefore > _olderPrefetchDistance(metrics) + 96.0 ||
+        (notification is ScrollStartNotification && notification.dragDetails != null)) {
+      _olderHistoryArmed = true;
+    }
+    final hasUserActivity = _userDraggingList || _scrollCtrl.isUserDrivenScroll ||
+        (notification is ScrollUpdateNotification && notification.dragDetails != null) ||
+        (notification is OverscrollNotification && notification.dragDetails != null);
+    if (hasUserActivity &&
+        ((notification is ScrollUpdateNotification && (notification.scrollDelta ?? 0.0) < -0.5) ||
+            (notification is OverscrollNotification && notification.overscroll < -0.5))) {
+      _scheduleOlderHistory(metrics);
+    }
     final maxExtent = notification.metrics.maxScrollExtent;
     final pixels = notification.metrics.pixels;
     final distFromBottom = (maxExtent - pixels).clamp(0.0, double.infinity);
@@ -2653,6 +2706,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     });
 
     void resetScrollAnchoring() {
+      _resetOlderHistoryTrigger();
       _disarmStreamBottomPin();
       _lastMaxScrollExtent = 0.0;
       _upwardScrollAccum = 0.0;
@@ -2685,6 +2739,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       appProvider.select((s) => (s.activeHostId, s.activeSessionId)),
       (prev, next) {
         if (prev != null && (prev.$1 != next.$1 || prev.$2 != next.$2)) {
+          _resetOlderHistoryTrigger();
           final isPendingPromotion = prev.$1 == next.$1 &&
               ((prev.$2 == null && next.$2 != null && next.$2!.startsWith('pending-session-')) ||
                   (prev.$2 != null &&
@@ -2737,6 +2792,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // (including severe memory-pressure history trimming).
     ref.listen<int>(appProvider.select((s) => s.sessionRenderGen), (prev, next) {
       if (prev != null && next != prev) {
+        _resetOlderHistoryTrigger();
         _turnItemKeys.clear();
         _animatedTurnIds.clear();
         if (_prependedOlderCountNotifier.value != 0) {
@@ -3083,6 +3139,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 }
               },
               onUserUpwardWheel: () {
+                if (_scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
+                  _scheduleOlderHistory(_scrollCtrl.position);
+                }
                 ++_programmaticScrollGen;
                 _isProgrammaticScroll = false;
                 if (!_userScrolledAway) {
@@ -3115,6 +3174,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               baseComposerBottom: baseComposerBottom,
               composerHeightNotifier: _composerHeightNotifier,
               prependedOlderCountNotifier: _prependedOlderCountNotifier,
+              olderHistoryNeedsRetry: _olderHistoryNeedsRetry,
               hideCenterTitle: hideCenterTitle,
               animatedTurnIds: _animatedTurnIds,
               onScrollNotification: _handleScrollNotification,
@@ -5425,6 +5485,10 @@ class _ImeLockStepScrollController extends ScrollController {
   /// Fired if a single frame grows by >180px while [stickToBottom] is true so the
   /// shell can perform one smooth glide instead of an abrupt jump.
   VoidCallback? onLargeStreamGrowth;
+  double _pendingHistoryShift = 0;
+
+  void queueHistoryShift(double delta) => _pendingHistoryShift = delta;
+  void clearPendingHistoryShift() => _pendingHistoryShift = 0;
 
   void queueImeAnchorDelta(double delta, {bool keyboardAtRest = false}) {
     if (delta.abs() <= 0.05) return;
@@ -5587,6 +5651,16 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
     // is not updated by `forcePixels()` (`chaseTo`), so `oldPosition.pixels` can lag behind
     // live scroll progress after streaming auto-follow and falsely fail bottom-anchor checks!
     final currentPixels = hasPixels ? pixels : oldPosition.pixels;
+    final historyShift = controller._pendingHistoryShift;
+    if (historyShift > 0 && hasPixels) {
+      controller.clearPendingHistoryShift();
+      final target = (currentPixels - historyShift)
+          .clamp(newPosition.minScrollExtent, newPosition.maxScrollExtent);
+      if ((target - currentPixels).abs() > 0.05) {
+        correctPixels(target);
+        return false;
+      }
+    }
 
     if (_pendingImeAnchorDelta.abs() > 0.05) {
       // Some windows both resize and report a residual inset in the same
@@ -6333,6 +6407,7 @@ class _ChatCanvasArea extends ConsumerWidget {
     required this.baseComposerBottom,
     required this.composerHeightNotifier,
     required this.prependedOlderCountNotifier,
+    required this.olderHistoryNeedsRetry,
     required this.hideCenterTitle,
     required this.animatedTurnIds,
     required this.onScrollNotification,
@@ -6373,6 +6448,7 @@ class _ChatCanvasArea extends ConsumerWidget {
   final double baseComposerBottom;
   final ValueNotifier<double> composerHeightNotifier;
   final ValueNotifier<int> prependedOlderCountNotifier;
+  final ValueListenable<bool> olderHistoryNeedsRetry;
   final bool hideCenterTitle;
   final Set<String> animatedTurnIds;
   final bool Function(ScrollNotification) onScrollNotification;
@@ -6436,42 +6512,36 @@ class _ChatCanvasArea extends ConsumerWidget {
       return SelectionContainer.disabled(
         key: const ValueKey('load-older-header'),
         child: SizedBox(
-          height: 44,
+          height: 36,
           child: Align(
             alignment: Alignment.topCenter,
-            child: GrassBagGlassPillButton(
-              tier: slice.glassTier,
-              height: 34,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              onTap: () {
-                if (!slice.loadingOlderTurns) {
-                  onLoadOlderTurns();
+            child: ValueListenableBuilder<bool>(
+              valueListenable: olderHistoryNeedsRetry,
+              builder: (context, retry, _) {
+                if (slice.loadingOlderTurns) {
+                  return Semantics(
+                    label: '正在加载更早消息',
+                    liveRegion: true,
+                    child: GrassBagActivityIndicator(radius: 6.5, color: t.text3),
+                  );
                 }
+                if (!retry) {
+                  // Keep an action for accessibility without adding a visible manual pager.
+                  return Semantics(
+                    label: '加载更早消息',
+                    button: true,
+                    onTap: () => unawaited(onLoadOlderTurns()),
+                    child: const SizedBox(width: 36, height: 36),
+                  );
+                }
+                return GrassBagGlassPillButton(
+                  tier: slice.glassTier,
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  onTap: () => unawaited(onLoadOlderTurns()),
+                  child: Text('重试加载更早消息', style: TextStyle(fontSize: 12, color: t.primary)),
+                );
               },
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (slice.loadingOlderTurns) ...[
-                    GrassBagActivityIndicator(radius: 6.5, color: t.primary),
-                    const SizedBox(width: 7),
-                    Text(
-                      '正在加载更早消息…',
-                      style: TextStyle(fontSize: 12, color: t.text2),
-                    ),
-                  ] else ...[
-                    Icon(CupertinoIcons.clock, size: 13, color: t.primary),
-                    const SizedBox(width: 6),
-                    Text(
-                      '加载更早消息',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: t.primary,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
             ),
           ),
         ),
@@ -6708,30 +6778,9 @@ class _ChatCanvasArea extends ConsumerWidget {
                               if (prepended == 0) {
                                 return buildLoadOlderHeader();
                               }
-                              return SelectionContainer.disabled(
-                                key: const ValueKey('older-history-divider'),
-                                child: SizedBox(
-                                  height: 44,
-                                  child: Center(
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(bottom: 10),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          SizedBox(width: 24, child: Divider(height: 0.6, color: t.sep)),
-                                          Padding(
-                                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                                            child: Text(
-                                              '以上为更早消息',
-                                              style: TextStyle(fontSize: 11, color: t.text3),
-                                            ),
-                                          ),
-                                          SizedBox(width: 24, child: Divider(height: 0.6, color: t.sep)),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                              return const SizedBox(
+                                key: ValueKey('older-history-divider'),
+                                height: 36,
                               );
                             }
                             final relIdx = rawIdx - forwardOffset;

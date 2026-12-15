@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -12,10 +14,24 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 // Supply a real Load Older action without a remote account.
 class _HistoryController extends GrassBagController {
+  int requests = 0;
+  Completer<bool>? pending;
+
   @override
   Future<void> loadOlderTurns() async {
+    requests++;
+    final scope = state.chatScope;
+    state = state.copyWith(loadingOlderTurns: true);
+    final succeeds = await (pending?.future ?? Future.value(true));
+    if (state.chatScope != scope) return;
+    if (!succeeds) {
+      state = state.copyWith(loadingOlderTurns: false);
+      return;
+    }
     state = state.copyWith(
+      loadingOlderTurns: false,
       hasMoreTurns: false,
+      clearTurnsNextCursor: true,
       turns: [
         for (var i = 0; i < 6; i++)
           NormalizedTurn(
@@ -31,6 +47,95 @@ class _HistoryController extends GrassBagController {
 }
 
 void main() {
+  testWidgets('history failures retry explicitly; offline and switched sessions do not fetch the wrong page',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(412, 915);
+    addTearDown(tester.view.reset);
+    GrassBagController.disableAutoAppUpdateCheck = true;
+    addTearDown(() => GrassBagController.disableAutoAppUpdateCheck = false);
+    SharedPreferences.setMockInitialValues({});
+    final ctrl = _HistoryController();
+    final container = ProviderContainer(overrides: [appProvider.overrideWith((_) => ctrl)]);
+    addTearDown(container.dispose);
+    ctrl.setGlassTier(GrassBagGlassTier.solid);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const GrassBagApp(skipLaunchGate: true),
+    ));
+    await tester.pump(const Duration(milliseconds: 160));
+    List<NormalizedTurn> sample(String prefix) => [
+      for (var i = 0; i < 7; i++)
+        NormalizedTurn(
+          turnId: '$prefix-$i',
+          status: 'completed',
+          userMessage: NormalizedUserMessage(id: 'u-$prefix-$i', text: '$prefix $i'),
+          assistantText: '内容 $i\n' * 6,
+        ),
+    ];
+    ctrl.state = ctrl.state.copyWith(
+      activeSessionId: 'offline-list',
+      connectionPhase: ConnectionPhase.reconnecting,
+      hasMoreTurns: true,
+      turnsNextCursor: 'before-first',
+      turns: sample('首对话'),
+    );
+    await tester.pumpAndSettle();
+    final view = find.descendant(
+      of: find.byKey(const ValueKey('active-chat-stage')),
+      matching: find.byType(Scrollable),
+    ).first;
+    Future<void> moveToOldEdge() async {
+      final p = tester.state<ScrollableState>(view).position;
+      p.jumpTo(p.minScrollExtent);
+      await tester.pump(const Duration(milliseconds: 32));
+      await tester.drag(view, const Offset(0, 130));
+      await tester.pump(const Duration(milliseconds: 48));
+    }
+
+    await moveToOldEdge();
+    expect(ctrl.requests, 0);
+    ctrl.state = ctrl.state.copyWith(
+      connectionPhase: ConnectionPhase.connected,
+      hosts: [
+        for (final h in ctrl.state.hosts)
+          if (h.id == ctrl.state.activeHostId) h.copyWith(online: true, bridged: true) else h,
+      ],
+    );
+    await tester.pumpAndSettle();
+    final error = Completer<bool>();
+    ctrl.pending = error;
+    await moveToOldEdge();
+    expect(ctrl.requests, 1);
+    error.complete(false);
+    await tester.pumpAndSettle();
+    final retry = find.text('重试加载更早消息');
+    expect(retry, findsOneWidget);
+    await moveToOldEdge();
+    expect(ctrl.requests, 1, reason: 'failure must not create an automatic retry loop');
+
+    final late = Completer<bool>();
+    ctrl.pending = late;
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pump();
+    expect(ctrl.requests, 2);
+    ctrl.state = ctrl.state.copyWith(
+      activeSessionId: 'next-chat',
+      sessionRenderGen: ctrl.state.sessionRenderGen + 1,
+      clearTurnsNextCursor: true,
+      hasMoreTurns: false,
+      loadingOlderTurns: false,
+      turns: sample('下个对话'),
+    );
+    late.complete(true);
+    await tester.pumpAndSettle();
+    expect(ctrl.state.turns.map((t) => t.turnId), everyElement(startsWith('下个对话')));
+    expect(retry, findsNothing);
+    await moveToOldEdge();
+    expect(ctrl.requests, 2, reason: 'no history cursor means no request');
+  });
+
   for (final empty in [false, true]) {
     testWidgets('Reading window protects the ${empty ? 'temporary start' : 'reconnecting turn'}',
         (tester) async {
@@ -199,6 +304,12 @@ void main() {
           activeSessionId: 'fixture',
           isTemporaryChat: temp,
           hasMoreTurns: older,
+          turnsNextCursor: older ? 'before-fixture-old-page' : null,
+          connectionPhase: older ? ConnectionPhase.connected : null,
+          hosts: older ? [
+            for (final host in ctrl.state.hosts)
+              if (host.id == ctrl.state.activeHostId) host.copyWith(online: true, bridged: true) else host,
+          ] : null,
           turns: sample(true),
           isStreaming: true,
           sessionJumpSignal: ctrl.state.sessionJumpSignal + 1,
@@ -232,8 +343,21 @@ void main() {
         if (older) {
           current().jumpTo(current().minScrollExtent);
           await tester.pumpAndSettle();
-          await tester.tap(find.text('加载更早消息'));
+          expect((ctrl as _HistoryController).requests, 0, reason: 'programmatic jumps do not fetch history');
+          expect(find.text('加载更早消息'), findsNothing);
+          final first = find.text('输入 0');
+          final readingY = tester.getTopLeft(first).dy;
+          final pending = Completer<bool>();
+          ctrl.pending = pending;
+          final viewport = find.byType(CustomScrollView).first;
+          for (var i = 0; i < 2; i++) {
+            await tester.drag(viewport, const Offset(0, 140));
+            await tester.pump(const Duration(milliseconds: 48));
+          }
+          expect(ctrl.requests, 1);
+          pending.complete(true);
           await tester.pumpAndSettle();
+          expect(tester.getTopLeft(first).dy, closeTo(readingY, 1.0));
           expect(current().minScrollExtent, lessThan(-450));
           current().jumpTo(-420);
           await tester.pumpAndSettle();

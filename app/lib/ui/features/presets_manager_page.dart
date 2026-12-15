@@ -610,7 +610,11 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
+    // Offline reads may synchronously notify the host provider. Wait until
+    // this sheet has mounted so the notice isn't emitted during its build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_load());
+    });
   }
 
   Future<void> _load() async {

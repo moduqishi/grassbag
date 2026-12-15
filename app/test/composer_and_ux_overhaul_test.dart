@@ -728,6 +728,32 @@ void main() {
       });
     }
 
+    testWidgets('offline role details can open before the DSH connection is ready', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(appProvider.notifier);
+      ctrl.state = container.read(appProvider).copyWith(
+        activePresetId: 'standard',
+        presets: const [PresetOption(id: 'standard', name: '标准助手', desc: '日常任务')],
+      );
+      await tester.pumpWidget(_wrapTestApp(
+        Consumer(builder: (context, ref, _) => TextButton(
+          onPressed: () => showPresetSheet(context, ref),
+          child: const Text('打开预设'),
+        )),
+        container: container,
+      ));
+      await tester.tap(find.text('打开预设'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(CupertinoIcons.info_circle));
+      await tester.pumpAndSettle();
+      expect(find.text('预设 ID：standard'), findsOneWidget);
+      expect(container.read(appProvider).activePresetId, 'standard');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
+    });
+
     testWidgets('showModelSheet surfaces 最近使用 recent models strip and selects top search match on Enter', (tester) async {
       await HttpOverrides.runWithHttpOverrides(() async {
         GrassBagController.allowLoopbackRemoteForTest = true;

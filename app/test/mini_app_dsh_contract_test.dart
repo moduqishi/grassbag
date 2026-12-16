@@ -913,6 +913,80 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
         expect(f.apps.customApps.single.updatedAtMs, package.updatedAtMs);
         expect(find.text('审阅更改'), findsNothing);
         await answer('已检查，未保存。');
+
+        // Choosing an existing app from the ordinary composer is a target,
+        // not Studio's one-shot handoff or an already reviewed chat link.
+        // Exercise both an existing chat and a brand-new ordinary draft.
+        if (full) {
+          ctrl.startNewChat();
+          await tick(6);
+          expect(ctrl.state.activeSessionId, isNull);
+          ctrl.state =
+              ctrl.state.copyWith(activePermissionId: 'danger-full-access');
+        }
+        expect(ctrl.chatProject, isNull);
+        const change = '把目标改成八轮，保留之前的计数。';
+        await tester.enterText(field, change);
+        await tick(5);
+        for (final key in [
+          'composer-plus-btn',
+          'composer-plus-more',
+          'composer-plus-miniapp',
+          'chat-project-choice-${package.id}',
+        ]) {
+          final item = find.byKey(ValueKey(key));
+          await tester.ensureVisible(item);
+          await tester.tap(item.hitTestable());
+          await tick(6);
+        }
+        expect(tester.widget<EditableText>(field).controller.text, change);
+        expect(ctrl.chatProjectNeedsReview, true);
+        expect(ctrl.chatProject, same(package));
+        await ask(change);
+        expect(ctrl.chatProjectNeedsReview, true);
+        final bound = (await invoke('list', {}))['activeProject'];
+        expect(bound['appId'], package.id);
+        expect(bound['revision'], package.updatedAtMs);
+        expect((await invoke('list', {}, session: 'other-chat'))['ok'], false);
+        expect((await invoke('list', {}, session: null))['activeProject'], isNull);
+        final read = await invoke('inspect', {'appId': package.id});
+        final proposal = {
+          'appId': package.id,
+          'baseRevision': read['app']['revision'],
+          'previewOnly': true,
+          'files': {'index.tsx': code.replaceFirst(' / 4 轮', ' / 8 轮')},
+        };
+        final cancelled = await invoke('build', proposal);
+        expect(cancelled['savePolicy'], 'review');
+        final cancelTicket = {'proposalId': cancelled['proposalId']};
+        final pending = tool('build', cancelTicket);
+        await waitFor(() => find.text('审阅更改').evaluate().isNotEmpty);
+        await tester.tap(find.byTooltip('拒绝此次更改'));
+        await waitFor(f.finished);
+        expect((await pending)['saved'], false);
+        expect((await invoke('build', cancelTicket))['saved'], false);
+        expect(f.apps.customApps.single, same(package));
+        expect(ctrl.chatProjectNeedsReview, true);
+        final requested = await invoke('build', proposal);
+        expect(requested['savePolicy'], 'review');
+        final approved = tool('build', {'proposalId': requested['proposalId']});
+        await waitFor(() => find.text('审阅更改').evaluate().isNotEmpty);
+        await tap('审阅更改');
+        await tap('确认保存');
+        await waitFor(f.finished);
+        final written = await approved;
+        expect(written['saved'], true, reason: written.toString());
+        expect(written['appId'], package.id);
+        expect(f.apps.customApps.single.updatedAtMs, greaterThan(package.updatedAtMs));
+        expect(ctrl.chatProjectNeedsReview, false);
+        expect(ctrl.chatProject, same(f.apps.customApps.single));
+        await answer('已改为八轮。');
+        await tester.tap(card);
+        await tick(8);
+        expect(tester.getSize(find.byType(GbMiniAppHostRunner)), const Size(390, 844));
+        expect(find.text('2 / 8 轮'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tick(8);
         ctrl.startTemporaryChat(announce: false);
         await tick(5);
         expect(ctrl.chatProject, isNull);

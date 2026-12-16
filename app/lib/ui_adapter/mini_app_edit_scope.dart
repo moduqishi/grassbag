@@ -16,6 +16,7 @@ class MiniAppEditScope {
     this.project,
     this.newOnly = false,
     this.editOnly = false,
+    this.firstReview = false,
   });
 
   final String request;
@@ -25,6 +26,13 @@ class MiniAppEditScope {
   final GbMiniAppPackage? project;
   final bool newOnly;
   final bool editOnly;
+
+  // Explicitly choosing an existing project is a target, never write or
+  // launch authority. Only the first reviewed save establishes a normal link.
+  final bool firstReview;
+
+  bool allowsTarget(GbMiniAppPackage? original) =>
+      !firstReview || (original != null && _matches(original));
 
   static final _noSave = RegExp(
     r'(?:不|别|禁止|无需|勿|不要|不能|不许|先别|暂缓)(?:要|再|自动|直接|地|进行|做|先|实际|真的|任何|立刻|马上|\s)*'
@@ -69,7 +77,7 @@ class MiniAppEditScope {
     caseSensitive: false,
   );
 
-  bool get _requestsBuild => !editOnly && _app.hasMatch(request) && _create.hasMatch(request);
+  bool get _requestsBuild => !firstReview && !editOnly && _app.hasMatch(request) && _create.hasMatch(request);
 
   // A hint is not a grant. Only a fresh, unambiguous request can be steered
   // towards a device ID. Never turn an unlinked edit into a new project.
@@ -97,7 +105,7 @@ class MiniAppEditScope {
   }
 
   bool accepts(GbMiniAppPackage pkg, {required GbMiniAppPackage? original, required bool newId}) {
-    if (!full || checkOnly || !current() || !localOnly(pkg)) return false;
+    if (firstReview || !full || checkOnly || !current() || !localOnly(pkg)) return false;
     if (original == null) {
       return newId && _requestsBuild;
     }
@@ -106,6 +114,7 @@ class MiniAppEditScope {
   }
 
   bool canRun(GbMiniAppPackage pkg) =>
+      !firstReview &&
       full &&
       !readOnly &&
       current() &&

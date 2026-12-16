@@ -61,6 +61,7 @@ object SafetyGate {
     private var prefs: SharedPreferences? = null
     private val policy = AtomicReference(PolicyTier.ASK)
     private val syncedChatPermissionPreset = AtomicReference("workspace-write")
+    internal val displayTurns = PhoneDisplayTurns()
     private val activeTurnsBySession = ConcurrentHashMap<String, Long>()
     private val activeSessionIds = ConcurrentHashMap<String, Long>()
     private val sessionTurnGrants = ConcurrentHashMap<String, Long>()
@@ -193,7 +194,10 @@ object SafetyGate {
         synchronized(turnPolicyLock) {
             val now = System.currentTimeMillis()
             val hadActive = activeTurnsBySession.isNotEmpty()
-            activeTurnsBySession.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }
+            if (activeTurnsBySession.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }) {
+                displayTurns.retain(activeTurnsBySession.keys)
+                VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
+            }
             activeSessionIds.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }
             sessionTurnGrants.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }
             // Only revert ALLOW_TURN -> ASK when an active turn expired OR the idle policy grant itself timed out.
@@ -309,12 +313,14 @@ object SafetyGate {
         }
     }
 
-    fun beginTurn(turnId: String?, sessionId: String? = null) {
+    fun beginTurn(turnId: String?, sessionId: String? = null, virtual: Boolean = false) {
         synchronized(turnPolicyLock) {
             val now = System.currentTimeMillis()
             val cleanSid = sessionId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             val cleanTid = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             val key = sessionKey(cleanSid, cleanTid)
+            displayTurns.begin(cleanSid, cleanTid, virtual)
+            VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
             activeTurnsBySession[key] = now
             if (cleanSid != null) {
                 activeSessionIds[cleanSid] = now
@@ -418,6 +424,9 @@ object SafetyGate {
                 hadAny
             }
             pruneExpiredTurns()
+            displayTurns.end(key, tKey)
+            displayTurns.retain(activeTurnsBySession.keys)
+            VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
             val empty = activeTurnsBySession.isEmpty()
             if (empty && didRemove) {
                 allowTurnSetAtMs = 0L
@@ -473,6 +482,8 @@ object SafetyGate {
             stoppedTurnKeys.addAll(activeTurnsBySession.keys)
             stoppedTurnKeys.addAll(turnToSessionMap.keys)
             val captured = activeSessionIds.keys.toList().sorted()
+            displayTurns.end(null, null)
+            VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
             activeTurnsBySession.clear()
             activeSessionIds.clear()
             sessionTurnGrants.clear()
@@ -753,6 +764,8 @@ object SafetyGate {
                 sessionTurnGrants.remove(tid)
                 stoppedTurnKeys.remove(tid)
             }
+            displayTurns.retain(activeTurnsBySession.keys)
+            VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
         }
         synchronized(auditLock) {
             auditLog.removeAll { rec ->

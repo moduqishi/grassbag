@@ -40,8 +40,22 @@ def guarded(env):
     if any(env.get(k) != v for k,v in want.items()):
         raise RuntimeError("manual public ARM64 GitHub macOS runner only")
 
+def inventory(run, emit):
+    # Only retry the read-only, potentially cold CoreSimulator inventory.
+    # The runner still enforces its common wall-clock and disk budgets.
+    args = ("xcrun", "simctl", "list", "devices", "available", "--json")
+    try:
+        raw = run(*args, timeout=45)
+    except subprocess.TimeoutExpired:
+        emit("Simulator inventory timed out; retrying once before any boot")
+        try:
+            raw = run(*args, timeout=75)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError("Simulator inventory timed out twice; no device created") from e
+    return json.loads(raw)["devices"]
+
 def execute(root, run, build, exercise, emit=print):
-    runtime, kinds = choose(json.loads(run("xcrun","simctl","list","devices","available","--json",timeout=25))["devices"])
+    runtime, kinds = choose(inventory(run, emit))
     app, nonce = build(root, run)
     for family, kind in zip(FAMILIES, kinds):
         sim = lambda *args, timeout: run("xcrun","simctl",*args,timeout=timeout)
@@ -61,7 +75,7 @@ def execute(root, run, build, exercise, emit=print):
                 emit(f"{family}: shutdown failed; attempting deletion")
             sim("delete",dev,timeout=25)
         emit(f"{family}: PASS (UIKit launch marker and simulator deleted; not DSH)")
-    return True
+    return runtime, dict(zip(FAMILIES, kinds))
 
 def build_probe(root, run):
     app = root / "Probe.app"
@@ -110,7 +124,7 @@ def main():
                 diagnostic = (p.stderr or p.stdout).strip().splitlines()[-3:]
                 raise RuntimeError(f"{' '.join(args[:3])} exited {p.returncode}: " + " | ".join(diagnostic)[:550])
             return p.stdout.strip()
-        execute(root,run,build_probe,exercise_probe)
+        return execute(root,run,build_probe,exercise_probe)
 
 if __name__ == "__main__":
     main()

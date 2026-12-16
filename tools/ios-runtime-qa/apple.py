@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 
+import uikit_preflight
 from prepare import HERE, prepare, require, tree_hash
 from verify import binary, check_report
 
@@ -126,26 +127,6 @@ def build(sdk, root):
     return app
 
 
-def select_devices(devices):
-    # Pick *types* already supported by the same, installed runtime. Never boot,
-    # replace, uninstall from or reset any existing simulator.
-    for key in sorted((k for k in devices if re.fullmatch(r"com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]+", k)),
-                      key=lambda k: tuple(map(int, k.split("iOS-")[1].split("-"))), reverse=True):
-        if int(key.split("iOS-")[1].split("-")[0]) < 17:
-            continue
-        types = {}
-        for device in devices[key]:
-            if not device.get("isAvailable"):
-                continue
-            kind = device.get("deviceTypeIdentifier", "")
-            for family in ("iPhone", "iPad"):
-                if kind.startswith("com.apple.CoreSimulator.SimDeviceType." + family + "-"):
-                    types.setdefault(family, kind)
-        if len(types) == 2:
-            return key, types
-    raise RuntimeError("no installed iOS >=17 runtime with both iPhone and iPad; no runtime downloaded")
-
-
 def simulate(app, runtime, family, kind):
     budget(f"{family} simulator boot", app, 4)
     name = "GrassBagQA-" + str(uuid.uuid4())
@@ -193,8 +174,10 @@ def main(sdk):
             "-isysroot", run("xcrun", "--sdk", sdk, "--show-sdk-path"), "-fobjc-arc",
             "-fsyntax-only", HERE / "fixture/Probe.m", timeout=90)
         if sdk == "iphonesimulator":
-            inventory = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json"))
-            runtime, devices = select_devices(inventory["devices"])
+            # Fail before fetching or compiling Node on a host that cannot launch
+            # UIKit. Reuse only the checked runtime and types, never device IDs.
+            runtime, devices = uikit_preflight.main()
+            budget("After UIKit preflight", root, 12)
         app = build(sdk, root)
         if sdk == "iphonesimulator":
             for family in ("iPhone", "iPad"):

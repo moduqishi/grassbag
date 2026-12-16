@@ -120,6 +120,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var sizeTier: SizeTier = SizeTier.STANDARD
     private var interactiveMode = AtomicBoolean(false)
     private var boundDisplayId = Display.INVALID_DISPLAY
+    // null while mounted means this is the user's explicit preview, not a task window.
+    private var taskOwner: PhoneDisplayTurns.Turn? = null
     private val stepCount = AtomicInteger(0)
 
     private var virtualW: Int = 720
@@ -144,26 +146,63 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         displayId: Int = VirtualDisplayController.activeDisplayId()
     ) {
         mainHandler.post {
-            if (displayId <= Display.DEFAULT_DISPLAY ||
-                displayId != VirtualDisplayController.activeDisplayId()
+            showNow(width, height, appLabel, actionLabel, expandFromDock, displayId, owner = null)
+        }
+    }
+
+    internal fun showTaskIfReady(displayId: Int) {
+        val step = SafetyGate.displayTurns.pending(displayId) ?: return
+        mainHandler.post {
+            if (SafetyGate.displayTurns.pending(displayId) !== step ||
+                !SafetyGate.isTurnActiveForSession(step.turn.session, step.turn.id) ||
+                SafetyGate.isEmergencyStoppedForCall(step.turn.id) ||
+                VirtualDisplayController.inputFrameTicket(displayId) == null
             ) return@post
-            val differentDisplay = displayId != boundDisplayId
-            boundDisplayId = displayId
-            if (width > 0 && height > 0) {
-                virtualW = width
-                virtualH = height
-            }
-            if (!appLabel.isNullOrBlank() || differentDisplay) currentAppLabel = appLabel ?: "虚拟屏"
-            if (!actionLabel.isNullOrBlank() || differentDisplay) currentActionLabel = actionLabel ?: "等待虚拟屏画面"
-            if (expandFromDock || differentDisplay) mode = DisplayMode.MONITOR
-            if (differentDisplay) interactiveMode.set(false)
-            if (container != null) {
-                if (expandFromDock || differentDisplay) rebuildCurrentWindow(animate = true)
-                else refreshLabelsAndState()
+            // Do not steal a manually opened preview, nor undo a user's dock or takeover.
+            if (container != null && boundDisplayId == displayId) {
+                if (taskOwner != null) taskOwner = step.turn
+                if (step.expand && isDocked()) {
+                    mode = DisplayMode.MONITOR
+                    rebuildCurrentWindow(animate = true)
+                }
                 return@post
             }
-            attachWindow(animate = true)
+            val (width, height) = VirtualDisplayController.displaySize()
+            showNow(width, height, currentAppLabel, currentActionLabel, false, displayId, step.turn)
         }
+    }
+
+    internal fun dismissRetiredTask() {
+        mainHandler.post {
+            val owner = taskOwner ?: return@post
+            if (!SafetyGate.displayTurns.owns(owner)) dismiss(immediate = true, displayId = boundDisplayId)
+        }
+    }
+
+    private fun showNow(
+        width: Int, height: Int, appLabel: String?, actionLabel: String?,
+        expandFromDock: Boolean, displayId: Int, owner: PhoneDisplayTurns.Turn?
+    ) {
+        if (displayId <= Display.DEFAULT_DISPLAY ||
+            displayId != VirtualDisplayController.activeDisplayId()
+        ) return
+        val differentDisplay = displayId != boundDisplayId
+        boundDisplayId = displayId
+        taskOwner = owner
+        if (width > 0 && height > 0) {
+            virtualW = width
+            virtualH = height
+        }
+        if (!appLabel.isNullOrBlank() || differentDisplay) currentAppLabel = appLabel ?: "虚拟屏"
+        if (!actionLabel.isNullOrBlank() || differentDisplay) currentActionLabel = actionLabel ?: "等待虚拟屏画面"
+        if (expandFromDock || differentDisplay) mode = DisplayMode.MONITOR
+        if (differentDisplay) interactiveMode.set(false)
+        if (container != null) {
+            if (expandFromDock || differentDisplay) rebuildCurrentWindow(animate = true)
+            else refreshLabelsAndState()
+            return
+        }
+        attachWindow(animate = true)
     }
 
     fun dock(toRight: Boolean = true) {
@@ -261,6 +300,9 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         val doDismiss = dismiss@{
             if (displayId != null && displayId != boundDisplayId) return@dismiss
             boundDisplayId = Display.INVALID_DISPLAY
+            taskOwner = null
+            interactiveMode.set(false)
+            stepCount.set(0)
             snapAnimator?.cancel()
             snapAnimator = null
             detachPreviewSurfaceLocked()

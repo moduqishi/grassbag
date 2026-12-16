@@ -1198,6 +1198,9 @@ class GbMiniAppTestRunner {
       if (proposal == null) return reject('草稿已过期、已使用或对话已变化，未保存。请确认后重新预检。');
       if (editScope?.checkOnly == true) return reject('本轮只检查，不保存。');
       final original = proposal.review.previous;
+      if (editScope?.allowsTarget(original) == false) {
+        return reject('草稿不是当前选择的小程序，未保存。请重新确认目标。');
+      }
       bool directAllowed() => editScope?.accepts(
           proposal.review.candidate, original: original, newId: original == null) == true;
       if (proposal.direct && !directAllowed()) return reject('对话、项目或权限已变化，未保存。');
@@ -1221,6 +1224,9 @@ class GbMiniAppTestRunner {
     }
     final registry = GbMiniAppRegistry.instance;
     final existing = rawId.isNotEmpty ? registry.findById(rawId) : null;
+    if (editScope?.allowsTarget(existing) == false) {
+      return reject('只能修改当前选择的小程序。请先核对 miniapp_list 的 activeProject 并重新读取，不要新建副本。');
+    }
     if (existing != null && (existing.builtIn || !existing.isScripting || existing.importedCopy)) {
       return reject('原始项目不能由此工具覆盖，请使用新 ID 创建副本');
     }

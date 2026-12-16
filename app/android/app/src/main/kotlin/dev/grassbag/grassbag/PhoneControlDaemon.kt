@@ -60,10 +60,8 @@ class PhoneControlDaemon(
     private var lastReportedActiveTurns: Int = 0
     @Volatile
     private var lastToolDoneAtMs: Long = 0L
-    @Volatile
-    private var usedMainDisplayInTurn: Boolean = false
-    @Volatile
-    private var usedVirtualDisplayInTurn: Boolean = false
+    // Synchronous dispatch (including nested batch steps) has one isolated receipt per call.
+    private val monitorStep = ThreadLocal<PhoneDisplayTurns.Step>()
     // In-process request lifetime; synchronous batch recursion inherits the same sample.
     private val mainHudTicket = ThreadLocal<MainHudPauseGeneration.Ticket>()
 
@@ -116,7 +114,7 @@ class PhoneControlDaemon(
         )) {
             is PhoneDisplayRouting.Target.Existing -> target.id
             PhoneDisplayRouting.Target.StartVirtual -> {
-                val started = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                val started = VirtualDisplayController.ensureStarted(context, showMonitor = false)
                 if (!started.ok || started.displayId <= Display.DEFAULT_DISPLAY) {
                     onFailure(VirtualDisplayController.startError(started))
                 }
@@ -169,14 +167,11 @@ class PhoneControlDaemon(
 
     private fun noteDisplayUsed(displayId: Int, actionLabel: String, appLabel: String?, incrementStep: Boolean = true) {
         if (displayId != Display.DEFAULT_DISPLAY) {
-            usedVirtualDisplayInTurn = true
             VirtualDisplayMonitorOverlay.getInstance(context).updateStatus(
                 actionLabel = actionLabel,
                 appLabel = appLabel,
                 incrementStep = incrementStep
             )
-        } else {
-            usedMainDisplayInTurn = true
         }
     }
 
@@ -262,11 +257,9 @@ class PhoneControlDaemon(
         if (!hadTurn && !hadHud) return
         val stepsCount = overlay.currentStepCount()
         val lastApp = overlay.currentAppLabel()
+        val virtualOnlyTurn = SafetyGate.displayTurns.virtualOnly(null, null)
         SafetyGate.endAllTurns()
         val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
-        val virtualOnlyTurn = usedVirtualDisplayInTurn && !usedMainDisplayInTurn
-        usedMainDisplayInTurn = false
-        usedVirtualDisplayInTurn = false
         val shouldAutoReturn = !isStopped && !virtualOnlyTurn && SafetyGate.isAutoReturnEnabled()
         if (virtualOnlyTurn) {
             VirtualDisplayMonitorOverlay.peekInstance()?.updateStatus(
@@ -446,13 +439,11 @@ class PhoneControlDaemon(
                         val tid = body.optCleanString("turnId").ifBlank { null }
                         val reason = body.optCleanString("reason", "completed").ifBlank { "completed" }
                         val summary = body.optCleanString("summary", "").trim()
+                        val virtualOnlyTurn = SafetyGate.displayTurns.virtualOnly(sid, tid)
                         val endedPhoneTurn = SafetyGate.endTurn(sid, tid)
                         val overlay = PhoneOverlayController.getInstance(context)
                         val shouldFinalize = endedPhoneTurn || overlay.isHudSessionActive()
                         val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
-                        val virtualOnlyTurn = usedVirtualDisplayInTurn && !usedMainDisplayInTurn
-                        usedMainDisplayInTurn = false
-                        usedVirtualDisplayInTurn = false
                         val shouldAutoReturn = shouldFinalize && !isStopped && !virtualOnlyTurn && SafetyGate.isAutoReturnEnabled()
                         val stepsCount = overlay.currentStepCount()
                         val lastApp = if (virtualOnlyTurn) VirtualDisplayController.currentAppLabel().ifBlank { overlay.currentAppLabel() } else overlay.currentAppLabel()
@@ -670,6 +661,7 @@ class PhoneControlDaemon(
         val overlay = PhoneOverlayController.getInstance(context)
         val isVirtual = displayId != Display.DEFAULT_DISPLAY
         fun noteVirtualAction(appLabel: String?) {
+            monitorStep.set(SafetyGate.displayTurns.approve(sessionId, turnId, displayId))
             if (tool == "phone_open") {
                 noteDisplayUsed(displayId, "正在请求虚拟屏打开…",
                     VirtualDisplayController.currentAppLabel().ifBlank { "虚拟屏" })
@@ -686,12 +678,11 @@ class PhoneControlDaemon(
                     .apply { if (!verdict.hint.isNullOrBlank()) put("hint", verdict.hint) }
             }
             is SafetyGate.ActionVerdict.Allow -> {
-                SafetyGate.beginTurn(turnId, sessionId)
+                SafetyGate.beginTurn(turnId, sessionId, virtual = isVirtual)
                 val resolvedApp = targetAppLabel ?: targetPackage
                 if (isVirtual) {
                     noteVirtualAction(resolvedApp)
                 } else {
-                    usedMainDisplayInTurn = true
                     overlay.showOrUpdateHud(
                         actionLabel = hudActionLabel,
                         appLabel = resolvedApp,
@@ -703,7 +694,7 @@ class PhoneControlDaemon(
             }
             is SafetyGate.ActionVerdict.NeedConfirm -> {
                 outShowedPrompt?.set(true)
-                SafetyGate.beginTurn(turnId, sessionId)
+                SafetyGate.beginTurn(turnId, sessionId, virtual = isVirtual)
                 val resolvedApp = targetAppLabel ?: targetPackage
                 val decision = overlay.confirm(
                     title = if (isVirtual) "GrassBag 请求操控虚拟屏" else "GrassBag 请求操控手机",
@@ -720,7 +711,6 @@ class PhoneControlDaemon(
                         if (isVirtual) {
                             noteVirtualAction(resolvedApp)
                         } else {
-                            usedMainDisplayInTurn = true
                             overlay.showOrUpdateHud(
                                 actionLabel = hudActionLabel,
                                 appLabel = resolvedApp,
@@ -736,7 +726,6 @@ class PhoneControlDaemon(
                         if (isVirtual) {
                             noteVirtualAction(resolvedApp)
                         } else {
-                            usedMainDisplayInTurn = true
                             overlay.showOrUpdateHud(
                                 actionLabel = hudActionLabel,
                                 appLabel = resolvedApp,
@@ -919,16 +908,39 @@ class PhoneControlDaemon(
         userApproved: Boolean,
         fixedDisplayId: Int? = null
     ): JSONObject {
+        val outer = monitorStep.get()
+        monitorStep.remove()
+        try {
+            val result = performTool(tool, args, sessionId, turnId, permissionPreset, userApproved, fixedDisplayId)
+            val step = monitorStep.get()
+            if (step != null && result.optBoolean("ok", false) && SafetyGate.displayTurns.succeed(step)) {
+                VirtualDisplayMonitorOverlay.getInstance(context).showTaskIfReady(step.displayId)
+            }
+            return result
+        } finally {
+            if (outer == null) monitorStep.remove() else monitorStep.set(outer)
+        }
+    }
+
+    private fun performTool(
+        tool: String,
+        args: JSONObject,
+        sessionId: String?,
+        turnId: String?,
+        permissionPreset: String?,
+        userApproved: Boolean,
+        fixedDisplayId: Int?
+    ): JSONObject {
         if (tool == "phone_apps") return readLaunchableApps(args, sessionId, turnId, permissionPreset)
         val overlay = PhoneOverlayController.getInstance(context)
         return when (tool) {
             "phone_virtual_display" -> {
                 val act = args.optCleanString("action", "status").trim().lowercase()
-                SafetyGate.beginTurn(turnId, sessionId)
+                SafetyGate.beginTurn(turnId, sessionId, virtual = true)
                 when (act) {
                     "status" -> JSONObject().put("ok", true).put("virtualDisplay", VirtualDisplayController.statusJson())
                     "start" -> {
-                        val res = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                        val res = VirtualDisplayController.ensureStarted(context, showMonitor = false)
                         JSONObject()
                             .put("ok", res.ok)
                             .put("active", res.ok)
@@ -946,12 +958,7 @@ class PhoneControlDaemon(
                     "show_monitor" -> {
                         val started = VirtualDisplayController.ensureStarted(context, showMonitor = false)
                         if (!started.ok) return VirtualDisplayController.startError(started).put("active", false)
-                        VirtualDisplayMonitorOverlay.getInstance(context).show(
-                            width = started.width,
-                            height = started.height,
-                            expandFromDock = true,
-                            displayId = started.displayId
-                        )
+                        monitorStep.set(SafetyGate.displayTurns.approve(sessionId, turnId, started.displayId, expand = true))
                         JSONObject().put("ok", true).put("active", true).put("displayId", started.displayId)
                     }
                     "hide_monitor" -> {
@@ -1152,7 +1159,7 @@ class PhoneControlDaemon(
                 val ms = args.optLong("ms", 1000L).coerceIn(100L, 10_000L)
                 val displayId = requireTargetDisplayId(args, fixedDisplayId) { return it }
                 val wantObserve = args.optBoolean("observe", true)
-                SafetyGate.beginTurn(turnId, sessionId)
+                SafetyGate.beginTurn(turnId, sessionId, virtual = displayId != Display.DEFAULT_DISPLAY)
                 if (displayId != Display.DEFAULT_DISPLAY) {
                     noteDisplayUsed(displayId, "等待界面稳定…", null, incrementStep = false)
                 } else {

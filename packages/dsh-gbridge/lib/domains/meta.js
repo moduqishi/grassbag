@@ -180,6 +180,8 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['commands', has('commands/execute')],
     ['skills', has('skills/list')],
     ['ephemeral', Boolean(ephemeralSessions) && has('session/create') && has('session/prompt')],
+    ['ephemeralAttachmentCleanup', Boolean(ephemeralSessions) &&
+      ['session/create', 'session/prompt', 'session/delete', 'fileUploads/upload'].every(has)],
   ]);
 
   const filesFeatures = featuresOf([

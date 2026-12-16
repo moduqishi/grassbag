@@ -65,6 +65,7 @@ class _MockEphemeralHost {
   final Set<String> expiredSessionIds = {};
   bool acknowledgeIsolation = true;
   bool advertiseEphemeral = true;
+  bool advertiseAttachmentCleanup = false;
   bool rejectCreate = false;
   bool rejectMessage = false;
   bool replyPageEmpty = false;
@@ -206,7 +207,7 @@ class _MockEphemeralHost {
           'domains': {
             'chat': {
               'ok': true,
-              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral', if (advertiseNext) 'queue-next-v1'],
+              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseNext) 'queue-next-v1'],
             },
             'files': {
               'ok': true,
@@ -371,7 +372,7 @@ class _MockEphemeralHost {
               'replayCapacity': 200,
             },
             'domains': {
-              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseNext) 'queue-next-v1']},
+              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseNext) 'queue-next-v1']},
               'files': {'ok': true, 'features': ['workspaces', 'upload']},
               if (explicitGlobalModel != null && advertiseFreshDefaultModel)
                 'settings': {'ok': true, 'features': ['freshDefaultModelSettings']},
@@ -492,6 +493,19 @@ class _MockEphemeralHost {
 
       if (req.method == 'POST' && path == '/gbridge/v1/uploads') {
         final bytes = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        if (req.uri.queryParameters['ephemeral'] == 'true' && advertiseAttachmentCleanup) {
+          final payload = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+          final file = payload['request'] as Map;
+          auditPickedUploadBodies.add(base64Decode(file['data'] as String));
+          uploadedFiles.add({
+            'sessionId': req.uri.queryParameters['sessionId'],
+            'filename': file['name'],
+            'lease': payload['ephemeralLease'],
+            'query': req.uri.queryParameters.keys.toList(),
+          });
+          await resJson({'v': 1, 'upload': {'receiptId': 'rcpt-temp-file-1'}});
+          return;
+        }
         auditPickedUploadBodies.add(bytes);
         uploadedFiles.add({
           'sessionId': req.uri.queryParameters['sessionId'],
@@ -760,7 +774,13 @@ void main() {
 
   late HttpOverrides? prevHttpOverrides;
 
+  // A previous Android picker case can verify the singleton native bridge.
+  // Subsequent controllers may subscribe even when this case is not Android.
+  const nativeEvents = MethodChannel('dev.grassbag/native_events');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
   setUp(() {
+    messenger.setMockMethodCallHandler(nativeEvents, (_) async => null);
     prevHttpOverrides = HttpOverrides.current;
     HttpOverrides.global = LoopbackHttpOverrides();
     SharedPreferences.setMockInitialValues({});
@@ -770,6 +790,7 @@ void main() {
   });
 
   tearDown(() {
+    messenger.setMockMethodCallHandler(nativeEvents, null);
     HttpOverrides.global = prevHttpOverrides;
     GrassBagController.allowLoopbackRemoteForTest = false;
   });
@@ -1037,6 +1058,44 @@ void main() {
         await tester.pump(const Duration(seconds: 12));
       }
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  for (final grant in [true, false]) {
+    test('temporary DSH staging requires matching bridge cleanup and lease (grant: $grant)', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseAttachmentCleanup = true
+        ..retainOnReload = grant;
+      final ctrl = await connectTemporary(host);
+      final bytes = Uint8List.fromList([23, 42, 7]);
+      final file = ComposerAttachment(id: 'tmp-file', name: 'notes.txt',
+          mimeType: 'text/plain', sizeBytes: bytes.length, bytes: bytes);
+      ctrl.addPendingAttachment(file);
+      ctrl.addPendingAttachment(ComposerAttachment(id: 'tmp-image', name: 'photo.png',
+          mimeType: 'image/png', sizeBytes: bytes.length, bytes: bytes));
+      expect(await ctrl.sendPrompt('read privately'), grant, reason: ctrl.state.toast?.text);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      if (grant) {
+        expect(host.uploadedFiles.single['sessionId'], 'ephem-live-1');
+        expect(host.uploadedFiles.single['filename'], 'notes.txt');
+        expect(host.uploadedFiles.single['lease'], 'test-grant-on-reload');
+        expect(host.uploadedFiles.single['query'], unorderedEquals(['ephemeral', 'sessionId']));
+        expect(host.auditPickedUploadBodies.single, bytes);
+        expect(host.sentMessageSessionIds, ['ephem-live-1']);
+        expect(host.lastMessageLease, 'test-grant-on-reload');
+        expect((host.messageAttachments.first as Map)['receiptId'], 'rcpt-temp-file-1');
+        expect((host.messageAttachments.last as Map)['data'], base64Encode(bytes));
+        expect(ctrl.state.pendingAttachments, isEmpty);
+      } else {
+        expect(host.uploadedFiles, isEmpty);
+        expect(host.sentMessageSessionIds, isEmpty);
+        expect(ctrl.state.pendingAttachments, contains(file));
+      }
+      ctrl.exitTemporaryChat(silent: true);
+      await waitUntil(() => host.deletedEphemeralIds.isNotEmpty);
+      expect(host.deletedEphemeralIds, ['ephem-live-1']);
+      expect(host.deletedNormalIds, isEmpty);
+      expect(ctrl.state.pendingAttachments, isEmpty);
+    });
   }
 
   test('Temporary attachment entry guards preserve a draft, then send plain text', () async {

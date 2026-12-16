@@ -598,9 +598,6 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 tier: slice.glassTier,
                 onChanged: (v) {
                   ctrl.setPhoneSetting(virtualDisplayEnabled: v);
-                  if (v && (perms.accessibilityEnabled || perms.overlayGranted)) {
-                    unawaited(ctrl.startVirtualDisplayMonitor());
-                  }
                 },
               ),
             ),

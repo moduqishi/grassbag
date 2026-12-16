@@ -15,6 +15,7 @@ const HEARTBEAT_MS = 20000;
 const MAX_CHANNELS_PER_CLIENT = 64;
 const MAX_WS_CLIENTS = 64;
 const HELLO_TIMEOUT_MS = 15_000;
+const MAX_RESUME_TEXT = 128 * 1024;
 
 function estimateDeltaBytes(data) {
   if (!data || typeof data !== 'object') return 128;
@@ -102,40 +103,90 @@ function sessionFollowUsesAddress(gateway) {
   return Boolean(meta?.codecMeta?.fields?.address);
 }
 
-// These durable records are observed inside the official first generation
-// step and do not commit/replace an assistant attempt.
+// Only these records can occur in the open part of a generation step
+// without settling or replacing the assistant attempt.
 const OPEN_STEP_RECORD = new Set([
   'system/message', 'user/message', 'request/header', 'request/context', 'session/title',
 ]);
 
-function readOpeningScope(records, cursor) {
-  if (!Number.isSafeInteger(cursor)) return null;
-  const tail = records.slice(-64).map(record => record?.type === 'event' ? record.event : record);
-  const boundary = tail.findLastIndex(ev => ev?.type === 'turn/start');
-  if (boundary < 0) return null;
-  const cut = tail.slice(boundary);
-  const turn = cut[0]?.data?.turn;
-  if (!Number.isSafeInteger(turn)) return null;
-  let step = null;
-  for (let i = 0; i < cut.length; i++) {
-    const ev = cut[i];
-    if (!Number.isSafeInteger(ev?.seq) || (i > 0 && ev.seq !== cut[i-1].seq + 1) || ev.seq > cursor) return null;
-    if (i === 0) continue;
-    if (ev.type === 'step/start') {
-      if (step || ev.data?.turn !== turn || !Number.isSafeInteger(ev.data?.step) || ev.data.step < 0) return null;
-      step = ev;
-    } else if (step ? !OPEN_STEP_RECORD.has(ev.type) : ev.type !== 'agent/inbox/spliced') {
-      return null;
-    }
+// Fold only durable boundaries, never prior tool outputs or raw history. A
+// later step must follow a matching step/end; the open cut is not limited by
+// how many tool records the earlier steps produced.
+function advanceResumeScope(scope, ev) {
+  if (!Number.isSafeInteger(ev?.seq) || (ev.surfaceOp != null && ev.surfaceOp !== 'append')) return null;
+  if (ev.type === 'turn/start') {
+    if (!Number.isSafeInteger(ev.data?.turn)) return null;
+    return {turn: ev.data.turn, cursor: ev.seq, step: null, open: false, eligible: false};
   }
-  return cut.at(-1)?.seq === cursor ? {cut, turn, step} : null;
+  if (!scope || ev.seq !== scope.cursor + 1 || ev.type === 'turn/end') return null;
+  scope.cursor = ev.seq;
+  if (ev.type === 'step/start') {
+    const step = ev.data?.step;
+    if (scope.open || ev.data?.turn !== scope.turn || !Number.isSafeInteger(step) || step < 0 ||
+        (scope.step !== null && step !== scope.step + 1)) return null;
+    scope.step = step;
+    scope.start = ev.seq;
+    scope.open = true;
+    scope.eligible = true;
+  } else if (ev.type === 'step/end') {
+    if (!scope.open || ev.data?.turn !== scope.turn || ev.data?.step !== scope.step) return null;
+    scope.open = false;
+    scope.eligible = false;
+  } else if (!scope.open) {
+    if (ev.type !== 'agent/inbox/spliced' && ev.type !== 'session/title') return null;
+  } else if (!OPEN_STEP_RECORD.has(ev.type)) {
+    // A durable message, attempt or tool result invalidates this prefix,
+    // but the next clean step boundary can establish a new one.
+    scope.eligible = false;
+  }
+  return scope;
 }
 
-function provesOpenStep(records, cursor, attempt) {
-  if (!Number.isSafeInteger(attempt?.startedAfterSeq) || attempt.startedAfterSeq > cursor) return false;
-  const scope = readOpeningScope(records, cursor);
-  return Boolean(scope?.step && scope.turn === attempt.turn && scope.step.data.step === attempt.step &&
-    scope.step.seq <= attempt.startedAfterSeq && scope.cut.some(ev => ev.seq === attempt.startedAfterSeq));
+function readOpeningScope(records, cursor) {
+  if (!Number.isSafeInteger(cursor) || !Array.isArray(records)) return null;
+  const unwrap = record => record?.type === 'event' ? record.event : record;
+  const boundary = records.findLastIndex(record => unwrap(record)?.type === 'turn/start');
+  if (boundary < 0) return null;
+  let scope = null;
+  for (let i = boundary; i < records.length; i++) {
+    scope = advanceResumeScope(scope, unwrap(records[i]));
+    if (!scope) return null;
+  }
+  return scope?.cursor === cursor ? scope : null;
+}
+
+function provesOpenStep(scope, attempt) {
+  return Boolean(scope?.eligible && scope.turn === attempt?.turn && scope.step === attempt.step &&
+    Number.isSafeInteger(attempt.startedAfterSeq) &&
+    scope.start <= attempt.startedAfterSeq && attempt.startedAfterSeq <= scope.cursor);
+}
+
+// RC3 packs runs of text, reasoning and tool arguments. Every member
+// consumes an index, but only text belongs in the private assistant body.
+function readAttemptText(attempt) {
+  if (!Array.isArray(attempt.stream) || !Number.isSafeInteger(attempt.nextIndex)) return null;
+  let count = 0;
+  let text = '';
+  for (const record of attempt.stream) {
+    if (record?.type === 'chunk') {
+      count++;
+      if (record.chunk?.type !== 'text-delta') continue;
+      if (typeof record.chunk.text !== 'string') return null;
+      text += record.chunk.text;
+    } else {
+      const members = record?.type === 'tool-call-chunks' ? record.args :
+        (record?.type === 'text-chunks' || record?.type === 'reasoning-chunks') ? record.texts : null;
+      if (!Array.isArray(members) || !members.length) return null;
+      count += members.length;
+      if (record.type !== 'text-chunks') continue;
+      for (const fragment of members) {
+        if (typeof fragment !== 'string' || text.length + fragment.length > MAX_RESUME_TEXT) return null;
+        text += fragment;
+      }
+    }
+    if (text.length > MAX_RESUME_TEXT) return null;
+  }
+  return count === attempt.nextIndex ? text : null;
 }
 
 export class StreamHub {
@@ -1533,7 +1584,7 @@ export class StreamHub {
           if (frame.index === live.nextIndex) {
             live.nextIndex++;
             if (frame.chunk.type === 'text-delta' && typeof frame.chunk.text === 'string') {
-              if (live.text.length + frame.chunk.text.length <= 128 * 1024) {
+              if (live.text.length + frame.chunk.text.length <= MAX_RESUME_TEXT) {
                 live.text += frame.chunk.text;
                 live.seq = this.seq + 1;
                 const snap = this.latestSnapshots.get(channel);
@@ -1565,17 +1616,18 @@ export class StreamHub {
         // Never overwrite an active turnId (especially a mid-turn `steer-*` turnId) with `turn-N`.
         const tid = activeTid || (frame.turn !== undefined ? `turn-${frame.turn}` : undefined);
         if (tid) this.activeTurns.set(targetId, tid);
-        const raw = entry?.resumeEvents ?? [];
         const opening = entry?.resumeTurn;
-        if (entry && opening && opening.turnId === tid && !opening.assistantText && opening.steps?.length === 0 &&
+        if (entry && opening && opening.turnId === tid &&
             tid === `turn-${frame.turn}` && typeof frame.attemptId === 'string' && frame.attemptId &&
-            provesOpenStep(raw, raw.at(-1)?.seq, frame)) {
+            provesOpenStep(entry.resumeScope, frame)) {
           const prev = entry.resumeText;
           if (!prev || prev.id !== frame.attemptId || prev.turnId !== tid || prev.after !== frame.startedAfterSeq || prev.step !== frame.step) {
+            if (prev) this.latestSnapshots.delete(channel);
             entry.resumeText = {id: frame.attemptId, turnId: tid, after: frame.startedAfterSeq,
               step: frame.step, nextIndex: 0, text: '', turn: opening, seq: this.seq + 1};
           }
         } else if (entry) {
+          if (entry.resumeText) this.latestSnapshots.delete(channel);
           entry.resumeText = null;
         }
         this.normalizer?.observeStreamChunk(targetId, { type: 'step/start' });
@@ -1585,7 +1637,10 @@ export class StreamHub {
           chunk: { type: 'turn/start', turn: frame.turn, step: frame.step },
         });
       } else if (frame?.type === 'end') {
-        if (entry?.resumeText && entry.resumeText.id === frame.attemptId) entry.resumeText = null;
+        if (entry?.resumeText && entry.resumeText.id === frame.attemptId) {
+          entry.resumeText = null;
+          this.latestSnapshots.delete(channel);
+        }
         if (frame?.outcome?.kind !== 'abandoned' && frame?.outcome?.kind !== 'error') return;
         this.publish(channel, 'turn.delta', {
           sessionId: targetId,
@@ -1639,49 +1694,33 @@ export class StreamHub {
         this.activeTurnHasInput.delete(targetId);
         this.activeUserIds.delete(targetId);
       }
-      // The first live text is not durable yet. Restore it as a replacement
-      // in the opening snapshot, not another delta that duplicates the prefix
-      // on clients that already saw it. Later steps require distinct handling.
+      // Restore the open step as a replacement, not a delta. Retain only
+      // the identity of the prompt for future private joins, never a stale
+      // copy of a previous step's assistant message, tool output or usage.
       const attempt = item.assistantStream?.activeAttempt;
       const entry = this.upstreamStreams.get(channel);
+      const scope = item.header?.id === targetId ? readOpeningScope(rawRecords, item.cursor) : null;
+      const turnId = scope && `turn-${scope.turn}`;
+      const visible = scope && last?.turnId === turnId && last.status === 'streaming' &&
+        last.userMessage && !last.isSteer;
+      const opening = visible ? {
+        turnId, seqStart: last.seqStart, seqEnd: last.seqEnd, status: 'streaming',
+        userMessage: last.userMessage, steps: [], assistantText: '', deliverables: [],
+      } : null;
       if (entry) {
-        entry.resumeEvents = null;
-        entry.resumeTurn = null;
-        // A follow cut can land after the durable first step but before
-        // the process-local start. Seed the identity, never text. The
-        // actual start must re-prove its own start sequence and step.
-        if (attempt == null && item.header?.id === targetId) {
-          const scope = readOpeningScope(rawRecords, item.cursor);
-          if (scope) {
-            const id = `turn-${scope.turn}`;
-            const pending = openingTurnId === id;
-            const visible = last?.turnId === id && last.status === 'streaming' &&
-              last.userMessage && !last.assistantText && last.steps?.length === 0;
-            if (pending || visible) {
-              entry.resumeEvents = scope.cut.map(ev => ({type: ev.type, seq: ev.seq,
-                data: {turn: ev.data?.turn, step: ev.data?.step}}));
-              if (visible) entry.resumeTurn = last;
-            }
-          }
-        }
+        entry.resumeScope = visible || openingTurnId === turnId ? scope : null;
+        entry.resumeTurn = opening;
       }
-      if (last?.status === 'streaming' && last.userMessage && !last.assistantText && last.steps?.length === 0 &&
-          Number.isSafeInteger(attempt?.turn) && last.turnId === `turn-${attempt.turn}` &&
-          item.header?.id === targetId && provesOpenStep(rawRecords, item.cursor, attempt) &&
-          typeof attempt.attemptId === 'string' && attempt.attemptId.length > 0 &&
-          Number.isSafeInteger(attempt.nextIndex) && attempt.nextIndex > 0 &&
-          Array.isArray(attempt.stream)) {
+      if (opening && !last.assistantText && provesOpenStep(scope, attempt) &&
+          typeof attempt.attemptId === 'string' && attempt.attemptId.length > 0) {
         const prev = entry?.resumeText;
         const same = prev?.id === attempt.attemptId && prev.turnId === last.turnId && prev.after === attempt.startedAfterSeq && prev.step === attempt.step;
-        const text = attempt.stream
-          .filter(record => record?.type === 'text-chunks' && Array.isArray(record.texts))
-          .flatMap(record => record.texts.filter(text => typeof text === 'string'))
-          .join('');
-        const next = same && prev.nextIndex >= attempt.nextIndex
+        const text = readAttemptText(attempt);
+        const next = same && text !== null && prev.nextIndex >= attempt.nextIndex
           ? prev : {id: attempt.attemptId, turnId: last.turnId, after: attempt.startedAfterSeq, step: attempt.step, nextIndex: attempt.nextIndex, text};
-        if (next.text.length <= 128 * 1024) {
+        if (next.text !== null) {
           last.assistantText = next.text;
-          if (entry) entry.resumeText = next;
+          if (entry) entry.resumeText = {...next, turn: opening, seq: this.seq + 1};
         } else if (entry) {
           entry.resumeText = null;
         }
@@ -1703,20 +1742,9 @@ export class StreamHub {
       const ev = item.event;
       const entry = this.upstreamStreams.get(channel);
       if (entry) {
-        if (ev.type === 'turn/start') {
-          entry.resumeEvents = [];
-          entry.resumeTurn = null;
-          entry.resumeText = null;
-        }
-        if (entry.resumeEvents && entry.resumeEvents.length < 64) {
-          entry.resumeEvents.push({type: ev.type, seq: ev.seq,
-            data: {turn: ev.data?.turn, step: ev.data?.step}});
-        } else {
-          entry.resumeEvents = null;
-        }
-        if (ev.type === 'turn/end' || ev.type === 'step/start' && entry.resumeText) {
-          entry.resumeText = null;
-        }
+        entry.resumeScope = advanceResumeScope(entry.resumeScope, ev);
+        if (!entry.resumeScope || ev.type === 'turn/start') entry.resumeTurn = null;
+        if (!entry.resumeScope?.eligible || ev.type === 'step/start') entry.resumeText = null;
       }
       const eventSeq = typeof ev.seq === 'number' ? ev.seq : undefined;
       if (ev.type === 'agent/inbox/spliced') {
@@ -1804,7 +1832,11 @@ export class StreamHub {
         isSteer: isMidTurnSteer,
       }) ?? [];
       if (isUserEvent && deltaTurns.length > 0 && deltaTurns[0]?.userMessage) {
-        if (entry?.resumeEvents && !isMidTurnSteer && !entry.resumeTurn &&
+        if (entry && isMidTurnSteer) {
+          entry.resumeTurn = null;
+          entry.resumeText = null;
+        }
+        if (entry?.resumeScope && !isMidTurnSteer && !entry.resumeTurn &&
             deltaTurns[0].turnId === activeTurnId) entry.resumeTurn = deltaTurns[0];
         const msgId = deltaTurns[0].userMessage.id;
         if (activeTurnId && msgId) {

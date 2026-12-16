@@ -8858,7 +8858,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return id;
   }
 
+  // A manual selection is NOT a reviewed link. Keep only its revision in
+  // memory, scoped to this exact ordinary chat, until the first reviewed save.
+  ({ChatSessionScope scope, String id, int revision})? _chatSelection;
+
+  bool get chatProjectNeedsReview =>
+      !state.isTemporaryChat && _chatSelection?.scope == state.chatScope;
+
+  bool selectChatProject(ChatSessionScope scope, GbMiniAppPackage package) {
+    if (!mounted || state.chatScope != scope || state.isTemporaryChat ||
+        state.isStreaming || state.isCreatingSession || state.loadingSession ||
+        (_projectSession == null && !state.isEmptyChat) ||
+        chatProject != null || !package.isScripting || package.builtIn ||
+        package.importedCopy || !identical(GbMiniAppRegistry.instance.findById(package.id), package)) {
+      return false;
+    }
+    _studioTarget = null;
+    _miniAppReviews.clear();
+    _chatSelection = (scope: scope, id: package.id, revision: package.updatedAtMs);
+    _chatProjectChanges.value++;
+    return true;
+  }
+
   GbMiniAppPackage? get chatProject {
+    if (chatProjectNeedsReview) {
+      final choice = _chatSelection!;
+      final pkg = GbMiniAppRegistry.instance.findById(choice.id);
+      return pkg != null && pkg.isScripting && !pkg.builtIn && !pkg.importedCopy &&
+          pkg.updatedAtMs == choice.revision ? pkg : null;
+    }
     final session = _projectSession;
     if (session == null) return null;
     final links = _hostContexts[state.activeHostId]?['miniAppProjects'];
@@ -8878,6 +8906,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     final host = _hostContexts.putIfAbsent(state.activeHostId, () => <String, dynamic>{});
+    if (chatProjectNeedsReview) _chatSelection = null;
     final old = host['miniAppProjects'];
     final links = <String, dynamic>{if (old is Map) ...Map<String, dynamic>.from(old)};
     links.remove(session);
@@ -8891,6 +8920,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void unlinkChatProject() {
+    if (chatProjectNeedsReview) {
+      _chatSelection = null;
+      _miniAppReviews.clear();
+      _chatProjectChanges.value++;
+      return;
+    }
     final session = _projectSession;
     if (session == null) return;
     final host = _hostContexts[state.activeHostId];
@@ -8951,9 +8986,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       GbMiniAppPackage? target() => handoff == null ? chatProject
           : handoff.id == null ? null : handoff.resolve(GbMiniAppRegistry.instance.findById(handoff.id!));
       final original = target();
+      final firstReview = handoff == null && chatProjectNeedsReview;
+      final choice = _chatSelection;
+      bool sameChoice() => !firstReview ||
+          (originSession.isNotEmpty && originSession == _projectSession &&
+              choice == _chatSelection && chatProjectNeedsReview &&
+              original != null && identical(original, chatProject) &&
+              active == state.activePermissionId && permissionGen == _permissionSelectionGen &&
+              state.isStreaming && turn != null && turn.turnId.isNotEmpty &&
+              state.turns.lastOrNull?.turnId == turn.turnId);
       final editScope = MiniAppEditScope(
         project: original,
-        editOnly: handoff?.id != null,
+        editOnly: handoff?.id != null || firstReview,
+        firstReview: firstReview,
         newOnly: handoff != null && handoff.id == null,
         request: request,
         full: sessionPolicy == 'full' && active == 'danger-full-access',
@@ -8976,7 +9021,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         approveBuild: reviewChatMiniAppBuild ?? reviewMiniAppBuild,
         approveSkill: reviewMiniAppSkill,
         reviews: _miniAppReviews,
-        stillCurrent: current,
+        stillCurrent: () => current() && sameChoice(),
       );
       if (!identical(_liveClient, client)) return;
       // Never infer the origin from the visible screen for an unscoped tool.
@@ -19821,10 +19866,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   static const _temporaryAttachmentDeliveryNotice =
-      'DSH 主机可能保存附件，临时聊天暂不发送附件。移除附件后可发文字，草稿仍在。';
+      '当前连接桥不支持自动清理临时附件，草稿已保留。更新后可重试，或移除附件发送文字。';
 
-  // The existing ephemeral feature and lease can confirm cleanup scope,
-  // not a verified guarantee against host-side persistence.
+  // Temporary attachments require the cleanup-aware bridge. Direct or older
+  // hosts keep the draft without falling back to ordinary attachments.
   bool rejectUnverifiedTemporaryAttachments({
     required bool hasAttachments,
     String? prompt,
@@ -19847,6 +19892,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return false;
       }
     }
+    final chat = state.liveCapabilities?.domains['chat'];
+    if (_liveClient != null &&
+        chat?.ok == true && chat!.hasFeature('ephemeral') &&
+        chat.hasFeature('ephemeralAttachmentCleanup')) {
+      return false;
+    }
     if (!silent) showToast(_temporaryAttachmentDeliveryNotice, tone: ToastTone.warn);
     return true;
   }
@@ -19860,7 +19911,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool rethrowEphemeralExpired = false,
   }) async {
     final isPrivateUpload = isEphemeralSessionId(sessionId);
-    if (isPrivateUpload && attached.isNotEmpty) {
+    final lease = isPrivateUpload ? _ephemeralLeases[sessionId] : null;
+    bool ownsUpload() => _isStillLive(client, gen: gen) && state.isTemporaryChat &&
+        state.activeSessionId == sessionId && lease?.isNotEmpty == true &&
+        _ephemeralLeases[sessionId] == lease &&
+        identical(_ephemeralClientBySessionId[sessionId], client) &&
+        !rejectUnverifiedTemporaryAttachments(hasAttachments: true, silent: true);
+    if (isPrivateUpload && attached.isNotEmpty && !ownsUpload()) {
       if (_isStillLive(client, gen: gen) && state.activeSessionId == sessionId) {
         showToast(_temporaryAttachmentDeliveryNotice, tone: ToastTone.warn);
       }
@@ -19868,6 +19925,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     const inlineImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
     final validAttached = attached.where((a) => a.bytes != null && a.bytes!.isNotEmpty).toList(growable: false);
+    if (isPrivateUpload && validAttached.length != attached.length) {
+      _noticeTemporarySendFailure('临时附件内容不可用，请重新选择后再发送');
+      return null;
+    }
     if (validAttached.isEmpty) return const <Map<String, dynamic>>[];
 
     final total = validAttached.length;
@@ -19905,15 +19966,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           };
         }
         try {
-          final resBytes = await client.uploadBinary(
-            rawBytes,
-            filename: a.name,
-            ephemeral: isPrivateUpload,
-            sessionId: sessionId,
-            contentType: normMime.isNotEmpty ? normMime : 'application/octet-stream',
-          );
+          // Keep the private lease and filename out of URL logs and do not
+          // forward the lease into the engine. Ordinary uploads stay binary.
+          final dynamic decoded;
+          if (isPrivateUpload) {
+            final encoded = rawBytes.length > 64 * 1024
+                ? await compute(_encodeBase64Isolate, rawBytes)
+                : base64Encode(rawBytes);
+            if (!ownsUpload()) return null;
+            decoded = await client.uploadTemporaryFile(
+              sessionId, lease: lease!, name: a.name, data: encoded,
+            );
+          } else {
+            final resBytes = await client.uploadBinary(
+              rawBytes,
+              filename: a.name,
+              sessionId: sessionId,
+              contentType: normMime.isNotEmpty ? normMime : 'application/octet-stream',
+            );
+            decoded = jsonDecode(utf8.decode(resBytes, allowMalformed: true));
+          }
           String? receiptId;
-          final decoded = jsonDecode(utf8.decode(resBytes, allowMalformed: true));
           if (decoded is Map) {
             final up = decoded['upload'] ?? decoded['value'] ?? decoded;
             if (up is Map) {
@@ -19943,6 +20016,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }),
     );
 
+    if (isPrivateUpload && !ownsUpload()) return null;
     if (failedErr != null || results.any((r) => r == null)) {
       if (failedErr != null &&
           rethrowEphemeralExpired &&
@@ -20590,6 +20664,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       final isBrandNewSession = state.activeSessionId == null;
+      final firstChoice = isBrandNewSession && chatProjectNeedsReview ? _chatSelection : null;
       final isEphemeralSend = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
       _openingOrdinaryTurn = isBrandNewSession && !isEphemeralSend && liveTurnsBeforeSend.isEmpty
           ? (run: runId, stableKey: initialTurn.stableKey)
@@ -20914,6 +20989,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               );
             }
             final pendingControls = stillOnTemp ? state.nextChatControls : null;
+            // Promote only this foreground draft's explicit choice. Never
+            // infer a project from the new session, list order or prompt.
+            if (firstChoice != null && firstChoice == _chatSelection && stillOnTemp &&
+                !isEphemeralSend && !wasAborted && created.id.isNotEmpty &&
+                !state.isTemporaryChat && firstChoice.scope.host == state.activeHostId &&
+                firstChoice.scope.generation == state.sessionRenderGen) {
+              _chatSelection = (
+                scope: (host: sendHostId, session: sessionId,
+                    temporary: false, generation: state.sessionRenderGen),
+                id: firstChoice.id,
+                revision: firstChoice.revision,
+              );
+            }
             state = state.copyWith(
               deferredChatControls: pendingControls == null ? null : (
                 scope: (host: sendHostId, session: sessionId,

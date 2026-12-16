@@ -22,6 +22,7 @@ import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/temporary_attachment_image.dart';
 import '../common/preview_highlight_utils.dart';
+import 'chat_project_picker.dart';
 import 'composer_draft_warning.dart';
 import 'composer_plus_android.dart';
 import 'composer_queue.dart';
@@ -5654,6 +5655,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           return (
             glassTier: s.glassTier,
             editorScope: _editorScope(s),
+            cleanupSupported: s.liveCapabilities?.hasFeature('chat', 'ephemeralAttachmentCleanup') == true,
             temporaryAttachmentOwner: s.isTemporaryChat && GrassBagNativeBridge.instance.isAndroidNative
                 ? s.chatScope
                 : null,
@@ -6074,7 +6076,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                             ? '输入你对引用内容的提问…'
                             : (state.pendingAttachments.isNotEmpty
                                 ? (state.isTemporaryChat
-                                    ? '临时聊天暂不发送附件'
+                                    ? (state.cleanupSupported
+                                        ? '附件会在主机暂存，退出时请求清理'
+                                        : '请更新连接桥，或移除附件发送文字')
                                     : '添加说明，或直接发送附件…')
                                 : ((hasTakeover && _takeoverCollapsed)
                                     ? (showQuestion ? '展开上方问题即可回答' : '当前有待确认操作，点击上方横条展开处理')
@@ -10337,6 +10341,12 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
     final isMobileCameraCapable = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
+    void chooseProject() {
+      if (!mounted || slice.isTemporaryChat || ref.read(appProvider).chatScope != slice.scope) return;
+      widget.onCloseForRoute();
+      unawaited(showChatProjectPicker(context, ref, slice.scope));
+    }
+
     if (_useAndroidPlusDeck) {
       void inScope(VoidCallback run) {
         if (mounted && ref.read(appProvider).chatScope == slice.scope) run();
@@ -10388,6 +10398,9 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           AndroidPlusAction('back', '返回常用', CupertinoIcons.chevron_left, () => setState(() => _tools = false)),
           AndroidPlusAction('preset', '角色预设', CupertinoIcons.compass,
               routed(() => showPresetSheet(context, ref)), detail: slice.activePreset.name),
+          if (!slice.isTemporaryChat && ctrl.chatProject == null)
+            AndroidPlusAction('miniapp', '关联小程序', CupertinoIcons.square_stack_3d_up,
+                chooseProject, detail: '首次修改需审阅'),
           if (widget.onOpenExpandedEditor case final editor?)
             AndroidPlusAction('editor', '全屏长文编辑',
                 CupertinoIcons.arrow_up_left_arrow_down_right, routed(editor)),
@@ -10559,6 +10572,19 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       showPresetSheet(context, ref);
                     },
                   ),
+                  if (!slice.isTemporaryChat && ctrl.chatProject == null) ...[
+                    Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                    KeyedSubtree(
+                      key: const ValueKey('composer-plus-miniapp'),
+                      child: _PopoverActionRow(
+                        icon: CupertinoIcons.square_stack_3d_up,
+                        iconColor: t.primary,
+                        title: '关联小程序',
+                        trailingText: '首次修改需审阅',
+                        onTap: chooseProject,
+                      ),
+                    ),
+                  ],
                   Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
                   _PopoverActionRow(
                     icon: perm.risky

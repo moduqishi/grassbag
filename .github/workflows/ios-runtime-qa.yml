@@ -10,6 +10,11 @@ on:
         type: boolean
         required: true
         default: false
+      device_only:
+        description: Only link the unsigned iPhoneOS slice; do not start the simulator job
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +32,7 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        sdk: ${{ fromJSON(inputs.device_link && '["iphonesimulator","iphoneos"]' || '["iphonesimulator"]') }}
+        sdk: ${{ fromJSON(inputs.device_only && '["iphoneos"]' || inputs.device_link && '["iphonesimulator","iphoneos"]' || '["iphonesimulator"]') }}
     env:
       REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
       SDK: ${{ matrix.sdk }}

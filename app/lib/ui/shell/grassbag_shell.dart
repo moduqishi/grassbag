@@ -9421,7 +9421,16 @@ class _ChatMiniAppProject extends ConsumerWidget {
       builder: (context, _) {
         final request = review.value;
         final project = request?.package ?? controller.chatProject;
-        if (project == null || ref.read(appProvider).isTemporaryChat) return const SizedBox.shrink();
+        if (ref.read(appProvider).isTemporaryChat) return const SizedBox.shrink();
+        if (project == null) {
+          if (!controller.chatProjectNeedsReview) return const SizedBox.shrink();
+          return TextButton.icon(
+            key: const ValueKey('chat-project-clear-stale'),
+            icon: const Icon(CupertinoIcons.xmark_circle),
+            onPressed: controller.unlinkChatProject,
+            label: const Text('所选版本已变化，解除关联'),
+          );
+        }
         final t = GrassBagTokens.of(context);
         return Align(
           alignment: Alignment.topCenter,

@@ -108,7 +108,7 @@ const DEFAULT_ORPHAN_TTL_MS = 60 * 1000;
 const MAX_PURGED_IDS = 512;
 const MAX_DELETED_PERSISTENT_IDS = 4096;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
-const ATTACHMENT_ID_SCAN_RE = /"(?:attachmentId|sha256)"\s*:\s*"([a-f0-9]{64})"/gi;
+const ATTACHMENT_ID_SCAN_RE = /"(?:attachmentId|sha256)"\s*:\s*"(?:sha256:)?([a-f0-9]{64})"/gi;
 const ATTACHMENT_PATH_SCAN_RE = /attachments\/v1\/(?:objects|file-objects|files|blobs)\/[a-f0-9]{2}\/([a-f0-9]{64})/gi;
 const SUBAGENT_SID_SCAN_RE = /"(?:subagentSessionId|childSessionId)"\s*:\s*"([^"\\\s/]{4,160})"/g;
 const HOT_RELOAD_STASH_KEY = Symbol.for('grassbag.gbridge.ephemeralRecords');
@@ -223,7 +223,7 @@ function filterUnreferencedAttachmentDigestsStaticSync(candidateDigests, exclude
   }
   for (const rec of activeRecords) {
     if (!rec || excludedSidsSet.has(rec.sessionId)) continue;
-    for (const activeHex of rec.createdDigests ?? []) {
+    for (const activeHex of [...(rec.createdDigests ?? []), ...(rec.borrowedDigests ?? [])]) {
       remaining.delete(String(activeHex).toLowerCase());
     }
   }
@@ -320,6 +320,7 @@ function shredEntryStaticSync({
   workDir = '',
   token = '',
   createdDigests = [],
+  borrowedDigests = [],
   scratchRoots = [],
   activeRecords = [],
 }) {
@@ -389,6 +390,9 @@ function shredEntryStaticSync({
     ignoreCleanupError(err);
   }
 
+  // A digest already present before the upload is not owned by this
+  // scratch session, even if DSH refreshed its mtime or echoed its ID.
+  for (const hex of borrowedDigests) allCandidateDigests.delete(hex);
   const exclusiveDigests = filterUnreferencedAttachmentDigestsStaticSync(
     allCandidateDigests,
     targetSidSet,
@@ -419,6 +423,7 @@ function shredStashedSession(item, survivors) {
     workDir: item.workDir,
     token: item.token,
     createdDigests: item.createdDigests ?? [],
+    borrowedDigests: item.borrowedDigests ?? [],
     scratchRoots: item.scratchRoots ?? [],
     activeRecords: survivors,
   });
@@ -767,6 +772,7 @@ export class EphemeralSessionManager {
         deliveries: item.deliveries ?? new Map(),
         expiresAt: item.expiresAt,
         createdDigests: new Set(item.createdDigests ?? []),
+        borrowedDigests: new Set(item.borrowedDigests ?? []),
         childSessionIds: new Set(item.childSessionIds ?? []),
         subscribedChannels: new Set(),
         legacyHasSubscribers: false,
@@ -930,6 +936,7 @@ export class EphemeralSessionManager {
       dshHome: this.dshHome,
       createdAtMs: meta.createdAtMs,
       createdDigests: Array.from(meta.createdDigests ?? []),
+      borrowedDigests: Array.from(meta.borrowedDigests ?? []),
     });
     let lastErr = null;
     for (const regDir of this._candidateRegistryDirs()) {
@@ -956,6 +963,8 @@ export class EphemeralSessionManager {
 
   async _writeRegistryMarkerAsync(meta) {
     if (!meta?.token || this._disposed) return;
+    const snapshotCreated = meta.createdDigests.size;
+    const snapshotBorrowed = meta.borrowedDigests.size;
     const payload = JSON.stringify({
       v: 1,
       pid: process.pid,
@@ -967,6 +976,7 @@ export class EphemeralSessionManager {
       dshHome: this.dshHome,
       createdAtMs: meta.createdAtMs,
       createdDigests: Array.from(meta.createdDigests ?? []),
+      borrowedDigests: Array.from(meta.borrowedDigests ?? []),
     });
     for (const regDir of this._candidateRegistryDirs()) {
       let tmp = '';
@@ -979,6 +989,13 @@ export class EphemeralSessionManager {
         // final ownership check and publish atomic with respect to purge.
         if (this._disposed || this.records.get(meta.sessionId) !== meta) {
           await unlink(tmp).catch(ignoreCleanupError);
+          return;
+        }
+        // An upload can commit more digests while this async child-session
+        // snapshot is being written. Never replace its newer cleanup marker.
+        if (meta.createdDigests.size !== snapshotCreated || meta.borrowedDigests.size !== snapshotBorrowed) {
+          await unlink(tmp).catch(ignoreCleanupError);
+          if (!this._disposed && this.records.get(meta.sessionId) === meta) this._writeRegistryMarkerSync(meta);
           return;
         }
         renameSync(tmp, target);
@@ -1083,6 +1100,7 @@ export class EphemeralSessionManager {
           token: meta.token,
           createdAtMs: Number(meta.createdAtMs) || 0,
           createdDigests: Array.isArray(meta.createdDigests) ? meta.createdDigests : [],
+          borrowedDigests: Array.isArray(meta.borrowedDigests) ? meta.borrowedDigests : [],
         });
         this._removeRegistryMarkerSync(meta.token || name.replace(/\.json$/, ''));
         sweptCount += 1;
@@ -1188,6 +1206,7 @@ export class EphemeralSessionManager {
       lease: randomUUID(),
       deliveries: new Map(),
       createdDigests: new Set(),
+      borrowedDigests: new Set(),
       childSessionIds: new Set(),
       subscribedChannels: new Set(),
       legacyHasSubscribers: false,
@@ -1394,8 +1413,9 @@ export class EphemeralSessionManager {
       if (depth > 4 || val == null) return;
       if (typeof val === 'string') {
         const trimmed = val.trim();
-        if (HEX_64_RE.test(trimmed)) {
-          found.add(trimmed.toLowerCase());
+        const digest = trimmed.replace(/^sha256:/i, '');
+        if (HEX_64_RE.test(digest)) {
+          found.add(digest.toLowerCase());
           return;
         }
         ATTACHMENT_PATH_SCAN_RE.lastIndex = 0;
@@ -1425,6 +1445,7 @@ export class EphemeralSessionManager {
     visit(uploadResult, 0);
     let added = false;
     for (const hex of found) {
+      if (rec.borrowedDigests.has(hex)) continue;
       if (!this._wasAttachmentCreatedSinceSync(hex, rec.createdAtMs)) continue;
       if (!rec.createdDigests.has(hex)) {
         rec.createdDigests.add(hex);
@@ -1442,10 +1463,16 @@ export class EphemeralSessionManager {
     const rec = this._findRecordForSessionOrCwd(sessionId);
     if (!rec) return null;
     const hex = createHash('sha256').update(buf).digest('hex').toLowerCase();
-    if (!this._attachmentExistsSync(hex)) {
-      if (!rec.createdDigests.has(hex)) {
-        rec.createdDigests.add(hex);
-        this._writeRegistryMarkerSync(rec);
+    if (!rec.createdDigests.has(hex) && !rec.borrowedDigests.has(hex)) {
+      // When two private chats share a newly created object, each keeps it
+      // alive until the last owner closes. Do not claim pre-existing files.
+      const sharedPrivate = [...this.records.values()].some(owner => owner.createdDigests.has(hex));
+      const target = sharedPrivate || !this._attachmentExistsSync(hex)
+        ? rec.createdDigests : rec.borrowedDigests;
+      target.add(hex);
+      if (!this._writeRegistryMarkerSync(rec)) {
+        target.delete(hex);
+        throw new Error('temporary attachment cleanup registry unavailable');
       }
     }
     return hex;
@@ -1728,6 +1755,7 @@ export class EphemeralSessionManager {
       token: rec.token,
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
+      borrowedDigests: new Set(rec.borrowedDigests ?? []),
       childSessionIds: nextChildIds,
       lease: rec.lease,
       deliveries: new Map(),
@@ -2109,6 +2137,7 @@ export class EphemeralSessionManager {
     }
 
     let deletedAttachments = 0;
+    for (const hex of rec?.borrowedDigests ?? []) digestsToPurge.delete(hex);
     if (digestsToPurge.size > 0) {
       const exclusiveDigests = await this._filterUnreferencedAttachmentDigests(digestsToPurge, targetSids, ctx);
       if (exclusiveDigests.size > 0) {
@@ -2210,7 +2239,7 @@ export class EphemeralSessionManager {
     }
     for (const rec of this.records.values()) {
       if (excludedSids?.has?.(rec.sessionId)) continue;
-      for (const activeHex of rec.createdDigests) {
+      for (const activeHex of [...rec.createdDigests, ...(rec.borrowedDigests ?? [])]) {
         remaining.delete(String(activeHex).toLowerCase());
       }
     }
@@ -2563,13 +2592,14 @@ export class EphemeralSessionManager {
     );
   }
 
-  _shredEntrySync({ dshHome, sessionIds = [], workDir = '', token = '', createdDigests = [] }) {
+  _shredEntrySync({ dshHome, sessionIds = [], workDir = '', token = '', createdDigests = [], borrowedDigests = [] }) {
     shredEntryStaticSync({
       dshHome: dshHome || this.dshHome,
       sessionIds,
       workDir,
       token,
       createdDigests,
+      borrowedDigests,
       scratchRoots: this._candidateScratchRoots(),
       activeRecords: this.records.values(),
     });
@@ -2587,6 +2617,7 @@ export class EphemeralSessionManager {
         workDir: rec.workDir,
         token: rec.token,
         createdDigests: [...rec.createdDigests],
+        borrowedDigests: [...rec.borrowedDigests],
       });
       this._removeRegistryMarkerSync(rec.token);
       this.records.delete(rec.sessionId);
@@ -2617,6 +2648,7 @@ export class EphemeralSessionManager {
           token: rec.token,
           createdAtMs: rec.createdAtMs,
           createdDigests: [...rec.createdDigests],
+          borrowedDigests: [...(rec.borrowedDigests ?? [])],
           childSessionIds: [...rec.childSessionIds],
           isTurnActive: rec.isTurnActive,
           lease: rec.lease,

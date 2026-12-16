@@ -1297,7 +1297,15 @@ export function registerChatAndInteractionsDomain(router, {
     if (deliveryOwner && deliveryOwner !== ephemeralSessions?.records?.get(String(params.id))) {
       throw new GbridgeError(409, 'gbridge/ephemeral_owner_changed', '临时隔离会话已更换');
     }
-    const result = await gateway.call('session/prompt', promptArgs, { peer });
+    // rc.3 stores normalized inline images during prompt admission. Like an
+    // uploaded file, this write must settle before the owner's cleanup.
+    const submit = () => gateway.call('session/prompt', promptArgs, { peer });
+    const writesImage = deliveryOwner && [promptArgs.content, promptArgs.attachments].some(
+      parts => Array.isArray(parts) && parts.some(part => part?.type === 'image' || part?.data),
+    );
+    const result = writesImage
+      ? await ephemeralSessions.uploadWhileActive(params.id, submit)
+      : await submit();
     // The DSH SessionPromptValue contract is {accepted: true}. Empty /
     // unknown replies never permit a client to discard a private draft.
     if (result?.accepted === true && !result?.error) receipt.state = 'accepted';
@@ -1544,11 +1552,14 @@ export function registerChatAndInteractionsDomain(router, {
       }
     }
     assertActiveEphemeralWorkDir(params.id, requireIsolation);
-    const result = await gateway.call('commands/execute', {
+    const execute = () => gateway.call('commands/execute', {
       agentId: params.id,
       line: normalizedLine,
       submittedAttachments,
     }, { peer });
+    const result = requireIsolation && submittedAttachments.some(item => item.type === 'image')
+      ? await ephemeralSessions.uploadWhileActive(params.id, execute)
+      : await execute();
     const inner = result?.result ?? result;
     const isErr = inner?.kind === 'error';
     const text = typeof inner?.text === 'string'
@@ -1921,6 +1932,13 @@ export function registerChatAndInteractionsDomain(router, {
         throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required for file upload');
       }
       assertActiveEphemeralWorkDir(String(agentId), requireIsolation);
+      if (body.ephemeralLease != null) {
+        const owner = ephemeralSessions?.records?.get(String(agentId));
+        if (!requireIsolation || !owner?.lease || owner.lease !== body.ephemeralLease ||
+            searchParams.get('sessionId') !== String(agentId)) {
+          throw new GbridgeError(409, 'gbridge/ephemeral_owner_changed', '临时附件所属的会话已更换');
+        }
+      }
       const uploadReq = body.request && typeof body.request === 'object'
         ? body.request
         : {

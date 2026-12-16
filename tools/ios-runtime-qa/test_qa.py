@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Fast, offline checks. Synthetic reports/Mach-O headers are not platform validation."""
 import io
+import os
 from pathlib import Path
 import struct
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import apple
 import prepare
@@ -183,15 +184,37 @@ class Guards(unittest.TestCase):
             process.assert_not_called()
             rm.assert_not_called()
 
-    def test_both_families_must_exist_on_same_runtime(self):
-        devices = [{"deviceTypeIdentifier": f"com.apple.CoreSimulator.SimDeviceType.{family}-QA",
-                    "isAvailable": True} for family in ("iPhone", "iPad")]
-        first, second = ("com.apple.CoreSimulator.SimRuntime.iOS-" + n for n in ("26-1", "26-2"))
-        self.assertRaises(RuntimeError, apple.select_devices, {first: devices[:1], second: devices[1:]})
-        target, selected = apple.select_devices({first: devices, second: devices})
-        self.assertEqual(target, second)
-        self.assertEqual(set(selected), {"iPhone", "iPad"})
+    def run_apple(self, sdk):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, GITHUB_SHA="a"*40), \
+             patch("apple.check_runner"), patch("apple.budget"), patch("apple.run", return_value="test"):
+            apple.main(sdk)
 
+    def test_no_node_build_on_unready_simulator_host(self):
+        with patch("apple.uikit_preflight.main", side_effect=RuntimeError("iPad UIKit preflight failed")), \
+             patch("apple.build") as build, patch("apple.simulate") as simulate:
+            self.assertRaisesRegex(RuntimeError, "iPad UIKit", self.run_apple, "iphonesimulator")
+            build.assert_not_called()
+            simulate.assert_not_called()
+
+    def test_probe_uses_the_runtime_and_types_checked_before_build(self):
+        selected = ("iOS-26", {"iPhone": "phone-type", "iPad": "tablet-type"})
+        with patch("apple.uikit_preflight.main", return_value=selected) as preflight, \
+             patch("apple.build", return_value="probe") as build, patch("apple.simulate") as simulate:
+            self.run_apple("iphonesimulator")
+            preflight.assert_called_once_with()
+            build.assert_called_once()
+            self.assertEqual(simulate.call_args_list, [
+                call("probe", "iOS-26", "iPhone", "phone-type"),
+                call("probe", "iOS-26", "iPad", "tablet-type"),
+            ])
+
+    def test_unsigned_device_link_never_touches_simulators(self):
+        with patch("apple.uikit_preflight.main") as preflight, \
+             patch("apple.build") as build, patch("apple.simulate") as simulate:
+            self.run_apple("iphoneos")
+            preflight.assert_not_called()
+            build.assert_called_once()
+            simulate.assert_not_called()
 
     def test_failed_simulator_boot_only_removes_the_new_device(self):
         created = "FD063F32-E775-423E-97D6-1095EB25E79B"

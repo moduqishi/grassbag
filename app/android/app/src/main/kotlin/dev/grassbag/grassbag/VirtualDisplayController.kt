@@ -368,7 +368,9 @@ object VirtualDisplayController {
                 synchronized(lastFrameLock) {
                     if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
                     observeDisplayStateLocked(virtualDisplay?.display)
+                    val first = !frameEpoch.ready
                     if (!frameEpoch.publish(timestamp)) return@synchronized null
+                    if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
                     lastFrameLock.notifyAll()
                     frameEpoch.generation
                 }
@@ -463,11 +465,13 @@ object VirtualDisplayController {
                     bmp
                 }
                 synchronized(lastFrameLock) {
+                    val first = !frameEpoch.ready
                     if (frameEpoch.generation == sourceEpoch && imageReader === r && attachedSurface === r.surface &&
                         frameEpoch.publish(timestamp)
                     ) {
                         lastFrameBitmap?.recycle()
                         lastFrameBitmap = cropped
+                        if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
                     } else {
                         cropped.recycle()
                     }
@@ -665,7 +669,10 @@ object VirtualDisplayController {
                 if (removedCurrent) mainHandler.post {
                     // The listener can run after stop/recreate; never publish a
                     // former owner's removal as the new display's state.
-                    if (displayLifecycle === lifecycle && currentDisplayId == id) notifyStateChanged()
+                    if (displayLifecycle === lifecycle && currentDisplayId == id) {
+                        VirtualDisplayMonitorOverlay.peekInstance()?.dismiss(immediate = true, displayId = id)
+                        notifyStateChanged()
+                    }
                 }
             }
         }

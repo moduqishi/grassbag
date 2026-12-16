@@ -1391,6 +1391,11 @@ test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests 
 
   const orphanAttBytes = Buffer.from('crash-orphaned-temp-attachment-bytes');
   const orphanAtt = writeFakeAttachment(dshHome, orphanAttBytes, 'crash.png');
+  const existing = writeFakeAttachment(dshHome, Buffer.from('borrowed before crash'), 'kept.txt');
+  const ordinary = writeFakeAttachment(dshHome, Buffer.from('normal chat at crash'), 'ordinary.txt');
+  const ordinaryDir = join(dshHome, 'sessions', 'ordinary', 'other-session');
+  mkdirSync(ordinaryDir, {recursive:true});
+  writeFileSync(join(ordinaryDir, '0.jsonl'), JSON.stringify({attachmentId:'sha256:' + ordinary.hex}));
   const token = 'ephem-crash-12345678';
   const workDir = join(ephemRoot, token);
   mkdirSync(workDir, { recursive: true });
@@ -1400,7 +1405,7 @@ test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests 
   mkdirSync(orphanSessDir, { recursive: true });
   writeFileSync(
     join(orphanSessDir, '0.jsonl'),
-    JSON.stringify({ seq: 1, attachmentId: orphanAtt.hex }) + '\n',
+    [orphanAtt, existing, ordinary].map(ref => JSON.stringify({attachmentId:'sha256:' + ref.hex})).join('\n'),
   );
   writeFileSync(
     join(ephemRoot, '.registry', `${token}.json`),
@@ -1414,6 +1419,7 @@ test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests 
       dshHome,
       createdAtMs: Date.now() - 10_000,
       createdDigests: [],
+      borrowedDigests: [existing.hex],
     }),
   );
 
@@ -1430,6 +1436,8 @@ test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests 
 
   assert.equal(existsSync(workDir), false, 'orphaned workDir must be swept on boot');
   assert.equal(existsSync(orphanSessDir), false, 'orphaned transcript dir must be swept on boot');
+  assert.equal(existsSync(existing.objFile), true);
+  assert.equal(existsSync(ordinary.objFile), true);
   assert.equal(existsSync(orphanAtt.objFile), false, 'orphaned transcript attachment blob must be harvested & shredded on boot');
 });
 
@@ -1826,12 +1834,15 @@ test('AI deleting its own ephemeral sandbox root mid-turn (rm -rf, file collisio
 });
 
 
-function isolatedHost(t, call, { isLocalAndroid = false } = {}) {
+function isolatedHost(t, call, { isLocalAndroid = false, modernPrompt = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gb-ephem-gate-'));
   const dshHome = join(root, 'dsh');
   const scratch = join(root, 'grassbag-ephemeral');
   const calls = [];
   const gateway = {
+    ...(modernPrompt ? { typert: { local: { get: ep => ep === 'session/prompt' ? {
+      parameters: [{ codec: { jsonSchema: { type: 'object', properties: { requestId: {}, content: {} } } } }],
+    } : undefined } } } : {}),
     ready: true, peerReady: true,
     has: (ep) => ['session/create', 'session/list', 'session/prompt', 'session/delete', 'fileUploads/upload'].includes(ep),
     listEndpoints: () => ['session/create', 'session/list', 'session/prompt', 'session/delete'],
@@ -2091,4 +2102,108 @@ test('a failed Cordis reload does not indefinitely retain the handoff without a 
   assert.equal(existsSync(cwd), true);
   await waitForRemoval(cwd);
   assert.equal(existsSync(join(scratch, '.registry')), false);
+});
+
+
+test('rc.3 temporary attachment cleanup waits for image admission and preserves referenced blobs', async (t) => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  t.after(finish.resolve);
+  const sourceImage = Buffer.from('synthetic photo before normalization');
+  const shared = Buffer.from('other temp still owns this blob');
+  let ordinary, borrowed, normalized, fileCopy, sessionCwd;
+  let creates = 0;
+  const {request, core, dshHome} = isolatedHost(t, async (op, args, home) => {
+    if (op === 'session/create') {
+      if (++creates === 1) sessionCwd = args.cwd;
+      return {sessionId: creates === 1 ? 'image-temp' : 'other-temp', cwd: args.cwd};
+    }
+    if (op === 'fileUploads/upload') {
+      fileCopy = writeFakeAttachment(home, Buffer.from('synthetic stored file digest'), 'private.txt');
+      return {receiptId: 'fixture-file', file: {attachmentId: 'sha256:' + fileCopy.hex}};
+    }
+    if (op === 'session/prompt') {
+      assert.equal(args.content.find(p => p.type === 'image').data, sourceImage.toString('base64'));
+      started.resolve();
+      await finish.promise;
+      normalized = writeFakeAttachment(home, Buffer.from('synthetic normalized JPEG digest'));
+      const transcript = join(home, 'sessions', 'workspace', 'image-temp');
+      mkdirSync(transcript, { recursive: true });
+      writeFileSync(join(transcript, '0.jsonl'), [normalized, ordinary, borrowed].map(ref =>
+        JSON.stringify({type: 'user/message', attachmentId: 'sha256:' + ref.hex})).join('\n'));
+      return {accepted: true};
+    }
+    return {};
+  }, {modernPrompt: true});
+  const first = await request('POST', 'sessions', {ephemeral: true});
+  const second = await request('POST', 'sessions', {ephemeral: true});
+  assert.equal(first.statusCode, 201);
+  assert.equal(second.statusCode, 201);
+  const lease = first.json.session.ephemeralLease;
+  ordinary = writeFakeAttachment(dshHome, Buffer.from('identical image in ordinary chat'));
+  const ordinaryDir = join(dshHome, 'sessions', 'workspace', 'ordinary');
+  mkdirSync(ordinaryDir, {recursive:true});
+  writeFileSync(join(ordinaryDir, '0.jsonl'), JSON.stringify({attachmentId: 'sha256:' + ordinary.hex}));
+  core.ephemeralSessions.trackAttachmentBuffer('image-temp', shared);
+  borrowed = writeFakeAttachment(dshHome, shared);
+  core.ephemeralSessions.trackAttachmentBuffer('other-temp', shared);
+  const uploaded = await request('POST', 'uploads?sessionId=image-temp&ephemeral=true', {
+    data: Buffer.from('raw upload hash differs').toString('base64'),
+  });
+  assert.equal(uploaded.statusCode, 200);
+  const send = request('POST', 'sessions/image-temp/messages?ephemeral=true', {
+    attachments: [{type:'image', mimeType:'image/jpeg', data:sourceImage.toString('base64')}],
+    ephemeralLease: lease, text:'synthetic photo',
+  });
+  await Promise.race([started.promise, send.then(res => assert.fail('no admission: '+res.statusCode))]);
+  const close = request('DELETE', 'sessions/image-temp?ephemeral=true', {ephemeralLease:lease});
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(existsSync(sessionCwd), true);
+    assert.equal(core.ephemeralSessions.records.get('image-temp').pendingUploads.size, 1);
+  } finally { finish.resolve(); }
+  const [sent, closed] = await Promise.all([send, close]);
+  assert.equal(sent.statusCode, 200);
+  assert.equal(closed.json.deleted, true);
+  assert.equal(existsSync(sessionCwd), false);
+  assert.equal(existsSync(normalized.imgFile), false);
+  assert.equal(existsSync(fileCopy.objFile), false);
+  assert.equal(existsSync(ordinary.imgFile), true);
+  assert.equal(existsSync(ordinaryDir), true);
+  assert.equal(existsSync(borrowed.imgFile), true);
+  await request('DELETE', 'sessions/other-temp?ephemeral=true',
+    {ephemeralLease: second.json.session.ephemeralLease});
+  assert.equal(existsSync(borrowed.imgFile), false);
+  assert.equal(existsSync(ordinary.imgFile), true);
+});
+
+
+test('temporary staging validates the owner, never claims pre-existing objects or forwards the lease', async t => {
+  const bytes = Buffer.from('same existing document');
+  let existing;
+  const {request, dshHome, calls} = isolatedHost(t, async (ep, args) => {
+    if (ep === 'session/create') return {sessionId: 'file-temp', cwd: args.cwd};
+    if (ep === 'fileUploads/upload') {
+      assert.deepEqual(args, {agentId: 'file-temp', request: {name: 'notes.txt', data: bytes.toString('base64')}});
+      return {receiptId: 'ok', file: {attachmentId: 'sha256:' + existing.hex}};
+    }
+    return {};
+  });
+  existing = writeFakeAttachment(dshHome, bytes, 'notes.txt');
+  const caps = await request('GET', 'capabilities');
+  assert.ok(caps.json.domains.chat.features.includes('ephemeralAttachmentCleanup'));
+  const created = await request('POST', 'sessions', {ephemeral: true});
+  const lease = created.json.session.ephemeralLease;
+  const path = 'uploads?sessionId=file-temp&ephemeral=true';
+  const body = {request: {name:'notes.txt', data:bytes.toString('base64')}};
+  const rejected = await request('POST', path, {...body, ephemeralLease:'stale-only'});
+  assert.equal(rejected.statusCode, 409);
+  assert.equal(calls.includes('fileUploads/upload'), false);
+  const staged = await request('POST', path, {...body, ephemeralLease:lease});
+  assert.equal(staged.statusCode, 200);
+  const transcript = join(dshHome, 'sessions', 'workspace', 'file-temp');
+  mkdirSync(transcript, {recursive:true});
+  writeFileSync(join(transcript, '0.jsonl'), JSON.stringify({attachmentId:'sha256:' + existing.hex}));
+  await request('DELETE', 'sessions/file-temp?ephemeral=true', {ephemeralLease:lease});
+  assert.deepEqual(readFileSync(existing.objFile), bytes);
+  assert.equal(existsSync(transcript), false);
 });

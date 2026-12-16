@@ -1557,6 +1557,26 @@ class GbridgeClient {
     );
   }
 
+  Future<Map<String, dynamic>> uploadTemporaryFile(
+    String sessionId, {
+    required String lease,
+    required String name,
+    required String data,
+  }) {
+    if (_vanilla != null || sessionId.isEmpty || lease.isEmpty) {
+      throw GbridgeException.ephemeralUnsupported;
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/uploads',
+      query: {'ephemeral': 'true', 'sessionId': sessionId},
+      body: {
+        'ephemeralLease': lease,
+        'request': {'name': name, 'data': data},
+      },
+    );
+  }
+
   Future<Uint8List> uploadBinary(
     Uint8List bytes, {
     required String filename,

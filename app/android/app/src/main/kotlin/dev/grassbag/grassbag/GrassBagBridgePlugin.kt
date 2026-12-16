@@ -1090,13 +1090,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val reason = call.argument<String>("reason") ?: "completed"
                 val summary = call.argument<String>("summary") ?: ""
                 runBg(result) {
+                    val virtualOnly = SafetyGate.displayTurns.virtualOnly(sid, null)
                     val ended = SafetyGate.endTurn(sid)
                     val overlay = PhoneOverlayController.getInstance(activity.applicationContext)
                     val shouldFinalize = ended || overlay.isHudSessionActive()
                     val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
-                    val autoReturn = shouldFinalize && !isStopped && SafetyGate.isAutoReturnEnabled()
+                    val autoReturn = shouldFinalize && !virtualOnly && !isStopped && SafetyGate.isAutoReturnEnabled()
                     if (shouldFinalize && !SafetyGate.hasActiveTurn()) {
-                        overlay.showCompletionAndReturn(
+                        if (virtualOnly) overlay.hideHud() else overlay.showCompletionAndReturn(
                             summary = summary,
                             reason = reason,
                             autoReturn = autoReturn
@@ -1468,36 +1469,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val rawSessionIds = (call.argument<List<*>>("sessionIds") ?: emptyList<Any?>())
                     .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 runBg(result) {
+                    // Temporary attachments use in-memory previews and the session owner's
+                    // scratch store. Shared caches, exports, PDF handles and incoming
+                    // shares can belong to an ordinary chat or a newer owner.
                     runCatching {
-                        closeAllPdfDocs()
-                        if (rawSessionIds.isNotEmpty()) {
-                            SafetyGate.scrubSessionTraces(rawSessionIds)
-                        }
-                        synchronized(lifecycleLock) {
-                            pendingSharedPayloads.clear()
-                        }
-                        // Temporary mode cannot launch the file-backed camera.
-                        // Do not delete ordinary or historical camera photos while leaving it.
-                        val subDirs = listOf(
-                            "pdf_preview",
-                            "share",
-                            "image_picker",
-                            "file_picker",
-                            "attachments",
-                        )
-                        val roots = listOfNotNull(activity.cacheDir, activity.externalCacheDir)
-                        for (root in roots) {
-                            for (sub in subDirs) {
-                                File(root, sub).listFiles()?.forEach { f ->
-                                    runCatching { f.deleteRecursively() }
-                                }
-                            }
-                            root.listFiles()?.forEach { f ->
-                                if (f.isFile && f.name.startsWith("grassbag-export-")) {
-                                    runCatching { f.delete() }
-                                }
-                            }
-                        }
+                        if (rawSessionIds.isNotEmpty()) SafetyGate.scrubSessionTraces(rawSessionIds)
                     }
                     replySafe(result) { it.success(true) }
                 }

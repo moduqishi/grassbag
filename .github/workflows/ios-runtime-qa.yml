@@ -1,75 +1,84 @@
-# SPDX-FileCopyrightText: 2026 moduqishi
 # SPDX-License-Identifier: MIT
-name: iOS local DSH · manual QA only
+name: iOS NodeMobile device framework · public verification only
 
 on:
   workflow_dispatch:
     inputs:
-      device_link:
-        description: Also link an unsigned iPhoneOS slice in a separate clean job (no device test)
-        type: boolean
+      mode:
+        description: Preflight only by default; device-build requires separate approval
+        type: choice
         required: true
-        default: false
-      device_only:
-        description: Only link the unsigned iPhoneOS slice; do not start the simulator job
-        type: boolean
+        default: preflight
+        options: [preflight, device-build]
+      reviewed_revision:
+        description: Exact reviewed SHA at the tip of the dedicated QA branch
+        type: string
         required: true
-        default: false
+      xcode_build:
+        description: Xcode build number from preflight, required only for device-build
+        type: string
+        required: false
+      iphoneos_sdk:
+        description: iPhoneOS SDK from preflight, required only for device-build
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ios-local-dsh-manual-qa
+  group: ios-node24-device-rc3-proof-only
   cancel-in-progress: false
 
 jobs:
-  probe:
-    if: github.repository == 'moduqishi/grassbag' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+  device:
+    if: github.repository == 'moduqishi/grassbag' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/qa/ios-node24-device-rc3' && inputs.reviewed_revision == github.sha
     runs-on: macos-26
     timeout-minutes: 270
-    strategy:
-      max-parallel: 1
-      fail-fast: true
-      matrix:
-        sdk: ${{ fromJSON(inputs.device_only && '["iphoneos"]' || inputs.device_link && '["iphonesimulator","iphoneos"]' || '["iphonesimulator"]') }}
     env:
-      REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
-      SDK: ${{ matrix.sdk }}
+      QA_MODE: ${{ inputs.mode }}
+      QA_REVIEWED_REVISION: ${{ inputs.reviewed_revision }}
+      QA_XCODE_BUILD: ${{ inputs.xcode_build }}
+      QA_IPHONEOS_SDK: ${{ inputs.iphoneos_sdk }}
+      QA_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_NO_CACHE_DIR: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      GIT_OPTIONAL_LOCKS: '0'
     steps:
-      - name: Require a disposable, standard, hosted Apple Silicon runner
+      - name: Check runner and actual scratch free space before checkout
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'moduqishi/grassbag' && "$QA_REPOSITORY_VISIBILITY" == public ]]
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/ios-node24-device-rc3 ]]
+          [[ "$GITHUB_SHA" == "$QA_REVIEWED_REVISION" && "$QA_REVIEWED_REVISION" =~ ^[a-f0-9]{40}$ ]]
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == ARM64 && "$RUNNER_OS" == macOS ]]
-          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REPOSITORY_VISIBILITY" == public ]]
-          df -h "$RUNNER_TEMP"
+          [[ "$QA_MODE" == preflight || "$QA_MODE" == device-build ]]
+          /bin/df -Pk "$RUNNER_TEMP" | /usr/bin/awk 'NR==2 { free=$4; printf "Measured scratch free: %.2f GiB\n", free/1048576 } END { exit !(free >= 51*1048576) }'
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.github/workflows/ios-runtime-qa.yml
+            /tools/ios-device-framework-build/
+            /tools/ios-device-framework-audit/
             /tools/ios-runtime-qa/
-            /runtime/pins/dsh-0.3.0-rc.2.package-lock.json
-            /packages/dsh-gbridge/test/dsh-test-context.mjs
-            /scripts/dsh-compat/loopback-only.cjs
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: inputs.mode == 'device-build'
         with:
           python-version: '3.13.17'
           architecture: arm64
 
-      - name: Check pin, report, platform and low-disk rejection paths before compiling
-        run: python -B -m unittest discover -s tools/ios-runtime-qa -p 'test_*.py'
+      - name: Verify Xcode, iPhoneOS SDK and thin unsigned UIKit link
+        if: inputs.mode == 'preflight'
+        timeout-minutes: 5
+        run: /usr/bin/python3 -B tools/ios-device-framework-build/gha_device.py
 
-      - name: Install the pinned Python build dependency
-        run: |
-          python -m pip install --require-hashes --no-deps --only-binary=:all: -r tools/ios-runtime-qa/build-requirements.txt
-
-      - name: Build one unsigned slice and verify the offline QA contract
-        run: python -B -u tools/ios-runtime-qa/apple.py "$SDK"
+      - name: Build once and print only a checked device proof
+        if: inputs.mode == 'device-build'
+        run: python3 -B tools/ios-device-framework-build/gha_device.py

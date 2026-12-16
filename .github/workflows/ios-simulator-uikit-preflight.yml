@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+name: iOS Simulator UIKit boot preflight only
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-simulator-uikit-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'moduqishi/grassbag' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/ios-runtime-qa/uikit_preflight.py
+            /tools/ios-runtime-qa/test_uikit_preflight.py
+      - run: python3 -B -m unittest discover -s tools/ios-runtime-qa -p test_uikit_preflight.py -v
+      - run: python3 -B -u tools/ios-runtime-qa/uikit_preflight.py

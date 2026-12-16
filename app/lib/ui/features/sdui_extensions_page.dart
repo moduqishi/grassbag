@@ -11,6 +11,7 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../sdui/sdui_renderer.dart';
 import '../sdui/sdui_surface.dart';
+import 'host_capability_details.dart';
 
 class SduiExtensionsPage extends ConsumerStatefulWidget {
   const SduiExtensionsPage({super.key, this.initialViewId});
@@ -275,12 +276,34 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                 tier: state.glassTier,
                 scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
-                trailing: GrassBagGlassCircleButton(
-                  icon: CupertinoIcons.refresh,
-                  tooltip: '刷新数据',
-                  tier: state.glassTier,
-                  useOwnLayer: false,
-                  onTap: () => _loadCurrent(refreshSurfaces: true, silent: false),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // An App-owned navigation control, not part of the host's
+                    // SDUI tree. Older hosts do not identify panel provenance.
+                    if (viewId == 'host-diagnostics') ...[
+                      GrassBagGlassPillButton(
+                        tier: state.glassTier,
+                        useOwnLayer: false,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        onTap: () => unawaited(openHostCapabilityDetails(context, state.activeHostId)),
+                        child: Text(
+                          '能力详情',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+                          textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.2),
+                          maxLines: 1,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    GrassBagGlassCircleButton(
+                      icon: CupertinoIcons.refresh,
+                      tooltip: '刷新数据',
+                      tier: state.glassTier,
+                      useOwnLayer: false,
+                      onTap: () => _loadCurrent(refreshSurfaces: true, silent: false),
+                    ),
+                  ],
                 ),
               ),
             ),

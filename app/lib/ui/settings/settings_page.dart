@@ -18,6 +18,7 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
+import '../features/host_capability_details.dart';
 import '../features/sdui_extensions_page.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/official_web_page.dart';
@@ -2689,7 +2690,8 @@ class _ConnectionSummary extends StatelessWidget {
     final host = state.activeHost;
     final connected = state.isDshConnected;
     final caps = connected ? state.liveCapabilities : null;
-    final direct = host.directMode || caps?.bridgeMode == 'direct';
+    final report = HostCapabilityReport(state);
+    final direct = report.direct;
     final title = switch (state.connectionPhase) {
       ConnectionPhase.connected => connected ? '已连接' : '待核实',
       ConnectionPhase.disconnected => '未连接',
@@ -2702,7 +2704,7 @@ class _ConnectionSummary extends StatelessWidget {
     final status = switch (state.connectionPhase) {
       ConnectionPhase.connected when !connected => '主机状态尚未同步，暂时无法确认连接。',
       ConnectionPhase.connected when direct => '直连模式不支持桥接扩展面板。',
-      ConnectionPhase.connected when caps == null => '尚未收到主机能力清单。',
+      ConnectionPhase.connected when report.domains.isEmpty => '尚未收到主机能力清单。',
       ConnectionPhase.connected when caps?.domains['sdui']?.ok == false =>
         '主机报告扩展面板不可用。',
       ConnectionPhase.connected => '已收到主机能力清单。',
@@ -2754,6 +2756,19 @@ class _ConnectionSummary extends StatelessWidget {
                   Text('配置模块  ${state.effectiveDshNamespaces.length}',
                       style: TextStyle(fontSize: 13, color: t.text)),
               ],
+            ),
+          ],
+          if (connected) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: GrassBagSecondaryGlassButton(
+                label: report.navigationLabel,
+                icon: CupertinoIcons.info_circle,
+                tier: state.glassTier,
+                insideGlass: true,
+                onTap: () => unawaited(openHostCapabilityDetails(context, host.id)),
+              ),
             ),
           ],
         ],

@@ -8712,6 +8712,48 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) async =>
       (await checkMiniAppTools(clientOverride: clientOverride)).canInvoke;
 
+  /// Checks a single Studio handoff against its original connection/scope and
+  /// the current preset. The check itself never saves, switches roles or sends.
+  bool Function() beginMiniAppHandoffPreflight({String? presetId}) {
+    final scope = state.chatScope;
+    final lifetime = _temporaryLifetime;
+    final client = _liveClient;
+    final boot = state.liveCapabilities?.bootId;
+    bool stillCurrent() =>
+        mounted &&
+        state.chatScope == scope &&
+        lifetime == _temporaryLifetime &&
+        identical(_liveClient, client) &&
+        (boot == null || boot == state.liveCapabilities?.bootId);
+    return () {
+      if (!stillCurrent()) return false;
+      if (state.isTemporaryChat) {
+        showToast('临时聊天不保存项目或传递源码，请先返回普通对话', tone: ToastTone.warn);
+        return false;
+      }
+      // Confirmed by the official RC3 Chat profile and the live preset roster:
+      // its scoped registry excludes Mini-App tools even if the host bridge
+      // advertises them globally. Unknown or customized presets stay unchanged.
+      final caps = state.liveCapabilities;
+      bool isKnownRestrictedChat(String id) =>
+          caps != null && caps.bootId.isNotEmpty &&
+          state.connectionPhase == ConnectionPhase.connected &&
+          ManagedHost.sanitizeDshVersion(caps.dshVersion) == '0.3.0-rc.3' &&
+          id == 'chat' &&
+          state.presets.any((preset) =>
+              preset.id == id && preset.source == 'builtin' &&
+              preset.bundleName == '@deepseek-ai/dsh-web-app' &&
+              !preset.managedByGrassbag && preset.enabled && !preset.isBroken);
+      if (isKnownRestrictedChat(state.activePresetId) ||
+          isKnownRestrictedChat(presetId?.trim() ?? '')) {
+        showToast('内置聊天模式不提供小程序工具。请使用标准模式的普通对话后再发起协作。',
+            tone: ToastTone.info);
+        return false;
+      }
+      return true;
+    };
+  }
+
   /// Hands off a Mini-App build, debug, or tuning task directly to GrassBag's Main AI Chat
   /// instead of duplicating a separate AI chat surface inside Studio IDE.
   ///
@@ -8733,18 +8775,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final host = state.activeHostId;
     final session = state.activeSessionId;
     final lifetime = _temporaryLifetime;
-    bool stillHere() =>
-        mounted &&
-        host == state.activeHostId &&
-        session == state.activeSessionId &&
-        !state.isTemporaryChat &&
-        lifetime == _temporaryLifetime;
+    final stillHere = beginMiniAppHandoffPreflight(presetId: presetId);
+    if (!stillHere()) return false;
     if (!autoSend && getComposerDraftForActiveHost().trim().isNotEmpty) {
       showToast('主对话有未发送草稿，未覆盖原内容', tone: ToastTone.warn);
-      return false;
-    }
-    if (state.isTemporaryChat) {
-      showToast('临时聊天不保存项目或传递源码，请先返回普通对话', tone: ToastTone.warn);
       return false;
     }
     if (package != null) {

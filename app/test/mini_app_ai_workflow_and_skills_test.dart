@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
@@ -5,12 +6,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/features/mini_apps_page.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _PausedHandoffController extends GrassBagController {
+  final catalogStarted = Completer<void>();
+  final catalogResult = Completer<bool>();
+
+  @override
+  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) {
+    catalogStarted.complete();
+    return catalogResult.future;
+  }
+}
 
 void main() {
   setUp(() {
@@ -635,6 +648,97 @@ Navigation.present(
       expect(find.textContaining('获取周冲刺评分汇总'), findsOneWidget);
       expect(find.byType(CupertinoSwitch), findsNothing);
       expect(find.byType(GrassBagGlassSwitch), findsWidgets);
+    });
+
+    test('RC3 official Chat handoff rejects before changing the draft or registry', () async {
+      final ctrl = GrassBagController();
+      addTearDown(ctrl.dispose);
+      const chat = PresetOption(
+        id: 'chat', name: 'not used for matching', desc: '',
+        bundleName: '@deepseek-ai/dsh-web-app',
+      );
+      ctrl.state = ctrl.state.copyWith(
+        activeHostId: 'rc3-official-chat-fixture',
+        activePresetId: 'chat', presets: [chat],
+        activeSessionId: 'synthetic-chat',
+        connectionPhase: ConnectionPhase.connected,
+        liveCapabilities: Capabilities.fromJson({
+          'bootId': 'synthetic-host', 'dshVersion': '0.3.0-rc.3',
+        }),
+      );
+      final project = createBlankScriptingTemplate();
+      final oldSignal = ctrl.state.draftHydratedSignal;
+      final accepted = await ctrl.handOffMiniAppToMainChat(
+        prompt: '修改自有小程序', package: project, autoSend: false,
+      );
+      expect(accepted, isFalse);
+      expect(ctrl.state.activePresetId, 'chat');
+      expect(ctrl.state.activeSessionId, 'synthetic-chat');
+      expect(ctrl.state.draftHydratedSignal, oldSignal);
+      expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+      expect(GbMiniAppRegistry.instance.findById(project.id), isNull);
+    });
+
+    for (final boundary in ['role', 'session', 'boot']) {
+      test('RC3 handoff rechecks $boundary after awaiting catalog', () async {
+        final ctrl = _PausedHandoffController();
+        addTearDown(ctrl.dispose);
+        const standard = PresetOption(id: 'standard', name: 'Standard', desc: '');
+        const chat = PresetOption(
+          id: 'chat', name: 'not used for matching', desc: '',
+          bundleName: '@deepseek-ai/dsh-web-app',
+        );
+        Capabilities caps(String boot) => Capabilities.fromJson({
+          'bootId': boot, 'dshVersion': '0.3.0-rc.3',
+        });
+        ctrl.state = ctrl.state.copyWith(
+          activeHostId: 'rc3-handoff-$boundary',
+          activeSessionId: 'ordinary',
+          activePresetId: 'standard',
+          presets: [standard, chat],
+          connectionPhase: ConnectionPhase.connected,
+          liveCapabilities: caps('old-boot'),
+        );
+        final project = createBlankScriptingTemplate();
+        await GbMiniAppRegistry.instance.upsertCustomApp(project);
+        final result = ctrl.handOffMiniAppToMainChat(
+          prompt: '修改自有小程序', package: project, autoSend: false,
+        );
+        await ctrl.catalogStarted.future.timeout(const Duration(seconds: 2));
+        switch (boundary) {
+          case 'role':
+            ctrl.state = ctrl.state.copyWith(activePresetId: 'chat');
+          case 'session':
+            ctrl.state = ctrl.state.copyWith(activeSessionId: 'different');
+          case 'boot':
+            ctrl.state = ctrl.state.copyWith(liveCapabilities: caps('new-boot'));
+        }
+        final signal = ctrl.state.draftHydratedSignal;
+        ctrl.catalogResult.complete(true);
+        expect(await result, isFalse);
+        expect(ctrl.state.draftHydratedSignal, signal);
+        expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+      });
+    }
+
+    test('RC3 custom role named Chat still permits manual Studio handoff', () async {
+      final ctrl = GrassBagController();
+      addTearDown(ctrl.dispose);
+      ctrl.state = ctrl.state.copyWith(
+        activeHostId: 'rc3-custom-chat-fixture',
+        activePresetId: 'chat', presets: const [
+          PresetOption(id:'chat', name:'Chat', desc:'', source:'local'),
+        ],
+        connectionPhase: ConnectionPhase.connected,
+        liveCapabilities: Capabilities.fromJson({
+          'bootId': 'synthetic-host', 'dshVersion': '0.3.0-rc.3',
+        }),
+      );
+      final accepted = await ctrl.handOffMiniAppToMainChat(
+        prompt: '修改自有小程序', autoSend: false,
+      );
+      expect(accepted, isTrue);
+      expect(ctrl.getComposerDraftForActiveHost(), '修改自有小程序');
     });
 
     test('handOffMiniAppToMainChat persists package and prefills Main Chat composer with tool-first prompt', () async {

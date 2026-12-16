@@ -409,14 +409,17 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     }
     _project.revalidate();
     final invalid = _project.hasErrors;
+    final handoffPreflight = invalid ? null : appCtrl.beginMiniAppHandoffPreflight();
+    if (handoffPreflight != null && !handoffPreflight()) return;
     if (!invalid && (_project.hasUnsavedChanges || _baselineRevision == null)) {
       final approved = await showGrassBagConfirmDialog(context,
         title: '保存当前修改并准备需求？',
         message: '主对话会读取保存后的版本。需求先放入输入框，不会自动发送。',
         confirmLabel: '保存并继续', cancelLabel: '继续编辑');
-      if (!approved || !mounted || !await _saveProject(silent: true)) return;
+      if (!approved || !mounted || handoffPreflight?.call() != true) return;
+      if (!await _saveProject(silent: true)) return;
     }
-    if (!mounted) return;
+    if (!mounted || handoffPreflight?.call() == false) return;
 
     final diagLines = includeDiagnostics
         ? _project.diagnostics

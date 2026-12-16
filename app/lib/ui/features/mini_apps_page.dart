@@ -580,7 +580,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                       if (ctx.mounted && !accepted) {
                         setSheetState(() {
                           sending = false;
-                          problem = '没有切换对话，需求还在。请检查当前连接或复制需求。';
+                          problem = '未转交到主对话，需求仍保留。请按提示处理，或复制这份需求。';
                         });
                       }
                     }

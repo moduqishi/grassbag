@@ -8,6 +8,11 @@ import 'vanilla_adapter.dart';
 import 'vanilla_mux.dart';
 import 'vanilla_normalizer.dart';
 
+/// Confirmed against one bridge lifetime and one leased session only.
+typedef TemporaryModelChoice = ({
+  String bootId, String provider, String model, String effortId,
+});
+
 /// High-level typed client supporting BOTH:
 /// 1) GrassBag's enhanced `/gbridge/v1` HTTP + WebSocket API (`dsh-gbridge` installed)
 /// 2) Zero-plugin Direct Native Stock DSH (`POST /api/*` + `WS /api/remote.mux`) via
@@ -264,8 +269,12 @@ class GbridgeClient {
     String? model,
     String? reasoningEffort,
     bool ephemeral = false,
+    TemporaryModelChoice? temporaryModel,
   }) async {
     final v = _vanilla;
+    if (temporaryModel != null && (!ephemeral || v != null || temporaryModel.bootId.isEmpty)) {
+      throw GbridgeException.ephemeralUnsupported;
+    }
     if (v != null) {
       return v.createSession(
         workspaceId: workspaceId,
@@ -308,6 +317,20 @@ class GbridgeClient {
             session.id.startsWith('pending-session-') ||
             !RegExp(r'[/\\]ephem-[A-Za-z0-9_-]+$').hasMatch(session.cwd ?? ''))) {
       throw GbridgeException.ephemeralUnsupported;
+    }
+    if (temporaryModel != null) {
+      final lease = session.raw['ephemeralLease'];
+      if (lease is! String || !RegExp(r'^[A-Za-z0-9_-]{16,128}$').hasMatch(lease)) {
+        throw GbridgeException.ephemeralUnsupported;
+      }
+      try {
+        await selectTemporaryModel(session.id, lease: lease, choice: temporaryModel);
+      } catch (_) {
+        // The conversation has not been handed to the UI. Retire only this
+        // verified lease. The bridge's orphan recovery covers lost responses.
+        deleteSession(session.id, ephemeral: true, ephemeralLease: lease).ignore();
+        rethrow;
+      }
     }
     return session;
   }
@@ -1690,6 +1713,36 @@ class GbridgeClient {
       '$prefix/models',
       query: {if (sessionId != null) 'sessionId': sessionId},
     );
+  }
+
+  Future<void> selectTemporaryModel(
+    String sessionId, {
+    required String lease,
+    required TemporaryModelChoice choice,
+  }) async {
+    if (_vanilla != null || sessionId.isEmpty || lease.isEmpty || choice.bootId.isEmpty) {
+      throw GbridgeException.ephemeralUnsupported;
+    }
+    final result = await _transport.requestJson(
+      'PUT',
+      '$prefix/sessions/${Uri.encodeComponent(sessionId)}/temporary-model',
+      body: {
+        'ephemeralLease': lease,
+        'bootId': choice.bootId,
+        'provider': choice.provider,
+        'model': choice.model,
+        if (choice.effortId.isNotEmpty) 'reasoningEffort': choice.effortId,
+      },
+    );
+    final receipt = result['result'];
+    final selected = receipt is Map ? receipt['selected'] : null;
+    if (result['sessionId'] != sessionId || result['ephemeral'] != true ||
+        selected is! Map || selected['provider'] != choice.provider ||
+        selected['model'] != choice.model ||
+        (selected['reasoningEffort'] ?? '') != choice.effortId) {
+      throw const GbridgeException(status: 409, code: 'gbridge/model_unconfirmed',
+          message: '主机未确认临时会话所选模型或思考深度');
+    }
   }
 
   Future<Map<String, dynamic>> selectModel(String sessionId, Map<String, dynamic> body) {

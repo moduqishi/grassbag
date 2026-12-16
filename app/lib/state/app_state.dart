@@ -1207,6 +1207,7 @@ class GrassBagAppState {
     this.chatPermissionRequest,
     this.chatPlanRequest,
     this.deferredChatControls,
+    this.temporarySessionModel,
     this.permissionTiers = kPermissionTiers,
     this.planMode = false,
     this.teamMode = false,
@@ -1423,6 +1424,9 @@ class GrassBagAppState {
   final ChatPermissionRequest? chatPermissionRequest;
   final ChatPlanRequest? chatPlanRequest;
   final DeferredChatControls? deferredChatControls;
+  // In-memory composer choice only. Never include in an ordinary host snapshot,
+  // recent models or the host-wide activeModel fields.
+  final DeferredChatModel? temporarySessionModel;
   final List<PermissionTier> permissionTiers;
   final bool planMode;
   final bool teamMode;
@@ -1534,15 +1538,17 @@ class GrassBagAppState {
       deferredChatControls?.scope == chatScope ? deferredChatControls : null;
 
   bool get selectedPlanMode => nextChatControls?.plan ?? pendingChatPlan?.enabled ?? planMode;
-  String get selectedModelProvider => nextChatControls?.model?.provider ?? activeModelProvider;
-  String get selectedModelId => nextChatControls?.model?.id ?? activeModelId;
-  String get selectedModelName => nextChatControls?.model?.name ?? modelName;
-  String get selectedModelShort => nextChatControls?.model?.short ?? modelShort;
-  String get selectedModelEffort => nextChatControls?.model?.effort ?? modelEffort;
-  String get selectedModelEffortId => nextChatControls?.model?.effortId ?? modelEffortId;
+  DeferredChatModel? get _composerModel => nextChatControls?.model ??
+      (isTemporaryChat ? temporarySessionModel : null);
+  String get selectedModelProvider => _composerModel?.provider ?? activeModelProvider;
+  String get selectedModelId => _composerModel?.id ?? activeModelId;
+  String get selectedModelName => _composerModel?.name ?? modelName;
+  String get selectedModelShort => _composerModel?.short ?? modelShort;
+  String get selectedModelEffort => _composerModel?.effort ?? modelEffort;
+  String get selectedModelEffortId => _composerModel?.effortId ?? modelEffortId;
 
   ModelCatalogEntry? get selectedModelEntry {
-    final next = nextChatControls?.model;
+    final next = _composerModel;
     if (next == null) return effectiveActiveModelEntry;
     return modelGroups
         .where((group) => group.id == next.provider)
@@ -2270,6 +2276,7 @@ class GrassBagAppState {
     ChatPlanRequest? chatPlanRequest,
     bool clearChatPlanRequest = false,
     DeferredChatControls? deferredChatControls,
+    DeferredChatModel? temporarySessionModel,
     bool clearDeferredChatControls = false,
     List<PermissionTier>? permissionTiers,
     bool? planMode,
@@ -2527,6 +2534,9 @@ class GrassBagAppState {
       deferredChatControls: clearDeferredChatControls || queueScopeChanged
           ? deferredChatControls
           : deferredChatControls ?? this.deferredChatControls,
+      temporarySessionModel: queueScopeChanged
+          ? temporarySessionModel
+          : temporarySessionModel ?? this.temporarySessionModel,
       permissionTiers: permissionTiers ?? this.permissionTiers,
       planMode: planMode ?? this.planMode,
       teamMode: teamMode ?? this.teamMode,
@@ -2885,91 +2895,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _presetSelectionGen = 0;
   int _permissionSelectionGen = 0;
   int _inFlightModelSelections = 0;
-  ({ChatSessionScope scope, DeferredChatModel model, int selection, bool confirmed})? _openingTemporaryModel;
 
-  Future<bool> _confirmOpeningTemporaryModel(
-    GbridgeClient client, ChatSessionScope scope, DeferredChatModel desired, int selection,
-  ) async {
-    bool current() => _isStillLive(client) && state.chatScope == scope &&
-        _openingTemporaryModel?.selection == selection;
-    if (!current()) return false;
-    final response = await client.getSettingsSchema(forceFresh: true);
-    if (!current() || response['fresh'] != true) return false;
-    final description = response['description'];
-    if (description is! Map<String, dynamic>) return false;
-    final model = parseDshSettingsNamespaces(description)
-        .where((ns) => ns.ns == 'agent-default-model').firstOrNull?.value;
-    return model?['provider'] == desired.provider && model?['model'] == desired.id &&
-        (model?['reasoningEffort']?.toString() ?? '') == desired.effortId;
+  bool get _supportsTemporaryModel {
+    final capabilities = state.liveCapabilities;
+    return capabilities != null && capabilities.bootId.isNotEmpty &&
+        capabilities.hasDomain('chat') && capabilities.hasFeature('chat', 'ephemeral') &&
+        capabilities.hasFeature('chat', 'ephemeralSessionModel');
   }
 
-  Future<bool> _pickOpeningTemporaryModel(
-    GbridgeClient client, DeferredChatModel desired, {
-    required bool silent,
-  }) async {
-    final scope = state.chatScope;
-    final chat = state.liveCapabilities?.domains['chat'];
-    final settings = state.liveCapabilities?.domains['settings'];
-    if (!scope.temporary || scope.session != null || !_isStillLive(client) ||
-        client.isVanillaDirect || chat?.ok != true || !chat!.hasFeature('ephemeral') ||
-        _chatControlsUnsafeToApply || desired.provider.isEmpty) {
-      if (!silent) showToast('这条临时对话不能安全切换模型，未更改。', tone: ToastTone.info);
-      return false;
+  TemporaryModelChoice _temporaryChoice(DeferredChatModel model) {
+    if (!_supportsTemporaryModel || !state.isTemporaryChat || model.provider.isEmpty) {
+      throw GbridgeException.ephemeralUnsupported;
     }
-    if (settings?.ok != true || !settings!.hasFeature('freshDefaultModelSettings')) {
-      if (!silent) showToast('当前连接桥不支持确认模型切换。请更新连接桥后重试。', tone: ToastTone.info);
-      return false;
-    }
-    final selection = ++_modelSelectionGen;
-    _openingTemporaryModel = (scope: scope, model: desired, selection: selection, confirmed: false);
-    // Paint the new choice immediately; do not submit a private message before actual host read-back.
-    _stageChatControls(model: desired);
-    bool current() => _isStillLive(client) && state.chatScope == scope &&
-        _openingTemporaryModel?.selection == selection;
-    void settle({bool accepted = false}) {
-      final next = state.nextChatControls;
-      state = state.copyWith(
-        activeModelProvider: accepted ? desired.provider : null,
-        activeModelId: accepted ? desired.id : null,
-        modelName: accepted ? desired.name : null,
-        modelShort: accepted ? desired.short : null,
-        modelEffort: accepted ? desired.effort : null,
-        modelEffortId: accepted ? desired.effortId : null,
-        clearDeferredChatControls: next?.permission == null && next?.plan == null,
-        deferredChatControls: next?.permission != null || next?.plan != null
-            ? (scope: scope, model: null, permission: next?.permission, plan: next?.plan)
-            : null,
-      );
-    }
-    try {
-      final saved = await mutateDshNamespace(
-        'agent-default-model',
-        [
-          {'op': 'set', 'path': ['provider'], 'value': desired.provider},
-          {'op': 'set', 'path': ['model'], 'value': desired.id},
-          if (desired.effortId.isNotEmpty)
-            {'op': 'set', 'path': ['reasoningEffort'], 'value': desired.effortId}
-          else
-            {'op': 'unset', 'path': ['reasoningEffort']},
-        ],
-        silent: true, skipHydrate: true, suppressErrorToast: true,
-        clientOverride: client, shouldProceed: current,
-      );
-      if (!current()) return false;
-      if (saved != null || !await _confirmOpeningTemporaryModel(client, scope, desired, selection)) {
-        throw FormatException(saved ?? 'DSH 未读回所选默认模型');
-      }
-      if (!current()) return false;
-      _openingTemporaryModel = (scope: scope, model: desired, selection: selection, confirmed: true);
-      settle(accepted: true);
-      if (!silent) showToast('已切换。新临时聊天和新普通聊天将使用这个默认模型。');
-      return true;
-    } catch (error) {
-      if (!current()) return false;
-      settle();
-      if (!silent) showError('未确认默认模型，请重新选择；私密草稿未发送', error: error);
-      return false;
-    }
+    return (
+      bootId: state.liveCapabilities!.bootId,
+      provider: model.provider, model: model.id, effortId: model.effortId,
+    );
   }
 
   String? _lastAutoSyncedDefaultKey;
@@ -3242,6 +3183,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     state = state.copyWith(
       clearActiveSession: state.activeSessionId == deadSessionId,
+      temporarySessionModel: state.nextChatControls?.model ?? state.temporarySessionModel,
       pendingAttachments: recovery?.attachments,
       offlineUnsentNotice: recovery?.interrupted == true ? _temporaryInterruptedNotice : null,
       draftHydratedSignal: recovery == null ? null : state.draftHydratedSignal + 1,
@@ -9678,7 +9620,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _invalidateChatSelections() {
-    _openingTemporaryModel = null;
     if (state.chatPermissionRequest != null || state.chatPlanRequest != null) {
       state = state.copyWith(clearChatPermissionRequest: true, clearChatPlanRequest: true);
     }
@@ -14040,7 +13981,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     final hostGen = _hostConnectGen;
     final bootId = state.liveCapabilities?.bootId;
+    final lease = scope.temporary ? _ephemeralLeases[sid] : null;
     bool sameAttempt() => mounted && client != null &&
+        (!scope.temporary || (_ephemeralLeases[sid] == lease &&
+            identical(_ephemeralClientBySessionId[sid], client))) &&
         _isStillLive(client, gen: hostGen) && state.chatScope == scope &&
         state.liveCapabilities?.bootId == bootId && state.nextChatControls == requested;
     bool current() => sameAttempt() && !_chatControlsUnsafeToApply;
@@ -14055,13 +13999,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           await client.confirmIdleChatInput(sid, ephemeral: scope.temporary)
               .timeout(const Duration(seconds: 3)) && current();
       if (!await idle()) {
-        if (sameAttempt()) showToast('DSH 正在处理上一条或排队消息。新设置和草稿已保留。', tone: ToastTone.info);
+        if (sameAttempt()) showToast('主机正在处理上一条或排队消息。新设置和草稿已保留。', tone: ToastTone.info);
         return false;
       }
       final model = requested.model;
-      if (model != null && (state.activeModelProvider != model.provider ||
+      if (model != null && scope.temporary) {
+        if (lease == null || lease.isEmpty) throw GbridgeException.ephemeralUnsupported;
+        // Reconfirm even a selection matching the host default: a prior
+        // session-only choice or a lost receipt may have changed the writer.
+        await client.selectTemporaryModel(sid, lease: lease, choice: _temporaryChoice(model));
+        if (!current()) return false;
+        state = state.copyWith(temporarySessionModel: model);
+      } else if (model != null && (state.activeModelProvider != model.provider ||
           state.activeModelId != model.id || state.modelEffortId != model.effortId)) {
-        if (scope.temporary || isEphemeralSessionId(sid) || model.provider.isEmpty) {
+        if (isEphemeralSessionId(sid) || model.provider.isEmpty) {
           throw const FormatException('这个会话不能安全应用所选模型');
         }
         final selected = await client.selectModel(sid, {
@@ -14109,7 +14060,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(clearDeferredChatControls: true);
       return true;
     } catch (error) {
-      if (sameAttempt()) showError('DSH 未确认下一条的设置，草稿未发送', error: error);
+      if (sameAttempt()) showError('主机未确认下一条的设置，草稿未发送', error: error);
       return false;
     } finally {
       _applyingDeferredChatControls = false;
@@ -14869,19 +14820,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      if (nextProvider == state.activeModelProvider && nextModelId == state.activeModelId &&
-          nextEffortId == state.modelEffortId &&
-          (_openingTemporaryModel?.scope != state.chatScope || _openingTemporaryModel?.confirmed == true)) {
-        return true;
+      final sid = state.activeSessionId;
+      if (!state.isTemporaryChat || !_supportsTemporaryModel || nextProvider.isEmpty ||
+          (sid != null && (_ephemeralLeases[sid]?.isNotEmpty != true ||
+              !identical(_ephemeralClientBySessionId[sid], client)))) {
+        if (!silent) showToast('当前连接不支持单独切换临时会话模型，未更改默认设置。', tone: ToastTone.info);
+        return false;
       }
-      if (state.isTemporaryChat && state.activeSessionId == null) {
-        return _pickOpeningTemporaryModel(client, (
-          provider: nextProvider, id: nextModelId, name: resolvedName,
-          short: resolvedShort, effort: nextEffortLabel, effortId: nextEffortId,
-        ), silent: silent);
+      final choice = (
+        provider: nextProvider, id: nextModelId, name: resolvedName,
+        short: resolvedShort, effort: nextEffortLabel, effortId: nextEffortId,
+      );
+      if (sid == null) {
+        // Opening selection stays local until a leased session exists.
+        state = state.copyWith(temporarySessionModel: choice);
+      } else {
+        _stageChatControls(model: choice);
       }
-      if (!silent) showToast('首条消息发出后暂不能在同一临时对话切模型。当前对话与原模型保持不变。', tone: ToastTone.info);
-      return false;
+      return true;
     }
     if (state.activeSessionId != null &&
         (_chatControlsUnsafeToApply || state.nextChatControls != null)) {
@@ -20151,29 +20107,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final temporary = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
     final tempGeneration = temporary ? state.sessionRenderGen : null;
-    final openingModel = temporary && state.activeSessionId == null &&
-        _openingTemporaryModel?.scope == state.chatScope ? _openingTemporaryModel : null;
+    final openingModel = temporary && state.activeSessionId == null ? state.temporarySessionModel : null;
     const localTemporaryControls = {
       '/temp', '/temp off', '/exit', '/new', '/temp on', '/incognito',
       '/ephemeral', '/fork', '/export', '/status',
     };
-    if (openingModel != null && !localTemporaryControls.contains(trimmed)) {
-      final client = _liveClient;
-      var confirmed = false;
-      if (openingModel.confirmed && client != null) {
-        try {
-          confirmed = await _confirmOpeningTemporaryModel(
-            client, openingModel.scope, openingModel.model, openingModel.selection,
-          );
-        } catch (_) {}
-      }
-      if (!mounted || !confirmed || state.chatScope != openingModel.scope ||
-          _openingTemporaryModel?.selection != openingModel.selection) {
-        if (mounted && state.chatScope == openingModel.scope) {
-          showToast('DSH 尚未确认这次选择。请核对模型后再发送，草稿已保留。', tone: ToastTone.warn);
-        }
-        return false;
-      }
+    if (openingModel != null && !localTemporaryControls.contains(trimmed) &&
+        (!_supportsTemporaryModel || _liveClient == null)) {
+      _noticeTemporarySendFailure('主机不能确认临时会话模型，已保留草稿。');
+      return false;
     }
     if (temporary && !localTemporaryControls.contains(trimmed)) {
       final chat = state.liveCapabilities?.domains['chat'];
@@ -20373,9 +20315,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               model: isTempSlashCreate || effModelId.isEmpty ? null : effModelId,
               reasoningEffort: isTempSlashCreate || effEffortId.isEmpty ? null : effEffortId,
               ephemeral: isTempSlashCreate,
+              temporaryModel: openingModel == null ? null : _temporaryChoice(openingModel),
             );
             sid = created.id;
-            if (!sameSlashScope() || (isTempSlashCreate && state.activeSessionId != null)) {
+            if (!sameSlashScope() || (isTempSlashCreate &&
+                (state.activeSessionId != null || state.temporarySessionModel != openingModel))) {
               if (isTempSlashCreate) {
                 _destroyEphemeralSessionOnServer(sid, clientOverride: slashClient);
               }
@@ -20386,6 +20330,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               _trackTemporaryOwner(created, slashClient);
               state = state.copyWith(
                 activeSessionId: sid,
+                temporarySessionModel: openingModel,
                 temporaryChatCwd: created.cwd,
               );
             } else {
@@ -20780,6 +20725,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(
         sessions: optimisticSessions,
         activeSessionId: sessionId,
+        temporarySessionModel: openingModel,
         turns: nextTurns,
         queuedMessages: mode == 'interrupt'
             ? const []
@@ -20843,6 +20789,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               model: isEphemeralSend || effModelId.isEmpty ? null : effModelId,
               reasoningEffort: isEphemeralSend || effEffortId.isEmpty ? null : effEffortId,
               ephemeral: isEphemeralSend,
+              temporaryModel: openingModel == null ? null : _temporaryChoice(openingModel),
             );
             if (!_isStillLive(sendClient, gen: sendGen)) {
               _pendingSessionCreateCompleters.remove(prevTempId);
@@ -21009,6 +20956,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 model: pendingControls.model, permission: pendingControls.permission, plan: pendingControls.plan,
               ),
               activeSessionId: stillOnTemp ? sessionId : state.activeSessionId,
+              temporarySessionModel: stillOnTemp ? openingModel : null,
               sessions: updatedSessions,
               temporaryChatCwd: isEphemeralSend ? (created.cwd ?? state.temporaryChatCwd) : state.temporaryChatCwd,
               sessionBranches: tempBranch != null
@@ -21085,6 +21033,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             state = state.copyWith(
               sessions: cleanedSessions,
               clearActiveSession: stillOnTempErr,
+              temporarySessionModel: stillOnTempErr ? openingModel : null,
               turns: stillOnTempErr ? prevTurnsSnapshot : state.turns,
               isStreaming: stillOnTempErr ? false : state.isStreaming,
               sendStage: stillOnTempErr ? SendStage.idle : state.sendStage,
@@ -21099,7 +21048,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       ? GbridgeException.ephemeralUnsupported.message
                       : e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
                           ? 'DSH 未确认计划模式，消息未发送'
-                          : '临时会话创建失败，未发送。请重新发送',
+                          : openingModel != null
+                              ? '主机未确认临时会话模型，草稿未发送。请重新选择或重试。'
+                              : '临时会话创建失败，未发送。请重新发送',
                 );
               }
             } else if (!requireHostAcceptance) {

@@ -528,6 +528,37 @@ async function drainPendingUserQueue(ctx, gateway, sessionId, peer) {
   return { removedCount, queue: remaining };
 }
 
+// Never fall back to session/selectModel here: that RPC also saves the
+// host's default asynchronously. Only advertise the in-process owner path.
+export function supportsTemporaryModel(ctx, gateway) {
+  try {
+    const llm = ctx?.get?.('llm');
+    return Boolean(gateway.has('session/state') &&
+      typeof ctx.get('agents')?.get === 'function' &&
+      (typeof llm?.isModelInCatalog === 'function' ||
+        (typeof llm?.listProviders === 'function' && typeof llm?.listModels === 'function')) &&
+      typeof llm?.resolveCallConfig === 'function');
+  } catch {
+    return false;
+  }
+}
+
+async function temporaryModelAvailable(llm, { provider, model }) {
+  // Use the runtime's own authoritative check when present. A rejection,
+  // false result or exception must never fall through to an alternate route.
+  if (typeof llm.isModelInCatalog === 'function') {
+    return await llm.isModelInCatalog(provider, model) === true;
+  }
+  // Earlier official session controllers check the provider roster before
+  // listing that provider's models. resolveCallConfig alone accepts unlisted IDs.
+  const providers = llm.listProviders();
+  if (!Array.isArray(providers) || providers.filter(p => p?.id === provider).length !== 1) return false;
+  const models = await llm.listModels(provider);
+  if (!Array.isArray(models)) return false;
+  const entries = models.filter(m => m?.id === model);
+  return entries.length === 1 && entries[0].provider === provider;
+}
+
 export function registerChatAndInteractionsDomain(router, {
   ctx,
   gateway,
@@ -974,6 +1005,74 @@ export function registerChatAndInteractionsDomain(router, {
     }
     if (ops.length > 0) await Promise.all(ops);
     sendJson(res, 200, { v: 1, sessionId: params.id, results });
+  }, { domain: 'chat' });
+
+  router.put('/sessions/:id/temporary-model', async (req, res, { params, peer, mode }) => {
+    const sid = params.id;
+    const body = await readJsonBody(req);
+    const operator = peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer() : null);
+    const record = ephemeralSessions?.records?.get(sid);
+    const assertAccess = () => {
+      if (operator?.principal?.kind !== 'owner' || operator.signal?.aborted) {
+        throw new GbridgeError(403, 'gbridge/owner_required', '仅主机所有者可切换临时会话模型');
+      }
+      if (!record?.lease || body?.ephemeralLease !== record.lease ||
+          ephemeralSessions.records.get(sid) !== record || ephemeralSessions.inFlightPurges.has(sid)) {
+        throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时会话已变更，未切换模型');
+      }
+      assertActiveEphemeralWorkDir(sid, true);
+    };
+    assertAccess();
+    if (!bootId || bootId !== body.bootId || !supportsTemporaryModel(ctx, gateway)) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_model_selection_unsupported', '请刷新连接后再试');
+    }
+    const selection = { provider: body.provider, model: body.model,
+      ...(body.reasoningEffort != null ? { reasoningEffort: body.reasoningEffort } : {}) };
+    if (Object.values(selection).some(v => typeof v !== 'string' || !v.trim() || v !== v.trim())) {
+      throw new GbridgeError(400, 'gbridge/invalid_model', '模型或思考深度不正确');
+    }
+    const agent = ctx.get('agents').get(sid);
+    const seq = agent?.session?.seq;
+    const llm = ctx.get('llm');
+    const empty = list => Array.isArray(list) && !list.length;
+    // Cordis returns a fresh service proxy on every get('llm'); compare the
+    // live writer itself, not proxy identity. Re-read after each await.
+    const assertIdle = () => {
+      assertAccess();
+      if (ctx.get('agents').get(sid) !== agent ||
+          agent?.session?.id !== sid || agent.session.header?.cwd !== record.workDir ||
+          agent.session.header.origin === 'subagent' || !Number.isSafeInteger(seq) ||
+          agent.session.seq !== seq || agent.status !== 'idle' ||
+          typeof agent.model?.select !== 'function' || typeof agent.model?.current !== 'function' ||
+          record.pendingUploads?.size || record.isTurnActive ||
+          !empty(agent.inbox?.nextStep) || !empty(agent.inbox?.nextTurn)) {
+        throw new GbridgeError(409, 'gbridge/input_state_unavailable', '临时会话不再空闲，草稿未发送');
+      }
+    };
+    assertIdle();
+    // Same catalog + adapter checks as DSH's session command. The lease,
+    // live writer, revision and both inboxes are checked again after awaits.
+    try {
+      if (!await temporaryModelAvailable(llm, selection)) throw new Error();
+      await llm.resolveCallConfig(selection);
+    } catch {
+      throw new GbridgeError(409, 'gbridge/model_unavailable', '主机未确认模型或思考深度');
+    }
+    assertIdle();
+    const state = await gateway.call('session/state', { sessionId: sid }, { peer: operator });
+    assertIdle();
+    if (state?.active !== true || state.running !== false || state.cursor !== seq - 1 ||
+        !empty(state.queue) || !empty(state.pendingInput)) {
+      throw new GbridgeError(409, 'gbridge/input_state_unavailable', '主机未确认临时会话已空闲');
+    }
+    // No await between the final identity check and this session-only write.
+    agent.model.select(selection);
+    const selected = agent.model.current();
+    if (selected?.provider !== selection.provider || selected.model !== selection.model ||
+        selected.reasoningEffort !== selection.reasoningEffort) {
+      throw new GbridgeError(409, 'gbridge/model_unconfirmed', '未读回当前临时会话的模型');
+    }
+    sendJson(res, 200, { v: 1, sessionId: sid, ephemeral: true, result: { selected: selection } });
   }, { domain: 'chat' });
 
   // A new composer selection must not reconfigure an already accepted
@@ -1520,6 +1619,9 @@ export function registerChatAndInteractionsDomain(router, {
     const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
     const rawLine = String(body.line ?? body.command ?? '').trim();
     const normalizedLine = rawLine && !rawLine.startsWith('/') ? `/${rawLine}` : rawLine;
+    if (ephemeralSessions?.isEphemeralSession(params.id) && /^\/model(?:\s|$)/i.test(normalizedLine)) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_model_command', '请通过临时会话的模型选择器切换，避免改变默认配置');
+    }
     const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
     const rawAtts = Array.isArray(body.submittedAttachments)
       ? body.submittedAttachments

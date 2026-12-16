@@ -51,7 +51,9 @@ class _MockEphemeralHost {
   bool noInputState = false;
   bool failModelReceipt = false;
   Map<String, dynamic>? explicitGlobalModel;
-  String? firstEphemeralRequestModel;
+  final temporaryModels = <String, String>{};
+  final receivedModels = <String?>[];
+  bool advertiseSessionModel = false;
   bool ignoreGlobalModelWrite = false;
   bool advertiseFreshDefaultModel = true;
   Completer<void>? holdGlobalModelWrite;
@@ -207,7 +209,7 @@ class _MockEphemeralHost {
           'domains': {
             'chat': {
               'ok': true,
-              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseNext) 'queue-next-v1'],
+              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseSessionModel) 'ephemeralSessionModel', if (advertiseNext) 'queue-next-v1'],
             },
             'files': {
               'ok': true,
@@ -327,6 +329,27 @@ class _MockEphemeralHost {
         }
         return;
       }
+      if (req.method == 'PUT' && path.endsWith('/temporary-model')) {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        final sid = req.uri.pathSegments[3];
+        expect(sid, startsWith('ephem-live-'));
+        expect(req.uri.queryParameters, isEmpty);
+        expect(body['ephemeralLease'], 'test-grant-on-reload');
+        expect(body['bootId'], 'boot-ephem-test');
+        expect(advertiseSessionModel, isTrue);
+        turnControlTrace.add('temp:${body['model']}:${body['reasoningEffort']}');
+        temporaryModels[sid] = body['model'] as String;
+        await resJson({
+          'v': 1, 'sessionId': sid, 'ephemeral': true, 'result': {
+            'selected': {
+              'provider': body['provider'],
+              'model': failModelReceipt ? 'different' : body['model'],
+              if (body['reasoningEffort'] != null) 'reasoningEffort': body['reasoningEffort'],
+            },
+          },
+        });
+        return;
+      }
       if (req.method == 'PUT' && path.endsWith('/model')) {
         final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         turnControlTrace.add('model:${body['model']}:${body['reasoningEffort']}');
@@ -372,7 +395,7 @@ class _MockEphemeralHost {
               'replayCapacity': 200,
             },
             'domains': {
-              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseNext) 'queue-next-v1']},
+              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseAttachmentCleanup) 'ephemeralAttachmentCleanup', if (advertiseSessionModel) 'ephemeralSessionModel', if (advertiseNext) 'queue-next-v1']},
               'files': {'ok': true, 'features': ['workspaces', 'upload']},
               if (explicitGlobalModel != null && advertiseFreshDefaultModel)
                 'settings': {'ok': true, 'features': ['freshDefaultModelSettings']},
@@ -523,7 +546,7 @@ class _MockEphemeralHost {
         final sid = sessIdx >= 0 && sessIdx + 1 < segs.length ? segs[sessIdx + 1] : '';
         if (sid.startsWith('ephem-live-')) {
           expect(req.uri.queryParameters['ephemeral'], 'true');
-          firstEphemeralRequestModel ??= explicitGlobalModel?['model']?.toString();
+          receivedModels.add(temporaryModels[sid] ?? explicitGlobalModel?['model']?.toString());
         }
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
@@ -2409,6 +2432,7 @@ void main() {
           expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(sample)));
         }
       }
+      await finishQueueHydration(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -2564,6 +2588,9 @@ void main() {
           // Only a NEW, deliberate message goes to DSH. It owns the
           // original A/B entries, including their IDs and attachments.
           final beforeNextReply = host.messageReplies;
+          // Composer protects taps for 320 ms of wall-clock time after
+          // Stop. Pumping the fake frame clock does not advance that guard.
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
           await send(next);
           // Fixed fake frames don't bound delivery to the loopback host.
           // Require its reply and the editor's completed send, then retain all
@@ -5775,85 +5802,128 @@ export default function App() {
     expect(host.createPayloads, isEmpty);
   });
 
-  test('temporary opening model writes only ordinary defaults and requires confirmed next request', () async {
+  test('temporary session model: first and later turns use the same lease without changing ordinary defaults', () async {
     final host = _MockEphemeralHost()
       ..ordinaryHistory = 'existing ordinary conversation'
-      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'deepseek-chat'}
+      ..advertiseSessionModel = true
       ..retainOnReload = true;
     final ctrl = await connectOrdinary(host);
     ctrl.startTemporaryChat(announce: false);
-    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isTrue);
-    expect(ctrl.state.selectedModelId, 'new-model');
+    seedNextTurnCatalog(ctrl);
+    final previous = ctrl.state.activeModelId;
+    expect(await ctrl.setModel('Next', 'Next', provider: 'deepseek', modelId: 'fixture-next', effortId: 'low'), isTrue);
+    expect(ctrl.state.selectedModelId, 'fixture-next');
+    expect(ctrl.state.activeModelId, previous);
     expect(host.createPayloads, isEmpty);
-    expect(host.sentMessageSessionIds, isEmpty);
-    expect(host.settingsWrites.single.keys.toSet(), {'ns', 'ops'});
-    expect(host.settingsWrites.single['ns'], 'agent-default-model');
-    expect(host.explicitGlobalModel?['model'], 'new-model');
-    expect(await ctrl.sendPrompt('temporary fixture'), isTrue);
-    expect(host.firstEphemeralRequestModel, 'new-model');
-    expect(host.createPayloads.single['provider'], isNull);
+    expect(host.turnControlTrace, isEmpty);
+    expect(host.settingsWrites, isEmpty);
+    expect(await ctrl.sendPrompt('first'), isTrue);
+    final sid = ctrl.state.activeSessionId;
     expect(host.createPayloads.single['model'], isNull);
-    expect(await ctrl.setModel('Old', 'Old', provider: 'deepseek', modelId: 'old-model'), isFalse);
-    expect(host.settingsWrites, hasLength(1));
-    expect(host.turnControlTrace.where((s) => s.startsWith('model:')), isEmpty);
+    expect(host.createPayloads.single['provider'], isNull);
+    expect(host.receivedModels, ['fixture-next']);
+    expect(host.turnControlTrace, ['temp:fixture-next:low', 'send:first']);
+    expect(ctrl.state.selectedModelId, 'fixture-next');
+
+    await ctrl.setReasoningEffort('high');
+    expect(ctrl.state.selectedModelEffortId, 'high');
+    expect(await ctrl.sendPrompt('second'), isFalse);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    host.authoritativeQueued = 1;
+    expect(await ctrl.sendPrompt('second'), isFalse);
+    host.authoritativeQueued = 0;
+    host.authoritativeRunning = true;
+    expect(await ctrl.sendPrompt('second'), isFalse);
+    expect(host.turnControlTrace, ['temp:fixture-next:low', 'send:first']);
+    host.authoritativeRunning = false;
+    expect(await ctrl.sendPrompt('second'), isTrue);
+    expect(host.turnControlTrace, ['temp:fixture-next:low', 'send:first', 'temp:fixture-next:high', 'send:second']);
+    expect(ctrl.state.nextChatControls, isNull);
+    expect(ctrl.state.selectedModelEffortId, 'high');
+
+    expect(await ctrl.setModel('Base', 'Base', provider: 'deepseek', modelId: 'deepseek-chat'), isTrue);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    expect(await ctrl.sendPrompt('third'), isTrue);
+    expect(host.receivedModels, ['fixture-next', 'fixture-next', 'deepseek-chat']);
+    expect(host.sentMessageSessionIds, [sid, sid, sid]);
+    expect(host.settingsWrites, isEmpty);
+    expect(host.explicitGlobalModel?['model'], 'deepseek-chat');
+    ctrl.exitTemporaryChat(silent: true);
+    expect(ctrl.state.temporarySessionModel, isNull);
+    expect(ctrl.state.selectedModelId, previous);
   });
 
-  test('temporary opening model keeps the draft while a rapid second selection is unconfirmed', () async {
+  test('temporary session model: only the latest local opening choice is applied before upload or send', () async {
     final host = _MockEphemeralHost()
-      ..ordinaryHistory = 'existing ordinary conversation'
-      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
-      ..holdGlobalModelWrite = Completer<void>();
-    final ctrl = await connectOrdinary(host);
-    ctrl.startTemporaryChat(announce: false);
-    ctrl.setComposerDraftForActiveHost('private pending');
-    final first = ctrl.setModel('First', 'First', provider: 'deepseek', modelId: 'first-model');
-    await waitUntil(() => host.settingsWrites.isNotEmpty);
-    final last = ctrl.setModel('Last', 'Last', provider: 'deepseek', modelId: 'last-model');
+      ..advertiseSessionModel = true
+      ..retainOnReload = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.setModel('One', 'One', provider: 'deepseek', modelId: 'first-model'), isTrue);
+    expect(await ctrl.setModel('Two', 'Two', provider: 'deepseek', modelId: 'last-model'), isTrue);
     expect(ctrl.state.selectedModelId, 'last-model');
-    expect(await ctrl.sendPrompt('private pending'), isFalse);
     expect(host.createPayloads, isEmpty);
-    expect(ctrl.getComposerDraftForActiveHost(), 'private pending');
-    host.holdGlobalModelWrite!.complete();
-    expect(await first, isFalse);
-    expect(await last, isTrue);
-    expect(host.explicitGlobalModel?['model'], 'last-model');
+    expect(host.settingsWrites, isEmpty);
     expect(await ctrl.sendPrompt('private pending'), isTrue);
-    expect(host.firstEphemeralRequestModel, 'last-model');
-    expect(host.sentMessageSessionIds, hasLength(1));
+    expect(host.turnControlTrace, ['temp:last-model:null', 'send:private pending']);
+    expect(host.receivedModels, ['last-model']);
+    ctrl.exitTemporaryChat(silent: true);
+    expect(ctrl.state.selectedModelId, isNot('last-model'));
   });
 
-  test('temporary opening model will not write to an older bridge lacking authoritative receipt', () async {
+  test('temporary session model: older connector cannot fall back to changing host defaults', () async {
     final host = _MockEphemeralHost()
-      ..ordinaryHistory = 'existing ordinary conversation'
       ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
-      ..advertiseFreshDefaultModel = false;
-    final ctrl = await connectOrdinary(host);
-    ctrl.startTemporaryChat(announce: false);
+      ..retainOnReload = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isFalse);
+    expect(host.createPayloads, isEmpty);
+    expect(await ctrl.sendPrompt('ordinary default'), isTrue);
     expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isFalse);
     expect(host.settingsWrites, isEmpty);
-    expect(host.createPayloads, isEmpty);
+    expect(host.receivedModels, ['old-model']);
+    expect(host.turnControlTrace, ['send:ordinary default']);
   });
 
-  test('temporary opening model does not silently send on stale or rejected default readback', () async {
+  for (final grant in [true, false]) {
+    test('temporary session model: unverified opening never sends and retains selection, lease=$grant', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseSessionModel = true
+        ..retainOnReload = grant
+        ..failModelReceipt = true;
+      final ctrl = await connectTemporary(host);
+      ctrl.setComposerDraftForActiveHost('private draft');
+      expect(await ctrl.setModel('Two', 'Two', provider: 'deepseek', modelId: 'second-model'), isTrue);
+      expect(await ctrl.sendPrompt('private draft'), isFalse);
+      expect(host.sentMessageSessionIds, isEmpty);
+      expect(host.settingsWrites, isEmpty);
+      expect(ctrl.getComposerDraftForActiveHost(), 'private draft');
+      expect(ctrl.state.selectedModelId, 'second-model');
+      expect(ctrl.state.activeSessionId, isNull);
+      expect(host.turnControlTrace, grant ? ['temp:second-model:null'] : isEmpty);
+    });
+  }
+
+  test('temporary session model: mismatched next-turn receipt retains both draft and desired choice', () async {
     final host = _MockEphemeralHost()
-      ..ordinaryHistory = 'existing ordinary conversation'
-      ..explicitGlobalModel = {'provider': 'deepseek', 'model': 'old-model'}
+      ..advertiseSessionModel = true
       ..retainOnReload = true;
-    final ctrl = await connectOrdinary(host);
-    ctrl.startTemporaryChat(announce: false);
-    ctrl.setComposerDraftForActiveHost('private draft');
-    host.ignoreGlobalModelWrite = true;
-    expect(await ctrl.setModel('Rejected', 'Rejected', provider: 'deepseek', modelId: 'rejected-model'), isFalse);
-    expect(await ctrl.sendPrompt('private draft'), isFalse);
-    expect(host.createPayloads, isEmpty);
-    expect(ctrl.getComposerDraftForActiveHost(), 'private draft');
-    host.ignoreGlobalModelWrite = false;
-    expect(await ctrl.setModel('New', 'New', provider: 'deepseek', modelId: 'new-model'), isTrue);
-    host.explicitGlobalModel!['model'] = 'another-peer-model';
-    expect(await ctrl.sendPrompt('private draft'), isFalse);
-    expect(host.createPayloads, isEmpty);
-    expect(host.sentMessageSessionIds, isEmpty);
-    expect(ctrl.getComposerDraftForActiveHost(), 'private draft');
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('first'), isTrue);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+    ctrl.setComposerDraftForActiveHost('second');
+    expect(await ctrl.setModel('Two', 'Two', provider: 'deepseek', modelId: 'second-model'), isTrue);
+    host.failModelReceipt = true;
+    expect(await ctrl.sendPrompt('second'), isFalse);
+    expect(host.sentMessageSessionIds, hasLength(1));
+    expect(ctrl.getComposerDraftForActiveHost(), 'second');
+    expect(ctrl.state.nextChatControls?.model?.id, 'second-model');
+    expect(host.settingsWrites, isEmpty);
+    host.failModelReceipt = false;
+    expect(await ctrl.sendPrompt('second'), isTrue);
+    expect(host.sentMessageSessionIds, hasLength(2));
+    expect(host.receivedModels.last, 'second-model');
+    expect(host.settingsWrites, isEmpty);
   });
 
   test('Temporary Chat isolates file preview scope, @ references, and zero-persistence permission/model toggles', () async {
@@ -5922,7 +5992,10 @@ export default function App() {
         final c = await connectOrdinary(host, provided: container);
         await waitUntil(() => host.permissionReads > 0 && c.state.presets.length == 3);
         c.startTemporaryChat(announce: false);
-        if (started) expect(await c.sendPrompt('临时话题'), isTrue);
+        if (started) {
+          expect(await c.sendPrompt('临时话题'), isTrue);
+          c.state = c.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+        }
         return c;
       }))!;
       await tester.pumpWidget(UncontrolledProviderScope(
@@ -6009,6 +6082,9 @@ export default function App() {
     expect(host.createPayloads.single['ephemeral'], true);
     expect(host.createPayloads.single['permission'], 'read-only');
     expect(host.createPayloads.single['presetId'], 'minimal');
+    // This case covers an immediate per-session acknowledgement after the turn;
+    // the busy-turn/queue contract is exercised separately in next-turn choices.
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
     await ctrl.setPlanMode(true);
     await ctrl.setTeamMode(true);
     expect(host.planCalls, [true]);
@@ -6038,8 +6114,11 @@ export default function App() {
       await waitUntil(() => ctrl.state.presets.length == 3);
       await ctrl.setPermission('read-only');
       expect(await ctrl.sendPrompt('临时任务'), isTrue);
-      final pending = ctrl.setPermission('auto');
+      ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+      final pending = ctrl.setPermission('danger-full-access');
       await waitUntil(() => host.permissionCalls == 1);
+      expect(host.permissionCalls, 1);
+      expect(host.permissionSelections.single, (ctrl.state.activeSessionId, 'danger-full-access'));
       ctrl.exitTemporaryChat(silent: true);
       host.holdPermission!.complete();
       await pending;
@@ -6069,7 +6148,10 @@ export default function App() {
               ? await connectTemporary(host, provided: scope)
               : await connectOrdinary(host, provided: scope);
           await waitUntil(() => host.permissionReads > 0);
-          if (temporary) expect(await c.sendPrompt('合成临时对话'), isTrue);
+          if (temporary) {
+            expect(await c.sendPrompt('合成临时对话'), isTrue);
+            c.state = c.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
+          }
           return c;
         }))!;
         final sid = ctrl.state.activeSessionId;
@@ -6300,6 +6382,9 @@ export default function App() {
       ..configuredRole = 'standard';
     final ctrl = await connectTemporary(host);
     expect(await ctrl.sendPrompt('临时任务'), isTrue);
+    // This case covers an immediate per-session acknowledgement after the turn;
+    // the busy-turn/queue contract is exercised separately in next-turn choices.
+    ctrl.state = ctrl.state.copyWith(isStreaming: false, sendStage: SendStage.idle);
     expect(await ctrl.setPlanMode(true), isTrue);
     expect(await ctrl.setTeamMode(true), isTrue);
     final held = host.holdModeError = Completer<void>();

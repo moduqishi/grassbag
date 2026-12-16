@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { GbridgeError, readJsonBody, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
-import { buildSessionsListData } from './chat.js';
+import { buildSessionsListData, supportsTemporaryModel } from './chat.js';
 import { supportsQueueNext } from '../inbox-queue.js';
 import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from './system.js';
@@ -180,6 +180,8 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['commands', has('commands/execute')],
     ['skills', has('skills/list')],
     ['ephemeral', Boolean(ephemeralSessions) && has('session/create') && has('session/prompt')],
+    ['ephemeralSessionModel', Boolean(bootId && ephemeralSessions) && supportsTemporaryModel(ctx, gateway) &&
+      (peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))?.principal?.kind === 'owner'],
     ['ephemeralAttachmentCleanup', Boolean(ephemeralSessions) &&
       ['session/create', 'session/prompt', 'session/delete', 'fileUploads/upload'].every(has)],
   ]);

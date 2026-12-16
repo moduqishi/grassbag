@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { zstdCompressSync } from 'node:zlib';
 
 import { createGbridgeCore } from '../lib/index.js';
+import { offlineDsh } from './dsh-test-context.mjs';
 
 function createHttpReq(method, pathWithQuery, { body = null, rawBody = null, headers = {} } = {}) {
   const buf = rawBody
@@ -1834,7 +1835,7 @@ test('AI deleting its own ephemeral sandbox root mid-turn (rm -rf, file collisio
 });
 
 
-function isolatedHost(t, call, { isLocalAndroid = false, modernPrompt = false } = {}) {
+function isolatedHost(t, call, { isLocalAndroid = false, modernPrompt = false, services = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gb-ephem-gate-'));
   const dshHome = join(root, 'dsh');
   const scratch = join(root, 'grassbag-ephemeral');
@@ -1844,7 +1845,7 @@ function isolatedHost(t, call, { isLocalAndroid = false, modernPrompt = false } 
       parameters: [{ codec: { jsonSchema: { type: 'object', properties: { requestId: {}, content: {} } } } }],
     } : undefined } } } : {}),
     ready: true, peerReady: true,
-    has: (ep) => ['session/create', 'session/list', 'session/prompt', 'session/delete', 'fileUploads/upload'].includes(ep),
+    has: (ep) => (ep === 'session/state' && (!!services.agents || !!services.runtime)) || ['session/create', 'session/list', 'session/prompt', 'session/delete', 'fileUploads/upload'].includes(ep),
     listEndpoints: () => ['session/create', 'session/list', 'session/prompt', 'session/delete'],
     resolvePeer: () => ({ id: 'fixture' }), openRemoteEvents: () => null,
     call: async (ep, args) => {
@@ -1854,7 +1855,7 @@ function isolatedHost(t, call, { isLocalAndroid = false, modernPrompt = false } 
     },
   };
   const core = createGbridgeCore({
-    get: (n) => n === 'connection' ? { admit: () => ({ peer: { id: 'fixture' } }) } : undefined,
+    get: (n) => services[n] ?? services.runtime?.get(n) ?? (n === 'connection' ? { admit: () => ({ peer: { id: 'fixture' } }) } : undefined),
   }, { gateway, dshHome, isLocalAndroid, ephemeralRootDir: scratch, ephemeralOrphanTtlMs: 60000 });
   t.after(() => { core.dispose(); rmSync(root, { recursive: true, force: true }); });
   const request = async (method, path, body = {}) => {
@@ -2206,4 +2207,198 @@ test('temporary staging validates the owner, never claims pre-existing objects o
   await request('DELETE', 'sessions/file-temp?ephemeral=true', {ephemeralLease:lease});
   assert.deepEqual(readFileSync(existing.objFile), bytes);
   assert.equal(existsSync(transcript), false);
+});
+
+async function temporaryModelFixture(t) {
+  const peer = { id: 'owner', principal: { kind: 'owner' } };
+  const defaults = [];
+  const log = [];
+  const state = { active: true, cursor: 4, running: false, queue: [], pendingInput: [] };
+  const agent = {
+    session: { id: 'private-switch', seq: 5, header: {} },
+    status: 'idle', inbox: { nextStep: [], nextTurn: [] },
+    model: {
+      select: selection => { log.push(selection); agent.session.seq++; state.cursor++; },
+      current: () => log.at(-1),
+    },
+  };
+  const services = {
+    connection: { admit: () => ({ peer }) },
+    agents: new Map([['private-switch', agent]]),
+    agentDefaultModel: { saveSelection: choice => defaults.push(choice) },
+    llm: {
+      isModelInCatalog: async (provider, model) => provider === 'test' && ['one', 'two'].includes(model),
+      resolveCallConfig: async selection => {
+        if (selection.reasoningEffort === 'invalid') throw new Error('unsupported');
+      },
+    },
+  };
+  const { request, calls, core } = isolatedHost(t, (ep, args) => {
+    if (ep === 'session/create') {
+      agent.session.header.cwd = args.cwd;
+      return { sessionId: 'private-switch', cwd: args.cwd };
+    }
+    if (ep === 'session/state') return state;
+    if (ep === 'session/selectModel' || ep.includes('settings')) defaults.push(args);
+    return {};
+  }, { services });
+  const created = await request('POST', 'sessions', { ephemeral: true });
+  const caps = (await request('GET', 'capabilities')).json;
+  assert(caps.domains.chat.features.includes('ephemeralSessionModel'));
+  const choose = (overrides = {}, id = 'private-switch') =>
+    request('PUT', 'sessions/' + id + '/temporary-model', {
+      provider: 'test', model: 'one', bootId: caps.bootId,
+      ephemeralLease: created.json.session.ephemeralLease, ...overrides,
+    });
+  return { choose, agent, state, calls, core, log, services, defaults, request, peer };
+}
+
+test('temporary model applies repeated choices only to the leased live writer, never host defaults', async t => {
+  const { choose, log, defaults, calls, request } = await temporaryModelFixture(t);
+  for (const selection of [{ model: 'one' }, { model: 'two', reasoningEffort: 'high' }, { model: 'one' }]) {
+    const res = await choose(selection);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.json));
+    assert.deepEqual(res.json, {
+      v: 1, sessionId: 'private-switch', ephemeral: true,
+      result: { selected: { provider: 'test', ...selection } },
+    });
+    assert.deepEqual(log.at(-1), res.json.result.selected);
+  }
+  assert.equal(log.length, 3);
+  assert.equal((await request('PUT', 'sessions/private-switch/model', { model: 'two' })).statusCode, 409);
+  assert.equal((await request('POST', 'sessions/private-switch/commands?ephemeral=true', { line: '/model test/two' })).statusCode, 409);
+  assert.deepEqual(defaults, []);
+  assert.equal(calls.includes('session/selectModel'), false);
+});
+
+test('temporary model refuses stale leases, other sessions, busy or uncertain inputs, and unsupported routes', async t => {
+  const { choose, log, defaults, agent, state, peer } = await temporaryModelFixture(t);
+  assert.equal((await choose({}, 'ordinary')).statusCode, 410);
+  assert.equal((await choose({ ephemeralLease: 'wrong' })).statusCode, 410);
+  assert.equal((await choose({ bootId: 'old' })).statusCode, 409);
+  assert.equal((await choose({ model: 'not-in-catalog' })).statusCode, 409);
+  assert.equal((await choose({ reasoningEffort: 'invalid' })).statusCode, 409);
+  assert.equal((await choose({ model: {} })).statusCode, 400);
+  for (const [target, key, value] of [
+    [state, 'running', true], [state, 'active', false], [state, 'queue', null],
+    [state, 'queue', [{}]], [state, 'pendingInput', ['approval']], [state, 'cursor', 3],
+    [agent, 'status', 'running'], [agent.inbox, 'nextStep', [{}]], [agent.inbox, 'nextTurn', [{}]],
+    [agent.session.header, 'cwd', '/other'],
+  ]) {
+    const old = target[key];
+    target[key] = value;
+    assert.equal((await choose()).statusCode, 409, key);
+    target[key] = old;
+  }
+  peer.principal.kind = 'guest';
+  assert.equal((await choose()).statusCode, 403);
+  assert.deepEqual(log, []);
+  assert.deepEqual(defaults, []);
+});
+
+test('temporary model revalidates the writer and lease after admission and requires read-back', async t => {
+  const { choose, log, defaults, agent, core, services } = await temporaryModelFixture(t);
+  services.llm.resolveCallConfig = async () => { agent.session.seq++; };
+  assert.equal((await choose()).statusCode, 409);
+  agent.session.seq--;
+  services.llm.resolveCallConfig = async () => { services.agents.set('private-switch', { ...agent }); };
+  assert.equal((await choose()).statusCode, 409);
+  services.agents.set('private-switch', agent);
+  const record = core.ephemeralSessions.records.get('private-switch');
+  const lease = record.lease;
+  services.llm.resolveCallConfig = async () => { record.lease = 'new'; };
+  assert.equal((await choose()).statusCode, 410);
+  record.lease = lease;
+  assert.deepEqual(log, []);
+  services.llm.resolveCallConfig = async () => {};
+  agent.model.current = () => ({ provider: 'test', model: 'two' });
+  assert.equal((await choose()).statusCode, 409);
+  assert.deepEqual(defaults, []);
+});
+
+test('temporary model: legacy catalogs require exact membership, modern denial is authoritative', async t => {
+  const { choose, log, defaults, services, request } = await temporaryModelFixture(t);
+  const llm = services.llm;
+  llm.listProviders = () => [{ id: 'test' }];
+  llm.listModels = async provider => [{ provider, id: 'one' }];
+  llm.isModelInCatalog = async () => false;
+  assert.equal((await choose()).statusCode, 409);
+  llm.isModelInCatalog = async () => { throw new Error('offline'); };
+  assert.equal((await choose()).statusCode, 409);
+  delete llm.isModelInCatalog;
+  assert.equal((await choose({ provider: 'wrong' })).statusCode, 409);
+  assert.equal((await choose({ model: 'missing' })).statusCode, 409);
+  for (const entries of [null, [{ id: 'one' }], [{ id: 'one', provider: 'other' }],
+    [{ id: 'one', provider: 'test' }, { id: 'one', provider: 'test' }]]) {
+    llm.listModels = async () => entries;
+    assert.equal((await choose()).statusCode, 409);
+  }
+  delete llm.listModels;
+  const caps = (await request('GET', 'capabilities')).json;
+  assert(!caps.domains.chat.features.includes('ephemeralSessionModel'));
+  assert.equal((await choose()).statusCode, 409);
+  assert.deepEqual(log, []);
+  assert.deepEqual(defaults, []);
+});
+
+test('temporary model: pinned DSH requires catalog proof and leaves the ordinary writer untouched', {
+  skip: !process.env.GRASSBAG_DSH_TEST_ROOT,
+}, async t => {
+  const { ctx, load } = await offlineDsh(process.env.GRASSBAG_DSH_TEST_ROOT, { agent: true });
+  t.after(() => ctx.fiber.dispose());
+  const { LlmAdapter } = await load('dsh-llm');
+  class OfflineModels extends LlmAdapter {
+    async listModels(provider) {
+      return ['one', 'two'].map(id => ({ id, name: id, provider }));
+    }
+    async *stream() { throw new Error('no external model calls in this test'); }
+  }
+  ctx.get('llm').registerAdapter(['fixture'], new OfflineModels());
+  const model = { provider: 'fixture', model: 'one' };
+  const normal = await ctx.get('agentLoop').create('ordinary', model);
+  const peer = { id: 'owner', principal: { kind: 'owner' } };
+  const sid = 'private-in-memory';
+  const { request, calls } = isolatedHost(t, async (ep, args) => {
+    if (ep === 'session/create') {
+      await ctx.get('agentLoop').create(sid, model, { cwd: args.cwd });
+      return { sessionId: sid };
+    }
+    if (ep === 'session/state') {
+      const agent = ctx.get('agents').get(sid);
+      return { active: true, cursor: agent.session.seq - 1, running: agent.status === 'running',
+        queue: [...agent.inbox.nextStep, ...agent.inbox.nextTurn], pendingInput: [] };
+    }
+    return {};
+  }, { services: { runtime: ctx, connection: { admit: () => ({ peer }) } } });
+  const caps = (await request('GET', 'capabilities')).json;
+  const create = await request('POST', 'sessions', { ephemeral: true });
+  assert.equal(create.statusCode, 201);
+  const agent = ctx.get('agents').get(sid);
+  const llm = ctx.get('llm');
+  if (typeof llm.isModelInCatalog !== 'function' &&
+      (typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function')) {
+    // A runtime without either authoritative route must remain unsupported.
+    assert(!caps.domains.chat.features.includes('ephemeralSessionModel'));
+    const denied = await request('PUT', 'sessions/' + sid + '/temporary-model', {
+      ephemeralLease: create.json.session.ephemeralLease, bootId: caps.bootId, provider: 'fixture', model: 'two',
+    });
+    assert.equal(denied.statusCode, 409);
+    assert.equal(denied.json.error.code, 'gbridge/ephemeral_model_selection_unsupported');
+    assert.equal(agent.session.snapshotEvents().length, 0);
+    assert.equal(normal.session.snapshotEvents().length, 0);
+    assert.equal(calls.includes('session/selectModel'), false);
+    return;
+  }
+  assert(caps.domains.chat.features.includes('ephemeralSessionModel'));
+  for (const id of ['two', 'one']) {
+    const res = await request('PUT', 'sessions/' + sid + '/temporary-model', {
+      ephemeralLease: create.json.session.ephemeralLease, bootId: caps.bootId, provider: 'fixture', model: id,
+    });
+    assert.equal(res.statusCode, 200, JSON.stringify(res.json));
+    assert.equal(agent.model.current().model, id);
+    assert.equal(normal.model.current().model, 'one');
+  }
+  assert.deepEqual(agent.session.snapshotEvents().map(e => e.type), ['model/selection', 'model/selection']);
+  assert.equal(normal.session.snapshotEvents().length, 0);
+  assert.equal(calls.includes('session/selectModel'), false);
 });

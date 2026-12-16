@@ -41,6 +41,7 @@ class _MockEphemeralHost {
   final attachmentReads = <String?>[];
   int inboxReads = 0;
   final List<Map<String, dynamic>> uploadedFiles = [];
+  final List<List<int>> auditPickedUploadBodies = [];
   final List<String> readFileScopes = [];
   final List<Map<String, dynamic>> settingsWrites = [];
   final List<String> sentMessageSessionIds = [];
@@ -89,6 +90,7 @@ class _MockEphemeralHost {
   bool advertiseNext = false;
   String? configuredPermission;
   bool advertiseLocalAndroid = false;
+  String? advertisedAuditDshVersion;
   int? overlayRejectionStatus;
   bool retainDefaultOnWrite = false;
   Completer<void>? holdPermissionDefault;
@@ -188,7 +190,7 @@ class _MockEphemeralHost {
         await resJson({
           'v': 1,
           'bridgeVersion': '0.2.1',
-          'dshVersion': '0.2.2-rc.5',
+          'dshVersion': advertisedAuditDshVersion ?? '0.2.2-rc.5',
           'bootId': 'boot-ephem-test',
           'host': {
             'name': 'MacStudio',
@@ -490,6 +492,7 @@ class _MockEphemeralHost {
 
       if (req.method == 'POST' && path == '/gbridge/v1/uploads') {
         final bytes = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        auditPickedUploadBodies.add(bytes);
         uploadedFiles.add({
           'sessionId': req.uri.queryParameters['sessionId'],
           'ephemeral': req.uri.queryParameters['ephemeral'],
@@ -823,6 +826,286 @@ void main() {
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
   }
+
+
+  testWidgets('Temporary slash suggestion shows retention limits, then enters locally',
+      (tester) async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const events = MethodChannel('dev.grassbag/native_events');
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(events, null));
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 780);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost();
+    final container = ProviderContainer();
+    final ctrl = (await tester.runAsync(() async {
+      final controller = await connectTemporary(host, provided: container);
+      await waitUntil(() => controller.state.isDshConnected &&
+          controller.state.connectionPhase == ConnectionPhase.connected &&
+          !controller.state.hydratingDomains);
+      controller.exitTemporaryChat(silent: true);
+      return controller;
+    }))!;
+    ctrl.setGlassTier(GrassBagGlassTier.solid);
+    ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
+    await tester.pumpWidget(UncontrolledProviderScope(container: container,
+      child: const GrassBagApp(skipLaunchGate: true)));
+    Future<void> frames([int n = 5]) async {
+      for (var i = 0; i < n; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+    try {
+      await frames(7);
+      await tester.enterText(find.byType(EditableText).first, '/temp');
+      await frames(7);
+      final hint = find.textContaining(
+        '不进 App 历史，退出时尝试清理。DSH 主机或模型服务可能留存。',
+      ).hitTestable();
+      expect(hint, findsOneWidget);
+      expect(tester.renderObject<RenderParagraph>(hint).didExceedMaxLines, isFalse);
+      expect(find.textContaining('关闭对话即自动销毁'), findsNothing);
+      await tester.tap(hint);
+      await frames(7);
+      expect(ctrl.state.isTemporaryChat, isTrue);
+      expect(host.createPayloads, isEmpty);
+      expect(host.sentMessageSessionIds, isEmpty);
+      ctrl.setComposerDraftForActiveHost('仅本机草稿');
+      ctrl.exitTemporaryChat();
+      expect(host.deletedEphemeralIds, isEmpty);
+      expect(ctrl.state.toast?.text, isNot(contains('请求主机清理')));
+    } finally {
+      ctrl.handleAppDetached();
+      await frames();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 4));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final (local, privateChat) in const [
+    (true, true), (false, true), (true, false), (false, false),
+  ]) {
+    testWidgets('Android attachment picker contract: local=$local, temporary=$privateChat',
+        (tester) async {
+      final host = _MockEphemeralHost()
+        ..advertiseLocalAndroid = local
+        ..advertisedAuditDshVersion = '0.3.0-rc.3'
+        ..retainOnReload = true;
+      final c = ProviderContainer();
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('dev.grassbag/native');
+      const events = MethodChannel('dev.grassbag/native_events');
+      messenger.setMockMethodCallHandler(events, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(events, null));
+      final pickers = <MethodCall>[];
+      final jpeg = base64Decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDJooor6U5D/9k=');
+      final doc = utf8.encode('GB_AUDIT_SYNTHETIC_FILE');
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'runtime.status' && local) {
+          return {
+            'engineRunning': true, 'engineState': 'running', 'initialized': true,
+            'bridgeReady': true, 'udsReady': false,
+            'bridgeToken': 'private-local-fixture', 'bridgeSocketPath': '',
+            'bridgeHttpUrl': 'http://127.0.0.1:${host.port}',
+          };
+        }
+        if (call.method != 'picker.pickFile') return null;
+        pickers.add(call);
+        final photo = (call.arguments as Map)['mime'] == 'image/*';
+        final bytes = photo ? jpeg : Uint8List.fromList(doc);
+        return {'name': photo ? 'synthetic.jpg' : 'synthetic.txt',
+          'mimeType': photo ? 'image/jpeg' : 'text/plain',
+          'size': bytes.length, 'bytes': bytes};
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final ctrl = (await tester.runAsync(() async {
+        if (!local) {
+          final controller = await connectTemporary(host, provided: c);
+          await waitUntil(() => controller.state.isDshConnected &&
+              controller.state.connectionPhase == ConnectionPhase.connected &&
+              !controller.state.hydratingDomains);
+          return controller;
+        }
+        await host.start();
+        addTearDown(host.stop);
+        addTearDown(c.dispose);
+        final controller = c.read(appProvider.notifier);
+        await controller.refreshNativeStatus(forceFresh: true);
+        await waitUntil(() => controller.state.isDshConnected &&
+          controller.state.liveCapabilities?.host.isLocalAndroid == true &&
+          !controller.state.hydratingDomains);
+        controller.startTemporaryChat(announce: false);
+        return controller;
+      }))!;
+      expect(ctrl.state.isDshConnected, isTrue);
+      expect(ctrl.state.activeHost.isLocal, local);
+      if (!privateChat) ctrl.exitTemporaryChat(silent: true);
+      ctrl.setGlassTier(GrassBagGlassTier.solid);
+      ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
+      await tester.pumpWidget(UncontrolledProviderScope(container: c,
+        child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> frames([int count = 5]) async {
+        for (var i = 0; i < count; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+      try {
+        await frames(9);
+        final plus = find.byKey(const ValueKey('composer-plus-btn')).hitTestable();
+        final action = find.byKey(const ValueKey('composer-action-btn')).hitTestable();
+        final edit = find.byType(EditableText).first;
+        expect(plus, findsOneWidget);
+        for (final source in ['gallery','file']) {
+          await tester.tap(plus);
+          await frames(4);
+          final picker = find.byKey(ValueKey('composer-plus-$source')).hitTestable();
+          expect(picker, findsOneWidget);
+          await tester.tap(picker);
+          await frames(5);
+          expect(host.uploadedFiles, isEmpty);
+          expect(host.sentMessageSessionIds, isEmpty);
+        }
+        expect(pickers.map((p) => (p.arguments as Map)['mime']), ['image/*', '*/*']);
+        expect(ctrl.state.pendingAttachments.map((a) => a.name), ['synthetic.jpg','synthetic.txt']);
+        final originals = ctrl.state.pendingAttachments.toList();
+        const text = 'GB_AUDIT_SYNTHETIC_TEXT';
+        await tester.enterText(edit, text);
+        await frames(4);
+        expect(action, findsOneWidget);
+        await tester.tap(action);
+        await frames(10);
+        if (privateChat) {
+          expect(host.createPayloads, isEmpty);
+          expect(host.uploadedFiles, isEmpty);
+          expect(host.sentMessageSessionIds, isEmpty);
+          expect(tester.widget<EditableText>(edit).controller.text, text);
+          expect(identical(ctrl.state.pendingAttachments.first, originals.first), isTrue);
+          expect(identical(ctrl.state.pendingAttachments.last, originals.last), isTrue);
+          expect(ctrl.state.isTemporaryChat, isTrue);
+          expect(ctrl.state.toast?.text, contains('移除附件'));
+          final remove = find.byTooltip('移除附件').hitTestable();
+          expect(remove, findsNWidgets(2));
+          for (var remaining = originals.length; remaining > 0; remaining--) {
+            await tester.tap(remove.first);
+            await frames(2);
+            expect(ctrl.state.pendingAttachments, hasLength(remaining - 1));
+          }
+          expect(ctrl.state.pendingAttachments, isEmpty);
+          // Let the temporary notice animation and real-time tap debouncer settle.
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+          await tester.pump(const Duration(seconds: 4));
+          await frames(12);
+          expect(tester.widget<EditableText>(edit).controller.text, text);
+          expect(action, findsOneWidget);
+          await tester.tap(action);
+          // The composer schedules a frame before dispatch; real time alone does not advance it.
+          await frames(16);
+          await tester.runAsync(() => waitUntil(() => host.messageReplies > 0));
+          expect(host.sentMessageSessionIds, hasLength(1),
+            reason: 'toast=${ctrl.state.toast?.text}; phase=${ctrl.state.connectionPhase}; created=${host.createPayloads.length}; '
+              'draft=${tester.widget<EditableText>(edit).controller.text}; streaming=${ctrl.state.isStreaming}');
+          expect(host.messageAttachments, isEmpty);
+          expect(host.lastPrompt, text);
+        } else {
+          await tester.runAsync(() => waitUntil(() => host.messageReplies > 0));
+          expect(host.sentMessageSessionIds, hasLength(1));
+          expect(host.lastMessageLease, isNull);
+          final image = (host.messageAttachments.first as Map);
+          expect(image['type'], 'image');
+          expect(image['mediaType'], 'image/jpeg');
+          expect(base64Decode(image['data'] as String), jpeg);
+          expect(host.uploadedFiles.single['ephemeral'], isNull);
+          expect(host.uploadedFiles.single['filename'], 'synthetic.txt');
+          expect(host.auditPickedUploadBodies.single, doc);
+          expect((host.messageAttachments.last as Map)['receiptId'], 'rcpt-temp-file-1');
+        }
+        expect(ctrl.state.pendingOutbox, isEmpty);
+      } finally {
+        if (privateChat) {
+          ctrl.handleAppDetached();
+        } else {
+          ctrl.startNewChat();
+        }
+        await frames(8);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 12));
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  test('Temporary attachment entry guards preserve a draft, then send plain text', () async {
+    final host = _MockEphemeralHost()..retainOnReload = true;
+    final ctrl = await connectTemporary(host);
+    const text = 'GB_AUDIT_DIRECT_TEXT';
+    ctrl.setComposerDraftForActiveHost(text);
+    final file = ComposerAttachment(id:'from-paste-or-share', name:'fixture.txt',
+        mimeType:'text/plain', sizeBytes:3, bytes:Uint8List.fromList([123,20,12]));
+    ctrl.addPendingAttachment(file);
+    expect(await ctrl.sendPrompt(text), isFalse);
+    expect(await ctrl.enqueueMessage(text, mode: 'steer'), isFalse);
+    expect(ctrl.queueBootDeferredPrompt(text), isFalse);
+    expect(ctrl.state.pendingAttachments.single, same(file));
+    expect(ctrl.getComposerDraftForActiveHost(), text);
+    expect(host.createPayloads, isEmpty);
+    expect(host.uploadedFiles, isEmpty);
+    expect(host.sentMessageSessionIds, isEmpty);
+    expect(ctrl.state.pendingOutbox, isEmpty);
+    ctrl.removePendingAttachment(file.id);
+    expect(await ctrl.sendPrompt(text), isTrue, reason: ctrl.state.toast?.text);
+    expect(host.sentMessageSessionIds, ['ephem-live-1']);
+    expect(host.lastPrompt, text);
+    expect(host.messageAttachments, isEmpty);
+    expect(host.uploadedFiles, isEmpty);
+    final beforeQueue = host.sentMessageSessionIds.length;
+    expect(await ctrl.enqueueMessage('old-explicit-snapshot', mode:'queue',
+        explicitAttachments:[file], includePendingAttachments:false), isFalse);
+    expect(host.sentMessageSessionIds.length, beforeQueue);
+    expect(host.uploadedFiles, isEmpty);
+    ctrl.exitTemporaryChat(silent:true);
+  });
+
+  test('Temporary native picker retiring mid-read cannot change ordinary draft', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('dev.grassbag/native');
+    const events = MethodChannel('dev.grassbag/native_events');
+    final picked = Completer<Map<String, Object?>>();
+    final invoked = Completer<void>();
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'picker.pickFile') return null;
+      invoked.complete();
+      return picked.future;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(events, null);
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final host = _MockEphemeralHost();
+    final ctrl = await connectTemporary(host);
+    final pending = ctrl.pickComposerAttachment(source:'gallery');
+    await invoked.future;
+    ctrl.exitTemporaryChat(silent:true);
+    ctrl.setComposerDraftForActiveHost('ordinary drafting');
+    final ordinary = ComposerAttachment(id:'ordinary',name:'ordinary.txt',
+        mimeType:'text/plain',sizeBytes:1,bytes:Uint8List.fromList([3]));
+    ctrl.addPendingAttachment(ordinary);
+    picked.complete({'name':'retired.jpg','mimeType':'image/jpeg','size':1,'bytes':Uint8List.fromList([5])});
+    await pending;
+    expect(ctrl.state.isTemporaryChat, isFalse);
+    expect(ctrl.state.pendingAttachments.single, same(ordinary));
+    expect(ctrl.getComposerDraftForActiveHost(),'ordinary drafting');
+    expect(host.uploadedFiles,isEmpty);
+    expect(host.sentMessageSessionIds,isEmpty);
+  });
+
 
   for (final action in ['exit', 'reset', 'detach']) {
     test('private attachment download ignores a late response after $action', () async {
@@ -3095,11 +3378,17 @@ void main() {
   for (final temporary in [false, true]) {
     for (final scenario in [
       'declined', 'unknown', 'accepted', 'early', 'late', 'ws', 'same-text',
-      'edited-during-send', 'attachment', 'replace-attachment', 'replace-reference', 'during-reference', 'accepted-reference',
+      'edited-during-send',
+      if (!temporary) ...['attachment', 'replace-attachment'],
+      'replace-reference', 'during-reference', 'accepted-reference',
       'receipt', 'wrong-receipt', 'legacy-match', 'legacy-no-match',
       if (!temporary) 'late-receipt',
     ]) {
       testWidgets('queue receipt: $scenario (temporary: $temporary)', (tester) async {
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const events = MethodChannel('dev.grassbag/native_events');
+        messenger.setMockMethodCallHandler(events, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(events, null));
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = const Size(412, 915);
         addTearDown(tester.view.reset);
@@ -4509,6 +4798,11 @@ export default function App() {
         mimeType: 'text/plain', bytes: Uint8List.fromList([1,2,3]),
       ));
       expect(await ctrl.sendPrompt('private-message-marker'), isFalse);
+      expect(host.createPayloads, isEmpty);
+      expect(ctrl.state.pendingAttachments, hasLength(1));
+      expect(ctrl.getComposerDraftForActiveHost(), 'private-draft-marker');
+      ctrl.removePendingAttachment('private-test');
+      expect(await ctrl.sendPrompt('private-message-marker'), isFalse);
       expect(host.createPayloads, hasLength(advertised ? 1 : 0));
       expect(host.uploadedFiles, isEmpty);
       expect(host.sentMessageSessionIds, isEmpty);
@@ -4517,7 +4811,7 @@ export default function App() {
       expect(ctrl.state.activeSessionId, isNull);
       expect(ctrl.state.turns, isEmpty);
       expect(ctrl.state.isStreaming, isFalse);
-      expect(ctrl.state.pendingAttachments, hasLength(1));
+      expect(ctrl.state.pendingAttachments, isEmpty);
       expect(ctrl.state.pendingOutbox, isEmpty);
       expect(ctrl.state.isTemporaryChat, isTrue);
       expect(ctrl.getComposerDraftForActiveHost(), 'private-draft-marker');
@@ -4549,7 +4843,7 @@ export default function App() {
     ctrl.exitTemporaryChat(silent: true);
   });
 
-  test('Temporary chat enforces zero local persistence and auto-cleans server session & files on every close trigger', () async {
+  test('GrassBag temporary drafts stay out of app history, with cleanup requested on exit and session switch', () async {
     final mockHost = _MockEphemeralHost();
     await mockHost.start();
     addTearDown(mockHost.stop);
@@ -4579,11 +4873,11 @@ export default function App() {
     expect(container.read(appProvider).isTemporaryChat, isTrue);
     expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
 
-    // Type a secret temporary draft -> must stay purely in memory and NEVER touch SharedPreferences!
+    // Temporary drafts must not reach the App's SharedPreferences.
     ctrl.setComposerDraftForActiveHost('绝密临时草稿-不应落盘');
     expect(ctrl.getComposerDraftForActiveHost(), '绝密临时草稿-不应落盘');
 
-    // Attach a temporary document + send message in Temporary Chat!
+    // A selected private document must not be transmitted with a temporary message.
     ctrl.addPendingAttachment(
       ComposerAttachment(
         id: 'att-secret-1',
@@ -4593,8 +4887,13 @@ export default function App() {
         bytes: Uint8List.fromList(utf8.encode('top-secret-payload')),
       ),
     );
-    final sentOk = await ctrl.sendPrompt('请分析这份绝密临时材料');
-    expect(sentOk, isTrue);
+    expect(await ctrl.sendPrompt('请分析这份绝密临时材料'), isFalse);
+    expect(mockHost.createPayloads, isEmpty);
+    expect(mockHost.uploadedFiles, isEmpty);
+    expect(mockHost.sentMessageSessionIds, isEmpty);
+    expect(ctrl.state.pendingAttachments.single.id, 'att-secret-1');
+    ctrl.removePendingAttachment('att-secret-1');
+    expect(await ctrl.sendPrompt('这是绝密临时文字'), isTrue);
 
     final activeTempState = container.read(appProvider);
     expect(activeTempState.isTemporaryChat, isTrue);
@@ -4604,8 +4903,8 @@ export default function App() {
     expect(mockHost.createPayloads.single['ephemeral'], isTrue);
     expect(mockHost.createPayloads.single.containsKey('workspaceId'), isFalse);
     expect(mockHost.createPayloads.single.containsKey('cwd'), isFalse);
-    expect(mockHost.uploadedFiles.single['sessionId'], 'ephem-live-1');
-    expect(mockHost.uploadedFiles.single['ephemeral'], 'true');
+    expect(mockHost.uploadedFiles, isEmpty);
+    expect(mockHost.messageAttachments, isEmpty);
 
     // Temporary session MUST NEVER appear in sidebar `state.sessions`!
     expect(activeTempState.sessions.any((s) => s.id == 'ephem-live-1'), isFalse);
@@ -4614,7 +4913,7 @@ export default function App() {
     // History-persisting actions (fork / rename / pin) must be blocked in Temporary Chat.
     expect(await ctrl.forkActiveSession(), isFalse);
 
-    // Flush storage timers and verify ZERO trace of `ephem-live-1`, secret prompt, or secret draft on disk!
+    // Flush App storage timers and check preferences, offline history and outbox.
     await Future<void>.delayed(const Duration(milliseconds: 600));
     final prefs = await SharedPreferences.getInstance();
     for (final key in prefs.getKeys()) {
@@ -4641,7 +4940,7 @@ export default function App() {
     expect(ctrl.getComposerDraftForActiveHost(), '常规项目持久化草稿');
 
     // 3. Start a second Temporary Chat and switch directly to a historical session (`selectSession`)
-    //    -> must ALSO automatically shred `ephem-live-2` on the server!
+    //    -> must also request cleanup for the scoped ephemeral session.
     ctrl.startTemporaryChat();
     expect(await ctrl.sendPrompt('第二轮临时秘密提问'), isTrue);
     expect(container.read(appProvider).activeSessionId, 'ephem-live-2');
@@ -5278,6 +5577,10 @@ export default function App() {
   }
 
   testWidgets('Empty state toggle, sidebar incognito button, and active shell banner clean up Temporary Chat in 1 tap', (tester) async {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const events = MethodChannel('dev.grassbag/native_events');
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(events, null));
     await tester.binding.setSurfaceSize(const Size(430, 932));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 

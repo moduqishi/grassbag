@@ -587,7 +587,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       final ok = await showGrassBagConfirmDialog(
         context,
         title: '结束临时聊天并新建对话？',
-        message: '当前无痕对话记录与临时沙箱文件将立即清理且无法恢复。',
+        message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
         confirmLabel: '结束并新建',
         isDestructive: true,
       );
@@ -950,7 +950,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     ),
                     SizedBox(width: isDocked ? 6 : 8),
                     Tooltip(
-                      message: state.isTemporaryChat ? '退出临时聊天并清理' : '开启临时聊天（无痕）',
+                      message: state.isTemporaryChat ? '退出临时聊天' : '开启临时聊天',
                       child: GrassBagSpringTap(
                         key: const ValueKey('drawer-temp-chat-btn'),
                         minHitWidth: iconBtnHitW,
@@ -961,7 +961,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               final ok = await showGrassBagConfirmDialog(
                                 context,
                                 title: '结束临时聊天并清理？',
-                                message: '当前无痕对话记录与临时沙箱文件将立即彻底销毁且无法恢复。',
+                                message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
                                 confirmLabel: '结束并清理',
                                 isDestructive: true,
                               );

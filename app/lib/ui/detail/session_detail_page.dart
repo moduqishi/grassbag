@@ -108,7 +108,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     if (state.isTemporaryChat) {
-      ctrl.showToast('临时聊天不保存记录，仅支持复制当前文本', tone: ToastTone.info);
+      ctrl.showToast('临时聊天不支持导出，可复制当前文本', tone: ToastTone.info);
     }
     showGrassBagSheet<void>(
       context,
@@ -656,7 +656,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           const SizedBox(height: 10),
           if (state.isTemporaryChat)
             GrassBagSecondaryGlassButton(
-              label: '结束临时聊天并立即清理记录与文件',
+              label: '结束临时聊天',
               icon: CupertinoIcons.trash,
               height: 36,
               destructive: true,
@@ -667,7 +667,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   final ok = await showGrassBagConfirmDialog(
                     context,
                     title: '结束临时聊天并清理？',
-                    message: '当前无痕对话记录与临时沙箱文件将立即彻底销毁且无法恢复。',
+                    message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
                     confirmLabel: '结束并清理',
                     isDestructive: true,
                   );
@@ -977,7 +977,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   child: GrassBagUnifiedHeader(
                     title: state.isTemporaryChat ? '临时聊天详情' : '对话详情',
                     subtitle: state.isTemporaryChat
-                        ? '${host.name} · 无痕沙箱'
+                        ? '${host.name} · 临时沙箱'
                         : (state.activeWorkspaceDisplayName.isNotEmpty
                             ? '${host.name} · ${state.activeWorkspaceDisplayName}'
                             : host.name),
@@ -1032,7 +1032,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     final rawRoot = state.isTemporaryChat
         ? (state.temporaryChatCwd?.trim().isNotEmpty == true
             ? state.temporaryChatCwd!.trim()
-            : '无痕临时沙箱')
+            : '临时沙箱')
         : (state.activeSession?.cwd ??
             state.activeWorkspaceItem?.path ??
             (state.activeWorkspaceDisplayName.isEmpty
@@ -1390,11 +1390,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         iconSize: 16,
                       ),
                       title: Text(
-                        state.isTemporaryChat ? '当前无痕沙箱目录为空' : '当前目录为空或尚未加载',
+                        state.isTemporaryChat ? '当前临时沙箱目录为空' : '当前目录为空或尚未加载',
                       ),
                       subtitle: Text(
                         state.isTemporaryChat
-                            ? '对话中生成的文件将显示在此，结束临时聊天后自动彻底清理'
+                            ? '生成的文件显示在此。退出时会请求主机清理，主机仍可能留存。'
                             : '点按刷新从 DSH 工作区读取文件列表',
                       ),
                       trailing: Text('刷新', style: TextStyle(fontSize: 12, color: t.primary)),
@@ -2307,7 +2307,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     final rawCwd = state.isTemporaryChat
         ? (state.temporaryChatCwd?.trim().isNotEmpty == true
             ? state.temporaryChatCwd!.trim()
-            : '无痕临时沙箱')
+            : '临时沙箱')
         : (state.activeSession?.cwd ??
             state.activeWorkspaceItem?.path ??
             (state.activeWorkspaceDisplayName.isEmpty ? '~' : state.activeWorkspaceDisplayName));

@@ -216,7 +216,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('切换或挂载其他工作区'), findsNothing);
       expect(find.textContaining('my-secret-workspace'), findsNothing);
-      expect(find.text('无痕临时沙箱'), findsOneWidget);
+      expect(find.text('临时沙箱'), findsOneWidget);
 
       await tester.pumpWidget(
         UncontrolledProviderScope(

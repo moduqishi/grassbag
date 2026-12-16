@@ -3387,7 +3387,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     return GrassBagLongPressMenuSpec(
       headerTitle: snap.isTemporaryChat ? '快捷引用沙箱文件' : '快捷引用工作区文件',
       headerSubtitle: quickFiles.isEmpty
-          ? (snap.isTemporaryChat ? '当前无痕沙箱暂无可引用文件' : '松开可搜索全部文件与会话')
+          ? (snap.isTemporaryChat ? '当前临时沙箱暂无可引用文件' : '松开可搜索全部文件与会话')
           : '滑动松手直接插入原子文件块',
       menuWidth: 262.0,
       preferAbove: true,
@@ -5092,6 +5092,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       return;
     }
 
+    // Guard before clearing the editor or deferring a send through engine startup.
+    if (!appSnapshot.activeHost.directMode &&
+        ctrl.rejectUnverifiedTemporaryAttachments(
+            hasAttachments: hasAtt, prompt: text)) {
+      return;
+    }
+
     // Pre-flight guard: preserve user's draft when local Android engine is still booting
     // or not deployed, host is connecting/reconnecting, remote host awaits auth, or connected DSH has 0 models!
     if (GrassBagNativeBridge.instance.isAndroidNative &&
@@ -5108,11 +5115,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           final bootPrompt = (bootQuote == null || bootQuote.text.trim().isEmpty)
               ? wireBodyText
               : '${bootQuote.text.trim().split('\n').map((l) => '> $l').join('\n')}${wireBodyText.isEmpty ? '' : '\n\n$wireBodyText'}';
-          ctrl.queueBootDeferredPrompt(
+          if (!ctrl.queueBootDeferredPrompt(
             bootPrompt,
             mode: mode,
             references: bootRefs.isEmpty ? null : bootRefs,
-          );
+          )) {
+            return;
+          }
           ctrl.setComposerDraftForScope(appSnapshot.activeHostId, appSnapshot.activeSessionId, '');
           _suppressDraftSync = true;
           widget.controller.clear();
@@ -5158,11 +5167,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         final bootPrompt = (bootQuote == null || bootQuote.text.trim().isEmpty)
             ? wireBodyText
             : '${bootQuote.text.trim().split('\n').map((l) => '> $l').join('\n')}${wireBodyText.isEmpty ? '' : '\n\n$wireBodyText'}';
-        ctrl.queueBootDeferredPrompt(
+        if (!ctrl.queueBootDeferredPrompt(
           bootPrompt,
           mode: mode,
           references: bootRefs.isEmpty ? null : bootRefs,
-        );
+        )) {
+          return;
+        }
         ctrl.setComposerDraftForScope(appSnapshot.activeHostId, appSnapshot.activeSessionId, '');
         _suppressDraftSync = true;
         widget.controller.clear();
@@ -6062,7 +6073,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         : (_activeQuote != null
                             ? '输入你对引用内容的提问…'
                             : (state.pendingAttachments.isNotEmpty
-                                ? '添加说明，或直接发送附件…'
+                                ? (state.isTemporaryChat
+                                    ? '临时聊天暂不发送附件'
+                                    : '添加说明，或直接发送附件…')
                                 : ((hasTakeover && _takeoverCollapsed)
                                     ? (showQuestion ? '展开上方问题即可回答' : '当前有待确认操作，点击上方横条展开处理')
                                     : (state.isStreaming
@@ -6072,9 +6085,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             : (state.isTemporaryChat
                                                 ? (isDesktopPlatform
                                                     ? (state.enterToSend
-                                                        ? '发送临时消息（关闭自动清理 · Enter 发送）'
-                                                        : '发送临时消息（关闭自动清理 · ⌘/Ctrl+Enter 发送）')
-                                                    : '发送临时消息（不保存记录与文件）…')
+                                                        ? '发送临时消息（Enter 发送）'
+                                                        : '发送临时消息（⌘/Ctrl+Enter 发送）')
+                                                    : '发送临时消息…')
                                                 : (isDesktopPlatform
                                                     ? (state.enterToSend
                                                         ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
@@ -6716,8 +6729,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                     Expanded(
                                                                       child: Text(
                                                                         subtitle,
-                                                                        maxLines: 1,
-                                                                        overflow: TextOverflow.ellipsis,
+                                                                        maxLines: cmd.command == '/temp' ? null : 1,
+                                                                        overflow: cmd.command == '/temp'
+                                                                            ? TextOverflow.clip
+                                                                            : TextOverflow.ellipsis,
                                                                         style: TextStyle(fontSize: 12.5, color: t.text2),
                                                                       ),
                                                                     ),
@@ -6764,7 +6779,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   !isHostConnected
                                                                       ? '当前未连接到主机，连接后可用 @ 引用文件'
                                                                       : (state.isTemporaryChat
-                                                                          ? '临时聊天仅支持引用当前无痕沙箱内的文件'
+                                                                          ? '临时聊天仅支持引用当前临时沙箱内的文件'
                                                                           : (state.activeWorkspace.isEmpty
                                                                               ? '暂未选择工作区，选择后可用 @ 引用文件'
                                                                               : '未找到匹配文件，可继续输入路径关键词')),
@@ -7902,7 +7917,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         state.pendingApprovalCommand,
                         state.pendingApprovalToolName,
                       ),
-                      workspaceName: state.isTemporaryChat ? '无痕临时沙箱' : state.activeWorkspace,
+                      workspaceName: state.isTemporaryChat ? '临时沙箱' : state.activeWorkspace,
                       request: state.approval,
                       pendingCount: state.activePendingInteractionCount,
                       pendingIndex: state.activePendingInteractionIndex,
@@ -13453,7 +13468,7 @@ class _FullscreenQuickReferenceSheetBodyState
           controller: _queryCtrl,
           autofocus: true,
           insideGlass: true,
-          placeholder: snap.isTemporaryChat ? '搜索当前无痕沙箱文件…' : '搜索工作区文件或历史会话…',
+          placeholder: snap.isTemporaryChat ? '搜索当前临时沙箱文件…' : '搜索工作区文件或历史会话…',
           prefix: Padding(
             padding: const EdgeInsets.only(left: 2, right: 6),
             child: Icon(CupertinoIcons.search, size: 14, color: t.text3),
@@ -13465,7 +13480,7 @@ class _FullscreenQuickReferenceSheetBodyState
           child: display.isEmpty
               ? Center(
                   child: Text(
-                    snap.isTemporaryChat ? '当前无痕沙箱暂无可引用文件' : '未找到匹配的文件或历史会话',
+                    snap.isTemporaryChat ? '当前临时沙箱暂无可引用文件' : '未找到匹配的文件或历史会话',
                     style: TextStyle(fontSize: 13, color: t.text3),
                   ),
                 )

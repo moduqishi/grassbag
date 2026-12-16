@@ -6098,14 +6098,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   /// Queue a user prompt tapped during the brief sub-second tail while the local engine is finishing
   /// cold boot/connect so the user never gets rejected by a "still starting" error toast.
-  void queueBootDeferredPrompt(
+  bool queueBootDeferredPrompt(
     String text, {
     String mode = 'auto',
     List<Map<String, dynamic>>? references,
   }) {
     final trimmed = text.trim();
     final snapAttachments = List<ComposerAttachment>.of(state.pendingAttachments);
-    if (trimmed.isEmpty && snapAttachments.isEmpty) return;
+    if (trimmed.isEmpty && snapAttachments.isEmpty) return false;
+    if (rejectUnverifiedTemporaryAttachments(
+        hasAttachments: snapAttachments.isNotEmpty)) {
+      return false;
+    }
     // Prevent cold-start Stage 0a auto-restore from hijacking a New-Chat boot-deferred send
     // into an older session before `_flushBootDeferredSendsIfReady` drains it!
     _userNavigatedSinceHostBind = true;
@@ -6136,6 +6140,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       attachments: snapAttachments,
     ));
     showToast('引擎即将就绪，消息已自动排队将在连接后立即发送', tone: ToastTone.info);
+    return true;
   }
 
   void _flushBootDeferredSendsIfReady() {
@@ -9719,8 +9724,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  /// Starts a fresh Temporary / Ephemeral Chat where zero transcripts, drafts, or files are saved
-  /// and everything is shredded automatically upon closing or leaving the conversation.
+  /// Starts a separate chat hidden from App history. The host may store
+  /// content until its best-effort cleanup on exit.
   void startTemporaryChat({bool announce = true}) {
     final prevSid = state.activeSessionId;
     final wasTemp = state.isTemporaryChat || isEphemeralSessionId(prevSid);
@@ -9822,12 +9827,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     if (announce) {
-      showToast('已进入临时聊天 · 不进历史，关闭后清理临时文件', tone: ToastTone.info);
+      showToast('临时聊天不进 App 历史，退出时尝试清理。主机或模型服务可能留存。', tone: ToastTone.info);
     }
   }
 
-  /// Exits Temporary Chat mode and immediately destroys all session records, scratch files,
-  /// uploaded attachments, drafts, and local memory caches.
+  /// Retires the local temporary scope and attempts host cleanup.
   void exitTemporaryChat({bool silent = false}) {
     if (!state.isTemporaryChat && !isEphemeralSessionId(state.activeSessionId)) {
       return;
@@ -9839,7 +9843,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     startNewChat();
     if (!silent) {
       showToast(
-        hadActivity ? '已结束临时聊天，正在清理临时文件' : '已退出临时聊天模式',
+        hadActivity ? '已结束临时聊天。主机或模型服务可能留存。' : '已退出临时聊天模式',
         tone: ToastTone.info,
       );
     }
@@ -9853,8 +9857,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  /// Invoked when the app/window detaches (`AppLifecycleState.detached`) so any active
-  /// temporary chat is immediately shredded on the server and device cache before exit.
+  /// On app/window detach, retire the local temporary scope and request
+  /// deletion on the host. Host and model-service retention is not guaranteed.
   void handleAppDetached() {
     // Detach is an exit, not inactive/paused (file or camera picker).
     // Invalidate deferred sends and clear visible state even if this Flutter
@@ -11962,7 +11966,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> renameSession(String sessionId, String newTitle) async {
     if (isEphemeralSessionId(sessionId)) {
-      showToast('临时聊天不会保存记录，不支持重命名', tone: ToastTone.info);
+      showToast('临时聊天不支持重命名', tone: ToastTone.info);
       return;
     }
     final clean = newTitle.trim();
@@ -12001,7 +12005,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> togglePinSession(String sessionId) async {
     if (isEphemeralSessionId(sessionId)) {
-      showToast('临时聊天不会保存记录，不支持置顶', tone: ToastTone.info);
+      showToast('临时聊天不支持置顶', tone: ToastTone.info);
       return;
     }
     final target = state.sessions.where((s) => s.id == sessionId).firstOrNull;
@@ -12392,7 +12396,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     int? branchTurnIndexOverride,
   }) async {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天为无痕模式，不支持创建历史分支', tone: ToastTone.info);
+      showToast('临时聊天不支持创建历史分支', tone: ToastTone.info);
       return false;
     }
     if (_isForking) return false;
@@ -12562,7 +12566,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> exportActiveSession() async {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天不保存对话记录，不支持导出', tone: ToastTone.info);
+      showToast('临时聊天不支持导出', tone: ToastTone.info);
       return;
     }
     final cur = state.activeSession;
@@ -12651,7 +12655,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// via `dsh-gbridge`'s `/sessions/:id/export` endpoint, bound to the host/session at start.
   Future<bool> exportActiveSessionZip({bool includeDescendants = true}) async {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天不保存对话记录，不支持导出 ZIP 归档', tone: ToastTone.info);
+      showToast('临时聊天不支持导出 ZIP 归档', tone: ToastTone.info);
       return false;
     }
     final cur = state.activeSession;
@@ -13108,7 +13112,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   void setWorkspace(String name) {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天使用独立无痕沙箱，不支持切换工作区', tone: ToastTone.info);
+      showToast('临时聊天使用独立临时沙箱，不支持切换工作区', tone: ToastTone.info);
       return;
     }
     final client = _liveClient;
@@ -13133,7 +13137,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<bool> addWorkspace(String name, String path) async {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天使用独立无痕沙箱，不支持挂载或切换工作区', tone: ToastTone.info);
+      showToast('临时聊天使用独立临时沙箱，不支持挂载或切换工作区', tone: ToastTone.info);
       return false;
     }
     final cleanPath = path.trim();
@@ -19001,6 +19005,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ? List<ComposerAttachment>.of(state.pendingAttachments)
             : const <ComposerAttachment>[]);
     if (trimmed.isEmpty && attached.isEmpty) return false;
+    if (rejectUnverifiedTemporaryAttachments(
+        hasAttachments: attached.isNotEmpty, silent: silent)) {
+      return false;
+    }
     final client = _liveClient;
     var sid = state.activeSessionId;
     if (client == null || sid == null) {
@@ -19811,6 +19819,37 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return msg;
   }
 
+  static const _temporaryAttachmentDeliveryNotice =
+      'DSH 主机可能保存附件，临时聊天暂不发送附件。移除附件后可发文字，草稿仍在。';
+
+  // The existing ephemeral feature and lease can confirm cleanup scope,
+  // not a verified guarantee against host-side persistence.
+  bool rejectUnverifiedTemporaryAttachments({
+    required bool hasAttachments,
+    String? prompt,
+    bool silent = false,
+  }) {
+    if (!hasAttachments ||
+        !(state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId))) {
+      return false;
+    }
+    if (prompt != null) {
+      final raw = prompt.trim();
+      final command = raw.startsWith('／') ? '/${raw.substring(1)}' : raw;
+      // These controls do not submit the composer's attachment list.
+      if (const {
+            '/stop', '/cancel', '/new', '/temp', '/temp on', '/temp off', '/exit',
+            '/incognito', '/ephemeral', '/fork', '/export', '/status',
+            '/plan', '/plan on', '/plan off', '/compact',
+          }.contains(command) ||
+          command.startsWith('/compact ')) {
+        return false;
+      }
+    }
+    if (!silent) showToast(_temporaryAttachmentDeliveryNotice, tone: ToastTone.warn);
+    return true;
+  }
+
   Future<List<Map<String, dynamic>>?> _prepareAttachmentsForUpload(
     GbridgeClient client,
     String sessionId,
@@ -19820,6 +19859,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool rethrowEphemeralExpired = false,
   }) async {
     final isPrivateUpload = isEphemeralSessionId(sessionId);
+    if (isPrivateUpload && attached.isNotEmpty) {
+      if (_isStillLive(client, gen: gen) && state.activeSessionId == sessionId) {
+        showToast(_temporaryAttachmentDeliveryNotice, tone: ToastTone.warn);
+      }
+      return null;
+    }
     const inlineImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
     final validAttached = attached.where((a) => a.bytes != null && a.bytes!.isNotEmpty).toList(growable: false);
     if (validAttached.isEmpty) return const <Map<String, dynamic>>[];
@@ -20063,6 +20108,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _noticeTemporarySendFailure(GbridgeException.ephemeralUnsupported.message);
         return false;
       }
+      if (rejectUnverifiedTemporaryAttachments(
+          hasAttachments: hasAttachments, prompt: trimmed)) {
+        return false;
+      }
       if (trimmed.toLowerCase().startsWith('/miniapp:') ||
           RegExp(r'^/(memory|init)(?:\s|$)', caseSensitive: false).hasMatch(trimmed)) {
         showToast('临时聊天不支持会写入外部存储的指令', tone: ToastTone.info);
@@ -20107,7 +20156,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (trimmed == '/fork') {
       if (state.isTemporaryChat) {
-        showToast('临时聊天为无痕模式，不支持分叉保存', tone: ToastTone.info);
+        showToast('临时聊天不支持分叉保存', tone: ToastTone.info);
         return true;
       }
       if (state.activeSession == null) {
@@ -20119,7 +20168,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (trimmed == '/export') {
       if (state.isTemporaryChat) {
-        showToast('临时聊天不保存对话记录，不支持导出', tone: ToastTone.info);
+        showToast('临时聊天不支持导出', tone: ToastTone.info);
         return true;
       }
       if (state.activeSession == null) {

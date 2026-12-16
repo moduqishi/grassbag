@@ -24,7 +24,7 @@ const kDefaultSlashCommands = <SlashCommandItem>[
   SlashCommandItem(
     command: '/temp',
     title: '临时聊天模式',
-    desc: '不保存对话记录与任何文件，关闭对话即自动销毁',
+    desc: '不进 App 历史，退出时尝试清理。DSH 主机或模型服务可能留存。',
     category: '模式',
   ),
   SlashCommandItem(

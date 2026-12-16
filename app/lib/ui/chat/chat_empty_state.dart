@@ -135,10 +135,10 @@ class ChatEmptyState extends ConsumerWidget {
         ? [
             (
               CupertinoIcons.eye_slash_fill,
-              '无痕草拟文案',
-              '敏感内容阅后即焚',
+              '临时草拟文案',
+              '润色沟通与邮件',
               t.dusk,
-              '帮我润色或起草一段敏感邮件与沟通要点，无需保留任何记录',
+              '帮我润色或起草一封邮件，并列出沟通要点',
               true,
             ),
             (
@@ -146,7 +146,7 @@ class ChatEmptyState extends ConsumerWidget {
               '快速验证代码',
               '在隔离沙箱试跑片段',
               t.primary,
-              '在临时沙箱里写一段脚本验证算法逻辑并输出结果，关闭后自动销毁',
+              '写一段脚本验证算法逻辑并输出结果',
               true,
             ),
             (
@@ -160,7 +160,7 @@ class ChatEmptyState extends ConsumerWidget {
             (
               CupertinoIcons.lightbulb_fill,
               '临时头脑风暴',
-              '不留历史的快速问答',
+              '快速比较几个想法',
               t.ok,
               '针对以下问题给我 3 个简洁可落地的方案对比与取舍建议：\n',
               true,
@@ -328,7 +328,7 @@ class ChatEmptyState extends ConsumerWidget {
                 ),
                 const SizedBox(width: 6.0),
                 Text(
-                  state.isTemporaryChat ? '无痕沙箱模式' : _timeGreeting(),
+                  state.isTemporaryChat ? '临时沙箱模式' : _timeGreeting(),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,
@@ -355,7 +355,7 @@ class ChatEmptyState extends ConsumerWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 5.0),
                 child: Text(
-                  '不进历史，关闭后清理临时文件。模型服务商可能保留请求',
+                  '不进 App 历史，退出时尝试清理。DSH 主机或模型服务可能留存。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,
@@ -434,7 +434,7 @@ class ChatEmptyState extends ConsumerWidget {
               Flexible(
                 child: Text(
                   state.isTemporaryChat
-                      ? '独立临时沙箱目录 · 点击退出无痕'
+                      ? '独立临时沙箱目录 · 点击退出'
                       : (state.activeWorkspace.isEmpty
                           ? ((isLocalTransientBooting ||
                                   isHostTransientConnecting ||

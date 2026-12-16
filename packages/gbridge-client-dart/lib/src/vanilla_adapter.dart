@@ -262,6 +262,19 @@ class VanillaDshAdapter {
           final code = (err is Map ? err['code']?.toString() : null) ?? 'dsh/rpc_error';
           final msg = (err is Map ? err['message']?.toString() : err?.toString()) ?? 'RPC $method failed';
           final details = err is Map ? err['details'] : null;
+          if (code == 'gateway/internal' &&
+              _goalMutationMethods.contains(method) &&
+              _opaqueGoalStaleMessage.hasMatch(msg)) {
+            // The stock RC3 carrier erases the typed Goal error. Only its
+            // exact stale-reference form is terminal; never expose Goal IDs
+            // from the message or from extensions to the opaque details.
+            throw GbridgeException(
+              status: 409,
+              code: 'gbridge/goal_revision_conflict',
+              message: '目标已变化，请确认当前目标后再操作。',
+              details: {'endpoint': method, 'upstreamCode': code},
+            );
+          }
           final ex = GbridgeException(
             status: _mapCodeToStatus(code),
             code: code,
@@ -281,6 +294,18 @@ class VanillaDshAdapter {
       _invalidateCachesForMutation(method);
     }
   }
+
+  static const _goalMutationMethods = {
+    'goals/edit',
+    'goals/pause',
+    'goals/resume',
+    'goals/complete',
+    'goals/clear',
+  };
+
+  static final _opaqueGoalStaleMessage = RegExp(
+    r'^stale goal ref "goal-[A-Za-z0-9_-]+" revision [1-9]\d*; current is "goal-[A-Za-z0-9_-]+" revision [1-9]\d*$',
+  );
 
   static int _mapCodeToStatus(String code) {
     final lower = code.toLowerCase();

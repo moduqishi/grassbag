@@ -1517,7 +1517,14 @@ class GrassBagAccessibilityService : AccessibilityService() {
             // SET_TEXT may have completed before the user paused. Never imply it did not;
             // expose the suppressed follow-up Enter rather than retrying the entire input.
             return JSONObject().put("ok", ok).put("length", text.length).put("submitted", submitted)
-                .apply { if (mainFenceRejected.get()) put("submitSkippedByPauseOrStop", true) }
+                .apply {
+                    if (mainFenceRejected.get()) {
+                        put("submitSkippedByPauseOrStop", true)
+                        if (ok && submit && !submitted) {
+                            put("hint", "文字已输入，但暂停或急停阻止了后续提交。请先检查当前输入框，不要重复输入。")
+                        }
+                    }
+                }
         } finally {
             if (focused != null && focused !== root) recycleCompat(focused)
             recycleCompat(root)

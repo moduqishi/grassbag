@@ -8817,7 +8817,11 @@ void showImagePreviewDialog(
   GrassBagImagePreviewSurface? initialSurface,
   ChatSessionScope? temporaryOwner,
 }) {
-  final owner = androidTemporaryPreviewOwner(context);
+  // Model and tool results carry their origin independently of the renderer.
+  // A failed owner check must not open the ordinary exportable lightbox.
+  final owner = temporaryOwner == null
+      ? androidTemporaryPreviewOwner(context)
+      : currentTemporaryPreviewOwner(context);
   if (temporaryOwner != null && owner != temporaryOwner) return;
   final effectiveItems = <GrassBagImagePreviewItem>[
     if (items != null && items.isNotEmpty)
@@ -8834,7 +8838,7 @@ void showImagePreviewDialog(
   if (effectiveItems.isEmpty) return;
   final clampedIndex = initialIndex.clamp(0, effectiveItems.length - 1);
   if (owner != null) {
-    showAndroidTemporaryImageGallery(
+    showTemporaryImageGallery(
       context,
       owner: owner,
       images: [

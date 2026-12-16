@@ -18,6 +18,13 @@ import 'temporary_attachment_image.dart';
 /// active chat after a download or transition has already started.
 ChatSessionScope? androidTemporaryPreviewOwner(BuildContext context) {
   if (!GrassBagNativeBridge.instance.isAndroidNative) return null;
+  return currentTemporaryPreviewOwner(context);
+}
+
+/// An explicitly tagged private preview uses the current chat scope on every
+/// platform. Do not make untagged platform entry points opt in implicitly.
+ChatSessionScope? currentTemporaryPreviewOwner(BuildContext context) {
+  if (!context.mounted) return null;
   final owner = ProviderScope.containerOf(context, listen: false)
       .read(appProvider)
       .chatScope;
@@ -49,7 +56,7 @@ void showAndroidTemporaryAttachmentPreview(
   ));
 }
 
-void showAndroidTemporaryImageGallery(
+void showTemporaryImageGallery(
   BuildContext context, {
   required ChatSessionScope owner,
   required List<({String name, Uint8List? bytes})> images,

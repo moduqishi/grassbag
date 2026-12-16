@@ -1677,7 +1677,10 @@ class TurnView extends ConsumerWidget {
         turnId: turn.turnId,
         sourceLabel: 'AI 回复',
       ),
-      child: _TurnEntrance(animate: animateEntrance, child: body),
+      child: _ModelTurnOwnership(
+        key: ValueKey(turn.stableKey),
+        child: _TurnEntrance(animate: animateEntrance, child: body),
+      ),
     );
   }
 }
@@ -7924,6 +7927,136 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
 }
 
 /// Inline rounded thumbnail strip for `ToolStep.images` (`phone_screenshot` & MCP vision tool outputs).
+bool _isModelWebImage(String raw) {
+  final uri = Uri.tryParse(raw.trim());
+  return uri != null && (uri.scheme == 'https' || uri.scheme == 'http' ||
+      (uri.hasAuthority && !uri.hasScheme));
+}
+
+bool _canLoadPrivateModelImage(String raw, GrassBagController ctrl) {
+  final uri = Uri.tryParse(raw.trim());
+  // Native transport rejects redirects. On Web the browser's request stack
+  // may follow a host redirect, so a temporary chat doesn't autoload URLs.
+  return !kIsWeb && uri != null && uri.hasScheme && uri.userInfo.isEmpty &&
+      ctrl.isSameOriginAsActiveHost(raw);
+}
+
+// A temporary result cannot adopt an ordinary identity when an older
+// bubble is still mounted during a route/turn transition.
+class _ModelTurnOrigin extends InheritedWidget {
+  const _ModelTurnOrigin({required this.privateOwner, required super.child});
+
+  final ChatSessionScope? privateOwner;
+
+  @override
+  bool updateShouldNotify(_ModelTurnOrigin oldWidget) =>
+      privateOwner != oldWidget.privateOwner;
+}
+
+class _ModelTurnOwnership extends ConsumerStatefulWidget {
+  const _ModelTurnOwnership({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  ConsumerState<_ModelTurnOwnership> createState() => _ModelTurnOwnershipState();
+}
+
+class _ModelTurnOwnershipState extends ConsumerState<_ModelTurnOwnership> {
+  ChatSessionScope? _owner;
+
+  @override
+  void initState() {
+    super.initState();
+    final scope = ref.read(appProvider).chatScope;
+    if (scope.temporary) _owner = scope;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final live = ref.watch(
+      appProvider.select((s) => s.isTemporaryChat ? s.chatScope : null),
+    );
+    final prior = _owner;
+    if (prior != null && live != null && prior.host == live.host &&
+        prior.generation == live.generation &&
+        (prior.session == null || prior.session!.startsWith('pending-session-')) &&
+        live.session != null && !live.session!.startsWith('pending-session-')) {
+      // The same new turn can be mounted before its real session ID exists.
+      // The host and generation are unchanged only for this promotion.
+      _owner = live;
+    }
+    return _ModelTurnOrigin(privateOwner: _owner, child: widget.child);
+  }
+}
+
+class _ScopedModelMedia extends ConsumerStatefulWidget {
+  const _ScopedModelMedia({required this.builder});
+
+  final Widget Function(BuildContext, WidgetRef, ChatSessionScope?) builder;
+
+  @override
+  ConsumerState<_ScopedModelMedia> createState() => _ScopedModelMediaState();
+}
+
+class _ScopedModelMediaState extends ConsumerState<_ScopedModelMedia> {
+  ChatSessionScope? _originalTemporaryOwner;
+
+  @override
+  void initState() {
+    super.initState();
+    final owner = ref.read(appProvider).chatScope;
+    if (owner.temporary) _originalTemporaryOwner = owner;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final live = ref.watch(
+      appProvider.select((s) => s.isTemporaryChat ? s.chatScope : null),
+    );
+    final turnOrigin = context.dependOnInheritedWidgetOfExactType<_ModelTurnOrigin>();
+    final original = turnOrigin?.privateOwner ?? _originalTemporaryOwner;
+    if (original != null && live != original) return const SizedBox.shrink();
+    return widget.builder(context, ref, live);
+  }
+}
+
+class _PrivateModelImageNotice extends StatelessWidget {
+  const _PrivateModelImageNotice({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return GrassBagFresnelGlassSurface(
+      borderRadius: 14,
+      tintColor: t.fill1,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(CupertinoIcons.photo, size: 19, color: t.text3),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (label.isNotEmpty)
+                  Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: t.text2, fontSize: 12)),
+                Text('临时聊天不会自动加载外部图片',
+                    style: TextStyle(color: t.text3, fontSize: 11)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ToolResultImageStrip extends ConsumerWidget {
   const _ToolResultImageStrip({
     required this.images,
@@ -7937,7 +8070,7 @@ class _ToolResultImageStrip extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final thumbCachePx = (96 * dpr).round().clamp(128, 384);
-    return Wrap(
+    return _ScopedModelMedia(builder: (context, ref, owner) => Wrap(
       spacing: 8,
       runSpacing: 8,
       children: [
@@ -7949,9 +8082,10 @@ class _ToolResultImageStrip extends ConsumerWidget {
                 ? images[i]['name'].toString().trim()
                 : toolTitle,
             thumbCachePx: thumbCachePx,
+            temporaryOwner: owner,
           ),
       ],
-    );
+    ));
   }
 }
 
@@ -7961,11 +8095,13 @@ class _ToolResultSingleThumb extends ConsumerStatefulWidget {
     required this.imageMeta,
     required this.title,
     required this.thumbCachePx,
+    required this.temporaryOwner,
   });
 
   final Map<String, dynamic> imageMeta;
   final String title;
   final int thumbCachePx;
+  final ChatSessionScope? temporaryOwner;
 
   @override
   ConsumerState<_ToolResultSingleThumb> createState() => _ToolResultSingleThumbState();
@@ -7981,9 +8117,47 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
     _resolveBytes();
   }
 
+  @override
+  void didUpdateWidget(covariant _ToolResultSingleThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.temporaryOwner != widget.temporaryOwner ||
+        (widget.temporaryOwner != null && !identical(oldWidget.imageMeta, widget.imageMeta))) {
+      _bytes = null;
+      _failed = false;
+      unawaited(_resolveBytes());
+    }
+  }
+
+  String? _externalOnlySource() {
+    final m = widget.imageMeta;
+    if (m['bytes'] is Uint8List || (m['attachmentId'] ?? m['id'] ?? m['fileId']) != null) {
+      return null;
+    }
+    final inline = m['data']?.toString().trim() ?? '';
+    if (inline.isNotEmpty && !_isModelWebImage(inline)) return null;
+    for (final k in const ['url', 'previewUrl', 'src', 'uri', 'data']) {
+      final value = m[k]?.toString().trim();
+      if (value != null && _isModelWebImage(value)) return value;
+    }
+    return null;
+  }
+
   Future<void> _resolveBytes() async {
     final m = widget.imageMeta;
     final epoch = _attachmentLoadEpoch;
+    final owner = widget.temporaryOwner;
+    bool current() {
+      if (!mounted || epoch != _attachmentLoadEpoch ||
+          widget.temporaryOwner != owner || !identical(m, widget.imageMeta)) {
+        return false;
+      }
+      try {
+        return owner == null || owner == ref.read(appProvider).chatScope;
+      } on StateError {
+        return false;
+      }
+    }
+    if (!current() || (owner != null && _externalOnlySource() != null)) return;
     final rawBytes = m['bytes'];
     if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
       _bytes = rawBytes;
@@ -7993,7 +8167,7 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
     if (inlineData.isNotEmpty) {
       final cleanB64 = inlineData.contains(',') ? inlineData.split(',').last : inlineData;
       final cacheKey = 'tool-inline:${cleanB64.hashCode}:${cleanB64.length}';
-      final cached = _getCachedAttachmentBytes(cacheKey);
+      final cached = owner == null ? _getCachedAttachmentBytes(cacheKey) : null;
       if (cached != null) {
         _bytes = cached;
         return;
@@ -8001,8 +8175,8 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
       final decoded = cleanB64.length > _kAsyncDecodeThresholdChars
           ? await compute(_decodeBase64Payload, cleanB64)
           : _decodeBase64Payload(cleanB64);
-      if (!mounted || epoch != _attachmentLoadEpoch) return;
-      if (decoded.isNotEmpty) {
+      if (!current()) return;
+      if (owner == null && decoded.isNotEmpty) {
         _putCachedAttachmentBytes(cacheKey, decoded);
       }
       setState(() {
@@ -8032,7 +8206,7 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
           width: (m['width'] as num?)?.toInt(),
           height: (m['height'] as num?)?.toInt(),
         );
-    if (!mounted || epoch != _attachmentLoadEpoch) return;
+    if (!current()) return;
     setState(() {
       if (dl == null || dl.isEmpty) {
         _failed = true;
@@ -8045,6 +8219,11 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final owner = widget.temporaryOwner;
+    final source = owner == null ? null : _externalOnlySource();
+    if (source != null && owner != null) {
+      return _PrivateModelImageNotice(label: widget.title);
+    }
     final bytes = _bytes;
     return GestureDetector(
       onTap: bytes != null
@@ -8052,6 +8231,7 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
                 context,
                 bytes: bytes,
                 title: widget.title,
+                temporaryOwner: owner,
                 mimeType: (widget.imageMeta['mediaType'] ?? widget.imageMeta['mimeType'])?.toString(),
               )
           : null,
@@ -8071,14 +8251,11 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
             child: ColoredBox(
               color: t.fill1,
               child: bytes != null
-                  ? Image.memory(
-                      bytes,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      cacheWidth: widget.thumbCachePx,
-                      errorBuilder: (_, __, ___) => Center(
-                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                      ),
+                  ? _attachmentThumbnailImage(
+                      bytes: bytes,
+                      edge: widget.thumbCachePx,
+                      iconColor: t.primary,
+                      temporaryOwner: owner,
                     )
                   : Center(
                       child: _failed
@@ -11458,12 +11635,21 @@ class _AssistantBodyState extends State<_AssistantBody>
           padding: const EdgeInsets.only(top: 4, bottom: 10),
           child: Align(
             alignment: Alignment.centerLeft,
-            child: _MarkdownImageCard(
-              imageUrl: blk.imageUrl,
-              altText: blk.body,
-              gallery: gallery,
-              galleryIndex: galleryIdx,
-            ),
+            child: _ScopedModelMedia(builder: (context, ref, owner) {
+              final ctrl = ref.read(appProvider.notifier);
+              if (owner != null && _isModelWebImage(blk.imageUrl) &&
+                  !_canLoadPrivateModelImage(blk.imageUrl, ctrl)) {
+                return _PrivateModelImageNotice(label: blk.body);
+              }
+              return _MarkdownImageCard(
+                key: ValueKey(owner),
+                temporaryOwner: owner,
+                imageUrl: blk.imageUrl,
+                altText: blk.body,
+                gallery: gallery,
+                galleryIndex: galleryIdx,
+              );
+            }),
           ),
         );
       case _MdBlockKind.table:
@@ -16116,24 +16302,27 @@ class _StreamingBlockInkRevealState extends State<_StreamingBlockInkReveal>
 /// Stateful inline Markdown image card with smooth shimmer placeholder, 180ms fade-in,
 /// zero duplicate alt-text on error, one-tap retry with imageCache eviction, external open,
 /// and swipeable gallery lightbox launch.
-class _MarkdownImageCard extends StatefulWidget {
+class _MarkdownImageCard extends ConsumerStatefulWidget {
   const _MarkdownImageCard({
+    super.key,
+    required this.temporaryOwner,
     required this.imageUrl,
     required this.altText,
     required this.gallery,
     required this.galleryIndex,
   });
 
+  final ChatSessionScope? temporaryOwner;
   final String imageUrl;
   final String altText;
   final List<GrassBagImagePreviewItem> gallery;
   final int galleryIndex;
 
   @override
-  State<_MarkdownImageCard> createState() => _MarkdownImageCardState();
+  ConsumerState<_MarkdownImageCard> createState() => _MarkdownImageCardState();
 }
 
-class _MarkdownImageCardState extends State<_MarkdownImageCard> {
+class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
   // Globally unique per mounted card so repeated image URLs across turns or within
   // the same message never collide on Flutter's Hero tag registry.
   late final Object _heroTag = Object();
@@ -16145,6 +16334,16 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   bool get _isHttp =>
       widget.imageUrl.startsWith('http://') || widget.imageUrl.startsWith('https://');
   bool get _isDataUri => widget.imageUrl.startsWith('data:image/');
+
+  bool _ownerCurrent() {
+    if (!mounted) return false;
+    try {
+      final live = ref.read(appProvider).chatScope;
+      return widget.temporaryOwner == null ? !live.temporary : live == widget.temporaryOwner;
+    } on StateError {
+      return false;
+    }
+  }
 
   @override
   void initState() {
@@ -16165,10 +16364,15 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   Future<void> _loadLocalOrDataBytesIfNeeded() async {
     final epoch = _attachmentLoadEpoch;
     final url = widget.imageUrl;
-    bool current() => mounted && epoch == _attachmentLoadEpoch && widget.imageUrl == url;
+    bool current() => _ownerCurrent() && epoch == _attachmentLoadEpoch && widget.imageUrl == url;
+    if (!_ownerCurrent()) return;
     if (_isHttp) {
       final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
-      if (!ctrl.isSameOriginAsActiveHost(widget.imageUrl)) return;
+      if (widget.temporaryOwner == null
+          ? !ctrl.isSameOriginAsActiveHost(widget.imageUrl)
+          : !_canLoadPrivateModelImage(widget.imageUrl, ctrl)) {
+        return;
+      }
       setState(() => _loadingLocal = true);
       final bytes = await ctrl.fetchAuthenticatedHostBytes(widget.imageUrl);
       if (!current()) return;
@@ -16183,7 +16387,12 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
       final comma = widget.imageUrl.indexOf(',');
       final b64 = comma >= 0 ? widget.imageUrl.substring(comma + 1) : '';
       final cacheKey = 'md-data:${b64.hashCode}:${b64.length}';
-      final cached = _getCachedAttachmentBytes(cacheKey);
+      if (widget.temporaryOwner != null &&
+          b64.length > (temporaryAttachmentMaxInputBytes + 2) ~/ 3 * 4) {
+        setState(() => _hasError = true);
+        return;
+      }
+      final cached = widget.temporaryOwner == null ? _getCachedAttachmentBytes(cacheKey) : null;
       if (cached != null) {
         _localBytes = cached;
         return;
@@ -16193,7 +16402,9 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
           ? await compute(_decodeBase64Payload, b64)
           : _decodeBase64Payload(b64);
       if (!current()) return;
-      if (decoded.isNotEmpty) _putCachedAttachmentBytes(cacheKey, decoded);
+      if (widget.temporaryOwner == null && decoded.isNotEmpty) {
+        _putCachedAttachmentBytes(cacheKey, decoded);
+      }
       setState(() {
         _loadingLocal = false;
         _localBytes = decoded.isEmpty ? null : decoded;
@@ -16223,9 +16434,11 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   }
 
   void _retry() {
+    if (!_ownerCurrent()) return;
     GrassBagHaptics.selection();
     final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
-    if (_isHttp && !ctrl.isSameOriginAsActiveHost(widget.imageUrl)) {
+    if (widget.temporaryOwner == null && _isHttp &&
+        !ctrl.isSameOriginAsActiveHost(widget.imageUrl)) {
       PaintingBinding.instance.imageCache.evict(NetworkImage(widget.imageUrl));
       setState(() {
         _hasError = false;
@@ -16241,15 +16454,18 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   }
 
   void _openLightbox(BuildContext context) {
+    if (!_ownerCurrent()) return;
     if (_localBytes != null) {
       showImagePreviewDialog(
         context,
         bytes: _localBytes,
+        temporaryOwner: widget.temporaryOwner,
         title: widget.altText.isEmpty ? '图片预览' : widget.altText,
         heroTag: _heroTag,
       );
       return;
     }
+    if (widget.temporaryOwner != null) return;
     if (widget.gallery.isNotEmpty) {
       final safeIdx = widget.galleryIndex.clamp(0, widget.gallery.length - 1);
       showImagePreviewDialog(
@@ -16313,9 +16529,17 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
             Flexible(
               child: Hero(
                 tag: _heroTag,
-                child: (!_isHttp || _localBytes != null || _loadingLocal)
+                child: (!_isHttp || _localBytes != null || _loadingLocal ||
+                    widget.temporaryOwner != null)
                     ? (_localBytes != null
-                        ? Image.memory(
+                        ? widget.temporaryOwner != null
+                            ? TemporaryAttachmentRaster(
+                                owner: widget.temporaryOwner!,
+                                bytes: _localBytes!,
+                                maxEdge: 900,
+                                fallback: Center(child: Icon(CupertinoIcons.photo, color: t.text3)),
+                              )
+                            : Image.memory(
                             _localBytes!,
                             cacheWidth: 900,
                             fit: BoxFit.contain,
@@ -16456,6 +16680,7 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
                             const SizedBox(width: 6),
                             GrassBagSpringTap(
                               onTap: () async {
+                                if (!_ownerCurrent() || widget.temporaryOwner != null) return;
                                 ProviderContainer? container;
                                 try {
                                   container = ProviderScope.containerOf(context, listen: false);

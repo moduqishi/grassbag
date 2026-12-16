@@ -200,9 +200,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val adbPrivilegeListener: (Map<String, Any?>) -> Unit = { payload ->
         sendEvent("adb_privilege_state", payload)
     }
-    private val virtualDisplayListener: (Map<String, Any?>) -> Unit = { payload ->
-        sendEvent("virtual_display_state", payload)
-    }
+    private val virtualDisplayListener: () -> Unit = { enqueueVirtualDisplayState() }
 
     private fun sanitizeCacheFileName(raw: String?): String? {
         val clean = raw?.trim() ?: return null
@@ -444,7 +442,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runBg {
             if (!detached) {
                 sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
-                sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
+                enqueueVirtualDisplayState()
             }
         }
         flushPendingNotificationActions()
@@ -462,7 +460,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runBg {
             if (!detached) {
                 sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
-                sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
+                enqueueVirtualDisplayState()
             }
         }
         flushPendingNotificationActions()
@@ -582,6 +580,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     override fun onCancel(arguments: Any?) {
         eventSink = null
+    }
+
+    private fun enqueueVirtualDisplayState() {
+        mainHandler.post {
+            if (!detached) {
+                runCatching {
+                    eventSink?.success(mapOf(
+                        "type" to "virtual_display_state",
+                        "data" to VirtualDisplayController.eventStatusMap()
+                    ))
+                }
+            }
+        }
     }
 
     private fun sendEvent(type: String, payload: Map<String, Any?>) {
@@ -1002,7 +1013,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     if (!enabled && VirtualDisplayController.isActive()) {
                         VirtualDisplayController.stop(hideMonitor = true)
                     }
-                    sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
+                    enqueueVirtualDisplayState()
                     replySafe(result) { it.success(true) }
                 }
             }

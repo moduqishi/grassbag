@@ -69,7 +69,7 @@ object VirtualDisplayController {
     private val lock = Any()
     private val launchLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val stateListeners = CopyOnWriteArraySet<(Map<String, Any?>) -> Unit>()
+    private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
 
     @Volatile
     private var appCtx: Context? = null
@@ -97,6 +97,7 @@ object VirtualDisplayController {
     private class DisplayLifecycle {
         var callbackPaused = false
         var effectivePaused = false
+        @Volatile var removed = false
     }
     @Volatile
     private var displayLifecycle: DisplayLifecycle? = null
@@ -129,18 +130,17 @@ object VirtualDisplayController {
     @Volatile
     private var inputReflectionAttempted: Boolean = false
 
-    fun addStateListener(listener: (Map<String, Any?>) -> Unit) {
+    fun addStateListener(listener: () -> Unit) {
         stateListeners.add(listener)
     }
 
-    fun removeStateListener(listener: (Map<String, Any?>) -> Unit) {
+    fun removeStateListener(listener: () -> Unit) {
         stateListeners.remove(listener)
     }
 
     private fun notifyStateChanged() {
-        val snap = statusMap()
         for (l in stateListeners) {
-            runCatching { l(snap) }
+            runCatching { l() }
         }
     }
 
@@ -148,7 +148,7 @@ object VirtualDisplayController {
 
     fun activeDisplayId(): Int = synchronized(lock) {
         val id = currentDisplayId
-        if (id > Display.DEFAULT_DISPLAY &&
+        if (id > Display.DEFAULT_DISPLAY && displayLifecycle?.removed != true &&
             runCatching { virtualDisplay?.display?.let { it.displayId == id && it.isValid } == true }
                 .getOrDefault(false)
         ) id else Display.INVALID_DISPLAY
@@ -157,6 +157,7 @@ object VirtualDisplayController {
     /** Serialize selecting virtual mode, creating a display, and dispatching global shortcuts. */
     internal fun setVirtualModePreference(enabled: Boolean) = synchronized(lock) {
         SafetyGate.setVirtualDisplayEnabled(enabled)
+        recordDisplayEventOwnerLocked()
     }
 
     private fun permitsMainOnlySystemIntentLocked(requested: String, fixedDisplayId: Int?): Boolean =
@@ -241,22 +242,56 @@ object VirtualDisplayController {
 
     fun currentAppLabel(): String = lastLaunchedLabel
 
-    fun statusMap(): Map<String, Any?> = mapOf(
-        "active" to isActive(),
-        "enabled" to SafetyGate.isVirtualDisplayEnabled(),
-        "displayId" to activeDisplayId(),
-        "width" to currentWidth,
-        "height" to currentHeight,
-        "densityDpi" to currentDensityDpi,
-        "tier" to currentTier,
-        "appPackage" to lastLaunchedPackage,
-        "appLabel" to lastLaunchedLabel,
-        "monitorVisible" to VirtualDisplayMonitorOverlay.peekInstance()?.isVisible().let { it == true },
-        "monitorDocked" to VirtualDisplayMonitorOverlay.peekInstance()?.isDocked().let { it == true },
-        "monitorInteractive" to VirtualDisplayMonitorOverlay.peekInstance()?.isInteractive().let { it == true },
-        "privilegeChannel" to AdbPrivilegeController.activePrivilegeChannel(),
-        "lastError" to lastError
-    )
+    private data class DisplayEventOwner(val enabled: Boolean, val displayId: Int, val appLabel: String)
+
+    @Volatile
+    private var displayEventOwner = DisplayEventOwner(SafetyGate.isVirtualDisplayEnabled(), Display.INVALID_DISPLAY, "")
+
+    // Writers already hold the display lock. Main delivery reads the immutable
+    // tuple without waiting on a display lock, a Binder lookup or an ADB probe.
+    private fun recordDisplayEventOwnerLocked() {
+        val id = if (displayLifecycle?.removed == true) Display.INVALID_DISPLAY else currentDisplayId
+        displayEventOwner = DisplayEventOwner(
+            SafetyGate.isVirtualDisplayEnabled(), id,
+            if (id > Display.DEFAULT_DISPLAY) lastLaunchedLabel else ""
+        )
+    }
+
+    internal fun eventStatusMap(): Map<String, Any?> {
+        val owner = displayEventOwner
+        return mapOf(
+            "enabled" to owner.enabled,
+            "active" to (owner.displayId > Display.DEFAULT_DISPLAY),
+            "displayId" to owner.displayId,
+            "appLabel" to owner.appLabel
+        )
+    }
+
+    fun statusMap(): Map<String, Any?> {
+        // Use one owner read for both active and ID, plus its metadata.
+        val owned = synchronized(lock) {
+            val id = activeDisplayId()
+            mapOf(
+                "active" to (id != Display.INVALID_DISPLAY),
+                "enabled" to SafetyGate.isVirtualDisplayEnabled(),
+                "displayId" to id,
+                "width" to currentWidth,
+                "height" to currentHeight,
+                "densityDpi" to currentDensityDpi,
+                "tier" to currentTier,
+                "appPackage" to lastLaunchedPackage,
+                "appLabel" to lastLaunchedLabel,
+                "lastError" to lastError
+            )
+        }
+        val monitor = VirtualDisplayMonitorOverlay.peekInstance()
+        return owned + mapOf(
+            "monitorVisible" to (monitor?.isVisible() == true),
+            "monitorDocked" to (monitor?.isDocked() == true),
+            "monitorInteractive" to (monitor?.isInteractive() == true),
+            "privilegeChannel" to AdbPrivilegeController.activePrivilegeChannel()
+        )
+    }
 
     fun statusJson(): JSONObject = JSONObject().apply {
         for ((k, v) in statusMap()) {
@@ -380,6 +415,7 @@ object VirtualDisplayController {
                 observeDisplayStateLocked(vd.display)
                 relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
             }
+            recordDisplayEventOwnerLocked()
             watchDisplayState(dm, lifecycle, dispId, handler)
             readerThread = thread
             readerHandler = handler.takeIf { reader != null }
@@ -613,8 +649,22 @@ object VirtualDisplayController {
             }
             override fun onDisplayRemoved(id: Int) {
                 if (id != displayId) return
-                synchronized(lastFrameLock) {
-                    if (displayLifecycle === lifecycle) observeDisplayStateLocked(null)
+                val removedCurrent = synchronized(lock) {
+                    synchronized(lastFrameLock) {
+                        if (displayLifecycle !== lifecycle || currentDisplayId != id || lifecycle.removed) {
+                            false
+                        } else {
+                            lifecycle.removed = true
+                            observeDisplayStateLocked(null)
+                            recordDisplayEventOwnerLocked()
+                            true
+                        }
+                    }
+                }
+                if (removedCurrent) mainHandler.post {
+                    // The listener can run after stop/recreate; never publish a
+                    // former owner's removal as the new display's state.
+                    if (displayLifecycle === lifecycle && currentDisplayId == id) notifyStateChanged()
                 }
             }
         }
@@ -636,7 +686,7 @@ object VirtualDisplayController {
         val lifecycle = displayLifecycle ?: return
         // setSurface(null) can turn the display OFF without delivering
         // VirtualDisplay.Callback.onPaused(). Honor both independent signals.
-        val paused = lifecycle.callbackPaused || display?.displayId != currentDisplayId ||
+        val paused = lifecycle.removed || lifecycle.callbackPaused || display?.displayId != currentDisplayId ||
             !display.isValid || display.state != Display.STATE_ON
         if (paused == lifecycle.effectivePaused) return
         lifecycle.effectivePaused = paused
@@ -689,6 +739,7 @@ object VirtualDisplayController {
         currentTier = "inactive"
         lastLaunchedPackage = ""
         lastLaunchedLabel = ""
+        recordDisplayEventOwnerLocked()
         if (prevId != Display.INVALID_DISPLAY) Log.i(TAG, "VirtualDisplay stopped: id=$prevId")
         return prevId
     }
@@ -839,6 +890,7 @@ object VirtualDisplayController {
             if (attachedSurface?.isValid != true) return noFrameError(displayId)
             lastLaunchedPackage = pkg
             lastLaunchedLabel = appLabel
+            recordDisplayEventOwnerLocked()
         }
         VirtualDisplayMonitorOverlay.getInstance(ctx).updateStatus(
             actionLabel = if (isUrl) "打开网页链接" else "打开「$appLabel」",

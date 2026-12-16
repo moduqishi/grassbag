@@ -5383,8 +5383,7 @@ class RuntimeController private constructor(
 
             val (label, registry) = source
             val stageOrdinal = if (index == 0) 48 else 54
-            val message = if (index == 0) "正在通过国内镜像下载并解包 DSH"
-                else "镜像未完成，正在通过 npm 官方源下载并解包 DSH"
+            val message = "线路 ${index + 1} / ${sources.size} · $label：正在下载并安装 DSH"
             sendProgress("upgrade_npm", stageOrdinal, message, mapOf("canCancel" to true), force = true)
             appendLog("[upgrade] staging $spec from $label")
             val pb = buildProotProcess(
@@ -5418,7 +5417,7 @@ class RuntimeController private constructor(
                     isCancelled = control::isCancelled,
                     onWaiting = { elapsed ->
                         sendProgress(
-                            "upgrade_npm", stageOrdinal, "$message · 已等待 ${elapsed / 1000} 秒",
+                            "upgrade_npm", stageOrdinal, "$message（已进行 ${elapsed / 1000} 秒）",
                             mapOf("canCancel" to true),
                         )
                     },
@@ -5440,6 +5439,8 @@ class RuntimeController private constructor(
                 val code = process.exitValue()
                 if (code == 0) {
                     try {
+                        sendProgress("upgrade_verify", 70, "下载和安装已完成，正在校验备用核心…",
+                            mapOf("canCancel" to true), force = true)
                         verifyStagedCore(candidate, version)
                         return@installCoreWithSourceFallback null
                     } catch (failure: Exception) {

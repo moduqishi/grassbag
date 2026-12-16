@@ -27,6 +27,7 @@ import '../web/web_embed.dart';
 import 'app_update_sheet.dart';
 import 'dsh_dynamic_sections.dart';
 import 'dsh_settings_sheets.dart';
+import 'local_runtime_progress.dart';
 import 'model_config_view.dart';
 import 'permissions_center_page.dart';
 import 'phone_control_view.dart';
@@ -2369,7 +2370,11 @@ class _SettingsDetailBody extends ConsumerWidget {
                         ),
                   showChevron: true,
                 ),
-                if (isAndroidLocal && (!rt.initialized || !rt.engineRunning))
+                // The detail page owns A/B upgrade progress and controls.
+                // Do not show bootstrap controls during its brief engine restart.
+                if (isAndroidLocal &&
+                    !state.runtimeProgressStage.startsWith('upgrade_') &&
+                    (!rt.initialized || !rt.engineRunning))
                   Padding(
                     padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
                     child: Column(
@@ -3828,7 +3833,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final macCatalog = appState.macDshCatalog;
       final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
       final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
-      final coreUpdateRunning = isAndroidLocal && appState.runtimeProgressStage.startsWith('upgrade_');
+      final progressStage = appState.runtimeProgressStage;
+      final coreUpdateRunning = isAndroidLocal && progressStage.startsWith('upgrade_');
+      final coreUpdateStep = coreUpdateRunning ? localCoreUpdateStep(progressStage) : null;
       final macConfiguredMode = (macCatalog['configuredMode']?.toString().trim().isNotEmpty == true)
           ? macCatalog['configuredMode'].toString().trim().toLowerCase()
           : (rt.configuredExecutorMode.isNotEmpty &&
@@ -4114,6 +4121,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (coreUpdateStep != null) ...[
+                    Text(
+                      '更新核心 · 第 $coreUpdateStep / 4 步',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                    const SizedBox(height: 4),
+                  ],
                   Row(
                     children: [
                       Expanded(
@@ -4121,7 +4135,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           appState.runtimeProgressMsg.isNotEmpty
                               ? appState.runtimeProgressMsg
                               : '正在部署本机容器…',
-                          maxLines: coreUpdateRunning ? 2 : 1,
+                          maxLines: coreUpdateRunning ? 3 : 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 12, color: t.text2),
                         ),
@@ -4292,9 +4306,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 ),
                 subtitle: Text(containerDisplay),
                 trailing: () {
-                  final isBusy = isAndroidLocal &&
-                      (rt.engineState == 'starting' ||
-                          (appState.runtimeProgressPct > 0 && appState.runtimeProgressPct < 100));
+                  final isBusy = isAndroidLocal && localContainerIsInitializing(
+                    engineStarting: rt.engineState == 'starting',
+                    stage: progressStage,
+                    progress: appState.runtimeProgressPct,
+                  );
+                  final isRestartingCore = coreUpdateRunning &&
+                      progressStage == 'upgrade_switch' && rt.engineState == 'starting';
                   final isOk = isAndroidLocal ? rt.engineRunning : isConnected;
                   final macHostDetected = isMacLocal &&
                       containerDisplay.startsWith('macOS ') &&
@@ -4302,18 +4320,20 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   final isErr = isAndroidLocal
                       ? (rt.engineState == 'error' || host.lastError != null)
                       : (!macHostDetected && host.lastError != null);
-                  final label = isBusy
-                      ? '初始化中'
-                      : isOk
-                          ? '运行中'
-                          : macHostDetected
-                              ? '本机就绪'
-                              : isErr
-                                  ? '异常'
-                                  : (isAndroidLocal
-                                      ? (rt.initialized ? '已就绪' : '未部署')
-                                      : (containerDisplay.contains('检测中') ? '检测中' : '未连接'));
-                  final color = isBusy
+                  final label = isRestartingCore
+                      ? '启动中'
+                      : isBusy
+                          ? '初始化中'
+                          : isOk
+                              ? '运行中'
+                              : macHostDetected
+                                  ? '本机就绪'
+                                  : isErr
+                                      ? '异常'
+                                      : (isAndroidLocal
+                                          ? (rt.initialized ? '已就绪' : '未部署')
+                                          : (containerDisplay.contains('检测中') ? '检测中' : '未连接'));
+                  final color = isBusy || isRestartingCore
                       ? t.primary
                       : isOk
                           ? t.ok

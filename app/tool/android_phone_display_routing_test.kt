@@ -6,10 +6,11 @@ fun main() {
     var checked = 0
     fun expect(
         target: Target, request: String, current: Int = -1, enabled: Boolean = false,
-        mayStart: Boolean = false, fixed: Int? = null, node: Int? = null
+        mayStart: Boolean = false, fixed: Int? = null, node: Int? = null,
+        turn: Int? = null, assigned: Int = current
     ) {
-        val actual = PhoneDisplayRouting.decide(request, fixed, current, enabled, mayStart, node)
-        check(target == actual) { "requested=$request current=$current fixed=$fixed node=$node wanted=$target got=$actual" }
+        val actual = PhoneDisplayRouting.decide(request, fixed, current, enabled, mayStart, node, turn, assigned)
+        check(target == actual) { "requested=$request current=$current fixed=$fixed node=$node turn=$turn assigned=$assigned wanted=$target got=$actual" }
         checked++
     }
     expect(Target.Existing(0), "auto")
@@ -35,6 +36,23 @@ fun main() {
     expect(Target.Reject.STALE_NODE, "virtual", mayStart = true, node = 7)
     expect(Target.Reject.STALE_NODE, "auto", current = 7, node = 0)
     expect(Target.Existing(7), "virtual", current = 7, node = 7)
+    // Independent requests after a virtual action or explicit start, even with preference off.
+    for (enabled in listOf(false, true)) {
+        for (mayStart in listOf(false, true)) {
+            expect(Target.Existing(7), "auto", current = 7, enabled = enabled, mayStart = mayStart, turn = 7)
+            expect(Target.Reject.INACTIVE, "auto", enabled = enabled, mayStart = mayStart, turn = 7)
+            expect(Target.Reject.INACTIVE, "auto", enabled = enabled, mayStart = mayStart, turn = -1)
+            expect(Target.Reject.INACTIVE, "auto", enabled = enabled, mayStart = mayStart, assigned = 7)
+            expect(Target.Reject.INACTIVE, "auto", current = 8, enabled = enabled, mayStart = mayStart, turn = 7)
+            expect(Target.Existing(0), "main", current = 8, enabled = enabled, mayStart = mayStart, turn = 7)
+        }
+    }
+    expect(Target.Reject.INACTIVE, "virtual", current = 8, turn = 7)
+    expect(Target.Reject.INACTIVE, "virtual", turn = 7, node = 7)
+    expect(Target.StartVirtual, "virtual", turn = 7, mayStart = true)
+    expect(Target.Existing(8), "virtual", current = 8, turn = 7, mayStart = true)
+    expect(Target.Reject.STALE_NODE, "virtual", current = 8, node = 7, turn = 7, mayStart = true)
+
     fun systemIntent(
         allowed: Boolean,
         request: String = "auto",

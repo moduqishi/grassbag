@@ -1,7 +1,7 @@
 package dev.grassbag.grassbag
 
 /**
- * Presentation ownership only, not input authorization. An action must finish successfully
+ * Per-turn display affinity and presentation ownership, not input authorization. An action must finish successfully
  * AND the selected producer must supply a frame before a task can open a monitor.
  * A settings preview is never entered here.
  */
@@ -9,6 +9,8 @@ internal class PhoneDisplayTurns {
     class Turn(val session: String?, val id: String?) {
         var usedMain = false
         var usedVirtual = false
+        // A non-positive value means this turn lost its virtual target. Never map it to 0.
+        var virtualTarget: Int? = null
         val virtualOnly get() = usedVirtual && !usedMain
     }
 
@@ -28,6 +30,14 @@ internal class PhoneDisplayTurns {
         } else previous
         if (virtual) turn.usedVirtual = true else turn.usedMain = true
     }
+
+    @Synchronized fun bindVirtual(session: String?, id: String?, displayId: Int) {
+        val turn = active[key(session, id)] ?: return
+        if (matches(turn, session, id) && turn.usedVirtual) turn.virtualTarget = displayId
+    }
+
+    @Synchronized fun virtualTarget(session: String?, id: String?): Int? =
+        active[key(session, id)]?.takeIf { matches(it, session, id) }?.virtualTarget
 
     @Synchronized fun virtualOnly(session: String?, id: String?): Boolean {
         if (session == null && id == null) return active.isNotEmpty() && active.values.all { it.virtualOnly }

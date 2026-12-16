@@ -104,7 +104,11 @@ object VirtualDisplayController {
     private var lifecycleManager: DisplayManager? = null
     private var lifecycleListener: DisplayManager.DisplayListener? = null
 
-    data class FrameTicket internal constructor(val displayId: Int, val epoch: Long, val previewEpoch: Long)
+    data class FrameTicket internal constructor(val displayId: Int, val epoch: Long, val previewEpoch: Long) {
+        // Equality remains visual only: handoff can end on an unchanged frame. Delayed input
+        // also checks this separate epoch so it cannot outlive a control change.
+        internal val controls = MainHudPauseGeneration.shared.sample { false }
+    }
 
     @Volatile
     private var currentDisplayId: Int = Display.INVALID_DISPLAY
@@ -152,6 +156,20 @@ object VirtualDisplayController {
             runCatching { virtualDisplay?.display?.let { it.displayId == id && it.isValid } == true }
                 .getOrDefault(false)
         ) id else Display.INVALID_DISPLAY
+    }
+
+    /** Sample assigned and live IDs together: an invalid handle is not a main-screen selection. */
+    internal fun resolveTarget(
+        requested: String,
+        fixedDisplayId: Int?,
+        allowStartingVirtual: Boolean,
+        cachedNodeDisplayId: Int?,
+        turnVirtualDisplayId: Int?
+    ): PhoneDisplayRouting.Target = synchronized(lock) {
+        PhoneDisplayRouting.decide(
+            requested, fixedDisplayId, activeDisplayId(), SafetyGate.isVirtualDisplayEnabled(),
+            allowStartingVirtual, cachedNodeDisplayId, turnVirtualDisplayId, currentDisplayId
+        )
     }
 
     /** Serialize selecting virtual mode, creating a display, and dispatching global shortcuts. */
@@ -226,6 +244,14 @@ object VirtualDisplayController {
 
     internal fun isInputFrameCurrent(ticket: FrameTicket): Boolean = inputFrameTicket(ticket.displayId) == ticket
 
+    internal fun isDeferredInputCurrent(ticket: FrameTicket): Boolean =
+        isInputFrameCurrent(ticket) && MainHudPauseGeneration.shared.sameControlEpoch(ticket.controls)
+
+    internal fun <T : Any> withDeferredInputFrame(ticket: FrameTicket, submit: () -> T): T? = synchronized(lock) {
+        if (isDeferredInputCurrent(ticket)) submit() else null
+    }
+
+    // A DOWN already accepted by the platform still needs its matching UP on the same source.
     internal fun <T : Any> withCurrentInputFrame(ticket: FrameTicket, submit: () -> T): T? = synchronized(lock) {
         if (isInputFrameCurrent(ticket)) submit() else null
     }
@@ -234,7 +260,8 @@ object VirtualDisplayController {
         virtualError("virtual_input_incomplete", "未确认虚拟屏完成操作；不会重新发送或切到主屏。", displayId)
 
     private fun chooseInputFrame(displayId: Int, expected: FrameTicket?): FrameTicket? =
-        inputFrameTicket(displayId)?.takeIf { expected == null || expected == it }
+        if (expected == null) inputFrameTicket(displayId)
+        else expected.takeIf { it.displayId == displayId && isDeferredInputCurrent(it) }
 
     fun displaySize(): Pair<Int, Int> = currentWidth to currentHeight
 
@@ -915,38 +942,46 @@ object VirtualDisplayController {
             .put("alreadyVisible", alreadyVisible)
     }
 
-    /** Moves the currently active virtual-display app onto the physical Display 0 for manual user control. */
-    fun bringCurrentAppToMainDisplay(context: Context): Boolean {
+    /** An explicit manual handoff must not resurrect a cached or replaced app on the physical screen. */
+    fun bringCurrentAppToMainDisplay(
+        context: Context, expectedDisplayId: Int = activeDisplayId()
+    ): Boolean = synchronized(launchLock) {
         val ctx = context.applicationContext
-        val svc = GrassBagAccessibilityService.current()
-        val dispId = activeDisplayId()
-        val pkg = (if (dispId > Display.DEFAULT_DISPLAY) svc?.currentForegroundPackage(dispId) else null)
-            ?.takeIf { it.isNotBlank() && it != ctx.packageName }
-            ?: lastLaunchedPackage.takeIf { it.isNotBlank() }
-            ?: return false
-
+        val svc = GrassBagAccessibilityService.current() ?: return false
+        val frame = inputFrameTicket(expectedDisplayId) ?: return false
+        val source = svc.observedTopAppWindow(expectedDisplayId) ?: return false
+        val pkg = source.packageName.takeIf { it != ctx.packageName } ?: return false
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        val opts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
-        } else {
-            null
+        val opts = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
+        fun stillSelected() = GrassBagAccessibilityService.current() === svc && isInputFrameCurrent(frame) &&
+            svc.observedTopAppWindow(expectedDisplayId) == source
+        val submitted = synchronized(lock) {
+            if (!stillSelected()) return false
+            runCatching { svc.startActivity(intent, opts) }
         }
-        val launched = runCatching {
-            val launchCtx: Context = svc ?: ctx
-            if (opts != null) launchCtx.startActivity(intent, opts) else launchCtx.startActivity(intent)
-            true
-        }.getOrDefault(false)
-        if (!launched) {
+        if (submitted.isFailure) {
+            // A transport timeout/unknown result is not permission to launch twice.
+            if (submitted.exceptionOrNull() !is SecurityException || !stillSelected()) return false
             val comp = intent.component?.flattenToShortString() ?: return false
-            if (AdbPrivilegeController.activePrivilegeChannel() != "none") {
-                return AdbPrivilegeController.execPrivilegedShellSync(
+            if (AdbPrivilegeController.activePrivilegeChannel() == "none") return false
+            if (!AdbPrivilegeController.execPrivilegedShellSync(
                     "am start --display 0 -f 0x10000000 -n $comp",
-                    timeoutMs = 4_000L
+                    timeoutMs = 4_000L, beforeDispatch = ::stillSelected
                 ).ok
-            }
+            ) return false
         }
-        return launched
+        // A successful start request alone does not prove Android put the app on display 0.
+        val deadline = SystemClock.elapsedRealtime() + 1_800L
+        do {
+            if (GrassBagAccessibilityService.current() !== svc || activeDisplayId() != expectedDisplayId) return false
+            if (svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)?.packageName == pkg &&
+                svc.observedTopAppWindow(expectedDisplayId) != source
+            ) return true
+            if (Thread.currentThread().isInterrupted) return false
+            SystemClock.sleep(50L)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        false
     }
 
     // -------------------------------------------------------------------------
@@ -1022,7 +1057,7 @@ object VirtualDisplayController {
             source = InputDevice.SOURCE_TOUCHSCREEN
         }
         val directDownOk = try {
-            (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false)
+            (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false)
         } finally {
             down.recycle()
         }
@@ -1057,7 +1092,7 @@ object VirtualDisplayController {
             if (a11yRes.optBoolean("ok", false)) {
                 return a11yRes.put("display", "virtual").put("displayId", dispId)
             }
-            if (a11yRes.optString("reason") in setOf("gesture_timeout", "gesture_cancelled")) {
+            if (!MainHudPauseGeneration.canRetryGesture(a11yRes.optString("reason"), a11yRes.optBoolean("blocked"))) {
                 return incompleteVirtualInput(dispId)
             }
         }
@@ -1070,7 +1105,10 @@ object VirtualDisplayController {
             val yi = cy.toInt()
             val cmd = if (dur >= 350L) "input -d $dispId swipe $xi $yi $xi $yi $dur" else "input -d $dispId tap $xi $yi"
             if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
-            val sh = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L)
+            val sh = AdbPrivilegeController.execPrivilegedShellSync(
+                cmd, timeoutMs = 4_000L, beforeDispatch = { isDeferredInputCurrent(frame) }
+            )
+            if (sh.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return inputFrameError(dispId)
             if (sh.ok) {
                 return JSONObject()
                     .put("ok", true)
@@ -1110,7 +1148,7 @@ object VirtualDisplayController {
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx1, cy1, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
-            val started = try { (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false) } finally { down.recycle() }
+            val started = try { (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false) } finally { down.recycle() }
             if (started) {
                 val stepSleep = (dur / steps).coerceAtLeast(8L)
                 for (i in 1..steps) {
@@ -1150,7 +1188,7 @@ object VirtualDisplayController {
             if (a11yRes.optBoolean("ok", false)) {
                 return a11yRes.put("display", "virtual").put("displayId", dispId)
             }
-            if (a11yRes.optString("reason") in setOf("gesture_timeout", "gesture_cancelled")) {
+            if (!MainHudPauseGeneration.canRetryGesture(a11yRes.optString("reason"), a11yRes.optBoolean("blocked"))) {
                 return incompleteVirtualInput(dispId)
             }
         }
@@ -1161,7 +1199,10 @@ object VirtualDisplayController {
         if (channel != "none") {
             val cmd = "input -d $dispId swipe ${cx1.toInt()} ${cy1.toInt()} ${cx2.toInt()} ${cy2.toInt()} $dur"
             if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
-            val sh = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L)
+            val sh = AdbPrivilegeController.execPrivilegedShellSync(
+                cmd, timeoutMs = 4_500L, beforeDispatch = { isDeferredInputCurrent(frame) }
+            )
+            if (sh.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return inputFrameError(dispId)
             if (sh.ok) {
                 return JSONObject()
                     .put("ok", true)
@@ -1192,7 +1233,7 @@ object VirtualDisplayController {
             now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
         )
-        if (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(kDown, dispId) } == true) {
+        if (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(kDown, dispId) } == true) {
             val kUp = KeyEvent(
                 now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0, 0,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
@@ -1213,7 +1254,10 @@ object VirtualDisplayController {
         val channel = AdbPrivilegeController.activePrivilegeChannel()
         if (channel != "none") {
             if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
-            val sh = AdbPrivilegeController.execPrivilegedShellSync("input -d $dispId keyevent $keyCode", timeoutMs = 3_500L)
+            val sh = AdbPrivilegeController.execPrivilegedShellSync(
+                "input -d $dispId keyevent $keyCode", timeoutMs = 3_500L, beforeDispatch = { isDeferredInputCurrent(frame) }
+            )
+            if (sh.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return inputFrameError(dispId)
             if (sh.ok) {
                 return JSONObject()
                     .put("ok", true)

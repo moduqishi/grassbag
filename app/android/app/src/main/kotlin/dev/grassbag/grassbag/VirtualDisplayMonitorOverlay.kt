@@ -112,14 +112,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var refreshMonitorChrome: (() -> Unit)? = null
     private var disposeMonitorChrome: (() -> Unit)? = null
     private var statusDotView: View? = null
-    private var dockLabelView: TextView? = null
     private var snapAnimator: ValueAnimator? = null
     private var bezelDrawable: LiquidGlassBezelDrawable? = null
 
     private var mode: DisplayMode = DisplayMode.MONITOR
     private var sizeTier: SizeTier = SizeTier.STANDARD
-    private var interactiveMode = AtomicBoolean(false)
-    private var boundDisplayId = Display.INVALID_DISPLAY
+    private val interactiveMode = AtomicBoolean(false)
+    @Volatile private var boundDisplayId = Display.INVALID_DISPLAY
     // null while mounted means this is the user's explicit preview, not a task window.
     private var taskOwner: PhoneDisplayTurns.Turn? = null
     private val stepCount = AtomicInteger(0)
@@ -136,6 +135,9 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     fun isDocked(): Boolean = mode != DisplayMode.MONITOR
 
     fun isInteractive(): Boolean = interactiveMode.get()
+
+    /** UI thread only. Includes the docked handle as well as the expanded controls. */
+    internal fun gestureSurface(): View? = container
 
     fun show(
         width: Int = 720,
@@ -196,7 +198,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         if (!appLabel.isNullOrBlank() || differentDisplay) currentAppLabel = appLabel ?: "虚拟屏"
         if (!actionLabel.isNullOrBlank() || differentDisplay) currentActionLabel = actionLabel ?: "等待虚拟屏画面"
         if (expandFromDock || differentDisplay) mode = DisplayMode.MONITOR
-        if (differentDisplay) interactiveMode.set(false)
+        if (differentDisplay) MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
         if (container != null) {
             if (expandFromDock || differentDisplay) rebuildCurrentWindow(animate = true)
             else refreshLabelsAndState()
@@ -209,7 +211,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         mainHandler.post {
             if (container == null) return@post
             mode = if (toRight) DisplayMode.DOCKED_RIGHT else DisplayMode.DOCKED_LEFT
-            interactiveMode.set(false)
+            MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
             detachPreviewSurfaceLocked()
             rebuildCurrentWindow(animate = true)
         }
@@ -301,20 +303,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             if (displayId != null && displayId != boundDisplayId) return@dismiss
             boundDisplayId = Display.INVALID_DISPLAY
             taskOwner = null
-            interactiveMode.set(false)
+            MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
             stepCount.set(0)
             snapAnimator?.cancel()
             snapAnimator = null
             detachPreviewSurfaceLocked()
             val view = container
             val wm = attachedWm
+            val params = layoutParams
             container = null
             attachedWm = null
             layoutParams = null
             clearViewRefs()
             if (view != null && wm != null) {
                 view.animate().cancel()
-                if (immediate) {
+                // Once detached from hit testing, a fading view must no longer accept touches.
+                val safeToFade = !immediate && params != null && runCatching {
+                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    wm.updateViewLayout(view, params)
+                }.isSuccess
+                if (!safeToFade) {
                     runCatching { if (view.isAttachedToWindow) wm.removeViewImmediate(view) }
                 } else {
                     view.animate()
@@ -354,7 +362,6 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         disposeMonitorChrome = null
         refreshMonitorChrome = null
         statusDotView = null
-        dockLabelView = null
         bezelDrawable = null
     }
 
@@ -433,6 +440,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
+            avoidPhoneKeyboard()
             gravity = Gravity.TOP or Gravity.START
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -538,16 +546,16 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
         }
 
-        val ink = Color.parseColor(if (dark) "#EFF5F2" else "#17231F")
-        val quietInk = Color.parseColor(if (dark) "#B9C9C3" else "#42534C")
-        val stopInk = Color.parseColor(if (dark) "#FFC1BC" else "#962E2A")
+        val ink = Color.parseColor(if (dark) "#F5F9FF" else "#0F1E2E")
+        val quietInk = Color.parseColor(if (dark) "#B3C6DA" else "#486078")
+        val stopInk = Color.parseColor(if (dark) "#FFA8A3" else "#AD312D")
         val minimumControl = dp(ctx, 48)
-        val moreInHeader = cardW < minimumControl * 4
+        val activeInk = Color.parseColor(if (dark) "#70EABC" else "#07674B")
         val header = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(ctx, 28)
-            setPadding(dp(ctx, 13), 0, if (moreInHeader) 0 else dp(ctx, 13), 0)
+            minimumHeight = minimumControl
+            setPadding(dp(ctx, 13), 0, 0, 0)
         }
         val screenLabel = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -558,7 +566,21 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             ellipsize = TextUtils.TruncateAt.END
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        header.addView(screenLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val appTitle = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(ink)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val identity = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(screenLabel)
+            addView(appTitle)
+        }
+        header.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
         attachDragBehavior(header, root, wm, params, cardW, bounds)
         shell.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -587,7 +609,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-            setTextColor(Color.parseColor(if (dark) "#F5F7F5" else "#1C3028"))
+            setTextColor(Color.parseColor(if (dark) "#F5F9FF" else "#0F1E2E"))
         }
         val standbyHint = TextView(ctx).apply {
             gravity = Gravity.CENTER
@@ -597,7 +619,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         val standby = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor(if (dark) "#172320" else "#E9F0EC"))
+            setBackgroundColor(Color.parseColor(if (dark) "#192433" else "#E8F0F8"))
             setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             addView(ImageView(ctx).apply {
@@ -706,7 +728,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         // - In normal monitor mode: drag anywhere on the preview to reposition smoothly!
         attachViewportInteraction(viewportFrame, root, wm, params, cardW, bounds, previewDisplayId)
 
-        shell.addView(viewportFrame, LinearLayout.LayoutParams(innerW, viewportH).apply {
+        // Under IME / large-text constraints give the complete action rail priority.
+        shell.addView(viewportFrame, LinearLayout.LayoutParams(innerW, viewportH, 1f).apply {
             marginStart = pad
             marginEnd = pad
         })
@@ -788,8 +811,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         option("切回主屏", "明确在主屏继续当前应用") {
             toggleOptions(false)
             touchIoExecutor.execute {
-                val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(appContext)
-                if (moved) updateStatus(actionLabel = "已切到主屏继续操作")
+                val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(appContext, previewDisplayId)
+                if (boundDisplayId == previewDisplayId) {
+                    updateStatus(actionLabel = if (moved) "已切到主屏继续操作" else "未确认切回主屏，请手动检查")
+                }
             }
         }
         option("关闭虚拟屏", "关闭虚拟屏，不同于急停") {
@@ -809,18 +834,18 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         val interactBtn = buildMonitorButton(ctx, ink, labelBelow = true) {
             toggleOptions(false)
             val nowInteractive = !interactiveMode.get()
-            interactiveMode.set(nowInteractive)
+            MainHudPauseGeneration.shared.setLatch(interactiveMode, nowInteractive)
             updateStatus(
                 actionLabel = if (nowInteractive) "已接管 · 可直接在浮窗内点击滑动" else "已切回监看模式"
             )
             refreshLabelsAndState()
         }
-        val stopBtn = buildMonitorButton(ctx, ink, labelBelow = true) {
+        val stopBtn = buildMonitorButton(ctx, stopInk, labelBelow = true, emphasized = true) {
             SafetyGate.triggerEmergencyStop()
             PhoneOverlayController.getInstance(appContext).hideHud()
             updateStatus(actionLabel = "已触发急停保护")
         }
-        val moreBtn = buildMonitorButton(ctx, ink, labelBelow = !moreInHeader) {
+        val moreBtn = buildMonitorButton(ctx, ink, labelBelow = false) {
             toggleOptions(!optionsOpen)
         }
         val narrowRail = cardW < minimumControl * 3
@@ -829,8 +854,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         addControl(rail, pauseBtn)
         addControl(rail, interactBtn)
         if (!narrowRail) addControl(rail, stopBtn)
-        if (moreInHeader) header.addView(moreBtn, LinearLayout.LayoutParams(minimumControl, -2))
-        else addControl(rail, moreBtn)
+        header.addView(moreBtn, LinearLayout.LayoutParams(minimumControl, -2))
         shell.addView(rail, LinearLayout.LayoutParams(-1, -2))
         if (narrowRail) {
             val lastRail = LinearLayout(ctx).apply { gravity = Gravity.CENTER }
@@ -844,30 +868,37 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             val paused = SafetyGate.isPaused()
             val stopped = SafetyGate.isEmergencyStopped()
             val interactive = interactiveMode.get()
-            val caption = when {
-                stopped -> "虚拟屏 · 已急停"
-                paused -> "虚拟屏 · 已暂停"
-                frameNotice.phase != MonitorFramePhase.VERIFIED -> "虚拟屏"
-                interactive -> "虚拟屏 · 接管中"
-                else -> "虚拟屏 · 监看"
-            }
+            val labels = virtualMonitorLabels(
+                previewDisplayId, frameNotice.phase, currentAppLabel, stepCount.get(), stopped, paused, interactive
+            )
+            // With no app title, use the available second line for the entire safety label.
+            val caption = if (labels.app.isBlank()) labels.status.replaceFirst(" · ", "\n") else labels.status
             if (screenLabel.text != caption) screenLabel.text = caption
+            screenLabel.setTextColor(if (stopped) stopInk else quietInk)
+            if (appTitle.text != labels.app) appTitle.text = labels.app
+            appTitle.visibility = if (labels.app.isBlank()) View.GONE else View.VISIBLE
+            if (interactBtn.isSelected != labels.takingOver) {
+                interactBtn.isSelected = labels.takingOver
+                interactBtn.background = monitorRipple(ctx, activeInk, labels.takingOver)
+            }
             if (optionsOpen) {
                 val steps = stepCount.get()
-                val detail = listOfNotNull(currentAppLabel.takeUnless { it == "虚拟屏" },
-                    if (steps > 0) "${steps}步" else null, currentActionLabel)
-                    .joinToString(" · ")
+                val detail = if (frameNotice.phase != MonitorFramePhase.VERIFIED) labels.status else
+                    listOfNotNull(currentAppLabel.takeUnless { it == "虚拟屏" },
+                        if (steps > 0) "${steps}步" else null, currentActionLabel)
+                        .joinToString(" · ")
                 if (optionDetail.text != detail) optionDetail.text = detail
             }
             pauseBtn.face(if (paused) MonitorGlyph.PLAY else MonitorGlyph.PAUSE,
                 if (paused) "继续" else "暂停", if (paused) "继续 AI 手机操控" else "暂停 AI 手机操控", ink)
             interactBtn.face(if (interactive) MonitorGlyph.WATCH else MonitorGlyph.TAKE,
-                if (interactive) "监看" else "接管", if (interactive) "退出接管，恢复监看" else "接管虚拟屏", ink)
+                if (interactive) "监看" else "接管", if (interactive) "退出接管，恢复监看" else "接管虚拟屏",
+                if (labels.takingOver) activeInk else ink)
             stopBtn.face(MonitorGlyph.STOP, "急停", "急停手机操控", stopInk)
             moreBtn.face(if (optionsOpen) MonitorGlyph.CLOSE else MonitorGlyph.MORE,
                 if (optionsOpen) "收起" else "选项", if (optionsOpen) "收起虚拟屏选项" else "展开虚拟屏选项", ink)
         }
-        refreshMonitorChrome?.invoke()
+        refreshLabelsAndState()
 
         val dm = ctx.getSystemService(DisplayManager::class.java)
         var displayWasOn = dm?.getDisplay(previewDisplayId)?.state == Display.STATE_ON
@@ -884,30 +915,18 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             override fun onDisplayRemoved(id: Int) { if (alive && id == previewDisplayId) frameNotice.unavailable() }
         }
         val watchingDisplay = dm != null && runCatching { dm.registerDisplayListener(displayListener, mainHandler) }.isSuccess
-        // These listeners only update labels. The original input/permission
-        // authority (and all original action callbacks) are unchanged.
-        val pauseListener: (Boolean) -> Unit = { mainHandler.post { if (alive) refreshLabelsAndState() } }
-        val stopListener: (List<String>) -> Unit = { mainHandler.post { if (alive) refreshLabelsAndState() } }
-        SafetyGate.addPauseListener(pauseListener)
-        SafetyGate.addEmergencyStopListener(stopListener)
-        disposeMonitorChrome = {
+        observeMonitorState {
             alive = false
             frameNotice.close()
             standby.animate().cancel()
             if (watchingDisplay) runCatching { dm?.unregisterDisplayListener(displayListener) }
-            SafetyGate.removePauseListener(pauseListener)
-            SafetyGate.removeEmergencyStopListener(stopListener)
         }
 
         root.addView(shell, FrameLayout.LayoutParams(cardW, FrameLayout.LayoutParams.WRAP_CONTENT))
 
         // Restore or default right-aligned PiP placement below status bar
         val minY = bounds.topInset + dp(ctx, 12)
-        val reservedChrome = dp(ctx, when {
-            narrowRail -> 158
-            moreInHeader -> 110
-            else -> 96
-        })
+        val reservedChrome = dp(ctx, if (narrowRail) 158 else 110)
         val maxY = (bounds.height - bounds.bottomInset - viewportH - reservedChrome).coerceAtLeast(minY)
         val defaultX = (bounds.width - cardW - dp(ctx, 12)).coerceAtLeast(dp(ctx, 8))
         params.x = if (savedMonitorX != Int.MIN_VALUE) {
@@ -993,19 +1012,34 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         })
 
         val label = TextView(ctx).apply {
-            val steps = stepCount.get()
-            text = if (steps > 0) "虚拟屏 · ${steps}步" else "虚拟屏 · ${currentAppLabel.take(6)}"
+            maxWidth = (bounds.width * 0.65f).toInt()
+            ellipsize = TextUtils.TruncateAt.END
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(if (dark) Color.parseColor("#F2F7FC") else Color.parseColor("#131D29"))
             maxLines = 1
         }
-        dockLabelView = label
         pill.addView(label)
+        refreshMonitorChrome = {
+            val caption = virtualDockLabel(
+                boundDisplayId, stepCount.get(), SafetyGate.isEmergencyStopped(), SafetyGate.isPaused(), interactiveMode.get()
+            )
+            if (label.text != caption) {
+                label.text = caption
+                dockTarget.contentDescription = "$caption，展开虚拟屏预览"
+            }
+        }
+        observeMonitorState()
+        refreshLabelsAndState()
 
         root.addView(dockTarget, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
 
-        val pillW = dp(ctx, 112)
+        // Font scaling and multi-digit display IDs can make the pill wider than 112dp.
+        dockTarget.measure(
+            View.MeasureSpec.makeMeasureSpec(bounds.width, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val pillW = dockTarget.measuredWidth.coerceAtLeast(dp(ctx, 48))
         val minY = bounds.topInset + dp(ctx, 24)
         val maxY = (bounds.height - bounds.bottomInset - dp(ctx, 84)).coerceAtLeast(minY)
         params.width = WindowManager.LayoutParams.WRAP_CONTENT
@@ -1015,9 +1049,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         attachDragBehavior(dockTarget, root, wm, params, pillW, bounds, isDockedPill = true)
     }
 
-    private fun buildMonitorButton(ctx: Context, ink: Int, labelBelow: Boolean, action: () -> Unit): MonitorControl =
+    private fun buildMonitorButton(ctx: Context, ink: Int, labelBelow: Boolean,
+                                   emphasized: Boolean = false, action: () -> Unit): MonitorControl =
         MonitorControl(ctx, labelBelow).apply {
-            background = monitorRipple(ctx, ink)
+            background = monitorRipple(ctx, ink, emphasized)
             isFocusable = true
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -1025,14 +1060,17 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
         }
 
-    private fun monitorRipple(ctx: Context, ink: Int) = RippleDrawable(
-        ColorStateList.valueOf(ColorUtils.setAlphaComponent(ink, 38)),
-        null,
-        GradientDrawable().apply {
-            cornerRadius = dp(ctx, 10).toFloat()
-            setColor(Color.WHITE)
+    private fun monitorRipple(ctx: Context, ink: Int, emphasized: Boolean = false): RippleDrawable {
+        fun surface(color: Int) = GradientDrawable().apply {
+            cornerRadius = dp(ctx, 15).toFloat()
+            setColor(color)
         }
-    )
+        return RippleDrawable(
+            ColorStateList.valueOf(ColorUtils.setAlphaComponent(ink, 38)),
+            if (emphasized) surface(ColorUtils.setAlphaComponent(ink, 24)) else null,
+            surface(Color.WHITE)
+        )
+    }
 
     private enum class MonitorGlyph { PAUSE, PLAY, TAKE, WATCH, STOP, MORE, CLOSE, SCREEN }
 
@@ -1151,8 +1189,6 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
-    private enum class MonitorFramePhase { WAITING, MISSING, VERIFIED }
-
     /** One presentational deadline per fresh consumer, never a frame or device poll. */
     private class MonitorFrameNotice(
         private val handler: Handler,
@@ -1223,7 +1259,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     }
                     if (dragging) {
                         val minY = bounds.topInset + dp(v.context, 8)
-                        val maxY = (bounds.height - bounds.bottomInset - dp(v.context, 90)).coerceAtLeast(minY)
+                        val maxY = (bounds.height - bounds.bottomInset - root.height - dp(v.context, 8)).coerceAtLeast(minY)
                         params.x = (startWinX + dx.toInt()).coerceIn(-viewWidthPx / 3, bounds.width - viewWidthPx * 2 / 3)
                         params.y = (startWinY + dy.toInt()).coerceIn(minY, maxY)
                         runCatching { if (root.isAttachedToWindow) wm.updateViewLayout(root, params) }
@@ -1292,6 +1328,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         var downTimeMs = 0L
         var moved = false
         var touchFrame: VirtualDisplayController.FrameTicket? = null
+        fun pictureVisible() = root === container && root.isAttachedToWindow &&
+            boundDisplayId == previewDisplayId && standbyOverlay?.visibility == View.GONE
+        // A software keyboard or text scale change can resize the picture mid-gesture.
+        // Never reinterpret the original touch using the new viewport dimensions.
+        viewport.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) touchFrame = null
+        }
 
         viewport.setOnTouchListener { v, ev ->
             val inInteractive = interactiveMode.get()
@@ -1305,7 +1348,9 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     startWinX = params.x
                     startWinY = params.y
                     downTimeMs = SystemClock.elapsedRealtime()
-                    touchFrame = if (inInteractive) VirtualDisplayController.inputFrameTicket(previewDisplayId) else null
+                    touchFrame = if (inInteractive && pictureVisible()) {
+                        VirtualDisplayController.inputFrameTicket(previewDisplayId)
+                    } else null
                     moved = false
                     true
                 }
@@ -1317,7 +1362,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     }
                     if (!inInteractive && moved) {
                         val minY = bounds.topInset + dp(v.context, 8)
-                        val maxY = (bounds.height - bounds.bottomInset - dp(v.context, 140)).coerceAtLeast(minY)
+                        val maxY = (bounds.height - bounds.bottomInset - root.height - dp(v.context, 8)).coerceAtLeast(minY)
                         params.x = (startWinX + dx.toInt()).coerceIn(-cardW / 3, bounds.width - cardW * 2 / 3)
                         params.y = (startWinY + dy.toInt()).coerceIn(minY, maxY)
                         runCatching { if (root.isAttachedToWindow) wm.updateViewLayout(root, params) }
@@ -1327,7 +1372,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 MotionEvent.ACTION_UP -> {
                     val frame = touchFrame.also { touchFrame = null }
                     if (inInteractive) {
-                        if (frame == null || !VirtualDisplayController.isInputFrameCurrent(frame)) {
+                        if (frame == null || !pictureVisible() || !VirtualDisplayController.isInputFrameCurrent(frame)) {
                             if (boundDisplayId == previewDisplayId && root.isAttachedToWindow) {
                                 updateStatus(actionLabel = "画面暂未就绪 · 未执行触控")
                             }
@@ -1342,6 +1387,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         val elapsed = (SystemClock.elapsedRealtime() - downTimeMs).coerceIn(40L, 1200L)
                         val dist = hypot((ev.x - startLocalX).toDouble(), (ev.y - startLocalY).toDouble())
                         touchIoExecutor.execute {
+                            if (!interactiveMode.get() || boundDisplayId != previewDisplayId) return@execute
                             if (dist > touchSlop * 1.5) {
                                 VirtualDisplayController.injectSwipe(vx1, vy1, vx2, vy2, durationMs = elapsed.coerceIn(120L, 520L),
                                     expectedDisplayId = previewDisplayId, expectedFrame = frame)
@@ -1392,22 +1438,39 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
+    /** Both the monitor and the edge pill keep an up-to-date, readable safety state. */
+    private fun observeMonitorState(onDispose: () -> Unit = {}) {
+        var active = true
+        fun refresh() = mainHandler.post { if (active) refreshLabelsAndState() }
+        val pauseListener: (Boolean) -> Unit = { refresh() }
+        val stopListener: (List<String>) -> Unit = { refresh() }
+        SafetyGate.addPauseListener(pauseListener)
+        SafetyGate.addEmergencyStopListener(stopListener)
+        disposeMonitorChrome = {
+            active = false
+            SafetyGate.removePauseListener(pauseListener)
+            SafetyGate.removeEmergencyStopListener(stopListener)
+            onDispose()
+        }
+    }
+
     private fun refreshLabelsAndState() {
         val (_, accentHi) = resolveAccentColors()
+        val stopped = SafetyGate.isEmergencyStopped()
         val paused = SafetyGate.isPaused()
         val interactive = interactiveMode.get()
         refreshMonitorChrome?.invoke()
         (statusDotView?.background as? GradientDrawable)?.setColor(
             when {
+                stopped -> Color.parseColor("#DF4541")
                 paused -> Color.parseColor("#F5A623")
                 interactive -> Color.parseColor("#34C759")
                 else -> accentHi
             }
         )
-        val steps = stepCount.get()
-        dockLabelView?.text = if (steps > 0) "虚拟屏 · ${steps}步" else "虚拟屏 · ${currentAppLabel.take(6)}"
         bezelDrawable?.setVisualState(
             when {
+                stopped -> LiquidGlassBezelDrawable.VisualState.STOPPED
                 paused -> LiquidGlassBezelDrawable.VisualState.PAUSED
                 interactive -> LiquidGlassBezelDrawable.VisualState.INTERACTIVE
                 else -> LiquidGlassBezelDrawable.VisualState.ACTIVE
@@ -1424,7 +1487,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         initialState: VisualState,
         private val quiet: Boolean = false,
     ) : Drawable() {
-        enum class VisualState { ACTIVE, PAUSED, INTERACTIVE, COMPLETED }
+        enum class VisualState { ACTIVE, PAUSED, INTERACTIVE, COMPLETED, STOPPED }
 
         private var state: VisualState = initialState
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1456,16 +1519,17 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             val tintColor = when (state) {
                 VisualState.ACTIVE -> accentHi
                 VisualState.PAUSED -> Color.parseColor("#F5A623")
+                VisualState.STOPPED -> Color.parseColor("#DF4541")
                 VisualState.INTERACTIVE -> Color.parseColor("#34C759")
                 VisualState.COMPLETED -> Color.parseColor("#30D158")
             }
 
             // 1. Ceramic frosted glass base gradient
             val baseTop = Color.parseColor(if (quiet) {
-                if (dark) "#F01D2B26" else "#FBFBFDFB"
+                if (dark) "#F01C2634" else "#FBF9FCFF"
             } else if (dark) "#EA121A24" else "#EEF5FAFF")
             val baseBot = Color.parseColor(if (quiet) {
-                if (dark) "#F2202C28" else "#F2EEF4F0"
+                if (dark) "#F2141C27" else "#F2ECF3FB"
             } else if (dark) "#F00C131C" else "#F0E6EFF8")
             fillPaint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom, baseTop, baseBot, Shader.TileMode.CLAMP)
             canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, fillPaint)

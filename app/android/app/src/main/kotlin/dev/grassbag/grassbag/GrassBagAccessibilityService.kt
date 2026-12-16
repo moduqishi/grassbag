@@ -133,11 +133,11 @@ class GrassBagAccessibilityService : AccessibilityService() {
             }
             val now = android.os.SystemClock.elapsedRealtime()
             val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching { ev.displayId }.getOrDefault(Display.DEFAULT_DISPLAY)
+                runCatching { ev.displayId }.getOrNull() ?: return
             } else {
                 Display.DEFAULT_DISPLAY
             }
-            val safeDispId = if (dispId >= 0) dispId else Display.DEFAULT_DISPLAY
+            val safeDispId = dispId.takeIf { it >= 0 } ?: return
             lastUiEventAtByDisplay[safeDispId] = now
             if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 val pkg = ev.packageName?.toString()
@@ -250,11 +250,15 @@ class GrassBagAccessibilityService : AccessibilityService() {
             val all = runCatching { windowsOnAllDisplays }.getOrNull()
             if (all != null) {
                 val specific = all.get(displayId)
-                if (specific != null) return specific
+                if (specific != null) return specific.filter { it.displayId == displayId }
                 if (displayId != Display.DEFAULT_DISPLAY) return emptyList()
             }
         }
-        return if (displayId == Display.DEFAULT_DISPLAY) runCatching { windows }.getOrNull() else emptyList()
+        if (displayId != Display.DEFAULT_DISPLAY) return emptyList()
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) windows.filter { it.displayId == displayId }
+            else windows
+        }.getOrNull()
     }
 
     internal data class ObservedAppWindow(val packageName: String, val windowId: Int)
@@ -484,7 +488,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             if (fromWindows != null) return fromWindows
 
             if (displayId == Display.DEFAULT_DISPLAY) {
-                val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+                val activeRoot = mainDisplayRoot()
                 if (activeRoot != null) {
                     val winType = runCatching { activeRoot.window?.type }.getOrNull()
                     val pkg = activeRoot.packageName?.toString()
@@ -504,9 +508,19 @@ class GrassBagAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /** The active window is global and may belong to a secondary display. */
+    private fun mainDisplayRoot(): AccessibilityNodeInfo? {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            runCatching { root.window?.displayId }.getOrNull() == Display.DEFAULT_DISPLAY
+        ) return root
+        recycleCompat(root)
+        return null
+    }
+
     private fun waitForActiveRoot(retries: Int = 3): AccessibilityNodeInfo? {
         for (i in 0 until retries) {
-            val r = runCatching { rootInActiveWindow }.getOrNull()
+            val r = mainDisplayRoot()
             if (r != null) return r
             if (i + 1 < retries) {
                 runCatching { Thread.sleep(110L) }
@@ -1174,7 +1188,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             builder.setDisplayId(displayId)
         }
         val gesture = builder.build()
-        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId, virtualFrame, canWriteMain)
+        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, displayId, virtualFrame, canWriteMain)
             .put("x", cx).put("y", cy)
     }
 
@@ -1208,10 +1222,8 @@ class GrassBagAccessibilityService : AccessibilityService() {
         return dispatchSafeGesture(
             gesture,
             dur + 1500L,
-            minOf(cx1, cx2),
-            minOf(cy1, cy2),
-            maxOf(cx1, cx2),
-            maxOf(cy1, cy2),
+            cx1,
+            cy1,
             displayId,
             virtualFrame,
             canWriteMain
@@ -1252,20 +1264,35 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Android chooses a gesture's recipient on DOWN, not at the edge of its bounding box. */
+    internal fun permitsMainGesture(x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite() || current() !== this) return false
+        val (cx, cy) = clampPoint(x, y)
+        if (cx != x || cy != y || !PhoneOverlayController.getInstance(applicationContext).permitsMainGesture(cx, cy)) {
+            return false
+        }
+        return runCatching {
+            windowsForDisplay(Display.DEFAULT_DISPLAY)?.none { window ->
+                if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@none false
+                val rect = Rect()
+                window.getBoundsInScreen(rect)
+                MainHudPauseGeneration.touchesSurface(cx, cy, rect.left, rect.top, rect.width(), rect.height(), 0)
+            } == true
+        }.getOrDefault(false)
+    }
+
     private fun dispatchSafeGesture(
         gesture: GestureDescription,
         timeoutMs: Long,
-        minX: Float = 0f,
-        minY: Float = 0f,
-        maxX: Float = 9999f,
-        maxY: Float = 9999f,
+        startX: Float,
+        startY: Float,
         displayId: Int = Display.DEFAULT_DISPLAY,
         virtualFrame: VirtualDisplayController.FrameTicket? = null,
         canWriteMain: (() -> Boolean)? = null
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
-        val toggleHud = displayId == Display.DEFAULT_DISPLAY && overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
-        if (toggleHud) {
+        val mainScreen = displayId == Display.DEFAULT_DISPLAY
+        if (mainScreen) {
             overlay.setInjectingGesture(true)
         }
         try {
@@ -1287,13 +1314,18 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 },
                 null
             )
-            val dispatched = if (displayId == Display.DEFAULT_DISPLAY) {
+            val dispatched = if (mainScreen) {
+                if (!permitsMainGesture(startX, startY)) {
+                    return JSONObject().put("ok", false).put("blocked", true)
+                        .put("reason", "main_gesture_target_obscured")
+                        .put("hint", "无法确认触点避开了悬浮窗、确认卡或键盘。请移开遮挡后重新读取界面。")
+                }
                 if (canWriteMain?.invoke() == false) return staleMainHudAction()
                 submit()
             } else {
                 val frame = virtualFrame?.takeIf { it.displayId == displayId }
                     ?: return VirtualDisplayController.inputFrameError(displayId)
-                VirtualDisplayController.withCurrentInputFrame(frame, ::submit)
+                VirtualDisplayController.withDeferredInputFrame(frame, ::submit)
                     ?: return VirtualDisplayController.inputFrameError(displayId)
             }
             if (!dispatched) {
@@ -1306,7 +1338,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             }
             return res
         } finally {
-            if (toggleHud) {
+            if (mainScreen) {
                 overlay.setInjectingGesture(false)
             }
         }
@@ -1411,12 +1443,14 @@ class GrassBagAccessibilityService : AccessibilityService() {
         val frame = if (displayId == Display.DEFAULT_DISPLAY) null else {
             val current = VirtualDisplayController.inputFrameTicket(displayId)
                 ?: return VirtualDisplayController.inputFrameError(displayId)
-            if (virtualFrame != null && virtualFrame != current) return VirtualDisplayController.inputFrameError(displayId)
-            current
+            if (virtualFrame != null && (virtualFrame != current || !VirtualDisplayController.isDeferredInputCurrent(virtualFrame))) {
+                return VirtualDisplayController.inputFrameError(displayId)
+            }
+            virtualFrame ?: current
         }
         val mainFenceRejected = AtomicBoolean(false)
         fun onFrame(action: () -> Boolean): Boolean? {
-            if (frame != null) return VirtualDisplayController.withCurrentInputFrame(frame, action)
+            if (frame != null) return VirtualDisplayController.withDeferredInputFrame(frame, action)
             if (displayId == Display.DEFAULT_DISPLAY && canWriteMain?.invoke() == false) {
                 mainFenceRejected.set(true)
                 return null

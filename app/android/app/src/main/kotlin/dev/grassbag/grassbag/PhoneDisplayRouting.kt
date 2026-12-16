@@ -33,7 +33,9 @@ internal object PhoneDisplayRouting {
         currentVirtualDisplayId: Int,
         virtualModeEnabled: Boolean,
         allowStartingVirtual: Boolean,
-        cachedNodeDisplayId: Int?
+        cachedNodeDisplayId: Int?,
+        turnVirtualDisplayId: Int? = null,
+        assignedVirtualDisplayId: Int = currentVirtualDisplayId
     ): Target {
         val mode = requested.trim().lowercase()
         val explicitMain = when (mode) {
@@ -42,6 +44,18 @@ internal object PhoneDisplayRouting {
             else -> return Target.Reject.INVALID_TARGET
         }
         val explicitVirtual = !explicitMain && mode != "auto"
+        // A turn can span several independent requests. Once bound to an isolated display,
+        // auto must not follow a preference change, removal, or another task's replacement.
+        // Explicitly starting/opening a virtual display is the recovery path.
+        if (!explicitMain && fixedDisplayId == null) {
+            val recovering = explicitVirtual && allowStartingVirtual
+            if (!recovering && turnVirtualDisplayId != null &&
+                (turnVirtualDisplayId <= MAIN || turnVirtualDisplayId != currentVirtualDisplayId)
+            ) return Target.Reject.INACTIVE
+            if (!recovering && assignedVirtualDisplayId > MAIN && assignedVirtualDisplayId != currentVirtualDisplayId) {
+                return Target.Reject.INACTIVE
+            }
+        }
         val id = when {
             fixedDisplayId != null -> {
                 if ((explicitMain && fixedDisplayId != MAIN) || (explicitVirtual && fixedDisplayId == MAIN)) {

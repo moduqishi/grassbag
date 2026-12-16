@@ -313,13 +313,16 @@ object SafetyGate {
         }
     }
 
-    fun beginTurn(turnId: String?, sessionId: String? = null, virtual: Boolean = false) {
+    fun beginTurn(
+        turnId: String?, sessionId: String? = null, virtual: Boolean = false, displayId: Int? = null
+    ) {
         synchronized(turnPolicyLock) {
             val now = System.currentTimeMillis()
             val cleanSid = sessionId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             val cleanTid = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             val key = sessionKey(cleanSid, cleanTid)
             displayTurns.begin(cleanSid, cleanTid, virtual)
+            if (virtual && displayId != null) displayTurns.bindVirtual(cleanSid, cleanTid, displayId)
             VirtualDisplayMonitorOverlay.peekInstance()?.dismissRetiredTask()
             activeTurnsBySession[key] = now
             if (cleanSid != null) {

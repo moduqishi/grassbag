@@ -29,6 +29,7 @@ import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
@@ -62,6 +63,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -116,7 +118,6 @@ class PhoneOverlayController(private val appContext: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gestureInjectRefCount = AtomicInteger(0)
-    private val passThrough = AtomicBoolean(false)
     private val captureHideRefCount = AtomicInteger(0)
     private val stepCountAtomic = AtomicInteger(0)
     private val currentAppAtomic = AtomicReference("")
@@ -158,6 +159,11 @@ class PhoneOverlayController(private val appContext: Context) {
     private var hudPausedSinceMs = 0L
     private var hudActionText = "准备操控手机"
     private var hudCurrentApp = ""
+    private val appIconRequests = HudIconRequests()
+    private var currentAppIcon: Drawable? = null
+    private val iconLoader = Executors.newSingleThreadExecutor { work ->
+        Thread(work, "GrassBag-HudIcon").apply { isDaemon = true }
+    }
     private var hudWaitingForUser = false
     private var hudCompletedState = false
     private var hudCompletedAlreadyInApp = false
@@ -310,7 +316,7 @@ class PhoneOverlayController(private val appContext: Context) {
                             face.layoutParams = face.layoutParams.apply { this.width = width }
                         }
                         hudSupplementIcon?.visibility =
-                            if (width >= dp(hud.context, 290)) View.VISIBLE else View.GONE
+                            if (hudSupplementIcon?.isEnabled == true && width >= dp(hud.context, 290)) View.VISIBLE else View.GONE
                         val halfHud = width / 2
                         val maxOffsetX = (safeW / 2 - halfHud - dp(appContext, 6)).coerceAtLeast(0)
                         hp.x = hp.x.coerceIn(-maxOffsetX, maxOffsetX)
@@ -363,50 +369,40 @@ class PhoneOverlayController(private val appContext: Context) {
 
     fun isPromptActive(): Boolean = activeConfirmContainer != null
 
-    /**
-     * Checks whether a gesture bounding box could overlap the floating HUD pill.
-     * Skipping `setInjectingGesture` when a tap/swipe is nowhere near the HUD eliminates
-     * two synchronous main-thread `WindowManager.updateViewLayout` IPCs per gesture!
-     */
-    fun gestureIntersectsHud(minX: Float, minY: Float, maxX: Float, maxY: Float): Boolean {
-        val container = hudContainer ?: return false
-        if (!container.isAttachedToWindow || container.visibility != View.VISIBLE) return false
-        val loc = IntArray(2)
-        runCatching { container.getLocationOnScreen(loc) }.onFailure { return true }
-        val pad = dp(appContext, 20)
-        val left = (loc[0] - pad).toFloat()
-        val top = (loc[1] - pad).toFloat()
-        val right = (loc[0] + container.width + pad).toFloat()
-        val bottom = (loc[1] + container.height + pad).toFloat()
-        return maxX >= left && minX <= right && maxY >= top && minY <= bottom
+    /** Read window positions on the UI thread only. Never disable the user's stop control
+     * to click through it. A view between attachment and its first layout gets a short retry. */
+    internal fun permitsMainGesture(x: Float, y: Float): Boolean {
+        val done = CountDownLatch(1)
+        val clear = AtomicBoolean(false)
+        fun inspect(retries: Int) {
+            val surfaces = listOfNotNull(hudContainer, VirtualDisplayMonitorOverlay.peekInstance()?.gestureSurface())
+                .filter { it.visibility == View.VISIBLE }
+            if (retries > 0 && surfaces.any { !it.isAttachedToWindow || !it.isLaidOut }) {
+                mainHandler.postDelayed({ inspect(retries - 1) }, 16L)
+                return
+            }
+            clear.set(runCatching {
+                !isPromptActive() && activeConfirmLatch.get() == null && surfaces.none { view ->
+                    val loc = IntArray(2)
+                    view.getLocationOnScreen(loc)
+                    !view.isAttachedToWindow || !view.isLaidOut || MainHudPauseGeneration.touchesSurface(
+                        x, y, loc[0], loc[1], view.width, view.height, dp(appContext, 20)
+                    )
+                }
+            }.getOrDefault(false))
+            done.countDown()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            inspect(0)
+            return clear.get()
+        }
+        if (!mainHandler.post { inspect(4) }) return false
+        return runCatching { done.await(300L, TimeUnit.MILLISECONDS) && clear.get() }.getOrDefault(false)
     }
 
     fun setInjectingGesture(injecting: Boolean) {
-        val count = if (injecting) {
-            gestureInjectRefCount.incrementAndGet()
-        } else {
-            gestureInjectRefCount.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
-        }
-        setPassThrough(count > 0)
-    }
-
-    fun setPassThrough(enabled: Boolean) {
-        passThrough.set(enabled)
-        runOnMainSyncOrPost(sync = enabled) {
-            val container = hudContainer
-            val params = hudParams
-            val wm = hudAttachedWm
-            if (container != null && params != null && wm != null && container.isAttachedToWindow) {
-                params.flags = if (enabled) {
-                    params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                } else {
-                    params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                }
-                runCatching { wm.updateViewLayout(container, params) }
-            }
-            // IMPORTANT: fxCanvasView ALWAYS has FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE,
-            // so NEVER hide it during gesture injection (eliminates edge-aurora blinking on every tap/swipe!).
-        }
+        if (injecting) gestureInjectRefCount.incrementAndGet()
+        else gestureInjectRefCount.updateAndGet { (it - 1).coerceAtLeast(0) }
     }
 
     fun hideForCapture(hidden: Boolean): Boolean {
@@ -589,13 +585,35 @@ class PhoneOverlayController(private val appContext: Context) {
     // Dynamic Island HUD Show / Update / Completion Auto-Return
     // -------------------------------------------------------------------------
 
+    // Resolve only the target already approved for this step. Never scan installed apps.
+    // A prior lookup must not put a stale app badge on a rebuilt or unrelated task.
+    private fun selectHudAppIcon(appPackage: String?) {
+        val next = appIconRequests.select(appPackage, appContext.packageName) ?: return
+        currentAppIcon = null
+        hudLogo?.appIcon = null
+        val pkg = next.packageName ?: return
+        iconLoader.execute {
+            if (!appIconRequests.isCurrent(next)) return@execute
+            val icon = runCatching {
+                appContext.packageManager.getApplicationIcon(pkg).mutate()
+            }.getOrNull() ?: return@execute
+            mainHandler.post {
+                if (appIconRequests.isCurrent(next) && hudContainer != null) {
+                    currentAppIcon = icon
+                    hudLogo?.appIcon = icon
+                }
+            }
+        }
+    }
+
     fun showOrUpdateHud(
         actionLabel: String,
         appLabel: String? = null,
         incrementStep: Boolean = true,
         waitingForUser: Boolean = false,
         toolName: String = "",
-        isPreview: Boolean = false
+        isPreview: Boolean = false,
+        appPackage: String? = null
     ) {
         if (!isPreview && previewDemoActive.getAndSet(false)) {
             previewDemoGen.incrementAndGet()
@@ -611,6 +629,7 @@ class PhoneOverlayController(private val appContext: Context) {
         }
         if (startedFreshAtomic) {
             stepCountAtomic.set(0)
+            currentAppAtomic.set("")
         }
         val nextStep = if (incrementStep && !isPreview) stepCountAtomic.incrementAndGet() else stepCountAtomic.get()
         if (!appLabel.isNullOrBlank()) {
@@ -625,6 +644,8 @@ class PhoneOverlayController(private val appContext: Context) {
             }
             val freshSession = startedFreshAtomic || hudContainer == null || hudCompletedState
             if (freshSession) {
+                hudCurrentApp = ""
+                selectHudAppIcon(null)
                 recentSteps.clear()
                 hudTimelineExpanded = true
                 hudStartedAtMs = SystemClock.elapsedRealtime()
@@ -645,6 +666,9 @@ class PhoneOverlayController(private val appContext: Context) {
 
             hudActionText = actionLabel
             hudWaitingForUser = waitingForUser
+            if (appPackage != null || (!appLabel.isNullOrBlank() && hudCurrentApp != appLabel)) {
+                selectHudAppIcon(if (isPreview) null else appPackage)
+            }
             if (!appLabel.isNullOrBlank()) {
                 hudCurrentApp = appLabel
             }
@@ -943,6 +967,7 @@ class PhoneOverlayController(private val appContext: Context) {
     fun hideHud(immediate: Boolean = false) {
         hudSessionActiveAtomic.set(false)
         val doHide = {
+            selectHudAppIcon(null)
             cancelPendingHide()
             hudSnapAnimator?.cancel()
             hudSnapAnimator = null
@@ -1212,7 +1237,9 @@ class PhoneOverlayController(private val appContext: Context) {
         timeoutMs: Long = 180_000L
     ): HandoffDecision {
         synchronized(promptSerializationLock) {
-            return handoffSerialized(message = message, appLabel = appLabel, timeoutMs = timeoutMs)
+            return MainHudPauseGeneration.shared.duringHandoff {
+                handoffSerialized(message = message, appLabel = appLabel, timeoutMs = timeoutMs)
+            }
         }
     }
 
@@ -1488,10 +1515,10 @@ class PhoneOverlayController(private val appContext: Context) {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                (if (passThrough.get()) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply {
+            avoidPhoneKeyboard()
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
             y = (if (hudSavedY >= safeTopY) hudSavedY else safeTopY).coerceIn(safeTopY, maxY)
@@ -1619,6 +1646,7 @@ class PhoneOverlayController(private val appContext: Context) {
             HudMode.EXPANDED -> buildExpandedControlCard(ctx, wm, container, params)
             HudMode.DOCKED_LEFT, HudMode.DOCKED_RIGHT -> buildDockedBubbleView(ctx, wm, container, params, mode == HudMode.DOCKED_LEFT)
         }
+        hudLogo?.appIcon = currentAppIcon
         refreshHudPauseLabel()
         refreshHudAutoReturnLabel()
         refreshHudTexts()
@@ -1660,11 +1688,12 @@ class PhoneOverlayController(private val appContext: Context) {
         val logo = GrassBagOverlayLogoView(ctx, dark, accentPrimary, accentHi).apply {
             setMode(currentLogoMode())
         }
-        pill.addView(logo, LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34)))
+        pill.addView(logo, LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36)))
 
-        val meta = hudText(ctx, muted, 10.5f)
+        val meta = hudText(ctx, muted, 11.5f)
         val title = hudText(ctx, ink, 14.5f, bold = true).apply {
             text = hudActionText
+            maxLines = 2
         }
         val copy = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -1693,11 +1722,12 @@ class PhoneOverlayController(private val appContext: Context) {
             }
             pill.addView(done)
         } else {
-            // The native HUD has no scoped instruction transport yet: never imply a draft was sent.
+            // Reserve the approved icon, not a dead touch target or its 48dp slot.
+            // Keep it hidden until the scoped instruction transport can acknowledge delivery.
             val supplement = hudIcon(
                 ctx, R.drawable.gb_phone_hud_edit, "补充要求暂不可用", withAlpha(muted, 124)
             ).apply {
-                visibility = if (width >= dp(ctx, 290)) View.VISIBLE else View.GONE
+                visibility = if (isEnabled && width >= dp(ctx, 290)) View.VISIBLE else View.GONE
             }
             hudSupplementIcon = supplement
             pill.addView(supplement, hudHitBox(ctx))
@@ -1758,7 +1788,7 @@ class PhoneOverlayController(private val appContext: Context) {
         }
         header.addView(logo, LinearLayout.LayoutParams(dp(ctx, 32), dp(ctx, 32)))
         val stateTitle = hudText(ctx, ink, 15f, bold = true)
-        val context = hudText(ctx, muted, 10.5f)
+        val context = hudText(ctx, muted, 11.5f).apply { maxLines = 2 }
         val copy = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1811,13 +1841,18 @@ class PhoneOverlayController(private val appContext: Context) {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(ctx, 8), 0, dp(ctx, 6), dp(ctx, 3))
         }
-        card.addView(timeline, LinearLayout.LayoutParams(-1, -2).apply {
+        // Only the history yields to the IME or larger text, never stop / resume.
+        val historyViewport = ScrollView(ctx).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(timeline, FrameLayout.LayoutParams(-1, -2))
+        }
+        card.addView(historyViewport, LinearLayout.LayoutParams(-1, -2, 1f).apply {
             leftMargin = dp(ctx, 4)
             rightMargin = dp(ctx, 6)
             bottomMargin = dp(ctx, 7)
         })
         fun updateDisclosure() {
-            timeline.visibility = if (hudTimelineExpanded) View.VISIBLE else View.GONE
+            historyViewport.visibility = if (hudTimelineExpanded) View.VISIBLE else View.GONE
             disclosure.rotation = if (hudTimelineExpanded) 180f else 0f
             history.contentDescription = if (hudTimelineExpanded) "收起最近步骤" else "展开最近步骤"
             if (hudTimelineExpanded) refreshTimelineRows()
@@ -1912,9 +1947,20 @@ class PhoneOverlayController(private val appContext: Context) {
         tint: Int,
         action: (() -> Unit)? = null
     ) = ImageButton(ctx).apply {
-        background = if (action != null) hudRipple(ctx, tint) else null
-        setPadding(dp(ctx, 14), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14))
-        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        if (action != null) {
+            fun disc(color: Int) = InsetDrawable(GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color)
+            }, dp(ctx, 6))
+            val hot = icon == R.drawable.gb_phone_hud_stop
+            background = RippleDrawable(
+                ColorStateList.valueOf(withAlpha(tint, 42)),
+                disc(withAlpha(tint, if (hot) 30 else 18)),
+                disc(Color.WHITE)
+            )
+        } else background = null
+        setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12))
+        scaleType = ImageView.ScaleType.FIT_CENTER
         setImageResource(icon)
         imageTintList = ColorStateList.valueOf(tint)
         contentDescription = label
@@ -2268,7 +2314,8 @@ class PhoneOverlayController(private val appContext: Context) {
         val on = SafetyGate.isAutoReturnEnabled()
         val dark = isDarkPalette()
         val (accentPrimary, accentHi) = resolveAccentColors()
-        btn.text = if (on) "完后返回：开" else "完后返回：关"
+        btn.text = if (on) "自动返回 · 开" else "自动返回 · 关"
+        btn.contentDescription = if (on) "任务完成后自动返回，已开启" else "任务完成后自动返回，已关闭"
         btn.setTextColor(
             if (on) (if (dark) accentHi else accentPrimary)
             else (if (dark) Color.parseColor("#9DB3C9") else Color.parseColor("#54697F"))
@@ -2295,7 +2342,8 @@ class PhoneOverlayController(private val appContext: Context) {
             val detail = if (!paused && !hudWaitingForUser && steps > 0) {
                 "步骤 " + steps.toString().padStart(2, '0')
             } else status
-            listOf(hudCurrentApp, detail).filter { it.isNotBlank() }.joinToString(" · ")
+            // Give pause / confirmation / step number priority over a long app name.
+            if (hudCurrentApp.isBlank()) detail else "$detail · $hudCurrentApp"
         }
         hudSubView?.let { if (it.text != context) it.text = context }
         hudExpandedStatusView?.let { if (it.text != status) it.text = status }
@@ -2432,6 +2480,7 @@ class PhoneOverlayController(private val appContext: Context) {
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
+            avoidPhoneKeyboard()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -3607,6 +3656,12 @@ class PhoneOverlayController(private val appContext: Context) {
     ) : View(context) {
         enum class Mode { ACTIVE, WAITING, PAUSED, COMPLETED }
 
+        var appIcon: Drawable? = null
+            set(value) {
+                field = value
+                invalidate()
+            }
+        private val iconClip = Path()
         private var mode = Mode.ACTIVE
         private var phase = 0f
         private var animator: ValueAnimator? = null
@@ -3692,6 +3747,8 @@ class PhoneOverlayController(private val appContext: Context) {
             super.onSizeChanged(w, h, oldw, oldh)
             val cx = w / 2f
             val cy = h / 2f
+            iconClip.rewind()
+            iconClip.addCircle(cx, cy, min(w, h) * 0.39f, Path.Direction.CW)
             sweepShader = SweepGradient(
                 cx, cy,
                 intArrayOf(
@@ -3770,6 +3827,16 @@ class PhoneOverlayController(private val appContext: Context) {
                     canvas.drawCircle(cx, cy, ringRadius, ringPaint)
                 }
                 Mode.COMPLETED -> Unit
+            }
+
+            appIcon?.let { icon ->
+                val save = canvas.save()
+                canvas.clipPath(iconClip)
+                val half = r * 0.78f
+                icon.setBounds((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
+                icon.draw(canvas)
+                canvas.restoreToCount(save)
+                return
             }
 
             // GrassBag mascot silhouette (zero per-frame RectF allocations)
@@ -4421,5 +4488,17 @@ class PhoneOverlayController(private val appContext: Context) {
                 singleton ?: PhoneOverlayController(context.applicationContext).also { singleton = it }
             }
         }
+    }
+}
+
+// NOT_FOCUSABLE alone places overlays above the IME. Keep the keyboard usable and request
+// IME-safe bounds without making a control window the editor or hiding the active input.
+internal fun WindowManager.LayoutParams.avoidPhoneKeyboard() {
+    flags = flags or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        setFitInsetsTypes(fitInsetsTypes or WindowInsets.Type.ime())
+    } else {
+        @Suppress("DEPRECATION")
+        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
     }
 }

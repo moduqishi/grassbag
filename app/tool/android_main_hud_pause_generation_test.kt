@@ -159,6 +159,75 @@ fun main() {
             check(executor.awaitTermination(2, TimeUnit.SECONDS))
         }
     }
+    var inputChecks = 0
+    fun input(ok: Boolean) {
+        check(ok) { "HUD input guard check #${inputChecks + 1} failed" }
+        inputChecks++
+    }
+    val fence = MainHudPauseGeneration()
+    val before = fence.sample { false }
+    lateinit var during: MainHudPauseGeneration.Ticket
+    for (exit in listOf("continue", "exception")) {
+        val entered = fence.sample { false }
+        val result = runCatching {
+            fence.duringHandoff {
+                during = fence.sample { false }
+                for (write in writes) {
+                    input(fence.blocksWrite(entered, 0, write, false))
+                    input(fence.blocksWrite(during, 0, write, false))
+                    input(fence.blocksVirtualAutomation(during, write, false, false))
+                }
+                for (read in reads) {
+                    input(!fence.blocksWrite(during, 0, read, false))
+                    input(!fence.blocksVirtualAutomation(during, read, false, true))
+                }
+                if (exit == "exception") error("cancelled")
+            }
+        }
+        input(result.isSuccess == (exit == "continue"))
+        input(fence.blocksWrite(before, 0, "phone_tap", false))
+        input(fence.blocksWrite(during, 0, "phone_tap", false))
+        input(fence.blocksVirtualAutomation(during, "phone_swipe", false, false))
+        val returned = fence.sample { false }
+        input(!fence.blocksWrite(returned, 0, "phone_tap", false))
+        input(!fence.blocksVirtualAutomation(returned, "phone_tap", false, false))
+        input(fence.blocksVirtualAutomation(returned, "phone_type", false, true))
+        input(fence.blocksVirtualAutomation(returned, "phone_open", true, false))
+    }
+    val takeover = AtomicBoolean(false)
+    val beforeTakeover = fence.sample { false }
+    input(fence.sameControlEpoch(beforeTakeover))
+    fence.setLatch(takeover, true)
+    input(!fence.sameControlEpoch(beforeTakeover))
+    val duringTakeover = fence.sample { false }
+    input(fence.blocksVirtualAutomation(duringTakeover, "phone_swipe", false, takeover.get()))
+    input(fence.sameControlEpoch(duringTakeover))
+    fence.setLatch(takeover, false)
+    input(!fence.sameControlEpoch(duringTakeover))
+    input(!fence.sameControlEpoch(beforeTakeover))
+    input(fence.sameControlEpoch(fence.sample { false }))
+    input(fence.blocksVirtualAutomation(beforeTakeover, "phone_swipe", false, takeover.get()))
+    input(fence.blocksVirtualAutomation(duringTakeover, "phone_swipe", false, takeover.get()))
+    input(!fence.blocksVirtualAutomation(fence.sample { false }, "phone_swipe", false, takeover.get()))
+    for (reason in listOf("gesture_cancelled", "gesture_timeout", "gesture_failed", "gesture_dispatch_rejected",
+        "main_gesture_target_obscured", "main_action_invalidated_by_pause_or_stop", "")) {
+        input(!MainHudPauseGeneration.canRetryGesture(reason, true))
+        input(MainHudPauseGeneration.canRetryGesture(reason, false) == (reason == "gesture_dispatch_rejected"))
+    }
+    fun overlaps(x: Float, y: Float, pad: Int = 0, width: Int = 80) =
+        MainHudPauseGeneration.touchesSurface(x, y, 40, 90, width, 40, pad)
+    input(overlaps(40f, 90f))
+    input(overlaps(119.99f, 129.99f))
+    input(!overlaps(120f, 100f))
+    input(!overlaps(40f, 130f))
+    input(!overlaps(39f, 90f))
+    input(!overlaps(40f, 89f))
+    input(overlaps(20f, 70f, 20))
+    input(!overlaps(19f, 70f, 20))
+    input(overlaps(39f, 89f, width = 0))
+    input(overlaps(Float.NaN, 0f))
+    input(overlaps(0f, Float.POSITIVE_INFINITY))
+    println("$inputChecks HUD input/handoff/IME/retry checks passed")
     println("Main HUD pause generation: " + compared + " routing checks + 8 cross-thread dispatch checks + " +
         fallbackChecks + " fallback paths + " + actualQueueChecks + " real single-thread queue cases passed")
 }

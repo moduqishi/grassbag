@@ -20,6 +20,7 @@ import 'file_preview_panes.dart';
 import 'grassbag_sheets.dart';
 import 'preview_highlight_utils.dart';
 import 'preview_webview_pane.dart';
+import 'temporary_attachment_preview.dart';
 
 enum FilePreviewSourceKind {
   workspace,
@@ -122,6 +123,7 @@ void showWorkspaceFilePreviewSheet(
   ValueChanged<String>? onApplyReference,
   bool popOnApplyReference = false,
   bool initialEditMode = false,
+  ChatSessionScope? temporaryOwner,
 }) {
   final parsed = parseFilePathAnchor(path);
   final clean = parsed.path.trim();
@@ -157,6 +159,7 @@ void showMemoryFilePreviewSheet(
   BuildContext context, {
   required String name,
   required Uint8List bytes,
+  ChatSessionScope? temporaryOwner,
   String? mimeType,
   String? subtitle,
 }) {
@@ -168,6 +171,7 @@ void showMemoryFilePreviewSheet(
       ].join(' · ');
   showUnifiedFilePreviewSheet(
     context,
+    temporaryOwner: temporaryOwner,
     source: FilePreviewSource.memoryBytes(
       name: name,
       bytes: bytes,
@@ -183,6 +187,7 @@ void showSessionAttachmentPreviewSheet(
   BuildContext context, {
   required String name,
   required String attachmentId,
+  ChatSessionScope? temporaryOwner,
   String? mimeType,
   String? sizeLabel,
   Uint8List? localBytes,
@@ -197,6 +202,7 @@ void showSessionAttachmentPreviewSheet(
   ].join(' · ');
   showUnifiedFilePreviewSheet(
     context,
+    temporaryOwner: temporaryOwner,
     source: FilePreviewSource.sessionAttachment(
       name: name,
       attachmentId: attachmentId,
@@ -252,8 +258,57 @@ void showUnifiedFilePreviewSheet(
   ValueChanged<String>? onApplyReference,
   bool popOnApplyReference = false,
   bool initialEditMode = false,
+  ChatSessionScope? temporaryOwner,
 }) {
   final displayTitle = (title != null && title.trim().isNotEmpty) ? title.trim() : source.name;
+  final owner = androidTemporaryPreviewOwner(context);
+  if (temporaryOwner != null && owner != temporaryOwner) return;
+  if (owner != null) {
+    // An uploaded attachment cannot be transferred to a different chat
+    // by tapping its old widget during a navigation transition.
+    if (source.sessionId != null && source.sessionId != owner.session) return;
+    final ctrl = ProviderScope.containerOf(context, listen: false)
+        .read(appProvider.notifier);
+    showAndroidTemporaryAttachmentPreview(
+      context,
+      owner: owner,
+      name: displayTitle,
+      expectedBytes: source.bytes?.lengthInBytes ?? source.sizeBytes,
+      kind: classifyPreviewFile(
+        source.path ?? source.name,
+        mimeType: source.mimeType,
+      ),
+      readBytes: () async {
+        if (source.bytes != null) return source.bytes;
+        final id = source.attachmentId;
+        if (id != null) {
+          return ctrl.downloadSessionAttachment(
+            id,
+            sessionId: owner.session,
+            mediaType: source.mimeType,
+            sizeBytes: source.sizeBytes,
+            width: source.width,
+            height: source.height,
+          );
+        }
+        if (source.inlineContent != null) {
+          final text = source.inlineContent!;
+          // The temporary preview shows only its first small excerpt.
+          return Uint8List.fromList(utf8.encode(
+            text.substring(0, math.min(text.length, 64 * 1024 + 1)),
+          ));
+        }
+        final path = source.path;
+        final sid = owner.session;
+        if (sid == null || sid.startsWith('pending-session-') ||
+            path == null || path.isEmpty) {
+          return null;
+        }
+        return ctrl.readWorkspaceFileBytes(path);
+      },
+    );
+    return;
+  }
   final icon = previewFileIcon(
     source.path?.isNotEmpty == true ? source.path! : source.name,
     mimeType: source.mimeType,

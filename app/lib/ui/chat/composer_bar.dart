@@ -20,6 +20,7 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
+import '../common/temporary_attachment_image.dart';
 import '../common/preview_highlight_utils.dart';
 import 'composer_draft_warning.dart';
 import 'composer_plus_android.dart';
@@ -5642,6 +5643,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           return (
             glassTier: s.glassTier,
             editorScope: _editorScope(s),
+            temporaryAttachmentOwner: s.isTemporaryChat && GrassBagNativeBridge.instance.isAndroidNative
+                ? s.chatScope
+                : null,
             activePermission: s.activePermission,
             planMode: s.planMode,
             planReadyProse: (!s.isStreaming &&
@@ -8703,6 +8707,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 separatorBuilder: (_, __) => const SizedBox(width: 8),
                                                 itemBuilder: (_, idx) {
                                                   final att = attsSnapshot[idx];
+                                                  final temporaryOwner = state.temporaryAttachmentOwner;
                                                   final fileKind = classifyPreviewFile(
                                                     att.name,
                                                     mimeType: att.mimeType,
@@ -8746,6 +8751,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                 context,
                                                                 items: galleryItems,
                                                                 initialIndex: galleryStartIdx,
+                                                                temporaryOwner: temporaryOwner,
                                                               ),
                                                               child: SizedBox(
                                                                 width: 48,
@@ -8763,7 +8769,18 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   ),
                                                                   child: ClipRSuperellipse(
                                                                     borderRadius: BorderRadius.circular(12),
-                                                                    child: Image.memory(
+                                                                    child: temporaryOwner != null
+                                                                        ? TemporaryAttachmentRaster(
+                                                                            owner: temporaryOwner,
+                                                                            bytes: att.bytes!,
+                                                                            maxEdge: 144,
+                                                                            fit: BoxFit.cover,
+                                                                            fallback: Center(
+                                                                              child: Icon(CupertinoIcons.photo_fill,
+                                                                                  size: 16, color: t.primary),
+                                                                            ),
+                                                                          )
+                                                                        : Image.memory(
                                                                       att.bytes!,
                                                                       cacheWidth: 144,
                                                                       fit: BoxFit.cover,
@@ -8852,6 +8869,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                       name: att.name,
                                                                       bytes: att.bytes!,
                                                                       mimeType: att.mimeType,
+                                                                      temporaryOwner: temporaryOwner,
                                                                     );
                                                                   }
                                                                 : null,

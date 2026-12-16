@@ -19,6 +19,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
+import '../common/temporary_attachment_image.dart';
 import '../common/preview_highlight_utils.dart';
 import '../common/preview_webview_pane.dart';
 import '../sdui/sdui_renderer.dart';
@@ -141,24 +142,53 @@ void clearTurnProcessCaches({bool includeMarkdownCaches = false, bool retireAtta
 
 /// Decodes large (>64 KB) base64 image attachments off the UI thread via `compute`
 /// so opening history or streaming turns with pasted photos never drops a frame.
-class _AsyncAttachmentThumb extends StatefulWidget {
+Widget _attachmentThumbnailImage({
+  required Uint8List bytes,
+  required int edge,
+  required Color iconColor,
+  required ChatSessionScope? temporaryOwner,
+}) {
+  final placeholder = Center(
+    child: Icon(CupertinoIcons.photo_fill, size: 20, color: iconColor),
+  );
+  if (temporaryOwner != null) {
+    return TemporaryAttachmentRaster(
+      owner: temporaryOwner,
+      bytes: bytes,
+      maxEdge: edge,
+      fit: BoxFit.cover,
+      fallback: placeholder,
+    );
+  }
+  return Image.memory(
+    bytes,
+    fit: BoxFit.cover,
+    gaplessPlayback: true,
+    cacheWidth: edge,
+    errorBuilder: (_, __, ___) => placeholder,
+  );
+}
+
+class _AsyncAttachmentThumb extends ConsumerStatefulWidget {
   const _AsyncAttachmentThumb({
     required this.cacheKey,
     required this.payload,
     required this.title,
     required this.thumbCachePx,
+    this.temporaryOwner,
   });
 
   final String cacheKey;
   final String payload;
   final String title;
   final int thumbCachePx;
+  final ChatSessionScope? temporaryOwner;
 
   @override
-  State<_AsyncAttachmentThumb> createState() => _AsyncAttachmentThumbState();
+  ConsumerState<_AsyncAttachmentThumb> createState() => _AsyncAttachmentThumbState();
 }
 
-class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
+class _AsyncAttachmentThumbState extends ConsumerState<_AsyncAttachmentThumb> {
   Uint8List? _bytes;
   bool _failed = false;
 
@@ -171,7 +201,7 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
   @override
   void didUpdateWidget(covariant _AsyncAttachmentThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.cacheKey != widget.cacheKey) {
+    if (oldWidget.cacheKey != widget.cacheKey || oldWidget.temporaryOwner != widget.temporaryOwner) {
       _bytes = null;
       _failed = false;
       _load();
@@ -179,7 +209,9 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
   }
 
   void _load() {
-    final hit = _getCachedAttachmentBytes(widget.cacheKey);
+    final owner = widget.temporaryOwner;
+    if (owner != null && owner != ref.read(appProvider).chatScope) return;
+    final hit = owner == null ? _getCachedAttachmentBytes(widget.cacheKey) : null;
     if (hit != null) {
       _bytes = hit;
       return;
@@ -187,8 +219,12 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
     final key = widget.cacheKey;
     final epoch = _attachmentLoadEpoch;
     compute(_decodeBase64Payload, widget.payload).then((decoded) {
-      if (!mounted || widget.cacheKey != key || epoch != _attachmentLoadEpoch) return;
-      if (decoded.isNotEmpty) {
+      if (!mounted || widget.cacheKey != key || epoch != _attachmentLoadEpoch ||
+          widget.temporaryOwner != owner ||
+          (owner != null && ref.read(appProvider).chatScope != owner)) {
+        return;
+      }
+      if (owner == null && decoded.isNotEmpty) {
         _putCachedAttachmentBytes(key, decoded);
       }
       setState(() {
@@ -205,12 +241,14 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final bytes = _bytes;
+    final owner = widget.temporaryOwner;
     return GestureDetector(
       onTap: bytes != null
           ? () => showImagePreviewDialog(
                 context,
                 bytes: bytes,
                 title: widget.title,
+                temporaryOwner: owner,
               )
           : null,
       child: SizedBox(
@@ -229,14 +267,11 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
             child: ColoredBox(
               color: t.fill1,
               child: bytes != null
-                  ? Image.memory(
-                      bytes,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      cacheWidth: widget.thumbCachePx,
-                      errorBuilder: (_, __, ___) => Center(
-                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                      ),
+                  ? _attachmentThumbnailImage(
+                      bytes: bytes,
+                      edge: widget.thumbCachePx,
+                      iconColor: t.primary,
+                      temporaryOwner: owner,
                     )
                   : Center(
                       child: _failed
@@ -2664,7 +2699,7 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
   }
 }
 
-class _UserMessageContent extends StatelessWidget {
+class _UserMessageContent extends ConsumerWidget {
   const _UserMessageContent({
     required this.msg,
     this.turnId,
@@ -2698,7 +2733,7 @@ class _UserMessageContent extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final t = GrassBagTokens.of(context);
     final hasAttachments = msg.attachments.isNotEmpty;
     final detachedReferences = <Map<String, dynamic>?>[
@@ -3363,6 +3398,10 @@ class _UserMessageContent extends StatelessWidget {
 
     if (!hasAttachments && !hasReferences) return buildTextWidget();
 
+    final temporaryOwner = GrassBagNativeBridge.instance.isAndroidNative
+        ? ref.watch(appProvider.select((s) => s.isTemporaryChat ? s.chatScope : null))
+        : null;
+
     ({Uint8List? bytes, String? payload, String? cacheKey}) resolveAttImage(
       Map<String, dynamic> att,
     ) {
@@ -3382,14 +3421,18 @@ class _UserMessageContent extends StatelessWidget {
       final tailStart = payloadLen > 24 ? payloadLen - 24 : 0;
       final cacheKey =
           '$payloadLen:${payload.substring(0, math.min(24, payloadLen))}:${payload.substring(midStart, math.min(midStart + 24, payloadLen))}:${payload.substring(tailStart)}';
-      final cached = _getCachedAttachmentBytes(cacheKey);
+      if (temporaryOwner != null &&
+          payloadLen > (temporaryAttachmentMaxInputBytes + 2) ~/ 3 * 4) {
+        return (bytes: null, payload: null, cacheKey: null);
+      }
+      final cached = temporaryOwner == null ? _getCachedAttachmentBytes(cacheKey) : null;
       if (cached != null) {
         return (bytes: cached, payload: null, cacheKey: cacheKey);
       }
       if (payloadLen <= _kAsyncDecodeThresholdChars) {
         final decoded = _decodeBase64Payload(payload);
         if (decoded.isEmpty) return (bytes: null, payload: null, cacheKey: null);
-        _putCachedAttachmentBytes(cacheKey, decoded);
+        if (temporaryOwner == null) _putCachedAttachmentBytes(cacheKey, decoded);
         return (bytes: decoded, payload: null, cacheKey: cacheKey);
       }
       return (bytes: null, payload: payload, cacheKey: cacheKey);
@@ -3476,10 +3519,12 @@ class _UserMessageContent extends StatelessWidget {
                               payload: imgPayload,
                               title: name,
                               thumbCachePx: thumbCachePx,
+                              temporaryOwner: temporaryOwner,
                             );
                           }
                           if (imgBytes != null ||
                               (imgUrl != null &&
+                                  (temporaryOwner == null || attId.isEmpty) &&
                                   (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')))) {
                             final galleryIdx = attGalleryIndex[idx];
                             final heroTag = 'chat-att-img-${msg.id}-$idx-${name.hashCode}';
@@ -3503,6 +3548,7 @@ class _UserMessageContent extends StatelessWidget {
                                               : bubbleGallery[gi],
                                       ],
                                       initialIndex: galleryIdx,
+                                      temporaryOwner: temporaryOwner,
                                     )
                                   : showImagePreviewDialog(
                                       ctx,
@@ -3511,6 +3557,7 @@ class _UserMessageContent extends StatelessWidget {
                                       title: name,
                                       mimeType: mime.isNotEmpty ? mime : null,
                                       heroTag: heroTag,
+                                      temporaryOwner: temporaryOwner,
                                     ),
                               child: Hero(
                                 tag: heroTag,
@@ -3528,16 +3575,16 @@ class _UserMessageContent extends StatelessWidget {
                                     child: ClipRSuperellipse(
                                       borderRadius: BorderRadius.circular(12),
                                       child: imgBytes != null
-                                          ? Image.memory(
-                                              imgBytes,
-                                              fit: BoxFit.cover,
-                                              gaplessPlayback: true,
-                                              cacheWidth: thumbCachePx,
-                                              errorBuilder: (_, __, ___) => Center(
-                                                child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                                              ),
+                                          ? _attachmentThumbnailImage(
+                                              bytes: imgBytes,
+                                              edge: thumbCachePx,
+                                              iconColor: t.primary,
+                                              temporaryOwner: temporaryOwner,
                                             )
-                                          : Image.network(
+                                          : temporaryOwner != null
+                                              ? Center(child: Icon(CupertinoIcons.photo,
+                                                  size: 20, color: t.text3))
+                                              : Image.network(
                                               imgUrl!,
                                               headers: ProviderScope.containerOf(context, listen: false)
                                                   .read(appProvider.notifier)
@@ -3568,6 +3615,7 @@ class _UserMessageContent extends StatelessWidget {
                               attachmentId: attId,
                               title: name,
                               thumbCachePx: thumbCachePx,
+                              temporaryOwner: temporaryOwner,
                               sessionId: attSessionId,
                               mediaType: mime.isNotEmpty ? mime : null,
                               sizeBytes: attSizeNum,
@@ -3623,7 +3671,10 @@ class _UserMessageContent extends StatelessWidget {
                           );
                           if (attPath.isNotEmpty) {
                             return GrassBagSpringTap(
-                              onTap: () => showWorkspaceFilePreviewSheet(ctx, path: attPath, title: name),
+                              onTap: () => showWorkspaceFilePreviewSheet(
+                                ctx, path: attPath, title: name,
+                                temporaryOwner: temporaryOwner,
+                              ),
                               pressedScale: 0.95,
                               child: chip,
                             );
@@ -3641,6 +3692,7 @@ class _UserMessageContent extends StatelessWidget {
                                 sizeBytes: attSizeNum,
                                 width: attWidth,
                                 height: attHeight,
+                                temporaryOwner: temporaryOwner,
                               ),
                               pressedScale: 0.95,
                               child: chip,
@@ -3789,6 +3841,7 @@ class _RemoteAttachmentThumb extends ConsumerStatefulWidget {
     required this.attachmentId,
     required this.title,
     required this.thumbCachePx,
+    this.temporaryOwner,
     this.sessionId,
     this.mediaType,
     this.sizeBytes,
@@ -3799,6 +3852,7 @@ class _RemoteAttachmentThumb extends ConsumerStatefulWidget {
   final String attachmentId;
   final String title;
   final int thumbCachePx;
+  final ChatSessionScope? temporaryOwner;
   final String? sessionId;
   final String? mediaType;
   final int? sizeBytes;
@@ -3822,7 +3876,9 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
   @override
   void didUpdateWidget(covariant _RemoteAttachmentThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.attachmentId != widget.attachmentId || oldWidget.sessionId != widget.sessionId) {
+    if (oldWidget.attachmentId != widget.attachmentId ||
+        oldWidget.sessionId != widget.sessionId ||
+        oldWidget.temporaryOwner != widget.temporaryOwner) {
       _bytes = null;
       _loading = true;
       _load();
@@ -3834,6 +3890,7 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
     // Use only the controller's scoped cache. A second host-only LRU
     // would bypass its session and lease checks.
     final scope = ref.read(appProvider).chatScope;
+    if (widget.temporaryOwner != null && scope != widget.temporaryOwner) return;
     final session = widget.sessionId;
     final epoch = _attachmentLoadEpoch;
     final data = await ref.read(appProvider.notifier).downloadSessionAttachment(
@@ -3861,9 +3918,12 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final bytes = _bytes;
+    final owner = widget.temporaryOwner;
     return GestureDetector(
       onTap: bytes != null
-          ? () => showImagePreviewDialog(context, bytes: bytes, title: widget.title)
+          ? () => showImagePreviewDialog(
+                context, bytes: bytes, title: widget.title, temporaryOwner: owner,
+              )
           : (!_loading
               ? () {
                   HapticFeedback.selectionClick();
@@ -3887,14 +3947,11 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
             child: ColoredBox(
               color: t.fill2,
               child: bytes != null
-                  ? Image.memory(
-                      bytes,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      cacheWidth: widget.thumbCachePx,
-                      errorBuilder: (_, __, ___) => Center(
-                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                      ),
+                  ? _attachmentThumbnailImage(
+                      bytes: bytes,
+                      edge: widget.thumbCachePx,
+                      iconColor: t.primary,
+                      temporaryOwner: owner,
                     )
                   : Center(
                       child: _loading

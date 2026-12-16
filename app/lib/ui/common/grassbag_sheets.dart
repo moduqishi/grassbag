@@ -25,6 +25,7 @@ import 'file_preview_sheet.dart';
 import 'preview_highlight_utils.dart';
 import 'qr_pair_scanner_page.dart';
 import 'remote_host_connect_card.dart';
+import 'temporary_attachment_preview.dart';
 
 /// Root navigator key used by [GrassBagGlobalToastHost] so toasts tapped above
 /// root-navigator modal sheets can still open error detail sheets safely.
@@ -8814,7 +8815,10 @@ void showImagePreviewDialog(
   List<GrassBagImagePreviewItem>? items,
   int initialIndex = 0,
   GrassBagImagePreviewSurface? initialSurface,
+  ChatSessionScope? temporaryOwner,
 }) {
+  final owner = androidTemporaryPreviewOwner(context);
+  if (temporaryOwner != null && owner != temporaryOwner) return;
   final effectiveItems = <GrassBagImagePreviewItem>[
     if (items != null && items.isNotEmpty)
       ...items.where((e) => e.isValid)
@@ -8829,6 +8833,18 @@ void showImagePreviewDialog(
   ];
   if (effectiveItems.isEmpty) return;
   final clampedIndex = initialIndex.clamp(0, effectiveItems.length - 1);
+  if (owner != null) {
+    showAndroidTemporaryImageGallery(
+      context,
+      owner: owner,
+      images: [
+        for (final item in effectiveItems)
+          (name: item.title ?? '图片预览', bytes: item.bytes),
+      ],
+      initialIndex: clampedIndex,
+    );
+    return;
+  }
   final hasHero = effectiveItems[clampedIndex].heroTag != null;
   final reduceMotion = MediaQuery.disableAnimationsOf(context);
   final transDur = reduceMotion

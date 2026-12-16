@@ -102,6 +102,42 @@ function sessionFollowUsesAddress(gateway) {
   return Boolean(meta?.codecMeta?.fields?.address);
 }
 
+// These durable records are observed inside the official first generation
+// step and do not commit/replace an assistant attempt.
+const OPEN_STEP_RECORD = new Set([
+  'system/message', 'user/message', 'request/header', 'request/context', 'session/title',
+]);
+
+function readOpeningScope(records, cursor) {
+  if (!Number.isSafeInteger(cursor)) return null;
+  const tail = records.slice(-64).map(record => record?.type === 'event' ? record.event : record);
+  const boundary = tail.findLastIndex(ev => ev?.type === 'turn/start');
+  if (boundary < 0) return null;
+  const cut = tail.slice(boundary);
+  const turn = cut[0]?.data?.turn;
+  if (!Number.isSafeInteger(turn)) return null;
+  let step = null;
+  for (let i = 0; i < cut.length; i++) {
+    const ev = cut[i];
+    if (!Number.isSafeInteger(ev?.seq) || (i > 0 && ev.seq !== cut[i-1].seq + 1) || ev.seq > cursor) return null;
+    if (i === 0) continue;
+    if (ev.type === 'step/start') {
+      if (step || ev.data?.turn !== turn || !Number.isSafeInteger(ev.data?.step) || ev.data.step < 0) return null;
+      step = ev;
+    } else if (step ? !OPEN_STEP_RECORD.has(ev.type) : ev.type !== 'agent/inbox/spliced') {
+      return null;
+    }
+  }
+  return cut.at(-1)?.seq === cursor ? {cut, turn, step} : null;
+}
+
+function provesOpenStep(records, cursor, attempt) {
+  if (!Number.isSafeInteger(attempt?.startedAfterSeq) || attempt.startedAfterSeq > cursor) return false;
+  const scope = readOpeningScope(records, cursor);
+  return Boolean(scope?.step && scope.turn === attempt.turn && scope.step.data.step === attempt.step &&
+    scope.step.seq <= attempt.startedAfterSeq && scope.cut.some(ev => ev.seq === attempt.startedAfterSeq));
+}
+
 export class StreamHub {
   constructor({
     bootId,
@@ -1247,7 +1283,13 @@ export class StreamHub {
         entry.releaseTimer = null;
       }
       entry.subscribers.add(clientId);
-      const cachedSnap = this.latestSnapshots.get(channel);
+      const live = entry.resumeText;
+      const cached = this.latestSnapshots.get(channel);
+      const liveFrame = live?.turn ? {
+        op: 'event', seq: live.seq, channel, type: 'session.event', ts: Date.now(),
+        data: {sessionId: channelSid, normalizedTurn: {...live.turn, assistantText: live.text}},
+      } : null;
+      const cachedSnap = cached && (!liveFrame || cached.seq >= liveFrame.seq) ? cached : liveFrame;
       const joining = this.clients.get(clientId);
       if (cachedSnap && joining?.welcomed && !(minSnapshotSeq > 0 && (cachedSnap.seq ?? 0) <= minSnapshotSeq)) {
         joining.ws.sendJson(cachedSnap);
@@ -1480,7 +1522,36 @@ export class StreamHub {
     if (kind === 'assistant-stream') {
       const frame = item.frame ?? item;
       const activeTid = this.activeTurns.get(targetId);
+      const entry = this.upstreamStreams.get(channel);
       if (frame?.type === 'chunk' && frame.chunk) {
+        const live = entry?.resumeText;
+        if (live && live.id === frame.attemptId && live.turnId === activeTid && !Number.isSafeInteger(frame.index)) {
+          entry.resumeText = null;
+          this.latestSnapshots.delete(channel);
+        } else if (live && live.id === frame.attemptId && live.turnId === activeTid) {
+          if (frame.index < live.nextIndex) return;
+          if (frame.index === live.nextIndex) {
+            live.nextIndex++;
+            if (frame.chunk.type === 'text-delta' && typeof frame.chunk.text === 'string') {
+              if (live.text.length + frame.chunk.text.length <= 128 * 1024) {
+                live.text += frame.chunk.text;
+                live.seq = this.seq + 1;
+                const snap = this.latestSnapshots.get(channel);
+                if (snap?.data?.turns?.at(-1)?.turnId === activeTid) {
+                  const turns = snap.data.turns.slice();
+                  turns[turns.length - 1] = {...turns.at(-1), assistantText: live.text};
+                  this.latestSnapshots.set(channel, {...snap, seq: this.seq + 1, data: {...snap.data, turns}});
+                }
+              } else {
+                entry.resumeText = null;
+                this.latestSnapshots.delete(channel);
+              }
+            }
+          } else {
+            entry.resumeText = null;
+            this.latestSnapshots.delete(channel);
+          }
+        }
         const inner = frame.chunk;
         if (activeTid) this.activeTurnHasInput.add(targetId);
         const activity = this.normalizer?.observeStreamChunk(targetId, inner);
@@ -1494,13 +1565,28 @@ export class StreamHub {
         // Never overwrite an active turnId (especially a mid-turn `steer-*` turnId) with `turn-N`.
         const tid = activeTid || (frame.turn !== undefined ? `turn-${frame.turn}` : undefined);
         if (tid) this.activeTurns.set(targetId, tid);
+        const raw = entry?.resumeEvents ?? [];
+        const opening = entry?.resumeTurn;
+        if (entry && opening && opening.turnId === tid && !opening.assistantText && opening.steps?.length === 0 &&
+            tid === `turn-${frame.turn}` && typeof frame.attemptId === 'string' && frame.attemptId &&
+            provesOpenStep(raw, raw.at(-1)?.seq, frame)) {
+          const prev = entry.resumeText;
+          if (!prev || prev.id !== frame.attemptId || prev.turnId !== tid || prev.after !== frame.startedAfterSeq || prev.step !== frame.step) {
+            entry.resumeText = {id: frame.attemptId, turnId: tid, after: frame.startedAfterSeq,
+              step: frame.step, nextIndex: 0, text: '', turn: opening, seq: this.seq + 1};
+          }
+        } else if (entry) {
+          entry.resumeText = null;
+        }
         this.normalizer?.observeStreamChunk(targetId, { type: 'step/start' });
         this.publish(channel, 'turn.delta', {
           sessionId: targetId,
           ...(tid ? { turnId: tid } : {}),
           chunk: { type: 'turn/start', turn: frame.turn, step: frame.step },
         });
-      } else if (frame?.type === 'end' && (frame?.outcome?.kind === 'abandoned' || frame?.outcome?.kind === 'error')) {
+      } else if (frame?.type === 'end') {
+        if (entry?.resumeText && entry.resumeText.id === frame.attemptId) entry.resumeText = null;
+        if (frame?.outcome?.kind !== 'abandoned' && frame?.outcome?.kind !== 'error') return;
         this.publish(channel, 'turn.delta', {
           sessionId: targetId,
           ...(activeTid ? { turnId: activeTid } : {}),
@@ -1553,6 +1639,55 @@ export class StreamHub {
         this.activeTurnHasInput.delete(targetId);
         this.activeUserIds.delete(targetId);
       }
+      // The first live text is not durable yet. Restore it as a replacement
+      // in the opening snapshot, not another delta that duplicates the prefix
+      // on clients that already saw it. Later steps require distinct handling.
+      const attempt = item.assistantStream?.activeAttempt;
+      const entry = this.upstreamStreams.get(channel);
+      if (entry) {
+        entry.resumeEvents = null;
+        entry.resumeTurn = null;
+        // A follow cut can land after the durable first step but before
+        // the process-local start. Seed the identity, never text. The
+        // actual start must re-prove its own start sequence and step.
+        if (attempt == null && item.header?.id === targetId) {
+          const scope = readOpeningScope(rawRecords, item.cursor);
+          if (scope) {
+            const id = `turn-${scope.turn}`;
+            const pending = openingTurnId === id;
+            const visible = last?.turnId === id && last.status === 'streaming' &&
+              last.userMessage && !last.assistantText && last.steps?.length === 0;
+            if (pending || visible) {
+              entry.resumeEvents = scope.cut.map(ev => ({type: ev.type, seq: ev.seq,
+                data: {turn: ev.data?.turn, step: ev.data?.step}}));
+              if (visible) entry.resumeTurn = last;
+            }
+          }
+        }
+      }
+      if (last?.status === 'streaming' && last.userMessage && !last.assistantText && last.steps?.length === 0 &&
+          Number.isSafeInteger(attempt?.turn) && last.turnId === `turn-${attempt.turn}` &&
+          item.header?.id === targetId && provesOpenStep(rawRecords, item.cursor, attempt) &&
+          typeof attempt.attemptId === 'string' && attempt.attemptId.length > 0 &&
+          Number.isSafeInteger(attempt.nextIndex) && attempt.nextIndex > 0 &&
+          Array.isArray(attempt.stream)) {
+        const prev = entry?.resumeText;
+        const same = prev?.id === attempt.attemptId && prev.turnId === last.turnId && prev.after === attempt.startedAfterSeq && prev.step === attempt.step;
+        const text = attempt.stream
+          .filter(record => record?.type === 'text-chunks' && Array.isArray(record.texts))
+          .flatMap(record => record.texts.filter(text => typeof text === 'string'))
+          .join('');
+        const next = same && prev.nextIndex >= attempt.nextIndex
+          ? prev : {id: attempt.attemptId, turnId: last.turnId, after: attempt.startedAfterSeq, step: attempt.step, nextIndex: attempt.nextIndex, text};
+        if (next.text.length <= 128 * 1024) {
+          last.assistantText = next.text;
+          if (entry) entry.resumeText = next;
+        } else if (entry) {
+          entry.resumeText = null;
+        }
+      } else if (entry) {
+        entry.resumeText = null;
+      }
       const queue = this._resolveSessionQueue(targetId, item.projections ?? null);
       this.publish(channel, 'turn.snapshot', {
         sessionId: targetId,
@@ -1566,6 +1701,23 @@ export class StreamHub {
     }
     if (kind === 'event' && item.event) {
       const ev = item.event;
+      const entry = this.upstreamStreams.get(channel);
+      if (entry) {
+        if (ev.type === 'turn/start') {
+          entry.resumeEvents = [];
+          entry.resumeTurn = null;
+          entry.resumeText = null;
+        }
+        if (entry.resumeEvents && entry.resumeEvents.length < 64) {
+          entry.resumeEvents.push({type: ev.type, seq: ev.seq,
+            data: {turn: ev.data?.turn, step: ev.data?.step}});
+        } else {
+          entry.resumeEvents = null;
+        }
+        if (ev.type === 'turn/end' || ev.type === 'step/start' && entry.resumeText) {
+          entry.resumeText = null;
+        }
+      }
       const eventSeq = typeof ev.seq === 'number' ? ev.seq : undefined;
       if (ev.type === 'agent/inbox/spliced') {
         const tracker = this._getInboxTracker(targetId);
@@ -1652,6 +1804,8 @@ export class StreamHub {
         isSteer: isMidTurnSteer,
       }) ?? [];
       if (isUserEvent && deltaTurns.length > 0 && deltaTurns[0]?.userMessage) {
+        if (entry?.resumeEvents && !isMidTurnSteer && !entry.resumeTurn &&
+            deltaTurns[0].turnId === activeTurnId) entry.resumeTurn = deltaTurns[0];
         const msgId = deltaTurns[0].userMessage.id;
         if (activeTurnId && msgId) {
           const ids = this.activeUserIds.get(targetId) ?? new Set();

@@ -262,6 +262,22 @@ class VanillaDshAdapter {
           final code = (err is Map ? err['code']?.toString() : null) ?? 'dsh/rpc_error';
           final msg = (err is Map ? err['message']?.toString() : err?.toString()) ?? 'RPC $method failed';
           final details = err is Map ? err['details'] : null;
+          final ref = args['ref'];
+          final id = ref is Map ? ref['id'] : null;
+          final revision = ref is Map ? ref['revision'] : null;
+          if (code == 'gateway/internal' &&
+              _goalMutationMethods.contains(method) &&
+              msg == 'no current goal' &&
+              id is String && id.trim().isNotEmpty &&
+              revision is int && revision > 0 && revision <= 9007199254740991) {
+            // A 404 would disable the Goals domain as if its endpoint was absent.
+            throw GbridgeException(
+              status: 409,
+              code: 'gbridge/goal_no_current',
+              message: '当前没有目标。',
+              details: {'endpoint': method, 'upstreamCode': code},
+            );
+          }
           if (code == 'gateway/internal' &&
               _goalMutationMethods.contains(method) &&
               _opaqueGoalStaleMessage.hasMatch(msg)) {

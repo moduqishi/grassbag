@@ -120,3 +120,31 @@ test('unknown internal errors or non-mutation endpoints retain existing upstream
       e.details.upstreamDetails.existing===true);
   }
 });
+
+test('exact RC3 empty current Goal is terminal only for an original referenced mutation', async () => {
+  for (const [endpoint, args, code, message, matches] of [
+    ...['edit', 'pause', 'resume', 'complete', 'clear'].map(action =>
+      [`goals/${action}`, {agentId:'isolated-session', ref:previous}, 'gateway/internal', 'no current goal', true]),
+    ['goals/pause', {agentId:'isolated-session'}, 'gateway/internal', 'no current goal', false],
+    ['goals/pause', {ref:{id:'goal-a', revision:0}}, 'gateway/internal', 'no current goal', false],
+    ['goals/create', {ref:previous}, 'gateway/internal', 'no current goal', false],
+    ['goals/get', {ref:previous}, 'gateway/internal', 'no current goal', false],
+    ['goals/pause', {ref:previous}, 'gateway/internal', 'no current goal\n', false],
+    ['goals/pause', {ref:previous}, 'gateway/internal', 'agent is not live', false],
+    ['goals/pause', {ref:previous}, 'lookup/not-found', 'no current goal', false],
+  ]) {
+    const calls = [];
+    const error = {code, message, details:{privateText:'synthetic internal detail'}};
+    const upstream = {claimsEndpoint:()=>true,dispatchRpc:async (ep, payload)=>{
+      calls.push([ep,payload]);
+      return {ok:false,error};
+    }};
+    const g = new GatewayAdapter({get:key=>key==='typertGateway'?upstream:null});
+    await assert.rejects(g.call(endpoint,args), e=>matches
+      ? e.status===409 && !e.retryable && e.code==='gbridge/goal_no_current' &&
+        e.message==='当前没有目标。' && !Object.hasOwn(e.details,'upstreamDetails')
+      : e.status===(code==='lookup/not-found'?404:502) &&
+        e.details.upstreamDetails.privateText==='synthetic internal detail');
+    assert.deepEqual(calls, [[endpoint,{args}]]);
+  }
+});

@@ -1,7 +1,12 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart' show debugPrintSynchronously;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/state/app_state.dart';
+
+import 'support/loopback_http.dart';
 
 const _ref = {'id': 'goal-test-old', 'revision': 2};
 const _current = 'goal-test-next';
@@ -47,10 +52,13 @@ class _DirectCarrier implements GbridgeHttpTransport {
 
 class _NoMux implements VanillaDshMuxEngine {
   @override
+  String? get hostHome => null;
+
+  @override
   dynamic noSuchMethod(Invocation method) => super.noSuchMethod(method);
 }
 
-VanillaDshAdapter _make(_DirectCarrier carrier) => VanillaDshAdapter(
+VanillaDshAdapter _make(GbridgeHttpTransport carrier) => VanillaDshAdapter(
       transport: carrier,
       mux: _NoMux(),
       normalizer: VanillaDshNormalizer(),
@@ -153,4 +161,81 @@ void main() {
         isNull);
     _oneOriginal(carrier, 'clear');
   });
+  test('RC3 current Goal absent drives a terminal UI and keeps the domain readable',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final writes = <Map<String, dynamic>>[];
+    final methods = <String>[];
+    server.listen((request) async {
+      final input = jsonDecode(await utf8.decoder.bind(request).join())
+          as Map<String, dynamic>;
+      final method = input['method'] as String;
+      methods.add(method);
+      final isRead = method == 'goals/get';
+      if (!isRead) writes.add(input);
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({
+        'type': 'server-response',
+        'rpcId': input['rpcId'],
+        'result': isRead
+            ? {'ok': true, 'value': null}
+            : {
+                'ok': false,
+                'error': {
+                  'code': 'gateway/internal',
+                  'message': 'no current goal',
+                  'details': {'internalText': 'synthetic private context'},
+                }
+              },
+      }));
+      await request.response.close();
+    });
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final transport = GbridgeHttpTransport(HostEndpoint.http(
+        baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+      ));
+      addTearDown(transport.close);
+      final client = _make(transport);
+      final ex = await _catch(client.mutateSessionGoal(_scope,
+          action: 'clear', payload: const {'ref': _ref}));
+      expect(ex.status, 409);
+      expect(ex.code, 'gbridge/goal_no_current');
+      expect(ex.details, {
+        'endpoint': 'goals/clear',
+        'upstreamCode': 'gateway/internal',
+      });
+      final appDetail = GrassBagController.formatReadableError(ex);
+      final ui = GrassBagController.classifyReadableError(appDetail);
+      expect(ui.title, '当前没有目标');
+      expect(ui.actionKind, isNull);
+      expect(appDetail, isNot(contains('synthetic private context')));
+      expect(client.buildCapabilities().domains['goals']?.ok, isTrue);
+      expect(await client.getSessionGoals(_scope), {
+        'v': 1, 'goal': null, 'goals': [],
+      });
+      expect(methods, ['goals/clear', 'goals/get']);
+      expect(writes.single['payload'], {'args': {'agentId': _scope, 'ref': _ref}});
+    }, LoopbackHttpOverrides());
+  });
+
+  for (final (method, args, code, message, status) in [
+    ('goals/clear', <String, dynamic>{}, 'gateway/internal', 'no current goal', 502),
+    ('goals/clear', <String, dynamic>{'ref': {'id': 'goal-fixture', 'revision': 0}}, 'gateway/internal', 'no current goal', 502),
+    ('goals/get', <String, dynamic>{'ref': _ref}, 'gateway/internal', 'no current goal', 502),
+    ('goals/create', <String, dynamic>{'ref': _ref}, 'gateway/internal', 'no current goal', 502),
+    ('goals/clear', <String, dynamic>{'ref': _ref}, 'gateway/internal', 'no current goal\n', 502),
+    ('goals/clear', <String, dynamic>{'ref': _ref}, 'gateway/internal', 'agent is not live', 502),
+    ('goals/clear', <String, dynamic>{'ref': _ref}, 'lookup/not-found', 'no current goal', 404),
+  ]) {
+    test('RC3 no-current classification controls: $method/$code/$message/$args', () async {
+      final t = _DirectCarrier(code, message, details: const {'unchanged': true});
+      final e = await _catch(_make(t).rpc(method, args));
+      expect(e.code, code);
+      expect(e.status, status);
+      expect(e.details, {'unchanged': true});
+      expect(t.calls, hasLength(1));
+    });
+  }
+
 }

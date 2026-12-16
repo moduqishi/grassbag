@@ -466,7 +466,7 @@ export class GatewayAdapter {
       const errObj = res?.error;
       const upstreamCode = typeof errObj?.code === 'string' ? errObj.code : 'unknown';
       const message = typeof errObj?.message === 'string' ? errObj.message : `DSH call ${endpoint} failed`;
-      throw upstreamRpcError(endpoint, upstreamCode, message, errObj?.details);
+      throw upstreamRpcError(endpoint, upstreamCode, message, errObj?.details, args);
     }
 
     if (typeof gw.invoke === 'function') {
@@ -475,7 +475,7 @@ export class GatewayAdapter {
         return await gw.invoke({ namespace, method, args: cleanArgs, signal, peer: effectivePeer });
       } catch (err) {
         const upstreamCode = typeof err?.code === 'string' ? err.code : 'unknown';
-        throw upstreamRpcError(endpoint, upstreamCode, err?.message || `DSH call ${endpoint} failed`, err?.details);
+        throw upstreamRpcError(endpoint, upstreamCode, err?.message || `DSH call ${endpoint} failed`, err?.details, args);
       }
     }
 
@@ -594,15 +594,25 @@ function rehydrateAttachments(value, attachments) {
   return root;
 }
 
-function upstreamRpcError(endpoint, upstreamCode, message, upstreamDetails) {
+function upstreamRpcError(endpoint, upstreamCode, message, upstreamDetails, args) {
   // DSH's configuration editor refusal is final for this write; it is not a
   // model outage or a revision conflict that can be retried without its guard.
   const rejected = String(upstreamCode).toLowerCase() === 'settings/rejected';
   // RC3's public Goal handler can serialize its typed stale-reference error
   // as gateway/internal with no details. Recognize only the complete official
   // message on mutation endpoints; unrelated errors keep their existing status.
-  const opaqueGoalConflict = upstreamCode === 'gateway/internal' &&
-    /^goals\/(edit|pause|resume|complete|clear)$/.test(endpoint) &&
+  const goalMutation = ['goals/edit', 'goals/pause', 'goals/resume', 'goals/complete', 'goals/clear'].includes(endpoint);
+  const ref = args?.ref;
+  if (goalMutation && upstreamCode === 'gateway/internal' &&
+      message === 'no current goal' && typeof ref?.id === 'string' &&
+      ref.id.trim() && Number.isSafeInteger(ref.revision) && ref.revision > 0) {
+    // This is a conflict with the referenced state, not an unavailable endpoint.
+    return new GbridgeError(409, 'gbridge/goal_no_current', '当前没有目标。', {
+      retryable: false,
+      details: { endpoint, upstreamCode },
+    });
+  }
+  const opaqueGoalConflict = upstreamCode === 'gateway/internal' && goalMutation &&
     /^stale goal ref "goal-[A-Za-z0-9_-]+" revision [1-9]\d*; current is "goal-[A-Za-z0-9_-]+" revision [1-9]\d*$/.test(message);
   const staleGoal = (endpoint.startsWith('goals/') && upstreamCode === 'GOAL_STALE_REVISION') ||
     opaqueGoalConflict;

@@ -9102,6 +9102,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) classifyReadableError(String rawDetail, {String? code}) {
     final trimmed = rawDetail.trim();
     final combined = '${code ?? ''} $trimmed'.toLowerCase();
+    if (combined.contains('gbridge/goal_no_current')) {
+      return (
+        title: '当前没有目标',
+        guidance: '未应用这次操作。可刷新目标状态后再查看。',
+        actionKind: null,
+        rawDetail: trimmed,
+      );
+    }
     if (combined.contains('gbridge/goal_ref_required') ||
         combined.contains('gbridge/goal_revision_conflict') ||
         combined.contains('goal_stale_revision')) {

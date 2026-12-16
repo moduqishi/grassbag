@@ -2263,6 +2263,14 @@ export function registerChatAndInteractionsDomain(router, {
             callId,
             answer: answerPayload,
           }, { peer });
+          // An RPC can succeed while the question is no longer answerable.
+          // Only an explicit true acknowledges the late reply; never retry it.
+          if (result === false) {
+            throw new GbridgeError(404, 'interactions/not_found', 'Question is no longer pending');
+          }
+          if (result !== true) {
+            throw new GbridgeError(502, 'interactions/unconfirmed', 'Question answer was not confirmed');
+          }
           sendJson(res, 200, { v: 1, id: params.id, settled: true, continuedAnswer: true, result });
           return;
         }

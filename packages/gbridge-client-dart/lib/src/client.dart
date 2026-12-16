@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'bootstrap.dart';
+import 'continued_question.dart';
 import 'models.dart';
 import 'transport.dart';
 import 'vanilla_adapter.dart';
@@ -830,7 +831,7 @@ class GbridgeClient {
     Map<String, dynamic>? outcome,
     String? sessionId,
     String? callId,
-  }) {
+  }) async {
     final v = _vanilla;
     if (v != null) {
       return v.respondInteraction(
@@ -842,7 +843,7 @@ class GbridgeClient {
         callId: callId,
       );
     }
-    return _transport.requestJson(
+    final receipt = await _transport.requestJson(
       'POST',
       '$prefix/interactions/${Uri.encodeComponent(interactionId)}/respond',
       body: {
@@ -853,6 +854,11 @@ class GbridgeClient {
         if (callId != null && callId.isNotEmpty) 'callId': callId,
       },
     );
+    // Earlier bridges wrapped even result:false in a successful HTTP reply.
+    if (receipt['continuedAnswer'] == true) {
+      requireContinuedAnswerReceipt(receipt['id'] == interactionId ? receipt['result'] : null);
+    }
+    return receipt;
   }
 
   Future<Map<String, dynamic>> getPermissionsCatalog() {

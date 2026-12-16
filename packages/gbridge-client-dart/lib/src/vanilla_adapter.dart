@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'continued_question.dart';
 import 'models.dart';
 import 'transport.dart';
 import 'vanilla_mux.dart';
@@ -1525,6 +1526,7 @@ class VanillaDshAdapter {
           'callId': (callId != null && callId.isNotEmpty) ? callId : interactionId,
           'answer': answerPayload,
         });
+        requireContinuedAnswerReceipt(res);
         return {'v': 1, 'ok': true, 'settled': true, 'continuedAnswer': true, 'result': res};
       }
       throw const GbridgeException(

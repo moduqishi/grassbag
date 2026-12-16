@@ -153,6 +153,7 @@ class PhoneOverlayController(private val appContext: Context) {
     private var hudTimelineDuration: TextView? = null
     private var hudTimelineExpanded = true
     private var hudDockBadge: TextView? = null
+    private var hudDockControl: View? = null
 
     private var hudStartedAtMs = 0L
     private var hudPausedAccumMs = 0L
@@ -1427,6 +1428,7 @@ class PhoneOverlayController(private val appContext: Context) {
         hudTimelineContainer = null
         hudTimelineDuration = null
         hudDockBadge = null
+        hudDockControl = null
     }
 
     // -------------------------------------------------------------------------
@@ -1883,10 +1885,13 @@ class PhoneOverlayController(private val appContext: Context) {
                 minHeightDp = 48,
                 onClick = action
             ).apply {
+                minimumHeight = hudControlMinPx(ctx)
                 isFocusable = true
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                footer.addView(this, LinearLayout.LayoutParams(0, -2, weight))
+                // Allocate actual space before applying the weight; minimumWidth alone
+                // cannot override an exact width measured by LinearLayout.
+                footer.addView(this, LinearLayout.LayoutParams(hudControlMinPx(ctx), -2, weight))
             }
         }
         footerText("返回 GrassBag", 1.25f) {
@@ -1929,7 +1934,10 @@ class PhoneOverlayController(private val appContext: Context) {
         ellipsize = TextUtils.TruncateAt.END
     }
 
-    private fun hudHitBox(ctx: Context) = LinearLayout.LayoutParams(dp(ctx, 48), dp(ctx, 48))
+    private fun hudControlMinPx(ctx: Context): Int =
+        kotlin.math.ceil(48f * ctx.resources.displayMetrics.density).toInt()
+
+    private fun hudHitBox(ctx: Context) = hudControlMinPx(ctx).let { LinearLayout.LayoutParams(it, it) }
 
     private fun hudRipple(ctx: Context, tint: Int) = RippleDrawable(
         ColorStateList.valueOf(withAlpha(tint, 38)),
@@ -1989,9 +1997,16 @@ class PhoneOverlayController(private val appContext: Context) {
         val (accentPrimary, accentHi) = resolveAccentColors()
         val density = ctx.resources.displayMetrics.density
 
-        val bubble = LinearLayout(ctx).apply {
+        val bubble = object : LinearLayout(ctx) {
+            override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"
+        }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumWidth = hudControlMinPx(ctx)
+            minimumHeight = hudControlMinPx(ctx)
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "展开主屏操控"
             setPadding(
                 dp(ctx, if (dockedLeft) 8 else 10),
                 dp(ctx, 7),
@@ -2056,6 +2071,21 @@ class PhoneOverlayController(private val appContext: Context) {
 
         hudLogo = logo
         hudDockBadge = badge
+        badge.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        hudDockControl = bubble
+        val expectedMode = if (dockedLeft) HudMode.DOCKED_LEFT else HudMode.DOCKED_RIGHT
+        bubble.setOnClickListener { clicked ->
+            // Touch and accessibility ACTION_CLICK reach the same action exactly once.
+            // Defer the rebuild until touch dispatch has finished, and ignore old nodes.
+            clicked.post {
+                if (hudContainer !== container || hudMode != expectedMode ||
+                    !clicked.isAttachedToWindow || hudDockControl !== clicked
+                ) return@post
+                clicked.translationX = 0f
+                clicked.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                rebuildHudContent(ctx, wm, HudMode.COMPACT, animateMorph = true)
+            }
+        }
 
         // Tap bubble to expand back into Compact Dynamic Island; drag vertically or toward center to undock!
         val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
@@ -2097,8 +2127,6 @@ class PhoneOverlayController(private val appContext: Context) {
                     if (!dragged || pulledIn) {
                         bubble.translationX = 0f
                         v.performClick()
-                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        rebuildHudContent(ctx, wm, HudMode.COMPACT, animateMorph = true)
                     } else if (bubble.translationX != 0f) {
                         bubble.animate()
                             .translationX(0f)
@@ -2325,6 +2353,16 @@ class PhoneOverlayController(private val appContext: Context) {
     private fun refreshHudTexts() {
         val steps = if (previewDemoActive.get()) (recentSteps.lastOrNull()?.index ?: 0) else stepCountAtomic.get()
         hudDockBadge?.text = if (steps > 0) "$steps" else "●"
+        hudDockControl?.let { control ->
+            val description = when {
+                hudCompletedState -> "展开主屏操控，任务已结束"
+                SafetyGate.isPaused() -> "展开主屏操控，已暂停"
+                hudWaitingForUser -> "展开主屏操控，等待确认"
+                steps > 0 -> "展开主屏操控，步骤 $steps"
+                else -> "展开主屏操控"
+            }
+            if (control.contentDescription != description) control.contentDescription = description
+        }
         if (hudCompletedState) {
             hudSubView?.text = hudCompletedSubtitle
             return

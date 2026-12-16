@@ -10360,6 +10360,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final completer = Completer<void>();
     _inFlightBundleSyncs[sessionId] = completer.future;
     final startStreamSeq = _sessionStreamSeq[sessionId] ?? 0;
+    final questionScope = state.chatScope;
+    final questionBoot = _lastKnownBootId;
     final inboxGen = inboxGeneration(state.activeHostId, sessionId);
     final privateLifetime = state.isTemporaryChat ? _temporaryLifetime : null;
     final targetSession = state.sessions.where((s) => s.id == sessionId).firstOrNull;
@@ -10443,6 +10445,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         throw const FormatException('主机会话不匹配，未应用这次刷新');
       }
       if (page.sessionId == sessionId && !state.isTemporaryChat && !isEphemeralSessionId(sessionId)) {
+        if (questionScope == state.chatScope && questionBoot == _lastKnownBootId) {
+          _restoreDeferredQuestions(page);
+        }
         for (final id in page.acceptedRequestIds.where(probes.contains)) {
           _queueReceipts.confirm(_queueEnvelopeKey(sessionId, id));
         }
@@ -22076,6 +22081,34 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return _interactionReceipts.containsKey(_interactionDigest(item));
   }
 
+  // Optional follow-ups are local to the ordinary session's current render.
+  // Keep them separate: host snapshots describe live interactions only.
+  final _deferredQuestions = <String, DeferredQuestion>{};
+  ({ChatSessionScope scope, String? boot, int sequence})? _questionSnapshot;
+
+  bool get _sameQuestionScope => _questionSnapshot?.scope == state.chatScope &&
+      _questionSnapshot?.boot == _lastKnownBootId;
+
+  PendingInteraction? _offeredInteraction(String id) =>
+      _pendingInteractionsById[id] ?? (_sameQuestionScope ? _deferredQuestions[id] : null);
+
+  void _restoreDeferredQuestions(TurnsPage page) {
+    final snapshot = page.deferredQuestions;
+    if (_sameQuestionScope && snapshot != null && snapshot.sequence < _questionSnapshot!.sequence) return;
+    final previous = _sameQuestionScope ? Map.of(_deferredQuestions) : const <String, DeferredQuestion>{};
+    final hadQuestions = _deferredQuestions.isNotEmpty;
+    _deferredQuestions.clear();
+    if (snapshot != null) {
+      _questionSnapshot = (scope: state.chatScope, boot: _lastKnownBootId, sequence: snapshot.sequence);
+      for (final question in snapshot.items) {
+        if (_settledReplay(question)) continue;
+        final old = previous[question.id];
+        _deferredQuestions[question.id] = _sameInteraction(old, question) ? old! : question;
+      }
+    }
+    if (hadQuestions || _deferredQuestions.isNotEmpty) _recomputeVisibleInteractions();
+  }
+
   Future<bool> skipUserQuestion({PendingInteraction? expected}) =>
       _sendQuestion(expected: expected, skip: true);
 
@@ -22090,11 +22123,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final q = state.activeQuestion;
     if (q == null) return false;
     final id = q.interactionId;
-    final item = _pendingInteractionsById[id];
+    final item = _offeredInteraction(id);
     if (item == null || item.kind != 'user_questions' ||
         (expected != null && !identical(expected, item)) ||
         !interactionInCurrentChat(item)) {
       return false;
+    }
+    if (item is DeferredQuestion) {
+      // A late reply creates a new message, never an implicit skip/approval.
+      if (skip || answers == null || !identical(expected, item) ||
+          state.isTemporaryChat || item.sessionId != state.activeSessionId) return false;
+      return _respondPending(item, answers: answers, requireReceipt: true);
     }
     if (q.allQuestions.any((question) => question.isApproval)) {
       // A fixed decision must come from the exact rendered card. Neither
@@ -22163,7 +22202,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final gen = _hostConnectGen;
     final boot = _lastKnownBootId;
     bool sameHost() => _isStillLive(client, gen: gen) && boot == _lastKnownBootId;
-    bool sameRequest() => identical(_pendingInteractionsById[id], item);
+    bool sameRequest() => identical(_offeredInteraction(id), item);
     var expired = false;
     try {
       final wait = item.payload['wait'];
@@ -22207,8 +22246,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return !expired && _pendingInteractionsById[id] == null && _settledReplay(item);
     }
     _rememberResolved(item);
-    _interactionMutationSeq++;
-    _pendingInteractionsById.remove(id);
+    if (item is DeferredQuestion) {
+      _deferredQuestions.remove(id);
+    } else {
+      _interactionMutationSeq++;
+      _pendingInteractionsById.remove(id);
+    }
     _recomputeVisibleInteractions();
     unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$id'));
     if (expired) {
@@ -22491,7 +22534,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void cyclePendingInteraction(int delta) {
-    final items = _pendingInteractionsById.values.where(interactionInCurrentChat).toList();
+    final items = state.pendingInteractions.where(interactionInCurrentChat).toList();
     if (items.length <= 1) return;
     final current = items.indexWhere((i) => i.id == _preferredInteractionId);
     _preferredInteractionId = items[((current < 0 ? 0 : current) + delta) % items.length].id;
@@ -22516,6 +22559,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (interactionInCurrentChat(item)) activeItems.add(item);
     }
 
+    // A timed follow-up must never take priority over a live question,
+    // approval or other foreground request, or appear in a different chat.
+    if (!_sameQuestionScope) {
+      _deferredQuestions.clear();
+      _questionSnapshot = null;
+    }
+    if (_deferredQuestions.isNotEmpty) {
+      _deferredQuestions.removeWhere((id, q) =>
+          _pendingInteractionsById.containsKey(id) || activeItems.any(q.matchesRequest));
+      if (activeItems.isEmpty) activeItems.addAll(_deferredQuestions.values);
+    }
     final activePendingCount = activeItems.length;
     var activePendingIdx = 0;
     if (activeItems.isEmpty) {
@@ -22563,7 +22617,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         break;
       }
     }
-    final allPendingList = List<PendingInteraction>.unmodifiable(_pendingInteractionsById.values);
+    final allPendingList = List<PendingInteraction>.unmodifiable([
+      ..._pendingInteractionsById.values,
+      ...activeItems.whereType<DeferredQuestion>(),
+    ]);
     // Do not keep a stale request when a host replaces the payload under the
     // same ID. UI confirmations are bound to the original immutable instance.
     final pendingListChanged = !listEquals(allPendingList, state.pendingInteractions);
@@ -22624,7 +22681,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Jumps directly from the Pending Inbox to the session hosting [item] (preserving the
   /// subagent return stack if [item] belongs to a child subagent of the active session!).
   void openInboxInteraction(PendingInteraction item) {
-    if (!identical(_pendingInteractionsById[item.id], item)) return;
+    if (!identical(_offeredInteraction(item.id), item)) return;
     _preferredInteractionId = item.id;
     final sid = item.sessionId ?? item.payload['sessionId']?.toString();
     if (sid != null && sid.isNotEmpty && sid != state.activeSessionId) {
@@ -23391,6 +23448,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _pendingTurnZeroBranchParentId = null;
     _toolDetailCache.clear();
     _pendingInteractionsById.clear();
+    _deferredQuestions.clear();
+    _questionSnapshot = null;
     _syncingSessionBundleIds.clear();
     _inFlightBundleSyncs.clear();
     _skillsSyncedSessionIds.clear();

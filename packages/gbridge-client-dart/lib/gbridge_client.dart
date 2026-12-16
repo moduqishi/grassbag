@@ -4,6 +4,7 @@ export 'src/address_parser.dart';
 export 'src/bootstrap.dart';
 export 'src/client.dart';
 export 'src/models.dart';
+export 'src/question_recovery.dart';
 export 'src/raw_ws.dart';
 export 'src/transport.dart';
 export 'src/turn_reducer.dart';

@@ -548,7 +548,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
         val ink = Color.parseColor(if (dark) "#F5F9FF" else "#0F1E2E")
         val quietInk = Color.parseColor(if (dark) "#B3C6DA" else "#486078")
-        val stopInk = Color.parseColor(if (dark) "#FFA8A3" else "#AD312D")
+        // On light glass include our own red button wash when selecting the text ink.
+        val stopInk = Color.parseColor(if (dark) "#FFA8A3" else "#A52E2A")
         val minimumControl = dp(ctx, 48)
         val activeInk = Color.parseColor(if (dark) "#70EABC" else "#07674B")
         val header = LinearLayout(ctx).apply {
@@ -643,7 +644,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 standby.alpha = 1f
                 standby.visibility = View.VISIBLE
                 standbyTitle.text = if (phase == MonitorFramePhase.WAITING) "等待画面" else "暂无画面"
-                standbyHint.text = "收到画面后自动显示"
+                standbyHint.text = "画面恢复后可接管"
             }
             refreshMonitorChrome?.invoke()
         }
@@ -831,12 +832,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             PhoneOverlayController.getInstance(appContext).syncPausedState(next)
             updateStatus(actionLabel = if (next) "已暂停虚拟屏操作" else "已恢复执行")
         }
+        fun takeoverAllowed(interactive: Boolean, stopped: Boolean): Boolean =
+            canToggleVirtualTakeover(previewDisplayId, frameNotice.phase,
+                !interactive && !stopped && frameNotice.phase == MonitorFramePhase.VERIFIED &&
+                    VirtualDisplayController.inputFrameTicket(previewDisplayId) != null,
+                stopped, interactive)
         val interactBtn = buildMonitorButton(ctx, ink, labelBelow = true) {
+            if (root !== container || !root.isAttachedToWindow || boundDisplayId != previewDisplayId) {
+                return@buildMonitorButton
+            }
+            val wasInteractive = interactiveMode.get()
+            if (!takeoverAllowed(wasInteractive, SafetyGate.isEmergencyStopped())) {
+                // A frame can be invalidated after draw but before the touch is dispatched.
+                refreshMonitorChrome?.invoke()
+                return@buildMonitorButton
+            }
             toggleOptions(false)
-            val nowInteractive = !interactiveMode.get()
+            val nowInteractive = !wasInteractive
             MainHudPauseGeneration.shared.setLatch(interactiveMode, nowInteractive)
             updateStatus(
-                actionLabel = if (nowInteractive) "已接管 · 可直接在浮窗内点击滑动" else "已切回监看模式"
+                actionLabel = if (nowInteractive) "已接管虚拟屏" else "已切回监看模式"
             )
             refreshLabelsAndState()
         }
@@ -891,9 +906,21 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
             pauseBtn.face(if (paused) MonitorGlyph.PLAY else MonitorGlyph.PAUSE,
                 if (paused) "继续" else "暂停", if (paused) "继续 AI 手机操控" else "暂停 AI 手机操控", ink)
+            val canToggle = takeoverAllowed(interactive, stopped)
+            interactBtn.isEnabled = canToggle
+            val interactCaption = when {
+                interactive -> "退出接管，恢复监看"
+                canToggle -> "接管虚拟屏"
+                stopped -> "已急停，不能接管"
+                else -> "画面尚未就绪，恢复后可接管"
+            }
             interactBtn.face(if (interactive) MonitorGlyph.WATCH else MonitorGlyph.TAKE,
-                if (interactive) "监看" else "接管", if (interactive) "退出接管，恢复监看" else "接管虚拟屏",
-                if (labels.takingOver) activeInk else ink)
+                if (interactive) "监看" else if (canToggle) "接管" else "不可接管",
+                interactCaption, when {
+                    labels.takingOver -> activeInk
+                    !canToggle -> quietInk
+                    else -> ink
+                })
             stopBtn.face(MonitorGlyph.STOP, "急停", "急停手机操控", stopInk)
             moreBtn.face(if (optionsOpen) MonitorGlyph.CLOSE else MonitorGlyph.MORE,
                 if (optionsOpen) "收起" else "选项", if (optionsOpen) "收起虚拟屏选项" else "展开虚拟屏选项", ink)

@@ -46,3 +46,8 @@ internal fun virtualDockLabel(displayId: Int, steps: Int, stopped: Boolean, paus
     }
     return if (displayId > 0) "虚拟屏 $displayId · $state" else "虚拟屏 · $state"
 }
+
+/** A lost picture never blocks a human from giving back an already-held screen. */
+internal fun canToggleVirtualTakeover(
+    displayId: Int, phase: MonitorFramePhase, hasFrameTicket: Boolean, stopped: Boolean, interactive: Boolean
+): Boolean = interactive || (displayId > 0 && phase == MonitorFramePhase.VERIFIED && hasFrameTicket && !stopped)

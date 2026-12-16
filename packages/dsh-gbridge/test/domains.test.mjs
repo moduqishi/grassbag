@@ -56,6 +56,9 @@ test('all 12 domains dispatch cleanly to typertGateway and isolate unsupported e
     operatorPeer: () => ({ id: 'op' }),
     async dispatchRpc(endpoint, payload) {
       dispatched.push({ endpoint, args: payload.args });
+      if (endpoint === 'goals/get') {
+        return { ok: true, value: { id: 'goal-s1', revision: 3, objective: 'fixture', phase: 'active', activation: 'armed' } };
+      }
       return { ok: true, value: { ok: true, endpoint, args: payload.args } };
     },
   };
@@ -107,7 +110,20 @@ test('all 12 domains dispatch cleanly to typertGateway and isolate unsupported e
   assert.equal((await jsonReq(port, '/presets')).status, 200);
   assert.equal((await jsonReq(port, '/models')).status, 200);
   assert.equal((await jsonReq(port, '/auth/subscriptions/begin', { method: 'POST', body: { provider: 'claude' } })).status, 200);
-  assert.equal((await jsonReq(port, '/sessions/s1/goals', { method: 'POST', body: { action: 'pause' } })).status, 200);
+  const beforeGoal = dispatched.length;
+  const missingRef = await jsonReq(port, '/sessions/s1/goals', { method: 'POST', body: { action: 'pause' } });
+  assert.equal(missingRef.status, 409);
+  assert.equal(missingRef.json.error.code, 'gbridge/goal_ref_required');
+  assert.equal(dispatched.length, beforeGoal);
+  const { id, revision } = (await jsonReq(port, '/sessions/s1/goals')).json.goal;
+  const pause = await jsonReq(port, '/sessions/s1/goals', {
+    method: 'POST', body: { action: 'pause', ref: { id, revision } },
+  });
+  assert.equal(pause.status, 200);
+  assert.deepEqual(dispatched.slice(beforeGoal), [
+    { endpoint: 'goals/get', args: { agentId: 's1' } },
+    { endpoint: 'goals/pause', args: { agentId: 's1', ref: { id: 'goal-s1', revision: 3 } } },
+  ]);
   assert.equal((await jsonReq(port, '/tools/translate-cot', { method: 'POST', body: { text: 'hello' } })).status, 200);
 
   // Unsupported endpoint degrades cleanly with 501 gbridge/endpoint_unsupported (never 500!)

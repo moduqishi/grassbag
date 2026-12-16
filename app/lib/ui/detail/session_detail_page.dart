@@ -466,12 +466,12 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     showDiffSheet(context, diff.path, record: diff);
   }
 
-  void _openAddGoalSheet(BuildContext context, {SessionGoalRecord? existing}) {
+  void _openAddGoalSheet(BuildContext context, ChatSessionScope owner, {SessionGoalRecord? existing}) {
     showGrassBagSheet<void>(
       context,
       title: existing != null ? '编辑长期自主目标' : '设定长期自主目标',
       subtitle: '助手将围绕验收标准持续迭代直至全部通过',
-      bodyBuilder: (ctx) => _AddGoalSheetBody(existing: existing),
+      bodyBuilder: (ctx) => _AddGoalSheetBody(owner: owner, existing: existing),
     );
   }
 
@@ -2951,7 +2951,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             ),
             if (!state.goals.any((g) => !g.isCompleted))
               GrassBagSpringTap(
-                onTap: () => _openAddGoalSheet(context),
+                onTap: () => _openAddGoalSheet(context, state.chatScope),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   child: Text(
@@ -2988,7 +2988,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   tier: state.glassTier,
                   insideGlass: true,
                   accentForeground: true,
-                  onTap: () => _openAddGoalSheet(context),
+                  onTap: () => _openAddGoalSheet(context, state.chatScope),
                 ),
               ],
             ),
@@ -3096,7 +3096,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                               ),
                             ),
                             GrassBagSpringTap(
-                              onTap: () => _openAddGoalSheet(context, existing: g),
+                              onTap: () => _openAddGoalSheet(context, state.chatScope, existing: g),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                                 child: Text(
@@ -3151,7 +3151,12 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           confirmLabel: '清除',
                           isDestructive: true,
                         );
-                        if (ok) ctrl.deleteGoal(g.id);
+                        if (!ok || !mounted) return;
+                        if (!_goalStillSelected(ref.read(appProvider), state.chatScope, g)) {
+                          ctrl.showToast(_goalChangedMessage, tone: ToastTone.warn);
+                          return;
+                        }
+                        await ctrl.deleteGoal(g.id);
                       },
                       child: SizedBox(
                         width: 34,
@@ -5885,9 +5890,18 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
   }
 }
 
-class _AddGoalSheetBody extends ConsumerStatefulWidget {
-  const _AddGoalSheetBody({this.existing});
+const _goalChangedMessage = '会话或目标已变化，请重新打开目标核对后再操作';
 
+// The editor and confirmation can outlive the selection. In particular, an
+// updated goal can reuse the same ID. Never substitute its newer revision.
+bool _goalStillSelected(GrassBagAppState state, ChatSessionScope owner, SessionGoalRecord? selected) =>
+    state.chatScope == owner &&
+    (selected == null ? !state.goals.any((g) => !g.isCompleted) : state.goals.contains(selected));
+
+class _AddGoalSheetBody extends ConsumerStatefulWidget {
+  const _AddGoalSheetBody({required this.owner, this.existing});
+
+  final ChatSessionScope owner;
   final SessionGoalRecord? existing;
 
   @override
@@ -5921,6 +5935,10 @@ class _AddGoalSheetBodyState extends ConsumerState<_AddGoalSheetBody> {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
       setState(() => _err = '请输入目标名称');
+      return;
+    }
+    if (!_goalStillSelected(ref.read(appProvider), widget.owner, widget.existing)) {
+      setState(() => _err = _goalChangedMessage);
       return;
     }
     setState(() {

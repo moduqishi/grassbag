@@ -5757,7 +5757,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             : (showCordis ? 'c:${state.activeCordisRequest!.interactionId}' : null));
     if (activeTakeoverKey != _lastTakeoverKey) {
       _lastTakeoverKey = activeTakeoverKey;
-      _takeoverCollapsed = false;
+      // The assistant has continued. Offer a reply without stealing focus.
+      _takeoverCollapsed = state.questionRequest is DeferredQuestion && _pendingSlideDir == 0;
     }
     if (_questionScope != state.editorScope || state.activePendingInteractionCount == 0) {
       _questionScope = state.editorScope;
@@ -7502,7 +7503,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           GrassBagStatusDot(color: t.warn, pulsing: true, size: 7.5),
                                           const SizedBox(width: 7),
                                           Text(
-                                            compactActions ? '展开待办' : showApproval
+                                            state.questionRequest is DeferredQuestion
+                                                ? '还有问题可补答 · 点击展开'
+                                                : compactActions ? '展开待办' : showApproval
                                                 ? '待确认执行 · 点击展开处理'
                                                 : (showQuestion
                                                     ? '助手在等待你回答 · 点击展开'
@@ -7974,6 +7977,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                       ? _UserQuestionTakeoverCard(
                           key: ValueKey((state.editorScope, questionKey)),
                           question: state.activeQuestion!,
+                          deferred: state.questionRequest is DeferredQuestion,
                           pendingCount: state.activePendingInteractionCount,
                           pendingIndex: state.activePendingInteractionIndex,
                           onCyclePending: state.activePendingInteractionCount > 1
@@ -8002,6 +8006,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                           },
                           onCancel: () async {
                             if (!currentQuestion()) return false;
+                            if (state.questionRequest is DeferredQuestion) {
+                              setState(() => _takeoverCollapsed = true);
+                              return false;
+                            }
                             final ok = await ctrl.skipUserQuestion(expected: state.questionRequest);
                             if (ok) _questionDrafts.remove(questionKey);
                             return ok;
@@ -11504,6 +11512,7 @@ class _UserQuestionTakeoverCard extends StatefulWidget {
   const _UserQuestionTakeoverCard({
     super.key,
     required this.question,
+    this.deferred = false,
     this.pendingCount = 1,
     this.pendingIndex = 0,
     this.onCyclePending,
@@ -11517,6 +11526,7 @@ class _UserQuestionTakeoverCard extends StatefulWidget {
   });
 
   final ActiveUserQuestion question;
+  final bool deferred;
   final int pendingCount;
   final int pendingIndex;
   final void Function(int delta)? onCyclePending;
@@ -11580,7 +11590,8 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
 
   Future<void> _handleSkip() async {
     if (_submitting) return;
-    if (DateTime.now().difference(_mountedAt).inMilliseconds < 260) {
+    // A local collapse neither skips a question nor sends a response.
+    if (!widget.deferred && DateTime.now().difference(_mountedAt).inMilliseconds < 260) {
       return;
     }
     setState(() => _submitting = true);
@@ -11951,7 +11962,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
           Row(
             children: [
               GrassBagSecondaryGlassButton(
-                label: '跳过',
+                label: widget.deferred ? '稍后回答' : '跳过',
                 height: compactCard ? 38 : 44,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 tier: widget.tier,
@@ -11967,7 +11978,8 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                     label: _submitting
                         ? '正在提交…'
                         : (_canSubmit
-                            ? (_customCtrls.values.any((c) => c.text.trim().isNotEmpty) ? '提交回答' : '提交选择')
+                            ? (widget.deferred ? '作为新消息提交' :
+                                (_customCtrls.values.any((c) => c.text.trim().isNotEmpty) ? '提交回答' : '提交选择'))
                             : (multiQ ? '还有 $_unansweredCount 题未回答' : '提交回答')),
                     height: compactCard ? 38 : 44,
                     tier: widget.tier,

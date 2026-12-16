@@ -33,6 +33,7 @@ import 'default_fixtures.dart';
 import 'domain_models.dart';
 import 'draft_save_status.dart';
 import 'dsh_catalog.dart';
+import 'phone_turn_ownership.dart';
 import 'queue_receipts.dart';
 
 export 'package:gbridge_client/gbridge_client.dart' show ConnectionPhase;
@@ -27451,10 +27452,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state.activeHost.isLocal &&
         GrassBagNativeBridge.instance.isAndroidNative) {
       final lastTurn = updated.isNotEmpty ? updated.last : null;
-      final ranPhoneTool = state.phoneLiveActive ||
-          (lastTurn != null &&
-              lastTurn.steps.any((s) => s is ToolStep && s.name.toLowerCase().startsWith('phone_')));
-      if (ranPhoneTool) {
+      final livePhoneSessionId = state.phoneLiveActive ? _activePhoneSessionId : null;
+      if (ownsPhoneControlTurn(
+        sessionId: sid,
+        livePhoneSessionId: livePhoneSessionId,
+        turn: lastTurn,
+      )) {
         final summarySnippet = (lastTurn?.assistantText ?? '')
             .replaceAll(RegExp(r'\s+'), ' ')
             .trim();
@@ -28073,7 +28076,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (settled) {
           _backgroundSessionReducers.remove(bgSid);
           client.stream.unsubscribe(ch);
-          if (state.activeHost.isLocal) {
+          if (state.activeHost.isLocal &&
+              ownsPhoneControlTurn(
+                sessionId: bgSid,
+                livePhoneSessionId: state.phoneLiveActive ? _activePhoneSessionId : null,
+                turn: bgReducer.turns.lastOrNull,
+              )) {
             unawaited(
               GrassBagNativeBridge.instance.notifyPhoneTurnDone(
                 sessionId: bgSid,

@@ -484,7 +484,7 @@ object VirtualDisplayController {
      * Progressive flag fallback ladder handling Android 11-17 security boundaries gracefully:
      *  1. Trusted + OwnFocus + SupportsTouch + SystemDecorations (Android 11-14 / privileged builds)
      *  2. Public + Presentation + OwnContentOnly + DestroyOnRemoval + SupportsTouch
-     *  3. Public + Presentation + OwnContentOnly (universal public API, works on Android 11-17 without ADD_TRUSTED_DISPLAY!)
+     *  3. Drop touch support, not DestroyOnRemoval: public displays otherwise move tasks to the main screen.
      */
     private fun createVirtualDisplayWithFallbackLadder(
         dm: DisplayManager,
@@ -506,7 +506,8 @@ object VirtualDisplayController {
                     FLAG_DESTROY_CONTENT_ON_REMOVAL or FLAG_SUPPORTS_TOUCH
                 ),
             "standard_public" to (
-                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY
+                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
+                    FLAG_DESTROY_CONTENT_ON_REMOVAL
                 )
         )
         var lastErrMsg: String? = null

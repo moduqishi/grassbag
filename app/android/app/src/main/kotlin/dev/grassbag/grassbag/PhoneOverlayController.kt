@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -28,6 +29,7 @@ import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -49,6 +51,8 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -140,10 +144,13 @@ class PhoneOverlayController(private val appContext: Context) {
     private var hudLogo: GrassBagOverlayLogoView? = null
     private var hudTitleView: TextView? = null
     private var hudSubView: TextView? = null
-    private var hudStatusBadge: TextView? = null
-    private var hudPauseBtn: TextView? = null
+    private var hudExpandedStatusView: TextView? = null
+    private var hudPauseBtn: ImageButton? = null
+    private var hudSupplementIcon: ImageButton? = null
     private var hudAutoReturnBtn: TextView? = null
     private var hudTimelineContainer: LinearLayout? = null
+    private var hudTimelineDuration: TextView? = null
+    private var hudTimelineExpanded = true
     private var hudDockBadge: TextView? = null
 
     private var hudStartedAtMs = 0L
@@ -158,8 +165,6 @@ class PhoneOverlayController(private val appContext: Context) {
     private var hudTimerRunning = false
     private var pendingHideRunnable: Runnable? = null
     private val completionGen = AtomicInteger(0)
-    private var lastHudBadgeKey: String? = null
-    private var hudBadgeDrawable: GradientDrawable? = null
     private val previewDemoActive = AtomicBoolean(false)
     private val previewDemoGen = AtomicInteger(0)
     private val hudSessionActiveAtomic = AtomicBoolean(false)
@@ -284,7 +289,7 @@ class PhoneOverlayController(private val appContext: Context) {
                 hudSnapAnimator = null
                 when (hudMode) {
                     HudMode.EXPANDED -> {
-                        hp.width = min(safeW - dp(appContext, 22), dp(appContext, 368))
+                        hp.width = min(safeW - dp(appContext, 24), dp(appContext, 368))
                             .coerceAtLeast(dp(appContext, 220))
                         hp.x = 0
                         hp.y = hp.y.coerceIn(
@@ -300,7 +305,13 @@ class PhoneOverlayController(private val appContext: Context) {
                         )
                     }
                     HudMode.COMPACT -> {
-                        val halfHud = if (hud.width > 0) hud.width / 2 else dp(appContext, 132)
+                        val width = compactHudWidth(hud.context, m)
+                        hud.getChildAt(0)?.let { face ->
+                            face.layoutParams = face.layoutParams.apply { this.width = width }
+                        }
+                        hudSupplementIcon?.visibility =
+                            if (width >= dp(hud.context, 290)) View.VISIBLE else View.GONE
+                        val halfHud = width / 2
                         val maxOffsetX = (safeW / 2 - halfHud - dp(appContext, 6)).coerceAtLeast(0)
                         hp.x = hp.x.coerceIn(-maxOffsetX, maxOffsetX)
                         hp.y = hp.y.coerceIn(
@@ -615,6 +626,7 @@ class PhoneOverlayController(private val appContext: Context) {
             val freshSession = startedFreshAtomic || hudContainer == null || hudCompletedState
             if (freshSession) {
                 recentSteps.clear()
+                hudTimelineExpanded = true
                 hudStartedAtMs = SystemClock.elapsedRealtime()
                 hudPausedAccumMs = 0L
                 hudPausedSinceMs = 0L
@@ -1381,12 +1393,12 @@ class PhoneOverlayController(private val appContext: Context) {
         hudLogo = null
         hudTitleView = null
         hudSubView = null
-        hudStatusBadge = null
-        lastHudBadgeKey = null
-        hudBadgeDrawable = null
+        hudExpandedStatusView = null
         hudPauseBtn = null
+        hudSupplementIcon = null
         hudAutoReturnBtn = null
         hudTimelineContainer = null
+        hudTimelineDuration = null
         hudDockBadge = null
     }
 
@@ -1546,7 +1558,7 @@ class PhoneOverlayController(private val appContext: Context) {
                 val minY = safeTopY
                 val maxY = (m.height * 0.45f).toInt().coerceAtLeast(minY)
                 params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                params.width = min(safeW - dp(ctx, 22), dp(ctx, 368)).coerceAtLeast(dp(ctx, 220))
+                params.width = min(safeW - dp(ctx, 24), dp(ctx, 368)).coerceAtLeast(dp(ctx, 220))
                 params.x = 0
                 params.y = (if (hudSavedY >= minY) hudSavedY else safeTopY).coerceIn(minY, maxY)
                 container.setPadding(dp(ctx, 2), dp(ctx, 2), dp(ctx, 2), dp(ctx, 2))
@@ -1620,6 +1632,10 @@ class PhoneOverlayController(private val appContext: Context) {
         else -> GrassBagOverlayLogoView.Mode.ACTIVE
     }
 
+    private fun compactHudWidth(ctx: Context, metrics: SafeScreenMetrics): Int =
+        (metrics.width - metrics.leftInset - metrics.rightInset - dp(ctx, 24))
+            .coerceIn(1, dp(ctx, 326))
+
     private fun buildCompactIslandView(
         ctx: Context,
         wm: WindowManager,
@@ -1628,175 +1644,90 @@ class PhoneOverlayController(private val appContext: Context) {
     ) {
         val dark = isDarkPalette()
         val (accentPrimary, accentHi) = resolveAccentColors()
-        val density = ctx.resources.displayMetrics.density
+        val ink = if (dark) Color.parseColor("#F5F9FF") else Color.parseColor("#0F1E2E")
+        val muted = if (dark) Color.parseColor("#A3B8CE") else Color.parseColor("#51667B")
+        val accent = if (dark) accentHi else accentPrimary
+        val width = compactHudWidth(ctx, screenMetrics(ctx, wm))
 
         val pill = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(ctx, 9), dp(ctx, 7), dp(ctx, 9), dp(ctx, 7))
-            background = LiquidGlassDrawable(
-                ctx = ctx,
-                dark = dark,
-                radiusDp = 999f,
-                accentTint = accentPrimary,
-                elevated = true,
-                hasBackdropBlur = false
-            )
-            // Zero HWUI Material elevation: hardware elevation casts a solid gray shadow
-            // straight through translucent Liquid Glass and hard-clips at the overlay window edge!
-            elevation = 0f
+            minimumHeight = dp(ctx, 62)
+            setPadding(dp(ctx, 13), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+            background = LiquidGlassDrawable(ctx, dark, 999f, accentTint = accentPrimary)
             outlineProvider = null
         }
-
         val logo = GrassBagOverlayLogoView(ctx, dark, accentPrimary, accentHi).apply {
             setMode(currentLogoMode())
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34))
         }
-        pill.addView(logo)
+        pill.addView(logo, LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34)))
 
-        val centerBox = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 9), 0, dp(ctx, 9), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val titleRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val titleTv = TextView(ctx).apply {
+        val meta = hudText(ctx, muted, 10.5f)
+        val title = hudText(ctx, ink, 14.5f, bold = true).apply {
             text = hudActionText
-            setTextColor(if (dark) Color.parseColor("#F5F9FF") else Color.parseColor("#0F1E2E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(ctx, if (hudCompletedState) 196 else 152)
         }
-        titleRow.addView(titleTv)
-        if (!hudCompletedState) {
-            val expandHint = TextView(ctx).apply {
-                text = " ▾"
-                setTextColor(if (dark) Color.parseColor("#9AB3CC") else Color.parseColor("#546B82"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            }
-            titleRow.addView(expandHint)
+        val copy = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ctx, 48)
+            setPadding(dp(ctx, 8), 0, dp(ctx, 3), 0)
+            addView(meta)
+            addView(title)
         }
+        pill.addView(copy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        val subTv = TextView(ctx).apply {
-            setTextColor(if (dark) Color.parseColor("#A3B8CE") else Color.parseColor("#51667B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(ctx, if (hudCompletedState) 210 else 166)
-        }
-        centerBox.addView(titleRow)
-        centerBox.addView(subTv)
-        pill.addView(centerBox)
-
-        var pauseBtnRef: TextView? = null
         if (hudCompletedState) {
-            val doneLabel = if (hudCompletedAlreadyInApp) "完成" else "返回"
-            val doneBtn = makeTactilePillButton(
+            val done = makeTactilePillButton(
                 ctx = ctx,
-                label = doneLabel,
-                textColor = Color.WHITE,
-                bgDrawable = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.parseColor("#22B87A"), Color.parseColor("#14915C"))
-                ).apply {
-                    cornerRadius = 999f * density
-                    setStroke((0.8f * density).toInt().coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
-                },
-                hPadDp = 12,
-                vPadDp = 6,
-                textSp = 11.5f
+                label = if (hudCompletedAlreadyInApp) "完成" else "返回",
+                textColor = ink,
+                bgDrawable = hudRipple(ctx, accent),
+                hPadDp = 10,
+                vPadDp = 7,
+                textSp = 12f,
+                minHeightDp = 48
             ) {
                 cancelPendingHide()
-                if (!hudCompletedAlreadyInApp) {
-                    bringGrassBagToFrontNow()
-                }
+                if (!hudCompletedAlreadyInApp) bringGrassBagToFrontNow()
                 hideHud()
             }
-            pill.addView(doneBtn)
+            pill.addView(done)
         } else {
-            val pauseBtn = makeTactilePillButton(
-                ctx = ctx,
-                label = if (SafetyGate.isPaused()) "继续" else "暂停",
-                textColor = if (dark) Color.parseColor("#EBF4FF") else Color.parseColor("#16314A"),
-                bgDrawable = GradientDrawable().apply {
-                    cornerRadius = 999f * density
-                    setColor(if (dark) Color.parseColor("#2AFFFFFF") else Color.parseColor("#1614395C"))
-                    setStroke((0.8f * density).toInt().coerceAtLeast(1), if (dark) Color.parseColor("#38FFFFFF") else Color.parseColor("#220F3554"))
-                },
-                hPadDp = 12,
-                vPadDp = 9,
-                textSp = 11.8f,
-                minHeightDp = 40
-            ) {
+            // The native HUD has no scoped instruction transport yet: never imply a draft was sent.
+            val supplement = hudIcon(
+                ctx, R.drawable.gb_phone_hud_edit, "补充要求暂不可用", withAlpha(muted, 124)
+            ).apply {
+                visibility = if (width >= dp(ctx, 290)) View.VISIBLE else View.GONE
+            }
+            hudSupplementIcon = supplement
+            pill.addView(supplement, hudHitBox(ctx))
+            val pause = hudIcon(ctx, R.drawable.gb_phone_hud_pause, "暂停操控", ink) {
                 togglePauseFromOverlay()
             }
-            pauseBtnRef = pauseBtn
-            pill.addView(
-                pauseBtn,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(ctx, 8) }
-            )
-
-            val stopBtn = makeTactilePillButton(
-                ctx = ctx,
-                label = "急停",
-                textColor = Color.WHITE,
-                bgDrawable = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.parseColor("#F05252"), Color.parseColor("#C92A2A"))
-                ).apply {
-                    cornerRadius = 999f * density
-                    setStroke((0.8f * density).toInt().coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
-                },
-                hPadDp = 12,
-                vPadDp = 9,
-                textSp = 11.8f,
-                minHeightDp = 40,
-                longPressHaptic = true
-            ) {
-                triggerStopFromOverlay()
-            }
-            pill.addView(stopBtn)
+            hudPauseBtn = pause
+            pill.addView(pause, hudHitBox(ctx))
+            pill.addView(hudStopIcon(ctx, dark), hudHitBox(ctx))
         }
-
-        container.addView(
-            pill,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_HORIZONTAL
-            )
-        )
-
+        container.addView(pill, FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
         hudLogo = logo
-        hudTitleView = titleTv
-        hudSubView = subTv
-        hudPauseBtn = pauseBtnRef
+        hudTitleView = title
+        hudSubView = meta
 
-        // Smooth drag anywhere + edge-snap dock + tap to expand live control card (or immediately dismiss/return if completed!)
-        val dragListener = createCompactDragTouchListener(ctx, wm, container, params) {
+        val open = {
             if (hudCompletedState) {
                 cancelPendingHide()
-                if (!hudCompletedAlreadyInApp) {
-                    bringGrassBagToFrontNow()
-                }
+                if (!hudCompletedAlreadyInApp) bringGrassBagToFrontNow()
                 hideHud()
             } else {
                 rebuildHudContent(ctx, wm, HudMode.EXPANDED, animateMorph = true)
             }
         }
-        logo.setOnTouchListener(dragListener)
-        centerBox.setOnTouchListener(dragListener)
+        val drag = createCompactDragTouchListener(ctx, wm, container, params, open)
+        logo.setOnTouchListener(drag)
+        copy.setOnTouchListener(drag)
+        // A TalkBack / keyboard click must reach the same action as a touch on the capsule.
+        copy.isFocusable = true
+        copy.setOnClickListener { open() }
     }
 
     private fun buildExpandedControlCard(
@@ -1807,288 +1738,199 @@ class PhoneOverlayController(private val appContext: Context) {
     ) {
         val dark = isDarkPalette()
         val (accentPrimary, accentHi) = resolveAccentColors()
-        val density = ctx.resources.displayMetrics.density
+        val accent = if (dark) accentHi else accentPrimary
         val ink = if (dark) Color.parseColor("#F4F8FD") else Color.parseColor("#102030")
-        val subInk = if (dark) Color.parseColor("#9DB3C9") else Color.parseColor("#54697F")
+        val muted = if (dark) Color.parseColor("#A8B8CC") else Color.parseColor("#506678")
+        val density = ctx.resources.displayMetrics.density
 
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 15), dp(ctx, 13), dp(ctx, 15), dp(ctx, 14))
-            background = LiquidGlassDrawable(
-                ctx = ctx,
-                dark = dark,
-                radiusDp = 28f,
-                accentTint = accentPrimary,
-                elevated = true,
-                hasBackdropBlur = false
-            )
-            elevation = 0f
+            setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 9), dp(ctx, 9))
+            background = LiquidGlassDrawable(ctx, dark, 26f, accentTint = accentPrimary)
             outlineProvider = null
         }
-
-        // Top drag handle bar
-        val handle = View(ctx).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#44FFFFFF") else Color.parseColor("#2A132C44"))
-            }
-        }
-        card.addView(
-            handle,
-            LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 4)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(ctx, 10)
-            }
-        )
-
-        // Header Row: Logo + Title/Status + Dock & Collapse pills
-        val headerRow = LinearLayout(ctx).apply {
+        val header = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val logo = GrassBagOverlayLogoView(ctx, dark, accentPrimary, accentHi).apply {
             setMode(currentLogoMode())
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34))
         }
-        headerRow.addView(logo)
-
-        val headTextCol = LinearLayout(ctx).apply {
+        header.addView(logo, LinearLayout.LayoutParams(dp(ctx, 32), dp(ctx, 32)))
+        val stateTitle = hudText(ctx, ink, 15f, bold = true)
+        val context = hudText(ctx, muted, 10.5f)
+        val copy = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 10), 0, dp(ctx, 8), 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val titleTv = TextView(ctx).apply {
-            text = hudActionText
-            setTextColor(ink)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val subLine = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(ctx, 2), 0, 0)
+            minimumHeight = dp(ctx, 48)
+            setPadding(dp(ctx, 8), 0, 0, 0)
+            addView(context)
+            addView(stateTitle)
         }
-        val statusBadge = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(ctx, 7), dp(ctx, 1), dp(ctx, 7), dp(ctx, 1))
-        }
-        val subTv = TextView(ctx).apply {
-            setTextColor(subInk)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        subLine.addView(
-            statusBadge,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(ctx, 6) }
-        )
-        subLine.addView(subTv)
-        headTextCol.addView(titleTv)
-        headTextCol.addView(subLine)
-        headerRow.addView(headTextCol)
-
-        val dockBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = "贴边",
-            textColor = subInk,
-            bgDrawable = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#20FFFFFF") else Color.parseColor("#B5F1F6FC"))
-                setStroke(
-                    (0.75f * density).toInt().coerceAtLeast(1),
-                    if (dark) Color.parseColor("#32FFFFFF") else Color.parseColor("#2214395C")
-                )
-            },
-            hPadDp = 10,
-            vPadDp = 7,
-            textSp = 11.2f,
-            minHeightDp = 36
-        ) {
-            rebuildHudContent(ctx, wm, HudMode.DOCKED_RIGHT, animateMorph = true)
-        }
-        headerRow.addView(
-            dockBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(ctx, 6) }
-        )
-
-        val collapseBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = "收起",
-            textColor = subInk,
-            bgDrawable = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#20FFFFFF") else Color.parseColor("#B5F1F6FC"))
-                setStroke(
-                    (0.75f * density).toInt().coerceAtLeast(1),
-                    if (dark) Color.parseColor("#32FFFFFF") else Color.parseColor("#2214395C")
-                )
-            },
-            hPadDp = 10,
-            vPadDp = 7,
-            textSp = 11.2f,
-            minHeightDp = 36
-        ) {
+        header.addView(copy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val collapse = hudIcon(ctx, R.drawable.gb_phone_hud_close, "收起操控详情", muted) {
             rebuildHudContent(ctx, wm, HudMode.COMPACT, animateMorph = true)
         }
-        headerRow.addView(collapseBtn)
-        card.addView(headerRow)
+        header.addView(collapse, hudHitBox(ctx))
+        header.addView(hudStopIcon(ctx, dark), hudHitBox(ctx))
+        card.addView(header)
 
-        // Live Step Timeline Glass Well (concentric: 28dp outer - 15dp padding = 13dp)
-        val timelineWell = LinearLayout(ctx).apply {
+        val history = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ctx, 48)
+            setPadding(dp(ctx, 8), 0, dp(ctx, 13), 0)
+            background = hudRipple(ctx, accent)
+            isFocusable = true
+        }
+        val listIcon = ImageView(ctx).apply {
+            setImageResource(R.drawable.gb_phone_hud_list)
+            imageTintList = ColorStateList.valueOf(accent)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        history.addView(listIcon, LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15)))
+        val historyText = hudText(ctx, muted, 11.5f, bold = true).apply {
+            text = "最近步骤"
+            setPadding(dp(ctx, 6), 0, 0, 0)
+        }
+        history.addView(historyText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val disclosure = ImageView(ctx).apply {
+            setImageResource(R.drawable.gb_phone_hud_disclosure)
+            imageTintList = ColorStateList.valueOf(muted)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val duration = hudText(ctx, muted, 10f).apply {
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, dp(ctx, 8), 0)
+        }
+        history.addView(duration)
+        history.addView(disclosure, LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15)))
+        card.addView(history)
+
+        val timeline = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            setPadding(dp(ctx, 8), 0, dp(ctx, 6), dp(ctx, 3))
+        }
+        card.addView(timeline, LinearLayout.LayoutParams(-1, -2).apply {
+            leftMargin = dp(ctx, 4)
+            rightMargin = dp(ctx, 6)
+            bottomMargin = dp(ctx, 7)
+        })
+        fun updateDisclosure() {
+            timeline.visibility = if (hudTimelineExpanded) View.VISIBLE else View.GONE
+            disclosure.rotation = if (hudTimelineExpanded) 180f else 0f
+            history.contentDescription = if (hudTimelineExpanded) "收起最近步骤" else "展开最近步骤"
+            if (hudTimelineExpanded) refreshTimelineRows()
+        }
+        history.setOnClickListener {
+            hudTimelineExpanded = !hudTimelineExpanded
+            updateDisclosure()
+        }
+
+        // No pretend input field: the low glass rail holds real, existing controls.
+        val footer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                cornerRadius = 13f * density
-                setColor(if (dark) Color.parseColor("#18FFFFFF") else Color.parseColor("#C2FFFFFF"))
-                setStroke(
-                    (0.75f * density).toInt().coerceAtLeast(1),
-                    if (dark) Color.parseColor("#28FFFFFF") else Color.parseColor("#2014395C")
-                )
+                cornerRadius = 19f * density
+                setColor(if (dark) 0x16FFFFFF else 0x1214395C)
             }
         }
-        card.addView(
-            timelineWell,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        fun footerText(label: String, weight: Float, action: () -> Unit): TextView {
+            return makeTactilePillButton(
+                ctx = ctx,
+                label = label,
+                textColor = muted,
+                bgDrawable = hudRipple(ctx, ink),
+                hPadDp = 2,
+                vPadDp = 3,
+                textSp = 11.5f,
+                minHeightDp = 48,
+                onClick = action
             ).apply {
-                topMargin = dp(ctx, 11)
-                bottomMargin = dp(ctx, 11)
+                isFocusable = true
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                footer.addView(this, LinearLayout.LayoutParams(0, -2, weight))
             }
-        )
-
-        // Control Row 1: Pause/Resume + Return to GrassBag
-        val row1 = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val pauseBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = if (SafetyGate.isPaused()) "继续操控" else "暂停操控",
-            textColor = ink,
-            bgDrawable = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#26FFFFFF") else Color.parseColor("#C8F1F6FC"))
-                setStroke(
-                    (0.8f * density).toInt().coerceAtLeast(1),
-                    if (dark) Color.parseColor("#38FFFFFF") else Color.parseColor("#2414395C")
-                )
-            },
-            hPadDp = 12,
-            vPadDp = 9,
-            textSp = 12.5f
-        ) {
-            togglePauseFromOverlay()
         }
-        row1.addView(pauseBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        val returnMid = blendColor(accentHi, accentPrimary, 0.5f)
-        val returnInk = if (ColorUtils.calculateLuminance(returnMid) > 0.36) Color.parseColor("#0A1A2A") else Color.WHITE
-        val returnBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = "返回 GrassBag",
-            textColor = returnInk,
-            bgDrawable = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(accentHi, accentPrimary)
-            ).apply {
-                cornerRadius = 999f * density
-                setStroke((0.85f * density).toInt().coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
-            },
-            hPadDp = 12,
-            vPadDp = 9,
-            textSp = 12.5f
-        ) {
+        footerText("返回 GrassBag", 1.25f) {
             rebuildHudContent(ctx, wm, HudMode.COMPACT, animateMorph = false)
             bringGrassBagToFrontNow()
         }
-        row1.addView(
-            returnBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(ctx, 8)
-            }
-        )
-        card.addView(row1)
-
-        // Control Row 2: Auto-Return Quick Toggle + Emergency Stop
-        val row2 = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val autoReturnBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = "",
-            textColor = subInk,
-            bgDrawable = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#1AFFFFFF") else Color.parseColor("#1214395C"))
-                setStroke((0.75f * density).toInt().coerceAtLeast(1), if (dark) Color.parseColor("#2CFFFFFF") else Color.parseColor("#1E14395C"))
-            },
-            hPadDp = 10,
-            vPadDp = 8,
-            textSp = 11.5f
-        ) {
-            val next = !SafetyGate.isAutoReturnEnabled()
-            SafetyGate.setAutoReturnEnabled(next)
+        val autoReturn = footerText("", 1.15f) {
+            SafetyGate.setAutoReturnEnabled(!SafetyGate.isAutoReturnEnabled())
             refreshHudAutoReturnLabel()
         }
-        row2.addView(autoReturnBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f))
-
-        val stopBtn = makeTactilePillButton(
-            ctx = ctx,
-            label = "急停任务",
-            textColor = if (dark) Color.parseColor("#FCA5A5") else Color.parseColor("#C92A2A"),
-            bgDrawable = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(if (dark) Color.parseColor("#2EF05252") else Color.parseColor("#1AE03131"))
-                setStroke((0.8f * density).toInt().coerceAtLeast(1), Color.parseColor("#55F05252"))
-            },
-            hPadDp = 10,
-            vPadDp = 8,
-            textSp = 11.5f,
-            longPressHaptic = true
-        ) {
-            triggerStopFromOverlay()
+        footerText("贴边", 0.65f) {
+            rebuildHudContent(ctx, wm, HudMode.DOCKED_RIGHT, animateMorph = true)
         }
-        row2.addView(
-            stopBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f).apply {
-                marginStart = dp(ctx, 8)
-            }
-        )
-        card.addView(
-            row2,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(ctx, 8) }
-        )
-
-        container.addView(
-            card,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
+        val pause = hudIcon(ctx, R.drawable.gb_phone_hud_pause, "暂停操控", ink) {
+            togglePauseFromOverlay()
+        }
+        footer.addView(pause, hudHitBox(ctx))
+        card.addView(footer)
+        container.addView(card, FrameLayout.LayoutParams(-1, -2))
 
         hudLogo = logo
-        hudTitleView = titleTv
-        hudSubView = subTv
-        hudStatusBadge = statusBadge
-        hudPauseBtn = pauseBtn
-        hudAutoReturnBtn = autoReturnBtn
-        hudTimelineContainer = timelineWell
-
-        // Drag handle / header vertically repositions expanded card
-        val dragHead = createVerticalDragListener(ctx, wm, container, params)
-        handle.setOnTouchListener(dragHead)
-        headTextCol.setOnTouchListener(dragHead)
+        hudSubView = context
+        hudExpandedStatusView = stateTitle
+        hudPauseBtn = pause
+        hudAutoReturnBtn = autoReturn
+        hudTimelineDuration = duration
+        hudTimelineContainer = timeline
+        updateDisclosure()
+        val dragHeader = createVerticalDragListener(ctx, wm, container, params)
+        copy.setOnTouchListener(dragHeader)
+        logo.setOnTouchListener(dragHeader)
     }
+
+    private fun hudText(ctx: Context, color: Int, sp: Float, bold: Boolean = false) = TextView(ctx).apply {
+        includeFontPadding = false
+        setTextColor(color)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        typeface = Typeface.create(if (bold) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun hudHitBox(ctx: Context) = LinearLayout.LayoutParams(dp(ctx, 48), dp(ctx, 48))
+
+    private fun hudRipple(ctx: Context, tint: Int) = RippleDrawable(
+        ColorStateList.valueOf(withAlpha(tint, 38)),
+        null,
+        GradientDrawable().apply {
+            cornerRadius = dp(ctx, 16).toFloat()
+            setColor(Color.WHITE)
+        }
+    )
+
+    private fun hudIcon(
+        ctx: Context,
+        icon: Int,
+        label: String,
+        tint: Int,
+        action: (() -> Unit)? = null
+    ) = ImageButton(ctx).apply {
+        background = if (action != null) hudRipple(ctx, tint) else null
+        setPadding(dp(ctx, 14), dp(ctx, 14), dp(ctx, 14), dp(ctx, 14))
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setImageResource(icon)
+        imageTintList = ColorStateList.valueOf(tint)
+        contentDescription = label
+        tooltipText = label
+        isEnabled = action != null
+        isFocusable = action != null
+        if (action != null) setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            action()
+        }
+    }
+
+    private fun hudStopIcon(ctx: Context, dark: Boolean) = hudIcon(
+        ctx, R.drawable.gb_phone_hud_stop, "立即停止操作",
+        if (dark) Color.parseColor("#FF8582") else Color.parseColor("#AD312D")
+    ) { triggerStopFromOverlay() }
 
     private fun buildDockedBubbleView(
         ctx: Context,
@@ -2284,9 +2126,8 @@ class PhoneOverlayController(private val appContext: Context) {
                 MotionEvent.ACTION_UP -> {
                     glassBg?.fadeOutTouchHighlight()
                     if (!dragged) {
-                        v.performClick()
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        onTap()
+                        if (!v.performClick()) onTap()
                     } else {
                         val m = screenMetrics(ctx, wm)
                         val edgeThreshold = dp(ctx, 42)
@@ -2406,11 +2247,20 @@ class PhoneOverlayController(private val appContext: Context) {
     }
 
     private fun refreshHudPauseLabel() {
+        val button = hudPauseBtn ?: return
         val paused = SafetyGate.isPaused()
-        hudPauseBtn?.text = when (hudMode) {
-            HudMode.EXPANDED -> if (paused) "继续操控" else "暂停操控"
-            else -> if (paused) "继续" else "暂停"
-        }
+        val label = if (paused) "继续任务" else "暂停操控"
+        if (button.contentDescription == label) return
+        button.setImageResource(if (paused) R.drawable.gb_phone_hud_play else R.drawable.gb_phone_hud_pause)
+        val dark = isDarkPalette()
+        val (accentPrimary, accentHi) = resolveAccentColors()
+        button.imageTintList = ColorStateList.valueOf(when {
+            paused -> if (dark) accentHi else accentPrimary
+            dark -> Color.parseColor("#F5F9FF")
+            else -> Color.parseColor("#0F1E2E")
+        })
+        button.contentDescription = label
+        button.tooltipText = label
     }
 
     private fun refreshHudAutoReturnLabel() {
@@ -2426,135 +2276,67 @@ class PhoneOverlayController(private val appContext: Context) {
     }
 
     private fun refreshHudTexts() {
-        val nowMs = if (hudPausedSinceMs > 0L) hudPausedSinceMs else SystemClock.elapsedRealtime()
-        val elapsedSec = ((nowMs - hudStartedAtMs - hudPausedAccumMs) / 1000L).coerceAtLeast(0L)
-        val timeText = String.format(Locale.US, "%02d:%02d", elapsedSec / 60L, elapsedSec % 60L)
-        val steps = stepCountAtomic.get()
-        val appPart = if (hudCurrentApp.isNotBlank()) " · $hudCurrentApp" else ""
-
+        val steps = if (previewDemoActive.get()) (recentSteps.lastOrNull()?.index ?: 0) else stepCountAtomic.get()
         hudDockBadge?.text = if (steps > 0) "$steps" else "●"
-
         if (hudCompletedState) {
-            if (hudCompletedSubtitle.isNotEmpty()) {
-                hudSubView?.text = hudCompletedSubtitle
-            }
-        } else {
-            hudSubView?.text = when {
-                SafetyGate.isPaused() -> "已暂停 · $timeText$appPart"
-                hudWaitingForUser -> "等待确认 · $timeText$appPart"
-                else -> {
-                    val stepPart = if (steps > 0) "第 $steps 步 · " else ""
-                    "$stepPart$timeText$appPart"
-                }
-            }
+            hudSubView?.text = hudCompletedSubtitle
+            return
         }
 
-        val badge = hudStatusBadge
-        if (badge != null) {
-            val dark = isDarkPalette()
-            val (accentPrimary, accentHi) = resolveAccentColors()
-            val statusState = when {
-                hudCompletedState -> "done"
-                SafetyGate.isPaused() -> "paused"
-                hudWaitingForUser -> "waiting"
-                else -> "active"
-            }
-            val badgeKey = "$statusState:$dark:$accentPrimary"
-            if (badgeKey != lastHudBadgeKey) {
-                lastHudBadgeKey = badgeKey
-                val density = appContext.resources.displayMetrics.density
-                val (label, fg, bg) = when (statusState) {
-                    "done" -> Triple(
-                        "已完成",
-                        if (dark) Color.parseColor("#5CE0A4") else Color.parseColor("#188A56"),
-                        if (dark) Color.parseColor("#2A22C55E") else Color.parseColor("#1C188A56")
-                    )
-                    "paused" -> Triple(
-                        "已暂停",
-                        if (dark) Color.parseColor("#CBD5E1") else Color.parseColor("#475569"),
-                        if (dark) Color.parseColor("#2494A3B8") else Color.parseColor("#1864748B")
-                    )
-                    "waiting" -> Triple(
-                        "待确认",
-                        if (dark) Color.parseColor("#FBBF24") else Color.parseColor("#B45309"),
-                        if (dark) Color.parseColor("#2CF59E0B") else Color.parseColor("#1CE68A00")
-                    )
-                    else -> Triple(
-                        "操控中",
-                        if (dark) accentHi else accentPrimary,
-                        withAlpha(if (dark) accentHi else accentPrimary, if (dark) 38 else 26)
-                    )
-                }
-                badge.text = label
-                badge.setTextColor(fg)
-                val drawable = hudBadgeDrawable ?: GradientDrawable().also {
-                    it.cornerRadius = 999f * density
-                    hudBadgeDrawable = it
-                }
-                drawable.setColor(bg)
-                if (badge.background !== drawable) {
-                    badge.background = drawable
-                }
-            }
+        val paused = SafetyGate.isPaused()
+        val status = when {
+            paused -> "已暂停"
+            hudWaitingForUser -> "等待确认"
+            else -> "操控中"
+        }
+        val context = if (hudMode == HudMode.EXPANDED) {
+            listOf(hudCurrentApp, hudActionText).filter { it.isNotBlank() }.joinToString(" · ")
+        } else {
+            val detail = if (!paused && !hudWaitingForUser && steps > 0) {
+                "步骤 " + steps.toString().padStart(2, '0')
+            } else status
+            listOf(hudCurrentApp, detail).filter { it.isNotBlank() }.joinToString(" · ")
+        }
+        hudSubView?.let { if (it.text != context) it.text = context }
+        hudExpandedStatusView?.let { if (it.text != status) it.text = status }
+        hudTimelineDuration?.let {
+            val nowMs = if (hudPausedSinceMs > 0L) hudPausedSinceMs else SystemClock.elapsedRealtime()
+            val seconds = ((nowMs - hudStartedAtMs - hudPausedAccumMs) / 1000L).coerceAtLeast(0L)
+            val timeText = String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
+            if (it.text != timeText) it.text = timeText
         }
     }
 
     private fun refreshTimelineRows() {
         val well = hudTimelineContainer ?: return
+        if (!hudTimelineExpanded) return
         val ctx = well.context
         val dark = isDarkPalette()
         val (accentPrimary, accentHi) = resolveAccentColors()
+        val accent = if (dark) accentHi else accentPrimary
         val ink = if (dark) Color.parseColor("#EBF3FC") else Color.parseColor("#16283B")
-        val muted = if (dark) Color.parseColor("#8FA6BE") else Color.parseColor("#5F748A")
-
+        val muted = if (dark) Color.parseColor("#A8B8CC") else Color.parseColor("#51667B")
         well.removeAllViews()
-        val slice = recentSteps.toList().takeLast(4)
-        if (slice.isEmpty()) {
-            well.addView(TextView(ctx).apply {
-                text = "正在准备执行手机操控步骤…"
-                setTextColor(muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            })
+        val recent = recentSteps.toList().takeLast(4)
+        if (recent.isEmpty()) {
+            well.addView(hudText(ctx, muted, 11.5f).apply { text = "等待第一步" })
             return
         }
-        slice.forEachIndexed { idx, entry ->
-            val isLatest = idx == slice.lastIndex
+        recent.forEachIndexed { index, entry ->
+            val latest = index == recent.lastIndex
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(ctx, if (idx == 0) 0 else 5), 0, 0)
+                minimumHeight = dp(ctx, 19)
+                tooltipText = listOf(entry.appLabel, entry.timeLabel).filter { it.isNotBlank() }.joinToString(" · ")
             }
-            val dot = TextView(ctx).apply {
-                text = if (isLatest && !hudCompletedState) "●" else "✓"
-                setTextColor(
-                    when {
-                        isLatest && !hudCompletedState -> if (dark) accentHi else accentPrimary
-                        else -> if (dark) Color.parseColor("#4ADE80") else Color.parseColor("#1B945B")
-                    }
-                )
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, 0, dp(ctx, 7), 0)
+            val number = hudText(ctx, accent, 10.5f).apply {
+                text = entry.index.toString().padStart(2, '0')
+                typeface = Typeface.MONOSPACE
             }
-            val label = TextView(ctx).apply {
-                text = "${entry.index}. ${entry.action}"
-                setTextColor(if (isLatest) ink else muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLatest) 12.5f else 11.5f)
-                typeface = if (isLatest) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val meta = TextView(ctx).apply {
-                text = if (entry.appLabel.isNotBlank()) "${entry.appLabel} · ${entry.timeLabel}" else entry.timeLabel
-                setTextColor(muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                maxLines = 1
-                setPadding(dp(ctx, 6), 0, 0, 0)
-            }
-            row.addView(dot)
-            row.addView(label)
-            row.addView(meta)
+            row.addView(number, LinearLayout.LayoutParams(dp(ctx, 24), -2))
+            val label = hudText(ctx, if (latest) ink else muted, 11.8f, bold = latest).apply { text = entry.action }
+            row.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
             well.addView(row)
         }
     }

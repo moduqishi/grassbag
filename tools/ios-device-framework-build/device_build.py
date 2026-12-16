@@ -178,7 +178,23 @@ def make_receipt(source, package, revision, preflight_proof):
     return digest(receipt)
 
 
-def build(scratch, cache, revision, deployment, proof, env):
+def prepare_xcode_map(source, work, local_env):
+    """Enable only Apple's linker-map reporting without editing pinned source."""
+    xcconfig = work / "device-audit.xcconfig"
+    link_map = work / "NodeMobile-link-map.txt"
+    xcconfig.write_text(f"LD_GENERATE_MAP_FILE = YES\nLD_MAP_FILE_PATH = {link_map}\n", encoding="ascii")
+    local_env["XCODE_XCCONFIG_FILE"] = str(xcconfig)
+    settings = tool("/usr/bin/xcodebuild", "-project", "tools/ios-framework/NodeMobile.xcodeproj", "-target", "NodeMobile",
+                    "-configuration", "Release", "-arch", "arm64", "-sdk", "iphoneos",
+                    "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "-showBuildSettings",
+                    env=local_env, cwd=source, timeout=90)
+    lines = {line.strip() for line in settings.splitlines()}
+    require({"LD_GENERATE_MAP_FILE = YES", f"LD_MAP_FILE_PATH = {link_map}", "CODE_SIGNING_ALLOWED = NO"} <= lines,
+            "actual Xcode settings did not enable the frozen link map and unsigned mode")
+    return link_map
+
+
+def build(scratch, cache, revision, deployment, proof, env, public_zip=None):
     require(re.fullmatch(r"[a-f0-9]{40}", revision) and
             tool("/usr/bin/git", "rev-parse", "HEAD", cwd=ROOT, env=env) == revision and
             not tool("/usr/bin/git", "status", "--porcelain", "--untracked-files=all", cwd=ROOT, env=env),
@@ -197,6 +213,12 @@ def build(scratch, cache, revision, deployment, proof, env):
              str(ROOT / "tools/ios-runtime-qa/fixture/Probe.m"), env=local_env, cwd=work, timeout=55)
         prepare("mobile", cache, source, fetch=False)
         require(tree_hash(source) == PIN["stagedSourceSha256"], "staged source changed before compile")
+        if public_zip is not None:
+            sys.path.insert(0, str(ROOT / "tools/ios-device-framework-redistribution"))
+            from public_gate import hosted_inventory, package_hosted
+            license_inventory = hosted_inventory(source)
+            link_map = prepare_xcode_map(source, work, local_env)
+        built_image = source / FRAMEWORK / "NodeMobile"
         # The receipt's notices describe the input tree, not any files rewritten by the build.
         notice_before = {rel: digest(source / rel) for rel in NOTICE_FILES.values()}
         floor = compile_device(source, local_env)
@@ -212,6 +234,9 @@ def build(scratch, cache, revision, deployment, proof, env):
                                  env=local_env, cwd=work, timeout=180))
         require(result.get("check") == "unsigned-link-only" and result.get("ready") is False,
                 "new artifact did not pass the independent verifier code path")
+        if public_zip is not None:
+            result["publicAssessment"] = package_hosted(public_zip, package, source, built_image, link_map, sha,
+                                                        result, license_inventory)
         floor = min(floor, free_bytes(scratch, RESERVE))
         published = Path(tempfile.mkdtemp(prefix="framework-candidate-", dir=scratch)) / "input"
         package.rename(published)
@@ -228,17 +253,28 @@ def main():
     parser.add_argument("--iphoneos-sdk", required=True)
     parser.add_argument("--qa-deployment-target", required=True)
     parser.add_argument("--build-approved-revision", help="explicit opt-in; only after human approval of exact commit and builder")
+    parser.add_argument("--public-output-zip", type=Path, help="fixed runner output only for the approved generic artifact job")
     args = parser.parse_args()
     try:
         # Reject a space before any Xcode subprocess; the locked Bash recipe requires a space-free build path.
         require(args.scratch.is_dir() and not args.scratch.is_symlink(), "existing real scratch directory required")
         scratch = args.scratch.resolve(strict=True)
         require(not any(c.isspace() for c in str(scratch)), "space-free build path required")
+        if args.public_output_zip is not None:
+            require(args.build_approved_revision is not None and os.environ.get("GITHUB_ACTIONS") == "true" and
+                    os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
+                    os.environ.get("GITHUB_REPOSITORY") == "moduqishi/grassbag" and
+                    os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+                    os.environ.get("GITHUB_REF") == "refs/heads/qa/ios-node24-device-rc3" and
+                    os.environ.get("GITHUB_RUN_ATTEMPT") == "1" and os.environ.get("QA_PUBLIC_FRAMEWORK_ONLY") == "true" and
+                    args.public_output_zip == Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) /
+                    "node-mobile-framework-public/NodeMobile-24.22.3-iphoneos-arm64.zip", "public archive path is not authorized")
         env = get_environment(args.developer_dir)
         proof = preflight(scratch, args.developer_dir, args.xcode_build, args.iphoneos_sdk, args.qa_deployment_target, env)
         pins = validate_cache(args.offline_cache)
         if args.build_approved_revision is not None:
-            result = build(scratch, args.offline_cache, args.build_approved_revision, args.qa_deployment_target, proof, env)
+            result = build(scratch, args.offline_cache, args.build_approved_revision, args.qa_deployment_target, proof, env,
+                           public_zip=args.public_output_zip)
         else:
             result = {**proof, **pins, "check": "offline-plan-only", "compiled": False}
         print(json.dumps(result, sort_keys=True))

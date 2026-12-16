@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: iOS NodeMobile device framework · public verification only
+name: iOS NodeMobile device framework · standalone QA
 
 on:
   workflow_dispatch:
@@ -22,6 +22,11 @@ on:
         description: iPhoneOS SDK from preflight, required only for device-build
         type: string
         required: false
+      publish_generic_framework:
+        description: Authorize only the audited standalone unsigned NodeMobile framework and complete notices
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
       QA_REVIEWED_REVISION: ${{ inputs.reviewed_revision }}
       QA_XCODE_BUILD: ${{ inputs.xcode_build }}
       QA_IPHONEOS_SDK: ${{ inputs.iphoneos_sdk }}
+      QA_PUBLIC_FRAMEWORK_ONLY: ${{ inputs.publish_generic_framework }}
       QA_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_NO_CACHE_DIR: '1'
@@ -54,7 +60,13 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/ios-node24-device-rc3 ]]
           [[ "$GITHUB_SHA" == "$QA_REVIEWED_REVISION" && "$QA_REVIEWED_REVISION" =~ ^[a-f0-9]{40}$ ]]
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == ARM64 && "$RUNNER_OS" == macOS ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$QA_MODE" == preflight || "$QA_MODE" == device-build ]]
+          if [[ "$QA_MODE" == device-build ]]; then
+            [[ "$QA_PUBLIC_FRAMEWORK_ONLY" == true && "$QA_XCODE_BUILD" == 17F113 && "$QA_IPHONEOS_SDK" == 26.5 ]]
+          else
+            [[ "$QA_PUBLIC_FRAMEWORK_ONLY" == false ]]
+          fi
           /bin/df -Pk "$RUNNER_TEMP" | /usr/bin/awk 'NR==2 { free=$4; printf "Measured scratch free: %.2f GiB\n", free/1048576 } END { exit !(free >= 51*1048576) }'
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -66,6 +78,7 @@ jobs:
             /.github/workflows/ios-runtime-qa.yml
             /tools/ios-device-framework-build/
             /tools/ios-device-framework-audit/
+            /tools/ios-device-framework-redistribution/
             /tools/ios-runtime-qa/
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -79,6 +92,19 @@ jobs:
         timeout-minutes: 5
         run: /usr/bin/python3 -B tools/ios-device-framework-build/gha_device.py
 
-      - name: Build once and print only a checked device proof
+      - name: Build once and audit the exact standalone framework and notices
+        id: device_proof
         if: inputs.mode == 'device-build'
         run: python3 -B tools/ios-device-framework-build/gha_device.py
+
+      - name: Publish only the approved generic engine zip for seven days
+        if: success() && inputs.mode == 'device-build' && inputs.publish_generic_framework && steps.device_proof.outputs.public_framework_ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: NodeMobile-24.22.3-iphoneos-arm64-only
+          path: ${{ runner.temp }}/node-mobile-framework-public/NodeMobile-24.22.3-iphoneos-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+          compression-level: 0
+          include-hidden-files: false

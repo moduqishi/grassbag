@@ -1,0 +1,15 @@
+# Standalone NodeMobile QA artifact boundary
+
+Only the dedicated manual QA branch may create the approved public artifact. It contains an unsigned, thin `iphoneos-arm64` `NodeMobile.framework` plus exact source license texts and source/checksum metadata. It is not GrassBag, an IPA, a DSH distribution, a container/rootfs, or an iOS test result. The framework receipt records its actual Mach-O minimum OS, SDK and architecture separately from the SDK-only UIKit preflight; it does not claim compatibility with every GrassBag-supported iOS version.
+
+- Source: official Node 24.22.3, the locked MIT-family Fogtape Mobile recipe, and its pinned MIT PolyWasm. Confirm the [Node release signer and checksums](https://github.com/nodejs/release-keys/blob/main/keys/5BE8A3F6C8A5C01D106C0AD820B1A390B168D356.asc) and exact source/recipe hashes. The DSH package is read only for its public Node version requirement and is not compiled into the framework or delivered.
+- `source-sbom.json` is the SHA-pinned, source-only inventory covering 33 declared archives and 76 original license/notice files (preserve available license choices and notices rather than selecting or rewriting terms). It includes nested Apache-2.0 texts for Abseil and Highway, Node/V8 and Chromium notices, ICU/Unicode, OpenSSL, SQLite source provenance, and other bundled source notices. Only a matching real Xcode link map, actual Mach-O load commands and current source tree complete the binary audit. No changed, unlisted or unclear component is automatically approved. The linker map remains private runner scratch, is never published, and is represented by its digest and object counts.
+- Standard public runner only, one job and first attempt. The device-build request must specify the exact reviewed commit, `publish_generic_framework=true`, Xcode build `17F113`, and iPhoneOS SDK `26.5`. The job checks these again and refuses drift. The compiler has a 240-minute time limit, a 51 GiB startup and 15 GiB sampled reserve, no retry, and builds only the single full iPhoneOS slice.
+- The build writes an actual `LD_GENERATE_MAP_FILE` via Xcode with a dedicated two-setting config and verifies the active settings before starting. The archive gate requires the expected source/header/notice hashes, exact framework shell and library/member names, allowed Apple system dylib references, an actual `_node_start` unsigned iPhoneOS link, and a match between the actual linker map and that same candidate. It fails closed. No signing, app, embedded provisioning, dSYM, config file, account, user workspace, fixture, secret, raw build log or unsafe archive entry is permitted.
+- Only a successful audit enables the immutable GitHub action to publish one ZIP for seven days. It is not a private file: signed-in readers of the public repository can download it. An unsuccessful gate produces no public download. A separately approved binary scope does not authorize a full GrassBag build/release or an alternative, broader upload.
+
+Synthetic checks (no Apple tooling/build/sign/CI):
+
+```sh
+python3 -B -m unittest discover -s tools/ios-device-framework-redistribution -v
+```

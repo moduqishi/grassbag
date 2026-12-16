@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Logs-only, device-only dispatcher for the dedicated public QA branch."""
+"""Device-only, redacted proof and opt-in standalone package on this QA branch."""
 import base64
 import hashlib
 import json
@@ -13,9 +13,12 @@ import sys
 import tempfile
 
 from device_build import (DSH_NAME, DSH_SRI, DSH_URL, GIB, RESERVE, ROOT, SOURCE,
-                          START, acquire, free_bytes, semver_tuple)
+                          START, acquire, digest, free_bytes, semver_tuple)
 
 BRANCH = "refs/heads/qa/ios-node24-device-rc3"
+REVIEWED_XCODE = "17F113"
+REVIEWED_SDK = "26.5"
+PUBLIC_ZIP = "NodeMobile-24.22.3-iphoneos-arm64.zip"
 SIGNER = "5BE8A3F6C8A5C01D106C0AD820B1A390B168D356"
 CHECKSUMS = "06d17307d84ec057dd2783863f12cb228c9273f9424b330532e4e3699f5d47c9"
 NOTICES = {
@@ -92,8 +95,10 @@ def obtain_public_inputs(cache):
             algorithm="sha512", limit=16 << 20)
 
 
-def approved_run(revision, run_root, developer, xcode, sdk):
-    must(xcode == os.environ.get("QA_XCODE_BUILD") and semver_tuple(sdk) == semver_tuple(os.environ.get("QA_IPHONEOS_SDK", "")))
+def approved_run(revision, run_root, developer, xcode, sdk, scratch):
+    must(os.environ.get("QA_PUBLIC_FRAMEWORK_ONLY") == "true" and os.environ.get("GITHUB_RUN_ATTEMPT") == "1")
+    must(xcode == REVIEWED_XCODE == os.environ.get("QA_XCODE_BUILD") and
+         semver_tuple(sdk) == semver_tuple(REVIEWED_SDK) == semver_tuple(os.environ.get("QA_IPHONEOS_SDK", "")))
     cache = run_root / "offline-inputs"
     cache.mkdir()
     obtain_public_inputs(cache)
@@ -103,11 +108,14 @@ def approved_run(revision, run_root, developer, xcode, sdk):
     run(str(py), "-B", "-m", "pip", "install", "--require-hashes", "--no-deps", "--only-binary=:all:",
         "--no-cache-dir", "--index-url", "https://pypi.org/simple", "-r",
         str(ROOT / "tools/ios-runtime-qa/build-requirements.txt"), timeout=120)
+    public_root = scratch / "node-mobile-framework-public"
+    public_root.mkdir(mode=0o700)
+    public_zip = public_root / PUBLIC_ZIP
     print('{"phase":"device-build-started","sdk":"iphoneos","flavor":"full"}', flush=True)
     report = json.loads(run(str(py), "-B", str(Path(__file__).with_name("device_build.py")),
                             "--scratch", str(run_root), "--offline-cache", str(cache), "--developer-dir", developer,
                             "--xcode-build", xcode, "--iphoneos-sdk", sdk, "--qa-deployment-target", "17.0",
-                            "--build-approved-revision", revision, timeout=257 * 60))
+                            "--build-approved-revision", revision, "--public-output-zip", str(public_zip), timeout=257 * 60))
     package = Path(report["inputDirectory"]).resolve(strict=True)
     must(package.parent.parent == run_root and package.name == "input")
     raw = (package / "receipt.json").read_bytes()
@@ -121,10 +129,26 @@ def approved_run(revision, run_root, developer, xcode, sdk):
     must(semver_tuple(report["iphoneosSdk"]) == semver_tuple(sdk) and semver_tuple(report["minimumOS"]) <= (17, 0, 0))
     floor = report["minimumObservedFreeBytes"]
     must(type(floor) is int and floor >= RESERVE)
+    publication = report["publicAssessment"]
+    must(publication["check"] == "framework-only-redistribution-inputs-reviewed" and publication["ready"] is False and
+         publication["frameworkBinarySha256"] == report["binarySha256"] and publication["frameworkSha256"] == report["frameworkSha256"] and
+         publication["receiptSha256"] == report["builderReceiptSha256"] and publication["unsignedProbeSha256"] == report["probeSha256"])
+    minimum = report["minimumOS"]
+    image_sdk = report["iphoneosSdk"]
+    must(publication["imageRuntime"] == {"platform": "iphoneos", "architecture": "arm64", "minimumOS": minimum,
+                                         "sdk": image_sdk})
+    must(public_zip.is_file() and not public_zip.is_symlink() and list(public_root.iterdir()) == [public_zip])
+    for key in ("linkMapSha256", "sourceNoticeInventorySha256", "publicZipSha256"):
+        must(re.fullmatch(SHA, publication[key]) is not None)
+    must(publication["publicZipSha256"] == digest(public_zip) and 1 <= publication["noticeFiles"] <= 512)
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf8") as out:
+        out.write("public_framework_ready=true\n")
     return {**{key: report[key] for key in allowed}, "noticeSha256": NOTICES, "check": "unsigned-link-only",
             "nodeSignerFingerprint": SIGNER, "reviewedNodeChecksumsSha256": CHECKSUMS,
-            "floorObservedFreeGiB": round(floor / GIB, 2), "minimumOS": report["minimumOS"],
-            "noDeviceInstallOrExecution": True, "artifactSaved": False, "ready": False}
+            "floorObservedFreeGiB": round(floor / GIB, 2), "frameworkImageRuntime": publication["imageRuntime"],
+            "linkMapSha256": publication["linkMapSha256"], "sourceNoticeInventorySha256": publication["sourceNoticeInventorySha256"],
+            "publicZipSha256": publication["publicZipSha256"], "noticeCount": publication["noticeFiles"],
+            "noDeviceInstallOrExecution": True, "publicArtifactPrepared": True, "artifactSaved": False, "ready": False}
 
 
 def main():
@@ -133,13 +157,15 @@ def main():
     try:
         required = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": BRANCH,
                     "GITHUB_REPOSITORY": "moduqishi/grassbag", "QA_REPOSITORY_VISIBILITY": "public",
-                    "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64"}
+                    "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64", "GITHUB_RUN_ATTEMPT": "1"}
         must(all(os.environ.get(key) == value for key, value in required.items()))
         must(platform.system() == "Darwin" and platform.machine() == "arm64")
         revision = os.environ.get("QA_REVIEWED_REVISION", "")
         must(re.fullmatch(r"[a-f0-9]{40}", revision) and revision == os.environ.get("GITHUB_SHA") and
              revision == run("/usr/bin/git", "rev-parse", "HEAD"))
         must(mode in ("preflight", "device-build") and Path.cwd() == ROOT)
+        if mode == "preflight":
+            must(os.environ.get("QA_PUBLIC_FRAMEWORK_ONLY") == "false")
         scratch = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         phase = "disk-gate"
         free = free_bytes(scratch, START)
@@ -153,7 +179,7 @@ def main():
                 proof.update(check="unsigned-uikit-sdk-only", frameworkBuilt=False, ready=False)
             else:
                 phase = "reviewed-device-build-or-validation"
-                proof.update(approved_run(revision, work, developer, xcode, sdk))
+                proof.update(approved_run(revision, work, developer, xcode, sdk, scratch))
             print(json.dumps(proof, sort_keys=True))
     except (KeyError, OSError, ValueError, struct.error, subprocess.SubprocessError):
         print(json.dumps({"check": "denied-or-failed", "phase": phase, "artifactSaved": False, "ready": False}))

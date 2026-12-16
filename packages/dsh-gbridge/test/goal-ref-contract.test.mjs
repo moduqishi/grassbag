@@ -78,10 +78,45 @@ test('malformed references and mismatched claims neither read nor write',async()
 test('official stale revision is an explicit terminal bridge conflict', async () => {
   const upstream = {
     claimsEndpoint: () => true,
-    dispatchRpc: async () => ({ok:false,error:{code:'GOAL_STALE_REVISION',message:'stale'}}),
+    dispatchRpc: async () => ({ok:false,error:{code:'GOAL_STALE_REVISION',message:'stale',details:{revision:2}}}),
   };
   const gateway = new GatewayAdapter({get: key => key === 'typertGateway' ? upstream : null});
   await assert.rejects(gateway.call('goals/pause', {agentId:'isolated-session',ref:previous}),
     e => e.status === 409 && e.code === 'gbridge/goal_revision_conflict' &&
-      e.retryable === false && e.details.upstreamCode === 'GOAL_STALE_REVISION');
+      e.retryable === false && e.details.upstreamCode === 'GOAL_STALE_REVISION' &&
+      e.details.upstreamDetails.revision === 2);
+});
+
+test('RC3 opaque stale Goal is terminal, not retargeted, and does not leak IDs to the app message', async () => {
+  for (const currentId of ['goal-synthetic-a', 'goal-synthetic-b']) {
+    const ref = {id:'goal-synthetic-a', revision:1};
+    const calls = [];
+    const state = {id: currentId, revision: 2};
+    const upstream = {claimsEndpoint:()=>true, dispatchRpc:async (...args)=>{
+      calls.push(args);
+      return {ok:false,error:{code:'gateway/internal',message:
+        `stale goal ref "${ref.id}" revision 1; current is "${state.id}" revision 2`,
+        details:{id:state.id, nested:{goalText:"synthetic private text"}}}};
+    }};
+    const g = new GatewayAdapter({get:key=>key==='typertGateway'?upstream:null});
+    await assert.rejects(g.call('goals/pause',{agentId:'isolated-session', ref}), e=>
+      e.status===409 && !e.retryable && e.code==='gbridge/goal_revision_conflict' &&
+      e.details.upstreamCode==='gateway/internal' && !e.message.includes('goal-synthetic') &&
+      !Object.hasOwn(e.details, 'upstreamDetails'));
+    assert.equal(calls.length,1);
+    assert.deepEqual(state,{id:currentId,revision:2});
+  }
+});
+
+test('unknown internal errors or non-mutation endpoints retain existing upstream status', async () => {
+  const exact = 'stale goal ref "goal-a" revision 1; current is "goal-a" revision 2';
+  for (const [endpoint, message] of [['goals/pause', exact + ' (unrelated)'],
+      ['goals/get', exact], ['goals/pause','transport failure']]) {
+    const upstream = {claimsEndpoint:()=>true,dispatchRpc:async()=>({
+      ok:false,error:{code:'gateway/internal',message,details:{existing:true}},
+    })};
+    const g = new GatewayAdapter({get:key=>key==='typertGateway'?upstream:null});
+    await assert.rejects(g.call(endpoint,{}),e=>e.status===502 && e.retryable===true &&
+      e.details.upstreamDetails.existing===true);
+  }
 });

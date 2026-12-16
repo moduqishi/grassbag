@@ -598,13 +598,20 @@ function upstreamRpcError(endpoint, upstreamCode, message, upstreamDetails) {
   // DSH's configuration editor refusal is final for this write; it is not a
   // model outage or a revision conflict that can be retried without its guard.
   const rejected = String(upstreamCode).toLowerCase() === 'settings/rejected';
-  const staleGoal = endpoint.startsWith('goals/') && upstreamCode === 'GOAL_STALE_REVISION';
+  // RC3's public Goal handler can serialize its typed stale-reference error
+  // as gateway/internal with no details. Recognize only the complete official
+  // message on mutation endpoints; unrelated errors keep their existing status.
+  const opaqueGoalConflict = upstreamCode === 'gateway/internal' &&
+    /^goals\/(edit|pause|resume|complete|clear)$/.test(endpoint) &&
+    /^stale goal ref "goal-[A-Za-z0-9_-]+" revision [1-9]\d*; current is "goal-[A-Za-z0-9_-]+" revision [1-9]\d*$/.test(message);
+  const staleGoal = (endpoint.startsWith('goals/') && upstreamCode === 'GOAL_STALE_REVISION') ||
+    opaqueGoalConflict;
   const status = rejected ? 422 : staleGoal ? 409 : mapUpstreamStatus(upstreamCode);
   return new GbridgeError(status, rejected ? 'gbridge/settings_rejected'
     : staleGoal ? 'gbridge/goal_revision_conflict' : 'gbridge/upstream_error',
   staleGoal ? '目标已变化，请确认当前目标后再操作。' : message, {
     retryable: status >= 500,
-    details: { endpoint, upstreamCode, ...(upstreamDetails ? { upstreamDetails } : {}) },
+    details: { endpoint, upstreamCode, ...(!opaqueGoalConflict && upstreamDetails ? { upstreamDetails } : {}) },
   });
 }
 

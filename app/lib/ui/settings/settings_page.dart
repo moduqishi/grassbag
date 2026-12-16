@@ -3822,6 +3822,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             runtimeProgressPct: s.runtimeProgressPct,
             runtimeProgressMsg: s.runtimeProgressMsg,
             runtimeProgressStage: s.runtimeProgressStage,
+            coreUpdateBlocksContainerMaintenance: s.coreUpdateBlocksContainerMaintenance,
             runtimeProgressCanCancel: s.runtimeProgressCanCancel,
             containerToolkits: s.containerToolkits,
             useSystemProxy: s.useSystemProxy,
@@ -3836,6 +3837,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final progressStage = appState.runtimeProgressStage;
       final coreUpdateRunning = isAndroidLocal && progressStage.startsWith('upgrade_');
       final coreUpdateStep = coreUpdateRunning ? localCoreUpdateStep(progressStage) : null;
+      final containerMaintenanceBlocked =
+          isAndroidLocal && appState.coreUpdateBlocksContainerMaintenance;
       final macConfiguredMode = (macCatalog['configuredMode']?.toString().trim().isNotEmpty == true)
           ? macCatalog['configuredMode'].toString().trim().toLowerCase()
           : (rt.configuredExecutorMode.isNotEmpty &&
@@ -4688,7 +4691,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             : '一键初始化本机容器'),
                   ),
                   subtitle: Text(
-                    '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? 'Ubuntu 24.04.5 + Node 24 + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 Ubuntu 24.04.5 + Node 24 + DSH')}',
+                    containerMaintenanceBlocked
+                        ? '正在更新 DSH，更新结束后可校验或修复'
+                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? 'Ubuntu 24.04.5 + Node 24 + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 Ubuntu 24.04.5 + Node 24 + DSH')}',
                   ),
                   trailing: _SmallPill(
                     label: rt.initialized
@@ -4699,7 +4704,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     bg: rt.initialized ? t.okSoft : t.primarySoft,
                     fg: rt.initialized ? t.ok : t.primary,
                   ),
-                  onTap: () => unawaited(triggerLocalRuntimeBootstrapWithGuard(context, ref)),
+                  onTap: containerMaintenanceBlocked
+                      ? null
+                      : () => unawaited(triggerLocalRuntimeBootstrapWithGuard(context, ref)),
                 ),
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -4721,9 +4728,11 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: const Text('保留 /root 重建容器'),
-                  subtitle: const Text('重装 Ubuntu，保留 /root 下的项目、密钥和对话'),
-                  showChevron: true,
-                  onTap: () async {
+                  subtitle: Text(containerMaintenanceBlocked
+                      ? '正在更新 DSH，更新结束后可重建'
+                      : '重装 Ubuntu，保留 /root 下的项目、密钥和对话'),
+                  showChevron: !containerMaintenanceBlocked,
+                  onTap: containerMaintenanceBlocked ? null : () async {
                     if (_confirmingRebuild) return;
                     _confirmingRebuild = true;
                     try {

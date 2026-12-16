@@ -49,6 +49,8 @@ class _Local {
   late final engine = Completer<Object?>();
   Map<String, Object> status = _status;
   Completer<Object?>? slowStatus;
+  bool admitBootstrap = true;
+  Future<void> Function(String, int, String, bool)? progress;
   int checks = 0;
   int rebuildReads = 0;
   int networkEvents = 0;
@@ -83,7 +85,17 @@ class _Local {
     }
     if (call.method == 'runtime.bootstrap') {
       calls.add(call.method);
-      return bootstrap.future;
+      if (!admitBootstrap) return bootstrap.future;
+      // Match Android: only an admitted operation emits layout and terminal
+      // progress. The MethodChannel reply is not the owner of the progress row.
+      await progress?.call('layout', 2, '检查设备架构、网络与存储空间…',
+          status['hasBundledRuntimePayloads'] != true);
+      final result = await bootstrap.future;
+      final res = result is Map ? result : const {};
+      final stage = res['ok'] == true ? 'ready' :
+          res['cancelled'] == true ? 'cancelled' : 'error';
+      await progress?.call(stage, stage == 'ready' ? 100 : 0, stage, false);
+      return result;
     }
     if (call.method == 'runtime.restartEngine') {
       calls.add(call.method);
@@ -117,6 +129,7 @@ Future<GrassBagController> _app(
   Size size = const Size(412, 915),
   double scale = 1,
   bool dark = false,
+  bool manageEvents = true,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -128,6 +141,26 @@ Future<GrassBagController> _app(
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(_channel, local.handle);
   addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+  final native = GrassBagNativeBridge.instance;
+  if (manageEvents) {
+    native.resetEventStream();
+    messenger.setMockMethodCallHandler(_events, (_) async => null);
+    addTearDown(() {
+      native.resetEventStream();
+      messenger.setMockMethodCallHandler(_events, null);
+    });
+  }
+  local.progress = (stage, percent, message, canCancel) =>
+      messenger.handlePlatformMessage(
+        _events.name,
+        _events.codec.encodeSuccessEnvelope({
+          'type': 'runtime_progress',
+          'data': {'stage': stage, 'percent': percent, 'message': message, 'canCancel': canCancel},
+        }),
+        (_) {},
+      );
+  await native.getRuntimeStatus();
+
   final container = ProviderContainer();
   addTearDown(container.dispose);
   final ctrl = container.read(appProvider.notifier);
@@ -1094,7 +1127,7 @@ void main() {
           'canCancel': true,
         });
 
-    final c = await _app(t, local);
+    final c = await _app(t, local, manageEvents: false);
     expect(eventCalls, contains('listen'));
     await t.tap(_primary(_download));
     await _pump(t);
@@ -1662,7 +1695,7 @@ void main() {
       native.resetEventStream();
       messenger.setMockMethodCallHandler(_events, null);
     });
-    final ctrl = await _app(t, local);
+    final ctrl = await _app(t, local, manageEvents: false);
     final automaticBoot = List<String>.of(local.calls);
     Future<void> progress(String stage, int percent, String message, bool canCancel) async {
       await messenger.handlePlatformMessage(
@@ -1701,6 +1734,79 @@ void main() {
     await progress('cancelled', 0, '已取消 DSH 更新', false);
     expect(_caption('正在更新本机 DSH'), findsNothing);
     expect(local.calls, [...automaticBoot, 'runtime.cancelBootstrap']);
+    await _close(t);
+  });
+
+  testWidgets('Android maintenance refused during live core stage without clearing cancellation',
+      (t) async {
+    local.status = {..._status, 'initialized': true, 'engineRunning': true,
+      'slotExtracted': true, 'dshVersion': '0.3.0-rc.2', 'runtimeDownloadBytes': 0};
+    final c = await _app(t, local);
+    final nav = t.state<NavigatorState>(find.byType(Navigator).first);
+    unawaited(nav.push(MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+    )));
+    await _pump(t);
+    final auto = List<String>.of(local.calls);
+    for (final (stage, pct, cancel) in [
+      ('upgrade_prepare', 30, true), ('upgrade_npm', 48, true),
+      ('upgrade_verify', 70, true), ('upgrade_switch', 82, false),
+    ]) {
+      await local.progress!(stage, pct, '升级测试 $stage', cancel);
+      await _pump(t);
+      final repair = find.text('校验 / 修复本机容器');
+      await t.ensureVisible(repair);
+      await t.tap(repair);
+      await _pump(t);
+      expect(find.text('正在更新 DSH，更新结束后可校验或修复'), findsOneWidget);
+      await c.bootstrapLocalRuntime();
+      await c.rebuildLocalContainer('never-send-test-token');
+      expect(local.calls, auto);
+      expect(local.rebuilds, isEmpty);
+      expect(c.state.runtimeProgressStage, stage);
+      expect(c.state.runtimeProgressCanCancel, cancel);
+    }
+    await _close(t);
+  });
+
+  testWidgets('Android native refusal cannot clear newer progress before or after its response',
+      (t) async {
+    final c = await _app(t, local);
+    local.admitBootstrap = false;
+    final task = c.bootstrapLocalRuntime();
+    await c.bootstrapLocalRuntime(); // no second IPC before the first native event
+    await _pump(t);
+    expect(c.state.runtimeProgressStage, isEmpty);
+    expect(local.calls, ['runtime.bootstrap']);
+    await local.progress!('upgrade_npm', 48, '现有核心更新', true);
+    await _pump(t);
+    local.bootstrap.complete({'ok': false, 'error': 'native mutex busy'});
+    await task;
+    await _pump(t);
+    expect(c.state.runtimeProgressStage, 'upgrade_npm');
+    expect(c.state.runtimeProgressMsg, '现有核心更新');
+    expect(c.state.runtimeProgressCanCancel, isTrue);
+    await c.cancelLocalRuntimeBootstrap();
+    expect(local.calls, ['runtime.bootstrap', 'runtime.cancelBootstrap']);
+    await _close(t);
+  });
+
+  testWidgets('core update finished behind a metered approval invalidates it',
+      (t) async {
+    final c = await _app(t, local);
+    await _type(t);
+    await t.tap(_primary(_download));
+    await _pump(t);
+    expect(find.text('当前网络按流量计费'), findsOneWidget);
+    final k = c.bootstrapCoreEpoch;
+    await local.progress!('upgrade_npm', 48, '另一个核心更新', true);
+    await local.progress!('ready', 100, '完成', false);
+    await _pump(t);
+    expect(c.bootstrapCoreEpoch, greaterThan(k));
+    await t.tap(find.text('下载并部署'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    expect(find.text('核心状态已变化，请重新确认容器操作。'), findsOneWidget);
     await _close(t);
   });
 

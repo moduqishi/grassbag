@@ -2098,6 +2098,9 @@ class GrassBagAppState {
   bool get runtimeDshUpdating => runtimeProgressStage.startsWith('upgrade_') &&
       runtimeProgressPct > 0 && runtimeProgressPct < 100;
 
+  bool get coreUpdateBlocksContainerMaintenance =>
+      localHost.updatingDsh || runtimeDshUpdating;
+
   String hostStatusLabel(ManagedHost host) {
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
       final rt = nativeRuntimeStatus;
@@ -4843,6 +4846,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _nativeStatusSeq = 0;
   int _bootstrapNetworkEpoch = 0;
   int get bootstrapNetworkEpoch => _bootstrapNetworkEpoch;
+  int _bootstrapCoreEpoch = 0;
+  int get bootstrapCoreEpoch => _bootstrapCoreEpoch;
+
+  bool containerMaintenanceStillAvailable([int? expectedCoreEpoch]) {
+    if (!mounted) return false;
+    if (state.coreUpdateBlocksContainerMaintenance) {
+      showToast('本机 DSH 正在更新，完成后再校验或修复容器。', tone: ToastTone.info);
+      return false;
+    }
+    if (expectedCoreEpoch != null && expectedCoreEpoch != _bootstrapCoreEpoch) {
+      showToast('核心状态已变化，请重新确认容器操作。', tone: ToastTone.info);
+      return false;
+    }
+    return true;
+  }
   int _dshUpdateCheckSeq = 0;
   static const String _disconnectedSaveError = '主机连接已断开或切换，本次保存未完成，请重连后重试';
 
@@ -6474,6 +6492,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final nextStage = evt.data['stage']?.toString() ?? '';
           final nextCanCancel =
               nextPct > 0 && nextPct < 100 && evt.data['canCancel'] == true;
+          if (nextPct > 0 && nextPct < 100 && nextStage.startsWith('upgrade_') &&
+              !state.runtimeDshUpdating) {
+            _bootstrapCoreEpoch++;
+          }
           if (nextPct != state.runtimeProgressPct ||
               nextMsg != state.runtimeProgressMsg ||
               nextStage != state.runtimeProgressStage ||
@@ -8344,60 +8366,37 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('本机内置 Linux 运行环境仅支持 Android 设备；桌面与 Web 请直接连接本机或远程 DSH', tone: ToastTone.info);
       return;
     }
+    if (!containerMaintenanceStillAvailable()) return;
     if (_bootstrappingLocal) {
       showToast('本机运行环境正在准备中，请稍候…', tone: ToastTone.info);
       return;
     }
     _bootstrappingLocal = true;
-    _userStoppedLocalEngine = false;
-    final isRemote = !state.nativeRuntimeStatus.hasBundledRuntimePayloads;
+    final coreEpoch = _bootstrapCoreEpoch;
+    bool sameOwner() => mounted && coreEpoch == _bootstrapCoreEpoch &&
+        !state.coreUpdateBlocksContainerMaintenance;
     try {
-      state = state.copyWith(
-        runtimeProgressPct: 2,
-        runtimeProgressMsg: isRemote ? '准备下载并部署本机运行环境…' : '准备初始化本机运行环境…',
-        runtimeProgressStage: 'layout',
-        runtimeProgressCanCancel: isRemote,
-      );
+      // Only an admitted native owner emits runtime_progress. An IPC rejected
+      // before admission must not overwrite or clear another operation's row.
       final res = await native.bootstrapRuntime();
-      if (!mounted) return;
+      if (!sameOwner()) return;
       if (res['cancelled'] == true) {
-        state = state.copyWith(
-          runtimeProgressPct: 0,
-          runtimeProgressMsg: '',
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
         await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
-        if (!mounted) return;
+        if (!sameOwner()) return;
         showToast('已暂停下载，下次点击可断点续传', tone: ToastTone.info);
         return;
       }
+      if (res['ok'] == true) _userStoppedLocalEngine = false;
       await refreshNativeStatus(forceFresh: true);
-      if (!mounted) return;
+      if (!sameOwner()) return;
       if (res['ok'] == true) {
-        state = state.copyWith(
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
         _syncAndroidKeepalive(force: true);
         showToast('本机 Linux 容器与零侵入桥已就绪');
       } else {
-        state = state.copyWith(
-          runtimeProgressPct: 0,
-          runtimeProgressMsg: '',
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
         showError('初始化本机运行环境失败', error: res['error'] ?? '容器部署未完成，请检查网络或存储空间后重试');
       }
     } catch (e) {
-      if (mounted) {
-        state = state.copyWith(
-          runtimeProgressPct: 0,
-          runtimeProgressMsg: '',
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
+      if (sameOwner()) {
         showError('初始化本机运行环境失败', error: e);
       }
     } finally {
@@ -18026,6 +18025,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> rebuildLocalContainer(String token) async {
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
+      if (!containerMaintenanceStillAvailable()) return;
+      final coreEpoch = _bootstrapCoreEpoch;
+      bool sameOwner() => mounted && coreEpoch == _bootstrapCoreEpoch &&
+          !state.coreUpdateBlocksContainerMaintenance;
       showToast('正在保留 /root 重建 Ubuntu 容器…', tone: ToastTone.info);
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;
@@ -18038,34 +18041,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
       final res = await native.rebuildContainer(token);
-      if (!mounted) return;
+      if (!sameOwner()) return;
       if (res['cancelled'] == true) {
-        state = state.copyWith(
-          runtimeProgressPct: 0,
-          runtimeProgressMsg: '',
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
         await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
-        if (!mounted) return;
+        if (!sameOwner()) return;
         showToast('已暂停容器重建下载，下次可断点续传', tone: ToastTone.info);
         return;
       }
       await refreshNativeStatus(connectGen: gen, forceFresh: true);
-      if (!mounted) return;
-      if (res['ok'] != true) {
-        state = state.copyWith(
-          runtimeProgressPct: 0,
-          runtimeProgressMsg: '',
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
-      } else {
-        state = state.copyWith(
-          runtimeProgressStage: '',
-          runtimeProgressCanCancel: false,
-        );
-      }
+      if (!sameOwner()) return;
       showToast(
         res['ok'] == true ? '容器已重建并重启引擎，/root 资料零丢失' : '容器重建失败：${res['error']}',
         tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
@@ -29382,15 +29366,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> upgradeLocalDsh() async {
     final local = state.localHost;
     if (local.updatingDsh) return;
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative && _bootstrappingLocal) {
+      showToast('容器维护完成后再更新 DSH。', tone: ToastTone.info);
+      return;
+    }
     if (local.dshVersion == local.dshLatest) {
       showToast('当前 DSH v${local.dshVersion} 已是最新版本', tone: ToastTone.info);
       return;
     }
+    if (native.isAndroidNative) _bootstrapCoreEpoch++;
     state = state.copyWith(
       hosts: [for (final h in state.hosts) h.isLocal ? h.copyWith(updatingDsh: true) : h],
     );
 
-    final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;

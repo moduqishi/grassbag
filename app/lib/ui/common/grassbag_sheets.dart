@@ -10403,11 +10403,14 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   final ctrl = ref.read(appProvider.notifier);
   if (rebuild && !native.isAndroidNative) return;
   if (native.isAndroidNative) {
+    final coreEpoch = ctrl.bootstrapCoreEpoch;
+    if (!ctrl.containerMaintenanceStillAvailable(coreEpoch)) return;
     // The same network must cover both reads AND the time spent deciding.
     final networkEpoch = ctrl.bootstrapNetworkEpoch;
     Future<NativeRuntimeStatus?> currentRequest() async {
       final fresh = await ctrl.readBootstrapStatus(forRebuild: rebuild);
       if (!context.mounted || (rebuild && ModalRoute.of(context)?.isCurrent == false)) return null;
+      if (!ctrl.containerMaintenanceStillAvailable(coreEpoch)) return null;
       final offlineRebuild = rebuild && fresh != null && fresh.runtimeDelivery != 'remote';
       if (!offlineRebuild && networkEpoch != ctrl.bootstrapNetworkEpoch) {
         ctrl.showToast('网络已切换，请重新确认', tone: ToastTone.info);
@@ -10429,7 +10432,10 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
     }
 
     final rt = await currentRequest();
-    if (rt == null || !context.mounted) return;
+    if (rt == null || !context.mounted ||
+        !ctrl.containerMaintenanceStillAvailable(coreEpoch)) {
+      return;
+    }
     // A zero-byte estimate can mean unverified cached files. Native may
     // redownload a corrupt archive, and older engines can omit the estimate.
     final confirmDownload = !rebuild && rt.bootstrapMayDownload && (rt.isMeteredNetwork || requireConfirmForRemote);
@@ -10461,7 +10467,10 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
       // A cache file may have disappeared or the user may have changed the
       // mirror while the dialog was open. Never reuse the pre-dialog receipt.
       final approved = await currentRequest();
-      if (approved == null || !context.mounted) return;
+      if (approved == null || !context.mounted ||
+          !ctrl.containerMaintenanceStillAvailable(coreEpoch)) {
+        return;
+      }
       if (!rt.sameBootstrapRequest(approved)) {
         ctrl.showToast('下载情况已变，请核对后重试', tone: ToastTone.info);
         await ctrl.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
@@ -10472,6 +10481,7 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
         return;
       }
     }
+    if (!context.mounted || !ctrl.containerMaintenanceStillAvailable(coreEpoch)) return;
   }
   onApproved?.call();
   await ctrl.bootstrapLocalRuntime();

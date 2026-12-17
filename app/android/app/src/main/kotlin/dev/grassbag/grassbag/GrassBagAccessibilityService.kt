@@ -1511,12 +1511,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 val clipSet = AtomicBoolean(false)
                 val previousClip = AtomicReference<ClipData?>(null)
                 val clipLatch = CountDownLatch(1)
-                // A main-thread clipboard write must not outlive the daemon's expired request.
-                // Do not introduce this gate or change sequencing for existing virtual operations.
-                val pendingMainClipboard = if (canWriteMain != null && displayId == Display.DEFAULT_DISPLAY)
-                    AtomicBoolean(true) else null
-                val clipDeadlineMs = if (pendingMainClipboard != null) android.os.SystemClock.elapsedRealtime() + 1500L else 0L
-                val privateClipLabel = if (pendingMainClipboard != null)
+                val guardedMainClipboard = canWriteMain != null && displayId == Display.DEFAULT_DISPLAY
+                // Retire queued writes even while the virtual frame is still valid. A write
+                // already admitted into the OS cannot be recalled here.
+                val pendingClipboard = if (guardedMainClipboard || frame != null) AtomicBoolean(true) else null
+                val clipDeadlineMs = if (pendingClipboard != null) android.os.SystemClock.elapsedRealtime() + 1500L else 0L
+                val privateClipLabel = if (guardedMainClipboard)
                     "grassbag_input_" + java.util.UUID.randomUUID().toString() else "grassbag_input"
                 fun restoreOwnedClipboard() {
                     mainHandler.postDelayed({
@@ -1530,14 +1530,21 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 }
                 mainHandler.post {
                     runCatching {
+                        if (frame != null && (pendingClipboard?.get() != true ||
+                                android.os.SystemClock.elapsedRealtime() >= clipDeadlineMs)
+                        ) return@runCatching
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         if (cm != null) {
                             val prev = runCatching { cm.primaryClip }.getOrNull()
                             onFrame {
-                                if (pendingMainClipboard != null &&
+                                if (pendingClipboard != null &&
                                     (android.os.SystemClock.elapsedRealtime() >= clipDeadlineMs ||
-                                        !pendingMainClipboard.compareAndSet(true, false))
+                                        !pendingClipboard.compareAndSet(true, false))
                                 ) return@onFrame false
+                                // The virtual write may expire while acquiring its claim.
+                                if (frame != null && android.os.SystemClock.elapsedRealtime() >= clipDeadlineMs) {
+                                    return@onFrame false
+                                }
                                 previousClip.set(prev)
                                 cm.setPrimaryClip(ClipData.newPlainText(privateClipLabel, text))
                                 clipSet.set(true)
@@ -1547,16 +1554,16 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     }
                     // If a guarded main operation timed out during the system clipboard write,
                     // restore the prior clip even though the daemon may no longer reach paste.
-                    if (pendingMainClipboard != null && clipSet.get()) restoreOwnedClipboard()
+                    if (guardedMainClipboard && clipSet.get()) restoreOwnedClipboard()
                     clipLatch.countDown()
                 }
                 val clipReady = runCatching { clipLatch.await(1500, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-                if (!clipReady) pendingMainClipboard?.set(false)
+                if (!clipReady) pendingClipboard?.set(false)
                 if (clipReady && clipSet.get()) {
                     ok = runCatching { onFrame { focused.performAction(AccessibilityNodeInfo.ACTION_PASTE) } == true }
                         .getOrDefault(false)
                     // Keep existing restore scheduling for other callers / virtual screen.
-                    if (pendingMainClipboard == null) restoreOwnedClipboard()
+                    if (!guardedMainClipboard) restoreOwnedClipboard()
                 }
             }
             if (mainFenceRejected.get()) return staleMainHudAction()

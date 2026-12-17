@@ -1531,6 +1531,9 @@ object VirtualDisplayController {
                     .put("displayId", dispId)
                     .put("via", "privileged_host_input")
             }
+            // A partial key press and a lost reply both look like false.
+            // Do not send another key if the first one may have been delivered.
+            return incompleteVirtualInput(dispId)
         }
 
         // Tier 2: `input -d <id> keyevent <code>`

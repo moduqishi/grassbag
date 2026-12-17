@@ -30,7 +30,7 @@ const PHONE_TOOL_DEFS = [
       display: {
         type: 'string',
         enum: ['auto', 'virtual', 'main'],
-        description: 'Target display: "auto" (uses virtual screen when enabled, else main), "virtual", or "main".',
+        description: 'Target display: "auto" (follows the selected mode), "virtual", or "main" only for an already authorized main-screen task.',
       },
       stopOnError: {
         type: 'boolean',
@@ -59,7 +59,7 @@ const PHONE_TOOL_DEFS = [
       display: {
         type: 'string',
         enum: ['auto', 'virtual', 'main'],
-        description: 'Target display: "auto" (default), "virtual", or "main".',
+        description: 'Target display: "auto" (default), "virtual", or "main" only for an already authorized main-screen task.',
       },
     },
   },
@@ -74,7 +74,7 @@ const PHONE_TOOL_DEFS = [
       display: {
         type: 'string',
         enum: ['auto', 'virtual', 'main'],
-        description: 'Target display: "auto" (default), "virtual", or "main".',
+        description: 'Target display: "auto" (default), "virtual", or "main" only for an already authorized main-screen task.',
       },
     },
   },
@@ -189,8 +189,8 @@ const PHONE_TOOL_DEFS = [
     properties: {
       action: {
         type: 'string',
-        enum: ['status', 'start', 'stop', 'show_monitor', 'hide_monitor', 'bring_to_main'],
-        description: 'Virtual display action: query status, start/stop virtual display, toggle floating monitor, or move current virtual-screen app to the main display.',
+        enum: ['status', 'start', 'stop', 'show_monitor', 'hide_monitor'],
+        description: 'Query status, start/stop the virtual display or toggle preview. Only the user can return to the main screen through the native control window.',
       },
     },
     required: ['action'],
@@ -242,7 +242,7 @@ const PHONE_CONTROL_SYSTEM_GUIDANCE = [
   '- Minimize round trips: use `phone_batch` to chain deterministic steps (e.g. open/tap/type/submit/scroll) in ONE call whenever the next steps are predictable.',
   '- Zero blind waits: `phone_open`, `phone_tap`, `phone_type`, `phone_scroll`, `phone_key`, and `phone_batch` already auto-settle via native UI events and return the fresh compact AX tree/diff. Do NOT insert `phone_wait` or a separate `phone_screen` call after them unless waiting for a slow network load.',
   '- Prefer element `nodeId` (`n0`, `n1`...) and `phone_type(nodeId, text, submit)` over coordinate tapping. Use `phone_screen(full: true)` only when you need a complete refresh after a diff, and request screenshots (`includeScreenshot: true` or `phone_screenshot`) only when visual layout, images, or canvas/WebView content is needed.',
-  '- Virtual Display: when virtual mode is enabled, `display: "auto"` targets it. If Android refuses or the app window cannot be verified there, treat that as a failure; do not automatically retry on the main screen. Use `display: "main"` or `phone_virtual_display` with `bring_to_main` only when the user asks to use the main screen. A temporary frame-not-ready result does not mean the virtual display was closed.',
+  '- Virtual Display: when virtual mode is enabled, `display: "auto"` targets it. If Android refuses or the app window cannot be verified there, treat that as a failure; do not automatically retry on the main screen. Only the user can use “切回主屏” in the native virtual-screen window. If a handoff is needed, wait for the user; do not switch or retry on the main screen yourself. A temporary frame-not-ready result does not mean the virtual display was closed.',
   '- Android system shortcuts (`phone_intent`) cannot target a virtual display. If the tool says `system_intent_requires_main_display`, nothing was launched; stop and tell the user. Never switch to the main screen to retry by yourself.',
   '- Resilience: if a phone tool ever returns a transient reload error, retry the same call once before diagnosing.',
 ].join('\n');

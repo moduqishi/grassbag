@@ -280,6 +280,22 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }.getOrNull()
     }
 
+    // The UI captures only window identities. Resolving roots/packages can block on a
+    // different app, so it is deferred to the worker and must match the captured ID.
+    internal fun handoffWindows(displayId: Int): HandoffWindows? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || displayId <= Display.DEFAULT_DISPLAY) return null
+        return runCatching {
+            val mark = lastWindowStateByDisplay[displayId]
+            val all = windowsOnAllDisplays ?: return@runCatching null
+            if (all.get(Display.DEFAULT_DISPLAY) == null) return@runCatching null
+            fun apps(id: Int) = all.get(id).orEmpty()
+                .filter { it.displayId == id && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }.map { it.id }
+            val snapshot = HandoffWindows(displayId, apps(displayId), apps(Display.DEFAULT_DISPLAY), mark)
+            snapshot.takeIf { lastWindowStateByDisplay[displayId] === mark }
+        }.getOrNull()
+    }
+
     internal fun lastWindowStateChangeAt(displayId: Int, packageName: String): Long =
         lastWindowStateByDisplay[displayId]?.takeIf { it.packageName == packageName }?.at ?: 0L
 

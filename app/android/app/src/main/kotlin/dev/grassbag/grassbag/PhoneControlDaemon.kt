@@ -68,9 +68,10 @@ class PhoneControlDaemon(
     // The ticket is captured on daemon ingress, not sampled inside a main-thread / IME callback.
     private fun mainHudWriteGuard(tool: String, displayId: Int, turnId: String?): (() -> Boolean)? {
         if (displayId != Display.DEFAULT_DISPLAY) return null
-        return MainHudPauseGeneration.shared.guard(mainHudTicket.get(), displayId, tool) {
+        val controlGuard = MainHudPauseGeneration.shared.guard(mainHudTicket.get(), displayId, tool) {
             SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId)
         }
+        return { !VirtualDisplayController.needsUserMainHandoff() && controlGuard() }
     }
 
     private fun staleMainHudWrite(tool: String, displayId: Int, turnId: String?): JSONObject? {
@@ -81,6 +82,9 @@ class PhoneControlDaemon(
         ) return JSONObject().put("ok", false).put("blocked", true)
             .put("reason", "virtual_input_control_changed")
             .put("hint", "操作已暂停或用户已接管。请等用户交还控制后，重新读取虚拟屏。")
+        if (displayId == Display.DEFAULT_DISPLAY && VirtualDisplayController.needsUserMainHandoff()) {
+            return VirtualDisplayController.mainHandoffRequiredError()
+        }
         if (mainHudWriteGuard(tool, displayId, turnId)?.invoke() != false) {
             return null
         }
@@ -130,6 +134,8 @@ class PhoneControlDaemon(
                 started.displayId
             }
             PhoneDisplayRouting.Target.Reject.INACTIVE -> onFailure(VirtualDisplayController.inactiveError())
+            PhoneDisplayRouting.Target.Reject.MAIN_HANDOFF_REQUIRED ->
+                onFailure(VirtualDisplayController.mainHandoffRequiredError())
             PhoneDisplayRouting.Target.Reject.INVALID_TARGET ->
                 onFailure(JSONObject().put("ok", false).put("reason", "invalid_display_target"))
             PhoneDisplayRouting.Target.Reject.BATCH_MISMATCH ->
@@ -147,6 +153,20 @@ class PhoneControlDaemon(
         if (displayId == Display.DEFAULT_DISPLAY) null
         else VirtualDisplayController.inputFrameTicket(displayId)
             ?: onFailure(VirtualDisplayController.inputFrameError(displayId))
+
+    private fun virtualOpenGuard(sessionId: String?, turnId: String?, displayId: Int): () -> Boolean {
+        val ledger = SafetyGate.displayTurns
+        val owner = ledger.virtualTargetOwner(sessionId, turnId, displayId)
+        val controls = mainHudTicket.get()
+        // Delayed transports run on other threads: never read their ThreadLocal ticket.
+        return {
+            owner != null && ledger.virtualTargetOwner(sessionId, turnId, displayId) === owner &&
+                !MainHudPauseGeneration.shared.blocksVirtualAutomation(
+                    controls, "phone_open", SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId),
+                    VirtualDisplayMonitorOverlay.peekInstance()?.isInteractive() == true
+                )
+        }
+    }
 
     private fun openOnMain(launchContext: Context, intent: Intent) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -508,6 +528,12 @@ class PhoneControlDaemon(
                         }
                         val turnId = if (caller == null || caller.isNull("turnId")) null else caller.optString("turnId").ifBlank { null }
                         val sessionId = if (caller == null || caller.isNull("sessionId")) null else caller.optString("sessionId").ifBlank { null }
+
+                        // A tool call cannot stand in for a native user's tap to transfer the app.
+                        if (tool == "phone_virtual_display" && isUserOnlyMainHandoff(args)) {
+                            writeJson(out, 403, VirtualDisplayController.mainHandoffRequiredError())
+                            return
+                        }
 
                         // PackageManager metadata does not target a display or acquire a
                         // control turn. Count and wake locks belong only to actual controls.
@@ -934,6 +960,9 @@ class PhoneControlDaemon(
         }
     }
 
+    private fun isUserOnlyMainHandoff(args: JSONObject): Boolean =
+        args.optCleanString("action", "status").trim().equals("bring_to_main", ignoreCase = true)
+
     private fun performTool(
         tool: String,
         args: JSONObject,
@@ -948,6 +977,7 @@ class PhoneControlDaemon(
         return when (tool) {
             "phone_virtual_display" -> {
                 val act = args.optCleanString("action", "status").trim().lowercase()
+                if (isUserOnlyMainHandoff(args)) return VirtualDisplayController.mainHandoffRequiredError()
                 SafetyGate.beginTurn(turnId, sessionId, virtual = true)
                 when (act) {
                     "status" -> JSONObject().put("ok", true).put("virtualDisplay", VirtualDisplayController.statusJson())
@@ -979,18 +1009,6 @@ class PhoneControlDaemon(
                     "hide_monitor" -> {
                         VirtualDisplayMonitorOverlay.peekInstance()?.dock(toRight = true)
                         JSONObject().put("ok", true).put("docked", true)
-                    }
-                    "bring_to_main" -> {
-                        val selected = SafetyGate.displayTurns.virtualTarget(sessionId, turnId)
-                            ?: VirtualDisplayController.activeDisplayId()
-                        if (selected <= Display.DEFAULT_DISPLAY || selected != VirtualDisplayController.activeDisplayId()) {
-                            return VirtualDisplayController.inactiveError()
-                        }
-                        val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(context, selected)
-                        JSONObject().put("ok", moved).put("movedToMain", moved).apply {
-                            if (!moved) put("reason", "virtual_handoff_unconfirmed")
-                                .put("hint", "未能确认原应用已转至主屏。请手动检查，不要自动重试。")
-                        }
                     }
                     else -> JSONObject().put("ok", false).put("reason", "unsupported_virtual_display_action:$act")
                 }
@@ -1783,7 +1801,8 @@ class PhoneControlDaemon(
                             expectedPackage = resolvedPkg,
                             appLabel = "浏览器",
                             opened = url,
-                            isUrl = true
+                            isUrl = true,
+                            ownsLaunch = virtualOpenGuard(sessionId, turnId, displayId)
                         )
                     } else {
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1839,7 +1858,8 @@ class PhoneControlDaemon(
                         intent = launchIntent,
                         expectedPackage = resolvedPkg,
                         appLabel = resolvedLabel,
-                        opened = resolvedLabel
+                        opened = resolvedLabel,
+                        ownsLaunch = virtualOpenGuard(sessionId, turnId, displayId)
                     )
                 } else {
                     val intent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)

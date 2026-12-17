@@ -6,8 +6,13 @@ internal object PhoneDisplayRouting {
     sealed interface Target {
         data class Existing(val id: Int) : Target
         data object StartVirtual : Target
-        enum class Reject : Target { INVALID_TARGET, BATCH_MISMATCH, INACTIVE, STALE_NODE }
+        enum class Reject : Target { INVALID_TARGET, BATCH_MISMATCH, INACTIVE, STALE_NODE, MAIN_HANDOFF_REQUIRED }
     }
+
+    /** A model-supplied target is not authorization to abandon the selected virtual screen. */
+    fun requiresUserMainHandoff(
+        enabled: Boolean, assignedDisplayId: Int, turnVirtualDisplayId: Int? = null
+    ): Boolean = enabled || assignedDisplayId > MAIN || turnVirtualDisplayId != null
 
     /** Android system shortcuts are global; they are not a virtual-display transport. */
     fun permitsMainOnlySystemIntent(
@@ -16,7 +21,7 @@ internal object PhoneDisplayRouting {
         assignedVirtualDisplayId: Int,
         virtualModeEnabled: Boolean
     ): Boolean {
-        if (virtualModeEnabled || assignedVirtualDisplayId > MAIN) return false
+        if (requiresUserMainHandoff(virtualModeEnabled, assignedVirtualDisplayId)) return false
         return decide(
             requested = requested,
             fixedDisplayId = fixedDisplayId,
@@ -44,6 +49,13 @@ internal object PhoneDisplayRouting {
             else -> return Target.Reject.INVALID_TARGET
         }
         val explicitVirtual = !explicitMain && mode != "auto"
+        if (fixedDisplayId != null &&
+            ((explicitMain && fixedDisplayId != MAIN) || (explicitVirtual && fixedDisplayId == MAIN))
+        ) return Target.Reject.BATCH_MISMATCH
+        if ((explicitMain || fixedDisplayId == MAIN) &&
+            requiresUserMainHandoff(virtualModeEnabled, maxOf(currentVirtualDisplayId, assignedVirtualDisplayId),
+                turnVirtualDisplayId)
+        ) return Target.Reject.MAIN_HANDOFF_REQUIRED
         // A turn can span several independent requests. Once bound to an isolated display,
         // auto must not follow a preference change, removal, or another task's replacement.
         // Explicitly starting/opening a virtual display is the recovery path.
@@ -57,12 +69,7 @@ internal object PhoneDisplayRouting {
             }
         }
         val id = when {
-            fixedDisplayId != null -> {
-                if ((explicitMain && fixedDisplayId != MAIN) || (explicitVirtual && fixedDisplayId == MAIN)) {
-                    return Target.Reject.BATCH_MISMATCH
-                }
-                fixedDisplayId
-            }
+            fixedDisplayId != null -> fixedDisplayId
             explicitMain -> MAIN
             currentVirtualDisplayId > MAIN -> currentVirtualDisplayId
             explicitVirtual || virtualModeEnabled -> when {

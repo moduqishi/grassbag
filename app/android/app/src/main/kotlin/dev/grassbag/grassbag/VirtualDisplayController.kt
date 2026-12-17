@@ -172,9 +172,20 @@ object VirtualDisplayController {
         )
     }
 
+    /** Recheck virtual isolation on the eventual dispatch thread, not only on routing. */
+    internal fun needsUserMainHandoff(): Boolean =
+        PhoneDisplayRouting.requiresUserMainHandoff(SafetyGate.isVirtualDisplayEnabled(), currentDisplayId)
+
+    internal fun mainHandoffRequiredError(): JSONObject =
+        JSONObject().put("ok", false).put("blocked", true)
+            .put("reason", "main_display_requires_user_handoff")
+            .put("hint", "没有操作主屏。若要人工继续，请从虚拟屏窗口选择「切回主屏」。")
+
     /** Serialize selecting virtual mode, creating a display, and dispatching global shortcuts. */
     internal fun setVirtualModePreference(enabled: Boolean) = synchronized(lock) {
-        SafetyGate.setVirtualDisplayEnabled(enabled)
+        if (SafetyGate.isVirtualDisplayEnabled() != enabled) {
+            MainHudPauseGeneration.shared.transition { SafetyGate.setVirtualDisplayEnabled(enabled) }
+        }
         recordDisplayEventOwnerLocked()
     }
 
@@ -787,6 +798,27 @@ object VirtualDisplayController {
         notifyStateChanged()
     }
 
+    private data class LaunchProducer(val lifecycle: DisplayLifecycle, val surface: Surface, val epoch: Long)
+
+    private fun launchProducer(displayId: Int): LaunchProducer? = synchronized(lock) {
+        if (activeDisplayId() != displayId || displayId <= Display.DEFAULT_DISPLAY) return null
+        val lifecycle = displayLifecycle ?: return null
+        val surface = attachedSurface?.takeIf { it.isValid } ?: return null
+        synchronized(lastFrameLock) {
+            observeDisplayStateLocked(virtualDisplay?.display)
+            if (lifecycle.effectivePaused) null
+            // A first app may be needed to produce the first frame. Bind the
+            // original producer generation, not an already-rendered image.
+            else LaunchProducer(lifecycle, surface, frameEpoch.generation)
+        }
+    }
+
+    private fun launchContextChanged(displayId: Int): JSONObject = virtualError(
+        "virtual_launch_context_changed",
+        "虚拟屏画面或操作归属已切换。未重复打开，也没有改到主屏；请重新选择目标。",
+        displayId
+    )
+
     /**
      * Requests a single launch on the preselected display, and confirms a live window there.
      * No mode escalation, main display fallback or recreation on a stale request.
@@ -798,9 +830,15 @@ object VirtualDisplayController {
         expectedPackage: String,
         appLabel: String,
         opened: String,
-        isUrl: Boolean = false
-    ): JSONObject = synchronized(launchLock) {
-        return launchOnSelectedDisplay(context, expectedDisplayId, intent, expectedPackage, appLabel, opened, isUrl)
+        isUrl: Boolean = false,
+        ownsLaunch: () -> Boolean
+    ): JSONObject {
+        val producer = launchProducer(expectedDisplayId) ?: return inputFrameError(expectedDisplayId)
+        return synchronized(launchLock) {
+            launchOnSelectedDisplay(context, expectedDisplayId, intent, expectedPackage, appLabel, opened, isUrl) {
+                ownsLaunch() && launchProducer(expectedDisplayId) == producer
+            }
+        }
     }
 
     private fun launchOnSelectedDisplay(
@@ -810,7 +848,8 @@ object VirtualDisplayController {
         expectedPackage: String,
         appLabel: String,
         opened: String,
-        isUrl: Boolean
+        isUrl: Boolean,
+        canCommit: () -> Boolean
     ): JSONObject {
         val ctx = context.applicationContext
         val displayId = expectedDisplayId
@@ -827,8 +866,11 @@ object VirtualDisplayController {
         val svc = GrassBagAccessibilityService.current() ?: return virtualError(
             "virtual_launch_verification_unavailable", "无障碍服务尚未连接，无法验证应用打开在哪块屏；未发起打开。", displayId
         )
+        fun stillSelected() = GrassBagAccessibilityService.current() === svc && canCommit()
+        if (!stillSelected()) return launchContextChanged(displayId)
         val beforeVirtual = svc.observedTopAppWindow(displayId)
         if (!isUrl && beforeVirtual?.packageName == expectedPackage) {
+            if (!stillSelected()) return launchContextChanged(displayId)
             // An already visible app is a successful warm open without issuing another start.
             return recordConfirmedLaunch(ctx, displayId, expectedPackage, appLabel, opened,
                 isUrl, via = "virtual_observed", alreadyVisible = true)
@@ -843,10 +885,7 @@ object VirtualDisplayController {
         if (authorizedChannel == null) {
             via = "virtual_api"
             synchronized(lock) {
-                if (activeDisplayId() != displayId || GrassBagAccessibilityService.current() !== svc) {
-                    return inactiveError()
-                }
-                if (attachedSurface?.isValid != true) return noFrameError(displayId)
+                if (!stillSelected()) return launchContextChanged(displayId)
                 val activityManager = ctx.getSystemService(ActivityManager::class.java)
                 if (activityManager == null || !runCatching {
                         activityManager.isActivityStartAllowedOnDisplay(svc, displayId, intent)
@@ -854,6 +893,7 @@ object VirtualDisplayController {
                 ) {
                     return virtualError("virtual_launch_not_allowed", "Android 不允许在此虚拟屏打开这个应用。没有改到主屏打开。", displayId)
                 }
+                if (!stillSelected()) return launchContextChanged(displayId)
                 val launchError = runCatching {
                     val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
                     svc.startActivity(intent, options.toBundle())
@@ -866,13 +906,17 @@ object VirtualDisplayController {
             via = "virtual_" + authorizedChannel.label
             val component = intent.resolveActivity(ctx.packageManager)?.takeIf { it.packageName == expectedPackage }
                 ?: return virtualError("virtual_launch_target_unconfirmed", "无法确认虚拟屏要打开的应用；未发起打开。", displayId)
-            if (activeDisplayId() != displayId || GrassBagAccessibilityService.current() !== svc) return inactiveError()
-            if (attachedSurface?.isValid != true) return noFrameError(displayId)
+            fun canSubmitPrivileged() = SafetyGate.isVirtualDisplayEnabled() && stillSelected()
+            if (!canSubmitPrivileged()) return launchContextChanged(displayId)
             val dispatched = AdbPrivilegeController.startOnAuthorizedVirtualDisplay(
-                authorizedChannel, displayId, component, intent.data.takeIf { isUrl }
+                authorizedChannel, displayId, component, intent.data.takeIf { isUrl },
+                beforeDispatch = ::canSubmitPrivileged
             ) ?: return virtualError(
                 "virtual_launch_channel_unavailable", "原已授权的虚拟屏通道已断开；没有换通道或切到主屏。", displayId
             )
+            if (dispatched.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) {
+                return launchContextChanged(displayId)
+            }
             // Android's activity service can print a refusal even when a shell wrapper exits zero.
             val rejected = sequenceOf(dispatched.stdout, dispatched.stderr).flatMap { it.lineSequence() }
                 .map { it.trim() }.any {
@@ -942,22 +986,48 @@ object VirtualDisplayController {
             .put("alreadyVisible", alreadyVisible)
     }
 
-    /** An explicit manual handoff must not resurrect a cached or replaced app on the physical screen. */
-    fun bringCurrentAppToMainDisplay(
-        context: Context, expectedDisplayId: Int = activeDisplayId()
+    internal class UiHandoff(
+        val service: GrassBagAccessibilityService, val frame: FrameTicket,
+        val selection: VirtualAppHandoff, val ownsUi: () -> Boolean
+    ) {
+        fun current() = service === GrassBagAccessibilityService.current() && ownsUi() &&
+            !SafetyGate.isEmergencyStopped() && isDeferredInputCurrent(frame)
+    }
+
+    /** Called at the UI boundary, never after queueing or waiting for the launch lock. */
+    internal fun captureUiHandoff(
+        displayId: Int = activeDisplayId(), ownsUi: () -> Boolean
+    ): UiHandoff? {
+        val at = SystemClock.elapsedRealtime()
+        val svc = GrassBagAccessibilityService.current() ?: return null
+        val frame = inputFrameTicket(displayId) ?: return null
+        val selection = VirtualAppHandoff.select(svc.handoffWindows(displayId), at) ?: return null
+        return UiHandoff(svc, frame, selection, ownsUi).takeIf { it.current() }
+    }
+
+    /** Explicit native UI handoff. Never called by daemon tools. */
+    internal fun handoffCurrentVirtualAppToMainFromUi(
+        context: Context, ticket: UiHandoff
     ): Boolean = synchronized(launchLock) {
         val ctx = context.applicationContext
-        val svc = GrassBagAccessibilityService.current() ?: return false
-        val frame = inputFrameTicket(expectedDisplayId) ?: return false
+        val expectedDisplayId = ticket.frame.displayId
+        val svc = ticket.service
+        fun eligible(): Boolean = ticket.current() &&
+            ticket.selection.allows(svc.handoffWindows(expectedDisplayId), SystemClock.elapsedRealtime()) &&
+            ticket.current()
+        if (!eligible()) return false
         val source = svc.observedTopAppWindow(expectedDisplayId) ?: return false
+        if (source.windowId != ticket.selection.sourceId) return false
         val pkg = source.packageName.takeIf { it != ctx.packageName } ?: return false
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
         val opts = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
-        fun stillSelected() = GrassBagAccessibilityService.current() === svc && isInputFrameCurrent(frame) &&
-            svc.observedTopAppWindow(expectedDisplayId) == source
+        fun stillSelected() = ticket.current() &&
+            svc.observedTopAppWindow(expectedDisplayId) == source && eligible()
+        // Don't hold the display lock while resolving another application's window root.
+        if (!stillSelected()) return false
         val submitted = synchronized(lock) {
-            if (!stillSelected()) return false
+            if (!ticket.current()) return false
             runCatching { svc.startActivity(intent, opts) }
         }
         if (submitted.isFailure) {
@@ -974,9 +1044,11 @@ object VirtualDisplayController {
         // A successful start request alone does not prove Android put the app on display 0.
         val deadline = SystemClock.elapsedRealtime() + 1_800L
         do {
-            if (GrassBagAccessibilityService.current() !== svc || activeDisplayId() != expectedDisplayId) return false
-            if (svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)?.packageName == pkg &&
-                svc.observedTopAppWindow(expectedDisplayId) != source
+            if (!ticket.current()) return false
+            val main = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
+            if (main != null && ticket.selection.confirms(
+                    svc.handoffWindows(expectedDisplayId), main.windowId, main.packageName == pkg
+                ) && ticket.current()
             ) return true
             if (Thread.currentThread().isInterrupted) return false
             SystemClock.sleep(50L)

@@ -92,5 +92,22 @@ fun main() {
     expect(ledger.virtualTarget(null, "t9") == 12)
     ledger.retain(emptySet())
     expect(ledger.virtualTarget(null, "t9") == null)
+    // Launch validation follows the exact owner even when the new turn uses
+    // the same virtual display and other sessions are running in parallel.
+    ledger.begin("owner", "t10", virtual = true)
+    ledger.bindVirtual("owner", "t10", 9)
+    val owner = checkNotNull(ledger.virtualTargetOwner("owner", "t10", 9))
+    expect(ledger.virtualTargetOwner("another", "t10", 9) == null)
+    expect(ledger.virtualTargetOwner("owner", "t10", 0) == null)
+    ledger.bindVirtual("owner", "t10", 10)
+    expect(ledger.virtualTargetOwner("owner", "t10", 9) == null)
+    expect(ledger.virtualTargetOwner("owner", "t10", 10) === owner)
+    ledger.begin("owner", "t11", virtual = true)
+    ledger.bindVirtual("owner", "t11", 9)
+    expect(ledger.virtualTargetOwner("owner", "t10", 9) == null)
+    expect(ledger.virtualTargetOwner("owner", "t11", 9)?.let { it !== owner } == true)
+    ledger.begin(null, null, virtual = true)
+    ledger.bindVirtual(null, null, 9)
+    expect(ledger.virtualTargetOwner(null, null, 9) != null)
     println("$count virtual monitor ownership checks passed")
 }

@@ -2301,7 +2301,8 @@ object AdbPrivilegeController {
         channel: VirtualLaunchChannel,
         displayId: Int,
         component: android.content.ComponentName,
-        link: android.net.Uri?
+        link: android.net.Uri?,
+        beforeDispatch: () -> Boolean
     ): ShellExecResult? {
         if (!SafetyGate.isVirtualDisplayEnabled() || displayId <= android.view.Display.DEFAULT_DISPLAY ||
             VirtualDisplayController.activeDisplayId() != displayId ||
@@ -2323,11 +2324,15 @@ object AdbPrivilegeController {
             VirtualLaunchChannel.ShizukuBinder -> {
                 if (!isShizukuAuthorized(forceLiveCheck = true)) return null
                 // One system-service request, not the generic shell helper's transport retry ladder.
-                execSystemServiceShellCommandViaShizuku("activity", args.toTypedArray(), timeoutMs = 5_000L)
+                execSystemServiceShellCommandViaShizuku(
+                    "activity", args.toTypedArray(), timeoutMs = 5_000L, beforeDispatch = beforeDispatch
+                )
             }
             VirtualLaunchChannel.ShizukuRish -> {
                 if (!isShizukuAuthorized(forceLiveCheck = true)) return null
-                execViaShizukuRishSync(shellCommand(), timeoutMs = 5_000L, skipAuthRecheck = true)
+                execViaShizukuRishSync(
+                    shellCommand(), timeoutMs = 5_000L, skipAuthRecheck = true, beforeDispatch = beforeDispatch
+                )
             }
             is VirtualLaunchChannel.Wireless -> {
                 if (connectedAdbSerial != channel.serial) return null
@@ -2336,7 +2341,9 @@ object AdbPrivilegeController {
                 // ADB shell takes one command string; preserve each already typed argument as a literal.
                 val result = rt.execContainerAdbCommandSync(
                     adbArgs = listOf("-s", channel.serial, "shell", shellCommand()),
-                    timeoutMs = 5_000L
+                    timeoutMs = 5_000L, beforeDispatch = {
+                        connectedAdbSerial == channel.serial && beforeDispatch()
+                    }
                 )
                 ShellExecResult(result.ok, result.exitCode, result.stdout, result.stderr, channel.label, result.error)
             }

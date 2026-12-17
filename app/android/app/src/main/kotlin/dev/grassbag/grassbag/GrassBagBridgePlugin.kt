@@ -1084,8 +1084,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             "virtualDisplay.bringToMain" -> {
+                val ticket = VirtualDisplayController.captureUiHandoff { !detached }
+                    ?: return replySafe(result) { it.success(false) }
                 runBg(result) {
-                    val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(activity.applicationContext)
+                    val moved = VirtualDisplayController.handoffCurrentVirtualAppToMainFromUi(activity.applicationContext, ticket)
                     replySafe(result) { it.success(moved) }
                 }
             }

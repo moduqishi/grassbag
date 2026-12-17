@@ -14,9 +14,9 @@ fun main() {
         checked++
     }
     expect(Target.Existing(0), "auto")
-    expect(Target.Existing(0), "main", current = 7, enabled = true)
-    expect(Target.Existing(0), "primary", current = 7, enabled = true)
-    expect(Target.Existing(0), "0", current = 7, enabled = true)
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "main", current = 7, enabled = true)
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "primary", current = 7, enabled = true)
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "0", current = 7, enabled = true)
     expect(Target.Existing(7), " AUTO ", current = 7)
     expect(Target.Existing(7), "virtual", current = 7)
     expect(Target.StartVirtual, "virtual", mayStart = true)
@@ -27,7 +27,7 @@ fun main() {
     expect(Target.Reject.INVALID_TARGET, "invalid", mayStart = true)
     expect(Target.Reject.BATCH_MISMATCH, "main", current = 7, fixed = 7)
     expect(Target.Reject.BATCH_MISMATCH, "virtual", current = 7, fixed = 0)
-    expect(Target.Existing(0), "auto", current = 7, fixed = 0)
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "auto", current = 7, fixed = 0)
     expect(Target.Existing(7), "auto", current = 7, fixed = 7)
     expect(Target.Reject.INACTIVE, "auto", current = 8, fixed = 7, mayStart = true)
     expect(Target.Reject.INACTIVE, "virtual", fixed = 7, mayStart = true)
@@ -44,7 +44,7 @@ fun main() {
             expect(Target.Reject.INACTIVE, "auto", enabled = enabled, mayStart = mayStart, turn = -1)
             expect(Target.Reject.INACTIVE, "auto", enabled = enabled, mayStart = mayStart, assigned = 7)
             expect(Target.Reject.INACTIVE, "auto", current = 8, enabled = enabled, mayStart = mayStart, turn = 7)
-            expect(Target.Existing(0), "main", current = 8, enabled = enabled, mayStart = mayStart, turn = 7)
+            expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "main", current = 8, enabled = enabled, mayStart = mayStart, turn = 7)
         }
     }
     expect(Target.Reject.INACTIVE, "virtual", current = 8, turn = 7)
@@ -52,6 +52,21 @@ fun main() {
     expect(Target.StartVirtual, "virtual", turn = 7, mayStart = true)
     expect(Target.Existing(8), "virtual", current = 8, turn = 7, mayStart = true)
     expect(Target.Reject.STALE_NODE, "virtual", current = 8, node = 7, turn = 7, mayStart = true)
+
+    // All client-spelled main targets require native intent while isolation is active.
+    for (main in listOf("main", " PRIMARY ", "0")) {
+        expect(Target.Existing(0), main)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, enabled = true, mayStart = true)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, assigned = 7)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, turn = -1)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, turn = 7)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, current = 8, turn = 7)
+        expect(Target.Reject.MAIN_HANDOFF_REQUIRED, main, fixed = 0, enabled = true)
+    }
+    // A main batch already in progress cannot override isolation that became active meanwhile.
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "auto", fixed = 0, enabled = true)
+    expect(Target.Reject.MAIN_HANDOFF_REQUIRED, "auto", fixed = 0, turn = -1)
+    expect(Target.Existing(0), "auto", fixed = 0)
 
     fun systemIntent(
         allowed: Boolean,

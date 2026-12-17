@@ -83,14 +83,15 @@ internal class VirtualDisplayFrameRelay private constructor(
         val next = generation ?: NO_EPOCH
         if (wantedEpoch.getAndSet(next) == next) return
         selected.get()?.confirmedEpoch?.set(NO_EPOCH)
-        val apply = Runnable {
-            if (closed.get() || wantedEpoch.get() != next || enabledEpoch == next) return@Runnable
-            // The retained texture is never evidence across pause / resume.
-            // There must be a callback for a new producer timestamp.
-            frame = null
-            enabledEpoch = next
-        }
-        if (Looper.myLooper() == handler.looper) apply.run() else handler.post(apply)
+        if (Looper.myLooper() == handler.looper) applyProducerEpoch(next)
+        else handler.post { applyProducerEpoch(next) }
+    }
+
+    private fun applyProducerEpoch(next: Long) {
+        if (closed.get() || wantedEpoch.get() != next || enabledEpoch == next) return
+        // The retained texture is never evidence across pause / resume.
+        frame = null
+        enabledEpoch = next
     }
 
     fun attach(preview: Preview) {
@@ -290,16 +291,25 @@ internal class VirtualDisplayFrameRelay private constructor(
                 // at image arrival. This lets a real resumed frame be the
                 // first proof even if a DisplayManager callback is still queued.
                 surfaceTexture.getTransformMatrix(matrix)
-                val epoch = onSourceFrame(this, timestamp) ?: return@runCatching
-                if (epoch == NO_EPOCH || enabledEpoch != epoch || wantedEpoch.get() != epoch) return@runCatching
-                frame = ProducerFrame(epoch, timestamp)
-                runCatching { drawPreview() }.onFailure { releaseOutput() }
+                acceptSourceFrame(timestamp)
             }.onFailure {
                 healthy.set(false)
                 selected.get()?.confirmedEpoch?.set(NO_EPOCH)
                 releaseOutput()
             }
         }, handler)
+    }
+
+    private fun acceptSourceFrame(timestamp: Long) {
+        val epoch = onSourceFrame(this, timestamp) ?: return
+        if (epoch == NO_EPOCH || wantedEpoch.get() != epoch) return
+        // This callback can be queued ahead of the worker's apply runnable.
+        // Apply the already-published generation inline on GL before accepting
+        // its first proven buffer. The later runnable must not clear it again.
+        applyProducerEpoch(epoch)
+        if (closed.get() || enabledEpoch != epoch || wantedEpoch.get() != epoch) return
+        frame = ProducerFrame(epoch, timestamp)
+        runCatching { drawPreview() }.onFailure { releaseOutput() }
     }
 
     private fun draw(w: Int, h: Int) {

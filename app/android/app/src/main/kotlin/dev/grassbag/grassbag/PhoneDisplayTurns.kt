@@ -39,6 +39,11 @@ internal class PhoneDisplayTurns {
     @Synchronized fun virtualTarget(session: String?, id: String?): Int? =
         active[key(session, id)]?.takeIf { matches(it, session, id) }?.virtualTarget
 
+    @Synchronized fun virtualTargetOwner(session: String?, id: String?, displayId: Int): Turn? =
+        active[key(session, id)]?.takeIf {
+            displayId > 0 && it.usedVirtual && it.virtualTarget == displayId && matches(it, session, id)
+        }
+
     @Synchronized fun virtualOnly(session: String?, id: String?): Boolean {
         if (session == null && id == null) return active.isNotEmpty() && active.values.all { it.virtualOnly }
         return active.values.any { matches(it, session, id) && it.virtualOnly }

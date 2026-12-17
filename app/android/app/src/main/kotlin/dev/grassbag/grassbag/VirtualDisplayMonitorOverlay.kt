@@ -120,7 +120,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private val interactiveMode = AtomicBoolean(false)
     @Volatile private var boundDisplayId = Display.INVALID_DISPLAY
     // null while mounted means this is the user's explicit preview, not a task window.
-    private var taskOwner: PhoneDisplayTurns.Turn? = null
+    @Volatile private var taskOwner: PhoneDisplayTurns.Turn? = null
     private val stepCount = AtomicInteger(0)
 
     private var virtualW: Int = 720
@@ -810,11 +810,23 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             dock(toRight = curX + cardW / 2 >= bounds.width / 2)
         }
         option("切回主屏", "明确在主屏继续当前应用") {
+            val owner = taskOwner
+            fun ownsPreview() = container === root && boundDisplayId == previewDisplayId &&
+                taskOwner === owner && (owner == null || SafetyGate.displayTurns.owns(owner))
+            if (!root.isAttachedToWindow || !ownsPreview()) return@option
             toggleOptions(false)
+            val ticket = if (frameNotice.phase == MonitorFramePhase.VERIFIED)
+                VirtualDisplayController.captureUiHandoff(previewDisplayId, ::ownsPreview) else null
+            if (ticket == null) {
+                updateStatus(actionLabel = "请确认虚拟屏画面后重试")
+                return@option
+            }
             touchIoExecutor.execute {
-                val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(appContext, previewDisplayId)
-                if (boundDisplayId == previewDisplayId) {
-                    updateStatus(actionLabel = if (moved) "已切到主屏继续操作" else "未确认切回主屏，请手动检查")
+                val moved = VirtualDisplayController.handoffCurrentVirtualAppToMainFromUi(appContext, ticket)
+                mainHandler.post {
+                    if (ownsPreview()) {
+                        updateStatus(actionLabel = if (moved) "已切到主屏继续操作" else "未确认切回主屏，请手动检查")
+                    }
                 }
             }
         }

@@ -223,6 +223,105 @@ function deleteMatchedDigestsFromText(text, remaining) {
   }
 }
 
+// Cleanup must never rely on the display-path cache. A directory with the
+// same name can belong to someone else by the time a delayed close runs.
+function directoryIdentity(path) {
+  const info = lstatSync(path, { bigint: true });
+  if (!info.isDirectory() || realpathSync(path) !== path) throw new Error('unverified directory');
+  return [info.dev, info.ino, info.birthtimeNs].join(':');
+}
+
+function scratchIdentity(workDir) {
+  return directoryIdentity(dirname(workDir)) + '/' + directoryIdentity(workDir);
+}
+
+function safeStoragePath(home, ...parts) {
+  try {
+    let path = home;
+    for (const part of ['', ...parts]) {
+      path = join(path, part);
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (!entry) return true;
+      if (!entry.isDirectory()) return false; // includes all symbolic links
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function verifiedAttachmentBuckets(home, digests) {
+  const parent = join(home, 'attachments', 'v1');
+  const prefixes = new Set([...digests].map(hex => hex.slice(0,2)));
+  for (const prefix of prefixes) {
+    for (const bucket of ['objects', 'file-objects', 'blobs', 'files']) {
+      if (!safeStoragePath(parent, bucket, prefix)) return false;
+    }
+  }
+  return true;
+}
+
+function safeStorageRoots(home) {
+  return safeStoragePath(home, 'sessions') &&
+    safeStoragePath(home, 'sessions', '.segments') &&
+    safeStoragePath(home, 'storages', 'session_projcache', 'sessions') &&
+    safeStoragePath(home, 'storages', 'message_feedback') &&
+    safeStoragePath(home, 'attachments', 'v1');
+}
+
+// Detect accidental edits/truncation, not a grant. The allowed roots come
+// exclusively from the running bridge; a marker cannot select a deletion root.
+function markerChecksum(meta) {
+  const { checksum, ...contents } = meta;
+  return createHash('sha256').update(JSON.stringify(contents)).digest('hex');
+}
+
+function readOwnerMarker(path, home, roots, live = null) {
+  try {
+    if (!safeStorageRoots(home) || !lstatSync(path).isFile()) return null;
+    directoryIdentity(dirname(path));
+    const meta = JSON.parse(readFileSync(path, 'utf8'));
+    if (!meta || ![1, 2].includes(meta.v) || !Number.isInteger(meta.pid) || meta.pid <= 0 ||
+        typeof meta.bootId !== 'string' || !meta.bootId || !Number.isFinite(meta.createdAtMs) ||
+        typeof meta.token !== 'string' || !/^ephem-[A-Za-z0-9_-]+$/.test(meta.token) ||
+        basename(path) !== meta.token + '.json' || meta.dshHome !== home ||
+        !roots.some(root => join(root, meta.token) === meta.workDir) ||
+        (meta.sessionId !== null && !isSafeSessionIdSegment(meta.sessionId)) ||
+        ![meta.childSessionIds ?? [], meta.createdDigests ?? [], meta.borrowedDigests ?? []].every(Array.isArray) ||
+        !(meta.childSessionIds ?? []).every(isSafeSessionIdSegment) ||
+        ![...(meta.createdDigests ?? []), ...(meta.borrowedDigests ?? [])].every(hex =>
+          typeof hex === 'string' && HEX_64_RE.test(hex))) return null;
+    if (!verifiedAttachmentBuckets(home, meta.createdDigests ?? [])) return null;
+    const identity = scratchIdentity(meta.workDir);
+    if (meta.v === 2) {
+      if (meta.identity !== identity || markerChecksum(meta) !== meta.checksum) return null;
+    } else {
+      // Legacy markers did not record inode identity. Require a matching
+      // transcript for the exact SID in a scratch-specific slug as well.
+      if (live || !meta.sessionId) return null;
+      const sessions = join(home, 'sessions');
+      const matching = readdirSync(sessions, {withFileTypes:true}).some(entry =>
+        entry.isDirectory() && (entry.name.endsWith('-' + meta.token) ||
+          entry.name.endsWith('-' + meta.token + '--')) &&
+        lstatSync(join(sessions, entry.name, meta.sessionId), {throwIfNoEntry:false})?.isDirectory());
+      if (!matching) return null;
+    }
+    if (live && (live.identity !== identity || live.workDir !== meta.workDir ||
+        live.token !== meta.token || live.sessionId !== meta.sessionId ||
+        live.createdAtMs !== meta.createdAtMs || meta.pid !== process.pid ||
+        live.bootId !== meta.bootId)) return null;
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+function verifiedOwner(record, home, roots, dirs) {
+  if (!record?.token || !record.identity) return false;
+  const paths = dirs.map(dir => join(dir, record.token + '.json')).filter(existsSync);
+  return paths.length === 1 && Boolean(readOwnerMarker(paths[0], home, roots, record));
+}
+
 function isContainedScratchDirInRoots(dirPath, roots) {
   if (typeof dirPath !== 'string' || !dirPath.trim() || !Array.isArray(roots) || roots.length === 0) {
     return false;
@@ -376,7 +475,6 @@ function shredEntryStaticSync({
     dshHome,
     targetSids: targetSidSet,
     discoveredWorkDir: workDir,
-    discoveredToken: token,
   });
   for (const hex of sqlitePurged.harvestedDigests) {
     allCandidateDigests.add(hex);
@@ -387,7 +485,7 @@ function shredEntryStaticSync({
     dshHome,
     targetSids: targetSidSet,
     scrubWorkspaceJson: true,
-    isScratchPathFn: (p) => isEphemeralScratchPath(p),
+    isScratchPathFn: (p) => Boolean(workDir && (p === workDir || p.startsWith(workDir + sep))),
   });
   const targetDirNames = expandTargetSessionDirNames(targetSidSet);
   for (const sid of targetSidSet) {
@@ -419,11 +517,6 @@ function shredEntryStaticSync({
         }
         if (!ent.isDirectory()) continue;
         const slugDir = full;
-        if (token && ent.name.includes(token)) {
-          harvestDigestsFromPathSync(slugDir, allCandidateDigests);
-          try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-          continue;
-        }
         if (targetDirNames.has(ent.name)) {
           harvestDigestsFromPathSync(slugDir, allCandidateDigests);
           try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
@@ -476,6 +569,7 @@ function shredEntryStaticSync({
 
 function shredStashedSession(item, survivors) {
   if (item.timer) clearTimeout(item.timer);
+  if (!verifiedOwner(item, item.dshHome, item.scratchRoots, item.registryDirs)) return;
   shredEntryStaticSync({
     dshHome: item.dshHome,
     sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
@@ -499,14 +593,14 @@ function shredHotReloadStashOnProcessExit() {
   map.clear();
 }
 
-function isOtherPidAlive(pid) {
+function writerMayBeAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (pid === process.pid) return false;
+  if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === 'EPERM';
+    return err?.code !== 'ESRCH';
   }
 }
 
@@ -563,7 +657,6 @@ export class EphemeralSessionManager {
     this.logger = logger ?? null;
 
     this.records = new Map(); // sessionId -> EphemeralRecord
-    this.pendingAllocations = new Map(); // token -> createdAtMs
     this.purgedSessionIds = new Set(); // bounded Set<string> for current Node lifetime
     this.deletedPersistentSessionIds = new Set(); // bounded Set<string> of permanently deleted normal sessions
     this.pendingDeferredUnarchiveIds = new Set(); // sessionIds still live in ctx.sessions at delete time
@@ -835,18 +928,12 @@ export class EphemeralSessionManager {
         shredStashedSession(item, stashed.filter((other) => other !== item && other.expiresAt > Date.now()));
         continue;
       }
-      if (!existsSync(item.workDir)) {
-        if (!this._isContainedScratchDir(item.workDir)) continue;
-        try {
-          mkdirSync(item.workDir, { recursive: true, mode: 0o700 });
-        } catch {
-          continue;
-        }
-      }
+      if (!verifiedOwner(item, this.dshHome, item.scratchRoots, item.registryDirs)) continue;
       const rec = {
         sessionId: String(item.sessionId),
         workDir: item.workDir,
         token: item.token || basename(item.workDir),
+        identity: item.identity,
         createdAtMs: item.createdAtMs || Date.now(),
         // The reload handoff is in-process only. Never include grants,
         // receipts or payloads in a crash marker or the profile database.
@@ -1005,26 +1092,43 @@ export class EphemeralSessionManager {
     return join(regDir, `${token}.json`);
   }
 
-  _writeRegistryMarkerSync(meta) {
-    if (!meta?.token) return false;
-    const payload = JSON.stringify({
-      v: 1,
-      pid: process.pid,
-      bootId: this.bootId,
+  _ownsCleanup(record) {
+    return verifiedOwner(record, this.dshHome, this._candidateScratchRoots(), this._candidateRegistryDirs());
+  }
+
+  _markerPayload(meta) {
+    if (!meta?.token || !this._candidateScratchRoots().some(root =>
+      join(root, meta.token) === meta.workDir)) return null;
+    try {
+      const identity = scratchIdentity(meta.workDir);
+      if (meta.identity && meta.identity !== identity) return null;
+      meta.identity = identity;
+      meta.bootId = this.bootId;
+    } catch {
+      return null;
+    }
+    const marker = {
+      v: 2, identity: meta.identity,
+      pid: process.pid, bootId: this.bootId,
       sessionId: meta.sessionId ?? null,
       childSessionIds: Array.from(meta.childSessionIds ?? []),
-      workDir: meta.workDir,
-      token: meta.token,
-      dshHome: this.dshHome,
+      workDir: meta.workDir, token: meta.token, dshHome: this.dshHome,
       createdAtMs: meta.createdAtMs,
       createdDigests: Array.from(meta.createdDigests ?? []),
       borrowedDigests: Array.from(meta.borrowedDigests ?? []),
-    });
+    };
+    return JSON.stringify({...marker,checksum:markerChecksum(marker)});
+  }
+
+  _writeRegistryMarkerSync(meta) {
+    const payload = this._markerPayload(meta);
+    if (!payload) return false;
     let lastErr = null;
     for (const regDir of this._candidateRegistryDirs()) {
       let tmp = '';
       try {
         mkdirSync(regDir, { recursive: true, mode: 0o700 });
+        directoryIdentity(regDir);
         const target = this._registryFilePath(meta.token, regDir);
         tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
         writeFileSync(tmp, payload, { mode: 0o600 });
@@ -1047,23 +1151,13 @@ export class EphemeralSessionManager {
     if (!meta?.token || this._disposed) return;
     const snapshotCreated = meta.createdDigests.size;
     const snapshotBorrowed = meta.borrowedDigests.size;
-    const payload = JSON.stringify({
-      v: 1,
-      pid: process.pid,
-      bootId: this.bootId,
-      sessionId: meta.sessionId ?? null,
-      childSessionIds: Array.from(meta.childSessionIds ?? []),
-      workDir: meta.workDir,
-      token: meta.token,
-      dshHome: this.dshHome,
-      createdAtMs: meta.createdAtMs,
-      createdDigests: Array.from(meta.createdDigests ?? []),
-      borrowedDigests: Array.from(meta.borrowedDigests ?? []),
-    });
+    const payload = this._markerPayload(meta);
+    if (!payload) return;
     for (const regDir of this._candidateRegistryDirs()) {
       let tmp = '';
       try {
         await mkdir(regDir, { recursive: true, mode: 0o700 });
+        directoryIdentity(regDir);
         const target = this._registryFilePath(meta.token, regDir);
         tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
         await writeFile(tmp, payload, { mode: 0o600 });
@@ -1095,6 +1189,7 @@ export class EphemeralSessionManager {
     if (!token) return;
     for (const regDir of this._candidateRegistryDirs()) {
       try {
+        directoryIdentity(regDir);
         unlinkSync(this._registryFilePath(token, regDir));
       } catch (err) {
         ignoreCleanupError(err);
@@ -1113,7 +1208,10 @@ export class EphemeralSessionManager {
    */
   sweepOrphanedOnBoot() {
     let sweptCount = 0;
+    const markers = new Set();
+    this.cleanupPending = false;
     const liveTokens = new Set();
+    const liveIds = new Set();
     for (const rec of this.records.values()) {
       if (rec.token) liveTokens.add(String(rec.token));
     }
@@ -1125,6 +1223,8 @@ export class EphemeralSessionManager {
         ? liveRegistry.list()
         : (typeof liveRegistry?.values === 'function' ? [...liveRegistry.values()] : []);
       for (const s of liveSessions ?? []) {
+        const id = s?.sessionId ?? s?.id ?? s?.header?.id ?? s?.session?.id;
+        if (id) liveIds.add(String(id));
         const cwd = String(s?.header?.cwd ?? s?.cwd ?? s?.session?.header?.cwd ?? '');
         if (!cwd || !this._isContainedScratchDir(cwd)) continue;
         const tok = basename(safeRealpathLocal(cwd) || resolve(cwd));
@@ -1132,57 +1232,40 @@ export class EphemeralSessionManager {
       }
     } catch (err) {
       ignoreCleanupError(err);
+      this.cleanupPending = true;
+      return 0;
     }
 
     for (const regDir of this._candidateRegistryDirs()) {
       let markerNames = [];
       try {
         if (existsSync(regDir)) {
+          directoryIdentity(regDir);
           markerNames = readdirSync(regDir).filter((n) => n.endsWith('.json'));
         }
       } catch {
+        this.cleanupPending = true;
         markerNames = [];
       }
 
       for (const name of markerNames) {
+        markers.add(name.slice(0,-5));
         const full = join(regDir, name);
-        let meta = null;
-        try {
-          meta = JSON.parse(readFileSync(full, 'utf8'));
-        } catch {
-          try { unlinkSync(full); } catch (err) { ignoreCleanupError(err); }
+        const copied = this._candidateRegistryDirs().some(dir => dir !== regDir && existsSync(join(dir, name)));
+        const meta = copied ? null : readOwnerMarker(full, this.dshHome, this._candidateScratchRoots());
+        if (!meta) {
+          // A foreign, corrupt or legacy-unverified marker is not permission
+          // to remove anything. Retain it for repair without logging contents.
+          if (/^ephem-[A-Za-z0-9_-]+\.json$/.test(name)) this.cleanupPending = true;
           continue;
         }
-        if (!meta || typeof meta !== 'object') {
-          try { unlinkSync(full); } catch (err) { ignoreCleanupError(err); }
-          continue;
-        }
-        // A shared temporary root can also hold another DSH profile's markers.
-        // Never derive a deletion root from a marker or sweep a foreign profile.
-        const validOwner = typeof meta.token === 'string' && /^ephem-[A-Za-z0-9_-]+$/.test(meta.token) &&
-          name === meta.token + '.json' && typeof meta.workDir === 'string' &&
-          basename(meta.workDir) === meta.token && this._isContainedScratchDir(meta.workDir) &&
-          typeof meta.dshHome === 'string' && resolve(meta.dshHome) === this.dshHome;
-        if (!validOwner) {
-          liveTokens.add(name.slice(0, -5));
-          continue;
-        }
-        const sameLiveBoot = meta.pid === process.pid && meta.bootId === this.bootId;
-        const pendingCreatedAt = meta.token ? this.pendingAllocations.get(String(meta.token)) : undefined;
-        const pendingWindowMs = Math.max(120_000, (this.orphanTtlMs || DEFAULT_ORPHAN_TTL_MS) * 2);
-        const isPendingInThisBoot = sameLiveBoot &&
-          pendingCreatedAt !== undefined &&
-          Date.now() - pendingCreatedAt < pendingWindowMs;
-        const isLiveInThisBoot = sameLiveBoot && (
-          (meta.sessionId && this.records.has(String(meta.sessionId))) ||
-          isPendingInThisBoot ||
-          (meta.token && liveTokens.has(String(meta.token)))
-        );
-        if (isLiveInThisBoot || isOtherPidAlive(meta.pid) || (meta.token && liveTokens.has(String(meta.token)))) {
+        const conflicting = [meta.sessionId, ...(meta.childSessionIds ?? [])]
+          .some(id => id && (liveIds.has(id) || this._findRecordForSessionOrCwd(id)));
+        if (conflicting || writerMayBeAlive(meta.pid) || liveTokens.has(meta.token)) {
+          if (conflicting && !liveTokens.has(meta.token)) this.cleanupPending = true;
           if (meta.token) liveTokens.add(String(meta.token));
           continue;
         }
-        if (meta.token) this.pendingAllocations.delete(String(meta.token));
         this._shredEntrySync({
           dshHome: this.dshHome,
           sessionIds: [
@@ -1195,42 +1278,24 @@ export class EphemeralSessionManager {
           createdDigests: Array.isArray(meta.createdDigests) ? meta.createdDigests : [],
           borrowedDigests: Array.isArray(meta.borrowedDigests) ? meta.borrowedDigests : [],
         });
-        this._removeRegistryMarkerSync(meta.token || name.replace(/\.json$/, ''));
+        try { unlinkSync(full); } catch { this.cleanupPending = true; continue; }
         sweptCount += 1;
       }
     }
 
-    for (const [pendingTok, pendingTs] of this.pendingAllocations.entries()) {
-      if (Date.now() - pendingTs < Math.max(120_000, (this.orphanTtlMs || DEFAULT_ORPHAN_TTL_MS) * 2)) {
-        liveTokens.add(pendingTok);
-      } else {
-        this.pendingAllocations.delete(pendingTok);
-      }
-    }
-
-    // Also sweep any unmarked `ephem-*` directories in primary or fallback scratch roots without a live owner.
+    // Never infer ownership from an unregistered UUID-shaped filename.
+    // Allocation must publish a durable marker before returning a workspace.
+    // Missing records are a warning only, never a reason to delete by name.
     for (const root of this._candidateScratchRoots()) {
       try {
-        if (existsSync(root)) {
-          for (const ent of readdirSync(root, { withFileTypes: true })) {
-            if (!ent.isDirectory() || !/^ephem-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(ent.name)) continue;
-            if (liveTokens.has(ent.name)) continue;
-            this._shredEntrySync({
-              dshHome: this.dshHome,
-              sessionIds: [],
-              workDir: join(root, ent.name),
-              token: ent.name,
-              createdAtMs: 0,
-              createdDigests: [],
-            });
-            sweptCount += 1;
-          }
+        if (!existsSync(root)) continue;
+        directoryIdentity(root);
+        for (const dir of readdirSync(root, {withFileTypes:true})) {
+          if (dir.isDirectory() && /^ephem-[0-9a-f-]{36}$/i.test(dir.name) &&
+              !markers.has(dir.name) && !liveTokens.has(dir.name)) this.cleanupPending = true;
         }
-      } catch (err) {
-        ignoreCleanupError(err);
-      }
+      } catch { this.cleanupPending = true; }
     }
-
     this._reconcileDeferredUnarchivesAsync();
     return sweptCount;
   }
@@ -1247,12 +1312,13 @@ export class EphemeralSessionManager {
       if (!candidateRoot) continue;
       try {
         mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
-        const realRoot = safeRealpathLocal(candidateRoot) || candidateRoot;
+        const realRoot = realpathSync(candidateRoot);
+        if (realRoot !== candidateRoot || !lstatSync(candidateRoot).isDirectory()) continue;
         if (candidateRoot === this.fallbackEphemeralRootDir) {
           this.realFallbackRootDir = realRoot;
         }
         const candidateDir = join(realRoot, token);
-        mkdirSync(candidateDir, { recursive: true, mode: 0o700 });
+        mkdirSync(candidateDir, { mode: 0o700 });
         rawDir = candidateDir;
         break;
       } catch (err) {
@@ -1262,38 +1328,32 @@ export class EphemeralSessionManager {
     if (!rawDir) {
       throw lastErr || new Error('failed to allocate ephemeral scratch directory');
     }
-    const workDir = safeRealpathLocal(rawDir) || rawDir;
+    const workDir = realpathSync(rawDir);
     const createdAtMs = Date.now();
-    const registered = this._writeRegistryMarkerSync({
+    const allocation = {
       token,
       sessionId: null,
       childSessionIds: [],
       workDir,
       createdAtMs,
       createdDigests: [],
-    });
-    if (!registered) {
-      this.abortPendingAllocation({ workDir, token });
+    };
+    if (!this._writeRegistryMarkerSync(allocation)) {
+      this.abortPendingAllocation({ workDir, token, identity: allocation.identity });
       throw new Error('temporary cleanup registry unavailable');
     }
-    this.pendingAllocations.set(token, createdAtMs);
-    return { workDir, token, createdAtMs };
+    return { workDir, token, createdAtMs, identity: allocation.identity };
   }
 
   abortPendingAllocation(alloc) {
     if (!alloc) return;
-    if (alloc.token) {
-      this.pendingAllocations.delete(String(alloc.token));
-    }
-    if (alloc.workDir && this._isContainedScratchDir(alloc.workDir)) {
-      try {
-        rmSync(alloc.workDir, { recursive: true, force: true });
-      } catch (err) {
-        ignoreCleanupError(err);
-      }
-    }
-    if (alloc.token) {
+    try {
+      if (!alloc.identity || alloc.identity !== scratchIdentity(alloc.workDir) ||
+          !this._candidateScratchRoots().some(root => join(root, alloc.token) === alloc.workDir)) return;
+      rmSync(alloc.workDir, { recursive: true, force: true });
       this._removeRegistryMarkerSync(alloc.token);
+    } catch (err) {
+      ignoreCleanupError(err);
     }
   }
 
@@ -1302,11 +1362,13 @@ export class EphemeralSessionManager {
     if (deps) this._runtimeDeps = deps;
     const sid = String(sessionId);
     const existing = this.records.get(sid);
+    if (existing && existing.workDir !== alloc.workDir) return null;
     if (existing?.orphanTimer) clearTimeout(existing.orphanTimer);
     const record = {
       sessionId: sid,
       workDir: alloc.workDir,
       token: alloc.token || basename(alloc.workDir),
+      identity: alloc.identity,
       createdAtMs: alloc.createdAtMs || Date.now(),
       lease: randomUUID(),
       deliveries: new Map(),
@@ -1320,7 +1382,6 @@ export class EphemeralSessionManager {
       isTurnActive: false,
       orphanTimer: null,
     };
-    this.pendingAllocations.delete(record.token);
     if (!this._writeRegistryMarkerSync(record)) return null;
     this.records.set(sid, record);
     this._syncOrphanTimer(record);
@@ -1383,14 +1444,14 @@ export class EphemeralSessionManager {
     for (const rec of this.records.values()) {
       if (sid && rec.childSessionIds.has(sid)) return rec;
       if (trimmedCwd) {
-        const absCwd = resolve(trimmedCwd);
-        let matched = Boolean(rec.workDir && (absCwd === rec.workDir || absCwd.startsWith(rec.workDir + sep)));
-        if (!matched && rec.workDir) {
-          if (realCwd === null) realCwd = safeRealpathLocal(trimmedCwd);
-          matched = Boolean(realCwd && (realCwd === rec.workDir || realCwd.startsWith(`${rec.workDir}${sep}`)));
+        // A display-path prefix is not authority: nested links may point
+        // outside this workspace, and cached paths can outlive a swap.
+        if (realCwd === null) {
+          try { realCwd = realpathSync(trimmedCwd); } catch { realCwd = ''; }
         }
-        if (matched) {
-          if (sid && sid !== rec.sessionId && !rec.childSessionIds.has(sid)) {
+        if (realCwd && rec.workDir &&
+            (realCwd === rec.workDir || realCwd.startsWith(rec.workDir + sep))) {
+          if (isSafeSessionIdSegment(sid) && sid !== rec.sessionId && !rec.childSessionIds.has(sid)) {
             rec.childSessionIds.add(sid);
             void this._writeRegistryMarkerAsync(rec);
           }
@@ -1682,8 +1743,13 @@ export class EphemeralSessionManager {
     if (rec) {
       let recreated = false;
       try {
+        const existing = lstatSync(rec.workDir, {throwIfNoEntry:false});
+        if (existing?.isDirectory() && !this._ownsCleanup(rec)) {
+          return { ok: false, expired: true, recreated: false, workDir: '' };
+        }
         recreated = this._ensureScratchDirUsableSync(rec.workDir);
         if (recreated) {
+          rec.identity = scratchIdentity(rec.workDir);
           if (!this._writeRegistryMarkerSync(rec)) throw new Error('cleanup registry unavailable');
         }
       } catch {
@@ -1896,6 +1962,7 @@ export class EphemeralSessionManager {
       sessionId: newSid,
       workDir: rec.workDir,
       token: rec.token,
+      identity: rec.identity,
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
       borrowedDigests: new Set(rec.borrowedDigests ?? []),
@@ -2078,6 +2145,17 @@ export class EphemeralSessionManager {
     }
 
     if (rec?.pendingUploads?.size) await Promise.allSettled([...rec.pendingUploads]);
+    const owned = () => rec && this.records.get(rec.sessionId) === rec && this._ownsCleanup(rec);
+    const uncertain = () => {
+      if (rec) this.cleanupPending = true;
+      if (rec && this.records.get(rec.sessionId) === rec) {
+        this.records.delete(rec.sessionId);
+        this._rememberPurged(rec.sessionId);
+      }
+      return { purged: false, cleanupPending: true, sessionIds: [], deletedSessionDirs: 0,
+        deletedWorkDir: false, deletedAttachments: 0 };
+    };
+    if (!owned()) return uncertain();
 
     // Snapshot OTHER live ephemeral sessions so purging an already-replaced forked session ID
     // (or sibling session sharing the same scratch dir after `replaceSessionOnFork`) can NEVER
@@ -2099,8 +2177,8 @@ export class EphemeralSessionManager {
       for (const childId of rec.childSessionIds) targetSids.add(childId);
     }
 
-    let discoveredWorkDir = rec?.workDir ?? '';
-    let discoveredToken = rec?.token ?? (discoveredWorkDir ? basename(discoveredWorkDir) : '');
+    const discoveredWorkDir = rec.workDir;
+    const discoveredToken = rec.token;
     const createdAtMs = rec?.createdAtMs ?? 0;
 
     if (gateway?.has?.('session/list') && (rec || !this.purgedSessionIds.has(sid))) {
@@ -2118,16 +2196,12 @@ export class EphemeralSessionManager {
           '',
         );
         if (!itemSid || otherLiveSids.has(itemSid)) continue;
-        if (itemSid === sid && !discoveredWorkDir && itemCwd && this._isContainedScratchDir(itemCwd)) {
-          const candidateWorkDir = safeRealpathLocal(itemCwd);
-          const candidateToken = basename(candidateWorkDir);
-          if (!otherLiveWorkDirs.has(candidateWorkDir) && !otherLiveTokens.has(candidateToken)) {
-            discoveredWorkDir = candidateWorkDir;
-            discoveredToken = candidateToken;
-          }
-        }
         if (discoveredWorkDir && itemCwd) {
-          const realCwd = safeRealpathLocal(itemCwd);
+          let realCwd;
+          try { realCwd = realpathSync(itemCwd); } catch { continue; }
+          if (!isSafeSessionIdSegment(itemSid)) continue;
+          if (targetSids.has(itemSid) && realCwd !== discoveredWorkDir &&
+              !realCwd.startsWith(discoveredWorkDir + sep)) return uncertain();
           if (
             !otherLiveWorkDirs.has(realCwd) &&
             (realCwd === discoveredWorkDir ||
@@ -2142,17 +2216,13 @@ export class EphemeralSessionManager {
       (discoveredWorkDir && otherLiveWorkDirs.has(safeRealpathLocal(discoveredWorkDir) || discoveredWorkDir)) ||
       (discoveredToken && otherLiveTokens.has(discoveredToken)),
     );
-    if (workDirOwnedByOtherLive) {
-      discoveredWorkDir = '';
-      discoveredToken = '';
-    }
+    if (workDirOwnedByOtherLive || !owned()) return uncertain();
 
     const digestsToPurge = new Set(rec ? rec.createdDigests : []);
     // Harvest in-memory live `Session.snapshotEvents()` digests and child subagent IDs BEFORE teardown!
     const liveMemoryHarvest = harvestLiveSessionsInMemory(ctx, {
       targetSids,
       discoveredWorkDir,
-      discoveredToken,
       otherLiveSids,
       otherLiveWorkDirs,
     });
@@ -2169,7 +2239,6 @@ export class EphemeralSessionManager {
       } catch {
         return;
       }
-      const discoveredChildSids = new Set();
       const targetDirNames = expandTargetSessionDirNames(targetSids);
       for (const slugEnt of initialSlugEntries) {
         if (slugEnt.isSymbolicLink() || slugEnt.name === '.segments') continue;
@@ -2177,13 +2246,13 @@ export class EphemeralSessionManager {
         if (slugEnt.isFile()) {
           const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
           if (targetDirNames.has(slugEnt.name) || targetDirNames.has(stem)) {
-            await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
+            await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge);
           }
           continue;
         }
         if (!slugEnt.isDirectory()) continue;
-        if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetDirNames.has(slugEnt.name)) {
-          await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
+        if (targetDirNames.has(slugEnt.name)) {
+          await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge);
           continue;
         }
         let innerEntries = [];
@@ -2195,28 +2264,21 @@ export class EphemeralSessionManager {
         for (const inner of innerEntries) {
           if (inner.isSymbolicLink()) continue;
           const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          const isChildSubagent = [...targetSids].some((tsid) => inner.name.startsWith(`${tsid}-subagent-`));
-          if (targetDirNames.has(inner.name) || targetDirNames.has(stem) || isChildSubagent) {
-            if (isChildSubagent && isSafeSessionIdSegment(stem)) {
-              discoveredChildSids.add(stem);
-            }
+          if (targetDirNames.has(inner.name) || targetDirNames.has(stem)) {
             await this._harvestTranscriptDigestsFromDir(
               join(slugPath, inner.name),
               createdAtMs,
               digestsToPurge,
-              discoveredChildSids,
             );
           }
         }
       }
-      for (const cSid of discoveredChildSids) {
-        if (isSafeSessionIdSegment(cSid) && !otherLiveSids.has(cSid)) targetSids.add(cSid);
-      }
     };
-    // CRITICAL: Pre-harvest ALL attachment digests & spawned child subagent IDs from disk
+    // Pre-harvest attachment digests from owned transcripts, never IDs from chat text
     // BEFORE `session/delete` removes `<dshHome>/sessions/**`, so transcoded images, phone
     // screenshots, and tool-generated attachments are NEVER orphaned in `<dshHome>/attachments/v1/`!
     await preScanEphemeralTranscripts();
+    if (!owned()) return uncertain();
 
     for (const targetSid of targetSids) {
       this._rememberPurged(targetSid);
@@ -2278,7 +2340,6 @@ export class EphemeralSessionManager {
       ctx,
       targetSids,
       discoveredWorkDir,
-      discoveredToken,
       otherLiveSids,
       otherLiveWorkDirs,
     });
@@ -2317,7 +2378,7 @@ export class EphemeralSessionManager {
       }
     }
 
-    // Physically shred `<dshHome>/sessions/**` directories & flat transcript files for all target sessions & scratch slug.
+    // Slugs are shared buckets. Only remove exact target transcript names.
     let deletedSessionDirs = Math.max(0, sqlitePurge.deletedSessions);
     let slugEntries = [];
     try {
@@ -2339,7 +2400,7 @@ export class EphemeralSessionManager {
         continue;
       }
       if (!slugEnt.isDirectory()) continue;
-      if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || finalTargetDirNames.has(slugEnt.name)) {
+      if (finalTargetDirNames.has(slugEnt.name)) {
         await this._harvestTranscriptDigestsFromDir(slugDir, createdAtMs, digestsToPurge);
         await rm(slugDir, { recursive: true, force: true }).catch(ignoreCleanupError);
         deletedSessionDirs += 1;
@@ -2372,8 +2433,9 @@ export class EphemeralSessionManager {
     }
 
     let deletedWorkDir = false;
+    if (!owned()) return uncertain();
     if (discoveredWorkDir && !workDirOwnedByOtherLive && this._isContainedScratchDir(discoveredWorkDir)) {
-      await rm(discoveredWorkDir, { recursive: true, force: true }).catch(ignoreCleanupError);
+      try { await rm(discoveredWorkDir, { recursive: true, force: true }); } catch { return uncertain(); }
       deletedWorkDir = true;
     }
 
@@ -2867,6 +2929,11 @@ export class EphemeralSessionManager {
         clearTimeout(rec.orphanTimer);
         rec.orphanTimer = null;
       }
+      if (!this._ownsCleanup(rec)) {
+        this.cleanupPending = true;
+        this.records.delete(rec.sessionId);
+        continue;
+      }
       this._shredEntrySync({
         dshHome: this.dshHome,
         sessionIds: [rec.sessionId, ...rec.childSessionIds],
@@ -2887,7 +2954,6 @@ export class EphemeralSessionManager {
       clearInterval(this._periodicSweepTimer);
       this._periodicSweepTimer = null;
     }
-    this.pendingAllocations.clear();
     this._clearGuardDisposers();
     this._runtimeDeps = null;
     this.cleanupHooks.length = 0;
@@ -2907,6 +2973,8 @@ export class EphemeralSessionManager {
           sessionId: rec.sessionId,
           workDir: rec.workDir,
           token: rec.token,
+          identity: rec.identity,
+          bootId: rec.bootId,
           createdAtMs: rec.createdAtMs,
           createdDigests: [...rec.createdDigests],
           borrowedDigests: [...(rec.borrowedDigests ?? [])],

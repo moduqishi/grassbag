@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -408,6 +409,9 @@ test('boot crash-recovery sweep shreds orphaned dead-PID ephemeral artifacts and
   mkdirSync(registryDir, { recursive: true });
   mkdirSync(orphanWorkDir, { recursive: true });
   mkdirSync(orphanSessionDir, { recursive: true });
+  const ordinarySibling = join(dshHome, 'sessions', `--tmp-${orphanToken}--`, 'normal-keep');
+  mkdirSync(ordinarySibling, { recursive: true });
+  writeFileSync(join(ordinarySibling, 'ordinary.jsonl'), 'keep');
   t.after(() => {
     rmSync(sandboxRoot, { recursive: true, force: true });
   });
@@ -463,6 +467,7 @@ test('boot crash-recovery sweep shreds orphaned dead-PID ephemeral artifacts and
 
   assert.equal(existsSync(orphanWorkDir), false);
   assert.equal(existsSync(orphanSessionDir), false);
+  assert.equal(existsSync(join(ordinarySibling, 'ordinary.jsonl')), true, 'crash recovery must preserve unrelated siblings');
   assert.equal(existsSync(crashedAtt.objFile), false);
 
   // Create an ephemeral session that never attaches a WS subscriber -> auto-purges after 35ms orphan TTL!
@@ -1922,6 +1927,10 @@ test('temporary cleanup waits for in-flight upload and never unlinks another pro
   const similar = cwd + '-project';
   mkdirSync(similar);
   assert.equal(core.ephemeralSessions._findRecordForSessionOrCwd('not-a-child', similar), null);
+  const hiddenAlias = join(cwd, 'symlink-to-ordinary');
+  symlinkSync(similar, hiddenAlias, 'dir');
+  assert.equal(Boolean(core.ephemeralSessions._findRecordForSessionOrCwd('not-a-child', hiddenAlias)), false);
+  assert.equal(Boolean(core.ephemeralSessions._findRecordForSessionOrCwd('unknown', join(cwd, 'missing'))), false);
   const upload = request('POST', 'uploads?sessionId=private&ephemeral=true', {
     sessionId: 'private', data: Buffer.from('late synthetic file').toString('base64'),
   });
@@ -2590,7 +2599,7 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
               0,
             );
             const compressedPayload = zstdCompressSync(
-              Buffer.from(JSON.stringify({ attachmentId: `sha256:${ephemOnlyAtt.hex}`, secret: 'top-secret-chat' }), 'utf8'),
+              Buffer.from(JSON.stringify({ attachmentId: `sha256:${ephemOnlyAtt.hex}`, secret: 'top-secret-chat', childSessionId: 'normal-sid' }), 'utf8'),
             );
             db.prepare('INSERT INTO events (segment_id, seq, type, time, codec, data) VALUES (?, ?, ?, ?, ?, ?)').run(
               2,
@@ -2639,7 +2648,7 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
             const liveSession = {
               id: sid,
               header: { id: sid, cwd: args.cwd },
-              snapshotEvents: () => [{ seq: 1, type: 'tool/result', data: { attachmentId: `sha256:${liveOnlyAtt.hex}` } }],
+              snapshotEvents: () => [{ seq: 1, type: 'tool/result', data: { attachmentId: `sha256:${liveOnlyAtt.hex}`, childSessionId: 'normal-live' } }],
             };
             liveSessionsStore.set(sid, {
               id: sid,
@@ -2693,6 +2702,35 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
   assert.equal(fbGet.json.items.length, 1);
   assert.equal(fbGet.json.items[0].rating, 'positive');
 
+  // A token in the name of an unrelated path is not proof of ownership.
+  // Keep these as independent paths: a live session, an ordinary SQLite
+  // session and a transcript with a different ID in a similarly-named slug.
+  const ownedNested = join(createdWorkDir, 'nested');
+  mkdirSync(ownedNested);
+  liveSessionsStore.set('owned-nested', {
+    session: { id: 'owned-nested', header: { cwd: ownedNested } },
+  });
+  db.prepare('INSERT INTO segments VALUES (4, ?, NULL, 0)').run('seg-cwd-only');
+  db.prepare('INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, 4, 0)')
+    .run('owned-by-cwd', JSON.stringify({ id: 'owned-by-cwd', cwd: ownedNested }));
+  const similarCwd = createdWorkDir + '-ordinary';
+  mkdirSync(similarCwd);
+  const ordinaryFile = join(similarCwd, 'original.txt');
+  writeFileSync(ordinaryFile, 'ordinary');
+  db.prepare('UPDATE sessions SET header = ? WHERE session_id = ?').run(
+    JSON.stringify({ id: 'normal-sid', cwd: similarCwd }), 'normal-sid',
+  );
+  liveSessionsStore.set('normal-live', {
+    session: { id: 'normal-live', header: { cwd: similarCwd } },
+  });
+  const slug = join(dshHome, 'sessions', `project-${createdWorkDir.split('/').pop()}-ordinary`);
+  const ordinaryTranscript = join(slug, 'ordinary-transcript', '0.jsonl');
+  mkdirSync(join(slug, 'ordinary-transcript'), { recursive: true });
+  writeFileSync(ordinaryTranscript, '{"text":"keep me"}\n');
+  const privateTranscript = join(slug, 'ephem-sqlite-1', '0.jsonl');
+  mkdirSync(join(slug, 'ephem-sqlite-1'), { recursive: true });
+  writeFileSync(privateTranscript, '{"text":"private"}\n');
+
   // 3. Delete ephemeral session and verify zero traces anywhere!
   const del = await invoke('DELETE', 'sessions/ephem-sqlite-1?ephemeral=true', { ephemeralLease: lease });
   assert.equal(del.statusCode, 200);
@@ -2703,7 +2741,19 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
 
   // SQLite rows, segments, events, derived rows, triggers, route markers, and locks
   const remainingSessions = db.prepare('SELECT session_id FROM sessions').all().map((r) => r.session_id);
-  assert.deepEqual(remainingSessions, ['normal-sid']);
+  assert.deepEqual({
+    sqlite: remainingSessions,
+    live: liveSessionsStore.has('normal-live'),
+    privateNested: liveSessionsStore.has('owned-nested'),
+    ordinaryTranscript: existsSync(ordinaryTranscript),
+    ordinaryRoute: existsSync(normalRoute),
+    ordinaryFile: existsSync(ordinaryFile),
+    ordinaryQuery: queryDb.prepare('SELECT count(*) AS c FROM persisted_sessions WHERE id = ?').get('normal-sid').c,
+    privateTranscript: existsSync(privateTranscript),
+  }, {
+    sqlite: ['normal-sid'], live: true, privateNested: false, ordinaryTranscript: true, ordinaryRoute: true,
+    ordinaryFile: true, ordinaryQuery: 1, privateTranscript: false,
+  });
   assert.equal(db.prepare('SELECT count(*) AS c FROM segments WHERE segment_id IN (2, 3)').get().c, 0);
   assert.equal(db.prepare('SELECT count(*) AS c FROM events WHERE segment_id IN (2, 3)').get().c, 0);
   assert.equal(db.prepare('SELECT count(*) AS c FROM llm_calls WHERE segment_id IN (2, 3)').get().c, 0);
@@ -2719,6 +2769,8 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
     assert.equal(publishedRoutes.has(goneId), false);
   }
   assert.equal(existsSync(normalRoute), true);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM events WHERE segment_id = 1').get().c, 1);
+  assert.equal(readFileSync(ordinaryFile, 'utf8'), 'ordinary');
 
   // FTS5 query index must have zero hits for ephemeral text while keeping ordinary session
   assert.equal(queryDb.prepare("SELECT count(*) AS c FROM persisted_docs WHERE persisted_docs MATCH '\"top-secret-chat\"'").get().c, 0);
@@ -2736,4 +2788,211 @@ test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and
   assert.deepEqual(Object.keys(projJson), ['normal-sid']);
   const fbJson = JSON.parse(readFileSync(join(storagesDir, 'message_feedback.json'), 'utf8'));
   assert.deepEqual(Object.keys(fbJson), ['normal-sid:m1']);
+});
+
+function simulateStoppedWriter(marker) {
+  const previous = JSON.parse(readFileSync(marker,'utf8'));
+  delete previous.checksum;
+  previous.pid = 99999999;
+  previous.bootId = 'dead-boot';
+  previous.checksum = createHash('sha256').update(JSON.stringify(previous)).digest('hex');
+  writeFileSync(marker,JSON.stringify(previous));
+}
+
+for (const scenario of ['exit', 'recovery']) {
+  test('temporary ownership boundary on ' + scenario + ': clear workspace and owned copies, preserve real external edits', async t => {
+    let number = 0;
+    let upload;
+    const { request, core, root, scratch, dshHome } = isolatedHost(t, (ep, args, home) => {
+      if (ep === 'session/create') return {sessionId: 'private-' + (++number), cwd: args.cwd};
+      if (ep === 'fileUploads/upload') {
+        upload = writeFakeAttachment(home, Buffer.from(args.request.data, 'base64'), 'original.txt');
+        return {receiptId: 'staged', sha256: upload.hex};
+      }
+      return {};
+    });
+    const {session: first} = (await request('POST', 'sessions', {ephemeral:true})).json;
+    const {session: second} = (await request('POST', 'sessions', {ephemeral:true})).json;
+    const manager = core.ephemeralSessions;
+    const {token} = manager.records.get('private-1');
+    const marker = join(scratch, '.registry', token + '.json');
+    const project = join(root, 'real-project');
+    const originals = join(root, 'originals');
+    const index = join(dshHome, 'storages', 'session_projcache', 'sessions');
+    const transcripts = join(dshHome, 'sessions', 'offline');
+    const similar = join(dshHome, 'sessions', 'ordinary-' + token + '-checkout', 'public-1');
+    const unmarked = join(scratch, 'ephem-77777777-0000-4444-8888-999999999999');
+    for (const dir of [project, originals, index, transcripts, similar, unmarked]) mkdirSync(dir, {recursive:true});
+    for (const dir of [first.cwd, project]) {
+      const nested = join(dir,'nested');
+      mkdirSync(nested);
+      writeFileSync(join(nested,'created'), 'new');
+      writeFileSync(join(dir,'edited'), 'old');
+      writeFileSync(join(dir,'edited'), 'updated');
+    }
+    symlinkSync(project, join(first.cwd,'linked-project'), 'dir');
+    const original = join(originals,'original.txt');
+    writeFileSync(original, 'synthetic external original');
+    symlinkSync(original, join(first.cwd,'linked-original'), 'file');
+    for (const dir of [second.cwd, similar, unmarked]) writeFileSync(join(dir,'keep'), 'independent');
+    const uploaded = await request('POST', 'uploads?sessionId=private-1&ephemeral=true', {
+      ephemeralLease:first.ephemeralLease,
+      request:{name:'original.txt',data:readFileSync(original).toString('base64')},
+    });
+    assert.equal(uploaded.statusCode,200);
+    assert.ok(existsSync(upload.objFile));
+    const transcript = join(transcripts,'private-1.jsonl');
+    const projection = join(index,'private-1.json');
+    writeFileSync(transcript,JSON.stringify({attachmentId:'sha256:' + upload.hex}));
+    writeFileSync(projection,'synthetic');
+    if (scenario === 'exit') {
+      assert.equal((await request('DELETE', 'sessions/private-1?ephemeral=true', {ephemeralLease:first.ephemeralLease})).statusCode,200);
+    } else {
+      // Preserve ownership metadata; simulate a verified-dead writer.
+      const record = manager.records.get('private-1');
+      clearTimeout(record.orphanTimer);
+      manager.records.delete('private-1');
+      simulateStoppedWriter(marker);
+      manager.sweepOrphanedOnBoot();
+      manager.sweepOrphanedOnBoot();
+    }
+    for (const path of [first.cwd, transcript, projection, marker, upload.objFile, upload.filesDir]) {
+      assert.equal(existsSync(path),false,'owned artifact remains: ' + path);
+    }
+    assert.equal(readFileSync(join(project,'nested','created'),'utf8'),'new');
+    assert.equal(readFileSync(join(project,'edited'),'utf8'),'updated');
+    assert.equal(readFileSync(original,'utf8'),'synthetic external original');
+    for (const dir of [second.cwd, similar, unmarked]) {
+      assert.equal(existsSync(join(dir,'keep')),true,'unowned path touched: ' + dir);
+    }
+  });
+}
+
+for (const mode of ['exit', 'shutdown', 'boot']) {
+  for (const change of ['missing', 'broken', 'changed-id', 'replaced-folder', 'linked-marker', 'linked-storage']) {
+    test('temporary cleanup stops on uncertain owner: ' + mode + ' / ' + change, async t => {
+      const { request, core, root, scratch, dshHome, calls } = isolatedHost(t, (ep, args) =>
+        ep === 'session/create' ? {sessionId:'private-1',cwd:args.cwd} : {});
+      const {session} = (await request('POST','sessions',{ephemeral:true})).json;
+      const manager = core.ephemeralSessions;
+      const record = manager.records.get('private-1');
+      const marker = join(scratch,'.registry',record.token + '.json');
+      const outside = join(root,'external');
+      mkdirSync(outside);
+      mkdirSync(dshHome,{recursive:true});
+      if (change === 'linked-storage') symlinkSync(outside,join(dshHome,'sessions'),'dir');
+      else mkdirSync(join(dshHome,'sessions'),{recursive:true});
+      const ordinary = join(dshHome,'sessions','public.jsonl');
+      const temporary = join(dshHome,'sessions','private-1.jsonl');
+      writeFileSync(ordinary,'real edit');
+      writeFileSync(temporary,'synthetic transcript');
+      if (mode === 'boot') {
+        clearTimeout(record.orphanTimer);
+        manager.records.delete('private-1');
+        simulateStoppedWriter(marker);
+      }
+      const meta = JSON.parse(readFileSync(marker,'utf8'));
+      if (change === 'changed-id') meta.sessionId = 'public';
+      writeFileSync(marker,JSON.stringify(meta));
+      if (change === 'broken') writeFileSync(marker,'truncated {');
+      if (change === 'missing') rmSync(marker);
+      if (change === 'linked-marker') {
+        const externalMarker = join(outside,'other.json');
+        renameSync(marker,externalMarker);
+        symlinkSync(externalMarker,marker);
+      }
+      if (change === 'replaced-folder') {
+        renameSync(session.cwd,join(outside,'previous'));
+        mkdirSync(session.cwd);
+      }
+      const sentinel = join(session.cwd,'owner');
+      writeFileSync(sentinel,'keep');
+      if (mode === 'boot') manager.sweepOrphanedOnBoot();
+      if (mode === 'shutdown') core.dispose();
+      if (mode === 'exit') {
+        const close = await request('DELETE','sessions/private-1?ephemeral=true',{ephemeralLease:session.ephemeralLease});
+        assert.equal(close.statusCode,409);
+        assert.equal(calls.includes('session/delete'),false);
+      }
+      assert.equal(existsSync(sentinel),true);
+      assert.equal(readFileSync(ordinary,'utf8'),'real edit');
+      assert.equal(readFileSync(temporary,'utf8'),'synthetic transcript');
+      assert.equal(existsSync(marker),change !== 'missing');
+    });
+  }
+}
+test('temporary cleanup never guesses ownership from a subagent-looking ordinary ID or user text', async t => {
+  const {request, dshHome} = isolatedHost(t, (ep,args) =>
+    ep === 'session/create' ? {sessionId:'leased',cwd:args.cwd} : {});
+  const {session} = (await request('POST','sessions',{ephemeral:true})).json;
+  const root = join(dshHome,'sessions','public');
+  mkdirSync(root,{recursive:true});
+  writeFileSync(join(root,'leased.jsonl'),JSON.stringify({childSessionId:'ordinary'}));
+  for (const id of ['leased-subagent-independent','ordinary']) writeFileSync(join(root,id+'.jsonl'),'keep');
+  await request('DELETE','sessions/leased?ephemeral=true',{ephemeralLease:session.ephemeralLease});
+  assert.equal(existsSync(join(root,'leased.jsonl')),false);
+  for (const id of ['leased-subagent-independent','ordinary']) assert.equal(readFileSync(join(root,id+'.jsonl'),'utf8'),'keep');
+});
+
+test('temporary recovery confirms the isolated writer process ended before cleaning actual registered artifacts', t => {
+  const {root,dshHome,scratch,core} = isolatedHost(t,()=>({}));
+  const script = [
+    "import {EphemeralSessionManager} from " + JSON.stringify(new URL('../lib/ephemeral-sessions.js',import.meta.url).href) + ";",
+    "import {mkdirSync,writeFileSync} from 'node:fs';",
+    "import {join} from 'node:path';",
+    "const [dshHome,ephemeralRootDir,root] = process.argv.slice(1);",
+    "const mgr = new EphemeralSessionManager({dshHome,ephemeralRootDir});",
+    "const rec = mgr.registerSession('child-fixture',mgr.allocateScratchDir());",
+    "writeFileSync(join(root,'external.txt'),'updated');",
+    "writeFileSync(join(rec.workDir,'private.txt'),'private');",
+    "mkdirSync(join(dshHome,'sessions'),{recursive:true});",
+    "writeFileSync(join(dshHome,'sessions','child-fixture.jsonl'),'private');",
+    "const hex = mgr.trackAttachmentBuffer(rec.sessionId,Buffer.from('private'));",
+    "const dir = join(dshHome,'attachments','v1','objects',hex.slice(0,2));",
+    "mkdirSync(dir,{recursive:true});",
+    "writeFileSync(join(dir,hex),'private');",
+    "writeFileSync(join(root,'receipt.json'),JSON.stringify([rec.workDir,join(dir,hex)]));",
+    // Bypass exit listeners in the synthetic writer. No host or user process is stopped.
+    "process.reallyExit(0);",
+  ].join('\n');
+  const child = spawnSync(process.execPath,['--input-type=module','-e',script,dshHome,scratch,root],{encoding:'utf8',timeout:10000});
+  assert.equal(child.status,0,child.stderr);
+  const owned = [...JSON.parse(readFileSync(join(root,'receipt.json'),'utf8')),join(dshHome,'sessions','child-fixture.jsonl')];
+  for (const item of owned) assert.equal(existsSync(item),true);
+  assert.equal(core.ephemeralSessions.sweepOrphanedOnBoot(),1);
+  for (const item of owned) assert.equal(existsSync(item),false);
+  assert.equal(readFileSync(join(root,'external.txt'),'utf8'),'updated');
+  assert.equal(core.ephemeralSessions.sweepOrphanedOnBoot(),0);
+});
+
+test('temporary recovery never treats a different plugin boot ID as a dead process', async t => {
+  const {request,core} = isolatedHost(t, (ep,args) =>
+    ep === 'session/create' ? {sessionId:'live-writer',cwd:args.cwd} : {});
+  const {session} = (await request('POST','sessions',{ephemeral:true})).json;
+  const mgr=core.ephemeralSessions;
+  clearTimeout(mgr.records.get('live-writer').orphanTimer);
+  mgr.records.delete('live-writer');
+  mgr.bootId='another-plugin';
+  assert.equal(mgr.sweepOrphanedOnBoot(),0);
+  assert.equal(existsSync(session.cwd),true);
+});
+
+test('temporary legacy marker without matching session proof is reported, not removed', async t => {
+  const {request,core,scratch,dshHome} = isolatedHost(t, (ep,args) =>
+    ep === 'session/create' ? {sessionId:'fresh',cwd:args.cwd} : {});
+  const token='ephem-old-unproven';
+  const workDir=join(scratch,token);
+  mkdirSync(workDir);
+  mkdirSync(join(scratch,'.registry'),{recursive:true});
+  const marker=join(scratch,'.registry',token+'.json');
+  writeFileSync(marker,JSON.stringify({v:1,pid:99999999,bootId:'old',dshHome,sessionId:'ordinary',token,workDir,createdAtMs:1}));
+  const saved=join(dshHome,'sessions','public','ordinary');
+  mkdirSync(saved,{recursive:true});
+  writeFileSync(join(saved,'keep'),'public');
+  assert.equal(core.ephemeralSessions.sweepOrphanedOnBoot(),0);
+  const created=await request('POST','sessions',{ephemeral:true});
+  assert.equal(created.json.session.ephemeralCleanupPending,true);
+  assert.equal(existsSync(workDir),true);
+  assert.equal(existsSync(marker),true);
+  assert.equal(readFileSync(join(saved,'keep'),'utf8'),'public');
 });

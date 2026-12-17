@@ -916,6 +916,7 @@ export function registerChatAndInteractionsDomain(router, {
         ...(created && typeof created === 'object' ? created : { sessionId: createdId }),
         ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
         ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true, ephemeralLease } : {}),
+        ...(ephemeralAlloc && ephemeralSessions.cleanupPending ? { ephemeralCleanupPending: true } : {}),
         ...(warnings.length > 0 ? { setupWarnings: warnings } : {}),
       },
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1929,6 +1930,9 @@ export function registerChatAndInteractionsDomain(router, {
         drainPendingUserQueue,
       });
       phoneState?.notifyTurnEnd?.(params.id, 'stopped');
+      if (purged.cleanupPending) {
+        throw new GbridgeError(409, 'gbridge/ephemeral_cleanup_pending', 'temporary cleanup ownership could not be verified');
+      }
       sendJson(res, 200, { v: 1, deleted: true, ephemeral: true, purged });
       return;
     }

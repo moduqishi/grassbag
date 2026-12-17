@@ -21,6 +21,7 @@
     "presets/**/*",
     "skills/**/*",
     "test/*.test.mjs",
+    "!test/ephemeral-sessions.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

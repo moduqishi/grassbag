@@ -21,7 +21,6 @@ const SESSION_QUERY_APP_ID = 1146308689; // 'DSQI'
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
 const ATTACHMENT_ID_SCAN_RE = /"(?:attachmentId|sha256)"\s*:\s*"(?:sha256:)?([a-f0-9]{64})"/gi;
 const ATTACHMENT_PATH_SCAN_RE = /attachments\/v1\/(?:objects|file-objects|files|blobs)\/[a-f0-9]{2}\/([a-f0-9]{64})/gi;
-const SUBAGENT_SID_SCAN_RE = /"(?:subagentSessionId|childSessionId)"\s*:\s*"([^"\\\s/]{4,160})"/g;
 const SAFE_SQL_IDENT_RE = /^[a-z][a-z0-9_]*$/;
 
 let cachedSqliteMod = undefined;
@@ -77,7 +76,9 @@ function safeRealpath(p) {
   }
 }
 
-export function scanTextForDigestsAndSubagents(text, { digestsOut = null, childSidsOut = null } = {}) {
+// Chat payloads are untrusted. They can mention unrelated sessions; only
+// registry records, structural parent IDs and verified cwd can grant ownership.
+function scanAttachmentDigests(text, { digestsOut = null } = {}) {
   if (!text || typeof text !== 'string') return;
   if (digestsOut) {
     ATTACHMENT_ID_SCAN_RE.lastIndex = 0;
@@ -92,13 +93,17 @@ export function scanTextForDigestsAndSubagents(text, { digestsOut = null, childS
       if (HEX_64_RE.test(hex)) digestsOut.add(hex);
     }
   }
-  if (childSidsOut && (text.includes('subagentSessionId') || text.includes('childSessionId'))) {
-    SUBAGENT_SID_SCAN_RE.lastIndex = 0;
-    let sm;
-    while ((sm = SUBAGENT_SID_SCAN_RE.exec(text)) !== null) {
-      const childId = sm[1].trim();
-      if (isSafeSid(childId)) childSidsOut.add(childId);
-    }
+}
+
+function ownedCwd(cwd, root, otherRoots) {
+  if (!root || !cwd || (cwd !== root && !cwd.startsWith(root + sep))) return false;
+  try {
+    if (!lstatSync(root).isDirectory() || realpathSync(root) !== root) return false;
+    const real = realpathSync(cwd);
+    return !otherRoots.has(real) && (real === root || real.startsWith(root + sep));
+  } catch {
+    // Missing paths, stale symlinks and similar names do not prove ownership.
+    return false;
   }
 }
 
@@ -192,7 +197,6 @@ export function harvestLiveSessionsInMemory(
   {
     targetSids,
     discoveredWorkDir = '',
-    discoveredToken = '',
     otherLiveSids = new Set(),
     otherLiveWorkDirs = new Set(),
     digestsOut = null,
@@ -204,8 +208,6 @@ export function harvestLiveSessionsInMemory(
   const liveById = collectLiveSessionObjects(ctx);
   if (liveById.size === 0) return { harvestedDigests, discoveredSids };
 
-  const normWorkDir = discoveredWorkDir ? safeRealpath(discoveredWorkDir) : '';
-
   let changed = true;
   while (changed) {
     changed = false;
@@ -213,16 +215,8 @@ export function harvestLiveSessionsInMemory(
       if (targetSids.has(id) || otherLiveSids.has(id)) continue;
       const parentSid = String(session?.header?.parentSession ?? '').trim();
       const cwd = String(session?.header?.cwd ?? '').trim();
-      const realCwd = cwd ? safeRealpath(cwd) : '';
       const isChildByParent = Boolean(parentSid && targetSids.has(parentSid));
-      const isChildByPrefix = [...targetSids].some((tsid) => id.startsWith(`${tsid}-subagent-`));
-      const isChildByCwd = Boolean(
-        realCwd &&
-          !otherLiveWorkDirs.has(realCwd) &&
-          ((normWorkDir && (realCwd === normWorkDir || realCwd.startsWith(`${normWorkDir}${sep}`))) ||
-            (discoveredToken && realCwd.includes(discoveredToken))),
-      );
-      if (isChildByParent || isChildByPrefix || isChildByCwd) {
+      if (isChildByParent || ownedCwd(cwd, discoveredWorkDir, otherLiveWorkDirs)) {
         if (isSafeSid(id)) {
           targetSids.add(id);
           discoveredSids.add(id);
@@ -230,43 +224,32 @@ export function harvestLiveSessionsInMemory(
         }
       }
     }
+  }
 
-    for (const sid of [...targetSids]) {
-      const session = liveById.get(sid);
-      if (!session) continue;
-      let events = null;
-      try {
-        if (typeof session.snapshotEvents === 'function') {
-          events = session.snapshotEvents();
-        } else if (typeof session.readEvents === 'function') {
-          events = session.readEvents();
-        } else if (Array.isArray(session.log)) {
-          events = session.log;
-        }
-      } catch {
-        events = null;
+  for (const sid of targetSids) {
+    const session = liveById.get(sid);
+    if (!session) continue;
+    let events = null;
+    try {
+      if (typeof session.snapshotEvents === 'function') {
+        events = session.snapshotEvents();
+      } else if (typeof session.readEvents === 'function') {
+        events = session.readEvents();
+      } else if (Array.isArray(session.log)) {
+        events = session.log;
       }
-      if (!events) continue;
-      let serialized = '';
-      try {
-        serialized = JSON.stringify(events);
-      } catch {
-        serialized = '';
-      }
-      if (!serialized) continue;
-      const foundChildren = new Set();
-      scanTextForDigestsAndSubagents(serialized, {
-        digestsOut: harvestedDigests,
-        childSidsOut: foundChildren,
-      });
-      for (const cSid of foundChildren) {
-        if (!targetSids.has(cSid) && !otherLiveSids.has(cSid) && isSafeSid(cSid)) {
-          targetSids.add(cSid);
-          discoveredSids.add(cSid);
-          changed = true;
-        }
-      }
+    } catch {
+      events = null;
     }
+    if (!events) continue;
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(events);
+    } catch {
+      serialized = '';
+    }
+    if (!serialized) continue;
+    scanAttachmentDigests(serialized, { digestsOut: harvestedDigests });
   }
 
   if (digestsOut) {
@@ -377,7 +360,6 @@ function executeSqliteSegmentStorePurgeOnDb(
     sqlitePath,
     targetSids,
     discoveredWorkDir = '',
-    discoveredToken = '',
     otherLiveSids = new Set(),
     otherLiveWorkDirs = new Set(),
     harvestedDigestsOut = null,
@@ -400,11 +382,10 @@ function executeSqliteSegmentStorePurgeOnDb(
 
   const tables = listTableNames(db);
   const archiveDir = `${sqlitePath}.cold`;
-  const normWorkDir = discoveredWorkDir ? safeRealpath(discoveredWorkDir) : '';
 
   // Schema v2 / v3 (`sessions`, `segments`, `segment_paths`, `events`, optional `cold_segments`)
   if (tables.has('sessions') && tables.has('segments') && tables.has('segment_paths') && tables.has('events')) {
-    // 1. Fixed-point discovery of child sessions in `sessions` AND event payload digest/subagent harvesting.
+    // 1. Fixed-point discovery of child sessions in `sessions` and attachment digest harvesting (never trust child IDs in payloads).
     const scannedSids = new Set();
     let changed = true;
     while (changed) {
@@ -423,18 +404,13 @@ function executeSqliteSegmentStorePurgeOnDb(
           }
         }
       }
-      if (normWorkDir || discoveredToken) {
+      if (discoveredWorkDir) {
         const cwdRows = db.prepare('SELECT session_id, cwd FROM sessions WHERE cwd IS NOT NULL').all();
         for (const r of cwdRows) {
           const cid = String(r.session_id ?? '').trim();
           const rawCwd = String(r.cwd ?? '').trim();
           if (!cid || !rawCwd || targetSids.has(cid) || otherLiveSids.has(cid)) continue;
-          const realCwd = safeRealpath(rawCwd);
-          if (otherLiveWorkDirs.has(realCwd)) continue;
-          const matched =
-            (normWorkDir && (realCwd === normWorkDir || realCwd.startsWith(`${normWorkDir}${sep}`))) ||
-            (discoveredToken && realCwd.includes(discoveredToken));
-          if (matched && isSafeSid(cid)) {
+          if (isSafeSid(cid) && ownedCwd(rawCwd, discoveredWorkDir, otherLiveWorkDirs)) {
             targetSids.add(cid);
             changed = true;
           }
@@ -454,7 +430,6 @@ function executeSqliteSegmentStorePurgeOnDb(
           )
           .all(sid);
         let sawColdCodec = false;
-        const foundSubagents = new Set();
         for (const ev of eventRows) {
           if (Number(ev.codec) === 254) {
             sawColdCodec = true;
@@ -462,9 +437,8 @@ function executeSqliteSegmentStorePurgeOnDb(
           }
           const text = decodeSqliteEventPayload(Number(ev.codec), ev.data);
           if (text) {
-            scanTextForDigestsAndSubagents(text, {
+            scanAttachmentDigests(text, {
               digestsOut: harvestedDigestsOut,
-              childSidsOut: foundSubagents,
             });
           }
         }
@@ -482,18 +456,11 @@ function executeSqliteSegmentStorePurgeOnDb(
             if (typeof cr.archive === 'string' && cr.archive) {
               const coldText = decodeColdArchiveTextSync(join(archiveDir, `${cr.archive}.jsonl.zst`));
               if (coldText) {
-                scanTextForDigestsAndSubagents(coldText, {
+                scanAttachmentDigests(coldText, {
                   digestsOut: harvestedDigestsOut,
-                  childSidsOut: foundSubagents,
                 });
               }
             }
-          }
-        }
-        for (const cSid of foundSubagents) {
-          if (isSafeSid(cSid) && !targetSids.has(cSid) && !otherLiveSids.has(cSid)) {
-            targetSids.add(cSid);
-            changed = true;
           }
         }
       }
@@ -670,7 +637,7 @@ function executeSqliteSegmentStorePurgeOnDb(
             ? decompress(fr.payload)
             : fr.payload;
           const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
-          scanTextForDigestsAndSubagents(text, { digestsOut: harvestedDigestsOut });
+          scanAttachmentDigests(text, { digestsOut: harvestedDigestsOut });
         } catch (err) {
           ignoreCleanupError(err);
         }
@@ -792,7 +759,6 @@ export async function purgeSqlitePersistenceAsync({
   ctx = null,
   targetSids,
   discoveredWorkDir = '',
-  discoveredToken = '',
   otherLiveSids = new Set(),
   otherLiveWorkDirs = new Set(),
 } = {}) {
@@ -820,7 +786,6 @@ export async function purgeSqlitePersistenceAsync({
           sqlitePath,
           targetSids,
           discoveredWorkDir,
-          discoveredToken,
           otherLiveSids,
           otherLiveWorkDirs,
           harvestedDigestsOut: harvestedDigests,
@@ -839,7 +804,6 @@ export async function purgeSqlitePersistenceAsync({
             sqlitePath,
             targetSids,
             discoveredWorkDir,
-            discoveredToken,
             otherLiveSids,
             otherLiveWorkDirs,
             harvestedDigestsOut: harvestedDigests,
@@ -871,7 +835,6 @@ export function purgeSqlitePersistenceSync({
   dshHome,
   targetSids,
   discoveredWorkDir = '',
-  discoveredToken = '',
   otherLiveSids = new Set(),
   otherLiveWorkDirs = new Set(),
 } = {}) {
@@ -892,7 +855,6 @@ export function purgeSqlitePersistenceSync({
           sqlitePath,
           targetSids,
           discoveredWorkDir,
-          discoveredToken,
           otherLiveSids,
           otherLiveWorkDirs,
           harvestedDigestsOut: harvestedDigests,

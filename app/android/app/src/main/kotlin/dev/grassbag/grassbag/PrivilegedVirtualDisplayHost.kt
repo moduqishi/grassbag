@@ -251,48 +251,48 @@ internal class PrivilegedVirtualDisplayCore(
         privilegedContext.getSystemService(InputManager::class.java)
     }
 
-    private val setInputDisplayIdMethod by lazy {
-        runCatching {
-            InputEvent::class.java.getDeclaredMethod("setDisplayId", Int::class.javaPrimitiveType).apply {
-                isAccessible = true
-            }
-        }.getOrNull()
-    }
+    @Volatile
+    private var cachedSetDisplayIdMethod: java.lang.reflect.Method? = null
 
-    private val injectInputEventMethod by lazy {
-        runCatching {
-            InputManager::class.java.getMethod(
-                "injectInputEvent",
-                InputEvent::class.java,
-                Int::class.javaPrimitiveType
-            )
-        }.getOrNull()
-    }
+    @Volatile
+    private var cachedInjectInputMethod: java.lang.reflect.Method? = null
 
-    private val atmsInstance by lazy {
-        runCatching {
-            Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
-        }.getOrNull()
-    }
+    @Volatile
+    private var cachedAtmsService: Any? = null
 
-    private val getAllRootTaskInfosOnDisplayMethod by lazy {
-        runCatching {
-            Class.forName("android.app.IActivityTaskManager")
-                .getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
-        }.getOrNull()
-    }
+    @Volatile
+    private var cachedRootTasksMethod: java.lang.reflect.Method? = null
 
-    private val removeTaskMethod by lazy {
-        runCatching {
-            Class.forName("android.app.IActivityTaskManager")
-                .getMethod("removeTask", Int::class.javaPrimitiveType)
-        }.getOrNull()
-    }
+    @Volatile
+    private var cachedRemoveTaskMethod: java.lang.reflect.Method? = null
 
     private val runningTaskDisplayIdField by lazy {
         runCatching {
             ActivityManager.RunningTaskInfo::class.java.getField("displayId")
         }.getOrNull()
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun ensureAtmsReflection(): Pair<Any?, java.lang.reflect.Method?> {
+        var svc = cachedAtmsService
+        var query = cachedRootTasksMethod
+        if (svc == null || query == null) {
+            svc = runCatching {
+                Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
+            }.getOrNull()
+            val iface = runCatching { Class.forName("android.app.IActivityTaskManager") }.getOrNull()
+            query = runCatching {
+                iface?.getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
+            }.getOrNull()
+            if (cachedRemoveTaskMethod == null) {
+                cachedRemoveTaskMethod = runCatching {
+                    iface?.getMethod("removeTask", Int::class.javaPrimitiveType)
+                }.getOrNull()
+            }
+            cachedAtmsService = svc
+            cachedRootTasksMethod = query
+        }
+        return svc to query
     }
 
     private var virtualDisplay: VirtualDisplay? = null
@@ -474,8 +474,7 @@ internal class PrivilegedVirtualDisplayCore(
         var topPkg: String? = null
         var topAct: String? = null
 
-        val atms = atmsInstance
-        val method = getAllRootTaskInfosOnDisplayMethod
+        val (atms, method) = ensureAtmsReflection()
         if (atms != null && method != null) {
             val rows = runCatching { method.invoke(atms, displayId) as? List<*> }.getOrNull()
             if (rows != null) {
@@ -521,7 +520,9 @@ internal class PrivilegedVirtualDisplayCore(
                 val d = runCatching { dispField.getInt(info) }.getOrDefault(-1)
                 if (d != displayId) continue
                 @Suppress("DEPRECATION")
-                val tId = runCatching { info.taskId }.getOrDefault(-1)
+                val tId = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.taskId else info.id
+                }.getOrDefault(-1)
                 if (tId > 0) taskIds.add(tId)
                 val pkg = info.topActivity?.packageName ?: info.baseActivity?.packageName
                 if (!pkg.isNullOrBlank()) {
@@ -679,7 +680,12 @@ internal class PrivilegedVirtualDisplayCore(
         }
     }
 
-    @SuppressLint("BlockedPrivateApi")
+    /**
+     * Runs exclusively inside the `shell`-uid (`UID 2000`) or `root`-uid (`UID 0`) privileged
+     * process (Shizuku `UserService` or `app_process`), where ART's app-sandbox hidden-API
+     * restriction that Lint models for `targetSdk` does not apply.
+     */
+    @SuppressLint("BlockedPrivateApi", "PrivateApi")
     private fun injectEventToOwnedDisplay(
         event: InputEvent,
         expectedDisplayId: Int,
@@ -690,8 +696,18 @@ internal class PrivilegedVirtualDisplayCore(
         if (!disp.isValid || dispId <= Display.DEFAULT_DISPLAY || dispId != expectedDisplayId) {
             return false
         }
-        val setter = setInputDisplayIdMethod ?: return false
-        val injector = injectInputEventMethod ?: return false
+        val setter = cachedSetDisplayIdMethod ?: runCatching {
+            InputEvent::class.java.getDeclaredMethod("setDisplayId", Int::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }.also { cachedSetDisplayIdMethod = it }
+        }.getOrNull() ?: return false
+        val injector = cachedInjectInputMethod ?: runCatching {
+            InputManager::class.java.getMethod(
+                "injectInputEvent",
+                InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            ).also { cachedInjectInputMethod = it }
+        }.getOrNull() ?: return false
         val im = inputManager ?: return false
         setter.invoke(event, dispId)
         val mode = if (waitForFinish) INJECT_MODE_WAIT_FOR_FINISH else INJECT_MODE_ASYNC
@@ -909,8 +925,8 @@ internal class PrivilegedVirtualDisplayCore(
             // Proactively remove root tasks hosted on this virtual display before & during release
             // so even non-compliant OEM ROMs never attempt to reparent tasks onto Display 0.
             val snap = runCatching { inspectTasksOnDisplay(prevId) }.getOrNull()
-            val atms = atmsInstance
-            val rm = removeTaskMethod
+            val (atms, _) = ensureAtmsReflection()
+            val rm = cachedRemoveTaskMethod
             if (snap != null && atms != null && rm != null) {
                 for (taskId in snap.taskIds) {
                     runCatching { rm.invoke(atms, taskId) }
@@ -937,6 +953,7 @@ internal class PrivilegedVirtualDisplayCore(
         return prevId
     }
 
+    @SuppressLint("PrivateApi")
     private fun applyHideImePolicy(displayId: Int): Boolean = runCatching {
         val sm = Class.forName("android.os.ServiceManager")
         val binder = sm.getMethod("getService", String::class.java).invoke(null, "window") as? IBinder

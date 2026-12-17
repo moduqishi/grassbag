@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
@@ -17,16 +18,10 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Display
-import android.view.InputDevice
-import android.view.InputEvent
-import android.view.KeyCharacterMap
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
 import org.json.JSONObject
-import rikka.shizuku.ShizukuBinderWrapper
-import rikka.shizuku.SystemServiceHelper
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
@@ -164,12 +159,6 @@ object VirtualDisplayController {
     private var cachedHostStateDisplayId: Int = Display.INVALID_DISPLAY
     @Volatile
     private var cachedHostState: PrivilegedVirtualDisplayClient.DisplayHostState? = null
-
-    private val inputReflectionLock = Any()
-    @Volatile
-    private var cachedInputSetDisplayId: java.lang.reflect.Method? = null
-    @Volatile
-    private var inputReflectionAttempted: Boolean = false
 
     init {
         PrivilegedVirtualDisplayClient.setOnRemoteDiedListener {
@@ -677,21 +666,7 @@ object VirtualDisplayController {
             override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
             override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
         }
-        val vd = runCatching {
-            dm.createVirtualDisplay(
-                "GrassBagFixturePresentation",
-                w,
-                h,
-                dpi,
-                targetSurface,
-                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or FLAG_DESTROY_CONTENT_ON_REMOVAL,
-                callback,
-                handler
-            )
-        }.getOrElse { err ->
-            lastError = "${err.javaClass.simpleName}: ${err.message}"
-            null
-        }
+        val vd = createFixturePresentationDisplay(dm, w, h, dpi, targetSurface, callback, handler)
         val dispId = runCatching { vd?.display?.takeIf { it.isValid }?.displayId ?: Display.INVALID_DISPLAY }
             .getOrDefault(Display.INVALID_DISPLAY)
         if (vd == null || dispId <= Display.DEFAULT_DISPLAY) {
@@ -729,6 +704,31 @@ object VirtualDisplayController {
         }
         notifyStateChanged()
         return started
+    }
+
+    @SuppressLint("WrongConstant")
+    private fun createFixturePresentationDisplay(
+        dm: DisplayManager,
+        w: Int,
+        h: Int,
+        dpi: Int,
+        targetSurface: Surface,
+        callback: VirtualDisplay.Callback,
+        handler: Handler
+    ): VirtualDisplay? = runCatching {
+        dm.createVirtualDisplay(
+            "GrassBagFixturePresentation",
+            w,
+            h,
+            dpi,
+            targetSurface,
+            FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or FLAG_DESTROY_CONTENT_ON_REMOVAL,
+            callback,
+            handler
+        )
+    }.getOrElse { err ->
+        lastError = "${err.javaClass.simpleName}: ${err.message}"
+        null
     }
 
     private fun waitForPublicDisplayRegistration(
@@ -1311,12 +1311,13 @@ object VirtualDisplayController {
     }
 
     // -------------------------------------------------------------------------
-    // Privileged Sub-3ms Input Injection (PrivilegedHost -> Shizuku IInput -> A11y -> Shell)
+    // Privileged Sub-3ms Input Injection (PrivilegedHost UID 2000/0 -> Public A11y -> Shell)
     // -------------------------------------------------------------------------
 
     /**
      * Real-time 1:1 streaming touch injection for user interactive Takeover ("接管") inside
-     * [VirtualDisplayMonitorOverlay]. Runs directly over Binder into `UID 2000` `InputManager`.
+     * [VirtualDisplayMonitorOverlay]. Runs directly over Binder into `UID 2000` `InputManager`
+     * without any hidden-API reflection inside the app UID process.
      */
     internal fun injectLiveTouchMotion(
         action: Int,
@@ -1330,56 +1331,16 @@ object VirtualDisplayController {
         val cx = x.coerceIn(0f, (currentWidth - 1).coerceAtLeast(1).toFloat())
         val cy = y.coerceIn(0f, (currentHeight - 1).coerceAtLeast(1).toFloat())
         if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
-            if (PrivilegedVirtualDisplayClient.injectMotionEvent(expectedDisplayId, action, cx, cy, downTime, eventTime)) {
-                return true
-            }
-        }
-        val ev = MotionEvent.obtain(downTime, eventTime, action, cx, cy, 0).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
-        }
-        return try {
-            injectEventDirectViaShizuku(ev, expectedDisplayId)
-        } finally {
-            ev.recycle()
-        }
-    }
-
-    private fun setInputEventDisplayId(event: InputEvent, displayId: Int): Boolean {
-        if (!inputReflectionAttempted) {
-            synchronized(inputReflectionLock) {
-                if (!inputReflectionAttempted) {
-                    cachedInputSetDisplayId = runCatching {
-                        InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
-                    }.getOrNull()
-                    inputReflectionAttempted = true
-                }
-            }
-        }
-        val m = cachedInputSetDisplayId ?: return false
-        return runCatching {
-            m.invoke(event, displayId)
-            true
-        }.getOrDefault(false)
-    }
-
-    private fun injectEventDirectViaShizuku(event: InputEvent, displayId: Int): Boolean {
-        if (!AdbPrivilegeController.isShizukuAuthorized() || !AdbPrivilegeController.isShizukuHealthy(forceProbe = false)) {
-            return false
-        }
-        if (!setInputEventDisplayId(event, displayId)) return false
-        return runCatching {
-            val rawBinder = SystemServiceHelper.getSystemService("input") ?: return@runCatching false
-            val wrapped = ShizukuBinderWrapper(rawBinder)
-            val stubClass = Class.forName("android.hardware.input.IInputManager\$Stub")
-            val asInterface = stubClass.getMethod("asInterface", android.os.IBinder::class.java)
-            val iInputManager = asInterface.invoke(null, wrapped) ?: return@runCatching false
-            val injectMethod = iInputManager.javaClass.getMethod(
-                "injectInputEvent",
-                InputEvent::class.java,
-                Int::class.javaPrimitiveType
+            return PrivilegedVirtualDisplayClient.injectMotionEvent(
+                expectedDisplayId,
+                action,
+                cx,
+                cy,
+                downTime,
+                eventTime
             )
-            (injectMethod.invoke(iInputManager, event, 2) as? Boolean) == true
-        }.getOrDefault(false)
+        }
+        return false
     }
 
     fun injectTap(
@@ -1406,7 +1367,7 @@ object VirtualDisplayController {
             durationMs = dur
         )
 
-        // Tier 0: Direct Binder call into our PrivilegedVirtualDisplayHost (works for BOTH Shizuku & Wireless ADB!)
+        // Tier 1: Direct Binder call into our PrivilegedVirtualDisplayHost (UID 2000 / UID 0)
         if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
             val allowed = withDeferredInputFrame(frame) { true } == true
             if (!allowed) return inputFrameError(dispId)
@@ -1422,40 +1383,7 @@ object VirtualDisplayController {
             }
         }
 
-        // Tier 1: Direct Shizuku IInputManager
-        val now = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cx, cy, 0).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
-        }
-        val directDownOk = try {
-            (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false)
-        } finally {
-            down.recycle()
-        }
-        if (directDownOk) {
-            if (dur > 0L) runCatching { Thread.sleep(dur) }
-            val upTime = SystemClock.uptimeMillis()
-            val up = MotionEvent.obtain(now, upTime, MotionEvent.ACTION_UP, cx, cy, 0).apply {
-                source = InputDevice.SOURCE_TOUCHSCREEN
-            }
-            val directUpOk = try {
-                (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(up, dispId) } ?: false)
-            } finally {
-                up.recycle()
-            }
-            if (directUpOk) {
-                return JSONObject()
-                    .put("ok", true)
-                    .put("x", cx)
-                    .put("y", cy)
-                    .put("display", "virtual")
-                    .put("displayId", dispId)
-                    .put("via", "shizuku_iinput")
-            }
-            return incompleteVirtualInput(dispId)
-        }
-
-        // Tier 2: AccessibilityService multi-display gesture
+        // Tier 2: Public AccessibilityService multi-display gesture (API 30+ GestureDescription.Builder.setDisplayId)
         if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1517,7 +1445,7 @@ object VirtualDisplayController {
             vWidth = currentWidth, vHeight = currentHeight, durationMs = dur
         )
 
-        // Tier 0: Direct Binder call into PrivilegedVirtualDisplayHost
+        // Tier 1: Direct Binder call into PrivilegedVirtualDisplayHost (UID 2000 / UID 0)
         if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
             val allowed = withDeferredInputFrame(frame) { true } == true
             if (!allowed) return inputFrameError(dispId)
@@ -1532,48 +1460,7 @@ object VirtualDisplayController {
             }
         }
 
-        // Tier 1: Direct Shizuku IInputManager smooth multi-step swipe
-        if (AdbPrivilegeController.isShizukuAuthorized() && AdbPrivilegeController.isShizukuHealthy(forceProbe = false)) {
-            val downTime = SystemClock.uptimeMillis()
-            val steps = (dur / 16L).toInt().coerceIn(5, 24)
-            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx1, cy1, 0).apply {
-                source = InputDevice.SOURCE_TOUCHSCREEN
-            }
-            val started = try { (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(down, dispId) } ?: false) } finally { down.recycle() }
-            if (started) {
-                val stepSleep = (dur / steps).coerceAtLeast(8L)
-                for (i in 1..steps) {
-                    runCatching { Thread.sleep(stepSleep) }
-                    val frac = i.toFloat() / steps.toFloat()
-                    val mx = cx1 + (cx2 - cx1) * frac
-                    val my = cy1 + (cy2 - cy1) * frac
-                    val ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, mx, my, 0).apply {
-                        source = InputDevice.SOURCE_TOUCHSCREEN
-                    }
-                    try {
-                        val sent = withCurrentInputFrame(frame) { injectEventDirectViaShizuku(ev, dispId) }
-                        if (sent != true) return incompleteVirtualInput(dispId)
-                    } finally {
-                        ev.recycle()
-                    }
-                }
-                val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx2, cy2, 0).apply {
-                    source = InputDevice.SOURCE_TOUCHSCREEN
-                }
-                val ended = try { (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(up, dispId) } ?: false) } finally { up.recycle() }
-                if (ended) {
-                    return JSONObject()
-                        .put("ok", true)
-                        .put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
-                        .put("display", "virtual")
-                        .put("displayId", dispId)
-                        .put("via", "shizuku_iinput")
-                }
-                return incompleteVirtualInput(dispId)
-            }
-        }
-
-        // Tier 2: AccessibilityService multi-display gesture
+        // Tier 2: Public AccessibilityService multi-display gesture (API 30+)
         if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1625,7 +1512,7 @@ object VirtualDisplayController {
             else -> return JSONObject().put("ok", false).put("reason", "unsupported_virtual_key:$action")
         }
 
-        // Tier 0: Direct Binder call into PrivilegedVirtualDisplayHost
+        // Tier 1: Direct Binder call into PrivilegedVirtualDisplayHost (UID 2000 / UID 0)
         if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
             val allowed = withDeferredInputFrame(frame) { true } == true
             if (!allowed) return inputFrameError(dispId)
@@ -1638,28 +1525,6 @@ object VirtualDisplayController {
                     .put("displayId", dispId)
                     .put("via", "privileged_host_input")
             }
-        }
-
-        // Tier 1: Direct Shizuku KeyEvent scoped to `displayId`
-        val now = SystemClock.uptimeMillis()
-        val kDown = KeyEvent(
-            now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
-        )
-        if (withDeferredInputFrame(frame) { injectEventDirectViaShizuku(kDown, dispId) } == true) {
-            val kUp = KeyEvent(
-                now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0, 0,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
-            )
-            if (withCurrentInputFrame(frame) { injectEventDirectViaShizuku(kUp, dispId) } != true) {
-                return incompleteVirtualInput(dispId)
-            }
-            return JSONObject()
-                .put("ok", true)
-                .put("action", norm)
-                .put("display", "virtual")
-                .put("displayId", dispId)
-                .put("via", "shizuku_iinput")
         }
 
         // Tier 2: `input -d <id> keyevent <code>`

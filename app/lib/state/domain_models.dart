@@ -165,14 +165,17 @@ class SessionGoalRecord {
     required this.status, // active | paused | completed | blocked
     this.progressPct = 0,
     this.revision = 0,
-    this.activation = 'disarmed', // armed | disarmed
+    this.activation = 'disarmed', // armed | disarmed | unknown
     this.roundsStarted = 0,
     this.maxGoalRounds,
     this.blockedReasonCode,
     this.blockedReasonMessage,
   });
 
-  factory SessionGoalRecord.fromJson(Map<String, dynamic> rawMap) {
+  factory SessionGoalRecord.fromJson(
+    Map<String, dynamic> rawMap, {
+    bool legacyActivation = false,
+  }) {
     // Unwrap DSH `GoalProjection = { goal: GoalSnapshot, roundsStarted, createdAt, updatedAt }`
     // seamlessly alongside direct `GoalView` / `GoalSnapshot` maps!
     final nestedGoal = rawMap['goal'];
@@ -202,9 +205,10 @@ class SessionGoalRecord {
     final normStatus = rawStatus == 'complete' ? 'completed' : rawStatus;
     // A durable GoalProjection contains phase, but never confers the live
     // worker's activation. Only an explicit live DSH receipt can arm it.
-    final activation = normStatus == 'active' && m['activation'] == 'armed'
-        ? 'armed'
-        : 'disarmed';
+    final activation = !legacyActivation &&
+            normStatus == 'active' && m['activation'] != 'armed' && m['activation'] != 'disarmed'
+        ? 'unknown'
+        : (normStatus == 'active' && m['activation'] == 'armed' ? 'armed' : 'disarmed');
     final blockedObj = m['blockedReason'];
     String? blockedCode = m['blockedReasonCode']?.toString();
     String? blockedMsg = m['blockedReasonMessage']?.toString();
@@ -258,8 +262,14 @@ class SessionGoalRecord {
   /// A same-session lightweight projection refresh cannot erase the live
   /// activation for the exact same ref. A changed id or revision needs a new
   /// live receipt before the app can say that DSH is continuing work.
-  SessionGoalRecord withMatchingLiveActivation(List<SessionGoalRecord> current) {
-    if (status != 'active' || id.isEmpty || revision <= 0) return this;
+  SessionGoalRecord withMatchingLiveActivation(
+    List<SessionGoalRecord> current, {
+    bool legacyActivation = false,
+  }) {
+    if ((legacyActivation ? status != 'active' : !isActivationUnknown) ||
+        id.isEmpty || revision <= 0) {
+      return this;
+    }
     for (final previous in current) {
       if (previous.id == id && previous.revision == revision && previous.isArmed) {
         return copyWith(activation: 'armed');
@@ -274,6 +284,7 @@ class SessionGoalRecord {
   bool get isBlocked => status == 'blocked';
   bool get isDisarmed => status == 'active' && activation == 'disarmed';
   bool get isArmed => status == 'active' && activation == 'armed';
+  bool get isActivationUnknown => status == 'active' && !isArmed && !isDisarmed;
 
   String get statusLabel {
     if (isDraft) return '目标草稿';
@@ -281,6 +292,7 @@ class SessionGoalRecord {
     if (isBlocked) return '已阻塞';
     if (isPaused) return '已暂停';
     if (isDisarmed) return '待恢复';
+    if (isActivationUnknown) return '目标状态待确认';
     if (maxGoalRounds != null && maxGoalRounds! > 0) {
       return '第 $roundsStarted / $maxGoalRounds 轮';
     }

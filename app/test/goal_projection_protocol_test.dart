@@ -24,8 +24,9 @@ void main() {
       'roundsStarted': 2,
     });
     expect(goal.isArmed, isFalse);
-    expect(goal.isDisarmed, isTrue);
-    expect(goal.statusLabel, '待恢复');
+    expect(goal.isDisarmed, isFalse);
+    expect(goal.isActivationUnknown, isTrue);
+    expect(goal.statusLabel, '目标状态待确认');
     expect(goal.revision, 4);
     expect(goal.roundsStarted, 2);
     expect(goal.maxGoalRounds, 3);
@@ -62,8 +63,21 @@ void main() {
         .withMatchingLiveActivation([live]).isArmed, isTrue);
     expect(SessionGoalRecord.fromJson({'goal': {...record, 'revision': 5}})
         .withMatchingLiveActivation([live]).isArmed, isFalse);
+    expect(SessionGoalRecord.fromJson({...record, 'activation': 'disarmed'})
+        .withMatchingLiveActivation([live]).isDisarmed, isTrue);
     expect(SessionGoalRecord.fromJson({'goal': {...record, 'id': 'unrelated'}})
         .withMatchingLiveActivation([live]).isArmed, isFalse);
+  });
+
+  test('legacy temporary Goal activation still uses its original fallback', () {
+    final projected = SessionGoalRecord.fromJson(
+      {'goal': record},
+      legacyActivation: true,
+    );
+    final live = SessionGoalRecord.fromJson({...record, 'activation': 'armed'});
+    expect(projected.isDisarmed, isTrue);
+    expect(projected.statusLabel, '待恢复');
+    expect(projected.withMatchingLiveActivation([live], legacyActivation: true).isArmed, isTrue);
   });
 
   testWidgets('Android Goal strip distinguishes draft and live controls', (t) async {
@@ -84,8 +98,8 @@ void main() {
       child: const GrassBagApp(skipLaunchGate: true),
     ));
     await t.pumpAndSettle();
-    expect(find.text('待恢复'), findsOneWidget);
-    expect(find.byTooltip('继续目标'), findsOneWidget);
+    expect(find.text('目标状态待确认'), findsOneWidget);
+    expect(find.byTooltip('继续目标'), findsNothing);
     expect(find.byTooltip('暂停目标'), findsNothing);
     ctrl.state = ctrl.state.copyWith(goals: [
       SessionGoalRecord.fromJson({...record, 'activation': 'armed', 'roundsStarted': 2}),
@@ -106,7 +120,8 @@ void main() {
     final unknown = SessionGoalRecord.fromJson({...record, 'activation': 'future-state'});
     final completed = SessionGoalRecord.fromJson({...record, 'phase': 'complete'});
     expect(unknown.isArmed, isFalse);
-    expect(unknown.isDisarmed, isTrue);
+    expect(unknown.isDisarmed, isFalse);
+    expect(unknown.isActivationUnknown, isTrue);
     expect(completed.isCompleted, isTrue);
     expect(completed.progressPct, 100);
   });

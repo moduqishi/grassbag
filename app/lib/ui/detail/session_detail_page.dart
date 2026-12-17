@@ -3073,23 +3073,33 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           if (!g.isCompleted) ...[
-                            if (!g.isDraft) GrassBagSpringTap(
-                              onTap: () => ctrl.updateGoalStatus(
-                                g.id,
-                                g.isArmed ? 'paused' : 'active',
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                                child: Text(
-                                  g.isArmed ? '暂停' : '恢复执行',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: g.isArmed ? t.text2 : t.primary,
+                            if (!g.isDraft &&
+                                (state.isTemporaryChat || !g.isActivationUnknown || state.canReadGoalActivation))
+                              GrassBagSpringTap(
+                                onTap: () {
+                                  final status = g.isArmed ? 'paused' : 'active';
+                                  if (state.isTemporaryChat) {
+                                    ctrl.updateGoalStatus(g.id, status);
+                                  } else if (g.isActivationUnknown) {
+                                    ctrl.refreshGoalActivation(state.chatScope, g);
+                                  } else {
+                                    ctrl.updateOrdinaryGoalStatus(g, status, owner: state.chatScope);
+                                  }
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                  child: Text(
+                                    !state.isTemporaryChat && g.isActivationUnknown
+                                        ? '刷新目标状态'
+                                        : (g.isArmed ? '暂停' : '恢复执行'),
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: g.isArmed ? t.text2 : t.primary,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
                             GrassBagSpringTap(
                               onTap: () => _openAddGoalSheet(context, state.chatScope, existing: g),
                               child: Padding(
@@ -3101,7 +3111,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                               ),
                             ),
                             if (!g.isDraft) GrassBagSpringTap(
-                              onTap: () => ctrl.updateGoalStatus(g.id, 'completed'),
+                              onTap: () {
+                                if (state.isTemporaryChat) {
+                                  ctrl.updateGoalStatus(g.id, 'completed');
+                                } else {
+                                  ctrl.updateOrdinaryGoalStatus(g, 'completed', owner: state.chatScope);
+                                }
+                              },
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                                 child: Text(

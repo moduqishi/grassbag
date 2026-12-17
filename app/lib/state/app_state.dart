@@ -1881,6 +1881,11 @@ class GrassBagAppState {
   bool get isDshConnected =>
       connectionPhase == ConnectionPhase.connected && activeHost.isConnectedUsable;
 
+  bool get canReadGoalActivation {
+    final goals = liveCapabilities?.domains['goals'];
+    return !isTemporaryChat && isDshConnected && goals != null && goals.ok && goals.features.contains('get');
+  }
+
   List<PermissionTier> get effectivePermissionTiers =>
       permissionTiers.isNotEmpty ? permissionTiers : kPermissionTiers;
 
@@ -11026,7 +11031,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ? (lightPostTurnSync
                   ? [
                       for (final projected in projectedGoals)
-                        projected.withMatchingLiveActivation(state.goals),
+                        projected.withMatchingLiveActivation(
+                          state.goals,
+                          legacyActivation: state.isTemporaryChat,
+                        ),
                     ]
                   : projectedGoals)
               : ((includeWorkbench && !lightPostTurnSync)
@@ -11880,16 +11888,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return out;
   }
 
-  static List<SessionGoalRecord> _parseGoalProjection(dynamic raw) {
+  List<SessionGoalRecord> _parseGoalProjection(dynamic raw) {
+    final legacyActivation = state.isTemporaryChat;
     if (raw is Map) {
       final map = Map<String, dynamic>.from(raw);
-      final rec = SessionGoalRecord.fromJson(map);
+      final rec = SessionGoalRecord.fromJson(map, legacyActivation: legacyActivation);
       if (rec.title.isNotEmpty) return [rec];
     }
     if (raw is List) {
       return raw
           .whereType<Map<dynamic, dynamic>>()
-          .map((e) => SessionGoalRecord.fromJson(Map<String, dynamic>.from(e)))
+          .map((e) => SessionGoalRecord.fromJson(
+                Map<String, dynamic>.from(e),
+                legacyActivation: legacyActivation,
+              ))
           .where((g) => g.title.isNotEmpty)
           .toList(growable: false);
     }
@@ -12005,7 +12017,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return out;
   }
 
-  static List<SessionGoalRecord> _parseGoalsResponse(Map<String, dynamic> resp) {
+  List<SessionGoalRecord> _parseGoalsResponse(Map<String, dynamic> resp) {
     final fromGoal = _parseGoalProjection(resp['goal']);
     if (fromGoal.isNotEmpty) return fromGoal;
     return _parseGoalProjection(resp['goals']);
@@ -15248,6 +15260,44 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {}
   }
 
+  final _goalActivationReads = <ChatSessionScope>{};
+
+  /// Read only. This never starts or retries a Goal action, even when the
+  /// reply proves that the selected goal is still active.
+  Future<void> refreshGoalActivation(ChatSessionScope owner, SessionGoalRecord selected) async {
+    final client = _liveClient;
+    final sid = owner.session;
+    if (!state.canReadGoalActivation || client == null || sid == null ||
+        state.chatScope != owner || !selected.isActivationUnknown || selected.revision < 1 ||
+        !state.goals.contains(selected) || !_goalActivationReads.add(owner)) {
+      return;
+    }
+    final hostGen = _hostConnectGen;
+    final bootId = state.liveCapabilities?.bootId;
+    final generation = ++_goalReadGeneration;
+    bool ownsRequest() => _isStillLive(client, gen: hostGen) &&
+        generation == _goalReadGeneration && state.liveCapabilities?.bootId == bootId &&
+        state.chatScope == owner && state.goals.contains(selected);
+    try {
+      final response = await client.getSessionGoals(sid);
+      if (!ownsRequest()) return;
+      final match = _parseGoalsResponse(response).where((goal) =>
+          goal.id == selected.id && goal.revision == selected.revision &&
+          goal.status == selected.status && !goal.isActivationUnknown).firstOrNull;
+      if (match == null) {
+        showToast('未能确认当前目标状态，请稍后刷新', tone: ToastTone.warn);
+        return;
+      }
+      state = state.copyWith(
+        goals: [for (final goal in state.goals) goal == selected ? goal.copyWith(activation: match.activation) : goal],
+      );
+    } catch (_) {
+      if (ownsRequest()) showToast('未能读取目标状态，请稍后重试', tone: ToastTone.warn);
+    } finally {
+      _goalActivationReads.remove(owner);
+    }
+  }
+
   Future<void> _createConfirmedGoal(
     GbridgeClient client,
     String sessionId, {
@@ -15383,6 +15433,62 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         await _refreshSessionGoalsOnly(sid);
       } catch (e) {
         if (!_isStillLive(client)) return;
+        if (state.activeSessionId == sid) {
+          state = state.copyWith(goals: prevGoals);
+        }
+        showError('更新目标状态失败', error: e);
+      }
+    }
+  }
+
+  // Ordinary actions bind to the displayed Goal. Temporary Chat keeps
+  // the preexisting ID-based action path above.
+  Future<void> updateOrdinaryGoalStatus(
+    SessionGoalRecord target,
+    String status, {
+    required ChatSessionScope owner,
+  }) async {
+    final client = _liveClient;
+    if (owner.temporary || owner != state.chatScope || target.isDraft || target.isCompleted ||
+        !state.goals.contains(target)) {
+      return;
+    }
+    if (status != 'completed' && target.isActivationUnknown) {
+      return;
+    }
+    final id = target.id;
+    if (target.revision < 1) {
+      showToast('目标状态尚未确认，请刷新后再操作', tone: ToastTone.warn);
+      return;
+    }
+    final hostGen = _hostConnectGen;
+    final sid = owner.session;
+    final prevGoals = state.goals;
+    state = state.copyWith(
+      goals: [
+        for (final g in state.goals)
+          g.id == id
+              ? g.copyWith(status: status, progressPct: status == 'completed' ? 100 : g.progressPct)
+              : g,
+      ],
+    );
+    if (client != null && sid != null && !sid.startsWith('pending-session-')) {
+      bool stillOwnsAction() => _isStillLive(client, gen: hostGen) && state.chatScope == owner;
+      if (!stillOwnsAction()) return;
+      final act = status == 'paused' ? 'pause' : (status == 'completed' ? 'complete' : 'resume');
+      try {
+        await client.mutateSessionGoal(
+          sid,
+          action: act,
+          payload: {
+            'goalId': id,
+            'ref': {'id': target.id, 'revision': target.revision},
+          },
+        );
+        if (!stillOwnsAction()) return;
+        await _refreshSessionGoalsOnly(sid);
+      } catch (e) {
+        if (!stillOwnsAction()) return;
         if (state.activeSessionId == sid) {
           state = state.copyWith(goals: prevGoals);
         }

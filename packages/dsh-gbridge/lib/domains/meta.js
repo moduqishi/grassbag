@@ -260,6 +260,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
       terminal: { ok: has('terminal/list') || has('terminal/create'), features: (has('terminal/attach') || has('terminal/resize')) ? ['multiTab', 'resize'] : ['multiTab'] },
       subagents: { ok: has('subagents/prompt') || has('session/projections'), features: subagentFeatures },
       jobs: { ok: has('job/kill') || has('job/follow') },
+      goals: { ok: has('goals/get'), features: has('goals/get') ? ['get'] : [] },
       schedule: { ok: has('schedule/catalog') },
       plugins: { ok: has('pluginManager/listBundles') || has('pluginManager/listPlugins'), features: pluginFeatures },
       settings: { ok: has('settings/describe'), features: settingsFeatures },

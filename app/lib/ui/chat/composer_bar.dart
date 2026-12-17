@@ -12508,6 +12508,8 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
       appProvider.select(
         (s) => (
           isEmptyChat: s.isEmptyChat,
+          canReadGoalActivation: s.canReadGoalActivation,
+          goalOwner: s.chatScope,
           goals: s.goals,
           todos: s.todos,
           glassTier: s.glassTier,
@@ -12516,6 +12518,7 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
     );
     if (slice.isEmptyChat) return const SizedBox.shrink();
     final activeGoal = slice.goals.where((g) => !g.isCompleted).firstOrNull;
+    final activeGoalNeedsRead = !slice.goalOwner.temporary && activeGoal?.isActivationUnknown == true;
     final todos = slice.todos;
     if (activeGoal == null && todos.isEmpty) return const SizedBox.shrink();
 
@@ -12538,6 +12541,8 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
             final s = sheetRef.watch(
               appProvider.select(
                 (st) => (
+                  canReadGoalActivation: st.canReadGoalActivation,
+                  goalOwner: st.chatScope,
                   goals: st.goals,
                   todos: st.todos,
                   glassTier: st.glassTier,
@@ -12546,6 +12551,7 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
             );
             final c = sheetRef.read(appProvider.notifier);
             final curGoal = s.goals.where((g) => !g.isCompleted).firstOrNull;
+            final curGoalNeedsRead = !s.goalOwner.temporary && curGoal?.isActivationUnknown == true;
             return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -12600,20 +12606,30 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                         const SizedBox(height: 10),
                         Row(
                           children: [
-                            Expanded(
-                              child: GrassBagSecondaryGlassButton(
-                                label: curGoal.isArmed ? '暂停目标' : '恢复执行',
-                                height: 36,
-                                tier: s.glassTier,
-                                insideGlass: true,
-                                accentForeground: !curGoal.isArmed,
-                                onTap: () => c.updateGoalStatus(
-                                  curGoal.id,
-                                  curGoal.isArmed ? 'paused' : 'active',
+                            if (!curGoalNeedsRead || s.canReadGoalActivation)
+                              Expanded(
+                                child: GrassBagSecondaryGlassButton(
+                                  label: curGoalNeedsRead
+                                      ? '刷新目标状态'
+                                      : (curGoal.isArmed ? '暂停目标' : '恢复执行'),
+                                  height: 36,
+                                  tier: s.glassTier,
+                                  insideGlass: true,
+                                  accentForeground: !curGoal.isArmed,
+                                  onTap: () {
+                                    final status = curGoal.isArmed ? 'paused' : 'active';
+                                    if (s.goalOwner.temporary) {
+                                      c.updateGoalStatus(curGoal.id, status);
+                                    } else if (curGoalNeedsRead) {
+                                      c.refreshGoalActivation(s.goalOwner, curGoal);
+                                    } else {
+                                      c.updateOrdinaryGoalStatus(curGoal, status, owner: s.goalOwner);
+                                    }
+                                  },
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
+                            if (!curGoalNeedsRead || s.canReadGoalActivation)
+                              const SizedBox(width: 8),
                             Expanded(
                               child: GrassBagPrimaryGlassButton(
                                 label: '标记达成',
@@ -12621,7 +12637,11 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                                 tier: s.glassTier,
                                 insideGlass: true,
                                 onTap: () {
-                                  c.updateGoalStatus(curGoal.id, 'completed');
+                                  if (s.goalOwner.temporary) {
+                                    c.updateGoalStatus(curGoal.id, 'completed');
+                                  } else {
+                                    c.updateOrdinaryGoalStatus(curGoal, 'completed', owner: s.goalOwner);
+                                  }
                                   Navigator.of(ctx).pop();
                                 },
                               ),
@@ -12758,19 +12778,30 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                 ),
               ),
             ),
-            if (activeGoal != null && !activeGoal.isDraft) ...[
+            if (activeGoal != null && !activeGoal.isDraft &&
+                (!activeGoalNeedsRead || slice.canReadGoalActivation)) ...[
               const SizedBox(width: 2),
               Tooltip(
-                message: activeGoal.isArmed ? '暂停目标' : '继续目标',
+                message: activeGoalNeedsRead
+                    ? '刷新目标状态'
+                    : (activeGoal.isArmed ? '暂停目标' : '继续目标'),
                 excludeFromSemantics: true,
                 child: Semantics(
                   button: true,
-                  label: activeGoal.isArmed ? '暂停目标' : '继续目标',
+                  label: activeGoalNeedsRead
+                      ? '刷新目标状态'
+                      : (activeGoal.isArmed ? '暂停目标' : '继续目标'),
                   child: GrassBagSpringTap(
-                    onTap: () => ctrl.updateGoalStatus(
-                      activeGoal.id,
-                      activeGoal.isArmed ? 'paused' : 'active',
-                    ),
+                    onTap: () {
+                      final status = activeGoal.isArmed ? 'paused' : 'active';
+                      if (slice.goalOwner.temporary) {
+                        ctrl.updateGoalStatus(activeGoal.id, status);
+                      } else if (activeGoalNeedsRead) {
+                        ctrl.refreshGoalActivation(slice.goalOwner, activeGoal);
+                      } else {
+                        ctrl.updateOrdinaryGoalStatus(activeGoal, status, owner: slice.goalOwner);
+                      }
+                    },
                     pressedScale: 0.90,
                     haptic: true,
                     child: SizedBox(
@@ -12778,7 +12809,9 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
                       height: 36,
                       child: Center(
                         child: Icon(
-                          activeGoal.isArmed ? CupertinoIcons.pause_fill : CupertinoIcons.play_fill,
+                          activeGoalNeedsRead
+                              ? CupertinoIcons.arrow_clockwise
+                              : (activeGoal.isArmed ? CupertinoIcons.pause_fill : CupertinoIcons.play_fill),
                           size: 14,
                           color: accentCol,
                         ),

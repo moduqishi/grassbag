@@ -266,6 +266,7 @@ test('HTTP auth guard, capabilities, overview, normalized turns, lazy tool outpu
 
   // 2. Authenticated capabilities
   const caps = await httpJson({ host: '127.0.0.1', port, path: `${PREFIX}/capabilities` }, { headers: authHeaders });
+  assert.deepEqual(caps.json.domains.goals, { ok: true, features: ['get'] });
   assert.equal(caps.status, 200);
   assert.equal(caps.json.v, 1);
   assert.equal(caps.json.bootId, 'boot-test-1');

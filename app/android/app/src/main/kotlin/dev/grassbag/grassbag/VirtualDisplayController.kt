@@ -1381,6 +1381,9 @@ object VirtualDisplayController {
                     .put("displayId", dispId)
                     .put("via", "privileged_host_input")
             }
+            // A false receipt does not prove the tap was never sent. Replaying on
+            // another channel could repeat a touch after partial input or a lost reply.
+            return incompleteVirtualInput(dispId)
         }
 
         // Tier 2: Public AccessibilityService multi-display gesture (API 30+ GestureDescription.Builder.setDisplayId)

@@ -6,6 +6,7 @@
 #include <string.h>
 
 typedef int (*gb_node_start_fn)(int argc, char *argv[]);
+static NSInteger const gb_minimum_mobile_os_major = 17;
 
 @interface GbNodeSpec : NSObject
 @property (nonatomic, copy) NSArray<NSString *> *args;
@@ -109,14 +110,26 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   return fn != NULL;
 }
 
-- (NSString *)unsupportedReason {
-  NSOperatingSystemVersion ver = NSProcessInfo.processInfo.operatingSystemVersion;
-  if (ver.majorVersion < 17) {
-    return [NSString stringWithFormat:@"本机 Node 24 引擎要求 iOS / iPadOS 17.0 及以上（当前系统为 %ld.%ld），你仍可连接电脑或远程 DSH 服务。",
-            (long)ver.majorVersion, (long)ver.minorVersion];
+- (NSInteger)minimumOSMajor {
+  return gb_minimum_mobile_os_major;
+}
+
+- (NSString *)unsupportedCode {
+  if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < self.minimumOSMajor) {
+    return @"os_unsupported";
   }
-  if (!self.isSupported) {
-    return @"当前安装包未嵌入 NodeMobile.framework（请先执行 bash runtime/scripts/build-ios-vendors.sh 后重新构建）。";
+  return self.isSupported ? nil : @"host_unavailable";
+}
+
+- (NSString *)unsupportedReason {
+  NSString *code = self.unsupportedCode;
+  if ([code isEqualToString:@"os_unsupported"]) {
+    NSOperatingSystemVersion ver = NSProcessInfo.processInfo.operatingSystemVersion;
+    return [NSString stringWithFormat:@"本机运行要求 iOS / iPadOS %ld 或更新版本（当前版本为 %ld.%ld）。",
+            (long)self.minimumOSMajor, (long)ver.majorVersion, (long)ver.minorVersion];
+  }
+  if ([code isEqualToString:@"host_unavailable"]) {
+    return @"当前安装包不含可用的本机运行组件。";
   }
   return nil;
 }

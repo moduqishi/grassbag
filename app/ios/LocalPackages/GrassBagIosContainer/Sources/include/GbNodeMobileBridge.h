@@ -9,6 +9,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// True when `NodeMobile.framework` is embedded and the current iOS/iPadOS version (>= 17.0) supports it.
 @property (nonatomic, readonly) BOOL isSupported;
 
+/// Architecture-neutral preflight code; nil means this host can start the container runtime.
+@property (nonatomic, readonly, nullable) NSString *unsupportedCode;
+@property (nonatomic, readonly) NSInteger minimumOSMajor;
+
 /// Human-readable reason when `isSupported` is NO, or nil when supported.
 @property (nonatomic, readonly, nullable) NSString *unsupportedReason;
 

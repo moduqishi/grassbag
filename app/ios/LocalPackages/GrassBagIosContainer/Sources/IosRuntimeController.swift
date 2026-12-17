@@ -448,12 +448,16 @@ public final class IosRuntimeController {
     let effectiveMetered = (effectiveDelivery == "remote") ? metered : false
     let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
 
-    var effectiveError = err
-    if effectiveError == nil, let unsupported = GbNodeMobileBridge.shared.unsupportedReason {
-      effectiveError = unsupported
-    }
+    // Report eligibility in the existing status snapshot, independent of
+    // process health. An installed slot may still start without a manifest;
+    // the manifest is required for a fresh install or an explicit rebuild.
+    let runtimeHost = GbNodeMobileBridge.shared
+    let setupState = runtimeHost.unsupportedCode
+      ?? (manifest == nil && (!initDone || forRebuild) ? "manifest_missing" : "available")
 
     var map: [String: Any] = [
+      "localSetupState": setupState,
+      "minimumLocalOsMajor": runtimeHost.minimumOSMajor,
       "initialized": initDone,
       "containerExtracted": containerOk,
       "slotExtracted": slotOk,
@@ -502,7 +506,7 @@ public final class IosRuntimeController {
       "deviceAbi": "arm64",
       "sdkInt": osMajor,
     ]
-    if let e = effectiveError, !e.isEmpty {
+    if let e = err, !e.isEmpty {
       map["engineError"] = e
     }
     return map
@@ -1007,8 +1011,13 @@ public final class IosRuntimeController {
     } catch {
       let msg = error.localizedDescription
       stateLock.lock()
-      engineError = msg
+      let cancelled = bootstrapCancelled
+      engineError = cancelled ? nil : msg
       stateLock.unlock()
+      if cancelled {
+        emit("runtime_progress", ["percent": 0, "message": "已暂停下载", "stage": "", "canCancel": false])
+        return ["ok": false, "cancelled": true]
+      }
       emit("runtime_progress", ["percent": 0, "message": msg, "stage": "", "canCancel": false])
       appendLog("[grassbag-ios] 部署失败：\(msg)")
       return ["ok": false, "error": msg]

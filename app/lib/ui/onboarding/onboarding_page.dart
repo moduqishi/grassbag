@@ -42,7 +42,16 @@ class OnboardingPage extends ConsumerStatefulWidget {
 }
 
 // Local engine health is independent of whichever computer the app is talking to.
-enum _LocalStep { missing, deploying, starting, stopped, failed, ready }
+enum _LocalStep {
+  checking,
+  blocked,
+  missing,
+  deploying,
+  starting,
+  stopped,
+  failed,
+  ready,
+}
 
 class _OnboardingPageState extends ConsumerState<OnboardingPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
@@ -53,6 +62,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   int _currentPage = 0;
   int _selectedMode = 0; // 0: Local container, 1: Remote PC/Server
   bool _bootstrapping = false;
+  bool _checkingLocal = false;
   bool _startingEngine = false;
   bool _finishing = false;
   bool _expandRemoteCardWhenConnected = false;
@@ -180,16 +190,39 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     if (_bootstrapping) return;
     setState(() => _bootstrapping = true);
     try {
-      await triggerLocalRuntimeBootstrapWithGuard(context, ref);
+      await triggerLocalRuntimeBootstrapWithGuard(
+        context,
+        ref,
+        stillApplicable: !_isIosDevice
+            ? null
+            : (status) => mounted &&
+                _currentPage == 1 &&
+                _selectedMode == 0 &&
+                status.localSetupState == LocalRuntimeSetupState.available,
+      );
     } finally {
       if (mounted) setState(() => _bootstrapping = false);
     }
   }
 
+  Future<void> _recheckLocalSetup() async {
+    if (_checkingLocal) return;
+    setState(() => _checkingLocal = true);
+    try {
+      await ref.read(appProvider.notifier)
+          .refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+    } finally {
+      if (mounted) setState(() => _checkingLocal = false);
+    }
+  }
+
+  void _showRemoteMode() => setState(() => _selectedMode = 1);
+
   Future<void> _startInstalledEngine() async {
     if (_startingEngine || _bootstrapping) return;
     final now = ref.read(appProvider).nativeRuntimeStatus;
-    if (!now.initialized || now.engineRunning || now.bootstrapActive || now.engineState == 'starting') {
+    if (!now.initialized || now.engineRunning || now.bootstrapActive ||
+        now.localSetupState.isBlocked || now.engineState == 'starting') {
       return;
     }
     setState(() => _startingEngine = true);
@@ -202,25 +235,75 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   }
 
   _LocalStep _localStep(NativeRuntimeStatus rt, bool deploying) {
+    if (_isIosDevice && rt.localSetupState.isBlocked) return _LocalStep.blocked;
     if (deploying) return _LocalStep.deploying;
     if (_startingEngine || rt.engineState == 'starting') return _LocalStep.starting;
-    if (rt.engineState == 'error') return _LocalStep.failed;
+    if (_isIosDevice && !rt.initialized &&
+        rt.localSetupState != LocalRuntimeSetupState.available) {
+      return _LocalStep.checking;
+    }
+    if (rt.engineState == 'error' ||
+        (_isIosDevice && !rt.initialized && (rt.engineError?.isNotEmpty ?? false))) {
+      return _LocalStep.failed;
+    }
     if (!rt.initialized) return _LocalStep.missing;
     return rt.engineRunning ? _LocalStep.ready : _LocalStep.stopped;
   }
 
-  Widget? _engineNotice(_LocalStep? step, NativeRuntimeStatus rt, ManagedHost activeHost, bool connected) {
+  Widget? _engineNotice(
+    _LocalStep? step,
+    NativeRuntimeStatus rt,
+    ManagedHost activeHost,
+    bool connected, {
+    required bool checking,
+  }) {
     final error = rt.engineError?.trim() ?? '';
+    final minimum = rt.minimumLocalOsMajor;
+    final (blockedTitle, blockedReason) = switch (rt.localSetupState) {
+      LocalRuntimeSetupState.osUnsupported => (
+        '系统版本不支持本机运行',
+        minimum == null
+            ? '请更新系统后重试，或先连接远程电脑。'
+            : '本机运行需要 iOS / iPadOS $minimum 或更新版本。你仍可以连接远程电脑。',
+      ),
+      LocalRuntimeSetupState.hostUnavailable => (
+        '当前安装包无法本机运行',
+        '当前安装包的本机运行组件不可用，下载环境无法解决。可以先连接远程电脑。',
+      ),
+      LocalRuntimeSetupState.manifestMissing => (
+        '当前安装包缺少本机安装信息',
+        '无法安全确认要下载的文件。可更换完整安装包，或先连接远程电脑。',
+      ),
+      _ => ('本机运行暂不可用', '你仍可以连接远程电脑。'),
+    };
     final notice = switch (step) {
+      _LocalStep.blocked => GrassBagStatusBanner(
+          tone: GrassBagBannerTone.warn,
+          icon: CupertinoIcons.exclamationmark_triangle_fill,
+          title: blockedTitle,
+          message: blockedReason,
+          padding: const EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
+      _LocalStep.checking => GrassBagStatusBanner(
+          tone: GrassBagBannerTone.info,
+          icon: CupertinoIcons.clock,
+          title: checking ? '正在检查本机运行条件…' : '暂无法确认本机运行条件',
+          message: '确认后才会提供下载。你也可以直接连接远程电脑。',
+          padding: const EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
       _LocalStep.failed => GrassBagStatusBanner(
           tone: GrassBagBannerTone.error,
           icon: CupertinoIcons.exclamationmark_triangle_fill,
           title: rt.initialized ? '本机引擎启动失败' : '本机环境部署失败',
-          message: error.isNotEmpty
+          message: !_isIosDevice && error.isNotEmpty
               ? error
               : rt.initialized
                   ? '可以重新启动引擎，无需重新下载环境。'
-                  : '请检查网络和剩余存储空间后重试。',
+                  : _isIosDevice
+                      ? '请检查网络和剩余存储空间后重试。已校验的下载文件会尽量保留。'
+                      : '请检查网络和剩余存储空间后重试。',
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -314,6 +397,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           activeHost: s.activeHost,
           hostsCount: s.hosts.length,
           nativeRuntimeStatus: s.nativeRuntimeStatus,
+          nativeStatusHydrated: s.nativeStatusHydrated,
           runtimeProgressPct: s.runtimeProgressPct,
           runtimeProgressMsg: s.runtimeProgressMsg,
           runtimeProgressCanCancel: s.runtimeProgressCanCancel,
@@ -537,6 +621,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                         isWide,
                         slice.glassTier,
                         rt,
+                        slice.nativeStatusHydrated,
                         slice.runtimeProgressPct,
                         slice.runtimeProgressMsg,
                         slice.runtimeProgressCanCancel,
@@ -780,6 +865,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     bool isWide,
     GrassBagGlassTier tier,
     NativeRuntimeStatus rt,
+    bool statusHydrated,
     int runtimeProgressPct,
     String runtimeProgressMsg,
     bool runtimeProgressCanCancel,
@@ -801,9 +887,15 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
         ? downloadAction
         : '$downloadAction（${rt.runtimeDownloadSummary}）';
     final localHasError = localStep == _LocalStep.failed;
+    final localBlocked = localStep == _LocalStep.blocked;
+    final localUnconfirmed = localStep == _LocalStep.checking;
+    final checking = _checkingLocal || !statusHydrated;
+    final liveConnection =
+        connectionPhase == ConnectionPhase.connected && activeHost.isConnectedUsable;
+    final showLocalReady = localReady &&
+        (!_isIosDevice || (activeHost.isLocal && liveConnection));
     final notice = _engineNotice(
-      localStep, rt, activeHost,
-      connectionPhase == ConnectionPhase.connected && activeHost.isConnectedUsable,
+      localStep, rt, activeHost, liveConnection, checking: checking,
     );
     final launcherDisplay = _isIosDevice
         ? 'iSH + NodeMobile 双层架构'
@@ -811,10 +903,17 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final localInstalled = _isMobileContainerDevice && rt.initialized;
     final localStopped = localStep == _LocalStep.stopped;
     final localStarting = localStep == _LocalStep.starting;
-    final desktopLocalConnected = !_isMobileContainerDevice &&
-        connectionPhase == ConnectionPhase.connected &&
-        activeHost.isLocal &&
-        activeHost.isConnectedUsable;
+    final desktopLocalConnected =
+        !_isMobileContainerDevice && activeHost.isLocal && liveConnection;
+    final mobileLocalSubtitle = switch (localStep) {
+      _LocalStep.blocked => '暂不可用',
+      _LocalStep.checking => '待检查',
+      _ => localInstalled
+          ? (localReady ? '引擎运行中' : '已安装')
+          : (isRemoteThin
+              ? rt.runtimeDownloadSummary
+              : (_isIosDevice ? '内置 Alpine' : '内置 Ubuntu')),
+    };
 
     return SingleChildScrollView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -858,16 +957,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           ? '本机独立运行'
                           : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
                       subtitle: _isMobileContainerDevice
-                          ? (localInstalled
-                              ? (localReady ? '引擎运行中' : '已安装')
-                              : (isRemoteThin
-                                  ? rt.runtimeDownloadSummary
-                                  : (_isIosDevice ? '内置 Alpine' : '内置 Ubuntu')))
+                          ? mobileLocalSubtitle
                           : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
-                      badge: localReady
+                      badge: showLocalReady
                           ? '已就绪'
-                          : (_isMobileContainerDevice && !localInstalled && !localHasError ? '推荐' : null),
-                      badgeOk: localReady,
+                          : (_isMobileContainerDevice && !localInstalled &&
+                                  !localHasError && !localBlocked && !localUnconfirmed
+                              ? '推荐' : null),
+                      badgeOk: showLocalReady,
                       selected: _selectedMode == 0,
                       onTap: () => setState(() => _selectedMode = 0),
                     ),
@@ -881,7 +978,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       badge: remoteConnected ? '已接入' : '免装插件',
                       badgeOk: remoteConnected,
                       selected: _selectedMode == 1,
-                      onTap: () => setState(() => _selectedMode = 1),
+                      onTap: _showRemoteMode,
                     ),
                   ),
                 ],
@@ -948,11 +1045,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          _isMobileContainerDevice
-                                              ? (_isIosDevice
-                                                  ? rt.containerVersion
-                                                  : '${rt.containerVersion} · $launcherDisplay')
-                                              : '自动连接本机 127.0.0.1:3080',
+                                          localBlocked || localUnconfirmed
+                                              ? '先检查运行条件'
+                                              : _isMobileContainerDevice
+                                                  ? (_isIosDevice
+                                                      ? rt.containerVersion
+                                                      : '${rt.containerVersion} · $launcherDisplay')
+                                                  : '自动连接本机 127.0.0.1:3080',
                                           style: TextStyle(fontSize: 11.5, color: t.text3),
                                         ),
                                       ],
@@ -960,9 +1059,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 12),
-                              Text(
-                                _isMobileContainerDevice
+                              if (!localBlocked && !localUnconfirmed) ...[
+                                const SizedBox(height: 12),
+                                Text(
+                                  _isMobileContainerDevice
                                     ? (localInstalled
                                         ? '工作区和工具在本机运行，无需电脑。使用云端模型仍需联网。'
                                         : isRemoteThin
@@ -971,8 +1071,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                                 : '下载支持断点续传和 SHA-256 校验。使用云端模型仍需联网。')
                                             : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
                                     : '当前为桌面 / Web 环境，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
-                                style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
-                              ),
+                                  style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                                ),
+                              ],
                               if (isBootstrappingNow) ...[
                                 const SizedBox(height: 14),
                                 GrassBagProgressBar(
@@ -988,7 +1089,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: Text(
-                                        runtimeProgressMsg.isNotEmpty
+                                        runtimeProgressMsg.isNotEmpty &&
+                                                (!_isIosDevice || runtimeProgressPct > 0)
                                             ? '$runtimeProgressMsg（$runtimeProgressPct%）'
                                             : '正在初始化本机 Linux 容器（$runtimeProgressPct%）…',
                                         style: TextStyle(fontSize: 12, color: t.text2),
@@ -1001,7 +1103,28 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 const SizedBox(height: 12),
                                 notice,
                               ],
-                              if (localStopped || (localHasError && localInstalled)) ...[
+                              if (localBlocked || localUnconfirmed) ...[
+                                const SizedBox(height: 14),
+                                if (localUnconfirmed && !checking) ...[
+                                  GrassBagSecondaryGlassButton(
+                                    label: '重新检查本机环境',
+                                    icon: CupertinoIcons.arrow_clockwise,
+                                    height: 44,
+                                    tier: tier,
+                                    insideGlass: true,
+                                    onTap: _recheckLocalSetup,
+                                  ),
+                                  const SizedBox(height: 8),
+                                ],
+                                GrassBagPrimaryGlassButton(
+                                  label: '改用远程连接',
+                                  icon: CupertinoIcons.desktopcomputer,
+                                  height: 44,
+                                  tier: tier,
+                                  insideGlass: true,
+                                  onTap: _showRemoteMode,
+                                ),
+                              ] else if (localStopped || (localHasError && localInstalled)) ...[
                                 const SizedBox(height: 14),
                                 GrassBagPrimaryGlassButton(
                                   label: localHasError ? '重试启动本机引擎' : '启动本机引擎',

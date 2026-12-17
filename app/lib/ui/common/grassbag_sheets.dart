@@ -10449,6 +10449,10 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
         );
         return null;
       }
+      if (fresh.localSetupState.isBlocked) {
+        ctrl.showToast('本机运行不可用，可以改用远程连接。', tone: ToastTone.warn);
+        return null;
+      }
       if (rebuild && fresh.bootstrapActive) {
         ctrl.showToast('本机环境正在准备中，请稍后重试', tone: ToastTone.info);
         return null;

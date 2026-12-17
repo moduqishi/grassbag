@@ -2666,12 +2666,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _setPlusOpen(bool open, {bool fromExternal = false}) {
-    // Android's compact drawer sits next to the focused editor. Explicit
-    // actions opening another route may dismiss the keyboard separately.
+    // Browsing the attachment menu need not end an ordinary Apple draft.
+    // A selected tool can dismiss focus before presenting its actual route.
+    final keepEditing = _useAndroidPlusDeck ||
+        (GrassBagAppleNativeUi.isIosOrIpad && !ref.read(appProvider).isTemporaryChat);
     final visibleAboveIme = MediaQuery.maybeOf(context);
     final imeTooTall = visibleAboveIme != null && visibleAboveIme.viewInsets.bottom > 0 &&
         visibleAboveIme.size.height - visibleAboveIme.viewInsets.bottom < 285;
-    if (open && widget.focusNode.hasFocus && (!_useAndroidPlusDeck || imeTooTall)) {
+    if (open && widget.focusNode.hasFocus && (!keepEditing || imeTooTall)) {
       widget.focusNode.unfocus();
     }
     if (_plusOpen == open) return;
@@ -2985,6 +2987,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _openExpandedComposerSheet() {
+    final openingState = GrassBagAppleNativeUi.isIosOrIpad
+        ? ref.read(appProvider)
+        : null;
+    final referenceOwner = openingState == null || openingState.isTemporaryChat
+        ? null
+        : (openingState.chatScope, openingState.newChatSignal);
     if (_plusOpen) _setPlusOpen(false);
     showGrassBagSheet<void>(
       context,
@@ -3012,6 +3020,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                   ? (editCtx.isFirstTurn ? '新会话重发' : '分支重发')
                   : '发送修改')
               : '发送';
+          final referenceParentRoute =
+              referenceOwner == null ? null : ModalRoute.of(sheetCtx);
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -3145,7 +3155,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                       icon: CupertinoIcons.at,
                       label: '引用文件',
                       accent: true,
-                      onTap: () => _openQuickReferenceModalSheet(sheetCtx),
+                      onTap: () => _openQuickReferenceModalSheet(
+                        sheetCtx,
+                        ordinaryOwner: referenceOwner,
+                        editorRoute: referenceParentRoute,
+                      ),
                     ),
                     const SizedBox(width: 6),
                     _ExpandedFormatChip(
@@ -3291,7 +3305,23 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     );
   }
 
-  void _openQuickReferenceModalSheet(BuildContext parentCtx) {
+  void _openQuickReferenceModalSheet(
+    BuildContext parentCtx, {
+    (ChatSessionScope, int)? ordinaryOwner,
+    ModalRoute<dynamic>? editorRoute,
+  }) {
+    bool stillOwnsReference() {
+      if (!mounted || editorRoute?.isActive != true) return false;
+      final live = ref.read(appProvider);
+      return (live.chatScope, live.newChatSignal) == ordinaryOwner;
+    }
+
+    // The sheets can outlive a draft rebind. Never apply an old selection to
+    // the shared text controller, even between a host change and its redraw.
+    if (ordinaryOwner != null &&
+        (!stillOwnsReference() || editorRoute?.isCurrent != true)) {
+      return;
+    }
     showGrassBagSheet<void>(
       parentCtx,
       title: '插入文件或会话引用',
@@ -3300,6 +3330,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       preferredHeight: 420,
       scrollableBody: false,
       bodyBuilder: (sheetCtx) => _FullscreenQuickReferenceSheetBody(
+        stillOwnsReference: ordinaryOwner == null ? null : stillOwnsReference,
         onToggleReference: (item) {
           final path = (item['path'] ?? '').trim();
           if (path.isEmpty) return;
@@ -7287,7 +7318,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                 maxHeight: _useAndroidPlusDeck
                                     ? math.min(270.0, math.max(0.0, maxDockH -
                                         math.max(108.0, widget.composerHeightNotifier?.value ?? 108.0) - 14.0))
-                                    : double.infinity,
+                                    : GrassBagAppleNativeUi.isIosOrIpad && !state.isTemporaryChat
+                                        ? math.max(0.0, maxDockH -
+                                            math.max(108.0, widget.composerHeightNotifier?.value ?? 108.0) - 14.0)
+                                        : double.infinity,
                               ),
                               child: GlassBackdropGroup(
                                 enabled: false,
@@ -10437,6 +10471,14 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
       );
     }
 
+    void closeForTool() {
+      if (GrassBagAppleNativeUi.isIosOrIpad && !slice.isTemporaryChat) {
+        widget.onCloseForRoute();
+      } else {
+        widget.onClose();
+      }
+    }
+
     Widget action(String id, String title, IconData icon, VoidCallback run, {String? hint}) {
       return Semantics(
         hint: hint,
@@ -10475,7 +10517,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       color: t.primary,
                       label: isMobileCameraCapable ? '相册' : '图片',
                       onTap: () {
-                        widget.onClose();
+                        closeForTool();
                         ctrl.pickComposerAttachment(source: 'gallery');
                       },
                     ),
@@ -10488,7 +10530,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                         color: t.dusk,
                         label: '拍照',
                         onTap: () {
-                          widget.onClose();
+                          closeForTool();
                           ctrl.pickComposerAttachment(source: 'camera');
                         },
                       ),
@@ -10501,7 +10543,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       color: t.ok,
                       label: '文件',
                       onTap: () {
-                        widget.onClose();
+                        closeForTool();
                         ctrl.pickComposerAttachment(source: 'file');
                       },
                     ),
@@ -10513,7 +10555,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       color: Color.lerp(t.text2, t.primary, 0.35)!,
                       label: '终端',
                       onTap: () {
-                        widget.onClose();
+                        closeForTool();
                         widget.onOpenTerminal();
                       },
                     ),
@@ -10554,7 +10596,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                 if (widget.onOpenVoice != null)
                   Expanded(
                     child: action('voice', '语音输入', CupertinoIcons.mic_fill, () {
-                      widget.onClose();
+                      closeForTool();
                       widget.onOpenVoice!();
                     }),
                   ),
@@ -10584,7 +10626,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                     title: '角色预设',
                     trailingText: slice.activePreset.name,
                     onTap: () {
-                      widget.onClose();
+                      closeForTool();
                       showPresetSheet(context, ref);
                     },
                   ),
@@ -10613,7 +10655,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                     trailingText: permissionDetail,
                     warnTrailing: perm.risky,
                     onTap: () {
-                      widget.onClose();
+                      closeForTool();
                       showPermissionSheet(context, ref);
                     },
                   ),
@@ -10625,7 +10667,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       title: '全屏长文编辑',
                       trailingText: '沉浸输入',
                       onTap: () {
-                        widget.onClose();
+                        closeForTool();
                         widget.onOpenExpandedEditor!();
                       },
                     ),
@@ -13451,10 +13493,12 @@ class _FullscreenQuickReferenceSheetBody extends ConsumerStatefulWidget {
   const _FullscreenQuickReferenceSheetBody({
     required this.onToggleReference,
     required this.isReferenced,
+    this.stillOwnsReference,
   });
 
   final ValueChanged<Map<String, String>> onToggleReference;
   final bool Function(String path) isReferenced;
+  final bool Function()? stillOwnsReference;
 
   @override
   ConsumerState<_FullscreenQuickReferenceSheetBody> createState() =>
@@ -13539,6 +13583,9 @@ class _FullscreenQuickReferenceSheetBodyState
       items.sort((a, b) => a.rank.compareTo(b.rank));
     }
     final display = items.take(30).map((e) => e.item).toList(growable: false);
+    final stillOwnsReference = widget.stillOwnsReference;
+    final selectionRoute =
+        stillOwnsReference == null ? null : ModalRoute.of(context);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -13580,6 +13627,11 @@ class _FullscreenQuickReferenceSheetBodyState
                     return GrassBagSpringTap(
                       enablePointerGlow: false,
                       onTap: () {
+                        if (stillOwnsReference != null &&
+                            (selectionRoute?.isCurrent != true ||
+                                !stillOwnsReference())) {
+                          return;
+                        }
                         HapticFeedback.selectionClick();
                         widget.onToggleReference(item);
                         setState(() {

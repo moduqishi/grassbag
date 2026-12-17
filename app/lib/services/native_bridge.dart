@@ -22,6 +22,20 @@ enum LocalBridgeState {
   };
 }
 
+/// Whether this installation can set up its local runtime, not whether it is running.
+enum LocalRuntimeSetupState {
+  unknown,
+  available,
+  osUnsupported,
+  hostUnavailable,
+  manifestMissing;
+
+  bool get isBlocked => switch (this) {
+    osUnsupported || hostUnavailable || manifestMissing => true,
+    unknown || available => false,
+  };
+}
+
 @immutable
 class NativeRuntimeStatus {
   const NativeRuntimeStatus({
@@ -31,6 +45,8 @@ class NativeRuntimeStatus {
     this.engineState = 'stopped',
     this.engineRunning = false,
     this.engineError,
+    this.localSetupState = LocalRuntimeSetupState.unknown,
+    this.minimumLocalOsMajor,
     this.activeSlot = 'slot-a',
     this.lkgSlot = 'slot-a',
     this.canRollback = false,
@@ -88,6 +104,17 @@ class NativeRuntimeStatus {
       engineState: m['engineState']?.toString() ?? 'stopped',
       engineRunning: m['engineRunning'] == true,
       engineError: m['engineError']?.toString(),
+      localSetupState: switch (m['localSetupState']) {
+        'available' => LocalRuntimeSetupState.available,
+        'os_unsupported' => LocalRuntimeSetupState.osUnsupported,
+        'host_unavailable' => LocalRuntimeSetupState.hostUnavailable,
+        'manifest_missing' => LocalRuntimeSetupState.manifestMissing,
+        _ => LocalRuntimeSetupState.unknown,
+      },
+      minimumLocalOsMajor: switch (m['minimumLocalOsMajor']) {
+        final int major when major > 0 && major < 100 => major,
+        _ => null,
+      },
       activeSlot: m['activeSlot']?.toString() ?? 'slot-a',
       lkgSlot: m['lkgSlot']?.toString() ?? 'slot-a',
       canRollback: m['canRollback'] == true,
@@ -154,6 +181,8 @@ class NativeRuntimeStatus {
   final String engineState;
   final bool engineRunning;
   final String? engineError;
+  final LocalRuntimeSetupState localSetupState;
+  final int? minimumLocalOsMajor;
   final String activeSlot;
   final String lkgSlot;
   final bool canRollback;
@@ -241,6 +270,8 @@ class NativeRuntimeStatus {
   /// Consent covers the download shown, not a later cache miss, route or release.
   /// Ignore unrelated changes like log, service or toolkit status updates.
   bool sameBootstrapRequest(NativeRuntimeStatus other) =>
+      localSetupState == other.localSetupState &&
+      minimumLocalOsMajor == other.minimumLocalOsMajor &&
       initialized == other.initialized &&
       bootstrapActive == other.bootstrapActive &&
       hasBundledRuntimePayloads == other.hasBundledRuntimePayloads &&
@@ -311,6 +342,8 @@ class NativeRuntimeStatus {
       engineState: engineState ?? this.engineState,
       engineRunning: engineRunning ?? this.engineRunning,
       engineError: clearEngineError ? null : (engineError ?? this.engineError),
+      localSetupState: localSetupState,
+      minimumLocalOsMajor: minimumLocalOsMajor,
       activeSlot: activeSlot,
       lkgSlot: lkgSlot,
       canRollback: canRollback,
@@ -366,6 +399,8 @@ class NativeRuntimeStatus {
         other.engineState == engineState &&
         other.engineRunning == engineRunning &&
         other.engineError == engineError &&
+        other.localSetupState == localSetupState &&
+        other.minimumLocalOsMajor == minimumLocalOsMajor &&
         other.activeSlot == activeSlot &&
         other.lkgSlot == lkgSlot &&
         other.canRollback == canRollback &&
@@ -417,6 +452,8 @@ class NativeRuntimeStatus {
         engineState,
         engineRunning,
         engineError,
+        localSetupState,
+        minimumLocalOsMajor,
         activeSlot,
         lkgSlot,
         canRollback,

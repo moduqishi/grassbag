@@ -7828,6 +7828,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // A refresh already running at tap time can commit without changing seq.
     final latest = state.nativeRuntimeStatus;
     if (!before.sameBootstrapRequest(latest) && !fresh.sameBootstrapRequest(latest)) return null;
+    // A normal setup read may discover a blocker while a tap/confirmation
+    // is in flight. Reuse that same snapshot; do not start or probe a host.
+    if (!forRebuild && GrassBagNativeBridge.instance.isIosNative &&
+        fresh.localSetupState.isBlocked && fresh != latest) {
+      state = state.copyWith(nativeRuntimeStatus: fresh, nativeStatusHydrated: true);
+    }
     return fresh;
   }
 
@@ -7963,6 +7969,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state.activeHost.isLocal &&
         !kIsWeb &&
         rt != null &&
+        !rt.localSetupState.isBlocked &&
         ((rt.engineRunning && _liveClient == null && rt.bridgeToken.isNotEmpty) ||
             rt.engineState == 'starting' ||
             (rt.initialized &&
@@ -7992,7 +7999,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     // Auto-start or bind the REAL on-device Android Ubuntu + Node 24 + DSH 0.2.2-rc.5 engine!
     if (state.activeHost.isLocal && !kIsWeb) {
-      if (rt == null) {
+      if (rt == null || rt.localSetupState.isBlocked) {
         if (state.loadingSessions || state.hydratingDomains) {
           state = state.copyWith(
             loadingSessions: false,
@@ -8385,11 +8392,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _syncAndroidKeepalive(force: true);
         showToast('本机 Linux 容器与零侵入桥已就绪');
       } else {
-        showError('初始化本机运行环境失败', error: res['error'] ?? '容器部署未完成，请检查网络或存储空间后重试');
+        showError(
+          '初始化本机运行环境失败',
+          error: native.isIosNative
+              ? '请检查网络和可用空间后重试，也可以连接远程电脑。'
+              : res['error'] ?? '容器部署未完成，请检查网络或存储空间后重试',
+        );
       }
     } catch (e) {
       if (sameOwner()) {
-        showError('初始化本机运行环境失败', error: e);
+        showError(
+          '初始化本机运行环境失败',
+          error: native.isIosNative ? '请重试，也可以连接远程电脑。' : e,
+        );
       }
     } finally {
       _bootstrappingLocal = false;

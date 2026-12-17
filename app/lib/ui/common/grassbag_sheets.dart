@@ -8817,11 +8817,11 @@ void showImagePreviewDialog(
   GrassBagImagePreviewSurface? initialSurface,
   ChatSessionScope? temporaryOwner,
 }) {
-  // Model and tool results carry their origin independently of the renderer.
-  // A failed owner check must not open the ordinary exportable lightbox.
-  final owner = temporaryOwner == null
-      ? androidTemporaryPreviewOwner(context)
-      : currentTemporaryPreviewOwner(context);
+  if (!context.mounted) return;
+  // A private lightbox uses its own renderer on every platform, including
+  // untagged openings from inline Markdown. An explicit retired owner never
+  // falls back to the ordinary exportable route.
+  final owner = currentTemporaryPreviewOwner(context);
   if (temporaryOwner != null && owner != temporaryOwner) return;
   final effectiveItems = <GrassBagImagePreviewItem>[
     if (items != null && items.isNotEmpty)

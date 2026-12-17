@@ -1,0 +1,62 @@
+name: iOS Runtime (validate only by default)
+
+# Do not reintroduce ios-runtime-release.yml; it used to publish r1.
+"on":
+  workflow_dispatch:
+    inputs:
+      prepare_candidate:
+        type: boolean
+        default: false
+        description: Verify a separately reviewed new runtime; do not export or publish
+
+permissions: {}
+concurrency:
+  group: grassbag-ios-runtime-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      ${{ github.repository == 'moduqishi/grassbag' &&
+          github.repository_id == '1469992215' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate lock metadata (no downloads or archives)
+        run: python3 -B .github/ios-runtime/runtime_validation.py validate
+      - name: Run offline synthetic fixtures
+        run: python3 -B -m unittest discover -s .github/ios-runtime -p 'test_*.py'
+
+  prepare_candidate:
+    needs: validate
+    if: >-
+      ${{ github.repository == 'moduqishi/grassbag' &&
+          github.repository_id == '1469992215' && github.ref == 'refs/heads/main' &&
+          github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+          inputs.prepare_candidate == true && vars.IOS_RUNTIME_REVIEWED_BUILD_COMMIT == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      IOS_RUNTIME_REVIEWED_BUILD_COMMIT: ${{ vars.IOS_RUNTIME_REVIEWED_BUILD_COMMIT }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the reviewed future tag, lock and dependency pins
+        id: checked
+        run: python3 -B .github/ios-runtime/runtime_validation.py preflight
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ steps.checked.outputs.node }}
+          token: ''
+      - name: Verify an ephemeral candidate without exporting any output
+        run: python3 -B .github/ios-runtime/runtime_validation.py build

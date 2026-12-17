@@ -520,11 +520,12 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         val maxViewportH = (bounds.height * 0.52f).toInt().coerceAtLeast(dp(ctx, 200))
         val viewportH = min((innerW * aspect).toInt(), maxViewportH)
 
+        val bezelRadius = dp(ctx, 27).toFloat()
         val bezel = LiquidGlassBezelDrawable(
             dark = dark,
             accentPrimary = accentPrimary,
             accentHi = accentHi,
-            cornerRadiusPx = dp(ctx, 23).toFloat(),
+            cornerRadiusPx = bezelRadius,
             quiet = true,
             initialState = when {
                 SafetyGate.isPaused() -> LiquidGlassBezelDrawable.VisualState.PAUSED
@@ -541,25 +542,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(ctx, 23).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, bezelRadius)
                 }
             }
         }
 
         val ink = Color.parseColor(if (dark) "#F5F9FF" else "#0F1E2E")
-        val quietInk = Color.parseColor(if (dark) "#B3C6DA" else "#486078")
+        val quietInk = Color.parseColor(if (dark) "#BED0E2" else "#40556B")
         // On light glass include our own red button wash when selecting the text ink.
         val stopInk = Color.parseColor(if (dark) "#FFA8A3" else "#A52E2A")
         val minimumControl = dp(ctx, 48)
-        val activeInk = Color.parseColor(if (dark) "#70EABC" else "#07674B")
+        val activeInk = Color.parseColor(if (dark) "#96E2CA" else "#0B5D4A")
+        val pausedInk = Color.parseColor(if (dark) "#E9BC78" else "#775421")
         val header = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = minimumControl
-            setPadding(dp(ctx, 13), 0, 0, 0)
+            setPaddingRelative(dp(ctx, 10), 0, 0, 0)
         }
         val screenLabel = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
             setTextColor(ink)
             includeFontPadding = false
@@ -586,7 +588,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         shell.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         // ---- 2. Rounded Hardware-Accelerated Live Virtual Screen Viewport ----
-        val viewportRadius = dp(ctx, 16).toFloat()
+        val viewportRadius = dp(ctx, 19).toFloat()
         val viewportFrame = FrameLayout(ctx).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -614,13 +616,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
         val standbyHint = TextView(ctx).apply {
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(quietInk)
         }
         val standby = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor(if (dark) "#192433" else "#E8F0F8"))
+            setBackgroundColor(Color.parseColor(if (dark) "#16222F" else "#E9F0F7"))
             setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             addView(ImageView(ctx).apply {
@@ -837,6 +839,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         val rail = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(ctx, 16).toFloat()
+                setColor(Color.parseColor(if (dark) "#183F566F" else "#148A9EB3"))
+            }
         }
         val pauseBtn = buildMonitorButton(ctx, ink, labelBelow = true) {
             val next = !SafetyGate.isPaused()
@@ -901,7 +907,14 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             // With no app title, use the available second line for the entire safety label.
             val caption = if (labels.app.isBlank()) labels.status.replaceFirst(" · ", "\n") else labels.status
             if (screenLabel.text != caption) screenLabel.text = caption
-            screenLabel.setTextColor(if (stopped) stopInk else quietInk)
+            if (screenLabel.contentDescription != labels.status) screenLabel.contentDescription = labels.status
+            screenLabel.setTextColor(when {
+                stopped -> stopInk
+                frameNotice.phase != MonitorFramePhase.VERIFIED -> quietInk
+                paused -> pausedInk
+                labels.takingOver -> activeInk
+                else -> quietInk
+            })
             if (appTitle.text != labels.app) appTitle.text = labels.app
             appTitle.visibility = if (labels.app.isBlank()) View.GONE else View.VISIBLE
             if (interactBtn.isSelected != labels.takingOver) {
@@ -917,7 +930,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 if (optionDetail.text != detail) optionDetail.text = detail
             }
             pauseBtn.face(if (paused) MonitorGlyph.PLAY else MonitorGlyph.PAUSE,
-                if (paused) "继续" else "暂停", if (paused) "继续 AI 手机操控" else "暂停 AI 手机操控", ink)
+                if (paused) "继续" else "暂停", if (paused) "继续 AI 手机操控" else "暂停 AI 手机操控",
+                if (paused) pausedInk else ink)
             val canToggle = takeoverAllowed(interactive, stopped)
             interactBtn.isEnabled = canToggle
             val interactCaption = when {
@@ -1127,7 +1141,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         private val titleView = if (labelBelow) TextView(ctx).apply {
             gravity = Gravity.CENTER
             includeFontPadding = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
             maxLines = 2
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -1565,16 +1579,16 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
             // 1. Ceramic frosted glass base gradient
             val baseTop = Color.parseColor(if (quiet) {
-                if (dark) "#F01C2634" else "#FBF9FCFF"
+                if (dark) "#F01D2733" else "#FBFAFCFE"
             } else if (dark) "#EA121A24" else "#EEF5FAFF")
             val baseBot = Color.parseColor(if (quiet) {
-                if (dark) "#F2141C27" else "#F2ECF3FB"
+                if (dark) "#F217202B" else "#F2E9F0F7"
             } else if (dark) "#F00C131C" else "#F0E6EFF8")
             fillPaint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom, baseTop, baseBot, Shader.TileMode.CLAMP)
             canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, fillPaint)
 
             // 2. Top-left specular glass sheen
-            val sheenTop = ColorUtils.setAlphaComponent(Color.WHITE, if (quiet) { if (dark) 18 else 74 } else if (dark) 30 else 120)
+            val sheenTop = ColorUtils.setAlphaComponent(Color.WHITE, if (quiet) { if (dark) 16 else 63 } else if (dark) 30 else 120)
             val sheenMid = ColorUtils.setAlphaComponent(tintColor, if (quiet) 7 else if (dark) 18 else 14)
             sheenPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.right * 0.7f, rect.bottom * 0.55f,

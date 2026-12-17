@@ -6,16 +6,13 @@ import android.app.Dialog
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.util.Size
-import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
@@ -114,36 +111,22 @@ internal class TemporaryCamera(private val activity: Activity, private val backg
         val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
         shot.dialog = dialog
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        val root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
-        val scale = activity.resources.displayMetrics.density
+        val root = FrameLayout(activity).apply {
+            setBackgroundColor(TemporaryCameraChrome.INK)
+        }
         val preview = PreviewView(activity).apply {
             scaleType = PreviewView.ScaleType.FIT_CENTER
         }
-        root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply {
-            bottomMargin = (108 * scale).toInt()
-        })
-        val close = Button(activity).apply {
-            text = "取消"
-            setOnClickListener { finish(shot, null) }
-        }
-        root.addView(close, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
-            marginStart = (18 * scale).toInt()
-            bottomMargin = (30 * scale).toInt()
-        })
-        val shutter = Button(activity).apply {
-            text = "拍照"
-            isEnabled = false
-            setOnClickListener {
-                isEnabled = false
-                capture(shot)
-            }
-        }
-        root.addView(shutter, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = (30 * scale).toInt()
-        })
+        root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        val chrome = TemporaryCameraChrome(
+            root,
+            onCancel = { finish(shot, null) },
+            onCapture = { capture(shot) },
+        )
         dialog.setContentView(root)
         dialog.setOnDismissListener { finish(shot, null) }
         dialog.show()
+        dialog.window?.let(chrome::present)
         shot.timeout = Runnable { finish(shot, failure()) }.also { handler.postDelayed(it, 15_000L) }
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
@@ -169,7 +152,7 @@ internal class TemporaryCamera(private val activity: Activity, private val backg
                 provider.bindToLifecycle(owner, selector, live, still)
                 shot.timeout?.let(handler::removeCallbacks)
                 shot.timeout = null
-                shutter.isEnabled = true
+                chrome.phase(TemporaryCameraChromeSpec.Phase.Ready)
             }.onFailure { finish(shot, failure()) }
         }, main)
     }

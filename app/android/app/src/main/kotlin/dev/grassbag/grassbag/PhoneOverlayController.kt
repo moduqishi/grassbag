@@ -1675,7 +1675,7 @@ class PhoneOverlayController(private val appContext: Context) {
         val dark = isDarkPalette()
         val (accentPrimary, accentHi) = resolveAccentColors()
         val ink = if (dark) Color.parseColor("#F5F9FF") else Color.parseColor("#0F1E2E")
-        val muted = if (dark) Color.parseColor("#A3B8CE") else Color.parseColor("#51667B")
+        val muted = if (dark) Color.parseColor("#B9CBDD") else Color.parseColor("#40556B")
         val accent = if (dark) accentHi else accentPrimary
         val width = compactHudWidth(ctx, screenMetrics(ctx, wm))
 
@@ -1683,16 +1683,24 @@ class PhoneOverlayController(private val appContext: Context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(ctx, 62)
-            setPadding(dp(ctx, 13), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
-            background = LiquidGlassDrawable(ctx, dark, 999f, accentTint = accentPrimary)
+            setPadding(dp(ctx, 11), dp(ctx, 6), dp(ctx, 9), dp(ctx, 6))
+            background = LiquidGlassDrawable(ctx, dark, 999f, accentTint = hudGlassTint(accentPrimary))
             outlineProvider = null
         }
         val logo = GrassBagOverlayLogoView(ctx, dark, accentPrimary, accentHi).apply {
             setMode(currentLogoMode())
         }
-        pill.addView(logo, LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36)))
+        pill.addView(logo, LinearLayout.LayoutParams(dp(ctx, 32), dp(ctx, 32)))
 
-        val meta = hudText(ctx, muted, 11.5f)
+        val meta = hudText(ctx, muted, 12f, bold = true).apply {
+            val mark = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(muted)
+                setBounds(0, 0, dp(ctx, 5), dp(ctx, 5))
+            }
+            setCompoundDrawablesRelative(mark, null, null, null)
+            compoundDrawablePadding = dp(ctx, 5)
+        }
         val title = hudText(ctx, ink, 14.5f, bold = true).apply {
             text = hudActionText
             maxLines = 2
@@ -1772,13 +1780,13 @@ class PhoneOverlayController(private val appContext: Context) {
         val (accentPrimary, accentHi) = resolveAccentColors()
         val accent = if (dark) accentHi else accentPrimary
         val ink = if (dark) Color.parseColor("#F4F8FD") else Color.parseColor("#102030")
-        val muted = if (dark) Color.parseColor("#A8B8CC") else Color.parseColor("#506678")
+        val muted = if (dark) Color.parseColor("#B9CBDD") else Color.parseColor("#40556B")
         val density = ctx.resources.displayMetrics.density
 
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 9), dp(ctx, 9))
-            background = LiquidGlassDrawable(ctx, dark, 26f, accentTint = accentPrimary)
+            background = LiquidGlassDrawable(ctx, dark, 28f, accentTint = hudGlassTint(accentPrimary))
             outlineProvider = null
         }
         val header = LinearLayout(ctx).apply {
@@ -1933,6 +1941,10 @@ class PhoneOverlayController(private val appContext: Context) {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
+
+    // Keep text on neutral glass; the logo and active controls still use the chosen theme.
+    private fun hudGlassTint(accent: Int): Int =
+        blendColor(Color.parseColor("#5A7189"), accent, 0.24f)
 
     private fun hudControlMinPx(ctx: Context): Int =
         kotlin.math.ceil(48f * ctx.resources.displayMetrics.density).toInt()
@@ -2364,7 +2376,8 @@ class PhoneOverlayController(private val appContext: Context) {
             if (control.contentDescription != description) control.contentDescription = description
         }
         if (hudCompletedState) {
-            hudSubView?.text = hudCompletedSubtitle
+            val complete = listOf("主屏", hudCompletedSubtitle).filter { it.isNotBlank() }.joinToString(" · ")
+            hudSubView?.let { if (it.text != complete) it.text = complete }
             return
         }
 
@@ -2383,8 +2396,22 @@ class PhoneOverlayController(private val appContext: Context) {
             // Give pause / confirmation / step number priority over a long app name.
             if (hudCurrentApp.isBlank()) detail else "$detail · $hudCurrentApp"
         }
-        hudSubView?.let { if (it.text != context) it.text = context }
-        hudExpandedStatusView?.let { if (it.text != status) it.text = status }
+        val caption = if (hudMode == HudMode.EXPANDED) context else "主屏 · $context"
+        hudSubView?.let {
+            if (it.text != caption) it.text = caption
+            val mark = it.compoundDrawablesRelative.firstOrNull() as? GradientDrawable
+            if (mark != null) {
+                val dark = isDarkPalette()
+                val tint = when {
+                    paused || hudWaitingForUser -> Color.parseColor(if (dark) "#E9BC78" else "#775421")
+                    else -> Color.parseColor(if (dark) "#8AD4CE" else "#185E65")
+                }
+                if (mark.color?.defaultColor != tint) mark.setColor(tint)
+                if (it.currentTextColor != tint) it.setTextColor(tint)
+            }
+        }
+        val heading = "主屏 · $status"
+        hudExpandedStatusView?.let { if (it.text != heading) it.text = heading }
         hudTimelineDuration?.let {
             val nowMs = if (hudPausedSinceMs > 0L) hudPausedSinceMs else SystemClock.elapsedRealtime()
             val seconds = ((nowMs - hudStartedAtMs - hudPausedAccumMs) / 1000L).coerceAtLeast(0L)

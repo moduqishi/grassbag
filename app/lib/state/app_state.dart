@@ -4826,6 +4826,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   @override
   set state(GrassBagAppState value) {
     final prev = super.state;
+    if (_temporaryCapture != null && prev.chatScope != value.chatScope) {
+      _cancelTemporaryCapture();
+    }
     super.state = value;
     if (!identical(prev.sessions, value.sessions)) {
       var running = 0;
@@ -13039,23 +13042,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   // Composer Attachments & Slash Commands
   // ---------------------------------------------------------------------------
+  String? _temporaryCapture;
+  void _cancelTemporaryCapture() {
+    final ticket = _temporaryCapture;
+    if (ticket == null) return;
+    _temporaryCapture = null;
+    unawaited(GrassBagNativeBridge.instance.cancelTemporaryPhoto(ticket));
+  }
+
   Future<void> pickComposerAttachment({required String source}) async {
-    final startHostId = state.activeHostId;
-    final startWasTemp = state.isTemporaryChat;
-    final startRenderGen = state.sessionRenderGen;
+    final scope = state.chatScope;
+    final startWasTemp = scope.temporary;
+    final lease = startWasTemp ? _ephemeralLeases[scope.session] : null;
     bool scopeStillMatches() =>
         mounted &&
-        state.activeHostId == startHostId &&
+        state.activeHostId == scope.host &&
         state.isTemporaryChat == startWasTemp &&
-        state.sessionRenderGen == startRenderGen;
+        state.sessionRenderGen == scope.generation &&
+        (!startWasTemp ||
+            (state.activeSessionId == scope.session &&
+                _ephemeralLeases[scope.session] == lease));
     final native = GrassBagNativeBridge.instance;
     if (native.hasNativeChannel) {
-      final picked = source == 'camera'
-          ? await native.takePhotoAttachment(temporary: startWasTemp)
-          : await native.pickAttachment(mime: source == 'gallery' ? 'image/*' : '*/*');
+      final privateShot = startWasTemp && native.isAndroidNative && source == 'camera';
+      if (privateShot && _temporaryCapture != null) return;
+      final random = privateShot ? Random.secure() : null;
+      final ticket = random != null
+          ? base64Url.encode(List<int>.generate(18, (_) => random.nextInt(256)))
+          : null;
+      if (ticket != null) _temporaryCapture = ticket;
+      final PickedAttachment? picked;
+      try {
+        picked = source == 'camera'
+            ? await native.takePhotoAttachment(temporary: startWasTemp, ticket: ticket)
+            : await native.pickAttachment(mime: source == 'gallery' ? 'image/*' : '*/*');
+        if (ticket != null && ticket != _temporaryCapture) return;
+      } finally {
+        if (ticket != null && ticket == _temporaryCapture) _temporaryCapture = null;
+      }
       if (picked != null && mounted) {
         if (!scopeStillMatches()) {
-          if (startWasTemp) {
+          // Android returns only in-memory picker data. A delayed reply must
+          // never clear a newer session's cache. Preserve other native hosts.
+          if (startWasTemp && !native.isAndroidNative) {
             unawaited(native.clearEphemeralTempFiles());
           }
           return;
@@ -31123,6 +31152,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   @override
   void dispose() {
+    _cancelTemporaryCapture();
     _pendingMiniAppChatLaunch?.finish(MiniAppLaunchDecision.unavailable);
     _pendingMiniAppChatLaunch = null;
     GbMiniAppSkillRegistry.instance.removeListener(_onMiniAppSkillsChanged);

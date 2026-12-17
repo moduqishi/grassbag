@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../data/grassbag_storage.dart';
 import '../ui/web/web_embed.dart';
+import 'temporary_photo.dart';
 
 enum LocalBridgeState {
   unknown,
@@ -1701,7 +1702,48 @@ class GrassBagNativeBridge {
     );
   }
 
-  Future<PickedAttachment?> takePhotoAttachment({bool temporary = false}) async {
+  Future<void> cancelTemporaryPhoto(String ticket) async {
+    await _safeInvoke<bool>('picker.cancelTemporaryPhoto', {'ticket': ticket});
+  }
+
+  Future<PickedAttachment?> _temporaryPhoto(String? ticket) async {
+    PickedAttachment unavailable([Object? reason]) => PickedAttachment(
+      name: 'photo.jpg',
+      mimeType: 'image/jpeg',
+      size: 0,
+      bytes: Uint8List(0),
+      error: switch (reason) {
+        'permission_denied' => '临时相机不可用：尚未获得相机权限。',
+        'no_camera' => '临时相机不可用：未检测到摄像头。',
+        _ => '临时相机不可用，请从相册选择图片。',
+      },
+    );
+    if (!isAndroidNative || ticket == null) return unavailable();
+    try {
+      final value = await _method.invokeMethod<Map<Object?, Object?>>(
+        'picker.captureTemporaryPhoto', {'ticket': ticket},
+      );
+      if (value == null) return null; // explicit cancellation
+      final raw = value['bytes'];
+      if (value['ticket'] != ticket || raw is! Uint8List || value['error'] != null) {
+        return unavailable(value['error']);
+      }
+      final bytes = privateCameraJpeg(raw);
+      if (bytes == null) return unavailable();
+      return PickedAttachment(
+        name: 'photo.jpg',
+        mimeType: 'image/jpeg',
+        size: bytes.length,
+        bytes: bytes,
+      );
+    } catch (_) {
+      // No ordinary camera fallback, no native exception detail in chat.
+      return unavailable();
+    }
+  }
+
+  Future<PickedAttachment?> takePhotoAttachment({bool temporary = false, String? ticket}) async {
+    if (isAndroidNative && temporary) return _temporaryPhoto(ticket);
     if (!isAndroidNative && !isIosNative) {
       return PickedAttachment(
         name: 'photo.jpg',

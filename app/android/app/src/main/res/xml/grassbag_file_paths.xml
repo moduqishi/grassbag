@@ -2,7 +2,6 @@
 <paths>
     <files-path name="gb_home" path="volumes/home/" />
     <cache-path name="gb_camera" path="camera/" />
-    <cache-path name="gb_ephemeral_camera" path="ephemeral_camera/" />
     <cache-path name="gb_share" path="share/" />
     <cache-path name="gb_ephemeral_share" path="ephemeral_share/" />
     <cache-path name="gb_updates" path="updates/" />

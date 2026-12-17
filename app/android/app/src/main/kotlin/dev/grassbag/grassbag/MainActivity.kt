@@ -144,6 +144,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onStop() {
+        bridgePlugin?.stopTemporaryCapture()
         if (startedActivityRef.get() === this) {
             startedActivityRef = WeakReference(null)
         }

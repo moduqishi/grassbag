@@ -116,6 +116,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgPool = Executors.newCachedThreadPool()
+    private val privateCamera = TemporaryCamera(activity, bgPool)
+
+    fun stopTemporaryCapture() = privateCamera.stop()
     // Ordered, lazy and off the UI thread; the launcher ledger uses a short
     // interprocess lock and a durable write. Don't stall input on either.
     private val cardIo = Executors.newSingleThreadExecutor { r ->
@@ -157,7 +160,6 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val attachmentPickerCallbacks = AttachmentPickerCallbackScope<MethodChannel.Result>()
     private var pendingPermResult: MethodChannel.Result? = null
     private var pendingCameraPermResult: MethodChannel.Result? = null
-    private var pendingCameraPermTemporary: Boolean = false
     private var pendingCameraFile: File? = null
     private var pendingCameraUri: Uri? = null
     @Volatile
@@ -397,6 +399,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
 
     fun detach() {
+        stopTemporaryCapture()
         val rtToRemove = synchronized(lifecycleLock) {
             detached = true
             runtime
@@ -427,7 +430,6 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         pendingPermResult = null
         pendingCameraPermResult?.let { runCatching { it.success(null) } }
         pendingCameraPermResult = null
-        pendingCameraPermTemporary = false
         pendingCameraUri?.let { uri ->
             runCatching {
                 activity.revokeUriPermission(
@@ -1421,9 +1423,24 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val mime = call.argument<String>("mime") ?: "*/*"
                 launchDocumentPicker(mime, result)
             }
+            "picker.captureTemporaryPhoto" -> {
+                privateCamera.open(call.argument<String>("ticket")) { data ->
+                    replySafe(result) { it.success(data) }
+                }
+            }
+            "picker.cancelTemporaryPhoto" -> {
+                privateCamera.cancel(call.argument<String>("ticket"))
+                replySafe(result) { it.success(true) }
+            }
             "picker.takePhoto" -> {
-                val temporary = call.argument<Boolean>("temporary") == true
-                launchCameraPicker(result, temporary = temporary)
+                if (call.argument<Boolean>("temporary") == true) {
+                    // An older Flutter build must not open the disk-backed
+                    // system picker when this is a temporary conversation.
+                    replySafe(result) { it.success(mapOf("error" to
+                        "临时相机需要专用内存拍摄入口，请重新打开临时聊天。")) }
+                } else {
+                    launchCameraPicker(result)
+                }
             }
 
             // Native share sheet, external browser & LAN DSH host discovery
@@ -2238,14 +2255,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         permissions: Array<out String>,
         grantResults: IntArray
     ): Boolean {
+        if (privateCamera.permission(requestCode, permissions, grantResults)) return true
         if (requestCode == REQ_CAMERA_PERM) {
             val res = pendingCameraPermResult ?: return false
-            val temporary = pendingCameraPermTemporary
             pendingCameraPermResult = null
-            pendingCameraPermTemporary = false
             val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             if (granted) {
-                launchCameraCaptureIntent(res, temporary = temporary)
+                launchCameraCaptureIntent(res)
             } else {
                 replySafe(res) { it.success(null) }
             }
@@ -2425,30 +2441,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
-    private fun launchCameraPicker(result: MethodChannel.Result, temporary: Boolean = false) {
+    private fun launchCameraPicker(result: MethodChannel.Result) {
         if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             pendingCameraPermResult?.let { replySafe(it) { r -> r.success(null) } }
             pendingCameraPermResult = result
-            pendingCameraPermTemporary = temporary
             runCatching {
                 ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERM)
             }.onFailure {
                 pendingCameraPermResult = null
-                pendingCameraPermTemporary = false
                 replySafe(result) { it.success(null) }
             }
             return
         }
-        launchCameraCaptureIntent(result, temporary = temporary)
+        launchCameraCaptureIntent(result)
     }
 
-    private fun launchCameraCaptureIntent(result: MethodChannel.Result, temporary: Boolean = false) {
+    private fun launchCameraCaptureIntent(result: MethodChannel.Result) {
         if (!attachmentPickerCallbacks.begin(REQ_CAMERA, result)) {
             replySafe(result) { it.success(null) }
             return
         }
         runCatching {
-            val camDir = File(activity.cacheDir, if (temporary) "ephemeral_camera" else "camera").apply { mkdirs() }
+            val camDir = File(activity.cacheDir, "camera").apply { mkdirs() }
             val photo = File(camDir, "gb_photo_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = photo
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", photo)

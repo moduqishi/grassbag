@@ -151,7 +151,7 @@ class PhoneControlDaemon(
         onFailure: (JSONObject) -> Nothing
     ): VirtualDisplayController.FrameTicket? =
         if (displayId == Display.DEFAULT_DISPLAY) null
-        else VirtualDisplayController.inputFrameTicket(displayId)
+        else VirtualDisplayController.awaitInputFrameTicket(displayId, maxWaitMs = 480L)
             ?: onFailure(VirtualDisplayController.inputFrameError(displayId))
 
     private fun virtualOpenGuard(sessionId: String?, turnId: String?, displayId: Int): () -> Boolean {
@@ -183,6 +183,7 @@ class PhoneControlDaemon(
         ) return
         val reason = result.optString("reason")
         val actionLabel = when (reason) {
+            "virtual_privilege_required" -> "需要 Shizuku 或无线调试授权隔离模式"
             "virtual_launch_not_allowed" -> "系统不允许此应用在虚拟屏打开"
             "virtual_launch_wrong_display" -> "应用未打开在虚拟屏"
             "virtual_launch_unconfirmed" -> "尚未确认虚拟屏里的应用"

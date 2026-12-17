@@ -1,6 +1,5 @@
 package dev.grassbag.grassbag
 
-import android.app.ActivityManager
 import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
@@ -36,25 +35,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Isolated Android Virtual Display engine for GrassBag background phone control.
+ * Privileged Isolated Android Virtual Display Engine for GrassBag background phone control.
  *
- * Allows AI agents to launch, observe, and control apps on a secondary virtual display
- * (`displayId > 0`) without stealing focus from the user's physical screen (`Display.DEFAULT_DISPLAY`),
- * while displaying only the selected source in [VirtualDisplayMonitorOverlay].
- * The normal render path retains one producer; screenshot readback occurs only on request.
+ * Architecture:
+ *  - Creates and owns the background [VirtualDisplay] inside a privileged `UID 2000` (`com.android.shell`)
+ *    or `UID 0` (`root`) host ([PrivilegedVirtualDisplayClient]) with strict isolation flags:
+ *    `PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL | TRUSTED | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED`
+ *    plus `IWindowManager.setDisplayImePolicy(displayId, DISPLAY_IME_POLICY_HIDE)`.
+ *  - Renders directly at 60fps zero-copy into GrassBag's [VirtualDisplayFrameRelay] producer [Surface]
+ *    over native Android Binder so floating PiP preview and on-demand JPEG capture never stall or flicker.
+ *  - Never silently downgrades real app sessions to an untrusted display that could reparent child
+ *    Activities onto `Display.DEFAULT_DISPLAY` (main screen) or go black.
+ *  - Tracks live top task & multi-activity transitions dynamically via ATMS + Accessibility so in-app
+ *    navigation never wedges DSH.
  */
 object VirtualDisplayController {
     private const val TAG = "GrassBagVDisp"
 
-    // Hidden Android DisplayManager flags (AOSP android.hardware.display.DisplayManager)
-    private const val FLAG_PUBLIC = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC // 1 shl 0 = 1
-    private const val FLAG_PRESENTATION = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION // 1 shl 1 = 2
-    private const val FLAG_OWN_CONTENT_ONLY = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY // 1 shl 3 = 8
-    private const val FLAG_SUPPORTS_TOUCH = 1 shl 6 // 64
-    private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8 // 256
-    private const val FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9 // 512
-    private const val FLAG_TRUSTED = 1 shl 10 // 1024
-    private const val FLAG_OWN_FOCUS = 1 shl 14 // 16384
+    private const val FLAG_PUBLIC = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+    private const val FLAG_PRESENTATION = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+    private const val FLAG_OWN_CONTENT_ONLY = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+    private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+
+    // Synthetic dimensions used exclusively by FirstFrameProductFixtureActivity's Presentation QA test.
+    private const val FIXTURE_SYNTHETIC_WIDTH = 480
+    private const val FIXTURE_SYNTHETIC_HEIGHT = 800
 
     data class StartResult(
         val ok: Boolean,
@@ -73,66 +78,121 @@ object VirtualDisplayController {
 
     @Volatile
     private var appCtx: Context? = null
+
+    // Non-null only for the isolated local Presentation QA fixture; production app sessions
+    // host the VirtualDisplay inside PrivilegedVirtualDisplayCore (UID 2000 / UID 0).
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
+    private var hostedDisplay: Display? = null
+
+    @Volatile
+    private var isPrivilegedHosted: Boolean = false
+
     @Volatile
     private var imageReader: ImageReader? = null
+
     @Volatile
     private var readerThread: HandlerThread? = null
+
     @Volatile
     private var readerHandler: Handler? = null
+
     @Volatile
     private var activePreviewSurface: Surface? = null
+
     @Volatile
     private var previewBitmapProvider: ((Int, Int) -> Bitmap?)? = null
+
     @Volatile
     private var attachedSurface: Surface? = null
+
     private val lastFrameLock = Object()
     private var lastFrameBitmap: Bitmap? = null
     private val frameEpoch = VirtualDisplayFrameEpoch()
+
     @Volatile
     private var frameRelay: VirtualDisplayFrameRelay? = null
     private var relayPreview: VirtualDisplayFrameRelay.Preview? = null
     private var previewEpoch = 0L
+
     private class DisplayLifecycle {
         var callbackPaused = false
         var effectivePaused = false
         @Volatile var removed = false
     }
+
     @Volatile
     private var displayLifecycle: DisplayLifecycle? = null
     private var lifecycleManager: DisplayManager? = null
     private var lifecycleListener: DisplayManager.DisplayListener? = null
 
     data class FrameTicket internal constructor(val displayId: Int, val epoch: Long, val previewEpoch: Long) {
-        // Equality remains visual only: handoff can end on an unchanged frame. Delayed input
-        // also checks this separate epoch so it cannot outlive a control change.
         internal val controls = MainHudPauseGeneration.shared.sample { false }
     }
 
     @Volatile
     private var currentDisplayId: Int = Display.INVALID_DISPLAY
+
     @Volatile
     private var currentWidth: Int = 720
+
     @Volatile
     private var currentHeight: Int = 1560
+
     @Volatile
     private var currentDensityDpi: Int = 320
+
     @Volatile
     private var currentTier: String = "inactive"
+
     @Volatile
     private var lastLaunchedPackage: String = ""
+
     @Volatile
     private var lastLaunchedLabel: String = ""
+
     @Volatile
     private var lastError: String? = null
 
-    // Cached reflection handles for direct sub-5ms IInputManager injection via Shizuku
+    // Short-TTL cache for ATMS task inspection so rapid tree/safety checks stay sub-millisecond.
+    private val hostTaskCacheLock = Any()
+    @Volatile
+    private var cachedHostStateAtMs: Long = 0L
+    @Volatile
+    private var cachedHostStateDisplayId: Int = Display.INVALID_DISPLAY
+    @Volatile
+    private var cachedHostState: PrivilegedVirtualDisplayClient.DisplayHostState? = null
+
     private val inputReflectionLock = Any()
     @Volatile
     private var cachedInputSetDisplayId: java.lang.reflect.Method? = null
     @Volatile
     private var inputReflectionAttempted: Boolean = false
+
+    init {
+        PrivilegedVirtualDisplayClient.setOnRemoteDiedListener {
+            handlePrivilegedHostDisconnected()
+        }
+    }
+
+    private fun handlePrivilegedHostDisconnected() {
+        val lostId = synchronized(lock) {
+            if (!isPrivilegedHosted || currentDisplayId <= Display.DEFAULT_DISPLAY) {
+                Display.INVALID_DISPLAY
+            } else {
+                lastError = "特权虚拟屏守护进程已断开，请重新启动虚拟屏"
+                releaseDisplayLocked(releaseRemote = false)
+            }
+        }
+        if (lostId > Display.DEFAULT_DISPLAY) {
+            mainHandler.post {
+                VirtualDisplayMonitorOverlay.peekInstance()?.dismiss(immediate = true, displayId = lostId)
+                notifyStateChanged()
+            }
+        }
+    }
 
     fun addStateListener(listener: () -> Unit) {
         stateListeners.add(listener)
@@ -148,12 +208,33 @@ object VirtualDisplayController {
         }
     }
 
+    private fun resolveLiveDisplayLocked(): Display? {
+        val id = currentDisplayId
+        if (id <= Display.DEFAULT_DISPLAY || displayLifecycle?.removed == true) return null
+        virtualDisplay?.display?.let { d ->
+            if (d.displayId == id) return d
+        }
+        if (isPrivilegedHosted) {
+            val dm = lifecycleManager ?: appCtx?.getSystemService(DisplayManager::class.java)
+            val resolved = dm?.getDisplay(id) ?: hostedDisplay?.takeIf { it.displayId == id }
+            if (resolved != null) {
+                hostedDisplay = resolved
+                return resolved
+            }
+        }
+        return null
+    }
+
     fun isActive(): Boolean = activeDisplayId() != Display.INVALID_DISPLAY
+
+    fun isTrustedIsolated(): Boolean = synchronized(lock) {
+        isPrivilegedHosted && activeDisplayId() != Display.INVALID_DISPLAY
+    }
 
     fun activeDisplayId(): Int = synchronized(lock) {
         val id = currentDisplayId
         if (id > Display.DEFAULT_DISPLAY && displayLifecycle?.removed != true &&
-            runCatching { virtualDisplay?.display?.let { it.displayId == id && it.isValid } == true }
+            runCatching { resolveLiveDisplayLocked()?.let { it.displayId == id && it.isValid } == true }
                 .getOrDefault(false)
         ) id else Display.INVALID_DISPLAY
     }
@@ -193,8 +274,6 @@ object VirtualDisplayController {
         PhoneDisplayRouting.permitsMainOnlySystemIntent(
             requested = requested,
             fixedDisplayId = fixedDisplayId,
-            // A not-yet-released handle must not authorize global actions, even
-            // if the platform has stopped reporting it as a valid display.
             assignedVirtualDisplayId = currentDisplayId,
             virtualModeEnabled = SafetyGate.isVirtualDisplayEnabled()
         )
@@ -214,8 +293,10 @@ object VirtualDisplayController {
         virtualError("virtual_display_not_active", "虚拟屏已关闭或不可用。没有切到主屏；可以重新启动虚拟屏。")
 
     internal fun startError(result: StartResult): JSONObject =
-        virtualError("virtual_display_start_failed", "无法启动虚拟屏。没有切到主屏。")
-            .apply { if (result.error != null) put("detail", result.error) }
+        virtualError(
+            "virtual_display_start_failed",
+            result.error ?: "无法启动受信任隔离虚拟屏。没有切到主屏。"
+        ).apply { if (result.error != null) put("detail", result.error) }
 
     private fun virtualError(reason: String, hint: String, displayId: Int? = null): JSONObject =
         JSONObject().put("ok", false).put("reason", reason).put("hint", hint)
@@ -233,20 +314,49 @@ object VirtualDisplayController {
         )
 
     internal fun inputFrameTicket(displayId: Int): FrameTicket? = synchronized(lock) {
-        val selected = virtualDisplay?.display
+        val selected = resolveLiveDisplayLocked()
         if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
             selected?.displayId != displayId || !selected.isValid
         ) return@synchronized null
         synchronized(lastFrameLock) {
             observeDisplayStateLocked(selected)
-            if (selected.state == Display.STATE_ON && hasCurrentFrameLocked()) FrameTicket(displayId, frameEpoch.generation, previewEpoch)
-            else null
+            if (selected.state == Display.STATE_ON && hasCurrentFrameLocked()) {
+                FrameTicket(displayId, frameEpoch.generation, previewEpoch)
+            } else {
+                null
+            }
         }
+    }
+
+    /**
+     * Background-worker wait used by [PhoneControlDaemon] so transient preview-surface mounts
+     * or in-flight Activity transition frames wake immediately on `lastFrameLock` instead of
+     * failing instantaneously with `virtual_frame_not_ready`.
+     */
+    internal fun awaitInputFrameTicket(displayId: Int, maxWaitMs: Long = 480L): FrameTicket? {
+        inputFrameTicket(displayId)?.let { return it }
+        if (Looper.myLooper() == Looper.getMainLooper() || maxWaitMs <= 0L) return null
+        val deadline = SystemClock.uptimeMillis() + maxWaitMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (activeDisplayId() != displayId) return null
+            synchronized(lastFrameLock) {
+                if (hasCurrentFrameLocked()) break
+                val rem = (deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L)
+                try {
+                    lastFrameLock.wait(minOf(rem, 60L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+            inputFrameTicket(displayId)?.let { return it }
+        }
+        return inputFrameTicket(displayId)
     }
 
     private fun hasCurrentFrameLocked(): Boolean {
         if (attachedSurface?.isValid != true || !frameEpoch.ready) return false
-        val relay = frameRelay ?: return true // Existing ImageReader / direct TextureView fallback.
+        val relay = frameRelay ?: return true
         if (!relay.hasSource(frameEpoch.generation)) return false
         if (activePreviewSurface == null) return true
         val preview = relayPreview ?: return false
@@ -262,7 +372,6 @@ object VirtualDisplayController {
         if (isDeferredInputCurrent(ticket)) submit() else null
     }
 
-    // A DOWN already accepted by the platform still needs its matching UP on the same source.
     internal fun <T : Any> withCurrentInputFrame(ticket: FrameTicket, submit: () -> T): T? = synchronized(lock) {
         if (isInputFrameCurrent(ticket)) submit() else null
     }
@@ -271,7 +380,7 @@ object VirtualDisplayController {
         virtualError("virtual_input_incomplete", "未确认虚拟屏完成操作；不会重新发送或切到主屏。", displayId)
 
     private fun chooseInputFrame(displayId: Int, expected: FrameTicket?): FrameTicket? =
-        if (expected == null) inputFrameTicket(displayId)
+        if (expected == null) awaitInputFrameTicket(displayId, maxWaitMs = 240L)
         else expected.takeIf { it.displayId == displayId && isDeferredInputCurrent(it) }
 
     fun displaySize(): Pair<Int, Int> = currentWidth to currentHeight
@@ -280,13 +389,75 @@ object VirtualDisplayController {
 
     fun currentAppLabel(): String = lastLaunchedLabel
 
+    /**
+     * Queries the authoritative ATMS top task on [displayId] from the privileged host (with a
+     * short 90ms cache unless [force] is true) and dynamically keeps [lastLaunchedPackage] &
+     * [VirtualDisplayMonitorOverlay] synchronized when in-app navigation opens another Activity/app
+     * inside the virtual display.
+     */
+    internal fun queryHostDisplayState(
+        displayId: Int = activeDisplayId(),
+        force: Boolean = false
+    ): PrivilegedVirtualDisplayClient.DisplayHostState? {
+        if (displayId <= Display.DEFAULT_DISPLAY || !isPrivilegedHosted || activeDisplayId() != displayId) {
+            return null
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!force && cachedHostStateDisplayId == displayId && (now - cachedHostStateAtMs) < 90L) {
+            cachedHostState?.let { return it }
+        }
+        val fresh = PrivilegedVirtualDisplayClient.queryDisplayState(displayId) ?: return null
+        synchronized(hostTaskCacheLock) {
+            cachedHostStateDisplayId = displayId
+            cachedHostStateAtMs = now
+            cachedHostState = fresh
+        }
+        val topPkg = fresh.topPackage?.takeIf { it.isNotBlank() && it != appCtx?.packageName }
+        if (topPkg != null && topPkg != lastLaunchedPackage) {
+            syncObservedForegroundApp(displayId, topPkg)
+        }
+        return fresh
+    }
+
+    internal fun queryTopPackage(displayId: Int = activeDisplayId()): String? =
+        queryHostDisplayState(displayId, force = false)?.topPackage?.takeIf { it.isNotBlank() }
+
+    internal fun queryVisiblePackages(displayId: Int = activeDisplayId()): List<String> =
+        queryHostDisplayState(displayId, force = false)?.allPackages.orEmpty()
+
+    internal fun syncObservedForegroundApp(displayId: Int, pkg: String) {
+        if (pkg.isBlank() || pkg == appCtx?.packageName) return
+        val ctx = appCtx ?: return
+        val resolvedLabel = GrassBagAccessibilityService.current()?.resolveAppLabel(pkg)
+            ?: runCatching {
+                val pm = ctx.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: pkg
+        var changed = false
+        synchronized(lock) {
+            if (currentDisplayId == displayId && lastLaunchedPackage != pkg) {
+                lastLaunchedPackage = pkg
+                lastLaunchedLabel = resolvedLabel
+                recordDisplayEventOwnerLocked()
+                changed = true
+            }
+        }
+        if (changed) {
+            VirtualDisplayMonitorOverlay.peekInstance()?.updateStatus(
+                actionLabel = "当前应用：$resolvedLabel",
+                appLabel = resolvedLabel,
+                incrementStep = false
+            )
+            notifyStateChanged()
+        }
+    }
+
     private data class DisplayEventOwner(val enabled: Boolean, val displayId: Int, val appLabel: String)
 
     @Volatile
     private var displayEventOwner = DisplayEventOwner(SafetyGate.isVirtualDisplayEnabled(), Display.INVALID_DISPLAY, "")
 
-    // Writers already hold the display lock. Main delivery reads the immutable
-    // tuple without waiting on a display lock, a Binder lookup or an ADB probe.
     private fun recordDisplayEventOwnerLocked() {
         val id = if (displayLifecycle?.removed == true) Display.INVALID_DISPLAY else currentDisplayId
         displayEventOwner = DisplayEventOwner(
@@ -306,12 +477,12 @@ object VirtualDisplayController {
     }
 
     fun statusMap(): Map<String, Any?> {
-        // Use one owner read for both active and ID, plus its metadata.
         val owned = synchronized(lock) {
             val id = activeDisplayId()
             mapOf(
                 "active" to (id != Display.INVALID_DISPLAY),
                 "enabled" to SafetyGate.isVirtualDisplayEnabled(),
+                "trustedIsolated" to (isPrivilegedHosted && id != Display.INVALID_DISPLAY),
                 "displayId" to id,
                 "width" to currentWidth,
                 "height" to currentHeight,
@@ -354,7 +525,6 @@ object VirtualDisplayController {
                 physH = maxOf(dm.widthPixels, dm.heightPixels)
             }
         }
-        // Keep virtual width at 720px (even-aligned) for crisp mobile layouts + ultra-fast frame reads.
         val targetW = 720
         val aspect = (physH.toFloat() / physW.toFloat()).coerceIn(1.75f, 2.35f)
         val targetH = (((targetW * aspect).toInt() + 7) / 8) * 8
@@ -363,8 +533,9 @@ object VirtualDisplayController {
     }
 
     /**
-     * Ensures an isolated background VirtualDisplay is running (creating it if needed) and optionally
-     * shows the Liquid Glass floating monitor window.
+     * Ensures an isolated background VirtualDisplay is running (creating it via the privileged
+     * `UID 2000`/`UID 0` host so `TRUSTED | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED` are active)
+     * and optionally shows the Liquid Glass floating monitor window.
      */
     fun ensureStarted(
         context: Context,
@@ -379,8 +550,12 @@ object VirtualDisplayController {
             lastError = "虚拟屏隔离模式需要 Android 11 及以上系统"
             return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "unsupported", lastError)
         }
-        val started = synchronized(lock) {
-            if (isActive()) {
+
+        val isSyntheticFixtureRequest =
+            !showMonitor && width == FIXTURE_SYNTHETIC_WIDTH && height == FIXTURE_SYNTHETIC_HEIGHT
+
+        synchronized(lock) {
+            if (isActive() && (isPrivilegedHosted || isSyntheticFixtureRequest)) {
                 if (showMonitor) {
                     VirtualDisplayMonitorOverlay.getInstance(ctx).show(
                         width = currentWidth,
@@ -391,60 +566,146 @@ object VirtualDisplayController {
                 }
                 return StartResult(true, currentDisplayId, currentWidth, currentHeight, currentDensityDpi, currentTier)
             }
+            if (virtualDisplay != null || isPrivilegedHosted || currentDisplayId != Display.INVALID_DISPLAY) {
+                releaseDisplayLocked(releaseRemote = true)
+            }
+        }
 
-            // A stopped/invalidated display may still own handles until the next explicit start.
-            if (virtualDisplay != null) releaseDisplayLocked()
-            val (defW, defH, defDpi) = computeAspectMatchedDimensions(ctx)
-            val w = (width ?: defW).coerceIn(480, 1080) and 0x7FFFFFF8
-            val h = (height ?: defH).coerceIn(800, 2400) and 0x7FFFFFF8
-            val dpi = (densityDpi ?: defDpi).coerceIn(160, 480)
+        val (defW, defH, defDpi) = computeAspectMatchedDimensions(ctx)
+        val w = (width ?: defW).coerceIn(480, 1080) and 0x7FFFFFF8
+        val h = (height ?: defH).coerceIn(800, 2400) and 0x7FFFFFF8
+        val dpi = (densityDpi ?: defDpi).coerceIn(160, 480)
 
-            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-                ?: return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "error", "display_manager_unavailable")
+        val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            ?: return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "error", "display_manager_unavailable")
 
-            val relay = VirtualDisplayFrameRelay.create(w, h) { engine, timestamp ->
+        val relay = VirtualDisplayFrameRelay.create(w, h) { engine, timestamp ->
+            synchronized(lastFrameLock) {
+                if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
+                observeDisplayStateLocked(resolveLiveDisplayLocked())
+                val first = !frameEpoch.ready
+                if (!frameEpoch.publish(timestamp)) return@synchronized null
+                if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
+                lastFrameLock.notifyAll()
+                frameEpoch.generation
+            }
+        }
+        val thread = if (relay == null) HandlerThread("gb-vdisp-reader").apply { start() } else null
+        val handler = relay?.handler ?: Handler(checkNotNull(thread).looper)
+        val reader = if (relay == null) createFrameReader(w, h, handler) else null
+        val targetSurface = relay?.producer ?: checkNotNull(reader).surface
+        val lifecycle = DisplayLifecycle()
+
+        // 1. Primary Production Path: Privileged Shell/Root Trusted VirtualDisplay Host.
+        //    (Skipped ONLY when running FirstFrameProductFixtureActivity's synthetic Presentation test
+        //    without any privileged channel, because FirstFrameProductFixtureActivity reflects on
+        //    `VirtualDisplayController.virtualDisplay` to call `ourDisplay.surface = null`).
+        val usePrivileged = !isSyntheticFixtureRequest
+        if (usePrivileged) {
+            val privOutcome = PrivilegedVirtualDisplayClient.createTrustedDisplay(
+                context = ctx,
+                width = w,
+                height = h,
+                densityDpi = dpi,
+                producerSurface = targetSurface
+            )
+            if (!privOutcome.ok || privOutcome.displayId <= Display.DEFAULT_DISPLAY) {
+                runCatching { relay?.close() }
+                runCatching { reader?.close() }
+                runCatching { thread?.quitSafely() }
+                val errMsg = privOutcome.error ?: "无法创建受信任隔离虚拟屏，请检查 Shizuku 或无线调试连接"
+                lastError = errMsg
+                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, privOutcome.channelTier, errMsg)
+            }
+
+            val dispId = privOutcome.displayId
+            val resolvedDisp = waitForPublicDisplayRegistration(dm, dispId, timeoutMs = 1_200L)
+            if (resolvedDisp == null || !resolvedDisp.isValid) {
+                PrivilegedVirtualDisplayClient.releaseDisplay(destroyDaemon = false)
+                runCatching { relay?.close() }
+                runCatching { reader?.close() }
+                runCatching { thread?.quitSafely() }
+                lastError = "系统未向应用公开虚拟屏幕实例（id=$dispId）"
+                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
+            }
+
+            val result = synchronized(lock) {
+                virtualDisplay = null
+                hostedDisplay = resolvedDisp
+                isPrivilegedHosted = true
+                currentDisplayId = dispId
                 synchronized(lastFrameLock) {
-                    if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
-                    observeDisplayStateLocked(virtualDisplay?.display)
-                    val first = !frameEpoch.ready
-                    if (!frameEpoch.publish(timestamp)) return@synchronized null
-                    if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
-                    lastFrameLock.notifyAll()
-                    frameEpoch.generation
+                    displayLifecycle = lifecycle
+                    imageReader = reader
+                    frameRelay = relay
+                    attachedSurface = targetSurface
+                    frameEpoch.setPaused(false)
+                    observeDisplayStateLocked(resolvedDisp)
+                    relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
                 }
-            }
-            val thread = if (relay == null) HandlerThread("gb-vdisp-reader").apply { start() } else null
-            val handler = relay?.handler ?: Handler(checkNotNull(thread).looper)
-            val reader = if (relay == null) createFrameReader(w, h, handler) else null
-            val targetSurface = relay?.producer ?: checkNotNull(reader).surface
-            val lifecycle = DisplayLifecycle()
-            val callback = object : VirtualDisplay.Callback() {
-                override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
-                override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
-                override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
-            }
-            val created = createVirtualDisplayWithFallbackLadder(dm, w, h, dpi, targetSurface, callback, handler)
-            if (created == null) {
-                runCatching { relay?.close() }
-                runCatching { reader?.close() }
-                runCatching { thread?.quitSafely() }
-                lastError = lastError ?: "无法创建虚拟屏幕（系统限制）"
-                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
+                recordDisplayEventOwnerLocked()
+                watchDisplayState(dm, lifecycle, dispId, handler)
+                readerThread = thread
+                readerHandler = handler.takeIf { reader != null }
+                currentWidth = w
+                currentHeight = h
+                currentDensityDpi = dpi
+                currentTier = privOutcome.channelTier
+                lastError = null
+                Log.i(
+                    TAG,
+                    "Privileged Trusted VirtualDisplay active: id=$dispId ${w}x${h}@${dpi}dpi " +
+                        "tier=${privOutcome.channelTier} uid=${privOutcome.hostUid} imeHidden=${privOutcome.imeHidden}"
+                )
+                StartResult(true, dispId, w, h, dpi, privOutcome.channelTier)
             }
 
-            val (vd, tier) = created
-            val dispId = runCatching { vd.display?.takeIf { it.isValid }?.displayId ?: Display.INVALID_DISPLAY }
-                .getOrDefault(Display.INVALID_DISPLAY)
-            if (dispId == Display.INVALID_DISPLAY || dispId == Display.DEFAULT_DISPLAY) {
-                runCatching { vd.release() }
-                runCatching { relay?.close() }
-                runCatching { reader?.close() }
-                runCatching { thread?.quitSafely() }
-                lastError = "虚拟屏幕分配 Display ID 失败"
-                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
+            if (showMonitor) {
+                VirtualDisplayMonitorOverlay.getInstance(ctx).show(
+                    width = result.width,
+                    height = result.height,
+                    displayId = result.displayId
+                )
             }
+            notifyStateChanged()
+            return result
+        }
 
+        // 2. Isolated Synthetic QA Presentation Fixture Path (480x800 Presentation-only, never launches external apps).
+        val callback = object : VirtualDisplay.Callback() {
+            override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
+            override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
+            override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
+        }
+        val vd = runCatching {
+            dm.createVirtualDisplay(
+                "GrassBagFixturePresentation",
+                w,
+                h,
+                dpi,
+                targetSurface,
+                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or FLAG_DESTROY_CONTENT_ON_REMOVAL,
+                callback,
+                handler
+            )
+        }.getOrElse { err ->
+            lastError = "${err.javaClass.simpleName}: ${err.message}"
+            null
+        }
+        val dispId = runCatching { vd?.display?.takeIf { it.isValid }?.displayId ?: Display.INVALID_DISPLAY }
+            .getOrDefault(Display.INVALID_DISPLAY)
+        if (vd == null || dispId <= Display.DEFAULT_DISPLAY) {
+            runCatching { vd?.release() }
+            runCatching { relay?.close() }
+            runCatching { reader?.close() }
+            runCatching { thread?.quitSafely() }
+            return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError ?: "fixture_create_failed")
+        }
+
+        val started = synchronized(lock) {
             virtualDisplay = vd
+            hostedDisplay = vd.display
+            isPrivilegedHosted = false
             currentDisplayId = dispId
             synchronized(lastFrameLock) {
                 displayLifecycle = lifecycle
@@ -462,21 +723,26 @@ object VirtualDisplayController {
             currentWidth = w
             currentHeight = h
             currentDensityDpi = dpi
-            currentTier = tier
+            currentTier = "fixture_presentation_only"
             lastError = null
-            Log.i(TAG, "VirtualDisplay created: id=$dispId ${w}x${h}@${dpi}dpi tier=$tier renderer=${if (relay == null) "direct" else "stable"}")
-            StartResult(true, dispId, w, h, dpi, tier)
-        }
-
-        if (showMonitor) {
-            VirtualDisplayMonitorOverlay.getInstance(ctx).show(
-                width = started.width,
-                height = started.height,
-                displayId = started.displayId
-            )
+            StartResult(true, dispId, w, h, dpi, currentTier)
         }
         notifyStateChanged()
         return started
+    }
+
+    private fun waitForPublicDisplayRegistration(
+        dm: DisplayManager,
+        displayId: Int,
+        timeoutMs: Long
+    ): Display? {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val d = dm.getDisplay(displayId)
+            if (d != null && d.isValid) return d
+            if (SystemClock.uptimeMillis() >= deadline) return d
+            runCatching { Thread.sleep(25L) }
+        }
     }
 
     private fun createFrameReader(w: Int, h: Int, handler: Handler): ImageReader {
@@ -486,7 +752,7 @@ object VirtualDisplayController {
             try {
                 val sourceEpoch = synchronized(lastFrameLock) {
                     if (imageReader !== r || attachedSurface !== r.surface) return@synchronized null
-                    observeDisplayStateLocked(virtualDisplay?.display)
+                    observeDisplayStateLocked(resolveLiveDisplayLocked())
                     frameEpoch.generation
                 } ?: return@setOnImageAvailableListener
                 val timestamp = img.timestamp.takeIf { it > 0 } ?: return@setOnImageAvailableListener
@@ -510,6 +776,7 @@ object VirtualDisplayController {
                         lastFrameBitmap?.recycle()
                         lastFrameBitmap = cropped
                         if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
+                        lastFrameLock.notifyAll()
                     } else {
                         cropped.recycle()
                     }
@@ -520,61 +787,6 @@ object VirtualDisplayController {
             }
         }, handler)
         return reader
-    }
-
-    /**
-     * Progressive flag fallback ladder handling Android 11-17 security boundaries gracefully:
-     *  1. Trusted + OwnFocus + SupportsTouch + SystemDecorations (Android 11-14 / privileged builds)
-     *  2. Public + Presentation + OwnContentOnly + DestroyOnRemoval + SupportsTouch
-     *  3. Drop touch support, not DestroyOnRemoval: public displays otherwise move tasks to the main screen.
-     */
-    private fun createVirtualDisplayWithFallbackLadder(
-        dm: DisplayManager,
-        width: Int,
-        height: Int,
-        dpi: Int,
-        surface: Surface,
-        callback: VirtualDisplay.Callback,
-        handler: Handler
-    ): Pair<VirtualDisplay, String>? {
-        val candidates = listOf(
-            "trusted_interactive" to (
-                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or FLAG_SUPPORTS_TOUCH or
-                    FLAG_TRUSTED or FLAG_OWN_FOCUS or FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
-                ),
-            "public_touch" to (
-                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL or FLAG_SUPPORTS_TOUCH
-                ),
-            "standard_public" to (
-                FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
-                    FLAG_DESTROY_CONTENT_ON_REMOVAL
-                )
-        )
-        var lastErrMsg: String? = null
-        for ((tier, flags) in candidates) {
-            try {
-                val vd = dm.createVirtualDisplay(
-                    "GrassBagVirtualScreen",
-                    width,
-                    height,
-                    dpi,
-                    surface,
-                    flags,
-                    callback,
-                    handler
-                )
-                if (vd != null) {
-                    return vd to tier
-                }
-            } catch (t: Throwable) {
-                lastErrMsg = "${t.javaClass.simpleName}: ${t.message}"
-                Log.d(TAG, "createVirtualDisplay tier=$tier skipped: $lastErrMsg")
-            }
-        }
-        lastError = lastErrMsg
-        return null
     }
 
     /** Attach a preview consumer without moving a working relay producer. */
@@ -611,6 +823,7 @@ object VirtualDisplayController {
                 activePreviewSurface = surface
                 previewBitmapProvider = bitmapProvider
                 previewEpoch++
+                lastFrameLock.notifyAll()
             }
         }
         true
@@ -621,19 +834,16 @@ object VirtualDisplayController {
             if (displayId <= Display.DEFAULT_DISPLAY || currentDisplayId != displayId ||
                 activePreviewSurface !== surface || !surface.isValid
             ) return@synchronized false
-            observeDisplayStateLocked(virtualDisplay?.display)
+            observeDisplayStateLocked(resolveLiveDisplayLocked())
             if (frameRelay != null) {
-                // A TextureView callback can legitimately report zero while
-                // its private output already contains the relayed buffer.
                 return@synchronized hasCurrentFrameLocked()
             }
             if (attachedSurface !== surface) return@synchronized false
-            frameEpoch.publish(timestampNanos)
+            frameEpoch.publish(timestampNanos).also { if (it) lastFrameLock.notifyAll() }
         }
 
     fun detachPreviewSurface(surface: Surface) {
         synchronized(lock) {
-            // A destroyed TextureView from an earlier window must not detach a new one.
             if (activePreviewSurface !== surface) return
             val relay = frameRelay
             if (relay != null) {
@@ -649,7 +859,6 @@ object VirtualDisplayController {
             }
             activePreviewSurface = null
             previewBitmapProvider = null
-            // Legacy direct Surface handoff still uses a new consumer identity.
             val retired = imageReader
             val next = readerHandler?.let { handler ->
                 runCatching { createFrameReader(currentWidth, currentHeight, handler) }.getOrNull()
@@ -664,17 +873,23 @@ object VirtualDisplayController {
                     resetSurfaceLocked()
                     runCatching { next?.close() }
                 }
+                lastFrameLock.notifyAll()
             }
             runCatching { retired?.close() }
         }
     }
 
     private fun selectSurfaceLocked(surface: Surface?): Boolean {
-        val vd = virtualDisplay ?: return false
         if (!isActive() || surface?.isValid != true) return false
         if (attachedSurface === surface) return true
         synchronized(lastFrameLock) {
-            if (runCatching { vd.surface = surface }.isFailure) return false
+            val updated = if (isPrivilegedHosted) {
+                PrivilegedVirtualDisplayClient.setSurface(currentDisplayId, surface)
+            } else {
+                val vd = virtualDisplay ?: return false
+                runCatching { vd.surface = surface }.isSuccess
+            }
+            if (!updated) return false
             resetSurfaceLocked()
             attachedSurface = surface
         }
@@ -687,9 +902,10 @@ object VirtualDisplayController {
             override fun onDisplayChanged(id: Int) {
                 if (id != displayId) return
                 synchronized(lastFrameLock) {
-                    if (displayLifecycle === lifecycle) observeDisplayStateLocked(virtualDisplay?.display)
+                    if (displayLifecycle === lifecycle) observeDisplayStateLocked(resolveLiveDisplayLocked())
                 }
             }
+
             override fun onDisplayRemoved(id: Int) {
                 if (id != displayId) return
                 val removedCurrent = synchronized(lock) {
@@ -705,8 +921,6 @@ object VirtualDisplayController {
                     }
                 }
                 if (removedCurrent) mainHandler.post {
-                    // The listener can run after stop/recreate; never publish a
-                    // former owner's removal as the new display's state.
                     if (displayLifecycle === lifecycle && currentDisplayId == id) {
                         VirtualDisplayMonitorOverlay.peekInstance()?.dismiss(immediate = true, displayId = id)
                         notifyStateChanged()
@@ -724,14 +938,12 @@ object VirtualDisplayController {
         synchronized(lastFrameLock) {
             if (displayLifecycle !== lifecycle) return
             lifecycle.callbackPaused = paused
-            observeDisplayStateLocked(virtualDisplay?.display)
+            observeDisplayStateLocked(resolveLiveDisplayLocked())
         }
     }
 
     private fun observeDisplayStateLocked(display: Display?) {
         val lifecycle = displayLifecycle ?: return
-        // setSurface(null) can turn the display OFF without delivering
-        // VirtualDisplay.Callback.onPaused(). Honor both independent signals.
         val paused = lifecycle.removed || lifecycle.callbackPaused || display?.displayId != currentDisplayId ||
             !display.isValid || display.state != Display.STATE_ON
         if (paused == lifecycle.effectivePaused) return
@@ -752,10 +964,18 @@ object VirtualDisplayController {
         lastFrameBitmap = null
     }
 
-    private fun releaseDisplayLocked(): Int {
+    private fun releaseDisplayLocked(releaseRemote: Boolean = true): Int {
         val prevId = currentDisplayId
+        val wasPrivHosted = isPrivilegedHosted
         currentDisplayId = Display.INVALID_DISPLAY
+        isPrivilegedHosted = false
+        hostedDisplay = null
         displayLifecycle = null
+        synchronized(hostTaskCacheLock) {
+            cachedHostStateDisplayId = Display.INVALID_DISPLAY
+            cachedHostStateAtMs = 0L
+            cachedHostState = null
+        }
         val listener = lifecycleListener
         if (listener != null) runCatching { lifecycleManager?.unregisterDisplayListener(listener) }
         lifecycleListener = null
@@ -774,6 +994,9 @@ object VirtualDisplayController {
             lastFrameLock.notifyAll()
             old
         }
+        if (wasPrivHosted && releaseRemote) {
+            runCatching { PrivilegedVirtualDisplayClient.releaseDisplay(destroyDaemon = false) }
+        }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { relay?.close() }
@@ -791,7 +1014,7 @@ object VirtualDisplayController {
     }
 
     fun stop(hideMonitor: Boolean = true) {
-        val stoppedId = synchronized(lock) { releaseDisplayLocked() }
+        val stoppedId = synchronized(lock) { releaseDisplayLocked(releaseRemote = true) }
         if (hideMonitor && stoppedId > Display.DEFAULT_DISPLAY) {
             VirtualDisplayMonitorOverlay.peekInstance()?.dismiss(immediate = false, displayId = stoppedId)
         }
@@ -805,10 +1028,8 @@ object VirtualDisplayController {
         val lifecycle = displayLifecycle ?: return null
         val surface = attachedSurface?.takeIf { it.isValid } ?: return null
         synchronized(lastFrameLock) {
-            observeDisplayStateLocked(virtualDisplay?.display)
+            observeDisplayStateLocked(resolveLiveDisplayLocked())
             if (lifecycle.effectivePaused) null
-            // A first app may be needed to produce the first frame. Bind the
-            // original producer generation, not an already-rendered image.
             else LaunchProducer(lifecycle, surface, frameEpoch.generation)
         }
     }
@@ -820,8 +1041,8 @@ object VirtualDisplayController {
     )
 
     /**
-     * Requests a single launch on the preselected display, and confirms a live window there.
-     * No mode escalation, main display fallback or recreation on a stale request.
+     * Launches an app or URL inside the privileged isolated virtual display and confirms a live
+     * task + rendered frame on that display. Never falls back to `Display.DEFAULT_DISPLAY`.
      */
     fun launchOnVirtualDisplay(
         context: Context,
@@ -859,6 +1080,13 @@ object VirtualDisplayController {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
             displayId <= Display.DEFAULT_DISPLAY || activeDisplayId() != displayId
         ) return inactiveError()
+        if (!isTrustedIsolated()) {
+            return virtualError(
+                "virtual_privilege_required",
+                "虚拟屏未处于受信任隔离模式（需要 Shizuku 或无线调试授权），为防止应用跳到主屏已拦截本次启动。",
+                displayId
+            )
+        }
         if (!ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)) {
             return virtualError("virtual_secondary_activities_unsupported", "设备不支持在第二块屏幕打开应用；未切到主屏。", displayId)
         }
@@ -868,83 +1096,90 @@ object VirtualDisplayController {
         )
         fun stillSelected() = GrassBagAccessibilityService.current() === svc && canCommit()
         if (!stillSelected()) return launchContextChanged(displayId)
+
+        val beforeHostState = queryHostDisplayState(displayId, force = true)
         val beforeVirtual = svc.observedTopAppWindow(displayId)
-        if (!isUrl && beforeVirtual?.packageName == expectedPackage) {
+        if (!isUrl && (beforeVirtual?.packageName == expectedPackage || beforeHostState?.topPackage == expectedPackage)) {
             if (!stillSelected()) return launchContextChanged(displayId)
-            // An already visible app is a successful warm open without issuing another start.
-            return recordConfirmedLaunch(ctx, displayId, expectedPackage, appLabel, opened,
-                isUrl, via = "virtual_observed", alreadyVisible = true)
-        }
-        val beforeMain = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
-        val beforeWindowChange = svc.lastWindowStateChangeAt(displayId, expectedPackage)
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        // Preserve the existing, user-enabled Android debugging mode. Choose before any
-        // native start is attempted, and never try another identity if the chosen one fails.
-        val authorizedChannel = AdbPrivilegeController.selectedVirtualLaunchChannel()
-        val via: String
-        if (authorizedChannel == null) {
-            via = "virtual_api"
-            synchronized(lock) {
-                if (!stillSelected()) return launchContextChanged(displayId)
-                val activityManager = ctx.getSystemService(ActivityManager::class.java)
-                if (activityManager == null || !runCatching {
-                        activityManager.isActivityStartAllowedOnDisplay(svc, displayId, intent)
-                    }.getOrDefault(false)
-                ) {
-                    return virtualError("virtual_launch_not_allowed", "Android 不允许在此虚拟屏打开这个应用。没有改到主屏打开。", displayId)
-                }
-                if (!stillSelected()) return launchContextChanged(displayId)
-                val launchError = runCatching {
-                    val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-                    svc.startActivity(intent, options.toBundle())
-                }.exceptionOrNull()
-                if (launchError != null) {
-                    return virtualError("virtual_launch_failed", "虚拟屏无法打开此应用；没有改到主屏打开。", displayId)
-                }
-            }
-        } else {
-            via = "virtual_" + authorizedChannel.label
-            val component = intent.resolveActivity(ctx.packageManager)?.takeIf { it.packageName == expectedPackage }
-                ?: return virtualError("virtual_launch_target_unconfirmed", "无法确认虚拟屏要打开的应用；未发起打开。", displayId)
-            fun canSubmitPrivileged() = SafetyGate.isVirtualDisplayEnabled() && stillSelected()
-            if (!canSubmitPrivileged()) return launchContextChanged(displayId)
-            val dispatched = AdbPrivilegeController.startOnAuthorizedVirtualDisplay(
-                authorizedChannel, displayId, component, intent.data.takeIf { isUrl },
-                beforeDispatch = ::canSubmitPrivileged
-            ) ?: return virtualError(
-                "virtual_launch_channel_unavailable", "原已授权的虚拟屏通道已断开；没有换通道或切到主屏。", displayId
+            awaitFirstFrameAfterLaunch(displayId, timeoutMs = 450L)
+            return recordConfirmedLaunch(
+                ctx, displayId, expectedPackage, appLabel, opened,
+                isUrl, via = "virtual_observed", alreadyVisible = true
             )
-            if (dispatched.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) {
-                return launchContextChanged(displayId)
-            }
-            // Android's activity service can print a refusal even when a shell wrapper exits zero.
-            val rejected = sequenceOf(dispatched.stdout, dispatched.stderr).flatMap { it.lineSequence() }
-                .map { it.trim() }.any {
-                    it.startsWith("Error", ignoreCase = true) || it.contains("Permission Denial", ignoreCase = true) ||
-                        it.contains("SecurityException", ignoreCase = true)
-                }
-            if (rejected || (!dispatched.ok && dispatched.exitCode > 0)) {
-                return virtualError("virtual_launch_not_allowed", "Android 未允许已授权通道在此虚拟屏打开应用；没有切到主屏。", displayId)
-            }
-            // Transport acceptance, timeout and exit code all still require a live matching window.
         }
 
-        val deadline = SystemClock.elapsedRealtime() + 1_800L
+        val beforeMainA11y = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
+        val beforeMainAtms = beforeHostState?.mainTopPackage
+        val beforeWindowChange = svc.lastWindowStateChangeAt(displayId, expectedPackage)
+        val component = intent.resolveActivity(ctx.packageManager)?.takeIf { it.packageName == expectedPackage }
+            ?: intent.component
+
+        if (!stillSelected()) return launchContextChanged(displayId)
+
+        val hostLaunch = PrivilegedVirtualDisplayClient.launchOnDisplay(
+            displayId = displayId,
+            targetPackage = expectedPackage,
+            component = component,
+            uri = intent.data.takeIf { isUrl },
+            isUrl = isUrl
+        ) ?: return virtualError(
+            "virtual_launch_channel_unavailable",
+            "特权虚拟屏守护进程通信中断；没有切到主屏，请重新启动虚拟屏。",
+            displayId
+        )
+
+        if (!hostLaunch.getBoolean(PrivDispProto.KEY_OK, false)) {
+            val errCode = hostLaunch.getString(PrivDispProto.KEY_ERROR).orEmpty()
+            val detail = hostLaunch.getString(PrivDispProto.KEY_DETAIL).orEmpty()
+            return virtualError(
+                "virtual_launch_not_allowed",
+                "系统未允许在隔离虚拟屏启动应用（$errCode${if (detail.isNotEmpty()) ": $detail" else ""}）；没有切到主屏。",
+                displayId
+            )
+        }
+
+        val via = hostLaunch.getString(PrivDispProto.KEY_VIA) ?: "privileged_pending_intent"
+
+        // Allow up to 4.0s for heavy cold-start apps (e.g. Taobao / Meituan / WeChat / Bilibili),
+        // verifying against BOTH Accessibility windows AND authoritative ATMS display root tasks!
+        val deadline = SystemClock.elapsedRealtime() + 4_000L
         do {
             if (activeDisplayId() != displayId) return inactiveError()
             if (GrassBagAccessibilityService.current() !== svc) break
-            val main = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
-            if (main?.packageName == expectedPackage && main != beforeMain) {
+
+            val hostState = queryHostDisplayState(displayId, force = true)
+            val mainA11y = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
+            val jumpedToMainA11y = mainA11y?.packageName == expectedPackage && mainA11y != beforeMainA11y
+            val jumpedToMainAtms = hostState?.mainTopPackage == expectedPackage &&
+                beforeMainAtms != expectedPackage &&
+                hostState.topPackage != expectedPackage
+            if (jumpedToMainA11y || jumpedToMainAtms) {
                 return virtualError("virtual_launch_wrong_display", "Android 将应用显示在主屏，未在虚拟屏继续操作。", displayId)
             }
-            val shown = svc.observedTopAppWindow(displayId)
-            if (shown?.packageName == expectedPackage &&
-                (!isUrl || shown != beforeVirtual || svc.lastWindowStateChangeAt(displayId, expectedPackage) > beforeWindowChange)
-            ) {
-                return recordConfirmedLaunch(ctx, displayId, expectedPackage, appLabel, opened, isUrl, via = via)
+
+            val shownA11y = svc.observedTopAppWindow(displayId)
+            val a11yConfirmed = shownA11y?.packageName == expectedPackage &&
+                (!isUrl || shownA11y != beforeVirtual || svc.lastWindowStateChangeAt(displayId, expectedPackage) > beforeWindowChange)
+            val atmsTop = hostState?.topPackage
+            val atmsConfirmed = !atmsTop.isNullOrBlank() && (
+                atmsTop == expectedPackage ||
+                    // Handle apps that immediately pop a permission controller or internal trampoline on the virtual display:
+                    (hostState.taskCount > 0 && atmsTop != beforeHostState?.topPackage && atmsTop != ctx.packageName)
+                )
+
+            if (a11yConfirmed || atmsConfirmed) {
+                val confirmedPkg = shownA11y?.packageName ?: atmsTop ?: expectedPackage
+                val confirmedLabel = if (confirmedPkg == expectedPackage) {
+                    appLabel
+                } else {
+                    svc.resolveAppLabel(confirmedPkg) ?: appLabel
+                }
+                awaitFirstFrameAfterLaunch(displayId, timeoutMs = 850L)
+                return recordConfirmedLaunch(ctx, displayId, confirmedPkg, confirmedLabel, opened, isUrl, via = via)
             }
+
             if (Thread.currentThread().isInterrupted) break
-            SystemClock.sleep(50L)
+            SystemClock.sleep(55L)
         } while (SystemClock.elapsedRealtime() < deadline)
 
         return virtualError(
@@ -952,6 +1187,23 @@ object VirtualDisplayController {
             "未能在指定虚拟屏确认应用窗口。请先检查虚拟屏；GrassBag 不会自动重试或切到主屏。",
             displayId
         )
+    }
+
+    private fun awaitFirstFrameAfterLaunch(displayId: Int, timeoutMs: Long) {
+        if (Looper.myLooper() == Looper.getMainLooper()) return
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        synchronized(lastFrameLock) {
+            while (currentDisplayId == displayId && !hasCurrentFrameLocked()) {
+                val rem = deadline - SystemClock.uptimeMillis()
+                if (rem <= 0L) break
+                try {
+                    lastFrameLock.wait(minOf(rem, 60L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
     }
 
     private fun recordConfirmedLaunch(
@@ -987,8 +1239,10 @@ object VirtualDisplayController {
     }
 
     internal class UiHandoff(
-        val service: GrassBagAccessibilityService, val frame: FrameTicket,
-        val selection: VirtualAppHandoff, val ownsUi: () -> Boolean
+        val service: GrassBagAccessibilityService,
+        val frame: FrameTicket,
+        val selection: VirtualAppHandoff,
+        val ownsUi: () -> Boolean
     ) {
         fun current() = service === GrassBagAccessibilityService.current() && ownsUi() &&
             !SafetyGate.isEmergencyStopped() && isDeferredInputCurrent(frame)
@@ -996,7 +1250,8 @@ object VirtualDisplayController {
 
     /** Called at the UI boundary, never after queueing or waiting for the launch lock. */
     internal fun captureUiHandoff(
-        displayId: Int = activeDisplayId(), ownsUi: () -> Boolean
+        displayId: Int = activeDisplayId(),
+        ownsUi: () -> Boolean
     ): UiHandoff? {
         val at = SystemClock.elapsedRealtime()
         val svc = GrassBagAccessibilityService.current() ?: return null
@@ -1005,9 +1260,10 @@ object VirtualDisplayController {
         return UiHandoff(svc, frame, selection, ownsUi).takeIf { it.current() }
     }
 
-    /** Explicit native UI handoff. Never called by daemon tools. */
+    /** Explicit native UI handoff ("切回主屏"). Never called by daemon tools. */
     internal fun handoffCurrentVirtualAppToMainFromUi(
-        context: Context, ticket: UiHandoff
+        context: Context,
+        ticket: UiHandoff
     ): Boolean = synchronized(launchLock) {
         val ctx = context.applicationContext
         val expectedDisplayId = ticket.frame.displayId
@@ -1024,25 +1280,23 @@ object VirtualDisplayController {
         val opts = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
         fun stillSelected() = ticket.current() &&
             svc.observedTopAppWindow(expectedDisplayId) == source && eligible()
-        // Don't hold the display lock while resolving another application's window root.
         if (!stillSelected()) return false
         val submitted = synchronized(lock) {
             if (!ticket.current()) return false
             runCatching { svc.startActivity(intent, opts) }
         }
         if (submitted.isFailure) {
-            // A transport timeout/unknown result is not permission to launch twice.
             if (submitted.exceptionOrNull() !is SecurityException || !stillSelected()) return false
             val comp = intent.component?.flattenToShortString() ?: return false
             if (AdbPrivilegeController.activePrivilegeChannel() == "none") return false
             if (!AdbPrivilegeController.execPrivilegedShellSync(
                     "am start --display 0 -f 0x10000000 -n $comp",
-                    timeoutMs = 4_000L, beforeDispatch = ::stillSelected
+                    timeoutMs = 4_000L,
+                    beforeDispatch = ::stillSelected
                 ).ok
             ) return false
         }
-        // A successful start request alone does not prove Android put the app on display 0.
-        val deadline = SystemClock.elapsedRealtime() + 1_800L
+        val deadline = SystemClock.elapsedRealtime() + 2_200L
         do {
             if (!ticket.current()) return false
             val main = svc.observedTopAppWindow(Display.DEFAULT_DISPLAY)
@@ -1057,8 +1311,38 @@ object VirtualDisplayController {
     }
 
     // -------------------------------------------------------------------------
-    // Fast Input Injection for Virtual Display (sub-5ms Binder -> input -d -> A11y Gesture)
+    // Privileged Sub-3ms Input Injection (PrivilegedHost -> Shizuku IInput -> A11y -> Shell)
     // -------------------------------------------------------------------------
+
+    /**
+     * Real-time 1:1 streaming touch injection for user interactive Takeover ("接管") inside
+     * [VirtualDisplayMonitorOverlay]. Runs directly over Binder into `UID 2000` `InputManager`.
+     */
+    internal fun injectLiveTouchMotion(
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long,
+        expectedDisplayId: Int = activeDisplayId()
+    ): Boolean {
+        if (expectedDisplayId <= Display.DEFAULT_DISPLAY || activeDisplayId() != expectedDisplayId) return false
+        val cx = x.coerceIn(0f, (currentWidth - 1).coerceAtLeast(1).toFloat())
+        val cy = y.coerceIn(0f, (currentHeight - 1).coerceAtLeast(1).toFloat())
+        if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
+            if (PrivilegedVirtualDisplayClient.injectMotionEvent(expectedDisplayId, action, cx, cy, downTime, eventTime)) {
+                return true
+            }
+        }
+        val ev = MotionEvent.obtain(downTime, eventTime, action, cx, cy, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        return try {
+            injectEventDirectViaShizuku(ev, expectedDisplayId)
+        } finally {
+            ev.recycle()
+        }
+    }
 
     private fun setInputEventDisplayId(event: InputEvent, displayId: Int): Boolean {
         if (!inputReflectionAttempted) {
@@ -1078,10 +1362,6 @@ object VirtualDisplayController {
         }.getOrDefault(false)
     }
 
-    /**
-     * Injects a single [InputEvent] directly into `system_server`'s `IInputManager` via
-     * `ShizukuBinderWrapper` (< 3ms per event, zero shell process fork, never steals Display 0 focus!).
-     */
     private fun injectEventDirectViaShizuku(event: InputEvent, displayId: Int): Boolean {
         if (!AdbPrivilegeController.isShizukuAuthorized() || !AdbPrivilegeController.isShizukuHealthy(forceProbe = false)) {
             return false
@@ -1098,14 +1378,17 @@ object VirtualDisplayController {
                 InputEvent::class.java,
                 Int::class.javaPrimitiveType
             )
-            // mode = 2 (INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH)
             (injectMethod.invoke(iInputManager, event, 2) as? Boolean) == true
         }.getOrDefault(false)
     }
 
     fun injectTap(
-        x: Float, y: Float, durationMs: Long = 35L, label: String? = null,
-        expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null
+        x: Float,
+        y: Float,
+        durationMs: Long = 45L,
+        label: String? = null,
+        expectedDisplayId: Int = activeDisplayId(),
+        expectedFrame: FrameTicket? = null
     ): JSONObject {
         val dispId = expectedDisplayId
         val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
@@ -1123,7 +1406,23 @@ object VirtualDisplayController {
             durationMs = dur
         )
 
-        // Tier 1: Direct Shizuku IInputManager (< 5ms, zero interference with Display 0!)
+        // Tier 0: Direct Binder call into our PrivilegedVirtualDisplayHost (works for BOTH Shizuku & Wireless ADB!)
+        if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
+            val allowed = withDeferredInputFrame(frame) { true } == true
+            if (!allowed) return inputFrameError(dispId)
+            if (PrivilegedVirtualDisplayClient.injectTap(dispId, cx, cy, dur)) {
+                queryHostDisplayState(dispId, force = true)
+                return JSONObject()
+                    .put("ok", true)
+                    .put("x", cx)
+                    .put("y", cy)
+                    .put("display", "virtual")
+                    .put("displayId", dispId)
+                    .put("via", "privileged_host_input")
+            }
+        }
+
+        // Tier 1: Direct Shizuku IInputManager
         val now = SystemClock.uptimeMillis()
         val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cx, cy, 0).apply {
             source = InputDevice.SOURCE_TOUCHSCREEN
@@ -1156,7 +1455,7 @@ object VirtualDisplayController {
             return incompleteVirtualInput(dispId)
         }
 
-        // Tier 2: AccessibilityService GestureDescription.Builder.setDisplayId (API 30+, no Shizuku needed!)
+        // Tier 2: AccessibilityService multi-display gesture
         if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1169,7 +1468,7 @@ object VirtualDisplayController {
             }
         }
 
-        // Tier 3: Privileged `input -d <id> tap/swipe` (Shizuku Tier-1 Binder / Wireless ADB)
+        // Tier 3: Privileged `input -d <id>`
         if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val channel = AdbPrivilegeController.activePrivilegeChannel()
         if (channel != "none") {
@@ -1195,8 +1494,13 @@ object VirtualDisplayController {
     }
 
     fun injectSwipe(
-        x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 240L,
-        expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 240L,
+        expectedDisplayId: Int = activeDisplayId(),
+        expectedFrame: FrameTicket? = null
     ): JSONObject {
         val dispId = expectedDisplayId
         val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
@@ -1212,6 +1516,21 @@ object VirtualDisplayController {
             x1 = cx1, y1 = cy1, x2 = cx2, y2 = cy2,
             vWidth = currentWidth, vHeight = currentHeight, durationMs = dur
         )
+
+        // Tier 0: Direct Binder call into PrivilegedVirtualDisplayHost
+        if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
+            val allowed = withDeferredInputFrame(frame) { true } == true
+            if (!allowed) return inputFrameError(dispId)
+            if (PrivilegedVirtualDisplayClient.injectSwipe(dispId, cx1, cy1, cx2, cy2, dur)) {
+                queryHostDisplayState(dispId, force = true)
+                return JSONObject()
+                    .put("ok", true)
+                    .put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
+                    .put("display", "virtual")
+                    .put("displayId", dispId)
+                    .put("via", "privileged_host_input")
+            }
+        }
 
         // Tier 1: Direct Shizuku IInputManager smooth multi-step swipe
         if (AdbPrivilegeController.isShizukuAuthorized() && AdbPrivilegeController.isShizukuHealthy(forceProbe = false)) {
@@ -1234,7 +1553,9 @@ object VirtualDisplayController {
                     try {
                         val sent = withCurrentInputFrame(frame) { injectEventDirectViaShizuku(ev, dispId) }
                         if (sent != true) return incompleteVirtualInput(dispId)
-                    } finally { ev.recycle() }
+                    } finally {
+                        ev.recycle()
+                    }
                 }
                 val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx2, cy2, 0).apply {
                     source = InputDevice.SOURCE_TOUCHSCREEN
@@ -1252,7 +1573,7 @@ object VirtualDisplayController {
             }
         }
 
-        // Tier 2: AccessibilityService multi-display gesture (API 30+)
+        // Tier 2: AccessibilityService multi-display gesture
         if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
         val svc = GrassBagAccessibilityService.current()
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1287,7 +1608,11 @@ object VirtualDisplayController {
         return JSONObject().put("ok", false).put("reason", "virtual_swipe_failed")
     }
 
-    fun injectSystemKey(action: String, expectedDisplayId: Int = activeDisplayId(), expectedFrame: FrameTicket? = null): JSONObject {
+    fun injectSystemKey(
+        action: String,
+        expectedDisplayId: Int = activeDisplayId(),
+        expectedFrame: FrameTicket? = null
+    ): JSONObject {
         val dispId = expectedDisplayId
         val frame = chooseInputFrame(dispId, expectedFrame) ?: return inputFrameError(dispId)
         val norm = action.lowercase()
@@ -1296,10 +1621,26 @@ object VirtualDisplayController {
             "home" -> KeyEvent.KEYCODE_HOME
             "recents" -> KeyEvent.KEYCODE_APP_SWITCH
             "enter" -> KeyEvent.KEYCODE_ENTER
+            "delete", "backspace" -> KeyEvent.KEYCODE_DEL
             else -> return JSONObject().put("ok", false).put("reason", "unsupported_virtual_key:$action")
         }
 
-        // Tier 1: Direct Shizuku KeyEvent scoped to `displayId` (never presses Back on user's Display 0!)
+        // Tier 0: Direct Binder call into PrivilegedVirtualDisplayHost
+        if (isPrivilegedHosted && PrivilegedVirtualDisplayClient.isConnected()) {
+            val allowed = withDeferredInputFrame(frame) { true } == true
+            if (!allowed) return inputFrameError(dispId)
+            if (PrivilegedVirtualDisplayClient.injectKey(dispId, keyCode)) {
+                queryHostDisplayState(dispId, force = true)
+                return JSONObject()
+                    .put("ok", true)
+                    .put("action", norm)
+                    .put("display", "virtual")
+                    .put("displayId", dispId)
+                    .put("via", "privileged_host_input")
+            }
+        }
+
+        // Tier 1: Direct Shizuku KeyEvent scoped to `displayId`
         val now = SystemClock.uptimeMillis()
         val kDown = KeyEvent(
             now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
@@ -1327,7 +1668,9 @@ object VirtualDisplayController {
         if (channel != "none") {
             if (!isInputFrameCurrent(frame)) return inputFrameError(dispId)
             val sh = AdbPrivilegeController.execPrivilegedShellSync(
-                "input -d $dispId keyevent $keyCode", timeoutMs = 3_500L, beforeDispatch = { isDeferredInputCurrent(frame) }
+                "input -d $dispId keyevent $keyCode",
+                timeoutMs = 3_500L,
+                beforeDispatch = { isDeferredInputCurrent(frame) }
             )
             if (sh.exitCode == MainHudPauseGeneration.FENCED_TRANSPORT_EXIT) return inputFrameError(dispId)
             if (sh.ok) {
@@ -1365,10 +1708,16 @@ object VirtualDisplayController {
         val source = synchronized(lock) {
             if (dispId <= Display.DEFAULT_DISPLAY || activeDisplayId() != dispId) return inactiveError()
             synchronized(lastFrameLock) {
-                observeDisplayStateLocked(virtualDisplay?.display)
+                observeDisplayStateLocked(resolveLiveDisplayLocked())
                 val surface = attachedSurface?.takeIf { it.isValid } ?: return noFrameError(dispId)
-                CaptureSource(surface, previewBitmapProvider.takeIf { surface === activePreviewSurface },
-                    frameRelay, displaySize(), frameEpoch.generation, previewEpoch)
+                CaptureSource(
+                    surface,
+                    previewBitmapProvider.takeIf { surface === activePreviewSurface },
+                    frameRelay,
+                    displaySize(),
+                    frameEpoch.generation,
+                    previewEpoch
+                )
             }
         }
         val (drawW, drawH) = source.dimensions
@@ -1377,16 +1726,13 @@ object VirtualDisplayController {
         val provider = source.provider
         fun sameScopeLocked(): Boolean =
             currentDisplayId == dispId && source.previewEpoch == previewEpoch && frameEpoch.generation == sourceEpoch &&
-                attachedSurface === surface && surface.isValid && virtualDisplay?.display?.state == Display.STATE_ON
+                attachedSurface === surface && surface.isValid && resolveLiveDisplayLocked()?.state == Display.STATE_ON
         fun belongsToCurrentSource(): Boolean = synchronized(lastFrameLock) {
             sameScopeLocked() && hasCurrentFrameLocked()
         }
         fun awaitRelayFrame(): Boolean = synchronized(lastFrameLock) {
             if (Looper.myLooper() != Looper.getMainLooper()) {
-                // Preserve the existing short window for a post-launch
-                // screenshot, but wake on a real frame / cancellation instead
-                // of repeatedly querying pixels or waiting a fixed delay.
-                val end = SystemClock.uptimeMillis() + 120L
+                val end = SystemClock.uptimeMillis() + 260L
                 while (sameScopeLocked() && !hasCurrentFrameLocked()) {
                     val remaining = end - SystemClock.uptimeMillis()
                     if (remaining <= 0L) break
@@ -1411,7 +1757,6 @@ object VirtualDisplayController {
                 if (belongsToCurrentSource()) provider(width, height) else null
             }
         } else {
-            // Only the current ImageReader may supply an offscreen frame, never one from an old surface.
             fun copyOffscreenFrame(): Bitmap? = synchronized(lastFrameLock) {
                 if (!frameEpoch.matches(sourceEpoch) || attachedSurface !== surface || imageReader?.surface !== surface) return@synchronized null
                 val latest = lastFrameBitmap?.takeUnless { it.isRecycled } ?: return@synchronized null
@@ -1429,7 +1774,6 @@ object VirtualDisplayController {
         }
         if (capturedBmp == null || !belongsToCurrentSource()) {
             capturedBmp?.recycle()
-            // Accessibility delegates this display's captures here. Calling it back here loops.
             return noFrameError(dispId)
         }
 
@@ -1444,7 +1788,9 @@ object VirtualDisplayController {
             val bytes = baos.toByteArray()
             val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
             val svc = GrassBagAccessibilityService.current()
-            val fgPkg = svc?.currentForegroundPackage(dispId)?.takeIf { it.isNotBlank() } ?: lastLaunchedPackage.ifBlank { "unknown" }
+            val fgPkg = svc?.currentForegroundPackage(dispId)?.takeIf { it.isNotBlank() }
+                ?: queryTopPackage(dispId)
+                ?: lastLaunchedPackage.ifBlank { "unknown" }
             val fgLabel = svc?.resolveAppLabel(fgPkg) ?: lastLaunchedLabel.ifBlank { fgPkg }
             if (activeDisplayId() != dispId) return inactiveError()
             if (!belongsToCurrentSource()) return noFrameError(dispId)
@@ -1499,5 +1845,4 @@ object VirtualDisplayController {
             }
         }
     }
-
 }

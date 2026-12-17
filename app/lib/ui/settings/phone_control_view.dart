@@ -235,7 +235,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
             : (needsRetoggle
                 ? '系统开关已开但底层连接中断，请关闭后重新开启无障碍服务'
                 : (perms.accessibilityEnabled
-                    ? '支持跨应用灵动浮岛、实时触控轨迹，操作完成后自动返回 GrassBag'
+                    ? '支持液态玻璃胶囊浮窗、实时触控轨迹，操作完成后自动返回 GrassBag'
                     : '开启无障碍屏幕操控后，即可用自然语言让助手代劳操作手机')));
 
     final visibleAudit = _showAllAudit ? slice.safetyAudit : slice.safetyAudit.take(5).toList();
@@ -514,7 +514,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                             const SizedBox(width: 9),
                             Expanded(
                               child: GrassBagSecondaryGlassButton(
-                                label: '预览悬浮岛',
+                                label: '预览胶囊浮窗',
                                 icon: CupertinoIcons.sparkles,
                                 height: 38,
                                 tier: slice.glassTier,
@@ -550,10 +550,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
         // 1.5. Isolated Virtual Display & Floating Monitor Window
         GrassBagGroupedSection(
-          header: '后台虚拟屏与悬浮监看',
+          header: '后台虚拟屏与画中画监看',
           footer: slice.adb.privilegeReady || perms.adbPrivilegeReady
-              ? '开启后 AI 将在独立虚拟屏幕中打开并操控应用，完全不占用你的主屏幕；你可通过液态玻璃小窗实时监看、缩放、贴边收起或一键接管触控。'
-              : '开启后 AI 优先在独立虚拟屏幕上操控应用并用悬浮小窗监看；授权 Shizuku 或无线 ADB 可获得更完整的跨应用启动与虚拟屏按键支持。',
+              ? '已就绪特权焦点隔离：AI 将在受信任独立虚拟屏中运行应用（子页面永不跳回主屏、不弹主屏输入法）；可通过液态玻璃画中画实时监看、双指缩放、贴边收起或 1:1 实时触控接管。'
+              : '稳定隔离虚拟屏需要开启 Shizuku 或「无线调试直接配对」，以启用系统级焦点隔离（防止应用内跳转跑回主屏或黑屏）。',
           dividerIndent: 56,
           children: [
             GrassBagListTile(
@@ -636,8 +636,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
         // 2. Experience, Overlay & Motion Preferences (Auto-Return + Edge Aurora + Gesture FX)
         GrassBagGroupedSection(
-          header: '操控体验与悬浮岛动效',
-          footer: '操控期间轻点顶部灵动悬浮岛可展开实时步骤控制卡，拖到屏幕左右边缘可磁吸贴边收起，不遮挡第三方应用按钮。',
+          header: '操控体验与胶囊浮窗动效',
+          footer: '操控期间底部液态玻璃胶囊自动避让输入法与确认卡：轻点文字向上展开步骤控制卡，轻点左侧状态标或拖出屏幕边缘可收成贴边浮球（长按浮球 1 秒即可急停）。',
           dividerIndent: 56,
           children: [
             GrassBagListTile(
@@ -695,8 +695,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 size: 32,
                 iconSize: 15,
               ),
-              title: const Text('演示触控轨迹与悬浮岛动效'),
-              subtitle: const Text('立刻在当前屏幕上体验点击波纹、滑动彗尾、贴边收起与完成光效'),
+              title: const Text('演示触控轨迹与胶囊动效'),
+              subtitle: const Text('立刻在当前屏幕上体验液态玻璃胶囊、点击波纹、滑动彗尾与完成光效'),
               showChevron: true,
               onTap: () {
                 if (!perms.accessibilityEnabled && !perms.overlayGranted) {

@@ -9,5 +9,8 @@
 -keep class dev.grassbag.grassbag.DroidBridgeDaemon { *; }
 -keep class dev.grassbag.grassbag.AdbPrivilegeController { *; }
 -keep class dev.grassbag.grassbag.GrassBagNotificationActionReceiver { *; }
+-keep class dev.grassbag.grassbag.PrivilegedVirtualDisplayService { *; }
+-keep class dev.grassbag.grassbag.PrivilegedVirtualDisplayMain { *; }
+-keep class dev.grassbag.grassbag.PrivilegedDisplayBridgeProvider { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }

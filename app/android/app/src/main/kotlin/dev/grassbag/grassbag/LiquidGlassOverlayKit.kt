@@ -1,0 +1,1009 @@
+package dev.grassbag.grassbag
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
+import android.os.Build
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewOutlineProvider
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.core.graphics.ColorUtils
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/**
+ * Shared GrassBag Liquid Glass visual design system for native Android floating overlays
+ * ([PhoneOverlayController] Capsule/Orb/Card and [VirtualDisplayMonitorOverlay] Mini-Phone PiP).
+ *
+ * Syncs live theme tokens from Flutter's `gb_native_ui_v1` SharedPreferences (`GrassBagTokens`
+ * Ocean-Slate / Deep-Slate palette & `GrassBagGlassConfig` 135° directional paraxial optics)
+ * and renders physical SDF glass plates with razor-sharp, unwarped WCAG AAA typography.
+ */
+internal object LiquidGlassOverlayKit {
+
+    private const val NATIVE_UI_PREFS = "gb_native_ui_v1"
+
+    /**
+     * Coordinates edge-docked slots between the Phone-Control Orb and the Virtual-Screen Docked
+     * Capsule so both can coexist harmoniously on the same screen edge without ever overlapping.
+     */
+    object EdgeSlotRegistry {
+        data class Slot(val side: PhoneOverlayGeometry.EdgeSide, val topY: Int, val heightPx: Int)
+
+        @Volatile
+        var phoneControlOrbSlot: Slot? = null
+
+        @Volatile
+        var virtualMonitorDockSlot: Slot? = null
+    }
+
+    data class GlassPalette(
+        val isDark: Boolean,
+        val glassIntensity: Int, // 0 = Lite, 1 = Standard, 2 = Strong
+        val accent: Int,
+        val emerald: Int,
+        val amber: Int,
+        val violet: Int,
+        val rose: Int,
+        val inkPrimary: Int,
+        val inkSecondary: Int,
+        val inkTertiary: Int,
+        val surfaceFillTop: Int,
+        val surfaceFillBottom: Int,
+        val innerPillFill: Int,
+        val innerPillStroke: Int,
+        val rimHighlight: Int,
+        val rimMid: Int,
+        val rimShade: Int,
+        val hairlineDivider: Int,
+        val blurBehindRadiusDp: Int
+    ) {
+        fun statusColor(tone: StatusTone): Int = when (tone) {
+            StatusTone.ACTIVE -> accent
+            StatusTone.TAKEOVER -> emerald
+            StatusTone.PAUSED -> amber
+            StatusTone.WAITING -> violet
+            StatusTone.COMPLETED -> emerald
+            StatusTone.STOPPED -> rose
+            StatusTone.NEUTRAL -> inkSecondary
+        }
+    }
+
+    enum class StatusTone {
+        ACTIVE,
+        TAKEOVER,
+        PAUSED,
+        WAITING,
+        COMPLETED,
+        STOPPED,
+        NEUTRAL
+    }
+
+    enum class Glyph {
+        PAUSE,
+        PLAY,
+        STOP,
+        COLLAPSE_ORB,
+        EXPAND_FULL,
+        CHEVRON_UP,
+        CHEVRON_DOWN,
+        BACK,
+        HOME,
+        HANDOFF_MAIN,
+        TAKEOVER_TOUCH,
+        KEYBOARD,
+        CLOSE,
+        CHECK,
+        RESIZE,
+        MORE
+    }
+
+    fun readPalette(context: Context): GlassPalette {
+        val sp = runCatching {
+            context.applicationContext.getSharedPreferences(NATIVE_UI_PREFS, Context.MODE_PRIVATE)
+        }.getOrNull()
+        val sysNight = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val followSystem = sp?.getBoolean("followSystemTheme", !sp.contains("isDark")) ?: true
+        val isDark = if (followSystem) sysNight else (sp?.getBoolean("isDark", sysNight) ?: sysNight)
+        val intensity = (sp?.getInt("glassIntensity", 1) ?: 1).coerceIn(0, 2)
+
+        val defaultAccent = Color.parseColor(if (isDark) "#27C2BA" else "#0D8A86")
+        val rawAccent = sp?.let {
+            when {
+                it.contains("accentPrimary") -> it.getInt("accentPrimary", defaultAccent)
+                it.contains("accentColor") -> it.getInt("accentColor", defaultAccent)
+                else -> defaultAccent
+            }
+        } ?: defaultAccent
+        val accent = ColorUtils.setAlphaComponent(rawAccent, 0xFF)
+
+        val emerald = Color.parseColor(if (isDark) "#34C792" else "#14865E")
+        val amber = Color.parseColor(if (isDark) "#F2AE49" else "#C87A14")
+        val violet = Color.parseColor(if (isDark) "#9B94FA" else "#5C54D4")
+        val rose = Color.parseColor(if (isDark) "#F26B7A" else "#C93B4B")
+
+        val inkPrimary = Color.parseColor(if (isDark) "#F5F9FC" else "#0F1D26")
+        val inkSecondary = Color.parseColor(if (isDark) "#B2C2CF" else "#495E6D")
+        val inkTertiary = Color.parseColor(if (isDark) "#7C90A0" else "#748999")
+
+        // Calibrated frosted glass translucency: lets `FLAG_BLUR_BEHIND` shine through while
+        // preserving razor-sharp WCAG AAA legibility over pure white or pure black apps.
+        val alphaTop = when {
+            isDark && intensity == 0 -> 236
+            isDark && intensity == 1 -> 216
+            isDark -> 202
+            intensity == 0 -> 244
+            intensity == 1 -> 228
+            else -> 214
+        }
+        val alphaBottom = (alphaTop + 10).coerceAtMost(248)
+
+        val baseTop = if (isDark) Color.parseColor("#182530") else Color.parseColor("#FFFFFF")
+        val baseBottom = if (isDark) Color.parseColor("#0F1820") else Color.parseColor("#EEF4F8")
+
+        val surfaceFillTop = ColorUtils.setAlphaComponent(baseTop, alphaTop)
+        val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
+
+        val innerPillFill = if (isDark) {
+            Color.argb(46, 255, 255, 255)
+        } else {
+            Color.argb(24, 13, 38, 56)
+        }
+        val innerPillStroke = if (isDark) {
+            Color.argb(68, 255, 255, 255)
+        } else {
+            Color.argb(36, 15, 29, 38)
+        }
+
+        // 135° paraxial directional bevel tokens (matching GrassBagTokens.rimLight / rimShade)
+        val rimHighlight = if (isDark) {
+            Color.argb(122, 232, 246, 255)
+        } else {
+            Color.argb(238, 255, 255, 255)
+        }
+        val rimMid = if (isDark) {
+            Color.argb(42, 180, 212, 232)
+        } else {
+            Color.argb(115, 210, 226, 236)
+        }
+        val rimShade = if (isDark) {
+            Color.argb(110, 4, 10, 16)
+        } else {
+            Color.argb(52, 15, 36, 52)
+        }
+        val hairlineDivider = if (isDark) {
+            Color.argb(34, 230, 244, 255)
+        } else {
+            Color.argb(26, 15, 32, 46)
+        }
+        val blurDp = when (intensity) {
+            0 -> 14
+            1 -> 24
+            else -> 32
+        }
+
+        return GlassPalette(
+            isDark = isDark,
+            glassIntensity = intensity,
+            accent = accent,
+            emerald = emerald,
+            amber = amber,
+            violet = violet,
+            rose = rose,
+            inkPrimary = inkPrimary,
+            inkSecondary = inkSecondary,
+            inkTertiary = inkTertiary,
+            surfaceFillTop = surfaceFillTop,
+            surfaceFillBottom = surfaceFillBottom,
+            innerPillFill = innerPillFill,
+            innerPillStroke = innerPillStroke,
+            rimHighlight = rimHighlight,
+            rimMid = rimMid,
+            rimShade = rimShade,
+            hairlineDivider = hairlineDivider,
+            blurBehindRadiusDp = blurDp
+        )
+    }
+
+    fun dp(context: Context, value: Float): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
+            .roundToInt()
+
+    fun dpF(context: Context, value: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
+
+    /**
+     * Applies native Android 12+ (`API 31+`) real-time `SurfaceFlinger` backdrop blur behind an
+     * overlay window so the frosted glass refracts live app content underneath at 60/120fps.
+     */
+    fun applyWindowBackdropBlur(context: Context, lp: WindowManager.LayoutParams, palette: GlassPalette) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                lp.blurBehindRadius = dp(context, palette.blurBehindRadiusDp.toFloat())
+            }
+        }
+    }
+
+    fun performTickHaptic(view: View, heavy: Boolean = false) {
+        runCatching {
+            val code = if (heavy) {
+                HapticFeedbackConstants.LONG_PRESS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                HapticFeedbackConstants.KEYBOARD_TAP
+            } else {
+                HapticFeedbackConstants.VIRTUAL_KEY
+            }
+            view.performHapticFeedback(code)
+        }
+    }
+
+    // Android 13+ (API 33+) physical rounded-box SDF Liquid Glass plate shader.
+    // Renders solely on the background plate so child typography & icons stay 100% razor-sharp!
+    private const val AGSL_LIQUID_GLASS_PLATE = """
+        uniform float2 uSize;
+        uniform float uRadius;
+        uniform half4 uTopColor;
+        uniform half4 uBottomColor;
+        uniform half4 uAuraColor;
+        uniform float uAuraStrength;
+        uniform float uIsDark;
+
+        float sdRoundBox(float2 p, float2 b, float r) {
+            float2 q = abs(p) - b + r;
+            return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+        }
+
+        half4 main(float2 fragCoord) {
+            float2 halfSize = uSize * 0.5;
+            float r = min(uRadius, min(halfSize.x, halfSize.y));
+            float2 p = fragCoord - halfSize;
+            float d = sdRoundBox(p, halfSize, r);
+            if (d > 0.6) {
+                return half4(0.0);
+            }
+            float edgeCoverage = smoothstep(0.6, -0.6, d);
+
+            float v = clamp(fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
+            half4 body = mix(uTopColor, uBottomColor, half(v));
+
+            // 135-degree paraxial directional light (top-left to bottom-right)
+            float2 uv = (fragCoord - halfSize) / max(min(uSize.x, uSize.y), 1.0);
+            float paraxial = clamp((-uv.x * 0.7071) + (-uv.y * 0.7071), -1.0, 1.0);
+
+            // Physical dome curvature near rim (14dp bevel zone)
+            float bevelBand = smoothstep(-18.0, -1.0, d);
+            float topSpecular = pow(max(paraxial, 0.0), 1.65) * bevelBand;
+            float bottomDepth = pow(max(-paraxial, 0.0), 1.45) * bevelBand;
+
+            // Subtle ambient status aura near left/top-left medallion zone
+            float2 auraOrigin = float2(min(uSize.x * 0.18, 34.0), uSize.y * 0.5);
+            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 180.0), 48.0);
+            float auraFalloff = exp(-auraDist * 2.1) * uAuraStrength;
+            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.24)));
+
+            // Top inner frost sheen
+            float topSheen = (1.0 - smoothstep(0.0, 0.42, v)) * (uIsDark > 0.5 ? 0.055 : 0.14);
+            body.rgb += half(topSheen + topSpecular * (uIsDark > 0.5 ? 0.16 : 0.28));
+            body.rgb *= half(1.0 - bottomDepth * (uIsDark > 0.5 ? 0.18 : 0.06));
+
+            return half4(body.rgb * half(edgeCoverage), body.a * half(edgeCoverage));
+        }
+    """
+
+    /**
+     * Sculpted Liquid Glass surface container supporting dynamic corner radius morphing,
+     * 135° directional paraxial specular rim bevel, status aura tint, and optional progressive
+     * hold-to-stop luminous ring (used on docked orbs).
+     */
+    class LiquidGlassSurfaceView(
+        context: Context,
+        palette: GlassPalette,
+        cornerRadiusPx: Float
+    ) : FrameLayout(context) {
+
+        var palette: GlassPalette = palette
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var cornerRadiusPx: Float = cornerRadiusPx
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidateOutline()
+                    invalidate()
+                }
+            }
+
+        var auraTone: StatusTone = StatusTone.ACTIVE
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var auraStrength: Float = 0.85f
+            set(value) {
+                val c = value.coerceIn(0f, 1.5f)
+                if (field != c) {
+                    field = c
+                    invalidate()
+                }
+            }
+
+        /** `0f..1f` progressive Brick-Rose hold-to-stop ring drawn concentrically inside the rim. */
+        var holdStopProgress: Float = 0f
+            set(value) {
+                val c = value.coerceIn(0f, 1f)
+                if (field != c) {
+                    field = c
+                    invalidate()
+                }
+            }
+
+        private val plateRect = RectF()
+        private val rimRect = RectF()
+        private val holdRect = RectF()
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val innerSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val holdRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        private val agslShader: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(AGSL_LIQUID_GLASS_PLATE) }.getOrNull()
+        } else {
+            null
+        }
+
+        init {
+            setWillNotDraw(false)
+            clipChildren = true
+            clipToPadding = false
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    val r = min(this@LiquidGlassSurfaceView.cornerRadiusPx, min(view.width, view.height) / 2f)
+                    outline.setRoundRect(0, 0, view.width, view.height, r.coerceAtLeast(0f))
+                }
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            invalidateOutline()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 1f || h <= 1f) return
+            val r = min(cornerRadiusPx, min(w, h) / 2f)
+            plateRect.set(0f, 0f, w, h)
+            val auraColor = palette.statusColor(auraTone)
+
+            var drewShader = false
+            val shader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                agslShader as? RuntimeShader
+            } else {
+                null
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
+                drewShader = runCatching {
+                    shader.setFloatUniform("uSize", w, h)
+                    shader.setFloatUniform("uRadius", r)
+                    setHalf4Color(shader, "uTopColor", palette.surfaceFillTop)
+                    setHalf4Color(shader, "uBottomColor", palette.surfaceFillBottom)
+                    setHalf4Color(shader, "uAuraColor", auraColor)
+                    shader.setFloatUniform("uAuraStrength", auraStrength)
+                    shader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
+                    fillPaint.shader = shader
+                    canvas.drawRoundRect(plateRect, r, r, fillPaint)
+                    true
+                }.getOrDefault(false)
+            }
+
+            if (!drewShader) {
+                fillPaint.shader = LinearGradient(
+                    0f, 0f, 0f, h,
+                    palette.surfaceFillTop,
+                    palette.surfaceFillBottom,
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(plateRect, r, r, fillPaint)
+
+                if (auraStrength > 0.02f) {
+                    val auraAlpha = ((if (palette.isDark) 44 else 28) * auraStrength).roundToInt().coerceIn(0, 90)
+                    auraPaint.shader = android.graphics.RadialGradient(
+                        min(w * 0.2f, dpF(context, 36f)),
+                        h * 0.5f,
+                        min(w, dpF(context, 150f)).coerceAtLeast(24f),
+                        ColorUtils.setAlphaComponent(auraColor, auraAlpha),
+                        Color.TRANSPARENT,
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRoundRect(plateRect, r, r, auraPaint)
+                }
+            }
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 2f || h <= 2f) return
+            val strokeW = dpF(context, 1.15f)
+            val inset = strokeW * 0.5f
+            val r = (min(cornerRadiusPx, min(w, h) / 2f) - inset).coerceAtLeast(0f)
+            rimRect.set(inset, inset, w - inset, h - inset)
+
+            // 135° directional paraxial specular bevel (top-left bright specular -> mid neutral -> bottom-right shade)
+            val auraTint = ColorUtils.blendARGB(
+                palette.rimHighlight,
+                palette.statusColor(auraTone),
+                if (palette.isDark) 0.24f else 0.14f
+            )
+            rimPaint.strokeWidth = strokeW
+            rimPaint.shader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(auraTint, palette.rimMid, palette.rimShade),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(rimRect, r, r, rimPaint)
+
+            // Subtle inner top specular hairline for optical depth
+            val innerInset = strokeW + dpF(context, 0.6f)
+            val innerR = (r - dpF(context, 0.6f)).coerceAtLeast(0f)
+            innerSheenPaint.strokeWidth = dpF(context, 0.7f)
+            innerSheenPaint.shader = LinearGradient(
+                0f, 0f, 0f, h * 0.55f,
+                ColorUtils.setAlphaComponent(Color.WHITE, if (palette.isDark) 34 else 110),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(
+                innerInset,
+                innerInset,
+                w - innerInset,
+                h - innerInset,
+                innerR,
+                innerR,
+                innerSheenPaint
+            )
+
+            // Progressive 1-second hold-to-stop Brick-Rose ring
+            if (holdStopProgress > 0.01f) {
+                val ringW = dpF(context, 2.8f)
+                val ringInset = ringW * 0.75f
+                holdRect.set(ringInset, ringInset, w - ringInset, h - ringInset)
+                holdRingPaint.strokeWidth = ringW
+                holdRingPaint.color = palette.rose
+                canvas.drawArc(holdRect, -90f, 360f * holdStopProgress, false, holdRingPaint)
+            }
+        }
+
+        private fun setHalf4Color(shader: RuntimeShader, name: String, color: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val a = Color.alpha(color) / 255f
+                val r = Color.red(color) / 255f
+                val g = Color.green(color) / 255f
+                val b = Color.blue(color) / 255f
+                shader.setFloatUniform(name, r, g, b, a)
+            }
+        }
+    }
+
+    /**
+     * Concentric circular Liquid Glass action disc (`36dp` visual disc centered inside a generous
+     * `44-48dp` touch target) with crisp custom vector glyph rendering and spring press feedback.
+     */
+    class ConcentricDiscButton(
+        context: Context,
+        palette: GlassPalette,
+        glyph: Glyph,
+        isDestructive: Boolean = false,
+        discDiameterDp: Float = 36f
+    ) : View(context) {
+
+        var palette: GlassPalette = palette
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var glyph: Glyph = glyph
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var isDestructive: Boolean = isDestructive
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var isHighlighted: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var highlightColorOverride: Int? = null
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var discDiameterDp: Float = discDiameterDp
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var rejectObscuredTouches: Boolean = true
+
+        private var pressedVisual = false
+        private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onFilterTouchEventForSecurity(event: MotionEvent): Boolean {
+            if (rejectObscuredTouches) {
+                val flags = event.flags
+                val obscured = (flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0 ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        (flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0)
+                if (obscured) return false
+            }
+            return super.onFilterTouchEventForSecurity(event)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pressedVisual = true
+                    animate().scaleX(0.91f).scaleY(0.91f).setDuration(90L).start()
+                    invalidate()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pressedVisual = false
+                    animate().scaleX(1f).scaleY(1f).setDuration(150L).start()
+                    invalidate()
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val radius = min(dpF(context, discDiameterDp) / 2f, min(width, height) / 2f - dpF(context, 1f))
+            if (radius <= 2f) return
+
+            val tintBase = when {
+                isDestructive -> palette.rose
+                highlightColorOverride != null -> highlightColorOverride!!
+                isHighlighted -> palette.amber
+                else -> palette.inkPrimary
+            }
+
+            val fillColor = when {
+                isDestructive -> ColorUtils.setAlphaComponent(
+                    palette.rose,
+                    if (pressedVisual) 68 else if (palette.isDark) 48 else 34
+                )
+                isHighlighted || highlightColorOverride != null -> ColorUtils.setAlphaComponent(
+                    tintBase,
+                    if (pressedVisual) 66 else if (palette.isDark) 48 else 34
+                )
+                else -> if (pressedVisual) {
+                    ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 48 else 28)
+                } else {
+                    palette.innerPillFill
+                }
+            }
+
+            val strokeColor = when {
+                isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 130 else 96)
+                isHighlighted || highlightColorOverride != null ->
+                    ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 132 else 98)
+                else -> palette.innerPillStroke
+            }
+
+            discPaint.color = fillColor
+            canvas.drawCircle(cx, cy, radius, discPaint)
+
+            strokePaint.strokeWidth = dpF(context, 1f)
+            strokePaint.color = strokeColor
+            canvas.drawCircle(cx, cy, radius - strokePaint.strokeWidth * 0.5f, strokePaint)
+
+            val iconColor = when {
+                isDestructive -> palette.rose
+                highlightColorOverride != null -> highlightColorOverride!!
+                isHighlighted -> palette.amber
+                else -> palette.inkPrimary
+            }
+            drawGlyph(canvas, glyph, cx, cy, radius * 0.88f, iconColor, glyphPaint, dpF(context, 1.85f))
+        }
+    }
+
+    /**
+     * Live breathing Brand & State Medallion rendered at the left end of the Capsule AND inside
+     * the Edge-Docked Liquid Glass Orb. Supports real target App Icons (`Drawable` / `Bitmap`)
+     * framed in a jewel-like squircle with an animated status ring.
+     */
+    class StateMedallionView(
+        context: Context,
+        palette: GlassPalette
+    ) : View(context) {
+
+        var palette: GlassPalette = palette
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var tone: StatusTone = StatusTone.ACTIVE
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        var appIcon: Drawable? = null
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var pulsePhase: Float = 0f
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        var medallionDiameterDp: Float = 34f
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val iconClipPath = Path()
+        private val iconRect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = min(dpF(context, medallionDiameterDp) / 2f, min(width, height) / 2f - dpF(context, 2f))
+            if (r <= 2f) return
+
+            val statusCol = palette.statusColor(tone)
+            val breath = 0.5f + 0.5f * sin(pulsePhase * Math.PI.toFloat() * 2f)
+
+            // Outer breathing halo when actively executing or waiting
+            if (tone == StatusTone.ACTIVE || tone == StatusTone.TAKEOVER || tone == StatusTone.WAITING) {
+                val haloR = r + dpF(context, 1.4f + 1.8f * breath)
+                bgPaint.color = ColorUtils.setAlphaComponent(statusCol, (26 + 32 * breath).roundToInt())
+                canvas.drawCircle(cx, cy, haloR, bgPaint)
+            }
+
+            // Inner frosted medallion core
+            bgPaint.color = ColorUtils.setAlphaComponent(
+                statusCol,
+                if (palette.isDark) 42 else 28
+            )
+            canvas.drawCircle(cx, cy, r, bgPaint)
+
+            val icon = appIcon
+            if (icon != null && (tone == StatusTone.ACTIVE || tone == StatusTone.TAKEOVER)) {
+                // Draw real target app icon clipped cleanly inside concentric circle + live status ring
+                val inset = dpF(context, 3.2f)
+                val ir = (r - inset).coerceAtLeast(4f)
+                iconRect.set(cx - ir, cy - ir, cx + ir, cy + ir)
+                canvas.save()
+                iconClipPath.reset()
+                iconClipPath.addCircle(cx, cy, ir, Path.Direction.CW)
+                canvas.clipPath(iconClipPath)
+                icon.setBounds(
+                    iconRect.left.roundToInt(),
+                    iconRect.top.roundToInt(),
+                    iconRect.right.roundToInt(),
+                    iconRect.bottom.roundToInt()
+                )
+                icon.draw(canvas)
+                canvas.restore()
+
+                // Rotating / breathing luminous arc around the app icon
+                ringPaint.strokeWidth = dpF(context, 1.8f)
+                ringPaint.color = ColorUtils.setAlphaComponent(statusCol, 225)
+                val startAngle = pulsePhase * 360f - 90f
+                canvas.drawArc(
+                    cx - r,
+                    cy - r,
+                    cx + r,
+                    cy + r,
+                    startAngle,
+                    230f,
+                    false,
+                    ringPaint
+                )
+            } else {
+                // Crisp semantic vector state badge
+                ringPaint.strokeWidth = dpF(context, 1.45f)
+                ringPaint.color = ColorUtils.setAlphaComponent(statusCol, if (palette.isDark) 175 else 145)
+                canvas.drawCircle(cx, cy, r - ringPaint.strokeWidth * 0.5f, ringPaint)
+
+                when (tone) {
+                    StatusTone.PAUSED -> {
+                        drawGlyph(canvas, Glyph.PAUSE, cx, cy, r * 0.84f, statusCol, glyphPaint, dpF(context, 2f))
+                    }
+                    StatusTone.COMPLETED -> {
+                        drawGlyph(canvas, Glyph.CHECK, cx, cy, r * 0.86f, statusCol, glyphPaint, dpF(context, 2.1f))
+                    }
+                    StatusTone.STOPPED -> {
+                        drawGlyph(canvas, Glyph.STOP, cx, cy, r * 0.80f, statusCol, glyphPaint, dpF(context, 2f))
+                    }
+                    StatusTone.WAITING -> {
+                        // Animated 3-dot wave
+                        val dotR = dpF(context, 1.9f)
+                        val gap = dpF(context, 4.8f)
+                        glyphPaint.style = Paint.Style.FILL
+                        for (i in -1..1) {
+                            val phaseOffset = ((pulsePhase + (i + 1) * 0.22f) % 1f)
+                            val lift = sin(phaseOffset * Math.PI.toFloat() * 2f) * dpF(context, 1.8f)
+                            val alpha = (145 + 110 * (0.5f + 0.5f * cos(phaseOffset * Math.PI.toFloat() * 2f))).roundToInt()
+                            glyphPaint.color = ColorUtils.setAlphaComponent(statusCol, alpha.coerceIn(90, 255))
+                            canvas.drawCircle(cx + i * gap, cy - lift, dotR, glyphPaint)
+                        }
+                    }
+                    else -> {
+                        // Signature GrassBag Liquid Spark / Orbit emblem
+                        glyphPaint.style = Paint.Style.FILL
+                        glyphPaint.color = statusCol
+                        val coreR = dpF(context, 3.6f + 0.8f * breath)
+                        canvas.drawCircle(cx, cy, coreR, glyphPaint)
+
+                        val orbitAngle = (pulsePhase * Math.PI * 2.0).toFloat()
+                        val orbitR = r * 0.54f
+                        val ox = cx + cos(orbitAngle) * orbitR
+                        val oy = cy + sin(orbitAngle) * orbitR
+                        glyphPaint.color = ColorUtils.setAlphaComponent(statusCol, 210)
+                        canvas.drawCircle(ox, oy, dpF(context, 2.0f), glyphPaint)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Precision vector glyph renderer — zero emoji dependencies, crisp sub-pixel geometry across
+     * all Android OEM fonts and DPIs.
+     */
+    fun drawGlyph(
+        canvas: Canvas,
+        glyph: Glyph,
+        cx: Float,
+        cy: Float,
+        scaleRadius: Float,
+        color: Int,
+        paint: Paint,
+        strokeWidthPx: Float
+    ) {
+        paint.shader = null
+        paint.color = color
+        paint.strokeWidth = strokeWidthPx
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+
+        val s = scaleRadius * 0.52f
+        when (glyph) {
+            Glyph.PAUSE -> {
+                paint.style = Paint.Style.FILL
+                val barW = (strokeWidthPx * 1.35f).coerceAtLeast(2.4f)
+                val barH = s * 1.48f
+                val gap = s * 0.44f
+                val rr = barW * 0.5f
+                canvas.drawRoundRect(cx - gap - barW, cy - barH / 2f, cx - gap, cy + barH / 2f, rr, rr, paint)
+                canvas.drawRoundRect(cx + gap, cy - barH / 2f, cx + gap + barW, cy + barH / 2f, rr, rr, paint)
+            }
+            Glyph.PLAY -> {
+                paint.style = Paint.Style.FILL
+                val path = Path().apply {
+                    val shift = s * 0.14f
+                    moveTo(cx - s * 0.58f + shift, cy - s * 0.78f)
+                    lineTo(cx + s * 0.78f + shift, cy)
+                    lineTo(cx - s * 0.58f + shift, cy + s * 0.78f)
+                    close()
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.STOP -> {
+                paint.style = Paint.Style.FILL
+                val half = s * 0.66f
+                val rr = half * 0.34f
+                canvas.drawRoundRect(cx - half, cy - half, cx + half, cy + half, rr, rr, paint)
+            }
+            Glyph.CHEVRON_UP -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx - s * 0.68f, cy + s * 0.28f)
+                    lineTo(cx, cy - s * 0.38f)
+                    lineTo(cx + s * 0.68f, cy + s * 0.28f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.CHEVRON_DOWN -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx - s * 0.68f, cy - s * 0.28f)
+                    lineTo(cx, cy + s * 0.38f)
+                    lineTo(cx + s * 0.68f, cy - s * 0.28f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.BACK -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx + s * 0.34f, cy - s * 0.72f)
+                    lineTo(cx - s * 0.38f, cy)
+                    lineTo(cx + s * 0.34f, cy + s * 0.72f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.HOME -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx - s * 0.78f, cy - s * 0.04f)
+                    lineTo(cx, cy - s * 0.78f)
+                    lineTo(cx + s * 0.78f, cy - s * 0.04f)
+                    moveTo(cx - s * 0.54f, cy - s * 0.14f)
+                    lineTo(cx - s * 0.54f, cy + s * 0.68f)
+                    lineTo(cx + s * 0.54f, cy + s * 0.68f)
+                    lineTo(cx + s * 0.54f, cy - s * 0.14f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.COLLAPSE_ORB -> {
+                // Inward arrow + docked circle dot
+                paint.style = Paint.Style.STROKE
+                canvas.drawCircle(cx - s * 0.42f, cy, s * 0.36f, paint)
+                val path = Path().apply {
+                    moveTo(cx + s * 0.76f, cy)
+                    lineTo(cx + s * 0.14f, cy)
+                    moveTo(cx + s * 0.42f, cy - s * 0.32f)
+                    lineTo(cx + s * 0.12f, cy)
+                    lineTo(cx + s * 0.42f, cy + s * 0.32f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.EXPAND_FULL, Glyph.RESIZE -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    // Top-right expand corner
+                    moveTo(cx + s * 0.16f, cy - s * 0.68f)
+                    lineTo(cx + s * 0.68f, cy - s * 0.68f)
+                    lineTo(cx + s * 0.68f, cy - s * 0.16f)
+                    moveTo(cx + s * 0.65f, cy - s * 0.65f)
+                    lineTo(cx + s * 0.12f, cy - s * 0.12f)
+                    // Bottom-left expand corner
+                    moveTo(cx - s * 0.16f, cy + s * 0.68f)
+                    lineTo(cx - s * 0.68f, cy + s * 0.68f)
+                    lineTo(cx - s * 0.68f, cy + s * 0.16f)
+                    moveTo(cx - s * 0.65f, cy + s * 0.65f)
+                    lineTo(cx - s * 0.12f, cy + s * 0.12f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.HANDOFF_MAIN -> {
+                // External screen arrow (pop out to main screen)
+                paint.style = Paint.Style.STROKE
+                val box = RectF(cx - s * 0.68f, cy - s * 0.42f, cx + s * 0.36f, cy + s * 0.68f)
+                canvas.drawRoundRect(box, s * 0.22f, s * 0.22f, paint)
+                val arrow = Path().apply {
+                    moveTo(cx + s * 0.08f, cy - s * 0.68f)
+                    lineTo(cx + s * 0.72f, cy - s * 0.68f)
+                    lineTo(cx + s * 0.72f, cy - s * 0.04f)
+                    moveTo(cx + s * 0.70f, cy - s * 0.66f)
+                    lineTo(cx - s * 0.08f, cy + s * 0.12f)
+                }
+                canvas.drawPath(arrow, paint)
+            }
+            Glyph.TAKEOVER_TOUCH -> {
+                // Concentric touch ripple + finger pointer dot
+                paint.style = Paint.Style.STROKE
+                canvas.drawArc(
+                    cx - s * 0.66f,
+                    cy - s * 0.72f,
+                    cx + s * 0.66f,
+                    cy + s * 0.60f,
+                    -155f,
+                    130f,
+                    false,
+                    paint
+                )
+                val stem = Path().apply {
+                    moveTo(cx, cy - s * 0.24f)
+                    lineTo(cx, cy + s * 0.72f)
+                }
+                canvas.drawPath(stem, paint)
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(cx, cy - s * 0.24f, strokeWidthPx * 1.15f, paint)
+            }
+            Glyph.KEYBOARD -> {
+                paint.style = Paint.Style.STROKE
+                val r = RectF(cx - s * 0.78f, cy - s * 0.50f, cx + s * 0.78f, cy + s * 0.54f)
+                canvas.drawRoundRect(r, s * 0.2f, s * 0.2f, paint)
+                canvas.drawLine(cx - s * 0.36f, cy + s * 0.22f, cx + s * 0.36f, cy + s * 0.22f, paint)
+                paint.style = Paint.Style.FILL
+                val dot = strokeWidthPx * 0.62f
+                canvas.drawCircle(cx - s * 0.38f, cy - s * 0.12f, dot, paint)
+                canvas.drawCircle(cx, cy - s * 0.12f, dot, paint)
+                canvas.drawCircle(cx + s * 0.38f, cy - s * 0.12f, dot, paint)
+            }
+            Glyph.CLOSE -> {
+                paint.style = Paint.Style.STROKE
+                canvas.drawLine(cx - s * 0.56f, cy - s * 0.56f, cx + s * 0.56f, cy + s * 0.56f, paint)
+                canvas.drawLine(cx + s * 0.56f, cy - s * 0.56f, cx - s * 0.56f, cy + s * 0.56f, paint)
+            }
+            Glyph.CHECK -> {
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx - s * 0.64f, cy + s * 0.04f)
+                    lineTo(cx - s * 0.14f, cy + s * 0.54f)
+                    lineTo(cx + s * 0.68f, cy - s * 0.46f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.MORE -> {
+                paint.style = Paint.Style.FILL
+                val dot = strokeWidthPx * 0.85f
+                canvas.drawCircle(cx - s * 0.58f, cy, dot, paint)
+                canvas.drawCircle(cx, cy, dot, paint)
+                canvas.drawCircle(cx + s * 0.58f, cy, dot, paint)
+            }
+        }
+    }
+}

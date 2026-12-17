@@ -342,11 +342,15 @@ class GrassBagAccessibilityService : AccessibilityService() {
             bestActivePkg ?: bestAppPkg
         }.getOrNull()
         if (activeFromWindows != null) {
+            if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+                VirtualDisplayController.syncObservedForegroundApp(displayId, activeFromWindows)
+            }
             return activeFromWindows
         }
 
         if (displayId != Display.DEFAULT_DISPLAY) {
-            return lastForegroundPkgByDisplay[displayId]
+            return VirtualDisplayController.queryTopPackage(displayId)
+                ?: lastForegroundPkgByDisplay[displayId]
                 ?: VirtualDisplayController.currentAppPackage().takeIf { it.isNotBlank() }
         }
 
@@ -588,6 +592,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
         ignoreSelf: Boolean = false,
         displayId: Int = Display.DEFAULT_DISPLAY
     ): String? {
+        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+            for (pkg in VirtualDisplayController.queryVisiblePackages(displayId)) {
+                if (pkg.isBlank()) continue
+                if (ignoreSelf && pkg == "dev.grassbag.grassbag") continue
+                if (SafetyGate.isPackageBlocked(pkg)) return pkg
+            }
+        }
         return runCatching {
             val allWindows = windowsForDisplay(displayId) ?: return@runCatching null
             for (win in allWindows) {

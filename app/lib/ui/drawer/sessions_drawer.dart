@@ -586,9 +586,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     if (snap.isTemporaryChat && !snap.isEmptyChat) {
       final ok = await showGrassBagConfirmDialog(
         context,
-        title: '结束临时聊天并新建对话？',
-        message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
-        confirmLabel: '结束并新建',
+        title: '退出并新建对话？',
+        message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
+        confirmLabel: '退出并新建',
         isDestructive: true,
       );
       if (ok != true || !mounted) return;
@@ -960,9 +960,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             if (!ref.read(appProvider).isEmptyChat) {
                               final ok = await showGrassBagConfirmDialog(
                                 context,
-                                title: '结束临时聊天并清理？',
-                                message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
-                                confirmLabel: '结束并清理',
+                                title: '退出临时聊天？',
+                                message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
+                                confirmLabel: '退出并清理',
                                 isDestructive: true,
                               );
                               if (ok != true || !mounted) return;

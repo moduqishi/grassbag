@@ -40,9 +40,9 @@ internal object TemporaryCameraChromeSpec {
         widthDp > heightDp && widthDp >= 520f
 
     enum class Phase(val label: String) {
-        Opening("正在打开相机"),
+        Opening("打开相机…"),
         Ready("拍照"),
-        Capturing("正在处理照片"),
+        Capturing("处理照片…"),
     }
 }
 

@@ -1713,9 +1713,9 @@ class GrassBagNativeBridge {
       size: 0,
       bytes: Uint8List(0),
       error: switch (reason) {
-        'permission_denied' => '临时相机不可用：尚未获得相机权限。',
-        'no_camera' => '临时相机不可用：未检测到摄像头。',
-        _ => '临时相机不可用，请从相册选择图片。',
+        'permission_denied' => '相机未授权。可在设置中开启。',
+        'no_camera' => '没有可用摄像头。',
+        _ => '拍照失败，请重试。',
       },
     );
     if (!isAndroidNative || ticket == null) return unavailable();

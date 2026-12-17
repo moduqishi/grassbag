@@ -2278,9 +2278,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       unawaited(() async {
         final ok = await showGrassBagConfirmDialog(
           context,
-          title: '结束临时聊天并新建对话？',
-          message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
-          confirmLabel: '结束并新建',
+          title: '退出并新建对话？',
+          message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
+          confirmLabel: '退出并新建',
           isDestructive: true,
         );
         if (ok != true || !mounted) return;
@@ -2418,7 +2418,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     return GrassBagLongPressMenuSpec(
       headerTitle: '新建对话',
       headerSubtitle: appState.isTemporaryChat
-          ? '当前处于临时聊天'
+          ? '临时聊天中'
           : (wsName.isNotEmpty ? '当前工作区 · $wsName' : null),
       menuWidth: 244.0,
       preferAbove: false,
@@ -2442,7 +2442,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           },
         ),
         GrassBagContextMenuItem(
-          label: appState.isTemporaryChat ? '开启全新临时聊天' : '临时聊天',
+          label: appState.isTemporaryChat ? '新建临时聊天' : '临时聊天',
           icon: CupertinoIcons.eye_slash_fill,
           accentColor: t.dusk,
           onTap: () {
@@ -2475,7 +2475,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           ),
         if (appState.isTemporaryChat)
           GrassBagContextMenuItem(
-            label: '结束临时聊天',
+            label: '退出临时聊天',
             icon: CupertinoIcons.trash,
             destructive: true,
             dividerBefore: true,
@@ -2547,7 +2547,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     return GrassBagLongPressMenuSpec(
       headerTitle: appState.isTemporaryChat ? '临时聊天' : activeTitle,
       headerSubtitle: appState.isTemporaryChat
-          ? '不进 App 历史 · 主机或服务可能留存'
+          ? '不进 App 历史。主机或服务可能留存。'
           : (appState.activeWorkspaceDisplayName.isNotEmpty
               ? '${appState.activeWorkspaceDisplayName} · ${host.name}'
               : host.name),
@@ -2642,7 +2642,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           ),
         if (appState.isTemporaryChat)
           GrassBagContextMenuItem(
-            label: '结束临时聊天',
+            label: '退出临时聊天',
             icon: CupertinoIcons.trash,
             destructive: true,
             dividerBefore: true,
@@ -2960,7 +2960,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 ? '临时聊天'
                 : (sess?.title ?? s.activeChildTitle ?? '新对话'),
             activeWorkspaceName: s.isTemporaryChat
-                ? '临时沙箱 · 退出时尝试清理'
+                ? '临时工作区'
                 : s.activeWorkspaceDisplayName,
             hasActiveSession: sess != null || s.activeSessionId != null,
             parentSessionId: s.parentSessionId,
@@ -3941,7 +3941,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                       const SizedBox(width: 7),
                                       Expanded(
                                         child: Text(
-                                          '临时聊天 · 不进 App 历史',
+                                          '临时聊天',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
@@ -3973,7 +3973,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                             vertical: 4.5,
                                           ),
                                           child: Text(
-                                            '结束并清理',
+                                            '退出并清理',
                                             style: TextStyle(
                                               fontSize: 11.5,
                                               fontWeight: FontWeight.w600,

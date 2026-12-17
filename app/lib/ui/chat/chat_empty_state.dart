@@ -328,7 +328,7 @@ class ChatEmptyState extends ConsumerWidget {
                 ),
                 const SizedBox(width: 6.0),
                 Text(
-                  state.isTemporaryChat ? '临时沙箱模式' : _timeGreeting(),
+                  state.isTemporaryChat ? '不进聊天列表' : _timeGreeting(),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,
@@ -355,7 +355,7 @@ class ChatEmptyState extends ConsumerWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 5.0),
                 child: Text(
-                  '全功能开放，不进历史记录；退出后自动销毁对话记录、附件与临时沙箱。',
+                  '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,
@@ -434,7 +434,7 @@ class ChatEmptyState extends ConsumerWidget {
               Flexible(
                 child: Text(
                   state.isTemporaryChat
-                      ? '独立临时沙箱目录 · 点击退出'
+                      ? '退出临时聊天'
                       : (state.activeWorkspace.isEmpty
                           ? ((isLocalTransientBooting ||
                                   isHostTransientConnecting ||
@@ -510,7 +510,7 @@ class ChatEmptyState extends ConsumerWidget {
                   icon: state.isTemporaryChat
                       ? CupertinoIcons.eye_slash_fill
                       : CupertinoIcons.eye_slash,
-                  label: state.isTemporaryChat ? '临时聊天已开启' : '临时聊天',
+                  label: '临时聊天',
                   activeTone: state.isTemporaryChat,
                   showChevron: false,
                   onTap: () => ctrl.toggleTemporaryChatMode(),

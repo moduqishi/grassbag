@@ -267,7 +267,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         expect(tester.takeException(), isNull);
-        expect(find.text('临时聊天已开启'), findsOneWidget);
+        expect(find.text('退出临时聊天'), findsWidgets);
 
         final presetAfter = tester.getRect(find.text(presetName));
         final tempAfter = tester.getRect(find.byKey(const ValueKey('empty-temp-chat-toggle')));

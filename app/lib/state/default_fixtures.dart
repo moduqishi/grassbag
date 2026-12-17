@@ -24,7 +24,7 @@ const kDefaultSlashCommands = <SlashCommandItem>[
   SlashCommandItem(
     command: '/temp',
     title: '临时聊天模式',
-    desc: '全功能开放，退出即清理记录、附件与临时沙箱',
+    desc: '退出时清理聊天、附件和临时工作区',
     category: '模式',
   ),
   SlashCommandItem(

@@ -169,7 +169,7 @@ void main() {
         expect(pickers.single.method, 'picker.captureTemporaryPhoto');
         expect(controller.state.pendingAttachments, isEmpty);
         if (problem != 'cancelled') {
-          expect(controller.state.toast?.text, contains('临时相机不可用'));
+          expect(controller.state.toast?.text, contains('拍照失败'));
           expect(controller.state.toast?.text, isNot(contains('sensitive')));
         }
       });
@@ -237,7 +237,7 @@ void main() {
       await controller.pickComposerAttachment(source: 'camera');
       expect(controller.state.pendingAttachments, isEmpty);
       expect(controller.state.toast?.text,
-          contains(reason == 'no_camera' ? '未检测到摄像头' : '尚未获得相机权限'));
+          contains(reason == 'no_camera' ? '没有可用摄像头' : '相机未授权'));
     });
   }
 

@@ -2366,7 +2366,7 @@ void showWorkspaceSheet(
   if (!forSidebarFilter && ref.read(appProvider).isTemporaryChat) {
     ref
         .read(appProvider.notifier)
-        .showToast('临时聊天使用独立临时沙箱，不支持切换工作区', tone: ToastTone.info);
+        .showToast('临时聊天不能切换工作区', tone: ToastTone.info);
     return;
   }
   showGrassBagSheet(

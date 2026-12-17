@@ -990,7 +990,7 @@ void main() {
       await tester.enterText(find.byType(EditableText).first, '/temp');
       await frames(7);
       final hint = find.textContaining(
-        '全功能开放，退出即清理记录、附件与临时沙箱',
+        '退出时清理聊天、附件和临时工作区',
       ).hitTestable();
       expect(hint, findsOneWidget);
       expect(tester.renderObject<RenderParagraph>(hint).didExceedMaxLines, isFalse);
@@ -1008,7 +1008,7 @@ void main() {
       ctrl.handleAppDetached();
       await frames();
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(seconds: 4));
+      await tester.pump(const Duration(seconds: 12));
     }
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
@@ -1207,15 +1207,15 @@ void main() {
         expect(ctrl.state.isTemporaryChat, isFalse);
         expect(ctrl.state.activeSessionId, isNull);
         expect(ctrl.state.turns, isEmpty);
-        expect(ctrl.state.toast?.text, '已退出临时聊天，正在确认主机清理');
+        expect(ctrl.state.toast?.text, '正在确认主机清理…');
 
         await waitUntil(() => host.deletedEphemeralIds.isNotEmpty);
         expect(host.deletedEphemeralIds, [privateId]);
         gate.complete();
 
         final message = cleanup == 'confirmed'
-            ? '已退出临时聊天模式'
-            : '已退出临时聊天，主机清理未确认';
+            ? '主机清理已确认'
+            : '主机清理未确认';
         await waitUntil(() => ctrl.state.toast?.text == message);
         expect(ctrl.state.toast?.text, message);
         expect(ctrl.state.toast?.tone,
@@ -1285,7 +1285,7 @@ void main() {
           ctrl.exitTemporaryChat();
           expect(ctrl.state.isTemporaryChat, isFalse);
           expect(ctrl.state.turns, isEmpty);
-          const waiting = '已退出临时聊天，正在确认清理';
+          const waiting = '正在确认清理…';
           expect(ctrl.state.toast?.text, waiting);
           await waitUntil(() => host.deletedEphemeralIds.isNotEmpty && localIds.isNotEmpty);
           expect(host.deletedEphemeralIds, ['ephem-live-1']);
@@ -1299,7 +1299,7 @@ void main() {
             if (!hostOk) '主机清理未确认',
             if (local == 'false') '本机清理未完成' else if (local != 'true') '本机清理未确认',
           ];
-          final expected = issues.isEmpty ? '已退出临时聊天模式' : '已退出临时聊天，${issues.join('，')}';
+          final expected = issues.isEmpty ? '清理已确认' : issues.join('；');
           await waitUntil(() => ctrl.state.toast?.text == expected);
           expect(ctrl.state.toast?.text, expected);
           expect(ctrl.state.toast?.tone, issues.isEmpty ? ToastTone.info : ToastTone.warn);
@@ -1323,7 +1323,7 @@ void main() {
     final ctrl = await connectTemporary(host);
     expect(ctrl.state.activeSessionId, isNull);
     ctrl.exitTemporaryChat();
-    const expected = '已退出临时聊天，本机清理未完成';
+    const expected = '本机清理未完成';
     await waitUntil(() => ctrl.state.toast?.text == expected);
     expect(ctrl.state.toast?.text, expected);
     expect(localIds, [null]);
@@ -1360,8 +1360,8 @@ void main() {
         expect(await ctrl.sendPrompt('synthetic second'), isTrue);
         expect(ctrl.state.activeSessionId, 'ephem-live-2');
         ctrl.exitTemporaryChat();
-        await waitUntil(() => ctrl.state.toast?.text == '已退出临时聊天模式');
-        expect(ctrl.state.toast?.text, '已退出临时聊天模式');
+        await waitUntil(() => ctrl.state.toast?.text == '清理已确认');
+        expect(ctrl.state.toast?.text, '清理已确认');
         final latestNoticeId = ctrl.state.toast?.id;
         gate.complete();
         await waitUntil(() => delayed == 'host'
@@ -1369,7 +1369,7 @@ void main() {
             : oldLocalReturned.isCompleted);
         await Future<void>.delayed(const Duration(milliseconds: 60));
         expect(ctrl.state.toast?.id, latestNoticeId);
-        expect(ctrl.state.toast?.text, '已退出临时聊天模式');
+        expect(ctrl.state.toast?.text, '清理已确认');
         expect(host.deletedNormalIds, isEmpty);
       } finally {
         if (!gate.isCompleted) gate.complete();
@@ -5999,8 +5999,8 @@ export default function App() {
     await tester.pump(const Duration(milliseconds: 120));
 
     expect(container.read(appProvider).isTemporaryChat, isTrue);
-    expect(find.text('临时聊天已开启'), findsOneWidget);
-    expect(find.textContaining('独立临时沙箱目录'), findsOneWidget);
+    expect(find.text('退出临时聊天'), findsWidgets);
+    expect(find.textContaining('原件不删，工作区外的修改不撤回'), findsOneWidget);
 
     // 2. Verify Drawer incognito quick button toggles cleanly too!
     await tester.pumpWidget(
@@ -6035,7 +6035,7 @@ export default function App() {
     await tester.pump(const Duration(milliseconds: 80));
     expect(container.read(appProvider).isTemporaryChat, isTrue);
 
-    // 3. Mount full GrassBagShell, send a temporary prompt, verify active incognito banner & 1-tap "结束并清理"!
+    // 3. Mount full GrassBagShell, send a temporary prompt, verify active incognito banner & 1-tap "退出并清理"!
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
@@ -6048,13 +6048,13 @@ export default function App() {
     await tester.pump(const Duration(milliseconds: 200));
 
     await tester.runAsync(() async {
-      await ctrl.sendPrompt('测试顶部一键结束并清理按钮');
+      await ctrl.sendPrompt('测试顶部一键退出并清理按钮');
     });
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
 
     expect(container.read(appProvider).activeSessionId, 'ephem-live-1');
-    expect(find.text('结束并清理'), findsOneWidget);
+    expect(find.text('退出并清理'), findsOneWidget);
     expect(find.byKey(const ValueKey('exit-temp-chat-btn')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('exit-temp-chat-btn')));
@@ -6069,8 +6069,8 @@ export default function App() {
     expect(container.read(appProvider).turns, isEmpty);
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1']);
 
-    // Let the auto-dismissing toast timer complete before testWidgets checks pending timers.
-    await tester.pump(const Duration(seconds: 4));
+    // Allow the 6s receipt window and the subsequent cleanup warning to finish.
+    await tester.pump(const Duration(seconds: 12));
   });
 
   test('temporary model catalog refresh never writes a default the user did not choose', () async {

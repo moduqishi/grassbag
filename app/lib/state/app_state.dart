@@ -9877,7 +9877,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     if (announce) {
-      showToast('临时聊天已开启，退出时会发起清理', tone: ToastTone.info);
+      showToast('已开启临时聊天', tone: ToastTone.info);
     }
   }
 
@@ -9888,7 +9888,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final cleanup = _startNewChat();
     if (silent) return;
-    const exited = '已退出临时聊天模式';
+    const exited = '已退出临时聊天';
     if (cleanup == null || (cleanup.host == null && cleanup.local == null)) {
       showToast(exited, tone: ToastTone.info);
       return;
@@ -9897,8 +9897,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final lifetime = _temporaryLifetime;
     final hostGeneration = _hostConnectGen;
     final confirming = cleanup.local == null
-        ? '已退出临时聊天，正在确认主机清理'
-        : '已退出临时聊天，正在确认清理';
+        ? '正在确认主机清理…'
+        : '正在确认清理…';
     showToast(confirming, tone: ToastTone.info);
     final toastId = state.toast?.text == confirming ? state.toast?.id : null;
     unawaited(() async {
@@ -9920,10 +9920,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           '本机清理未确认',
       ];
       if (notices.isNotEmpty) {
-        showToast('已退出临时聊天，${notices.join('，')}', tone: ToastTone.warn);
+        showToast(notices.join('；'), tone: ToastTone.warn);
       } else if (toastId != null && state.toast?.id == toastId) {
-        // No receipt can speak about model-provider retention or other scopes.
-        showToast(exited, tone: ToastTone.info);
+        // A receipt only confirms the responder's own cleanup.
+        showToast(
+          host == null ? '本机清理已确认' : local == null ? '主机清理已确认' : '清理已确认',
+          tone: ToastTone.info,
+        );
       }
     }());
   }
@@ -13235,7 +13238,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   void setWorkspace(String name) {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天使用独立临时沙箱，不支持切换工作区', tone: ToastTone.info);
+      showToast('临时聊天不能切换工作区', tone: ToastTone.info);
       return;
     }
     final client = _liveClient;
@@ -13260,7 +13263,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<bool> addWorkspace(String name, String path) async {
     if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天使用独立临时沙箱，不支持挂载或切换工作区', tone: ToastTone.info);
+      showToast('临时聊天不能切换或挂载工作区', tone: ToastTone.info);
       return false;
     }
     final cleanPath = path.trim();
@@ -13465,7 +13468,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // Even with alsoSetDefault:false older bridges fall back to a global
       // settings write for a locked or unsupported session-level selection.
       if (state.activeSessionId != null || state.isStreaming || state.turns.isNotEmpty) {
-        showToast('临时聊天只能在发送首条消息前选择角色，当前角色未改变', tone: ToastTone.info);
+        showToast('发出第一条消息后不能换角色', tone: ToastTone.info);
         return;
       }
       if (!preset.enabled || !state.presets.any((p) => p.id == presetId)) {
@@ -14983,7 +14986,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!state.isTemporaryChat || !_supportsTemporaryModel || nextProvider.isEmpty ||
           (sid != null && (_ephemeralLeases[sid]?.isNotEmpty != true ||
               !identical(_ephemeralClientBySessionId[sid], client)))) {
-        if (!silent) showToast('当前连接不支持单独切换临时会话模型，未更改默认设置。', tone: ToastTone.info);
+        if (!silent) showToast('此连接不能改临时模型。默认模型未变。', tone: ToastTone.info);
         return false;
       }
       final choice = (
@@ -20082,7 +20085,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   static const _temporaryAttachmentDeliveryNotice =
-      '当前连接桥不支持自动清理临时附件，草稿已保留。更新后可重试，或移除附件发送文字。';
+      '草稿已保留。此连接桥不支持清理附件。请更新连接桥，或移除附件再发。';
 
   // Temporary attachments require the cleanup-aware bridge. Direct or older
   // hosts keep the draft without falling back to ordinary attachments.
@@ -20249,7 +20252,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         if (isPrivateUpload) {
           if (state.activeSessionId == sessionId) {
-            _noticeTemporarySendFailure('临时附件上传失败，已保留待发附件，请重试');
+            _noticeTemporarySendFailure('附件上传失败，已保留。请重试。');
           }
         } else {
           showError('上传附件 ${failedName ?? ''} 失败，已保留待发附件', error: failedErr);
@@ -20373,7 +20376,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     };
     if (openingModel != null && !localTemporaryControls.contains(trimmed) &&
         (!_supportsTemporaryModel || _liveClient == null)) {
-      _noticeTemporarySendFailure('主机不能确认临时会话模型，已保留草稿。');
+      _noticeTemporarySendFailure('模型未确认，草稿已保留。');
       return false;
     }
     if (temporary && !localTemporaryControls.contains(trimmed)) {
@@ -21304,8 +21307,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       : e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
                           ? 'DSH 未确认计划模式，消息未发送'
                           : openingModel != null
-                              ? '主机未确认临时会话模型，草稿未发送。请重新选择或重试。'
-                              : '临时会话创建失败，未发送。请重新发送',
+                              ? '模型未确认，消息未发。可重选或重试。'
+                              : '临时聊天未建成，消息未发。请重试。',
                 );
               }
             } else if (!requireHostAcceptance) {
@@ -21418,7 +21421,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _cancelledSendRunIds.remove(sendRunId);
             _inFlightSendKeys.remove(sendLockKey);
             lockReleased = true;
-            showToast('临时会话已失效，正在重新建立隔离会话', tone: ToastTone.info);
+            showToast('正在新建临时聊天…', tone: ToastTone.info);
             return sendPrompt(
               text,
               mode: mode == 'interrupt' ? 'auto' : mode,
@@ -21670,7 +21673,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _cancelledSendRunIds.remove(sendRunId);
             _inFlightSendKeys.remove(sendLockKey);
             lockReleased = true;
-            showToast('临时会话已失效，正在重新建立隔离会话', tone: ToastTone.info);
+            showToast('正在新建临时聊天…', tone: ToastTone.info);
             return sendPrompt(
               text,
               mode: mode == 'interrupt' ? 'auto' : mode,
@@ -21814,7 +21817,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _cancelledSendRunIds.remove(sendRunId);
             _inFlightSendKeys.remove(sendLockKey);
             lockReleased = true;
-            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            showToast('正在新建临时聊天…', tone: ToastTone.info);
             return sendPrompt(
               text,
               mode: mode == 'interrupt' ? 'auto' : mode,
@@ -27786,7 +27789,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           clientOverride: _liveClient,
           clearTurns: false,
         );
-        showToast('临时会话目录已失效，已自动重置，直接重发即可开启新会话', tone: ToastTone.warn);
+        showToast('临时工作区已失效。重发可开启新聊天。', tone: ToastTone.warn);
         return;
       }
       // Sync updated auto-generated session title & real context usage WITHOUT forcing a scroll jump;

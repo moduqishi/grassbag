@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Emit a JVM regression for the actual controller tap decision (all transports are fakes).
+"""Emit a JVM receipt regression for the actual controller with fake transports.
 
-Pass VirtualDisplayController.kt and compile the output alongside MainHudPauseGeneration.kt.
+Pass VirtualDisplayController.kt (tap by default, or add --swipe) and compile
+the output alongside MainHudPauseGeneration.kt.
 """
-import sys
+from argparse import ArgumentParser
 from pathlib import Path
 
-source = Path(sys.argv[1]).read_text(encoding="utf-8")
+parser = ArgumentParser(description=__doc__)
+parser.add_argument("controller", type=Path)
+parser.add_argument("--swipe", action="store_true")
+args = parser.parse_args()
+source = args.controller.read_text(encoding="utf-8")
 
 
 def extract(start, end):
@@ -18,7 +23,10 @@ helpers = (
     + extract("    private fun virtualError(", "    internal fun inputFrameTicket(")
     + extract("    private fun incompleteVirtualInput(", "    fun displaySize(")
 )
-tap = extract("    fun injectTap(", "    fun injectSwipe(")
+gesture = (
+    extract("    fun injectSwipe(", "    fun injectSystemKey(") if args.swipe
+    else extract("    fun injectTap(", "    fun injectSwipe(")
+)
 
 # Synthetic boundary ports only; neither the privileged host nor an Android runtime is loaded.
 
@@ -36,10 +44,12 @@ private class JSONObject {
 }
 
 private enum class Receipt { COMPLETED, PARTIAL, LOST_REPLY }
+private enum class AlternateReceipt { COMPLETED, REJECTED, BLOCKED, TIMED_OUT }
 private object Fakes {
     var connected = true
     var receipt = Receipt.COMPLETED
     var serviceAvailable = true
+    var alternateReceipt = AlternateReceipt.COMPLETED
     var frameCurrent = true
     var expireWhileSelecting = false
     var expireAfterPrimary = false
@@ -49,6 +59,7 @@ private object Fakes {
         connected = true
         receipt = Receipt.COMPLETED
         serviceAvailable = true
+        alternateReceipt = AlternateReceipt.COMPLETED
         frameCurrent = true
         expireWhileSelecting = false
         expireAfterPrimary = false
@@ -60,7 +71,9 @@ private object PrivilegedVirtualDisplayClient {
         if (Fakes.expireWhileSelecting) Fakes.frameCurrent = false
         return Fakes.connected
     }
-    fun injectTap(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean {
+    fun injectTap(displayId: Int, x: Float, y: Float, durationMs: Long) = record(displayId)
+    fun injectSwipe(displayId: Int, x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) = record(displayId)
+    private fun record(displayId: Int): Boolean {
         Fakes.submissions += "primary" to displayId
         if (Fakes.expireAfterPrimary) Fakes.frameCurrent = false
         // Both partial completion and a lost receipt become the same Boolean false at this boundary.
@@ -75,12 +88,22 @@ private object Build {
 private object VirtualDisplayMonitorOverlay {
     fun peekInstance(): VirtualDisplayMonitorOverlay? = null
     fun showTapFx(vx: Float, vy: Float, vWidth: Int, vHeight: Int, label: String?, isLongPress: Boolean, durationMs: Long) = Unit
+    fun showSwipeFx(x1: Float, y1: Float, x2: Float, y2: Float, vWidth: Int, vHeight: Int, durationMs: Long) = Unit
 }
 private object GrassBagAccessibilityService {
     fun current() = takeIf { Fakes.serviceAvailable }
-    fun executeTapGesture(x: Float, y: Float, duration: Long, label: String?, displayId: Int, virtualFrame: FrameTicket): JSONObject {
+    fun executeTapGesture(x: Float, y: Float, duration: Long, label: String?, displayId: Int, virtualFrame: FrameTicket) = record(displayId)
+    fun executeSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float, duration: Long, displayId: Int, virtualFrame: FrameTicket) = record(displayId)
+    private fun record(displayId: Int): JSONObject {
+        val receipt = Fakes.alternateReceipt
+        if (receipt == AlternateReceipt.REJECTED || receipt == AlternateReceipt.BLOCKED) {
+            return JSONObject().put("ok", false).put("reason", "gesture_dispatch_rejected")
+                .put("blocked", receipt == AlternateReceipt.BLOCKED)
+        }
         Fakes.submissions += "alternate" to displayId
-        return JSONObject().put("ok", true)
+        return if (receipt == AlternateReceipt.TIMED_OUT) {
+            JSONObject().put("ok", false).put("reason", "gesture_timeout")
+        } else JSONObject().put("ok", true)
     }
 }
 private object AdbPrivilegeController {
@@ -105,9 +128,11 @@ private object Controller {
         if (isDeferredInputCurrent(ticket)) submit() else null
     private fun queryHostDisplayState(displayId: Int, force: Boolean) = Unit
 """)
-print(helpers + tap)
+print(helpers + gesture + "}")
+print("private const val SWIPE = " + str(args.swipe).lower())
+call = "injectSwipe(10f, 20f, 18f, 26f" if args.swipe else "injectTap(10f, 20f"
+print(f"private fun invokeGesture(displayId: Int) = Controller.{call}, expectedDisplayId = displayId)")
 print(r"""
-}
 fun main() {
     val failures = mutableListOf<String>()
     fun verify(
@@ -116,12 +141,48 @@ fun main() {
     ) {
         Fakes.reset()
         setup()
-        val result = Controller.injectTap(10f, 20f, expectedDisplayId = displayId)
+        val result = invokeGesture(displayId)
         val expected = calls.map { it to VIRTUAL }
         if (result.optBoolean("ok") != (reason == null) ||
             result.optString("reason") != reason.orEmpty() || result["displayId"] != displayId.takeIf { it != Display.DEFAULT_DISPLAY } ||
             Fakes.submissions != expected
         ) failures += "$name: reason=${result.optString("reason")}, submissions=${Fakes.submissions}"
+    }
+
+    if (SWIPE) {
+        verify("lost swipe reply, no alternate", "virtual_input_incomplete", listOf("primary")) {
+            Fakes.receipt = Receipt.LOST_REPLY
+        }
+        verify("lost swipe reply, no legacy passage", "virtual_input_incomplete", listOf("primary")) {
+            Fakes.receipt = Receipt.LOST_REPLY
+            Fakes.serviceAvailable = false
+        }
+        verify("lost swipe reply with a different frame, no retry hint", "virtual_input_incomplete", listOf("primary")) {
+            Fakes.receipt = Receipt.LOST_REPLY
+            Fakes.expireAfterPrimary = true
+        }
+        verify("primary not called, existing alternate once", null, listOf("alternate")) {
+            Fakes.connected = false
+        }
+        verify("primary not called and alternate definitely not submitted, existing fallback once", null, listOf("legacy")) {
+            Fakes.connected = false
+            Fakes.alternateReceipt = AlternateReceipt.REJECTED
+        }
+        verify("alternate timed out after submission, no legacy passage", "virtual_input_incomplete", listOf("alternate")) {
+            Fakes.connected = false
+            Fakes.alternateReceipt = AlternateReceipt.TIMED_OUT
+        }
+        verify("blocked alternate is not permission to fall back", "virtual_input_incomplete", emptyList()) {
+            Fakes.connected = false
+            Fakes.alternateReceipt = AlternateReceipt.BLOCKED
+        }
+        verify("frame expires before an unselected primary can be bypassed", "virtual_frame_not_ready", emptyList()) {
+            Fakes.connected = false
+            Fakes.expireWhileSelecting = true
+        }
+        check(failures.isEmpty()) { failures.joinToString("\n") }
+        println("8 virtual swipe receipt checks passed (JVM/fakes only)")
+        return
     }
 
     verify("primary completed once", null, listOf("primary"))

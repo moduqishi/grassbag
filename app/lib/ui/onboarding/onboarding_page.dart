@@ -56,6 +56,8 @@ enum _LocalStep {
 class _OnboardingPageState extends ConsumerState<OnboardingPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   final PageController _pageCtrl = PageController();
+  final FocusNode _modeKeyboardAnchor =
+      FocusNode(debugLabel: 'Onboarding connection choices', skipTraversal: true);
   final ValueNotifier<double> _pageOffsetNotifier = ValueNotifier<double>(0.0);
   late final AnimationController _welcomeEntranceCtrl;
 
@@ -166,6 +168,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     WidgetsBinding.instance.removeObserver(this);
     _pageCtrl.removeListener(_onPageScroll);
     _pageCtrl.dispose();
+    _modeKeyboardAnchor.dispose();
     _pageOffsetNotifier.dispose();
     _welcomeEntranceCtrl.dispose();
     super.dispose();
@@ -174,7 +177,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   void _goToPage(int index, {bool haptic = false}) {
     final target = index.clamp(0, 2);
     if (haptic) GrassBagHaptics.selection();
-    FocusManager.instance.primaryFocus?.unfocus();
+    _releasePageInputFocus();
     if (GrassBagMotion.reduceMotion(context)) {
       _pageCtrl.jumpToPage(target);
       return;
@@ -185,6 +188,36 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
       curve: Curves.easeOutCubic,
     );
   }
+
+  void _releasePageInputFocus() {
+    final focus = FocusManager.instance.primaryFocus;
+    // Unfocusing the route scope can move Flutter's keyboard shortcuts
+    // outside the navigator. Only dismiss actual editor/control focus.
+    if (!_isIosDevice || focus is! FocusScopeNode) focus?.unfocus();
+  }
+
+  void _onPageChanged(int page) {
+    _releasePageInputFocus();
+    setState(() => _currentPage = page);
+    if (!_isIosDevice || page != 1) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _currentPage != 1 || _modeKeyboardAnchor.hasFocus) return;
+      final current = FocusManager.instance.primaryFocus;
+      if (current == null || current is FocusScopeNode) {
+        // Keep Tab inside the active route without selecting a mode, pressing
+        // a button or opening the remote text editor's software keyboard.
+        _modeKeyboardAnchor.requestFocus();
+      }
+    });
+  }
+
+  Widget _attachModeKeyboardAnchor(Widget child) => !_isIosDevice
+      ? child
+      : Focus(
+          focusNode: _modeKeyboardAnchor,
+          includeSemantics: false,
+          child: child,
+        );
 
   Future<void> _startLocalBootstrap() async {
     if (_bootstrapping) return;
@@ -610,26 +643,25 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                   child: PageView(
                     controller: _pageCtrl,
                     physics: const BouncingScrollPhysics(),
-                    onPageChanged: (idx) {
-                      FocusManager.instance.primaryFocus?.unfocus();
-                      setState(() => _currentPage = idx);
-                    },
+                    onPageChanged: _onPageChanged,
                     children: [
                       _buildWelcomeStep(t, isWide, slice.glassTier),
-                      _buildModeStep(
-                        t,
-                        isWide,
-                        slice.glassTier,
-                        rt,
-                        slice.nativeStatusHydrated,
-                        slice.runtimeProgressPct,
-                        slice.runtimeProgressMsg,
-                        slice.runtimeProgressCanCancel,
-                        localReady,
-                        localStep,
-                        remoteConnected,
-                        slice.activeHost,
-                        slice.connectionPhase,
+                      _attachModeKeyboardAnchor(
+                        _buildModeStep(
+                          t,
+                          isWide,
+                          slice.glassTier,
+                          rt,
+                          slice.nativeStatusHydrated,
+                          slice.runtimeProgressPct,
+                          slice.runtimeProgressMsg,
+                          slice.runtimeProgressCanCancel,
+                          localReady,
+                          localStep,
+                          remoteConnected,
+                          slice.activeHost,
+                          slice.connectionPhase,
+                        ),
                       ),
                       _buildReadyStep(
                         t,
@@ -860,6 +892,31 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   // ---------------------------------------------------------------------------
   // STEP 1 — Choose Mode (Local Container vs Remote PC/Server)
   // ---------------------------------------------------------------------------
+  Widget _buildModeChoices({
+    required Widget local,
+    required Widget remote,
+  }) => LayoutBuilder(
+        builder: (context, constraints) {
+          final titleScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          // Use the panel's width, not the device class: an iPad window can
+          // be as narrow as a phone, especially at accessibility text sizes.
+          final stack = _isIosDevice &&
+              constraints.maxWidth < math.max(290.0, 220.0 * titleScale);
+          return stack
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [local, const SizedBox(height: 10), remote],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: local),
+                    const SizedBox(width: 10),
+                    Expanded(child: remote),
+                  ],
+                );
+        },
+      );
+
   Widget _buildModeStep(
     GrassBagTokens t,
     bool isWide,
@@ -905,6 +962,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final localStarting = localStep == _LocalStep.starting;
     final desktopLocalConnected =
         !_isMobileContainerDevice && activeHost.isLocal && liveConnection;
+    final mirrorCaption = Text(
+      '下载源：${rt.runtimeMirrorDisplayLabel} · 切换镜像',
+      style: TextStyle(fontSize: 11.5, color: t.text3),
+    );
     final mobileLocalSubtitle = switch (localStep) {
       _LocalStep.blocked => '暂不可用',
       _LocalStep.checking => '待检查',
@@ -945,43 +1006,35 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               ),
               const SizedBox(height: 16),
 
-              // 2-Card Interactive Mode Selector
-              Row(
-                children: [
-                  Expanded(
-                    child: _ModeChoiceCard(
-                      icon: _isMobileContainerDevice
-                          ? CupertinoIcons.device_phone_portrait
-                          : CupertinoIcons.device_laptop,
-                      title: _isMobileContainerDevice
-                          ? '本机独立运行'
-                          : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
-                      subtitle: _isMobileContainerDevice
-                          ? mobileLocalSubtitle
-                          : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
-                      badge: showLocalReady
-                          ? '已就绪'
-                          : (_isMobileContainerDevice && !localInstalled &&
-                                  !localHasError && !localBlocked && !localUnconfirmed
-                              ? '推荐' : null),
-                      badgeOk: showLocalReady,
-                      selected: _selectedMode == 0,
-                      onTap: () => setState(() => _selectedMode = 0),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _ModeChoiceCard(
-                      icon: CupertinoIcons.desktopcomputer,
-                      title: '连接远程电脑',
-                      subtitle: '电脑或服务器',
-                      badge: remoteConnected ? '已接入' : '免装插件',
-                      badgeOk: remoteConnected,
-                      selected: _selectedMode == 1,
-                      onTap: _showRemoteMode,
-                    ),
-                  ),
-                ],
+              _buildModeChoices(
+                local: _ModeChoiceCard(
+                  icon: _isMobileContainerDevice
+                      ? CupertinoIcons.device_phone_portrait
+                      : CupertinoIcons.device_laptop,
+                  title: _isMobileContainerDevice
+                      ? '本机独立运行'
+                      : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
+                  subtitle: _isMobileContainerDevice
+                      ? mobileLocalSubtitle
+                      : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
+                  badge: showLocalReady
+                      ? '已就绪'
+                      : (_isMobileContainerDevice && !localInstalled &&
+                              !localHasError && !localBlocked && !localUnconfirmed
+                          ? '推荐' : null),
+                  badgeOk: showLocalReady,
+                  selected: _selectedMode == 0,
+                  onTap: () => setState(() => _selectedMode = 0),
+                ),
+                remote: _ModeChoiceCard(
+                  icon: CupertinoIcons.desktopcomputer,
+                  title: '连接远程电脑',
+                  subtitle: '电脑或服务器',
+                  badge: remoteConnected ? '已接入' : '免装插件',
+                  badgeOk: remoteConnected,
+                  selected: _selectedMode == 1,
+                  onTap: _showRemoteMode,
+                ),
               ),
               const SizedBox(height: 14),
 
@@ -1116,13 +1169,18 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   ),
                                   const SizedBox(height: 8),
                                 ],
-                                GrassBagPrimaryGlassButton(
-                                  label: '改用远程连接',
-                                  icon: CupertinoIcons.desktopcomputer,
-                                  height: 44,
-                                  tier: tier,
-                                  insideGlass: true,
-                                  onTap: _showRemoteMode,
+                                CupertinoButton.filled(
+                                  minimumSize: const Size(44, 44),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14, vertical: 10,
+                                  ),
+                                  borderRadius: BorderRadius.circular(18),
+                                  onPressed: _showRemoteMode,
+                                  child: const Text(
+                                    '改用远程连接',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                  ),
                                 ),
                               ] else if (localStopped || (localHasError && localInstalled)) ...[
                                 const SizedBox(height: 14),
@@ -1194,10 +1252,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                           children: [
                                             Icon(CupertinoIcons.globe, size: 12.5, color: t.text3),
                                             const SizedBox(width: 5),
-                                            Text(
-                                              '下载源：${rt.runtimeMirrorDisplayLabel} · 切换镜像',
-                                              style: TextStyle(fontSize: 11.5, color: t.text3),
-                                            ),
+                                            if (_isIosDevice)
+                                              Flexible(child: mirrorCaption)
+                                            else
+                                              mirrorCaption,
                                           ],
                                         ),
                                       ),

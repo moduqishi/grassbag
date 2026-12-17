@@ -1461,6 +1461,9 @@ object VirtualDisplayController {
                     .put("displayId", dispId)
                     .put("via", "privileged_host_input")
             }
+            // A false receipt can follow a partial swipe or a lost reply. Do
+            // not send the same swipe via another channel when delivery is uncertain.
+            return incompleteVirtualInput(dispId)
         }
 
         // Tier 2: Public AccessibilityService multi-display gesture (API 30+)

@@ -3808,6 +3808,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
         appProvider.select(
           (s) => (
             nativeRuntimeStatus: s.nativeRuntimeStatus,
+            nativeStatusHydrated: s.nativeStatusHydrated,
             macDshCatalog: s.macDshCatalog,
             updateCheck: s.updateCheck,
             checkingUpdate: s.checkingUpdate,
@@ -3865,6 +3866,25 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       // version. A retained slot after rebuilding Linux still has its own core.
       final awaitingInstall =
           isAndroidLocal && !rt.initialized && !rt.slotExtracted && !rt.engineRunning;
+      // An unread/error status can default to no slot; only a verified idle
+      // Android preinstall state should replace this otherwise valid action.
+      final showInstallFirst = isAndroidOnlyLocal &&
+          isCurrent &&
+          appState.nativeStatusHydrated &&
+          rt.slotAvailabilityKnown &&
+          awaitingInstall &&
+          !rt.canRollback &&
+          !host.updatingDsh &&
+          !rt.localSetupState.isBlocked &&
+          rt.engineState == 'stopped' &&
+          rt.engineError?.isNotEmpty != true &&
+          !rt.bootstrapActive &&
+          !coreUpdateRunning &&
+          !appState.checkingUpdate &&
+          !(appState.runtimeProgressPct > 0 && appState.runtimeProgressPct < 100);
+      final installVersionLabel = rt.dshBootstrapVersion.isEmpty
+          ? '随运行环境安装'
+          : '部署时安装 v${rt.dshBootstrapVersion}';
       final cleanDshVer = awaitingInstall ? null : ManagedHost.sanitizeDshVersion(host.dshVersion);
       final cleanDshLatest = ManagedHost.sanitizeDshVersion(host.dshLatest);
       final dshHasNew = cleanDshVer != null &&
@@ -4188,9 +4208,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 title: Text('DSH 引擎版本', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                 subtitle: Text(
                   awaitingInstall
-                      ? (rt.dshBootstrapVersion.isEmpty
-                          ? '随运行环境安装'
-                          : '部署时安装 v${rt.dshBootstrapVersion}')
+                      ? (showInstallFirst
+                          ? '$installVersionLabel\n安装后可检查更新'
+                          : installVersionLabel)
                       : cleanDshVer == null
                       ? (host.dshVersion == '未启动'
                           ? (isMacLocal
@@ -4203,7 +4223,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                               ? '当前 v$cleanDshVer · 连接助手 v${host.helperVersion}'
                               : '当前 v$cleanDshVer')),
                 ),
-                trailing: dshHasNew
+                trailing: showInstallFirst
+                    ? null
+                    : dshHasNew
                     ? GrassBagPrimaryGlassButton(
                         label: host.updatingDsh ? '更新中…' : '更新 v${host.dshLatest}',
                         height: 32,

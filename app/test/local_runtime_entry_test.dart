@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -777,6 +778,109 @@ void main() {
       expect(local.calls, isEmpty);
       await _close(t);
     });
+  }
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    testWidgets('local core update action uses only a confirmed Android preinstall state (${platform.name})', (t) async {
+      const version = '0.3.0-rc.2';
+      final confirmed = <String, Object>{
+        ..._status,
+        'dshBootstrapVersion': version,
+        'slotExtracted': false,
+        'canRollback': false,
+        'engineState': 'stopped',
+      };
+      local.status = confirmed;
+      final ctrl = await _app(t, local);
+      try {
+        final navigator = t.state<NavigatorState>(find.byType(Navigator).first);
+        unawaited(navigator.push(MaterialPageRoute<void>(
+          builder: (_) => SettingsPage(initialSection: SettingsSection.local, onOpenWebUi: () {}),
+        )));
+        await _pump(t);
+        Finder action(String title, String label, {bool contains = false}) =>
+            find.descendant(
+              of: find.ancestor(of: find.text(title), matching: find.byType(GrassBagListTile)).first,
+              matching: contains ? find.textContaining(label) : find.text(label),
+            );
+        const core = 'DSH 引擎版本';
+        const bridge = 'gbridge 内置连接桥';
+        const installFirst = '安装后可检查更新';
+
+        expect(ctrl.state.activeHost.isLocal, isTrue);
+        expect(action(core, '部署时安装 v$version', contains: true), findsOneWidget);
+        if (platform == TargetPlatform.android) {
+          expect(action(core, '检查更新'), findsNothing);
+          expect(action(core, installFirst, contains: true), findsOneWidget);
+          expect(action(bridge, '检查更新'), findsOneWidget);
+        } else {
+          expect(action(core, '检查更新'), findsOneWidget);
+          expect(action(core, installFirst, contains: true), findsNothing);
+        }
+
+        Future<void> showStatus(Map<String, Object> status, {
+          required bool hydrated,
+          required bool updating,
+        }) async {
+          local.status = status;
+          ctrl.state = ctrl.state.copyWith(
+            nativeStatusHydrated: hydrated,
+            nativeRuntimeStatus: NativeRuntimeStatus.fromMap(status),
+            hosts: [
+              for (final host in ctrl.state.hosts)
+                if (host.isLocal)
+                  host.copyWith(dshVersion: version, dshLatest: version, updatingDsh: updating)
+                else
+                  host,
+            ],
+          );
+          await _pump(t);
+        }
+
+        final missingCheck = <String>[];
+        final unexpectedInstallHint = <String>[];
+        for (final (label, data, hydrated, updating)
+            in <(String, Map<String, Object>, bool, bool)>[
+          ('not read', confirmed, false, false),
+          ('missing slot fact', {...confirmed}..remove('slotExtracted'), true, false),
+          ('malformed slot fact', {...confirmed, 'slotExtracted': 'false'}, true, false),
+          ('missing rollback fact', {...confirmed}..remove('canRollback'), true, false),
+          ('malformed rollback fact', {...confirmed, 'canRollback': 'false'}, true, false),
+          ('rollback slot only', {...confirmed, 'canRollback': true, 'dshPrevVersion': version}, true, false),
+          ('host updating before native progress', confirmed, true, true),
+          ('native error envelope', {...confirmed, 'ok': false, 'error': 'synthetic status failure'}, true, false),
+          ('engine error', {...confirmed, 'engineState': 'error', 'engineError': 'synthetic engine failure'}, true, false),
+          ('starting', {...confirmed, 'engineState': 'starting'}, true, false),
+          ('deploying', {...confirmed, 'bootstrapActive': true}, true, false),
+          ('retained slot', {...confirmed, 'slotExtracted': true}, true, false),
+          ('installed slot', {...confirmed, 'slotExtracted': true, 'initialized': true}, true, false),
+        ]) {
+          await showStatus(data, hydrated: hydrated, updating: updating);
+          if (updating) {
+            expect(ctrl.state.activeHost.updatingDsh, isTrue);
+            expect(ctrl.state.runtimeProgressStage, isEmpty);
+          }
+          if (action(core, '检查更新').evaluate().length != 1) missingCheck.add(label);
+          if (action(core, installFirst, contains: true).evaluate().isNotEmpty) {
+            unexpectedInstallHint.add(label);
+          }
+          if (data['slotExtracted'] == true) {
+            expect(action(core, '当前 v$version', contains: true), findsOneWidget, reason: label);
+          }
+        }
+
+        expect(
+          {'missing check action': missingCheck, 'false install hint': unexpectedInstallHint},
+          {'missing check action': isEmpty, 'false install hint': isEmpty},
+        );
+
+        expect(local.calls, isEmpty);
+        expect(local.rebuilds, isEmpty);
+        expect(ctrl.state.updateCheck, isNull);
+      } finally {
+        await _close(t);
+      }
+    }, variant: TargetPlatformVariant.only(platform));
   }
 
   testWidgets('Android settings search reaches the local runtime without activating it', (t) async {

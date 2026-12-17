@@ -42,6 +42,7 @@ class NativeRuntimeStatus {
     this.initialized = false,
     this.containerExtracted = false,
     this.slotExtracted = false,
+    this.slotAvailabilityKnown = false,
     this.engineState = 'stopped',
     this.engineRunning = false,
     this.engineError,
@@ -101,6 +102,13 @@ class NativeRuntimeStatus {
       initialized: m['initialized'] == true,
       containerExtracted: m['containerExtracted'] == true,
       slotExtracted: m['slotExtracted'] == true,
+      slotAvailabilityKnown: m['slotExtracted'] is bool &&
+          m['canRollback'] is bool &&
+          m['initialized'] is bool &&
+          m['engineRunning'] is bool &&
+          m['engineState'] is String &&
+          m['ok'] != false &&
+          m['error'] == null,
       engineState: m['engineState']?.toString() ?? 'stopped',
       engineRunning: m['engineRunning'] == true,
       engineError: m['engineError']?.toString(),
@@ -178,6 +186,10 @@ class NativeRuntimeStatus {
   final bool initialized;
   final bool containerExtracted;
   final bool slotExtracted;
+
+  /// Both active and rollback slot facts are reported, not defaulted from
+  /// a pending, legacy or failed status response.
+  final bool slotAvailabilityKnown;
   final String engineState;
   final bool engineRunning;
   final String? engineError;
@@ -339,6 +351,7 @@ class NativeRuntimeStatus {
       initialized: initialized ?? this.initialized,
       containerExtracted: containerExtracted,
       slotExtracted: slotExtracted,
+      slotAvailabilityKnown: slotAvailabilityKnown,
       engineState: engineState ?? this.engineState,
       engineRunning: engineRunning ?? this.engineRunning,
       engineError: clearEngineError ? null : (engineError ?? this.engineError),
@@ -396,6 +409,7 @@ class NativeRuntimeStatus {
         other.initialized == initialized &&
         other.containerExtracted == containerExtracted &&
         other.slotExtracted == slotExtracted &&
+        other.slotAvailabilityKnown == slotAvailabilityKnown &&
         other.engineState == engineState &&
         other.engineRunning == engineRunning &&
         other.engineError == engineError &&
@@ -449,6 +463,7 @@ class NativeRuntimeStatus {
         initialized,
         containerExtracted,
         slotExtracted,
+        slotAvailabilityKnown,
         engineState,
         engineRunning,
         engineError,

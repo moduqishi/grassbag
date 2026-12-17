@@ -355,7 +355,7 @@ class ChatEmptyState extends ConsumerWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 5.0),
                 child: Text(
-                  '不进 App 历史，退出时尝试清理。DSH 主机或模型服务可能留存。',
+                  '全功能开放，不进历史记录；退出后自动销毁对话记录、附件与临时沙箱。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,

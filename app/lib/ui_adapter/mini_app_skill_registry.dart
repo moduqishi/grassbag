@@ -694,7 +694,8 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
 
     GbMiniAppSkillExecutionResult invalid(String error) => GbMiniAppSkillExecutionResult(
           ok: false, appId: pkg.id, skillId: skillId, error: error, durationMs: sw.elapsedMilliseconds);
-    if (appState?.isTemporaryChat == true) return invalid('临时聊天不能调用小程序技能。');
+    final isTemporary = appState?.isTemporaryChat == true;
+    final effectivePersist = persistStorage && !isTemporary;
     if (spec != null) {
       args = Map.of(args);
       for (final param in spec.parameters) {
@@ -750,7 +751,9 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
         openedApp: onOpenForeground != null,
         durationMs: sw.elapsedMilliseconds,
       );
-      _recordAudit(pkg, spec, caller, args, res);
+      if (!isTemporary) {
+        _recordAudit(pkg, spec, caller, args, res);
+      }
       return res;
     }
 
@@ -764,10 +767,12 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
         spec: spec,
         skillId: skillId,
         args: args,
-        persistStorage: persistStorage,
+        persistStorage: effectivePersist,
         stopwatch: sw,
       );
-      _recordAudit(pkg, spec, caller, args, res);
+      if (!isTemporary) {
+        _recordAudit(pkg, spec, caller, args, res);
+      }
       return res;
     }
 
@@ -780,11 +785,13 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
       appState: appState,
       appController: appController,
       contextGetter: contextGetter,
-      persistStorage: persistStorage,
+      persistStorage: effectivePersist,
       timeout: timeout,
       stopwatch: sw,
     );
-    _recordAudit(pkg, spec, caller, args, res);
+    if (!isTemporary) {
+      _recordAudit(pkg, spec, caller, args, res);
+    }
     return res;
   }
 

@@ -602,13 +602,16 @@ export class StreamHub {
             if (this.gateway?.has('dynamicCordisRunner/runHostHalf') && item.payload?.pluginId && item.payload?.packageId) {
               const rawMode = item.payload.mode;
               const safeMode = rawMode === 'update' ? 'update' : 'run';
+              const isEphemSession = Boolean(
+                item.sessionId && this.ephemeralSessions?.isEphemeralSession?.(String(item.sessionId)),
+              );
               const runRes = await this.gateway.call('dynamicCordisRunner/runHostHalf', {
                 agentId: String(item.sessionId ?? item.payload.agentId ?? ''),
                 pluginId: String(item.payload.pluginId),
                 packageId: String(item.payload.packageId),
                 mode: safeMode,
                 requestId: id,
-                approveFutureVersions: decision === 'always',
+                approveFutureVersions: decision === 'always' && !isEphemSession,
               }, { signal, peer: item.gatewayPeer });
               pluginRunId = runRes?.pluginRunId ?? runRes?.id ?? null;
               if (!pluginRunId && runRes?.message) {

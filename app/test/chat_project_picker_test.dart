@@ -37,7 +37,7 @@ void main() {
   });
 
   testWidgets(
-      'ordinary + → More selects one exact project, preserving the draft; temporary mode has no picker',
+      '+ → More selects one exact project in both ordinary and temporary chat without persisting temporary link',
       (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
@@ -90,7 +90,15 @@ void main() {
       ctrl.startTemporaryChat(announce: false);
       await tester.pumpAndSettle();
       await more();
-      expect(key('composer-plus-miniapp'), findsNothing);
+      expect(key('composer-plus-miniapp'), findsOneWidget);
+      await tap('composer-plus-miniapp');
+      await tap('chat-project-choice-another');
+      expect(ctrl.chatProject, same(registry.findById('another')));
+      final tempContexts = await GrassBagStorage.instance.loadHostContexts();
+      expect(tempContexts[ctrl.state.activeHostId]?['miniAppProjects'], isNull);
+      ctrl.exitTemporaryChat(silent: true);
+      await tester.pumpAndSettle();
+      expect(ctrl.chatProject, isNull);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 12));
@@ -98,7 +106,7 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   test(
-      'reject temporary, pending, streaming, wrong owner, imports and stale picker taps',
+      'reject pending, streaming, wrong owner, imports and stale picker taps; wipe temporary link on exit',
       () async {
     final ctrl = GrassBagController();
     addTearDown(ctrl.dispose);
@@ -130,7 +138,10 @@ void main() {
     ctrl.state = ctrl.state.copyWith(sessionRenderGen: owner.generation + 1);
     expect(ctrl.chatProject, isNull);
     ctrl.startTemporaryChat(announce: false);
-    expect(ctrl.selectChatProject(ctrl.state.chatScope, current), isFalse);
+    expect(ctrl.selectChatProject(ctrl.state.chatScope, current), isTrue);
+    expect(ctrl.chatProject, same(current));
+    ctrl.exitTemporaryChat(silent: true);
+    expect(ctrl.chatProject, isNull);
   });
 
   test(

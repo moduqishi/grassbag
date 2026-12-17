@@ -49,10 +49,6 @@ class MiniAppChatHandoff {
       toast('请输入要发送的内容', ToastTone.info);
       return false;
     }
-    if (source?.isTemporaryChat == true) {
-      toast('临时聊天不能接收小程序消息，请切换到普通对话', ToastTone.info);
-      return false;
-    }
     if (onSendPrompt == null && controller?.isMiniAppChatTarget(source) != true) {
       toast('未发送，请先连接对话主机', ToastTone.warn);
       return false;

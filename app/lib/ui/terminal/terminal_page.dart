@@ -113,6 +113,41 @@ class _TerminalSessionStore {
     }
   }
 
+  void purgeTemporaryTabs({
+    required bool isStillTemporary,
+    int? keepRenderGen,
+  }) {
+    final emptyHosts = <String>[];
+    for (final entry in _byHost.entries) {
+      final keep = <_LocalTermTab>[];
+      for (final tab in entry.value.tabs) {
+        final shouldPurge = tab.isTemporaryScope &&
+            (!isStillTemporary ||
+                (keepRenderGen != null && tab.temporaryRenderGen != keepRenderGen));
+        if (shouldPurge) {
+          tab.closed = true;
+          tab.disposeResources();
+          _closeTabBackendAndOwnedSession(tab, closeRemotePty: true);
+        } else if (!tab.closed) {
+          keep.add(tab);
+        }
+      }
+      if (keep.isEmpty) {
+        emptyHosts.add(entry.key);
+      } else if (keep.length != entry.value.tabs.length) {
+        _byHost[entry.key] = _CachedHostTerminalState(
+          tabs: keep,
+          activeIndex: entry.value.activeIndex.clamp(0, keep.length - 1),
+          tabLabelSeq: entry.value.tabLabelSeq,
+        );
+      }
+    }
+    for (final h in emptyHosts) {
+      _byHost.remove(h);
+    }
+    _syncBgNativeSubscription();
+  }
+
   void clearHost(String hostId) {
     final prev = _byHost.remove(hostId);
     _syncBgNativeSubscription();
@@ -120,21 +155,7 @@ class _TerminalSessionStore {
     for (final tab in prev.tabs) {
       tab.closed = true;
       tab.disposeResources();
-      if (tab.backend == _TermBackend.androidLocal) {
-        unawaited(GrassBagNativeBridge.instance.closeLocalShell(tab.id));
-      } else if (tab.backend == _TermBackend.remoteWs) {
-        final owner = tab.ownerClient;
-        if (owner != null) {
-          if (tab.wsChannel != null) owner.stream.unsubscribe(tab.wsChannel!);
-          if (tab.remoteTermId != null && tab.remoteTermId!.isNotEmpty) {
-            unawaited(
-              owner
-                  .closeTerminal(tab.remoteTermId!, sessionId: tab.remoteSessionId)
-                  .catchError((_) => const <String, dynamic>{}),
-            );
-          }
-        }
-      }
+      _closeTabBackendAndOwnedSession(tab, closeRemotePty: true);
     }
   }
 
@@ -151,8 +172,65 @@ class _TerminalSessionStore {
   }
 }
 
+void _closeTabBackendAndOwnedSession(
+  _LocalTermTab tab, {
+  GbridgeClient? fallbackClient,
+  bool closeRemotePty = true,
+}) {
+  if (tab.isTemporaryScope || tab.ownedEphemeralSessionId != null) {
+    tab.lineBuffer.clear();
+    tab.terminal.write('\x1bc\x1b[3J\x1b[2J\x1b[H');
+  }
+  if (tab.backend == _TermBackend.androidLocal) {
+    unawaited(GrassBagNativeBridge.instance.closeLocalShell(tab.id));
+  } else if (tab.backend == _TermBackend.remoteWs) {
+    final owner = tab.ownerClient ?? fallbackClient;
+    if (owner != null) {
+      if (tab.wsChannel != null) {
+        owner.stream.unsubscribe(tab.wsChannel!);
+      }
+      if (closeRemotePty && tab.remoteTermId != null && tab.remoteTermId!.isNotEmpty) {
+        unawaited(
+          owner
+              .closeTerminal(tab.remoteTermId!, sessionId: tab.remoteSessionId)
+              .catchError((_) => const <String, dynamic>{}),
+        );
+      }
+    }
+  }
+  final ownedSid = tab.ownedEphemeralSessionId;
+  final ownedLease = tab.ownedEphemeralLease;
+  tab.ownedEphemeralSessionId = null;
+  tab.ownedEphemeralLease = null;
+  if (ownedSid != null && ownedSid.isNotEmpty) {
+    final owner = tab.ownerClient ?? fallbackClient;
+    if (owner != null) {
+      unawaited(
+        owner
+            .deleteSession(
+              ownedSid,
+              ephemeral: true,
+              ephemeralLease: ownedLease,
+            )
+            .catchError((_) => const <String, dynamic>{}),
+      );
+    }
+  }
+}
+
 final _terminalSessionStoreProvider = Provider<_TerminalSessionStore>((ref) {
   final store = _TerminalSessionStore();
+  ref.listen<({bool temp, int gen})>(
+    appProvider.select((s) => (temp: s.isTemporaryChat, gen: s.sessionRenderGen)),
+    (prev, next) {
+      if (prev != null && (prev.temp != next.temp || (prev.temp && prev.gen != next.gen))) {
+        store.purgeTemporaryTabs(
+          isStillTemporary: next.temp,
+          keepRenderGen: next.temp ? next.gen : null,
+        );
+      }
+    },
+  );
   ref.onDispose(store.disposeAll);
   return store;
 });
@@ -523,23 +601,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       if (!deferResourceDispose) {
         tab.disposeResources();
       }
-      if (tab.backend == _TermBackend.androidLocal) {
-        unawaited(GrassBagNativeBridge.instance.closeLocalShell(tab.id));
-      } else if (tab.backend == _TermBackend.remoteWs) {
-        final owner = tab.ownerClient ?? _attachedClient;
-        if (owner != null) {
-          if (tab.wsChannel != null) {
-            owner.stream.unsubscribe(tab.wsChannel!);
-          }
-          if (closeRemotePty && tab.remoteTermId != null && tab.remoteTermId!.isNotEmpty) {
-            unawaited(
-              owner
-                  .closeTerminal(tab.remoteTermId!, sessionId: tab.remoteSessionId)
-                  .catchError((_) => const <String, dynamic>{}),
-            );
-          }
-        }
-      }
+      _closeTabBackendAndOwnedSession(
+        tab,
+        fallbackClient: _attachedClient,
+        closeRemotePty: closeRemotePty,
+      );
     }
     if (deferResourceDispose && tabsToClose.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -562,6 +628,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final host = appState.activeHost;
     final remoteCwd = _resolveRemoteCwd(appState);
     _boundHostId = host.id;
+    _boundIsTemporary = appState.isTemporaryChat;
+    _boundRenderGen = appState.sessionRenderGen;
 
     // Strictly isolate host backends: Android local shell is ONLY allowed for `host.isLocal`!
     final canUseAndroidLocal = native.isAndroidNative && host.isLocal;
@@ -572,18 +640,40 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final cached = _sessionStore.take(host.id);
     if (cached != null) {
       final restorable = <_LocalTermTab>[];
-      final stale = <_LocalTermTab>[];
+      final deferredOtherScope = <_LocalTermTab>[];
+      final staleSimulated = <_LocalTermTab>[];
+      final expiredTemporary = <_LocalTermTab>[];
       for (final t in cached.tabs) {
         if (t.closed) continue;
+        if (t.isTemporaryScope &&
+            (!appState.isTemporaryChat || t.temporaryRenderGen != appState.sessionRenderGen)) {
+          expiredTemporary.add(t);
+          continue;
+        }
+        if (appState.isTemporaryChat && !t.isTemporaryScope) {
+          deferredOtherScope.add(t);
+          continue;
+        }
         // Drop simulated placeholder tabs if host is now live or Android local is ready.
         if (t.backend == _TermBackend.simulated && (live != null || canUseAndroidLocal)) {
-          stale.add(t);
+          staleSimulated.add(t);
         } else {
           restorable.add(t);
         }
       }
-      if (stale.isNotEmpty) {
-        _teardownTabs(stale, closeRemotePty: false);
+      if (expiredTemporary.isNotEmpty) {
+        _teardownTabs(expiredTemporary, closeRemotePty: true);
+      }
+      if (staleSimulated.isNotEmpty) {
+        _teardownTabs(staleSimulated, closeRemotePty: false);
+      }
+      if (deferredOtherScope.isNotEmpty) {
+        _sessionStore.save(
+          host.id,
+          tabs: deferredOtherScope,
+          activeIndex: cached.activeIndex,
+          tabLabelSeq: cached.tabLabelSeq,
+        );
       }
       if (restorable.isNotEmpty) {
         _tabLabelSeq = math.max(_tabLabelSeq, cached.tabLabelSeq);
@@ -696,15 +786,24 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
+  bool _boundIsTemporary = false;
+  int _boundRenderGen = 0;
+
   void _stashTabsIntoStore(String hostId, List<_LocalTermTab> tabsToStash) {
     final keep = <_LocalTermTab>[];
     final discard = <_LocalTermTab>[];
+    final expiredTemp = <_LocalTermTab>[];
     for (final tab in tabsToStash) {
       final buf = _ptyBuffers.remove(tab.id);
       if (buf != null && buf.isNotEmpty && !tab.closed) {
         tab.terminal.write(buf.toString());
       }
       if (!tab.closed) {
+        if (tab.isTemporaryScope &&
+            (!_boundIsTemporary || tab.temporaryRenderGen != _boundRenderGen)) {
+          expiredTemp.add(tab);
+          continue;
+        }
         if (tab.backend == _TermBackend.remoteWs && tab.wsChannel != null) {
           (tab.ownerClient ?? _attachedClient)?.stream.unsubscribe(tab.wsChannel!);
         }
@@ -714,15 +813,56 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         discard.add(tab);
       }
     }
+    if (expiredTemp.isNotEmpty) {
+      _teardownTabs(expiredTemp, closeRemotePty: true);
+    }
     if (discard.isNotEmpty) {
       _teardownTabs(discard, closeRemotePty: false);
     }
+    final existingDeferred = _sessionStore.take(hostId)?.tabs ?? const <_LocalTermTab>[];
+    final merged = <_LocalTermTab>[
+      ...existingDeferred.where((t) => !t.closed && !keep.any((k) => k.id == t.id)),
+      ...keep,
+    ];
     _sessionStore.save(
       hostId,
-      tabs: keep,
+      tabs: merged,
       activeIndex: _activeIndex,
       tabLabelSeq: _tabLabelSeq,
     );
+  }
+
+  void _handleTemporaryScopeTransition() {
+    final appSnap = ref.read(appProvider);
+    _boundIsTemporary = appSnap.isTemporaryChat;
+    _boundRenderGen = appSnap.sessionRenderGen;
+    final oldTabs = List<_LocalTermTab>.of(_tabs);
+    _tabs.clear();
+    _activeIndex = 0;
+    _ctrl = _ModLatch.off;
+    _alt = _ModLatch.off;
+    final toDestroy = <_LocalTermTab>[];
+    final toStash = <_LocalTermTab>[];
+    for (final tab in oldTabs) {
+      if (tab.closed) continue;
+      if (tab.isTemporaryScope &&
+          (!appSnap.isTemporaryChat || tab.temporaryRenderGen != appSnap.sessionRenderGen)) {
+        toDestroy.add(tab);
+      } else {
+        toStash.add(tab);
+      }
+    }
+    if (toDestroy.isNotEmpty) {
+      _teardownTabs(toDestroy, deferResourceDispose: true, closeRemotePty: true);
+    }
+    if (toStash.isNotEmpty) {
+      _stashTabsIntoStore(_boundHostId, toStash);
+    }
+    _initTabsForActiveHost();
+    if (mounted) {
+      setState(() {});
+      _focusTab(_activeIndex);
+    }
   }
 
   void _resetForHostSwitch() {
@@ -1107,11 +1247,15 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     unawaited(_refreshAvailableShells(client, appState.activeHostId));
     tab.terminal.write('\x1b[90m正在连接「${appState.activeHost.name}」实时 PTY…\x1b[0m\r\n');
     try {
-      final desiredCwd = tab.cwd.trim().isNotEmpty &&
+      final isTemp = appState.isTemporaryChat;
+      final cleanTabCwd = (isTemp && tab.cwd.trim() == '~') ? '' : tab.cwd.trim();
+      final desiredCwd = cleanTabCwd.isNotEmpty &&
               !(!appState.activeHost.isLocal &&
-                  GrassBagController.isAndroidContainerOnlyPath(tab.cwd))
-          ? tab.cwd.trim()
-          : (appState.activeWorkspaceItem?.path ?? '');
+                  GrassBagController.isAndroidContainerOnlyPath(cleanTabCwd))
+          ? cleanTabCwd
+          : (isTemp
+              ? (appState.temporaryChatCwd?.trim() ?? '')
+              : (appState.activeWorkspaceItem?.path ?? ''));
       String? sid = appState.activeSessionId;
       if (sid != null && sid.startsWith('pending-session-')) sid = null;
       final activeSessionCwd = appState.activeSession?.cwd?.trim() ?? '';
@@ -1140,7 +1284,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         _closeIfLeakedRemotePty(client, res, sid);
         return;
       }
-      if (res == null) {
+      if (res == null && !isTemp) {
         final targetPath = desiredCwd;
         final candidate = appState.sessions
             .where((s) =>
@@ -1174,7 +1318,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         return;
       }
       if (res == null) {
-        final cwd = desiredCwd.isNotEmpty ? desiredCwd : appState.activeWorkspaceItem?.path;
+        final cwd = isTemp
+            ? (desiredCwd.isNotEmpty ? desiredCwd : null)
+            : (desiredCwd.isNotEmpty ? desiredCwd : appState.activeWorkspaceItem?.path);
         final safeCwd = (cwd != null &&
                 cwd.isNotEmpty &&
                 !(!appState.activeHost.isLocal &&
@@ -1182,26 +1328,55 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             ? cwd
             : null;
         final created = await client.createSession(
-          cwd: safeCwd,
+          cwd: isTemp ? null : safeCwd,
           presetId: 'standard',
           ephemeral: true,
         );
+        final rawLease = created.raw['ephemeralLease'];
+        final createdLease = (rawLease is String &&
+                RegExp(r'^[A-Za-z0-9_-]{16,128}$').hasMatch(rawLease))
+            ? rawLease
+            : null;
         if (!mounted || tab.closed || !identical(ref.read(appProvider.notifier).liveClient, client)) {
           unawaited(
             client
-                .deleteSession(created.id, ephemeral: true)
+                .deleteSession(
+                  created.id,
+                  ephemeral: true,
+                  ephemeralLease: createdLease,
+                )
                 .catchError((_) => const <String, dynamic>{}),
           );
           return;
         }
         sid = created.id;
-        res = await client.createTerminal(
-          sessionId: sid,
-          cwd: safeCwd,
-          shell: tab.requestedShell,
-          cols: tab.lastCols,
-          rows: tab.lastRows,
-        );
+        tab.ownedEphemeralSessionId = created.id;
+        tab.ownedEphemeralLease = createdLease;
+        if (created.cwd != null && created.cwd!.trim().isNotEmpty) {
+          tab.cwd = created.cwd!.trim();
+        }
+        try {
+          res = await client.createTerminal(
+            sessionId: sid,
+            cwd: isTemp ? (created.cwd ?? safeCwd) : safeCwd,
+            shell: tab.requestedShell,
+            cols: tab.lastCols,
+            rows: tab.lastRows,
+          );
+        } catch (e) {
+          tab.ownedEphemeralSessionId = null;
+          tab.ownedEphemeralLease = null;
+          unawaited(
+            client
+                .deleteSession(
+                  created.id,
+                  ephemeral: true,
+                  ephemeralLease: createdLease,
+                )
+                .catchError((_) => const <String, dynamic>{}),
+          );
+          rethrow;
+        }
       }
       final termObj = res['terminal'];
       final remoteId = (termObj is Map ? (termObj['id'] ?? termObj['terminalId']) : res['id'])
@@ -1210,6 +1385,17 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       if (remoteId.isNotEmpty) {
         if (!mounted || tab.closed || !identical(ref.read(appProvider.notifier).liveClient, client)) {
           _closeIfLeakedRemotePty(client, res, resolvedSid);
+          final ownedSid = tab.ownedEphemeralSessionId;
+          final ownedLease = tab.ownedEphemeralLease;
+          tab.ownedEphemeralSessionId = null;
+          tab.ownedEphemeralLease = null;
+          if (ownedSid != null && ownedSid.isNotEmpty) {
+            unawaited(
+              client
+                  .deleteSession(ownedSid, ephemeral: true, ephemeralLease: ownedLease)
+                  .catchError((_) => const <String, dynamic>{}),
+            );
+          }
           return;
         }
         final prevChannel = tab.wsChannel;
@@ -1490,6 +1676,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     List<String> bootLines = const [],
   }) {
     late final _LocalTermTab tab;
+    final appSnap = ref.read(appProvider);
     final term = Terminal(
       maxLines: 2000,
       onResize: (w, h, pw, ph) => tab.attachedState?._handleTabResize(tab, w, h),
@@ -1504,12 +1691,15 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       backend: backend,
       ownerClient: ownerClient,
       requestedShell: requestedShell,
+      isTemporaryScope: appSnap.isTemporaryChat,
+      temporaryRenderGen: appSnap.sessionRenderGen,
     )..attachToPage(this);
     for (final line in bootLines) {
       term.write('$line\r\n');
     }
     if (backend == _TermBackend.simulated) {
-      term.write('\x1b[32m$cwd ❯\x1b[0m ');
+      final promptCwd = cwd.trim().isEmpty ? '临时沙箱' : cwd;
+      term.write('\x1b[32m$promptCwd ❯\x1b[0m ');
     }
     return tab;
   }
@@ -1966,6 +2156,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         _resetForHostSwitch();
       }
     });
+    ref.listen<({bool temp, int gen})>(
+      appProvider.select((s) => (temp: s.isTemporaryChat, gen: s.sessionRenderGen)),
+      (prev, next) {
+        if (prev != null && (prev.temp != next.temp || (prev.temp && prev.gen != next.gen))) {
+          _handleTemporaryScopeTransition();
+        }
+      },
+    );
     ref.listen<ConnectionPhase>(appProvider.select((s) => s.connectionPhase), (prev, next) {
       if (_tabs.isEmpty) return;
       if (next == ConnectionPhase.connected) {
@@ -3516,14 +3714,20 @@ class _LocalTermTab {
     required this.backend,
     this.ownerClient,
     this.requestedShell,
+    this.isTemporaryScope = false,
+    this.temporaryRenderGen = 0,
   });
 
   final String id;
   final String hostId;
   String title;
-  final String cwd;
+  String cwd;
   final Terminal terminal;
   final String? requestedShell;
+  final bool isTemporaryScope;
+  final int temporaryRenderGen;
+  String? ownedEphemeralSessionId;
+  String? ownedEphemeralLease;
   final StringBuffer lineBuffer = StringBuffer();
   _TerminalPageState? attachedState;
   GlobalKey<TerminalViewState> viewKey = GlobalKey<TerminalViewState>();

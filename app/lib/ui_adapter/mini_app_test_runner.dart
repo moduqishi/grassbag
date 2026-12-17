@@ -969,9 +969,6 @@ class GbMiniAppTestRunner {
     MiniAppEditScope? editScope,
     bool Function()? stillCurrent,
   }) async {
-    if (appState?.isTemporaryChat == true) {
-      return {'ok': false, 'saved': false, 'retryable': false, 'error': '临时聊天不读取、保存或调用小程序，请转到普通对话'};
-    }
     await GbMiniAppSkillRegistry.instance.ensureLoaded();
     if (stillCurrent?.call() == false) {
       return {'ok': false, 'saved': false, 'retryable': false, 'error': '对话已变化，未继续操作'};

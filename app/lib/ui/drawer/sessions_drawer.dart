@@ -587,7 +587,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       final ok = await showGrassBagConfirmDialog(
         context,
         title: '结束临时聊天并新建对话？',
-        message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
+        message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
         confirmLabel: '结束并新建',
         isDestructive: true,
       );
@@ -961,7 +961,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               final ok = await showGrassBagConfirmDialog(
                                 context,
                                 title: '结束临时聊天并清理？',
-                                message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
+                                message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
                                 confirmLabel: '结束并清理',
                                 isDestructive: true,
                               );

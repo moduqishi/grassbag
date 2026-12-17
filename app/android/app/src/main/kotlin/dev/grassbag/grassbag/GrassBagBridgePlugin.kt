@@ -157,7 +157,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val attachmentPickerCallbacks = AttachmentPickerCallbackScope<MethodChannel.Result>()
     private var pendingPermResult: MethodChannel.Result? = null
     private var pendingCameraPermResult: MethodChannel.Result? = null
+    private var pendingCameraPermTemporary: Boolean = false
     private var pendingCameraFile: File? = null
+    private var pendingCameraUri: Uri? = null
     @Volatile
     private var pendingNotificationPayload: Map<String, String>? = null
     @Volatile
@@ -363,6 +365,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             runCatching { registerNetworkChangeCallback() }
             runCatching { SafetyGate.init(activity.applicationContext) }
             runCatching {
+                listOf(File(activity.cacheDir, "ephemeral_camera"), File(activity.cacheDir, "ephemeral_share")).forEach { dir ->
+                    runCatching { dir.deleteRecursively() }
+                }
                 val cutoff = System.currentTimeMillis() - 6 * 3600 * 1000L
                 listOf(File(activity.cacheDir, "camera"), File(activity.cacheDir, "share")).forEach { dir ->
                     dir.listFiles()?.forEach { f ->
@@ -422,7 +427,26 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         pendingPermResult = null
         pendingCameraPermResult?.let { runCatching { it.success(null) } }
         pendingCameraPermResult = null
+        pendingCameraPermTemporary = false
+        pendingCameraUri?.let { uri ->
+            runCatching {
+                activity.revokeUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        pendingCameraUri = null
+        pendingCameraFile?.let { file ->
+            if (file.parentFile?.name == "ephemeral_camera") {
+                runCatching { file.delete() }
+            }
+        }
         pendingCameraFile = null
+        runCatching {
+            File(activity.cacheDir, "ephemeral_camera").deleteRecursively()
+            File(activity.cacheDir, "ephemeral_share").deleteRecursively()
+        }
         // Close interactive local shell tabs attached to this Activity's Flutter UI, while keeping
         // the singleton Ubuntu + DSH container engine alive in background!
         rtToRemove?.closeAllLocalShells()
@@ -1398,14 +1422,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 launchDocumentPicker(mime, result)
             }
             "picker.takePhoto" -> {
-                if (call.argument<Boolean>("temporary") == true) {
-                    replySafe(result) {
-                        it.success(mapOf("error" to
-                            "临时聊天暂不支持拍照：系统相机会写入照片文件。"))
-                    }
-                } else {
-                    launchCameraPicker(result)
-                }
+                val temporary = call.argument<Boolean>("temporary") == true
+                launchCameraPicker(result, temporary = temporary)
             }
 
             // Native share sheet, external browser & LAN DSH host discovery
@@ -1428,12 +1446,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             "device.shareText" -> {
                 val text = call.argument<String>("text") ?: ""
+                val temporary = call.argument<Boolean>("temporary") == true
                 runBg(result) {
                     val ok = runCatching {
                         val utf8 = text.toByteArray(Charsets.UTF_8)
                         val intent = if (utf8.size > 96 * 1024) {
                             // Large session exports exceed Android Binder's 1MB IPC buffer: share as a FileProvider attachment.
-                            val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
+                            val shareDir = File(activity.cacheDir, if (temporary) "ephemeral_share" else "share").apply { mkdirs() }
                             val file = File(shareDir, "grassbag-export-${System.currentTimeMillis()}.md")
                             file.writeBytes(utf8)
                             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
@@ -1469,10 +1488,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val rawSessionIds = (call.argument<List<*>>("sessionIds") ?: emptyList<Any?>())
                     .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 runBg(result) {
-                    // Temporary attachments use in-memory previews and the session owner's
-                    // scratch store. Shared caches, exports, PDF handles and incoming
-                    // shares can belong to an ordinary chat or a newer owner.
                     runCatching {
+                        File(activity.cacheDir, "ephemeral_camera").deleteRecursively()
+                        File(activity.cacheDir, "ephemeral_share").deleteRecursively()
                         if (rawSessionIds.isNotEmpty()) SafetyGate.scrubSessionTraces(rawSessionIds)
                     }
                     replySafe(result) { it.success(true) }
@@ -1570,6 +1588,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val rawBytes = call.argument<ByteArray>("bytes")
                 val rawText = call.argument<String>("text")
                 val rawName = call.argument<String>("filename")?.trim() ?: "grassbag-file.txt"
+                val temporary = call.argument<Boolean>("temporary") == true
                 val mimeType = call.argument<String>("mimeType")?.trim()?.ifEmpty { "application/octet-stream" }
                     ?: "application/octet-stream"
                 runBg(result) {
@@ -1582,7 +1601,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             .replace(Regex("""[/\\:*?"<>|\r\n]+"""), "_")
                             .trim()
                             .ifEmpty { "grassbag-file.bin" }
-                        val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
+                        val shareDir = File(activity.cacheDir, if (temporary) "ephemeral_share" else "share").apply { mkdirs() }
                         val file = File(shareDir, safeName)
                         file.writeBytes(payload)
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
@@ -2221,10 +2240,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     ): Boolean {
         if (requestCode == REQ_CAMERA_PERM) {
             val res = pendingCameraPermResult ?: return false
+            val temporary = pendingCameraPermTemporary
             pendingCameraPermResult = null
+            pendingCameraPermTemporary = false
             val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             if (granted) {
-                launchCameraCaptureIntent(res)
+                launchCameraCaptureIntent(res, temporary = temporary)
             } else {
                 replySafe(res) { it.success(null) }
             }
@@ -2404,31 +2425,34 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
-    private fun launchCameraPicker(result: MethodChannel.Result) {
+    private fun launchCameraPicker(result: MethodChannel.Result, temporary: Boolean = false) {
         if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             pendingCameraPermResult?.let { replySafe(it) { r -> r.success(null) } }
             pendingCameraPermResult = result
+            pendingCameraPermTemporary = temporary
             runCatching {
                 ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERM)
             }.onFailure {
                 pendingCameraPermResult = null
+                pendingCameraPermTemporary = false
                 replySafe(result) { it.success(null) }
             }
             return
         }
-        launchCameraCaptureIntent(result)
+        launchCameraCaptureIntent(result, temporary = temporary)
     }
 
-    private fun launchCameraCaptureIntent(result: MethodChannel.Result) {
+    private fun launchCameraCaptureIntent(result: MethodChannel.Result, temporary: Boolean = false) {
         if (!attachmentPickerCallbacks.begin(REQ_CAMERA, result)) {
             replySafe(result) { it.success(null) }
             return
         }
         runCatching {
-            val camDir = File(activity.cacheDir, "camera").apply { mkdirs() }
+            val camDir = File(activity.cacheDir, if (temporary) "ephemeral_camera" else "camera").apply { mkdirs() }
             val photo = File(camDir, "gb_photo_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = photo
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", photo)
+            pendingCameraUri = uri
             val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
                 clipData = ClipData.newRawUri("", uri)
@@ -2437,6 +2461,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             activity.startActivityForResult(intent, REQ_CAMERA)
         }.onFailure {
             attachmentPickerCallbacks.take(REQ_CAMERA)
+            pendingCameraUri?.let { uri ->
+                runCatching {
+                    activity.revokeUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+            pendingCameraUri = null
+            pendingCameraFile?.let { runCatching { it.delete() } }
             pendingCameraFile = null
             replySafe(result) { it.success(null) }
         }
@@ -2446,9 +2480,25 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (requestCode != REQ_PICK_FILE && requestCode != REQ_CAMERA) return false
         // The original Flutter callback and request kind are the ownership fence.
         // Never read or promote an abandoned camera result to generic incoming share.
-        val res = attachmentPickerCallbacks.take(requestCode) ?: return true
+        val res = attachmentPickerCallbacks.take(requestCode)
         val cameraPhoto = if (requestCode == REQ_CAMERA) pendingCameraFile else null
-        if (requestCode == REQ_CAMERA) pendingCameraFile = null
+        val cameraUri = if (requestCode == REQ_CAMERA) pendingCameraUri else null
+        if (requestCode == REQ_CAMERA) {
+            pendingCameraFile = null
+            pendingCameraUri = null
+            cameraUri?.let { uri ->
+                runCatching {
+                    activity.revokeUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+        }
+        if (res == null) {
+            cameraPhoto?.let { runCatching { it.delete() } }
+            return true
+        }
 
         if (resultCode != Activity.RESULT_OK) {
             cameraPhoto?.let { runCatching { it.delete() } }

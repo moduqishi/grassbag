@@ -27,14 +27,15 @@ Future<bool> confirmSessionApproval(
   final tool = sessionApprovalTool(request);
   if (tool == null ||
       client == null ||
-      original.isTemporaryChat ||
       !original.isDshConnected ||
       !original.pendingInteractions.contains(request)) {
     return false;
   }
   final sid = request.sessionId!;
   final title = original.sessions.where((s) => s.id == sid).firstOrNull?.title;
-  final name = title == null || title.trim().isEmpty ? sid : title;
+  final name = original.isTemporaryChat
+      ? '当前临时聊天（退出后自动失效）'
+      : (title == null || title.trim().isEmpty ? sid : title);
   final rule = prefix == null ? '工具「$tool」' : '以「$prefix」开头的命令';
   final ok = await showGrassBagConfirmDialog(
     context,
@@ -53,7 +54,7 @@ Future<bool> confirmSessionApproval(
       now.activeSessionId == original.activeSessionId &&
       now.sessionRenderGen == original.sessionRenderGen &&
       now.liveCapabilities?.bootId == original.liveCapabilities?.bootId &&
-      !now.isTemporaryChat &&
+      now.isTemporaryChat == original.isTemporaryChat &&
       now.pendingInteractions.contains(request) &&
       (!inChat || now.pendingApprovalInteractionId == request.id);
   if (!current) ctrl.showToast('审批请求已变化，请重新核对', tone: ToastTone.warn);
@@ -117,13 +118,12 @@ class _ApprovalActionsState extends ConsumerState<ApprovalActions> {
 
   @override
   Widget build(BuildContext context) {
-    final (connected, temporary) = ref.watch(
-      appProvider.select((s) => (s.isDshConnected, s.isTemporaryChat)),
+    final connected = ref.watch(
+      appProvider.select((s) => s.isDshConnected),
     );
     final t = GrassBagTokens.of(context);
     final enabled = connected && !widget.busy && widget.request != null;
-    final session = !temporary &&
-        !widget.highRisk &&
+    final session = !widget.highRisk &&
         !approvalRequiresOneOff(widget.target) &&
         sessionApprovalTool(widget.request) != null;
     final font = MediaQuery.textScalerOf(context).scale(14);

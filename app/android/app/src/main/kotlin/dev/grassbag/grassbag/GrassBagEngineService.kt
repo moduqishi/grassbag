@@ -294,7 +294,16 @@ class GrassBagEngineService : Service() {
                 .edit()
                 .remove("pending_path")
                 .apply()
-            val subDirs = listOf("camera", "pdf_preview", "share", "image_picker", "file_picker", "attachments")
+            val subDirs = listOf(
+                "camera",
+                "ephemeral_camera",
+                "pdf_preview",
+                "share",
+                "ephemeral_share",
+                "image_picker",
+                "file_picker",
+                "attachments"
+            )
             for (root in listOfNotNull(applicationContext.cacheDir, applicationContext.externalCacheDir)) {
                 for (sub in subDirs) {
                     File(root, sub).listFiles()?.forEach { f ->

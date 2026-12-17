@@ -80,10 +80,10 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 
   Future<void> _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) async {
-    if (pkg.importedCopy || ref.read(appProvider).isTemporaryChat) {
+    if (pkg.importedCopy) {
       ref
           .read(appProvider.notifier)
-          .showToast('外部程序和临时聊天不自动分享源码，请手动选择想分享的片段', tone: ToastTone.info);
+          .showToast('外部程序不自动分享源码，请手动选择想分享的片段', tone: ToastTone.info);
       return;
     }
     final hasError = ctxPrompt.contains('出现以下问题');
@@ -151,10 +151,6 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 
   Future<void> _showImportHubSheet() async {
-    if (ref.read(appProvider).isTemporaryChat) {
-      ref.read(appProvider.notifier).showToast('请退出临时对话后再导入小程序', tone: ToastTone.info);
-      return;
-    }
     final urlCtrl = TextEditingController();
     var busy = false;
     String? inlineError;

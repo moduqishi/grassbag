@@ -306,9 +306,15 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
       expect(prompt, contains('不要创建或注册 AI 技能'));
       await ctrl.handOffMiniAppToMainChat(prompt: prompt, autoSend: false);
       expect(ctrl.getComposerDraftForActiveHost(), '保留我的草稿');
-      final result = await _build(_demo, state: ctrl.state.copyWith(isTemporaryChat: true), approve: _yes);
-      expect(result['saved'], false);
+      final rejected = await _build(_demo,
+          state: ctrl.state.copyWith(isTemporaryChat: true),
+          approve: (_) async => false);
+      expect(rejected['saved'], false);
       expect(registry.findById('daily'), isNull);
+      final approved = await _build(_demo,
+          state: ctrl.state.copyWith(isTemporaryChat: true), approve: _yes);
+      expect(approved['saved'], true);
+      expect(registry.findById('daily'), isNotNull);
     });
     test('offline checks never see live host, network, filesystem, user data or cross-app skills', () async {
       final pkg = createBlankScriptingTemplate();

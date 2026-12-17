@@ -739,13 +739,15 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     final chatOwner = widget.fromChat ? ProviderScope.containerOf(context, listen: false) : null;
     final chatHost = chatOwner?.read(appProvider).activeHostId;
     final chatSession = chatOwner?.read(appProvider).activeSessionId;
+    final chatTemporary = chatOwner?.read(appProvider).isTemporaryChat ?? false;
     bool current() {
       if (!_isInstalled(pkg)) return false;
       if (chatOwner == null) return true;
       try {
         final state = chatOwner.read(appProvider);
-        return !state.isTemporaryChat && state.activeHostId == chatHost && chatSession != null &&
-            state.activeSessionId == chatSession;
+        return state.isTemporaryChat == chatTemporary &&
+            state.activeHostId == chatHost &&
+            (chatTemporary ? state.activeSessionId == chatSession : (chatSession != null && state.activeSessionId == chatSession));
       } catch (_) {
         return false;
       }

@@ -13,6 +13,8 @@ void main() {
   late GrassBagController controller;
   late List<MethodCall> pickers;
 
+  late List<MethodCall> nativeCalls;
+
   setUp(() {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     GrassBagController.disableAutoAppUpdateCheck = true;
@@ -20,7 +22,12 @@ void main() {
     GrassBagStorage.instance.resetCacheForTest();
     controller = GrassBagController();
     pickers = [];
+    nativeCalls = [];
     messenger.setMockMethodCallHandler(_native, (call) async {
+      nativeCalls.add(call);
+      if (call.method == 'ephemeral.clearTempFiles') {
+        return {'ok': true};
+      }
       if (!call.method.startsWith('picker.')) return null;
       pickers.add(call);
       return {
@@ -38,12 +45,17 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  test('temporary camera explains the limit without crossing the native channel', () async {
-    controller.state = controller.state.copyWith(isTemporaryChat: true);
+  test('temporary camera captures via isolated ephemeral cache and wipes on exit', () async {
+    controller.startTemporaryChat(announce: false);
     await controller.pickComposerAttachment(source: 'camera');
-    expect(pickers, isEmpty);
+    expect(pickers.single.method, 'picker.takePhoto');
+    expect(pickers.single.arguments, {'temporary': true});
+    expect(controller.state.pendingAttachments.single.name, 'synthetic.jpg');
+    expect(controller.state.pendingAttachments.single.bytes, Uint8List.fromList([42]));
+
+    controller.exitTemporaryChat(silent: true);
     expect(controller.state.pendingAttachments, isEmpty);
-    expect(controller.state.toast?.text, contains('系统相机会写入照片文件'));
+    expect(nativeCalls.any((c) => c.method == 'ephemeral.clearTempFiles'), isTrue);
   });
 
   test('ordinary camera still receives its exact attachment', () async {

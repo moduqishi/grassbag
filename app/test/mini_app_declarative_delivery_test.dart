@@ -466,7 +466,7 @@ void main() {
     expect((reading.data as Map)['saved'], isFalse);
     expect((reading.data as Map)['state']['count'], 7);
     var reviews = 0;
-    final blocked = await GbMiniAppTestRunner.handleDshMiniAppRpc(
+    final tempRes = await GbMiniAppTestRunner.handleDshMiniAppRpc(
       op: 'call_skill',
       payload: {'appId': 'counter', 'skillId': 'change'},
       reviews: MiniAppReviewQueue(),
@@ -476,9 +476,9 @@ void main() {
       },
       appState: const GrassBagAppState(isTemporaryChat: true),
     );
-    expect(blocked['ok'], false);
-    expect(blocked['error'], contains('临时聊天'));
-    expect(reviews, 0);
+    expect(tempRes['ok'], true);
+    expect((tempRes['data'] as Map)['saved'], isFalse);
+    expect(reviews, 1);
     expect(forms.writes, 0);
     await unchanged();
   });

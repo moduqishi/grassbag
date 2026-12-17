@@ -183,7 +183,9 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['ephemeralSessionModel', Boolean(bootId && ephemeralSessions) && supportsTemporaryModel(ctx, gateway) &&
       (peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))?.principal?.kind === 'owner'],
     ['ephemeralAttachmentCleanup', Boolean(ephemeralSessions) &&
-      ['session/create', 'session/prompt', 'session/delete', 'fileUploads/upload'].every(has)],
+      has('session/create') && has('session/prompt') &&
+      (has('session/delete') || has('workspace/archiveSession')) &&
+      (has('fileUploads/upload') || has('session/uploadFileBinary'))],
   ]);
 
   const filesFeatures = featuresOf([

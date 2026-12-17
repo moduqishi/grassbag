@@ -21,6 +21,41 @@ import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import {
+  filterSurvivingSqliteAttachmentDigestsAsync,
+  filterSurvivingSqliteAttachmentDigestsSync,
+  harvestLiveSessionsInMemory,
+  purgeSqlitePersistenceAsync,
+  purgeSqlitePersistenceSync,
+  purgeSqliteQueryIndexAsync,
+  purgeSqliteQueryIndexSync,
+  purgeToolSpillsSync,
+  scrubFlatStorageJsonFilesSync,
+  teardownLiveSessionsInMemoryAsync,
+} from './ephemeral-sqlite-purge.js';
+
+function encodeDshSessionDirSegment(raw) {
+  const s = String(raw || '');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch;
+    else out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+  }
+  return out;
+}
+
+function expandTargetSessionDirNames(targetSids) {
+  const expanded = new Set();
+  for (const sid of targetSids ?? []) {
+    if (!sid) continue;
+    const str = String(sid);
+    expanded.add(str);
+    expanded.add(encodeDshSessionDirSegment(str));
+  }
+  return expanded;
+}
 
 let zstdRepairModPromise = null;
 let syncZstdDecodeFn = null;
@@ -262,6 +297,11 @@ function filterUnreferencedAttachmentDigestsStaticSync(candidateDigests, exclude
   if (existsSync(sessionsRoot)) {
     walkSync(sessionsRoot, 0);
   }
+  filterSurvivingSqliteAttachmentDigestsSync({
+    dshHome: home,
+    remaining,
+    excludedSids: excludedSidsSet,
+  });
   return remaining;
 }
 
@@ -332,6 +372,24 @@ function shredEntryStaticSync({
     const hex = String(rawHex || '').toLowerCase();
     if (HEX_64_RE.test(hex)) allCandidateDigests.add(hex);
   }
+  const sqlitePurged = purgeSqlitePersistenceSync({
+    dshHome,
+    targetSids: targetSidSet,
+    discoveredWorkDir: workDir,
+    discoveredToken: token,
+  });
+  for (const hex of sqlitePurged.harvestedDigests) {
+    allCandidateDigests.add(hex);
+  }
+  purgeSqliteQueryIndexSync({ dshHome, targetSids: targetSidSet });
+  purgeToolSpillsSync({ targetSids: targetSidSet });
+  scrubFlatStorageJsonFilesSync({
+    dshHome,
+    targetSids: targetSidSet,
+    scrubWorkspaceJson: true,
+    isScratchPathFn: (p) => isEphemeralScratchPath(p),
+  });
+  const targetDirNames = expandTargetSessionDirNames(targetSidSet);
   for (const sid of targetSidSet) {
     if (isSafeSessionIdSegment(sid)) {
       try {
@@ -349,10 +407,11 @@ function shredEntryStaticSync({
   try {
     if (existsSync(sessionsRoot)) {
       for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
+        if (ent.name === '.segments') continue;
         const full = join(sessionsRoot, ent.name);
         if (ent.isFile()) {
           const stem = ent.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          if (targetSidSet.has(ent.name) || targetSidSet.has(stem)) {
+          if (targetDirNames.has(ent.name) || targetDirNames.has(stem)) {
             harvestDigestsFromPathSync(full, allCandidateDigests);
             try { rmSync(full, { force: true }); } catch (err) { ignoreCleanupError(err); }
           }
@@ -365,7 +424,7 @@ function shredEntryStaticSync({
           try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
           continue;
         }
-        if (targetSidSet.has(ent.name)) {
+        if (targetDirNames.has(ent.name)) {
           harvestDigestsFromPathSync(slugDir, allCandidateDigests);
           try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
           continue;
@@ -378,7 +437,7 @@ function shredEntryStaticSync({
         }
         for (const inner of innerEntries) {
           const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          if (!targetSidSet.has(inner.name) && !targetSidSet.has(stem)) continue;
+          if (!targetDirNames.has(inner.name) && !targetDirNames.has(stem)) continue;
           const candidate = join(slugDir, inner.name);
           harvestDigestsFromPathSync(candidate, allCandidateDigests);
           try { rmSync(candidate, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
@@ -504,6 +563,7 @@ export class EphemeralSessionManager {
     this.logger = logger ?? null;
 
     this.records = new Map(); // sessionId -> EphemeralRecord
+    this.pendingAllocations = new Map(); // token -> createdAtMs
     this.purgedSessionIds = new Set(); // bounded Set<string> for current Node lifetime
     this.deletedPersistentSessionIds = new Set(); // bounded Set<string> of permanently deleted normal sessions
     this.pendingDeferredUnarchiveIds = new Set(); // sessionIds still live in ctx.sessions at delete time
@@ -513,6 +573,7 @@ export class EphemeralSessionManager {
     this._runtimeDeps = null;
     this._guardDisposers = [];
     this._disposed = false;
+    this._periodicSweepTimer = null;
 
     this._deletedStateFile = join(this.fallbackEphemeralRootDir, 'deleted-sessions.json');
     this._loadPersistedDeletedStateSync();
@@ -522,6 +583,27 @@ export class EphemeralSessionManager {
       this._shredAllActiveSync();
     };
     process.once('exit', this._exitHandler);
+    this._startPeriodicSweepTimer();
+  }
+
+  _startPeriodicSweepTimer() {
+    if (this._periodicSweepTimer) {
+      clearInterval(this._periodicSweepTimer);
+      this._periodicSweepTimer = null;
+    }
+    if (this._disposed) return;
+    const intervalMs = this.orphanTtlMs > 0
+      ? Math.max(15_000, Math.min(60_000, this.orphanTtlMs))
+      : 60_000;
+    this._periodicSweepTimer = setInterval(() => {
+      if (this._disposed) return;
+      try {
+        this.sweepOrphanedOnBoot();
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+    }, intervalMs);
+    this._periodicSweepTimer.unref?.();
   }
 
   attachRuntimeDeps(deps) {
@@ -1086,10 +1168,21 @@ export class EphemeralSessionManager {
           continue;
         }
         const sameLiveBoot = meta.pid === process.pid && meta.bootId === this.bootId;
-        if (sameLiveBoot || isOtherPidAlive(meta.pid) || (meta.token && liveTokens.has(String(meta.token)))) {
+        const pendingCreatedAt = meta.token ? this.pendingAllocations.get(String(meta.token)) : undefined;
+        const pendingWindowMs = Math.max(120_000, (this.orphanTtlMs || DEFAULT_ORPHAN_TTL_MS) * 2);
+        const isPendingInThisBoot = sameLiveBoot &&
+          pendingCreatedAt !== undefined &&
+          Date.now() - pendingCreatedAt < pendingWindowMs;
+        const isLiveInThisBoot = sameLiveBoot && (
+          (meta.sessionId && this.records.has(String(meta.sessionId))) ||
+          isPendingInThisBoot ||
+          (meta.token && liveTokens.has(String(meta.token)))
+        );
+        if (isLiveInThisBoot || isOtherPidAlive(meta.pid) || (meta.token && liveTokens.has(String(meta.token)))) {
           if (meta.token) liveTokens.add(String(meta.token));
           continue;
         }
+        if (meta.token) this.pendingAllocations.delete(String(meta.token));
         this._shredEntrySync({
           dshHome: this.dshHome,
           sessionIds: [
@@ -1104,6 +1197,14 @@ export class EphemeralSessionManager {
         });
         this._removeRegistryMarkerSync(meta.token || name.replace(/\.json$/, ''));
         sweptCount += 1;
+      }
+    }
+
+    for (const [pendingTok, pendingTs] of this.pendingAllocations.entries()) {
+      if (Date.now() - pendingTs < Math.max(120_000, (this.orphanTtlMs || DEFAULT_ORPHAN_TTL_MS) * 2)) {
+        liveTokens.add(pendingTok);
+      } else {
+        this.pendingAllocations.delete(pendingTok);
       }
     }
 
@@ -1175,11 +1276,15 @@ export class EphemeralSessionManager {
       this.abortPendingAllocation({ workDir, token });
       throw new Error('temporary cleanup registry unavailable');
     }
+    this.pendingAllocations.set(token, createdAtMs);
     return { workDir, token, createdAtMs };
   }
 
   abortPendingAllocation(alloc) {
     if (!alloc) return;
+    if (alloc.token) {
+      this.pendingAllocations.delete(String(alloc.token));
+    }
     if (alloc.workDir && this._isContainedScratchDir(alloc.workDir)) {
       try {
         rmSync(alloc.workDir, { recursive: true, force: true });
@@ -1205,6 +1310,7 @@ export class EphemeralSessionManager {
       createdAtMs: alloc.createdAtMs || Date.now(),
       lease: randomUUID(),
       deliveries: new Map(),
+      feedbackByMessageId: new Map(),
       createdDigests: new Set(),
       borrowedDigests: new Set(),
       childSessionIds: new Set(),
@@ -1214,6 +1320,7 @@ export class EphemeralSessionManager {
       isTurnActive: false,
       orphanTimer: null,
     };
+    this.pendingAllocations.delete(record.token);
     if (!this._writeRegistryMarkerSync(record)) return null;
     this.records.set(sid, record);
     this._syncOrphanTimer(record);
@@ -1307,8 +1414,44 @@ export class EphemeralSessionManager {
     return Boolean(sid && this.deletedPersistentSessionIds.has(sid));
   }
 
+  isClosedOrDeletedSession(sessionId) {
+    const sid = sessionId ? String(sessionId) : '';
+    if (!sid) return false;
+    return this.wasPurged(sid) || this.inFlightPurges.has(sid) || this.isDeletedSession(sid);
+  }
+
   isHiddenOrDeletedSession(sessionId, cwd = '') {
     return this.isEphemeralSession(sessionId, cwd) || this.isDeletedSession(sessionId);
+  }
+
+  listEphemeralFeedback(sessionId) {
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec?.feedbackByMessageId) return [];
+    return [...rec.feedbackByMessageId.values()].map((item) => ({ ...item }));
+  }
+
+  putEphemeralFeedback(sessionId, { messageId, rating, note, category } = {}) {
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec || !messageId) return { ok: true, ephemeral: true };
+    const map = (rec.feedbackByMessageId ??= new Map());
+    const prev = map.get(messageId);
+    const entry = {
+      sessionId: rec.sessionId,
+      messageId,
+      rating,
+      version: String((Number(prev?.version ?? 0) || 0) + 1),
+      updatedAt: Date.now(),
+      ...(note ? { note } : {}),
+      ...(category ? { category } : {}),
+    };
+    map.set(messageId, entry);
+    return { ok: true, ephemeral: true, record: { ...entry } };
+  }
+
+  deleteEphemeralFeedback(sessionId, messageId) {
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec?.feedbackByMessageId || !messageId) return false;
+    return rec.feedbackByMessageId.delete(messageId);
   }
 
   filterRawSessions(rawSessions) {
@@ -1759,6 +1902,7 @@ export class EphemeralSessionManager {
       childSessionIds: nextChildIds,
       lease: rec.lease,
       deliveries: new Map(),
+      feedbackByMessageId: new Map(rec.feedbackByMessageId ?? []),
       subscribedChannels: nextChannels,
       legacyHasSubscribers: false,
       hasSubscribers: nextChannels.size > 0,
@@ -1771,8 +1915,20 @@ export class EphemeralSessionManager {
     this.records.set(newSid, nextRec);
     this._rememberPurged(oldSid);
 
-    // Harvest any attachment digests referenced by `oldSid` BEFORE calling `session/delete`
-    // (which physically deletes `oldSid`'s transcript directory before post-delete scans run!).
+    // Harvest any attachment digests referenced by `oldSid` (including in-memory live events)
+    // BEFORE calling `session/delete` or detaching/purging `oldSid`.
+    const oldTargetSet = new Set([oldSid]);
+    const liveHarvestedForFork = new Set();
+    harvestLiveSessionsInMemory(ctx, {
+      targetSids: oldTargetSet,
+      otherLiveSids: new Set([newSid]),
+      digestsOut: liveHarvestedForFork,
+    });
+    for (const hex of liveHarvestedForFork) {
+      if (!nextRec.createdAtMs || await this._wasAttachmentCreatedSince(hex, nextRec.createdAtMs)) {
+        nextRec.createdDigests.add(hex);
+      }
+    }
     const sessionsRoot = join(this.dshHome, 'sessions');
     let slugEntries = [];
     try {
@@ -1780,28 +1936,31 @@ export class EphemeralSessionManager {
     } catch {
       slugEntries = [];
     }
+    const oldTargetDirNames = expandTargetSessionDirNames(oldTargetSet);
     if (isSafeSessionIdSegment(oldSid)) {
       for (const slugEnt of slugEntries) {
-        if (slugEnt.isSymbolicLink()) continue;
+        if (slugEnt.isSymbolicLink() || slugEnt.name === '.segments') continue;
         const fullSlug = join(sessionsRoot, slugEnt.name);
         if (slugEnt.isFile()) {
           const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          if (slugEnt.name === oldSid || stem === oldSid) {
+          if (oldTargetDirNames.has(slugEnt.name) || oldTargetDirNames.has(stem)) {
             await this._harvestTranscriptDigestsFromDir(fullSlug, nextRec.createdAtMs, nextRec.createdDigests);
           }
           continue;
         }
         if (!slugEnt.isDirectory()) continue;
-        const candidateSessionDir = join(fullSlug, oldSid);
-        let exists = false;
-        try {
-          lstatSync(candidateSessionDir);
-          exists = true;
-        } catch {
-          exists = false;
-        }
-        if (exists) {
-          await this._harvestTranscriptDigestsFromDir(candidateSessionDir, nextRec.createdAtMs, nextRec.createdDigests);
+        for (const candName of oldTargetDirNames) {
+          const candidateSessionDir = join(fullSlug, candName);
+          let exists = false;
+          try {
+            lstatSync(candidateSessionDir);
+            exists = true;
+          } catch {
+            exists = false;
+          }
+          if (exists) {
+            await this._harvestTranscriptDigestsFromDir(candidateSessionDir, nextRec.createdAtMs, nextRec.createdDigests);
+          }
         }
       }
     }
@@ -1828,9 +1987,25 @@ export class EphemeralSessionManager {
     if (typeof ctx?.parallel === 'function') {
       await Promise.resolve(ctx.parallel('workspace/session-stop', { sessionId: oldSid })).catch(ignoreCleanupError);
     }
+    await teardownLiveSessionsInMemoryAsync(ctx, new Set([oldSid]));
+    const forkSqlitePurged = await purgeSqlitePersistenceAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids: new Set([oldSid]),
+      otherLiveSids: new Set([newSid, ...nextRec.childSessionIds]),
+    });
+    for (const hex of forkSqlitePurged.harvestedDigests) {
+      if (!nextRec.createdAtMs || await this._wasAttachmentCreatedSince(hex, nextRec.createdAtMs)) {
+        nextRec.createdDigests.add(hex);
+      }
+    }
+    await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids: new Set([oldSid]) });
+    purgeToolSpillsSync({ ctx, targetSids: new Set([oldSid]) });
+    scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids: new Set([oldSid]) });
     await Promise.resolve(ctx?.get?.('sessionProjectionCache')?.table?.delete?.(oldSid)).catch(ignoreCleanupError);
     if (isSafeSessionIdSegment(oldSid)) {
       await rm(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${oldSid}.json`), { force: true }).catch(ignoreCleanupError);
+      await rm(join(this.dshHome, 'storages', 'message_feedback', `${oldSid}.json`), { force: true }).catch(ignoreCleanupError);
     }
     hub?.purgeSession?.(oldSid);
     normalizer?.purgeSession?.(oldSid);
@@ -1851,18 +2026,20 @@ export class EphemeralSessionManager {
 
     if (isSafeSessionIdSegment(oldSid)) {
       for (const slugEnt of slugEntries) {
-        if (!slugEnt.isDirectory()) continue;
-        const candidateSessionDir = join(sessionsRoot, slugEnt.name, oldSid);
-        let exists = false;
-        try {
-          lstatSync(candidateSessionDir);
-          exists = true;
-        } catch {
-          exists = false;
+        if (!slugEnt.isDirectory() || slugEnt.name === '.segments') continue;
+        for (const candName of oldTargetDirNames) {
+          const candidateSessionDir = join(sessionsRoot, slugEnt.name, candName);
+          let exists = false;
+          try {
+            lstatSync(candidateSessionDir);
+            exists = true;
+          } catch {
+            exists = false;
+          }
+          if (!exists) continue;
+          await this._harvestTranscriptDigestsFromDir(candidateSessionDir, nextRec.createdAtMs, nextRec.createdDigests);
+          await rm(candidateSessionDir, { recursive: true, force: true }).catch(ignoreCleanupError);
         }
-        if (!exists) continue;
-        await this._harvestTranscriptDigestsFromDir(candidateSessionDir, nextRec.createdAtMs, nextRec.createdDigests);
-        await rm(candidateSessionDir, { recursive: true, force: true }).catch(ignoreCleanupError);
       }
     }
 
@@ -1971,6 +2148,19 @@ export class EphemeralSessionManager {
     }
 
     const digestsToPurge = new Set(rec ? rec.createdDigests : []);
+    // Harvest in-memory live `Session.snapshotEvents()` digests and child subagent IDs BEFORE teardown!
+    const liveMemoryHarvest = harvestLiveSessionsInMemory(ctx, {
+      targetSids,
+      discoveredWorkDir,
+      discoveredToken,
+      otherLiveSids,
+      otherLiveWorkDirs,
+    });
+    for (const hex of liveMemoryHarvest.harvestedDigests) {
+      if (!createdAtMs || await this._wasAttachmentCreatedSince(hex, createdAtMs)) {
+        digestsToPurge.add(hex);
+      }
+    }
     const sessionsRoot = join(this.dshHome, 'sessions');
     const preScanEphemeralTranscripts = async () => {
       let initialSlugEntries = [];
@@ -1980,18 +2170,19 @@ export class EphemeralSessionManager {
         return;
       }
       const discoveredChildSids = new Set();
+      const targetDirNames = expandTargetSessionDirNames(targetSids);
       for (const slugEnt of initialSlugEntries) {
-        if (slugEnt.isSymbolicLink()) continue;
+        if (slugEnt.isSymbolicLink() || slugEnt.name === '.segments') continue;
         const slugPath = join(sessionsRoot, slugEnt.name);
         if (slugEnt.isFile()) {
           const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          if (targetSids.has(slugEnt.name) || targetSids.has(stem)) {
+          if (targetDirNames.has(slugEnt.name) || targetDirNames.has(stem)) {
             await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
           }
           continue;
         }
         if (!slugEnt.isDirectory()) continue;
-        if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetSids.has(slugEnt.name)) {
+        if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetDirNames.has(slugEnt.name)) {
           await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
           continue;
         }
@@ -2005,7 +2196,7 @@ export class EphemeralSessionManager {
           if (inner.isSymbolicLink()) continue;
           const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
           const isChildSubagent = [...targetSids].some((tsid) => inner.name.startsWith(`${tsid}-subagent-`));
-          if (targetSids.has(inner.name) || targetSids.has(stem) || isChildSubagent) {
+          if (targetDirNames.has(inner.name) || targetDirNames.has(stem) || isChildSubagent) {
             if (isChildSubagent && isSafeSessionIdSegment(stem)) {
               discoveredChildSids.add(stem);
             }
@@ -2019,7 +2210,7 @@ export class EphemeralSessionManager {
         }
       }
       for (const cSid of discoveredChildSids) {
-        if (isSafeSessionIdSegment(cSid)) targetSids.add(cSid);
+        if (isSafeSessionIdSegment(cSid) && !otherLiveSids.has(cSid)) targetSids.add(cSid);
       }
     };
     // CRITICAL: Pre-harvest ALL attachment digests & spawned child subagent IDs from disk
@@ -2076,6 +2267,39 @@ export class EphemeralSessionManager {
       normalizer?.purgeSession?.(targetSid);
     }
 
+    // Tear down live in-memory agents & sessions (`ctx.get('agents')`, `ctx.get('sessions')`,
+    // and SQLite write handles) BEFORE purging SQLite/FTS/disk so no buffered write flushes late!
+    await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
+
+    // Purge DSH 0.3.0+ SQLite segment persistence, harvesting any SQLite-stored attachment digests
+    // and child subagent IDs first.
+    const sqlitePurge = await purgeSqlitePersistenceAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids,
+      discoveredWorkDir,
+      discoveredToken,
+      otherLiveSids,
+      otherLiveWorkDirs,
+    });
+    for (const targetSid of targetSids) {
+      this._rememberPurged(targetSid);
+      hub?.purgeSession?.(targetSid);
+      normalizer?.purgeSession?.(targetSid);
+    }
+    for (const hex of sqlitePurge.harvestedDigests) {
+      if (!createdAtMs || await this._wasAttachmentCreatedSince(hex, createdAtMs)) {
+        digestsToPurge.add(hex);
+      }
+    }
+    // If SQLite discovery found additional child subagents, ensure they are torn down too.
+    await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
+
+    // Purge SQLite FTS5 query index, tool output spill directories, and flat JSON storage caches.
+    await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids });
+    purgeToolSpillsSync({ ctx, targetSids });
+    scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids });
+
     // Scrub direct in-process `workspaceRegistry` references if present (unconditional detachSession
     // because DSH `ws.sessionIds` is a filtered getter that hides archived session IDs).
     const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
@@ -2094,18 +2318,20 @@ export class EphemeralSessionManager {
     }
 
     // Physically shred `<dshHome>/sessions/**` directories & flat transcript files for all target sessions & scratch slug.
-    let deletedSessionDirs = 0;
+    let deletedSessionDirs = Math.max(0, sqlitePurge.deletedSessions);
     let slugEntries = [];
     try {
       slugEntries = await readdir(sessionsRoot, { withFileTypes: true });
     } catch {
       slugEntries = [];
     }
+    const finalTargetDirNames = expandTargetSessionDirNames(targetSids);
     for (const slugEnt of slugEntries) {
+      if (slugEnt.name === '.segments') continue;
       const slugDir = join(sessionsRoot, slugEnt.name);
       if (slugEnt.isFile()) {
         const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-        if (targetSids.has(slugEnt.name) || targetSids.has(stem)) {
+        if (finalTargetDirNames.has(slugEnt.name) || finalTargetDirNames.has(stem)) {
           await this._harvestTranscriptDigestsFromDir(slugDir, createdAtMs, digestsToPurge);
           await rm(slugDir, { force: true }).catch(ignoreCleanupError);
           deletedSessionDirs += 1;
@@ -2113,7 +2339,7 @@ export class EphemeralSessionManager {
         continue;
       }
       if (!slugEnt.isDirectory()) continue;
-      if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetSids.has(slugEnt.name)) {
+      if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || finalTargetDirNames.has(slugEnt.name)) {
         await this._harvestTranscriptDigestsFromDir(slugDir, createdAtMs, digestsToPurge);
         await rm(slugDir, { recursive: true, force: true }).catch(ignoreCleanupError);
         deletedSessionDirs += 1;
@@ -2127,7 +2353,7 @@ export class EphemeralSessionManager {
       }
       for (const inner of innerEntries) {
         const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-        if (!targetSids.has(inner.name) && !targetSids.has(stem)) continue;
+        if (!finalTargetDirNames.has(inner.name) && !finalTargetDirNames.has(stem)) continue;
         const candidatePath = join(slugDir, inner.name);
         await this._harvestTranscriptDigestsFromDir(candidatePath, createdAtMs, digestsToPurge);
         await rm(candidatePath, { recursive: true, force: true }).catch(ignoreCleanupError);
@@ -2281,7 +2507,7 @@ export class EphemeralSessionManager {
       }
       for (const ent of entries) {
         if (remaining.size === 0) return;
-        if (ent.isSymbolicLink()) continue;
+        if (ent.isSymbolicLink() || ent.name === '.segments') continue;
         if (excludedSids.has(ent.name)) continue;
         const stem = ent.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
         if (excludedSids.has(stem)) continue;
@@ -2299,6 +2525,14 @@ export class EphemeralSessionManager {
       }
     };
     await walkSurviving(sessionsRoot, 0);
+    if (remaining.size > 0) {
+      await filterSurvivingSqliteAttachmentDigestsAsync({
+        dshHome: this.dshHome,
+        ctx: ctx ?? this._runtimeDeps?.ctx,
+        remaining,
+        excludedSids,
+      });
+    }
     return remaining;
   }
 
@@ -2353,6 +2587,10 @@ export class EphemeralSessionManager {
     if (!foundAnyTrace && existsSync(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${sid}.json`))) {
       foundAnyTrace = true;
     }
+    if (!foundAnyTrace && existsSync(join(this.dshHome, 'sessions', '.segments', `${createHash('sha256').update(sid).digest('hex')}.json`))) {
+      foundAnyTrace = true;
+    }
+    harvestLiveSessionsInMemory(ctx, { targetSids, digestsOut: candidateDigests });
 
     const slugEntriesInitial = await matchSessionEntriesInDir(sessionsRoot);
     const childSidsDiscovered = new Set();
@@ -2520,14 +2758,32 @@ export class EphemeralSessionManager {
       }
     }
 
-    // 5. Physically delete `<dshHome>/sessions/**` directories & flat transcript/meta files for `targetSids`.
+    // 5. Tear down live sessions, purge SQLite segment store / FTS5 query index / spills, and physically delete `<dshHome>/sessions/**`.
+    await teardownLiveSessionsInMemoryAsync(ctx, targetSids);
+    const persistentSqlitePurge = await purgeSqlitePersistenceAsync({
+      dshHome: this.dshHome,
+      ctx,
+      targetSids,
+    });
+    for (const hex of persistentSqlitePurge.harvestedDigests) {
+      candidateDigests.add(hex);
+    }
+    await purgeSqliteQueryIndexAsync({ dshHome: this.dshHome, ctx, targetSids });
+    purgeToolSpillsSync({ ctx, targetSids });
+    scrubFlatStorageJsonFilesSync({ dshHome: this.dshHome, targetSids });
+    if (this.pendingDeferredUnarchiveIds.size > 0) {
+      this._reconcileDeferredUnarchivesAsync();
+    }
+
     let deletedSessionDirs = 0;
-    let deletedSessionFiles = 0;
+    let deletedSessionFiles = Math.max(0, persistentSqlitePurge.deletedSessions);
+    const persistentTargetDirNames = expandTargetSessionDirNames(targetSids);
     const slugEntries = await matchSessionEntriesInDir(sessionsRoot);
     for (const slugEnt of slugEntries) {
+      if (slugEnt.name === '.segments') continue;
       const slugPath = join(sessionsRoot, slugEnt.name);
       if (slugEnt.isDirectory()) {
-        if (targetSids.has(slugEnt.name)) {
+        if (persistentTargetDirNames.has(slugEnt.name)) {
           await this._scanTranscriptTree(slugPath, { digestsOut: candidateDigests });
           await rm(slugPath, { recursive: true, force: true }).catch(ignoreCleanupError);
           deletedSessionDirs += 1;
@@ -2538,7 +2794,7 @@ export class EphemeralSessionManager {
         for (const inner of innerEntries) {
           const innerPath = join(slugPath, inner.name);
           const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-          if (!targetSids.has(inner.name) && !targetSids.has(stem)) continue;
+          if (!persistentTargetDirNames.has(inner.name) && !persistentTargetDirNames.has(stem)) continue;
           await this._scanTranscriptTree(innerPath, { digestsOut: candidateDigests });
           if (inner.isDirectory()) {
             await rm(innerPath, { recursive: true, force: true }).catch(ignoreCleanupError);
@@ -2627,6 +2883,11 @@ export class EphemeralSessionManager {
   dispose({ preserveActive = false } = {}) {
     if (this._disposed) return;
     this._disposed = true;
+    if (this._periodicSweepTimer) {
+      clearInterval(this._periodicSweepTimer);
+      this._periodicSweepTimer = null;
+    }
+    this.pendingAllocations.clear();
     this._clearGuardDisposers();
     this._runtimeDeps = null;
     this.cleanupHooks.length = 0;

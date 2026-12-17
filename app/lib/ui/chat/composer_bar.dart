@@ -7950,7 +7950,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         }
                         return ctrl.resolveApproval(decision);
                       },
-                      onApprovePrefix: !state.isDshConnected || state.isTemporaryChat ||
+                      onApprovePrefix: !state.isDshConnected ||
                               sessionApprovalTool(state.approval) == null
                           ? null
                           : (prefix) async {
@@ -10350,7 +10350,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
         (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
     void chooseProject() {
-      if (!mounted || slice.isTemporaryChat || ref.read(appProvider).chatScope != slice.scope) return;
+      if (!mounted || ref.read(appProvider).chatScope != slice.scope) return;
       widget.onCloseForRoute();
       unawaited(showChatProjectPicker(context, ref, slice.scope));
     }
@@ -10406,7 +10406,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           AndroidPlusAction('back', '返回常用', CupertinoIcons.chevron_left, () => setState(() => _tools = false)),
           AndroidPlusAction('preset', '角色预设', CupertinoIcons.compass,
               routed(() => showPresetSheet(context, ref)), detail: slice.activePreset.name),
-          if (!slice.isTemporaryChat && ctrl.chatProject == null)
+          if (ctrl.chatProject == null)
             AndroidPlusAction('miniapp', '关联小程序', CupertinoIcons.square_stack_3d_up,
                 chooseProject, detail: '首次修改需审阅'),
           if (widget.onOpenExpandedEditor case final editor?)
@@ -10580,7 +10580,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                       showPresetSheet(context, ref);
                     },
                   ),
-                  if (!slice.isTemporaryChat && ctrl.chatProject == null) ...[
+                  if (ctrl.chatProject == null) ...[
                     Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
                     KeyedSubtree(
                       key: const ValueKey('composer-plus-miniapp'),

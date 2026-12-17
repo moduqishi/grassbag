@@ -90,8 +90,8 @@ test('preflight checks actual registration, receiver count, cancellation and pri
   old.close();
   assert.equal((await build.execute({}, { signal: AbortSignal.abort() })).code, 'cancelled');
   assert.equal((await bridge.dispatchRpc('test', {})).code, 'unregistered');
-  hub.ephemeralSessions = { isHiddenOrDeletedSession: id => id === 'temp' };
-  assert.equal((await build.execute({}, { agent: { session: { id: 'temp' } } })).code, 'private_session');
+  hub.ephemeralSessions = { isClosedOrDeletedSession: id => id === 'closed-temp' };
+  assert.equal((await build.execute({}, { agent: { session: { id: 'closed-temp' } } })).code, 'closed_session');
   assert.equal(app.frames.length, 1);
   const abort = new AbortController();
   const pending = build.execute({ proposalId: 'test-proposal' }, { signal: abort.signal });

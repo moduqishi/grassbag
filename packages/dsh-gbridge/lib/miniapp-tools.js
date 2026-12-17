@@ -467,8 +467,12 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
           async execute(args, execCtx) {
             const session = execCtx?.agent?.session ?? execCtx?.session;
             const sessionId = session?.id ?? session?.header?.id ?? '';
-            if (hub?.ephemeralSessions?.isHiddenOrDeletedSession?.(sessionId, session?.header?.cwd)) {
-              return { ok: false, retryable: false, code: 'private_session', error: '临时或已关闭的会话不会读取或调用小程序。' };
+            const ephem = hub?.ephemeralSessions;
+            if (
+              ephem?.isClosedOrDeletedSession?.(sessionId) ||
+              (!ephem?.isClosedOrDeletedSession && ephem?.isDeletedSession?.(sessionId))
+            ) {
+              return { ok: false, retryable: false, code: 'closed_session', error: '已关闭或已删除的会话不会读取或调用小程序。' };
             }
             return dispatchRpc(opName, args ?? {}, {
               sessionId,

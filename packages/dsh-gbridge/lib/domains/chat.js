@@ -1027,7 +1027,9 @@ export function registerChatAndInteractionsDomain(router, {
       throw new GbridgeError(409, 'gbridge/ephemeral_model_selection_unsupported', '请刷新连接后再试');
     }
     const selection = { provider: body.provider, model: body.model,
-      ...(body.reasoningEffort != null ? { reasoningEffort: body.reasoningEffort } : {}) };
+      ...(body.reasoningEffort != null && body.reasoningEffort !== ''
+        ? { reasoningEffort: body.reasoningEffort }
+        : {}) };
     if (Object.values(selection).some(v => typeof v !== 'string' || !v.trim() || v !== v.trim())) {
       throw new GbridgeError(400, 'gbridge/invalid_model', '模型或思考深度不正确');
     }
@@ -1069,7 +1071,7 @@ export function registerChatAndInteractionsDomain(router, {
     agent.model.select(selection);
     const selected = agent.model.current();
     if (selected?.provider !== selection.provider || selected.model !== selection.model ||
-        selected.reasoningEffort !== selection.reasoningEffort) {
+        (selected.reasoningEffort || undefined) !== (selection.reasoningEffort || undefined)) {
       throw new GbridgeError(409, 'gbridge/model_unconfirmed', '未读回当前临时会话的模型');
     }
     sendJson(res, 200, { v: 1, sessionId: sid, ephemeral: true, result: { selected: selection } });
@@ -1775,7 +1777,8 @@ export function registerChatAndInteractionsDomain(router, {
 
   router.get('/sessions/:id/feedback', async (_req, res, { params, peer }) => {
     if (ephemeralSessions?.isEphemeralSession(params.id)) {
-      sendJson(res, 200, { v: 1, items: [], ephemeral: true });
+      const items = ephemeralSessions.listEphemeralFeedback?.(params.id) ?? [];
+      sendJson(res, 200, { v: 1, items, ephemeral: true });
       return;
     }
     if (!gateway.has('messageFeedback/list')) {
@@ -1788,10 +1791,6 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.put('/sessions/:id/feedback', async (req, res, { params, peer }) => {
-    if (ephemeralSessions?.isEphemeralSession(params.id)) {
-      sendJson(res, 200, { v: 1, ephemeral: true, result: { ok: true, ephemeral: true } });
-      return;
-    }
     const body = await readJsonBody(req);
     const messageId = String(body.messageId ?? body.turnId ?? '').trim();
     if (!messageId) {
@@ -1809,6 +1808,16 @@ export function registerChatAndInteractionsDomain(router, {
     const note = typeof body.note === 'string'
       ? body.note
       : (typeof body.comment === 'string' ? body.comment : undefined);
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      const result = ephemeralSessions.putEphemeralFeedback?.(params.id, {
+        messageId,
+        rating,
+        ...(note ? { note } : {}),
+        ...(typeof body.category === 'string' && body.category ? { category: body.category } : {}),
+      }) ?? { ok: true, ephemeral: true };
+      sendJson(res, 200, { v: 1, ephemeral: true, result });
+      return;
+    }
     let ifVersion = body.ifVersion !== undefined ? body.ifVersion : null;
     if (body.ifVersion === undefined && gateway.has('messageFeedback/list')) {
       const list = await gateway.call('messageFeedback/list', { sessionId: params.id }, { peer }).catch(() => null);
@@ -1836,7 +1845,12 @@ export function registerChatAndInteractionsDomain(router, {
 
   router.delete('/sessions/:id/feedback', async (req, res, { params, peer }) => {
     if (ephemeralSessions?.isEphemeralSession(params.id)) {
-      sendJson(res, 200, { v: 1, absent: true, ephemeral: true });
+      const body = await readJsonBody(req).catch(() => ({}));
+      const messageId = String(body.messageId ?? body.turnId ?? '').trim();
+      const deleted = messageId
+        ? Boolean(ephemeralSessions.deleteEphemeralFeedback?.(params.id, messageId))
+        : false;
+      sendJson(res, 200, { v: 1, absent: !deleted, ephemeral: true });
       return;
     }
     const body = await readJsonBody(req);

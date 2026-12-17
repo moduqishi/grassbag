@@ -382,9 +382,9 @@ void main() {
     expect(f.lastProjection(), contains('TEST_RESULT_FORMAT'));
     expect(reviews, 1);
     ctrl.startTemporaryChat(announce: false);
-    expect((await ctrl.checkMiniAppTools()).canBuild, false);
-    expect((await tool('call_skill', action))['ok'], false);
-    expect(calls, 2);
+    expect((await ctrl.checkMiniAppTools()).canBuild, true);
+    expect((await tool('call_skill', action))['ok'], true);
+    expect(calls, 3);
     expect(f.actions(), greaterThanOrEqualTo(12));
     expect(f.finished(), isTrue);
     ctrl.exitTemporaryChat(silent: true);

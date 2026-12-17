@@ -24,6 +24,7 @@ import 'package:grassbag/ui/drawer/sessions_drawer.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:grassbag/ui/features/mini_app_studio_ide.dart';
 import 'package:grassbag/ui/common/pending_inbox_sheet.dart';
+import 'package:grassbag/ui/terminal/terminal_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/loopback_http.dart';
@@ -137,6 +138,9 @@ class _MockEphemeralHost {
   String currentBootId = 'boot-ephem-test';
   WebSocket? activeWs;
   final miniAppReplies = <Map<String, dynamic>>[];
+  final Map<String, List<Map<String, dynamic>>> goalsBySession = {};
+  final List<Map<String, dynamic>> terminalCreateRequests = [];
+  final List<String> closedTerminalIds = [];
   int _ephemCounter = 0;
 
   Future<void> start() async {
@@ -750,6 +754,74 @@ class _MockEphemeralHost {
         });
         return;
       }
+      if (path.endsWith('/goals') && req.method == 'GET') {
+        final sid = path.split('/')[4];
+        await resJson({
+          'v': 1,
+          'goals': goalsBySession[sid] ?? const <Map<String, dynamic>>[],
+        });
+        return;
+      }
+      if (path.endsWith('/goals') && (req.method == 'POST' || req.method == 'PATCH')) {
+        final sid = path.split('/')[4];
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        final act = body['action']?.toString() ?? 'create';
+        final list = goalsBySession.putIfAbsent(sid, () => <Map<String, dynamic>>[]);
+        if (act == 'create') {
+          final created = <String, dynamic>{
+            'id': 'goal-srv-${list.length + 1}',
+            'objective': body['objective']?.toString() ?? '',
+            'criteria': body['criteria']?.toString() ?? '',
+            'status': 'active',
+            'revision': 1,
+          };
+          list
+            ..clear()
+            ..add(created);
+          await resJson({
+            'v': 1,
+            'result': {
+              'goal': created,
+              'ref': {'id': created['id'], 'revision': 1},
+            },
+          });
+          return;
+        }
+        if (act == 'clear') {
+          list.clear();
+          await resJson({'v': 1, 'result': {'cleared': true}});
+          return;
+        }
+        await resJson({'v': 1, 'result': {'ok': true}});
+        return;
+      }
+      if (path == '/gbridge/v1/terminals/shells' && req.method == 'GET') {
+        await resJson({
+          'v': 1,
+          'shells': ['/bin/zsh'],
+        });
+        return;
+      }
+      if (path == '/gbridge/v1/terminals' && req.method == 'POST') {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        terminalCreateRequests.add(body);
+        final tid = 'pty-${terminalCreateRequests.length}';
+        await resJson({
+          'v': 1,
+          'terminal': {
+            'id': tid,
+            'sessionId': body['sessionId'],
+            'cwd': body['cwd'],
+          },
+        });
+        return;
+      }
+      if (path.startsWith('/gbridge/v1/terminals/') && req.method == 'DELETE') {
+        final tid = path.split('/').last;
+        closedTerminalIds.add(tid);
+        await resJson({'v': 1, 'closed': true});
+        return;
+      }
       if (path.endsWith('/turns')) {
         final sid = path.split('/')[4];
         if (sid.startsWith('ephem-live-')) temporaryPageRequests++;
@@ -906,7 +978,7 @@ void main() {
       await tester.enterText(find.byType(EditableText).first, '/temp');
       await frames(7);
       final hint = find.textContaining(
-        '不进 App 历史，退出时尝试清理。DSH 主机或模型服务可能留存。',
+        '全功能开放，退出即清理记录、附件与临时沙箱',
       ).hitTestable();
       expect(hint, findsOneWidget);
       expect(tester.renderObject<RenderParagraph>(hint).didExceedMaxLines, isFalse);
@@ -1660,7 +1732,7 @@ void main() {
       final origin = ctrl.state.chatScope;
       expect(origin.session, isNotNull);
       expect(ctrl.state.isTemporaryChat, startedPrivate);
-      if (!startedPrivate) expect(ctrl.canEditChatProject?.call(), isTrue);
+      expect(ctrl.canEditChatProject?.call(), isTrue);
       try {
         await tester.runAsync(() async {
           host.activeWs!.add(jsonEncode({
@@ -1677,7 +1749,7 @@ void main() {
           await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
           await tester.idle();
         }
-        expect(pending.isCompleted, !startedPrivate, reason: 'The decoder must reach the queued request.');
+        expect(pending.isCompleted, isTrue, reason: 'The decoder must reach the queued request.');
         expect(ide, findsNothing);
         if (scenario == 'next-chat') ctrl.startNewChat();
         if (scenario == 'enter-private') ctrl.startTemporaryChat(announce: false);
@@ -1694,7 +1766,7 @@ void main() {
         expect(host.miniAppReplies, hasLength(1));
         final reply = host.miniAppReplies.single;
         expect(reply['callId'], callId);
-        final shouldOpen = scenario == 'current';
+        final shouldOpen = scenario == 'current' || scenario == 'already-private';
         expect(ide, shouldOpen ? findsOneWidget : findsNothing);
         expect(reply['ok'], shouldOpen, reason: 'A rejected presentation must not send a positive tool receipt.');
         expect(reply['result']['requested'], shouldOpen ? true : isNot(true));
@@ -1957,30 +2029,25 @@ void main() {
       }
       await request('first');
       expect(find.bySemanticsLabel('仅本次允许'), findsOneWidget);
-      if (!temporary) {
-        expect(find.bySemanticsLabel('本会话允许，查看范围并确认'), findsOneWidget);
-      }
+      expect(find.bySemanticsLabel('本会话允许，查看范围并确认'), findsOneWidget);
       tester.view.viewInsets = const FakeViewPadding(bottom: 305);
       await tick();
       full('仅本次允许');
-      if (!temporary) full('本会话允许');
+      full('本会话允许');
       tester.view.resetViewInsets();
       await tick();
       full('仅本次允许');
       full('拒绝');
+      full('本会话允许');
+      await tap(find.text('本会话允许').last);
+      expect(host.decisions, isEmpty);
+      expect(find.textContaining('MacStudio', findRichText: true), findsWidgets);
       if (temporary) {
-        expect(find.text('本会话允许'), findsNothing);
-        expect(await ctrl.resolveApproval('always'), isFalse);
-        expect(host.decisions, isEmpty);
-      } else {
-        full('本会话允许');
-        await tap(find.text('本会话允许').last);
-        expect(host.decisions, isEmpty);
-        expect(find.textContaining('MacStudio', findRichText: true), findsWidgets);
-        expect(find.textContaining('工具「write_file」'), findsOneWidget);
-        await tap(find.text('取消').last);
-        expect(host.decisions, isEmpty);
+        expect(find.textContaining('当前临时聊天', findRichText: true), findsWidgets);
       }
+      expect(find.textContaining('工具「write_file」'), findsOneWidget);
+      await tap(find.text('取消').last);
+      expect(host.decisions, isEmpty);
       await tap(find.text('仅本次允许').last);
       expect(host.decisions, [('first','allow')]);
       host.activeWs!.add(jsonEncode({
@@ -2013,42 +2080,38 @@ void main() {
       expect(find.text('待审批操作'), findsOneWidget);
       full('仅本次允许');
       full('拒绝');
-      if (temporary) {
-        expect(find.text('本会话允许'), findsNothing);
-      } else {
-        full('本会话允许');
-        await tap(find.text('本会话允许').last);
-        expect(host.decisions, hasLength(1));
-        // Same ID, different request. The previous dialog is not a grant.
-        await request('second',path:'src/focus/other.ts');
-        await tap(find.text('本会话允许').last);
-        expect(host.decisions, hasLength(1));
-        expect(find.textContaining('src/focus/other.ts'), findsWidgets);
-        tester.platformDispatcher.textScaleFactorTestValue = 2;
-        await tick();
-        full('本会话允许');
-        full('仅本次允许');
-        full('拒绝');
-        await tap(find.text('本会话允许').last);
-        full('本会话允许');
-        await tap(find.text('取消').last);
-        expect(host.decisions, hasLength(1));
-        tester.platformDispatcher.clearTextScaleFactorTestValue();
-        await tick();
-      }
+      full('本会话允许');
+      await tap(find.text('本会话允许').last);
+      expect(host.decisions, hasLength(1));
+      // Same ID, different request. The previous dialog is not a grant.
+      await request('second',path:'src/focus/other.ts');
+      await tap(find.text('本会话允许').last);
+      expect(host.decisions, hasLength(1));
+      expect(find.textContaining('src/focus/other.ts'), findsWidgets);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      await tick();
+      full('本会话允许');
+      full('仅本次允许');
+      full('拒绝');
+      await tap(find.text('本会话允许').last);
+      full('本会话允许');
+      await tap(find.text('取消').last);
+      expect(host.decisions, hasLength(1));
+      tester.platformDispatcher.clearTextScaleFactorTestValue();
+      await tick();
       await tap(find.text('拒绝').last);
       expect(host.decisions, [('first','allow'), ('second','deny')]);
       await tester.binding.handlePopRoute();
       await tick();
+      await request('third');
+      await tap(find.text('本会话允许').last);
+      expect(host.decisions, hasLength(2));
+      await tap(find.text('本会话允许').last);
+      expect(host.decisions, [('first','allow'),('second','deny'),('third','always')]);
+      await request('fourth',tool:'phone_example');
+      expect(find.text('本会话允许'), findsNothing);
+      expect(await ctrl.resolveApproval('always'), isFalse);
       if (!temporary) {
-        await request('third');
-        await tap(find.text('本会话允许').last);
-        expect(host.decisions, hasLength(2));
-        await tap(find.text('本会话允许').last);
-        expect(host.decisions, [('first','allow'),('second','deny'),('third','always')]);
-        await request('fourth',tool:'phone_example');
-        expect(find.text('本会话允许'), findsNothing);
-        expect(await ctrl.resolveApproval('always'), isFalse);
         ctrl.state = ctrl.state.copyWith(connectionPhase: ConnectionPhase.reconnecting);
         expect(await ctrl.resolveApproval('allow'), isFalse);
         expect(ctrl.state.pendingApprovalInteractionId, 'fourth');
@@ -4480,9 +4543,9 @@ export default function App() {
       testWidgets('miniapp handoff: real chat destination $scenario (tsx: $tsx)', (tester) async {
         final queued = scenario.startsWith('queue');
         final localFailure = const {
-          'reconnecting', 'permission', 'private', 'slash', 'stale-permission', 'cancel-new',
+          'reconnecting', 'permission', 'slash', 'stale-permission', 'cancel-new',
         }.contains(scenario);
-        final success = const {'accepted', 'queue', 'new', 'unix-path', 'grant-once'}.contains(scenario);
+        final success = const {'accepted', 'queue', 'new', 'private', 'unix-path', 'grant-once'}.contains(scenario);
         final host = _MockEphemeralHost()
           ..ordinaryHistory = '历史会话'
           ..acceptMessage = scenario != 'declined' && scenario != 'queue-refused'
@@ -4615,7 +4678,8 @@ export default function App() {
         if (scenario == 'private') {
           expect(temporary, isTrue);
           expect(inOutbox, isEmpty);
-          expect(host.createPayloads, isEmpty);
+          expect(host.createPayloads, hasLength(1));
+          expect(host.createPayloads.single['ephemeral'], isTrue);
           final prefs = await SharedPreferences.getInstance();
           expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(text)));
         } else if (!scenario.startsWith('stale') && !scenario.endsWith('new')) {
@@ -6605,5 +6669,182 @@ export default function App() {
     );
     await waitUntil(() => container.read(appProvider).activeSessionId == null);
     expect(container.read(appProvider).isTemporaryChat, isTrue);
+  });
+
+  test('Temporary Chat supports goals, prefix approvals, verified attachments, and zero-trace cleanup', () async {
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+    final mockHost = _MockEphemeralHost()
+      ..advertiseAttachmentCleanup = true
+      ..retainOnReload = true;
+    await mockHost.start();
+    final container = ProviderContainer();
+    addTearDown(() async {
+      container.dispose();
+      await mockHost.stop();
+    });
+
+    Future<void> waitUntil(bool Function() pred) async {
+      for (var i = 0; i < 80; i++) {
+        if (pred()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      fail('Timed out waiting for predicate');
+    }
+
+    final ctrl = container.read(appProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    final addedHost = ctrl.addRemoteHost(
+      'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+      name: 'TempFullParityHost',
+      autoProbe: false,
+      silent: true,
+    )!;
+    await ctrl.switchHost(addedHost.id, awaitConnect: true);
+    await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+
+    // 1. Draft goal + verified attachment before first turn in Temporary Chat
+    ctrl.startTemporaryChat(announce: false);
+    expect(await ctrl.addGoal('完成临时重构验证', '全部测试通过且无残留'), isNull);
+    expect(container.read(appProvider).goals.single.isDraft, isTrue);
+
+    ctrl.addPendingAttachment(
+      ComposerAttachment(
+        id: 'att-verified-file',
+        name: 'secret_notes.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 5,
+        bytes: Uint8List.fromList(utf8.encode('hello')),
+      ),
+    );
+    ctrl.addPendingAttachment(
+      ComposerAttachment(
+        id: 'att-verified-img',
+        name: 'secret_diagram.png',
+        mimeType: 'image/png',
+        sizeBytes: 4,
+        bytes: Uint8List.fromList([137, 80, 78, 71]),
+      ),
+    );
+    expect(await ctrl.sendPrompt('带附件与长期目标的临时提问'), isTrue);
+    expect(container.read(appProvider).activeSessionId, 'ephem-live-1');
+    expect(mockHost.uploadedFiles, hasLength(1));
+    expect(mockHost.uploadedFiles.single['filename'], 'secret_notes.txt');
+    expect(mockHost.messageAttachments, hasLength(2));
+    await waitUntil(() => container.read(appProvider).goals.any((g) => !g.isDraft));
+    expect(container.read(appProvider).goals.single.title, '完成临时重构验证');
+
+    // 2. Session-scoped command prefix approval works in Temporary Chat
+    mockHost.activeWs!.add(
+      jsonEncode({
+        'op': 'event',
+        'seq': 10,
+        'channel': 'host',
+        'type': 'interaction.requested',
+        'data': {
+          'sessionId': 'ephem-live-1',
+          'id': 'ia-prefix-1',
+          'kind': 'approval',
+          'payload': {
+            'tool': 'bash',
+            'command': 'pytest tests/unit',
+          },
+        },
+      }),
+    );
+    await waitUntil(() => container.read(appProvider).pendingApprovalInteractionId == 'ia-prefix-1');
+    expect(await ctrl.approveWithCommandPrefix('pytest tests/unit'), isTrue);
+    expect(container.read(appProvider).sessionAllowedCommandPrefixes, contains('pytest tests/unit'));
+
+    // 3. Exit Temporary Chat -> goals, prefix allowlist, turns, and remote ephemeral session are wiped
+    ctrl.exitTemporaryChat(silent: true);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    final after = container.read(appProvider);
+    expect(after.isTemporaryChat, isFalse);
+    expect(after.goals, isEmpty);
+    expect(after.sessionAllowedCommandPrefixes, isEmpty);
+    expect(mockHost.deletedEphemeralIds, contains('ephem-live-1'));
+
+    final prefs = await SharedPreferences.getInstance();
+    final joinedPrefs = prefs.getKeys().map(prefs.get).join('\n');
+    expect(joinedPrefs, isNot(contains('完成临时重构验证')));
+    expect(joinedPrefs, isNot(contains('secret_diagram.png')));
+    expect(joinedPrefs, isNot(contains('ephem-live-1')));
+  });
+
+  testWidgets('TerminalPage isolates Temporary Chat sandbox and deletes standalone ephemeral session on exit',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+    final mockHost = _MockEphemeralHost()..retainOnReload = true;
+    late ProviderContainer container;
+    late GrassBagController ctrl;
+    await tester.runAsync(() async {
+      await mockHost.start();
+      container = ProviderContainer();
+      ctrl = container.read(appProvider.notifier);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      final addedHost = ctrl.addRemoteHost(
+        'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+        name: 'TermSandboxHost',
+        autoProbe: false,
+        silent: true,
+      )!;
+      await ctrl.switchHost(addedHost.id, awaitConnect: true);
+      for (var i = 0; i < 60; i++) {
+        if (container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      // Enter Temporary Chat WITHOUT sending a message yet (`activeSessionId == null`)
+      ctrl.startTemporaryChat(announce: false);
+    });
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark).toMaterialTheme(),
+            home: const TerminalPage(),
+          ),
+        ),
+      );
+      for (var i = 0; i < 80; i++) {
+        if (mockHost.terminalCreateRequests.isNotEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+    });
+    await tester.pump();
+
+    // Must NOT attach to ordinary `sess-saved-1` or `/Users/test/grassbag`; must allocate isolated `ephem-live-1`!
+    expect(mockHost.createPayloads.single['ephemeral'], isTrue);
+    expect(mockHost.createPayloads.single['cwd'], isNull);
+    expect(mockHost.terminalCreateRequests.single['sessionId'], 'ephem-live-1');
+    expect(mockHost.terminalCreateRequests.single['cwd'], '/tmp/grassbag-ephemeral/ephem-box-1');
+
+    // Exiting Temporary Chat immediately closes the PTY and deletes standalone `ephem-live-1`!
+    await tester.runAsync(() async {
+      ctrl.exitTemporaryChat(silent: true);
+      for (var i = 0; i < 60; i++) {
+        if (mockHost.deletedEphemeralIds.contains('ephem-live-1') &&
+            mockHost.terminalCreateRequests.length >= 2) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+    });
+    await tester.pump();
+
+    expect(mockHost.closedTerminalIds, contains('pty-1'));
+    expect(mockHost.deletedEphemeralIds, contains('ephem-live-1'));
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      container.dispose();
+      await mockHost.stop();
+    });
   });
 }

@@ -2402,3 +2402,338 @@ test('temporary model: pinned DSH requires catalog proof and leaves the ordinary
   assert.equal(normal.session.snapshotEvents().length, 0);
   assert.equal(calls.includes('session/selectModel'), false);
 });
+
+test('stock DSH without session/delete advertises ephemeralAttachmentCleanup and shreds SQLite segment store, FTS5 query index, tool spills, live memory, and attachments', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const sandbox = mkdtempSync(join(tmpdir(), 'gb-sqlite-ephem-'));
+  const dshHome = join(sandbox, 'dsh-home');
+  const ephemeralRootDir = join(sandbox, 'ephem-root');
+  const spillRoot = join(sandbox, 'dsh-spill-test');
+  const segmentsDir = join(dshHome, 'sessions', '.segments');
+  const storagesDir = join(dshHome, 'storages');
+  mkdirSync(segmentsDir, { recursive: true });
+  mkdirSync(storagesDir, { recursive: true });
+  mkdirSync(spillRoot, { recursive: true });
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const sqlitePath = join(segmentsDir, 'sessions.sqlite');
+  const db = new DatabaseSync(sqlitePath);
+  db.exec(`
+    PRAGMA application_id = 1146310723;
+    PRAGMA user_version = 3;
+    CREATE TABLE segments (
+      segment_id INTEGER PRIMARY KEY,
+      segment_uuid TEXT NOT NULL UNIQUE,
+      parent_id INTEGER REFERENCES segments(segment_id),
+      base_seq INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE segment_paths (
+      segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+      member_id INTEGER NOT NULL REFERENCES segments(segment_id),
+      end_seq INTEGER NOT NULL,
+      PRIMARY KEY(segment_id, member_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TRIGGER segments_index_paths AFTER INSERT ON segments BEGIN
+      INSERT INTO segment_paths VALUES (NEW.segment_id, NEW.segment_id, 9007199254740991);
+      INSERT INTO segment_paths SELECT NEW.segment_id, NEW.parent_id, NEW.base_seq WHERE NEW.parent_id IS NOT NULL;
+      INSERT INTO segment_paths SELECT NEW.segment_id, member_id, end_seq
+        FROM segment_paths WHERE segment_id = NEW.parent_id AND member_id != NEW.parent_id;
+    END;
+    CREATE TRIGGER paths_no_delete BEFORE DELETE ON segment_paths
+      BEGIN SELECT RAISE(ABORT, 'segment ancestry is immutable'); END;
+    CREATE TABLE sessions (
+      session_key INTEGER PRIMARY KEY,
+      session_id TEXT NOT NULL UNIQUE,
+      header TEXT NOT NULL,
+      head_segment_id INTEGER NOT NULL UNIQUE REFERENCES segments(segment_id),
+      inherited_count INTEGER NOT NULL,
+      parent_session TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(header) THEN header ->> '$.parentSession' END) VIRTUAL,
+      cwd TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(header) THEN header ->> '$.cwd' END) VIRTUAL
+    ) STRICT;
+    CREATE TABLE cold_segments (
+      segment_id INTEGER PRIMARY KEY REFERENCES segments(segment_id),
+      archive TEXT NOT NULL UNIQUE,
+      sha256 TEXT NOT NULL,
+      bytes INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE events (
+      event_no INTEGER PRIMARY KEY,
+      segment_id INTEGER NOT NULL REFERENCES segments(segment_id),
+      seq INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      time INTEGER NOT NULL,
+      codec INTEGER NOT NULL,
+      data ANY NOT NULL,
+      UNIQUE(segment_id, seq)
+    ) STRICT;
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+    CREATE TABLE llm_calls (
+      segment_id INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      PRIMARY KEY(segment_id, seq)
+    ) STRICT, WITHOUT ROWID;
+  `);
+
+  const queryPath = join(dshHome, 'session-query.sqlite');
+  const queryDb = new DatabaseSync(queryPath);
+  queryDb.exec(`
+    PRAGMA application_id = 1146308689;
+    PRAGMA user_version = 8;
+    CREATE TABLE search_state (singleton INTEGER PRIMARY KEY, global_generation INTEGER NOT NULL) STRICT;
+    INSERT INTO search_state VALUES (1, 1);
+    CREATE TABLE persisted_sessions (id TEXT PRIMARY KEY, revision TEXT NOT NULL, generation INTEGER NOT NULL) STRICT;
+    CREATE VIRTUAL TABLE persisted_docs USING fts5(text, session_id UNINDEXED);
+    CREATE TEMP TABLE live_sessions (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, persisted INTEGER NOT NULL, generation INTEGER NOT NULL) STRICT;
+    CREATE VIRTUAL TABLE temp.live_docs USING fts5(text, session_id UNINDEXED);
+  `);
+  t.after(() => {
+    try { db.close(); } catch {}
+    try { queryDb.close(); } catch {}
+  });
+
+  const keepAtt = writeFakeAttachment(dshHome, Buffer.from('ordinary-keep-attachment'), 'keep.txt');
+  const ephemOnlyAtt = writeFakeAttachment(dshHome, Buffer.from('secret-sqlite-ephem-attachment'), 'secret.txt');
+  const liveOnlyAtt = writeFakeAttachment(dshHome, Buffer.from('secret-live-ram-attachment'), 'ram.png');
+
+  db.prepare('INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (?, ?, ?, ?)').run(1, 'seg-normal', null, 0);
+  db.prepare('INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, ?, ?)').run(
+    'normal-sid',
+    JSON.stringify({ id: 'normal-sid', cwd: '/work/project' }),
+    1,
+    0,
+  );
+  db.prepare('INSERT INTO events (segment_id, seq, type, time, codec, data) VALUES (?, ?, ?, ?, ?, ?)').run(
+    1,
+    0,
+    'user/message',
+    Date.now(),
+    0,
+    JSON.stringify({ attachmentId: `sha256:${keepAtt.hex}`, text: 'keep me' }),
+  );
+  const normalRoute = join(segmentsDir, `${createHash('sha256').update('normal-sid').digest('hex')}.json`);
+  writeFileSync(normalRoute, JSON.stringify({ id: 'normal-sid', database: sqlitePath }));
+
+  queryDb.prepare('INSERT INTO persisted_sessions VALUES (?, ?, ?)').run('normal-sid', 'rev1', 1);
+  queryDb.prepare('INSERT INTO persisted_docs (text, session_id) VALUES (?, ?)').run('ordinary searchable text', 'normal-sid');
+
+  let disposedAgentScope = false;
+  const liveSessionsStore = new Map();
+  const liveAgentsStore = new Map();
+  const publishedRoutes = new Set(['normal-sid']);
+
+  const services = {
+    spill: { root: spillRoot },
+    sessions: {
+      store: liveSessionsStore,
+      get: (id) => liveSessionsStore.get(id)?.session,
+      list: () => [...liveSessionsStore.values()].map((e) => e.session),
+    },
+    agents: {
+      store: liveAgentsStore,
+      get: (id) => liveAgentsStore.get(id),
+    },
+    sessionPersistence: {
+      publishedRoutes,
+      sqlite: {
+        path: sqlitePath,
+        ready: Promise.resolve(db),
+        database: async () => db,
+        writers: new Map(),
+        pendingCreates: new Set(),
+        chains: new Map(),
+      },
+    },
+    sessionQuery: {
+      config: { path: queryPath },
+      _db: queryDb,
+      _globalGeneration: 1,
+      _serialized: async (_sig, fn) => fn(),
+    },
+  };
+
+  const gatewayEndpoints = new Set([
+    'session/create',
+    'session/prompt',
+    'workspace/archiveSession',
+    'workspace/unarchiveSession',
+    'workspace/unpinSession',
+    'fileUploads/upload',
+  ]);
+  let createdWorkDir = '';
+  const core = createGbridgeCore(
+    {
+      get: (name) =>
+        services[name] ??
+        (name === 'connection' ? { admit: () => ({ peer: { id: 'owner', principal: { kind: 'owner' } } }) } : undefined),
+    },
+    {
+      dshHome,
+      ephemeralRootDir,
+      gateway: {
+        ready: true,
+        peerReady: true,
+        has: (ep) => gatewayEndpoints.has(ep),
+        listEndpoints: () => [...gatewayEndpoints],
+        resolvePeer: () => ({ id: 'owner', principal: { kind: 'owner' } }),
+        openRemoteEvents: () => null,
+        call: async (ep, args) => {
+          if (ep === 'session/create') {
+            createdWorkDir = args.cwd;
+            const sid = 'ephem-sqlite-1';
+            const childSid = 'ephem-sqlite-1-sub';
+            db.prepare('INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (?, ?, ?, ?)').run(2, 'seg-ephem', null, 0);
+            db.prepare('INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, ?, ?)').run(
+              sid,
+              JSON.stringify({ id: sid, cwd: args.cwd }),
+              2,
+              0,
+            );
+            const compressedPayload = zstdCompressSync(
+              Buffer.from(JSON.stringify({ attachmentId: `sha256:${ephemOnlyAtt.hex}`, secret: 'top-secret-chat' }), 'utf8'),
+            );
+            db.prepare('INSERT INTO events (segment_id, seq, type, time, codec, data) VALUES (?, ?, ?, ?, ?, ?)').run(
+              2,
+              0,
+              'user/message',
+              Date.now(),
+              1,
+              compressedPayload,
+            );
+            db.prepare('INSERT INTO llm_calls (segment_id, seq, provider) VALUES (?, ?, ?)').run(2, 0, 'deepseek');
+
+            db.prepare('INSERT INTO segments (segment_id, segment_uuid, parent_id, base_seq) VALUES (?, ?, ?, ?)').run(3, 'seg-ephem-sub', 2, 1);
+            db.prepare('INSERT INTO sessions (session_id, header, head_segment_id, inherited_count) VALUES (?, ?, ?, ?)').run(
+              childSid,
+              JSON.stringify({ id: childSid, parentSession: sid, cwd: args.cwd }),
+              3,
+              1,
+            );
+
+            for (const id of [sid, childSid]) {
+              const hash = createHash('sha256').update(id).digest('hex');
+              publishedRoutes.add(id);
+              writeFileSync(join(segmentsDir, `${hash}.json`), JSON.stringify({ id, database: sqlitePath }));
+              const lockDir = join(`${sqlitePath}.session-locks`, hash);
+              mkdirSync(lockDir, { recursive: true });
+              writeFileSync(join(lockDir, 'session.lock'), '');
+              const spillSessionDir = join(spillRoot, `session-${hash.slice(0, 12)}`);
+              mkdirSync(spillSessionDir, { recursive: true });
+              writeFileSync(join(spillSessionDir, 'tool-1.txt'), 'spilled secret tool output');
+            }
+
+            queryDb.prepare('INSERT INTO persisted_sessions VALUES (?, ?, ?)').run(sid, 'rev-e', 2);
+            queryDb.prepare('INSERT INTO persisted_docs (text, session_id) VALUES (?, ?)').run('top-secret-chat', sid);
+            queryDb.prepare('INSERT INTO temp.live_sessions VALUES (?, ?, ?, ?)').run(sid, 'fp-e', 1, 3);
+            queryDb.prepare('INSERT INTO temp.live_docs (text, session_id) VALUES (?, ?)').run('top-secret-live', sid);
+
+            writeFileSync(
+              join(storagesDir, 'session_projcache.json'),
+              JSON.stringify({ 'normal-sid': { title: 'Keep' }, [sid]: { title: 'Secret' } }),
+            );
+            writeFileSync(
+              join(storagesDir, 'message_feedback.json'),
+              JSON.stringify({ 'normal-sid:m1': { rating: 'positive' }, [`${sid}:m1`]: { rating: 'negative' } }),
+            );
+
+            const liveSession = {
+              id: sid,
+              header: { id: sid, cwd: args.cwd },
+              snapshotEvents: () => [{ seq: 1, type: 'tool/result', data: { attachmentId: `sha256:${liveOnlyAtt.hex}` } }],
+            };
+            liveSessionsStore.set(sid, {
+              id: sid,
+              session: liveSession,
+              detach: () => liveSessionsStore.delete(sid),
+            });
+            liveAgentsStore.set(sid, {
+              id: sid,
+              session: liveSession,
+              scope: {
+                dispose: async () => {
+                  disposedAgentScope = true;
+                  liveAgentsStore.delete(sid);
+                  liveSessionsStore.delete(sid);
+                },
+              },
+            });
+            return { sessionId: sid, cwd: args.cwd };
+          }
+          return {};
+        },
+      },
+    },
+  );
+  t.after(() => core.dispose());
+
+  const invoke = async (method, path, body = {}) => {
+    const req = createHttpReq(method, `/gbridge/v1/${path}`, { body });
+    const res = createHttpRes();
+    await core.handleHttp(req, res);
+    return res;
+  };
+
+  // 1. Verify ephemeralAttachmentCleanup is true WITHOUT session/delete RPC!
+  const caps = await invoke('GET', 'capabilities');
+  assert.equal(caps.statusCode, 200);
+  assert.ok(caps.json.domains.chat.features.includes('ephemeralAttachmentCleanup'));
+
+  // 2. Create ephemeral session and write scratch file + in-memory feedback
+  const created = await invoke('POST', 'sessions', { ephemeral: true });
+  assert.equal(created.statusCode, 201);
+  const lease = created.json.session.ephemeralLease;
+  writeFileSync(join(createdWorkDir, 'draft.txt'), 'temporary scratch content');
+
+  const fbPut = await invoke('PUT', 'sessions/ephem-sqlite-1/feedback', {
+    messageId: 'msg-1',
+    rating: 'up',
+  });
+  assert.equal(fbPut.statusCode, 200);
+  const fbGet = await invoke('GET', 'sessions/ephem-sqlite-1/feedback');
+  assert.equal(fbGet.json.items.length, 1);
+  assert.equal(fbGet.json.items[0].rating, 'positive');
+
+  // 3. Delete ephemeral session and verify zero traces anywhere!
+  const del = await invoke('DELETE', 'sessions/ephem-sqlite-1?ephemeral=true', { ephemeralLease: lease });
+  assert.equal(del.statusCode, 200);
+  assert.equal(disposedAgentScope, true);
+  assert.equal(liveSessionsStore.has('ephem-sqlite-1'), false);
+  assert.equal(liveAgentsStore.has('ephem-sqlite-1'), false);
+  assert.equal(existsSync(createdWorkDir), false);
+
+  // SQLite rows, segments, events, derived rows, triggers, route markers, and locks
+  const remainingSessions = db.prepare('SELECT session_id FROM sessions').all().map((r) => r.session_id);
+  assert.deepEqual(remainingSessions, ['normal-sid']);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM segments WHERE segment_id IN (2, 3)').get().c, 0);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM events WHERE segment_id IN (2, 3)').get().c, 0);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM llm_calls WHERE segment_id IN (2, 3)').get().c, 0);
+  // Triggers must still be intact and enforced after cleanup!
+  assert.throws(() => db.prepare('DELETE FROM events WHERE segment_id = 1').run(), /append-only/);
+  assert.throws(() => db.prepare('DELETE FROM segment_paths WHERE segment_id = 1').run(), /immutable/);
+
+  for (const goneId of ['ephem-sqlite-1', 'ephem-sqlite-1-sub']) {
+    const hash = createHash('sha256').update(goneId).digest('hex');
+    assert.equal(existsSync(join(segmentsDir, `${hash}.json`)), false);
+    assert.equal(existsSync(join(`${sqlitePath}.session-locks`, hash)), false);
+    assert.equal(existsSync(join(spillRoot, `session-${hash.slice(0, 12)}`)), false);
+    assert.equal(publishedRoutes.has(goneId), false);
+  }
+  assert.equal(existsSync(normalRoute), true);
+
+  // FTS5 query index must have zero hits for ephemeral text while keeping ordinary session
+  assert.equal(queryDb.prepare("SELECT count(*) AS c FROM persisted_docs WHERE persisted_docs MATCH '\"top-secret-chat\"'").get().c, 0);
+  assert.equal(queryDb.prepare("SELECT count(*) AS c FROM temp.live_docs WHERE live_docs MATCH '\"top-secret-live\"'").get().c, 0);
+  assert.equal(queryDb.prepare('SELECT count(*) AS c FROM persisted_sessions WHERE id = ?').get('ephem-sqlite-1').c, 0);
+  assert.equal(queryDb.prepare('SELECT count(*) AS c FROM persisted_sessions WHERE id = ?').get('normal-sid').c, 1);
+
+  // Attachments: ephemeral SQLite & live-RAM attachments deleted; ordinary session's attachment intact!
+  assert.equal(existsSync(ephemOnlyAtt.objFile), false);
+  assert.equal(existsSync(liveOnlyAtt.objFile), false);
+  assert.equal(existsSync(keepAtt.objFile), true);
+
+  // Flat storages scrubbed
+  const projJson = JSON.parse(readFileSync(join(storagesDir, 'session_projcache.json'), 'utf8'));
+  assert.deepEqual(Object.keys(projJson), ['normal-sid']);
+  const fbJson = JSON.parse(readFileSync(join(storagesDir, 'message_feedback.json'), 'utf8'));
+  assert.deepEqual(Object.keys(fbJson), ['normal-sid:m1']);
+});

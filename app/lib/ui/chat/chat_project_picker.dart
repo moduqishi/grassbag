@@ -17,7 +17,7 @@ Future<void> showChatProjectPicker(
   final controller = ref.read(appProvider.notifier);
   final state = ref.read(appProvider);
   final current = controller.beginMiniAppHandoffPreflight();
-  if (!current() || owner.temporary || state.chatScope != owner) {
+  if (!current() || state.chatScope != owner) {
     return;
   }
   if (state.isStreaming || state.loadingSession || state.isCreatingSession) {
@@ -29,7 +29,9 @@ Future<void> showChatProjectPicker(
   final chosen = await showGrassBagSheet<GbMiniAppPackage>(
     context,
     title: '关联小程序',
-    subtitle: '选择后，直接在本对话里说明要改什么。首次修改需审阅，确认保存后才会记住关联。',
+    subtitle: owner.temporary
+        ? '选择后，直接在本临时对话里说明要改什么。首次修改需审阅，退出临时聊天后自动解除关联。'
+        : '选择后，直接在本对话里说明要改什么。首次修改需审阅，确认保存后才会记住关联。',
     icon: CupertinoIcons.square_stack_3d_up,
     androidReadableSurface: true,
     bodyBuilder: (sheet) => Consumer(

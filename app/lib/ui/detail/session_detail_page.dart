@@ -107,9 +107,6 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   void _showQuickExportAndShareSheet(BuildContext context) {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
-    if (state.isTemporaryChat) {
-      ctrl.showToast('临时聊天不支持导出，可复制当前文本', tone: ToastTone.info);
-    }
     showGrassBagSheet<void>(
       context,
       title: '复制与导出当前对话',
@@ -144,77 +141,75 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 ctrl.showToast('已复制完整对话 Markdown', tone: ToastTone.ok);
               },
             ),
-            if (!state.isTemporaryChat) ...[
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.doc_text_fill,
+                color: t.ok,
+                size: 32,
+                iconSize: 15,
+              ),
+              title: Text('导出 Markdown 文件', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+              subtitle: const Text('调用服务端整包导出或分享 .md 文档'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(ctrl.exportActiveSession());
+              },
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                color: t.dusk,
+                size: 32,
+                iconSize: 15,
+              ),
+              title: Text('复制结构化 JSON 记录', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+              subtitle: const Text('包含轮次文本、工具步骤状态与 Token 用量统计'),
+              onTap: () {
+                final snap = ref.read(appProvider);
+                final payload = {
+                  'sessionId': snap.activeSessionId,
+                  'title': snap.activeSession?.title ?? '新对话',
+                  'workspace': snap.isTemporaryChat ? (snap.temporaryChatCwd ?? '临时沙箱') : snap.activeWorkspace,
+                  'exportedAt': DateTime.now().toIso8601String(),
+                  'turns': [
+                    for (final turn in snap.turns)
+                      {
+                        'turnId': turn.turnId,
+                        'status': turn.status,
+                        'user': turn.userMessage?.text ?? '',
+                        'assistant': turn.combinedAssistantProse,
+                        'stepsCount': turn.steps.length,
+                        if (turn.usage != null)
+                          'usage': {
+                            'inputTokens': turn.usage!.inputTokens,
+                            'outputTokens': turn.usage!.outputTokens,
+                            'cacheReadTokens': turn.usage!.cacheReadTokens,
+                            'cacheWriteTokens': turn.usage!.cacheWriteTokens,
+                          },
+                      },
+                  ],
+                };
+                final jsonText = const JsonEncoder.withIndent('  ').convert(payload);
+                Clipboard.setData(ClipboardData(text: jsonText));
+                Navigator.of(ctx).pop();
+                ctrl.showToast('已复制结构化 JSON 对话记录', tone: ToastTone.ok);
+              },
+            ),
+            if (!state.activeHost.directMode)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
-                  icon: CupertinoIcons.doc_text_fill,
-                  color: t.ok,
+                  icon: CupertinoIcons.archivebox_fill,
+                  color: t.warn,
                   size: 32,
                   iconSize: 15,
                 ),
-                title: Text('导出 Markdown 文件', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                subtitle: const Text('调用服务端整包导出或分享 .md 文档'),
+                title: Text('导出完整会话归档 (ZIP)', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                subtitle: const Text('包含完整轮次日志、附件与派生子代理记录'),
                 onTap: () {
                   Navigator.of(ctx).pop();
-                  unawaited(ctrl.exportActiveSession());
+                  unawaited(ctrl.exportActiveSessionZip());
                 },
               ),
-              GrassBagListTile(
-                leading: GrassBagSquircleIcon(
-                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                  color: t.dusk,
-                  size: 32,
-                  iconSize: 15,
-                ),
-                title: Text('复制结构化 JSON 记录', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                subtitle: const Text('包含轮次文本、工具步骤状态与 Token 用量统计'),
-                onTap: () {
-                  final snap = ref.read(appProvider);
-                  final payload = {
-                    'sessionId': snap.activeSessionId,
-                    'title': snap.activeSession?.title ?? '新对话',
-                    'workspace': snap.activeWorkspace,
-                    'exportedAt': DateTime.now().toIso8601String(),
-                    'turns': [
-                      for (final turn in snap.turns)
-                        {
-                          'turnId': turn.turnId,
-                          'status': turn.status,
-                          'user': turn.userMessage?.text ?? '',
-                          'assistant': turn.combinedAssistantProse,
-                          'stepsCount': turn.steps.length,
-                          if (turn.usage != null)
-                            'usage': {
-                              'inputTokens': turn.usage!.inputTokens,
-                              'outputTokens': turn.usage!.outputTokens,
-                              'cacheReadTokens': turn.usage!.cacheReadTokens,
-                              'cacheWriteTokens': turn.usage!.cacheWriteTokens,
-                            },
-                        },
-                    ],
-                  };
-                  final jsonText = const JsonEncoder.withIndent('  ').convert(payload);
-                  Clipboard.setData(ClipboardData(text: jsonText));
-                  Navigator.of(ctx).pop();
-                  ctrl.showToast('已复制结构化 JSON 对话记录', tone: ToastTone.ok);
-                },
-              ),
-              if (!state.activeHost.directMode)
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.archivebox_fill,
-                    color: t.warn,
-                    size: 32,
-                    iconSize: 15,
-                  ),
-                  title: Text('导出完整会话归档 (ZIP)', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                  subtitle: const Text('包含完整轮次日志、附件与派生子代理记录'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    unawaited(ctrl.exportActiveSessionZip());
-                  },
-                ),
-            ],
           ],
         );
       },
@@ -667,7 +662,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   final ok = await showGrassBagConfirmDialog(
                     context,
                     title: '结束临时聊天并清理？',
-                    message: '退出时会请求主机清理记录和文件。DSH 主机或模型服务可能留存。',
+                    message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
                     confirmLabel: '结束并清理',
                     isDestructive: true,
                   );

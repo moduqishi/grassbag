@@ -16,6 +16,8 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/client.js',
   'package/lib/content-contract.js',
   'package/lib/diagnostics.js',
+  'package/lib/ephemeral-sessions.js',
+  'package/lib/ephemeral-sqlite-purge.js',
   'package/lib/qr-svg.js',
   'package/lib/pairing-ui.js',
   'package/lib/preset-manager.js',

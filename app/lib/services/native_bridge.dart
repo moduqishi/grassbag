@@ -1701,15 +1701,6 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> takePhotoAttachment({bool temporary = false}) async {
-    if (temporary && isAndroidNative) {
-      return PickedAttachment(
-        name: 'photo.jpg',
-        mimeType: 'image/jpeg',
-        size: 0,
-        bytes: Uint8List(0),
-        error: '临时聊天暂不支持拍照：系统相机会写入照片文件。',
-      );
-    }
     if (!isAndroidNative && !isIosNative) {
       return PickedAttachment(
         name: 'photo.jpg',
@@ -1743,9 +1734,10 @@ class GrassBagNativeBridge {
     );
   }
 
-  Future<void> shareText(String text, {Rect? originRect}) async {
+  Future<void> shareText(String text, {Rect? originRect, bool temporary = false}) async {
     await _safeInvoke<bool>('device.shareText', {
       'text': text,
+      if (temporary) 'temporary': true,
       if (originRect != null) ...{
         'originX': originRect.left,
         'originY': originRect.top,
@@ -1829,6 +1821,7 @@ class GrassBagNativeBridge {
     required String filename,
     String mimeType = 'application/octet-stream',
     Rect? originRect,
+    bool temporary = false,
   }) async {
     if (bytes.isEmpty) return false;
     if (!hasNativeChannel) {
@@ -1838,6 +1831,7 @@ class GrassBagNativeBridge {
           'bytes': bytes,
           'filename': filename,
           'mimeType': mimeType,
+          if (temporary) 'temporary': true,
           if (originRect != null) ...{
             'originX': originRect.left,
             'originY': originRect.top,
@@ -1854,6 +1848,7 @@ class GrassBagNativeBridge {
     required String filename,
     String mimeType = 'text/plain',
     Rect? originRect,
+    bool temporary = false,
   }) async {
     if (!hasNativeChannel) {
       return downloadWebTextFile(filename, text);
@@ -1862,6 +1857,7 @@ class GrassBagNativeBridge {
           'text': text,
           'filename': filename,
           'mimeType': mimeType,
+          if (temporary) 'temporary': true,
           if (originRect != null) ...{
             'originX': originRect.left,
             'originY': originRect.top,

@@ -399,8 +399,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     bool includeDiagnostics = true,
   }) async {
     final appCtrl = ref.read(appProvider.notifier);
-    if (ref.read(appProvider).isTemporaryChat || _project.package.importedCopy) {
-      appCtrl.showToast('临时聊天和外部副本不会自动传递源码，请手动选择代码片段', tone: ToastTone.info);
+    if (_project.package.importedCopy) {
+      appCtrl.showToast('外部副本不会自动传递源码，请手动选择代码片段', tone: ToastTone.info);
       return;
     }
     if (appCtrl.getComposerDraftForActiveHost().trim().isNotEmpty) {

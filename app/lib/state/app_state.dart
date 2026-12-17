@@ -3178,6 +3178,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       deleteRemote: deleteRemote,
     );
     if (draft != null && draft.isNotEmpty) _ephemeralDraftByHost[state.activeHostId] = draft;
+    _temporaryReviewedChatProject = null;
+    if (_chatSelection?.scope.temporary == true) _chatSelection = null;
+    _studioTarget = null;
+    _miniAppReviews.clear();
     if (clearTurns) {
       _turnReducer.replaceAll(const []);
     }
@@ -3189,6 +3193,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       draftHydratedSignal: recovery == null ? null : state.draftHydratedSignal + 1,
       clearParentSession: true,
       clearTemporaryChatCwd: true,
+      sessionAllowedCommandPrefixes: const {},
       turns: clearTurns ? const [] : state.turns,
       isStreaming: false,
       sendStage: SendStage.idle,
@@ -3198,6 +3203,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       streamStalled: false,
       queuedMessages: const [],
       todos: const [],
+      goals: const [],
       subagents: const [],
       streamTick: state.streamTick + 1,
     );
@@ -3269,11 +3275,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
     _queuedEnvelopeCache.removeWhere((key, _) => key.temporary);
     _queueReceipts.clear(temporaryOnly: true);
+    _temporaryReviewedChatProject = null;
+    if (_chatSelection?.scope.temporary == true) _chatSelection = null;
+    _miniAppReviews.clear();
     final targets = <String>{
       if (sessionId != null && sessionId.isNotEmpty) sessionId,
     };
     for (final sid in targets) {
       _retireTemporaryInteractions(effHostId, sid);
+      if (_studioTarget != null && (_studioTarget!.session == sid || _studioTarget!.session == null)) {
+        _studioTarget = null;
+      }
+      _allowedCommandPrefixesByScope.remove('$effHostId::$sid');
       final activeRunId = _activeSendRunIdBySession.remove(sid);
       if (activeRunId != null) {
         _cancelledSendRunIds.add(activeRunId);
@@ -3331,6 +3344,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
     _queuedEnvelopeCache.removeWhere((key, _) => key.temporary);
     _queueReceipts.clear(temporaryOnly: true);
+    _temporaryReviewedChatProject = null;
+    if (_chatSelection?.scope.temporary == true) _chatSelection = null;
+    _miniAppReviews.clear();
     if (allSids.isEmpty && !state.isTemporaryChat) return;
     if (allSids.isEmpty) {
       _attachmentDownloadCache.clear();
@@ -8567,7 +8583,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool Function()? stillCurrent,
   }) {
     if (!mounted) return Future.value(MiniAppLaunchDecision.unavailable);
-    if (state.isTemporaryChat) return Future.value(MiniAppLaunchDecision.chatChanged);
     final launch = MiniAppChatLaunch(state.chatScope, stillCurrent);
     _queueMiniAppLaunch(package, openInStudioIde, chatLaunch: launch);
     return launch.decision.timeout(const Duration(seconds: 2), onTimeout: () {
@@ -8620,7 +8635,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _scheduleMiniAppCatalogSync({GbridgeClient? clientOverride}) {
     final target = clientOverride ?? _liveClient;
-    if (target == null || target.isVanillaDirect || state.isTemporaryChat) {
+    if (target == null || target.isVanillaDirect) {
       _miniAppCatalogSyncTimer?.cancel();
       _miniAppCatalogSyncTimer = null;
       return;
@@ -8636,14 +8651,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<MiniAppToolAccess> checkMiniAppTools({GbridgeClient? clientOverride}) async {
-    if (state.isTemporaryChat) return const MiniAppToolAccess('临时聊天不传递小程序数据，请切回普通对话。');
     final client = clientOverride ?? _liveClient;
     if (client == null) return const MiniAppToolAccess('当前未连接。可以先写好需求，连接后再发送。');
     if (client.isVanillaDirect) return const MiniAppToolAccess('直连模式只能生成草稿。设备试用需连接带插件的 DSH。');
     final lifetime = _temporaryLifetime;
     final host = state.activeHostId;
+    final wasTemp = state.isTemporaryChat;
     bool current() => mounted && identical(_liveClient, client) &&
-        host == state.activeHostId && !state.isTemporaryChat && lifetime == _temporaryLifetime;
+        host == state.activeHostId && wasTemp == state.isTemporaryChat && lifetime == _temporaryLifetime;
     const changed = MiniAppToolAccess('连接已变化，请重新检查。');
     try {
       await GbMiniAppSkillRegistry.instance.ensureLoaded();
@@ -8674,10 +8689,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         (boot == null || boot == state.liveCapabilities?.bootId);
     return () {
       if (!stillCurrent()) return false;
-      if (state.isTemporaryChat) {
-        showToast('临时聊天不保存项目或传递源码，请先返回普通对话', tone: ToastTone.warn);
-        return false;
-      }
       // Confirmed by the official RC3 Chat profile and the live preset roster:
       // its scoped registry excludes Mini-App tools even if the host bridge
       // advertises them globally. Unknown or customized presets stay unchanged.
@@ -8793,22 +8804,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   String? get _projectSession {
     final id = state.activeSessionId;
-    if (state.isTemporaryChat || id == null || id.isEmpty || id.startsWith('pending-session-') ||
-        _isEphemeralDraftScope(state.activeHostId, id)) {
+    if (id == null || id.isEmpty || id.startsWith('pending-session-')) {
       return null;
     }
     return id;
   }
 
   // A manual selection is NOT a reviewed link. Keep only its revision in
-  // memory, scoped to this exact ordinary chat, until the first reviewed save.
+  // memory, scoped to this exact chat, until the first reviewed save.
   ({ChatSessionScope scope, String id, int revision})? _chatSelection;
+  // Temporary Chat keeps reviewed project links strictly in memory so zero
+  // record is ever written to `_hostContexts` / SharedPreferences.
+  ({ChatSessionScope scope, String id, int revision})? _temporaryReviewedChatProject;
 
   bool get chatProjectNeedsReview =>
-      !state.isTemporaryChat && _chatSelection?.scope == state.chatScope;
+      _chatSelection?.scope == state.chatScope;
 
   bool selectChatProject(ChatSessionScope scope, GbMiniAppPackage package) {
-    if (!mounted || state.chatScope != scope || state.isTemporaryChat ||
+    if (!mounted || state.chatScope != scope ||
         state.isStreaming || state.isCreatingSession || state.loadingSession ||
         (_projectSession == null && !state.isEmptyChat) ||
         chatProject != null || !package.isScripting || package.builtIn ||
@@ -8831,6 +8844,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final session = _projectSession;
     if (session == null) return null;
+    if (state.isTemporaryChat || isEphemeralSessionId(session)) {
+      final tempLink = _temporaryReviewedChatProject;
+      if (tempLink == null || tempLink.scope != state.chatScope) return null;
+      final pkg = GbMiniAppRegistry.instance.findById(tempLink.id);
+      return pkg != null && pkg.isScripting && !pkg.builtIn && !pkg.importedCopy &&
+          pkg.updatedAtMs == tempLink.revision ? pkg : null;
+    }
     final links = _hostContexts[state.activeHostId]?['miniAppProjects'];
     final link = links is Map ? links[session] : null;
     if (link is! Map || link['id'] is! String) return null;
@@ -8845,6 +8865,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final package = GbMiniAppRegistry.instance.findById(id);
     if (package == null || !package.isScripting || package.builtIn ||
         package.importedCopy || package.updatedAtMs != revision) {
+      return;
+    }
+    if (state.isTemporaryChat || isEphemeralSessionId(session)) {
+      if (chatProjectNeedsReview) _chatSelection = null;
+      _temporaryReviewedChatProject = (scope: state.chatScope, id: id, revision: revision);
+      _chatProjectChanges.value++;
       return;
     }
     final host = _hostContexts.putIfAbsent(state.activeHostId, () => <String, dynamic>{});
@@ -8869,6 +8895,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     final session = _projectSession;
+    if (state.isTemporaryChat || isEphemeralSessionId(session)) {
+      if (_temporaryReviewedChatProject != null) {
+        _temporaryReviewedChatProject = null;
+        _miniAppReviews.clear();
+        _chatProjectChanges.value++;
+      }
+      return;
+    }
     if (session == null) return;
     final host = _hostContexts[state.activeHostId];
     final links = host?['miniAppProjects'];
@@ -8901,13 +8935,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final hostId = state.activeHostId;
       final session = state.activeSessionId;
       final lifetime = _temporaryLifetime;
+      final wasTemp = state.isTemporaryChat;
       bool current() =>
           mounted &&
           identical(_liveClient, client) &&
           client.stream.phase == ConnectionPhase.connected &&
           hostId == state.activeHostId &&
           session == state.activeSessionId &&
-          !state.isTemporaryChat &&
+          wasTemp == state.isTemporaryChat &&
           lifetime == _temporaryLifetime;
       if (!compatible || !current() || (originSession.isNotEmpty && originSession != session)) {
         await client.respondMiniAppRpc(
@@ -8943,7 +8978,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         firstReview: firstReview,
         newOnly: handoff != null && handoff.id == null,
         request: request,
-        full: sessionPolicy == 'full' && active == 'danger-full-access',
+        full: !wasTemp && sessionPolicy == 'full' && active == 'danger-full-access',
         readOnly: sessionPolicy == 'read-only' || active == 'read-only',
         current: () =>
             current() && originSession.isNotEmpty && _projectSession == originSession &&
@@ -9814,11 +9849,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     if (announce) {
-      showToast('临时聊天不进 App 历史，退出时尝试清理。主机或模型服务可能留存。', tone: ToastTone.info);
+      showToast('临时聊天已开启：全功能开放，退出后自动销毁本机与主机记录、附件及临时沙箱', tone: ToastTone.info);
     }
   }
 
-  /// Retires the local temporary scope and attempts host cleanup.
+  /// Retires the local temporary scope and shreds host session, attachments & scratch sandbox.
   void exitTemporaryChat({bool silent = false}) {
     if (!state.isTemporaryChat && !isEphemeralSessionId(state.activeSessionId)) {
       return;
@@ -9830,7 +9865,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     startNewChat();
     if (!silent) {
       showToast(
-        hadActivity ? '已结束临时聊天。主机或模型服务可能留存。' : '已退出临时聊天模式',
+        hadActivity ? '已结束临时聊天，已清理对话记录、附件与临时沙箱' : '已退出临时聊天模式',
         tone: ToastTone.info,
       );
     }
@@ -10254,8 +10289,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final sid = state.activeSessionId;
     final cursor = state.turnsNextCursor;
     if (client == null || sid == null || cursor == null || cursor.isEmpty) return;
-    if (state.isTemporaryChat || isEphemeralSessionId(sid) ||
-        state.loadingSession || state.loadingOlderTurns || !state.hasMoreTurns) {
+    if (state.loadingSession || state.loadingOlderTurns || !state.hasMoreTurns) {
       return;
     }
     bool stillSamePage() => _isStillLive(client) && state.chatScope == scope &&
@@ -10444,12 +10478,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (page.sessionId.isNotEmpty && page.sessionId != sessionId) {
         throw const FormatException('主机会话不匹配，未应用这次刷新');
       }
-      if (page.sessionId == sessionId && !state.isTemporaryChat && !isEphemeralSessionId(sessionId)) {
+      if (page.sessionId == sessionId) {
         if (questionScope == state.chatScope && questionBoot == _lastKnownBootId) {
           _restoreDeferredQuestions(page);
         }
-        for (final id in page.acceptedRequestIds.where(probes.contains)) {
-          _queueReceipts.confirm(_queueEnvelopeKey(sessionId, id));
+        if (!state.isTemporaryChat && !isEphemeralSessionId(sessionId)) {
+          for (final id in page.acceptedRequestIds.where(probes.contains)) {
+            _queueReceipts.confirm(_queueEnvelopeKey(sessionId, id));
+          }
         }
       }
       final treeResp = results[1] as Map<String, dynamic>;
@@ -12557,12 +12593,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> exportActiveSession() async {
-    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天不支持导出', tone: ToastTone.info);
-      return;
-    }
     final cur = state.activeSession;
     if (cur == null) return;
+    final isTemp = state.isTemporaryChat || isEphemeralSessionId(cur.id);
     // Bind host, session, turns, pagination state & client upfront so switching sessions
     // or hosts while awaiting server export can NEVER mix another session's turns into this file!
     final boundSessionId = cur.id;
@@ -12610,9 +12643,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         text: content,
         filename: fileName,
         mimeType: 'text/markdown',
+        temporary: isTemp,
       );
       if (!shared) {
-        await GrassBagNativeBridge.instance.shareText(content);
+        await GrassBagNativeBridge.instance.shareText(content, temporary: isTemp);
       }
       showToast(
         usedPartialFallback
@@ -12646,16 +12680,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Downloads & shares the full session archive (`.zip`, including turns/attachments/descendants)
   /// via `dsh-gbridge`'s `/sessions/:id/export` endpoint, bound to the host/session at start.
   Future<bool> exportActiveSessionZip({bool includeDescendants = true}) async {
-    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
-      showToast('临时聊天不支持导出 ZIP 归档', tone: ToastTone.info);
-      return false;
-    }
     final cur = state.activeSession;
     final boundClient = _liveClient;
     if (cur == null || cur.id.startsWith('pending-session-')) {
       showToast('当前会话尚未保存到主机，无法导出 ZIP 归档', tone: ToastTone.warn);
       return false;
     }
+    final isTemp = state.isTemporaryChat || isEphemeralSessionId(cur.id);
     if (boundClient == null) {
       showToast('当前未连接 DSH 主机，无法导出会话 ZIP', tone: ToastTone.warn);
       return false;
@@ -12683,6 +12714,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           bytes: zipBytes,
           filename: fileName,
           mimeType: 'application/zip',
+          temporary: isTemp,
         );
         if (ok) {
           showToast(
@@ -14839,6 +14871,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (sid == null) {
         // Opening selection stays local until a leased session exists.
         state = state.copyWith(temporarySessionModel: choice);
+        if (!silent) {
+          showToast(
+            nextEffortLabel.isNotEmpty
+                ? '已切换临时会话模型：$resolvedName · 思考$nextEffortLabel'
+                : '已切换临时会话模型：$resolvedName',
+          );
+        }
       } else {
         _stageChatControls(model: choice);
       }
@@ -15081,13 +15120,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _goalReadGeneration = 0;
   Future<void> _refreshSessionGoalsOnly(String sessionId) async {
     final client = _liveClient;
-    if (client == null || state.isTemporaryChat || state.activeSessionId != sessionId) return;
+    if (client == null || state.activeSessionId != sessionId) return;
     final generation = ++_goalReadGeneration;
     final hostGen = _hostConnectGen;
     final renderGen = state.sessionRenderGen;
+    final wasTemp = state.isTemporaryChat;
+    final life = _temporaryLifetime;
     try {
       final resp = await client.getSessionGoals(sessionId);
-      if (!_isStillLive(client, gen: hostGen) || state.isTemporaryChat ||
+      if (!_isStillLive(client, gen: hostGen) || wasTemp != state.isTemporaryChat ||
+          life != _temporaryLifetime ||
           state.activeSessionId != sessionId || state.sessionRenderGen != renderGen ||
           generation != _goalReadGeneration) {
         return;
@@ -15117,7 +15159,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<String?> addGoal(String title, String criteria) async {
-    if (state.isTemporaryChat) return '临时聊天不保存长期目标';
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) return '请输入目标名称';
     final cleanCriteria = criteria.trim();
@@ -15155,7 +15196,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<String?> editGoal(String id, String title, String criteria) async {
-    if (state.isTemporaryChat) return '临时聊天不保存长期目标';
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) return '请输入目标名称';
     final cleanCriteria = criteria.trim();
@@ -15203,7 +15243,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> updateGoalStatus(String id, String status) async {
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
-    if (state.isTemporaryChat || target == null || target.isDraft) return;
+    if (target == null || target.isDraft) return;
     if (target.revision < 1) {
       showToast('目标状态尚未确认，请刷新后再操作', tone: ToastTone.warn);
       return;
@@ -15244,7 +15284,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> deleteGoal(String id) async {
     final client = _liveClient;
     final target = state.goals.where((g) => g.id == id).firstOrNull;
-    if (state.isTemporaryChat || target == null) return;
+    if (target == null) return;
     if (target.isDraft) {
       state = state.copyWith(goals: state.goals.where((g) => g.id != id).toList(growable: false));
       return;
@@ -20012,8 +20052,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // original destination, not just whether *some* host is connected.
   bool isMiniAppChatTarget(GrassBagAppState? source, {bool afterSend = false}) {
     if (!mounted || source == null || !source.isDshConnected || !state.isDshConnected ||
-        source.isTemporaryChat || state.isTemporaryChat ||
-        isEphemeralSessionId(source.activeSessionId) || isEphemeralSessionId(state.activeSessionId)) {
+        source.isTemporaryChat != state.isTemporaryChat) {
       return false;
     }
     return (_liveClient != null || _bootstrapClient != null) &&
@@ -20134,9 +20173,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           hasAttachments: hasAttachments, prompt: trimmed)) {
         return false;
       }
-      if (trimmed.toLowerCase().startsWith('/miniapp:') ||
-          RegExp(r'^/(memory|init)(?:\s|$)', caseSensitive: false).hasMatch(trimmed)) {
-        showToast('临时聊天不支持会写入外部存储的指令', tone: ToastTone.info);
+      if (RegExp(r'^/memory(?:\s|$)', caseSensitive: false).hasMatch(trimmed)) {
+        showToast('临时聊天不支持修改全局记忆（/memory）', tone: ToastTone.info);
         return false;
       }
     }
@@ -20189,10 +20227,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return true;
     }
     if (trimmed == '/export') {
-      if (state.isTemporaryChat) {
-        showToast('临时聊天不支持导出', tone: ToastTone.info);
-        return true;
-      }
       if (state.activeSession == null) {
         showToast('当前尚无对话可导出', tone: ToastTone.info);
         return true;
@@ -20541,7 +20575,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : (includePendingAttachments
               ? List<ComposerAttachment>.of(state.pendingAttachments)
               : const <ComposerAttachment>[]);
-      final stagedGoal = !state.isTemporaryChat && state.activeSessionId == null
+      final stagedGoal = state.activeSessionId == null
           ? state.goals.where((goal) => goal.isDraft).firstOrNull
           : null;
       Object? firstGoalFailure;
@@ -20838,7 +20872,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (created.id.isNotEmpty) {
               sessionId = created.id;
               final studio = _studioTarget;
-              if (!isEphemeralSend && stillOnTemp && studio != null &&
+              if (stillOnTemp && studio != null &&
                   studio.matches(state.activeHostId, null, _temporaryLifetime, trimmed)) {
                 studio.session = sessionId;
               }
@@ -20944,12 +20978,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             // Promote only this foreground draft's explicit choice. Never
             // infer a project from the new session, list order or prompt.
             if (firstChoice != null && firstChoice == _chatSelection && stillOnTemp &&
-                !isEphemeralSend && !wasAborted && created.id.isNotEmpty &&
-                !state.isTemporaryChat && firstChoice.scope.host == state.activeHostId &&
+                !wasAborted && created.id.isNotEmpty &&
+                firstChoice.scope.temporary == state.isTemporaryChat &&
+                firstChoice.scope.host == state.activeHostId &&
                 firstChoice.scope.generation == state.sessionRenderGen) {
               _chatSelection = (
                 scope: (host: sendHostId, session: sessionId,
-                    temporary: false, generation: state.sessionRenderGen),
+                    temporary: isEphemeralSend, generation: state.sessionRenderGen),
                 id: firstChoice.id,
                 revision: firstChoice.revision,
               );
@@ -22040,6 +22075,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$id'));
         return true;
       });
+      _deferredQuestions.removeWhere((id, q) {
+        final source = _interactionSid(q);
+        if (source != sid &&
+            !(state.activeSessionId == sid && _isChildSubagentOfActive(source))) {
+          return false;
+        }
+        if (source != null) scopes.add(_interactionScope(hostId, source)!);
+        if (_preferredInteractionId == id) _preferredInteractionId = null;
+        return true;
+      });
       _interactionMutationSeq++;
     }
     _interactionReceipts.removeWhere((_, receipt) => scopes.contains(receipt.scope));
@@ -22131,8 +22176,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (item is DeferredQuestion) {
       // A late reply creates a new message, never an implicit skip/approval.
-      if (skip || answers == null || !identical(expected, item) ||
-          state.isTemporaryChat || item.sessionId != state.activeSessionId) return false;
+      if (skip ||
+          answers == null ||
+          !identical(expected, item) ||
+          item.sessionId != state.activeSessionId) {
+        return false;
+      }
       return _respondPending(item, answers: answers, requireReceipt: true);
     }
     if (q.allQuestions.any((question) => question.isApproval)) {
@@ -22405,7 +22454,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (cleanPrefix.isEmpty) return resolveApproval('allow');
     final interactionId = state.pendingApprovalInteractionId;
     final item = interactionId != null ? _pendingInteractionsById[interactionId] : null;
-    if (item == null || sessionApprovalTool(item) == null || state.isTemporaryChat ||
+    if (item == null || sessionApprovalTool(item) == null ||
         extractApprovableCommandPrefix(state.pendingApprovalCommand,
                 state.pendingApprovalToolName) != cleanPrefix) {
       return false;
@@ -22416,7 +22465,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Never remember a prefix on rejection, timeout, or an already-settled request.
     final ok = await resolveApproval('allow');
     if (!ok || !mounted || _liveClient != client || !state.isDshConnected ||
-        original.sessionRenderGen != state.sessionRenderGen || state.isTemporaryChat ||
+        original.sessionRenderGen != state.sessionRenderGen ||
+        original.isTemporaryChat != state.isTemporaryChat ||
         original.activeHostId != state.activeHostId ||
         original.activeSessionId != state.activeSessionId) {
       return ok;
@@ -22672,7 +22722,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         !const {'allow', 'deny', 'always'}.contains(action)) {
       return false;
     }
-    if (action == 'always' && (state.isTemporaryChat || sessionApprovalTool(backup) == null)) {
+    if (action == 'always' && sessionApprovalTool(backup) == null) {
       return false;
     }
     return _respondPending(backup, action: action, requireReceipt: requireReceipt);

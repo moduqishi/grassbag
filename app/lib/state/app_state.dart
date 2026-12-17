@@ -52,6 +52,11 @@ export 'queue_receipts.dart' show QueueReceipt;
 
 enum ToastTone { ok, warn, error, info }
 
+typedef _TemporaryCleanupReceipts = ({
+  Future<bool>? host,
+  Future<bool?>? local,
+});
+
 @immutable
 class GrassBagToastMessage {
   const GrassBagToastMessage({
@@ -3216,12 +3221,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return false;
   }
 
-  void _destroyEphemeralSessionOnServer(
+  Future<bool> _destroyEphemeralSessionOnServer(
     String sessionId, {
     GbridgeClient? clientOverride,
     GbridgeClient? bootstrapOverride,
-  }) {
-    if (sessionId.isEmpty || sessionId.startsWith('pending-session-')) return;
+  }) async {
+    if (sessionId.isEmpty || sessionId.startsWith('pending-session-')) return false;
     // Only use the original owner: the current connection may already be a
     // different host. Clear both maps even when a caller supplies an override.
     final lease = _ephemeralLeases.remove(sessionId);
@@ -3233,20 +3238,38 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       try {
         client.stream.unsubscribe('session:$sessionId');
       } catch (_) {}
-      unawaited(
-        client
-            .deleteSession(sessionId, ephemeral: true, ephemeralLease: lease)
-            .catchError((_) => const <String, dynamic>{}),
-      );
-      return;
+      try {
+        final receipt = await client.deleteSession(
+          sessionId,
+          ephemeral: true,
+          ephemeralLease: lease,
+        );
+        final purge = receipt['purged'];
+        // A session missing from the current host registry (or a bare delete
+        // reply from an older connector) isn't evidence that its files are gone.
+        if (receipt['deleted'] != true ||
+            receipt['ephemeral'] != true ||
+            receipt['absent'] == true ||
+            purge is! Map ||
+            purge['purged'] != true ||
+            purge['cleanupPending'] == true ||
+            purge['deletedWorkDir'] != true) {
+          return false;
+        }
+        final ids = purge['sessionIds'];
+        return ids is List && ids.contains(sessionId);
+      } catch (_) {
+        // Do not retain transport details that may contain temporary data.
+        return false;
+      }
     }
     if (bootstrap != null) {
-      unawaited(
-        bootstrap.bootstrap
-            .deleteVanillaSession(sessionId, ephemeral: true)
-            .catchError((_) => const <String, dynamic>{}),
-      );
+      try {
+        await bootstrap.bootstrap.deleteVanillaSession(sessionId, ephemeral: true);
+      } catch (_) {}
+      // Bootstrap deletion does not report sandbox cleanup.
     }
+    return false;
   }
 
   void _clearEphemeralFlutterImageCache() {
@@ -3258,7 +3281,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  void _purgeEphemeralMemoryAndServer({
+  _TemporaryCleanupReceipts _purgeEphemeralMemoryAndServer({
     String? sessionId,
     String? hostId,
     GbridgeClient? clientOverride,
@@ -3278,6 +3301,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final targets = <String>{
       if (sessionId != null && sessionId.isNotEmpty) sessionId,
     };
+    Future<bool>? hostCleanup;
     for (final sid in targets) {
       _retireTemporaryInteractions(effHostId, sid);
       if (_studioTarget != null && (_studioTarget!.session == sid || _studioTarget!.session == null)) {
@@ -3304,7 +3328,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (_outbox.removeSessions(effHostId, {sid})) _syncOutboxState();
       _ephemeralSessionIds.remove(sid);
       if (deleteRemote) {
-        _destroyEphemeralSessionOnServer(
+        hostCleanup = _destroyEphemeralSessionOnServer(
           sid,
           clientOverride: clientOverride,
           bootstrapOverride: bootstrapOverride,
@@ -3321,11 +3345,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _inFlightAttachmentDownloads.clear();
     clearTurnProcessCaches(includeMarkdownCaches: true, retireAttachmentLoads: true);
     _clearEphemeralFlutterImageCache();
-    unawaited(
-      GrassBagNativeBridge.instance.clearEphemeralTempFiles(
-        sessionIds: targets.toList(growable: false),
-      ),
+    final bridge = GrassBagNativeBridge.instance;
+    final localCleanup = bridge.clearEphemeralTempFiles(
+      sessionIds: targets.toList(growable: false),
     );
+    // Only Android supplies the scoped, checked local receipt in this version.
+    return (host: hostCleanup, local: bridge.isAndroidNative ? localCleanup : null);
   }
 
   void _purgeAllEphemeralSessions({
@@ -9847,26 +9872,55 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     if (announce) {
-      showToast('临时聊天已开启：全功能开放，退出后自动销毁本机与主机记录、附件及临时沙箱', tone: ToastTone.info);
+      showToast('临时聊天已开启，退出时会发起清理', tone: ToastTone.info);
     }
   }
 
-  /// Retires the local temporary scope and shreds host session, attachments & scratch sandbox.
+  /// Retires the local temporary scope immediately and requests host cleanup.
   void exitTemporaryChat({bool silent = false}) {
     if (!state.isTemporaryChat && !isEphemeralSessionId(state.activeSessionId)) {
       return;
     }
-    final hadActivity = state.activeSessionId != null ||
-        state.turns.isNotEmpty ||
-        state.pendingAttachments.isNotEmpty ||
-        (_ephemeralDraftByHost[state.activeHostId]?.trim().isNotEmpty ?? false);
-    startNewChat();
-    if (!silent) {
-      showToast(
-        hadActivity ? '已结束临时聊天，已清理对话记录、附件与临时沙箱' : '已退出临时聊天模式',
-        tone: ToastTone.info,
-      );
+    final cleanup = _startNewChat();
+    if (silent) return;
+    const exited = '已退出临时聊天模式';
+    if (cleanup == null || (cleanup.host == null && cleanup.local == null)) {
+      showToast(exited, tone: ToastTone.info);
+      return;
     }
+
+    final lifetime = _temporaryLifetime;
+    final hostGeneration = _hostConnectGen;
+    final confirming = cleanup.local == null
+        ? '已退出临时聊天，正在确认主机清理'
+        : '已退出临时聊天，正在确认清理';
+    showToast(confirming, tone: ToastTone.info);
+    final toastId = state.toast?.text == confirming ? state.toast?.id : null;
+    unawaited(() async {
+      // Bound the wait for receipts, not the cleanup operations themselves.
+      const deadline = Duration(seconds: 6);
+      final host = cleanup.host?.timeout(deadline, onTimeout: () => false);
+      final local = cleanup.local?.timeout(deadline, onTimeout: () => null);
+      final hostConfirmed = await host;
+      final localConfirmed = await local;
+      if (!mounted || _temporaryLifetime != lifetime ||
+          _hostConnectGen != hostGeneration || state.isTemporaryChat) {
+        return;
+      }
+      final notices = [
+        if (host != null && hostConfirmed != true) '主机清理未确认',
+        if (local != null && localConfirmed == false)
+          '本机清理未完成'
+        else if (local != null && localConfirmed == null)
+          '本机清理未确认',
+      ];
+      if (notices.isNotEmpty) {
+        showToast('已退出临时聊天，${notices.join('，')}', tone: ToastTone.warn);
+      } else if (toastId != null && state.toast?.id == toastId) {
+        // No receipt can speak about model-provider retention or other scopes.
+        showToast(exited, tone: ToastTone.info);
+      }
+    }());
   }
 
   void toggleTemporaryChatMode() {
@@ -9894,6 +9948,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void startNewChat({String? workspace}) {
+    _startNewChat(workspace: workspace);
+  }
+
+  _TemporaryCleanupReceipts? _startNewChat({String? workspace}) {
     final prevSid = state.activeSessionId;
     final exitingTempChat = state.isTemporaryChat || isEphemeralSessionId(prevSid);
     final wasAlreadyEmpty = !exitingTempChat &&
@@ -9905,8 +9963,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _locallyCancelledTurnIds.clear();
     _cancelSuppressUntilMs = 0;
     _streamRunId++;
+    _TemporaryCleanupReceipts? cleanup;
     if (exitingTempChat) {
-      _purgeEphemeralMemoryAndServer(sessionId: prevSid, hostId: state.activeHostId);
+      cleanup = _purgeEphemeralMemoryAndServer(
+        sessionId: prevSid,
+        hostId: state.activeHostId,
+      );
     } else if (prevSid != null) {
       _stashPendingAttachmentsForScope(state.activeHostId, prevSid);
       final livePrevTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
@@ -9948,7 +10010,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         activeWorkspace: resolvedWorkspace,
         focusComposerSignal: state.focusComposerSignal + 1,
       );
-      return;
+      return null;
     }
     _pendingTurnZeroBranchParentId = null;
     if (!exitingTempChat) {
@@ -10011,6 +10073,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     _saveCurrentHostContext(immediate: true, allowClearSession: true);
+    return cleanup;
   }
 
   String _resolveCanonicalWorkspace(ChatSessionItem? target, String fallback) {

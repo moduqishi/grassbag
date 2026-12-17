@@ -151,6 +151,7 @@ void showWorkspaceFilePreviewSheet(
     onApplyReference: onApplyReference,
     popOnApplyReference: popOnApplyReference,
     initialEditMode: initialEditMode,
+    temporaryOwner: temporaryOwner,
   );
 }
 
@@ -225,6 +226,7 @@ void showDeliverableFilePreviewSheet(
   String? path,
   String subtitle = '生成产物',
   String sizeLabel = '',
+  ChatSessionScope? temporaryOwner,
 }) {
   final parsed = path != null && path.trim().isNotEmpty
       ? parseFilePathAnchor(path)
@@ -244,6 +246,7 @@ void showDeliverableFilePreviewSheet(
     subtitle: sub,
     initialLine: parsed?.startLine,
     highlightEndLine: parsed?.endLine,
+    temporaryOwner: temporaryOwner,
   );
 }
 
@@ -261,30 +264,43 @@ void showUnifiedFilePreviewSheet(
   ChatSessionScope? temporaryOwner,
 }) {
   final displayTitle = (title != null && title.trim().isNotEmpty) ? title.trim() : source.name;
-  final owner = androidTemporaryPreviewOwner(context);
-  if (temporaryOwner != null && owner != temporaryOwner) return;
+  final kind = classifyPreviewFile(
+    source.path ?? source.name,
+    mimeType: source.mimeType,
+  );
+  // Raster payloads use the same lease-owned renderer on every platform.
+  // Preserve the existing non-raster platform routing.
+  final owner = kind == PreviewFileKind.rasterImage
+      ? currentTemporaryPreviewOwner(context)
+      : androidTemporaryPreviewOwner(context);
+  if (!context.mounted || (temporaryOwner != null && owner != temporaryOwner)) {
+    return;
+  }
   if (owner != null) {
     // An uploaded attachment cannot be transferred to a different chat
     // by tapping its old widget during a navigation transition.
     if (source.sessionId != null && source.sessionId != owner.session) return;
-    final ctrl = ProviderScope.containerOf(context, listen: false)
-        .read(appProvider.notifier);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final ctrl = container.read(appProvider.notifier);
     showAndroidTemporaryAttachmentPreview(
       context,
       owner: owner,
       name: displayTitle,
       expectedBytes: source.bytes?.lengthInBytes ?? source.sizeBytes,
-      kind: classifyPreviewFile(
-        source.path ?? source.name,
-        mimeType: source.mimeType,
-      ),
+      kind: kind,
       readBytes: () async {
+        // A route may build after the opening turn or session was replaced.
+        if (container.read(appProvider).chatScope != owner) return null;
         if (source.bytes != null) return source.bytes;
+        final sid = owner.session;
+        final hasSession = sid != null && sid.isNotEmpty &&
+            !sid.startsWith('pending-session-');
         final id = source.attachmentId;
         if (id != null) {
+          if (!hasSession) return null;
           return ctrl.downloadSessionAttachment(
             id,
-            sessionId: owner.session,
+            sessionId: sid,
             mediaType: source.mimeType,
             sizeBytes: source.sizeBytes,
             width: source.width,
@@ -299,11 +315,7 @@ void showUnifiedFilePreviewSheet(
           ));
         }
         final path = source.path;
-        final sid = owner.session;
-        if (sid == null || sid.startsWith('pending-session-') ||
-            path == null || path.isEmpty) {
-          return null;
-        }
+        if (!hasSession || path == null || path.isEmpty) return null;
         return ctrl.readWorkspaceFileBytes(path);
       },
     );

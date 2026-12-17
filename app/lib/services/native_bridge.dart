@@ -1790,12 +1790,12 @@ class GrassBagNativeBridge {
     });
   }
 
-  /// Purges any local temporary camera/PDF-preview/share files cached in temp directories
-  /// and scrubs ephemeral session traces from native audit buffers when closing a Temporary Chat.
-  Future<void> clearEphemeralTempFiles({List<String> sessionIds = const []}) async {
-    if (!hasNativeChannel) return;
+  /// Requests cleanup of the platform's temporary files and native session traces.
+  /// A missing, unsupported or unreadable reply is unconfirmed, not success.
+  Future<bool?> clearEphemeralTempFiles({List<String> sessionIds = const []}) async {
+    if (!hasNativeChannel) return null;
     final cleanIds = sessionIds.where((id) => id.trim().isNotEmpty).toList(growable: false);
-    await _safeInvoke<bool>(
+    return _safeInvoke<bool>(
       'ephemeral.clearTempFiles',
       cleanIds.isEmpty ? null : <String, Object?>{'sessionIds': cleanIds},
     );

@@ -1505,12 +1505,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val rawSessionIds = (call.argument<List<*>>("sessionIds") ?: emptyList<Any?>())
                     .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 runBg(result) {
-                    runCatching {
-                        File(activity.cacheDir, "ephemeral_camera").deleteRecursively()
-                        File(activity.cacheDir, "ephemeral_share").deleteRecursively()
-                        if (rawSessionIds.isNotEmpty()) SafetyGate.scrubSessionTraces(rawSessionIds)
-                    }
-                    replySafe(result) { it.success(true) }
+                    val cleaned = TemporaryCacheCleanup.clear(
+                        activity.cacheDir, rawSessionIds, SafetyGate::scrubSessionTraces,
+                    )
+                    replySafe(result) { it.success(cleaned) }
                 }
             }
             "pdf.open" -> {

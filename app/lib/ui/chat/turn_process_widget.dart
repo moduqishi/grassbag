@@ -7941,16 +7941,37 @@ bool _canLoadPrivateModelImage(String raw, GrassBagController ctrl) {
       ctrl.isSameOriginAsActiveHost(raw);
 }
 
+typedef _GeneratedThumbnailScope = ({
+  ChatSessionScope chat,
+  String workspace,
+  String? scratch,
+});
+
+_GeneratedThumbnailScope _generatedThumbnailScope(GrassBagAppState state) => (
+      chat: state.chatScope,
+      workspace: state.activeWorkspace,
+      scratch: state.isTemporaryChat ? state.temporaryChatCwd : null,
+    );
+
+bool _hasMaterializedSession(ChatSessionScope scope) =>
+    scope.session?.isNotEmpty == true && !scope.session!.startsWith('pending-session-');
+
 // A temporary result cannot adopt an ordinary identity when an older
 // bubble is still mounted during a route/turn transition.
 class _ModelTurnOrigin extends InheritedWidget {
-  const _ModelTurnOrigin({required this.privateOwner, required super.child});
+  const _ModelTurnOrigin({
+    required this.privateOwner,
+    required this.thumbnailScope,
+    required super.child,
+  });
 
   final ChatSessionScope? privateOwner;
+  final _GeneratedThumbnailScope thumbnailScope;
 
   @override
   bool updateShouldNotify(_ModelTurnOrigin oldWidget) =>
-      privateOwner != oldWidget.privateOwner;
+      privateOwner != oldWidget.privateOwner ||
+      thumbnailScope != oldWidget.thumbnailScope;
 }
 
 class _ModelTurnOwnership extends ConsumerStatefulWidget {
@@ -7964,29 +7985,42 @@ class _ModelTurnOwnership extends ConsumerStatefulWidget {
 
 class _ModelTurnOwnershipState extends ConsumerState<_ModelTurnOwnership> {
   ChatSessionScope? _owner;
+  late _GeneratedThumbnailScope _thumbnailScope;
 
   @override
   void initState() {
     super.initState();
-    final scope = ref.read(appProvider).chatScope;
-    if (scope.temporary) _owner = scope;
+    _thumbnailScope = _generatedThumbnailScope(ref.read(appProvider));
+    if (_thumbnailScope.chat.temporary) _owner = _thumbnailScope.chat;
   }
 
   @override
   Widget build(BuildContext context) {
-    final live = ref.watch(
-      appProvider.select((s) => s.isTemporaryChat ? s.chatScope : null),
-    );
+    final live = ref.watch(appProvider.select(_generatedThumbnailScope));
+    final chat = live.chat;
+    bool isSameTurnPromotion(ChatSessionScope prior) =>
+        prior.host == chat.host &&
+        prior.generation == chat.generation &&
+        prior.temporary == chat.temporary &&
+        !_hasMaterializedSession(prior) &&
+        _hasMaterializedSession(chat);
+
     final prior = _owner;
-    if (prior != null && live != null && prior.host == live.host &&
-        prior.generation == live.generation &&
-        (prior.session == null || prior.session!.startsWith('pending-session-')) &&
-        live.session != null && !live.session!.startsWith('pending-session-')) {
-      // The same new turn can be mounted before its real session ID exists.
-      // The host and generation are unchanged only for this promotion.
-      _owner = live;
+    if (prior != null && isSameTurnPromotion(prior)) {
+      _owner = chat;
     }
-    return _ModelTurnOrigin(privateOwner: _owner, child: widget.child);
+    // A reload or a change of host/workspace cannot reassign a mounted turn.
+    // The only rebind is the current turn acquiring its real session ID.
+    if (isSameTurnPromotion(_thumbnailScope.chat) &&
+        _thumbnailScope.workspace == live.workspace &&
+        (_thumbnailScope.scratch == null || _thumbnailScope.scratch == live.scratch)) {
+      _thumbnailScope = live;
+    }
+    return _ModelTurnOrigin(
+      privateOwner: _owner,
+      thumbnailScope: _thumbnailScope,
+      child: widget.child,
+    );
   }
 }
 
@@ -12311,6 +12345,9 @@ class _AssistantBodyState extends State<_AssistantBody>
       _cachedSourceText = widget.text;
     }
     final richBody = _cachedRichBody!;
+    final thumbnailScope = widget.deliverables.isEmpty
+        ? null
+        : context.dependOnInheritedWidgetOfExactType<_ModelTurnOrigin>()?.thumbnailScope;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -12360,7 +12397,13 @@ class _AssistantBodyState extends State<_AssistantBody>
               pressedScale: 0.975,
               enablePointerGlow: false,
               haptic: true,
-              onTap: () => widget.onDeliverableTap(item),
+              onTap: () {
+                final store = ProviderScope.containerOf(context, listen: false);
+                if (thumbnailScope != null &&
+                    _generatedThumbnailScope(store.read(appProvider)) == thumbnailScope) {
+                  widget.onDeliverableTap(item);
+                }
+              },
               child: GrassBagCard(
                 borderRadius: 22,
                 interactive: true,
@@ -12375,8 +12418,8 @@ class _AssistantBodyState extends State<_AssistantBody>
                           r'\.(?:png|jpe?g|webp|gif|bmp)$',
                           caseSensitive: false,
                         ).hasMatch(nameLow.isNotEmpty ? nameLow : pathStr);
-                        if (isImgDeliverable && pathStr.isNotEmpty) {
-                          return _WorkspaceImageMiniThumb(path: pathStr);
+                        if (isImgDeliverable && pathStr.isNotEmpty && thumbnailScope != null) {
+                          return _WorkspaceImageMiniThumb(path: pathStr, owner: thumbnailScope);
                         }
                         return GrassBagSquircleIcon(
                           icon: isImgDeliverable
@@ -17996,8 +18039,10 @@ class _ModifiedFilesWrapStrip extends ConsumerWidget {
 
 /// Compact 38x38 squircle thumbnail preview for image deliverables inside `_AssistantBody`.
 class _WorkspaceImageMiniThumb extends ConsumerStatefulWidget {
-  const _WorkspaceImageMiniThumb({required this.path});
+  const _WorkspaceImageMiniThumb({required this.path, required this.owner});
+
   final String path;
+  final _GeneratedThumbnailScope owner;
 
   @override
   ConsumerState<_WorkspaceImageMiniThumb> createState() => _WorkspaceImageMiniThumbState();
@@ -18005,41 +18050,89 @@ class _WorkspaceImageMiniThumb extends ConsumerStatefulWidget {
 
 class _WorkspaceImageMiniThumbState extends ConsumerState<_WorkspaceImageMiniThumb> {
   Uint8List? _bytes;
+  int _loadRevision = 0;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(covariant _WorkspaceImageMiniThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path || oldWidget.owner != widget.owner) {
+      _bytes = null;
+      unawaited(_load());
+    }
   }
 
   Future<void> _load() async {
+    final revision = ++_loadRevision;
     final epoch = _attachmentLoadEpoch;
     final path = widget.path;
-    final cacheKey = 'ws-deliv:$path';
-    final hit = _getCachedAttachmentBytes(cacheKey);
-    if (hit != null) {
-      _bytes = hit;
+    final owner = widget.owner;
+    final chat = owner.chat;
+    bool stillOwned() {
+      if (!mounted ||
+          revision != _loadRevision ||
+          epoch != _attachmentLoadEpoch ||
+          widget.path != path ||
+          widget.owner != owner) {
+        return false;
+      }
+      try {
+        return _generatedThumbnailScope(ref.read(appProvider)) == owner;
+      } on StateError {
+        return false;
+      }
+    }
+
+    if (!stillOwned()) return;
+    final controller = ref.read(appProvider.notifier);
+    if (chat.temporary
+        ? !_hasMaterializedSession(chat)
+        : controller.isEphemeralSessionId(chat.session)) {
       return;
     }
-    final dl = await ref.read(appProvider.notifier).readWorkspaceFileBytes(path);
-    if (!mounted || epoch != _attachmentLoadEpoch || widget.path != path) return;
-    if (dl != null && dl.isNotEmpty) {
-      _putCachedAttachmentBytes(cacheKey, dl);
-      setState(() => _bytes = dl);
+
+    // Only ordinary thumbnails participate in the bounded shared bytes LRU.
+    // Serialize the full scope so filenames and delimiter characters cannot collide.
+    final cacheKey = chat.temporary
+        ? null
+        : 'ws-deliv:${jsonEncode([chat.host, chat.session, chat.generation, owner.workspace, path])}';
+    if (cacheKey != null) {
+      final hit = _getCachedAttachmentBytes(cacheKey);
+      if (hit != null) {
+        _bytes = hit;
+        return;
+      }
     }
+    final bytes = await controller.readWorkspaceFileBytes(path);
+    if (!stillOwned() || bytes == null || bytes.isEmpty ||
+        (chat.temporary && bytes.lengthInBytes > temporaryAttachmentMaxInputBytes)) {
+      return;
+    }
+    if (cacheKey != null) _putCachedAttachmentBytes(cacheKey, bytes);
+    setState(() => _bytes = bytes);
   }
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    if (_bytes == null) {
-      return GrassBagSquircleIcon(
-        icon: CupertinoIcons.photo_fill,
-        color: t.ok,
-        size: 38,
-        iconSize: 18,
-      );
-    }
+    final owner = widget.owner;
+    final owned = ref.watch(
+      appProvider.select((s) => _generatedThumbnailScope(s) == owner),
+    );
+    final placeholder = GrassBagSquircleIcon(
+      icon: CupertinoIcons.photo_fill,
+      color: t.ok,
+      size: 38,
+      iconSize: 18,
+    );
+    if (!owned) _bytes = null;
+    final bytes = _bytes;
+    if (bytes == null) return placeholder;
     return SizedBox(
       width: 38,
       height: 38,
@@ -18053,12 +18146,20 @@ class _WorkspaceImageMiniThumbState extends ConsumerState<_WorkspaceImageMiniThu
         ),
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(11),
-          child: Image.memory(
-            _bytes!,
-            fit: BoxFit.cover,
-            cacheWidth: 114,
-            gaplessPlayback: true,
-          ),
+          child: owner.chat.temporary
+              ? TemporaryAttachmentRaster(
+                  owner: owner.chat,
+                  bytes: bytes,
+                  fallback: placeholder,
+                  fit: BoxFit.cover,
+                  maxEdge: 114,
+                )
+              : Image.memory(
+                  bytes,
+                  fit: BoxFit.cover,
+                  cacheWidth: 114,
+                  gaplessPlayback: true,
+                ),
         ),
       ),
     );

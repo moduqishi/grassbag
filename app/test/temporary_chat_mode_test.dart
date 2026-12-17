@@ -37,6 +37,10 @@ class _MockEphemeralHost {
   final List<String> deletedEphemeralIds = [];
   final List<String> deletedNormalIds = [];
   final deleteResults = <String, Map<String, dynamic>>{};
+  Map<String, dynamic>? ephemeralDeleteResult;
+  int ephemeralDeleteStatus = 200;
+  Completer<void>? pauseEphemeralDelete;
+  final completedEphemeralDeletes = <String>[];
   Completer<void>? holdInboxRead;
   Completer<void>? holdAttachment;
   final attachmentReads = <String?>[];
@@ -716,6 +720,14 @@ class _MockEphemeralHost {
         final sid = Uri.decodeComponent(path.substring('/gbridge/v1/sessions/'.length));
         if (req.uri.queryParameters['ephemeral'] == 'true') {
           deletedEphemeralIds.add(sid);
+          final response = ephemeralDeleteResult;
+          final outcome = ephemeralDeleteStatus;
+          await pauseEphemeralDelete?.future;
+          if (response != null) {
+            await resJson({'v': 1, ...response}, status: outcome);
+            completedEphemeralDeletes.add(sid);
+            return;
+          }
         } else {
           deletedNormalIds.add(sid);
           final response = deleteResults[sid];
@@ -1153,6 +1165,216 @@ void main() {
         await tester.pump(const Duration(seconds: 12));
       }
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  for (final cleanup in ['confirmed', 'pending', 'absent', 'partial', 'wrong-session', 'legacy']) {
+    test('temporary exit waits for a host cleanup receipt: $cleanup', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final gate = Completer<void>();
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = 'synthetic ordinary history'
+        ..retainOnReload = true
+        ..pauseEphemeralDelete = gate
+        ..ephemeralDeleteStatus = cleanup == 'pending' ? 409 : 200
+        ..ephemeralDeleteResult = switch (cleanup) {
+          'pending' => {
+              'error': {
+                'code': 'gbridge/ephemeral_cleanup_pending',
+                'message': 'fixture-only cleanup detail',
+              },
+            },
+          'absent' => {'deleted': false, 'ephemeral': true, 'absent': true},
+          'legacy' => {'deleted': true, 'ephemeral': true},
+          _ => {
+              'deleted': true,
+              'ephemeral': true,
+              'purged': {
+                'purged': true,
+                'sessionIds': [
+                  cleanup == 'wrong-session' ? 'ephem-somewhere-else' : 'ephem-live-1',
+                ],
+                'deletedWorkDir': cleanup != 'partial',
+              },
+            },
+        };
+      final ctrl = await connectTemporary(host);
+      expect(await ctrl.sendPrompt('synthetic private prompt'), isTrue);
+      final privateId = ctrl.state.activeSessionId;
+
+      try {
+        ctrl.exitTemporaryChat();
+        expect(ctrl.state.isTemporaryChat, isFalse);
+        expect(ctrl.state.activeSessionId, isNull);
+        expect(ctrl.state.turns, isEmpty);
+        expect(ctrl.state.toast?.text, '已退出临时聊天，正在确认主机清理');
+
+        await waitUntil(() => host.deletedEphemeralIds.isNotEmpty);
+        expect(host.deletedEphemeralIds, [privateId]);
+        gate.complete();
+
+        final message = cleanup == 'confirmed'
+            ? '已退出临时聊天模式'
+            : '已退出临时聊天，主机清理未确认';
+        await waitUntil(() => ctrl.state.toast?.text == message);
+        expect(ctrl.state.toast?.text, message);
+        expect(ctrl.state.toast?.tone,
+            cleanup == 'confirmed' ? ToastTone.info : ToastTone.warn);
+        expect(ctrl.state.toast?.detail, isNull);
+        expect(host.deletedNormalIds, isEmpty);
+        expect(ctrl.state.sessions.any((s) => s.id == 'sess-saved-1'), isTrue);
+        ctrl.selectSession('sess-saved-1');
+        await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+        expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+      }
+    });
+  }
+
+  const cleanupChannel = MethodChannel('dev.grassbag/native');
+
+  void mockAndroidCleanup(Future<Object?> Function(String?) reply) {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    messenger.setMockMethodCallHandler(cleanupChannel, (call) async {
+      if (call.method != 'ephemeral.clearTempFiles') return null;
+      final ids = (call.arguments as Map?)?['sessionIds'] as List?;
+      return reply(ids?.single as String?);
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(cleanupChannel, null);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
+  Map<String, dynamic> cleanupReceipt(String id) => {
+        'deleted': true,
+        'ephemeral': true,
+        'purged': {
+          'purged': true,
+          'sessionIds': [id],
+          'deletedWorkDir': true,
+        },
+      };
+
+  for (final hostOk in [true, false]) {
+    for (final local in ['true', 'false', 'null', 'missing', 'legacy-type']) {
+      test('Android temporary exit combines receipts: host=$hostOk local=$local', () async {
+        final hostGate = Completer<void>();
+        final localGate = Completer<void>();
+        final localIds = <String?>[];
+        mockAndroidCleanup((id) async {
+          localIds.add(id);
+          await localGate.future;
+          if (local == 'missing') throw MissingPluginException();
+          return switch (local) {
+            'true' => true,
+            'false' => false,
+            'legacy-type' => 'cleared',
+            _ => null,
+          };
+        });
+        final host = _MockEphemeralHost()
+          ..retainOnReload = true
+          ..pauseEphemeralDelete = hostGate
+          ..ephemeralDeleteStatus = hostOk ? 200 : 409
+          ..ephemeralDeleteResult = hostOk ? cleanupReceipt('ephem-live-1') : {'error': 'pending'};
+        final ctrl = await connectTemporary(host);
+        expect(await ctrl.sendPrompt('synthetic'), isTrue);
+        try {
+          ctrl.exitTemporaryChat();
+          expect(ctrl.state.isTemporaryChat, isFalse);
+          expect(ctrl.state.turns, isEmpty);
+          const waiting = '已退出临时聊天，正在确认清理';
+          expect(ctrl.state.toast?.text, waiting);
+          await waitUntil(() => host.deletedEphemeralIds.isNotEmpty && localIds.isNotEmpty);
+          expect(host.deletedEphemeralIds, ['ephem-live-1']);
+          expect(localIds, ['ephem-live-1']);
+          hostGate.complete();
+          await waitUntil(() => host.completedEphemeralDeletes.isNotEmpty);
+          expect(ctrl.state.toast?.text, waiting);
+          localGate.complete();
+
+          final issues = [
+            if (!hostOk) '主机清理未确认',
+            if (local == 'false') '本机清理未完成' else if (local != 'true') '本机清理未确认',
+          ];
+          final expected = issues.isEmpty ? '已退出临时聊天模式' : '已退出临时聊天，${issues.join('，')}';
+          await waitUntil(() => ctrl.state.toast?.text == expected);
+          expect(ctrl.state.toast?.text, expected);
+          expect(ctrl.state.toast?.tone, issues.isEmpty ? ToastTone.info : ToastTone.warn);
+          expect(ctrl.state.toast?.detail, isNull);
+          expect(host.deletedNormalIds, isEmpty);
+        } finally {
+          if (!hostGate.isCompleted) hostGate.complete();
+          if (!localGate.isCompleted) localGate.complete();
+        }
+      });
+    }
+  }
+
+  test('Android temporary exit without a host session still checks local cleanup', () async {
+    final localIds = <String?>[];
+    mockAndroidCleanup((id) async {
+      localIds.add(id);
+      return false;
+    });
+    final host = _MockEphemeralHost();
+    final ctrl = await connectTemporary(host);
+    expect(ctrl.state.activeSessionId, isNull);
+    ctrl.exitTemporaryChat();
+    const expected = '已退出临时聊天，本机清理未完成';
+    await waitUntil(() => ctrl.state.toast?.text == expected);
+    expect(ctrl.state.toast?.text, expected);
+    expect(localIds, [null]);
+    expect(host.deletedEphemeralIds, isEmpty);
+    expect(host.deletedNormalIds, isEmpty);
+  });
+
+  for (final delayed in ['host', 'local']) {
+    test('Android temporary exit ignores a stale $delayed receipt after a newer exit', () async {
+      final gate = Completer<void>();
+      final oldLocalReturned = Completer<void>();
+      mockAndroidCleanup((id) async {
+        if (id != 'ephem-live-1' || delayed != 'local') return true;
+        await gate.future;
+        oldLocalReturned.complete();
+        return false;
+      });
+      final host = _MockEphemeralHost()
+        ..retainOnReload = true
+        ..pauseEphemeralDelete = delayed == 'host' ? gate : null
+        ..ephemeralDeleteStatus = delayed == 'host' ? 409 : 200
+        ..ephemeralDeleteResult = delayed == 'host' ? {'error': 'pending'} : cleanupReceipt('ephem-live-1');
+      final ctrl = await connectTemporary(host);
+      expect(await ctrl.sendPrompt('synthetic first'), isTrue);
+      try {
+        ctrl.exitTemporaryChat();
+        await waitUntil(() => host.deletedEphemeralIds.contains('ephem-live-1'));
+        expect(host.deletedEphemeralIds, ['ephem-live-1']);
+        ctrl.startTemporaryChat(announce: false);
+        host
+          ..pauseEphemeralDelete = null
+          ..ephemeralDeleteStatus = 200
+          ..ephemeralDeleteResult = cleanupReceipt('ephem-live-2');
+        expect(await ctrl.sendPrompt('synthetic second'), isTrue);
+        expect(ctrl.state.activeSessionId, 'ephem-live-2');
+        ctrl.exitTemporaryChat();
+        await waitUntil(() => ctrl.state.toast?.text == '已退出临时聊天模式');
+        expect(ctrl.state.toast?.text, '已退出临时聊天模式');
+        final latestNoticeId = ctrl.state.toast?.id;
+        gate.complete();
+        await waitUntil(() => delayed == 'host'
+            ? host.completedEphemeralDeletes.contains('ephem-live-1')
+            : oldLocalReturned.isCompleted);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(ctrl.state.toast?.id, latestNoticeId);
+        expect(ctrl.state.toast?.text, '已退出临时聊天模式');
+        expect(host.deletedNormalIds, isEmpty);
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+      }
+    });
   }
 
   for (final grant in [true, false]) {

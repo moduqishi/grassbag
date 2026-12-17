@@ -35,7 +35,7 @@ enum AndroidRuntimeStep {
   /// Null means a different host/platform, or already connected. No new
   /// listeners on logs or message contents are needed for this selector.
   static AndroidRuntimeStep? read(GrassBagAppState s) {
-    if (!GrassBagNativeBridge.instance.isAndroidNative || !s.activeHost.isLocal) {
+    if (!GrassBagNativeBridge.instance.supportsMobileContainer || !s.activeHost.isLocal) {
       return null;
     }
     final rt = s.nativeRuntimeStatus;

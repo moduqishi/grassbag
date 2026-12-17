@@ -1,0 +1,40 @@
+#!/bin/sh
+# GrassBag iOS Alpine Container -> Native iOS Framework Offload RPC Client
+# Uses Alpine BusyBox `wget` against localhost `/v1/droid-plain` with per-boot Bearer auth.
+set -e
+
+if [ -f /etc/grassbag-rpc.env ]; then
+  . /etc/grassbag-rpc.env
+fi
+
+if [ -z "${IOS_NATIVE_RPC_PORT:-}" ] || [ -z "${IOS_NATIVE_RPC_TOKEN:-}" ]; then
+  echo "ios-rpc: native iOS container bridge is not active" >&2
+  exit 2
+fi
+
+ACTION="${1:-info}"
+shift || true
+
+ARGS_JOINED=""
+SEP=""
+for a in "$@"; do
+  ENC="$(printf '%s' "$a" | base64 | tr -d '\r\n')"
+  ARGS_JOINED="${ARGS_JOINED}${SEP}${ENC}"
+  SEP=","
+done
+
+STDIN_B64=""
+if [ ! -t 0 ] && { [ "$ACTION" = "clip" ] || [ "$ACTION" = "notify" ] || [ "$ACTION" = "tts" ] || [ "$ACTION" = "share" ] || [ "$ACTION" = "node" ]; }; then
+  if [ "$#" -eq 0 ] || [ "$ACTION" = "node" ]; then
+    STDIN_B64="$(cat | base64 | tr -d '\r\n')"
+  fi
+fi
+
+CWD_ENC="$(pwd | base64 | tr -d '\r\n')"
+PAYLOAD="action=${ACTION}&cwd=${CWD_ENC}&args=${ARGS_JOINED}&stdin=${STDIN_B64}"
+
+exec wget -qO- \
+  --header="Authorization: Bearer ${IOS_NATIVE_RPC_TOKEN}" \
+  --header="Content-Type: application/x-www-form-urlencoded" \
+  --post-data="${PAYLOAD}" \
+  "http://127.0.0.1:${IOS_NATIVE_RPC_PORT}/v1/droid-plain"

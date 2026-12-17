@@ -21,7 +21,7 @@ String? _presetWriteHint(GrassBagAppState state) {
     return state.activeHost.directMode ? '直连仅支持浏览和切换。保存需启用 dsh-gbridge。' : null;
   }
   if (state.activeHost.isLocal &&
-      GrassBagNativeBridge.instance.isAndroidNative &&
+      GrassBagNativeBridge.instance.supportsMobileContainer &&
       state.nativeStatusHydrated &&
       !state.nativeRuntimeStatus.initialized) {
     return '可先编辑，保存前请部署并连接本机引擎。';

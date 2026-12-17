@@ -1,0 +1,6 @@
+#!/bin/sh
+# Wrapper so `/bin/bash` scripts work out-of-the-box before `apk add bash` is run in Alpine.
+if [ -x /usr/bin/bash ]; then
+  exec /usr/bin/bash "$@"
+fi
+exec /bin/sh "$@"

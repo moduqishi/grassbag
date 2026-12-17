@@ -1,9 +1,11 @@
 import AVFoundation
+import AudioToolbox
 import CoreGraphics
 import CoreLocation
 import Darwin
 import Flutter
 import Foundation
+import GrassBagIosContainer
 import PDFKit
 import Photos
 import PhotosUI
@@ -467,6 +469,10 @@ final class GrassBagIosBridge: NSObject,
   private override init() {
     super.init()
     ttsSynth.delegate = self
+    IosRuntimeController.shared.offloadDelegate = self
+    IosRuntimeController.shared.onEmitEvent = { [weak self] type, data in
+      self?.emitEvent(type, data: data)
+    }
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -806,6 +812,154 @@ final class GrassBagIosBridge: NSObject,
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
       }
       result(true)
+
+    // 10. iOS Dual-Layer Local DSH Container (`NodeMobile 24` + `iSH-ARM64` Alpine) & PTY Terminal
+    case "runtime.status":
+      let forRebuild = (args["forRebuild"] as? Bool) == true
+      DispatchQueue.global(qos: .userInitiated).async {
+        let status = IosRuntimeController.shared.getStatus(forRebuild: forRebuild)
+        DispatchQueue.main.async { result(status) }
+      }
+    case "runtime.bootstrap":
+      IosRuntimeController.shared.bootstrapRuntime { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.cancelBootstrap":
+      result(IosRuntimeController.shared.cancelBootstrap())
+    case "runtime.setRuntimeMirror":
+      let url = (args["url"] as? String) ?? ""
+      result(IosRuntimeController.shared.setRuntimeMirrorUrl(url))
+    case "runtime.startEngine":
+      IosRuntimeController.shared.startEngine { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.stopEngine":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.stopEngine()
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.restartEngine":
+      IosRuntimeController.shared.restartEngine { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.ensureHealthy":
+      let trigger = (args["trigger"] as? String) ?? "flutter"
+      let allowRestart = (args["allowRestart"] as? Bool) ?? true
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.ensureLocalEngineHealthy(trigger: trigger, allowRestart: allowRestart)
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.enableLocalWebUi":
+      IosRuntimeController.shared.enableLocalWebUi { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.cleanCache":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.cleanCache()
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.rebuildContainer":
+      let token = args["rebuildToken"] as? String
+      IosRuntimeController.shared.rebuildContainerPreserveHome(rebuildToken: token) { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.engineLogs":
+      result(IosRuntimeController.shared.getEngineLogs())
+    case "runtime.upgradeAb":
+      let version = (args["version"] as? String) ?? "0.3.0-rc.2"
+      let remoteUrl = args["remoteUrl"] as? String
+      IosRuntimeController.shared.performAbUpgrade(version: version, remoteUrl: remoteUrl) { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.rollback":
+      IosRuntimeController.shared.rollbackLkg { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.setExecutor":
+      let mode = (args["mode"] as? String) ?? "ish+nodemobile"
+      result(IosRuntimeController.shared.setExecutorMode(mode))
+    case "runtime.setSdcardMounted":
+      result(["ok": true, "status": IosRuntimeController.shared.getStatus()])
+    case "runtime.setSystemProxy":
+      let enabled = (args["enabled"] as? Bool) ?? false
+      result(IosRuntimeController.shared.setSystemProxy(enabled))
+    case "runtime.installToolkit":
+      let id = (args["id"] as? String) ?? ""
+      let packages = (args["packages"] as? [String]) ?? []
+      IosRuntimeController.shared.installToolkit(id: id, packages: packages) { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.exportBackup":
+      let pass = (args["passphrase"] as? String) ?? ""
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.exportEncryptedBackup(passphrase: pass)
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.listBackups":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.listEncryptedBackups()
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.previewBackup":
+      let path = (args["path"] as? String) ?? ""
+      let pass = (args["passphrase"] as? String) ?? ""
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.previewEncryptedBackup(path: path, passphrase: pass)
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.restoreBackup":
+      let path = (args["path"] as? String) ?? ""
+      let pass = (args["passphrase"] as? String) ?? ""
+      IosRuntimeController.shared.restoreEncryptedBackup(path: path, passphrase: pass) { res in
+        DispatchQueue.main.async { result(res) }
+      }
+    case "runtime.shareBackupFile":
+      let path = (args["path"] as? String) ?? ""
+      let filename = (args["filename"] as? String) ?? "GrassBag-iOS-Backup.gbag.enc"
+      let fileUrl = URL(fileURLWithPath: path)
+      guard FileManager.default.fileExists(atPath: fileUrl.path) else {
+        result(false)
+        return
+      }
+      presentShareSheet(items: [fileUrl], args: ["subject": filename], result: result)
+
+    case "term.start":
+      let tabId = (args["tabId"] as? String) ?? "local-1"
+      let cwd = args["cwd"] as? String
+      let cols = (args["cols"] as? NSNumber)?.intValue ?? 80
+      let rows = (args["rows"] as? NSNumber)?.intValue ?? 24
+      DispatchQueue.global(qos: .userInitiated).async {
+        let res = IosRuntimeController.shared.startLocalShell(tabId: tabId, cwd: cwd, cols: cols, rows: rows)
+        DispatchQueue.main.async { result(res) }
+      }
+    case "term.write":
+      let tabId = (args["tabId"] as? String) ?? "local-1"
+      let data = (args["data"] as? String) ?? ""
+      DispatchQueue.global(qos: .userInitiated).async {
+        let ok = IosRuntimeController.shared.writeLocalShell(tabId: tabId, data: data)
+        DispatchQueue.main.async { result(ok) }
+      }
+    case "term.resize":
+      let tabId = (args["tabId"] as? String) ?? "local-1"
+      let cols = (args["cols"] as? NSNumber)?.intValue ?? 80
+      let rows = (args["rows"] as? NSNumber)?.intValue ?? 24
+      DispatchQueue.global(qos: .userInitiated).async {
+        let ok = IosRuntimeController.shared.resizeLocalShell(tabId: tabId, cols: cols, rows: rows)
+        DispatchQueue.main.async { result(ok) }
+      }
+    case "term.signal":
+      let tabId = (args["tabId"] as? String) ?? "local-1"
+      let sig = (args["signal"] as? String) ?? "SIGINT"
+      DispatchQueue.global(qos: .userInitiated).async {
+        let ok = IosRuntimeController.shared.signalLocalShell(tabId: tabId, signal: sig)
+        DispatchQueue.main.async { result(ok) }
+      }
+    case "term.close":
+      let tabId = (args["tabId"] as? String) ?? "local-1"
+      DispatchQueue.global(qos: .userInitiated).async {
+        IosRuntimeController.shared.closeLocalShell(tabId: tabId)
+        DispatchQueue.main.async { result(true) }
+      }
 
     default:
       result(FlutterMethodNotImplemented)
@@ -2128,5 +2282,80 @@ final class GrassBagIosBridge: NSObject,
       "accuracy": 0.0,
       "message": error.localizedDescription,
     ])
+  }
+}
+
+extension GrassBagIosBridge: IosNativeOffloadDelegate {
+  func offloadDeviceInfo() -> [String: Any] {
+    var out = currentPowerThermalMap()
+    DispatchQueue.main.sync {
+      UIDevice.current.isBatteryMonitoringEnabled = true
+      out["deviceModel"] = UIDevice.current.model
+      out["systemName"] = UIDevice.current.systemName
+      out["systemVersion"] = UIDevice.current.systemVersion
+      out["idiom"] = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+      out["batteryLevel"] = UIDevice.current.batteryLevel
+    }
+    return out
+  }
+
+  func offloadReadClipboard() -> String {
+    var text = ""
+    DispatchQueue.main.sync {
+      text = UIPasteboard.general.string ?? ""
+    }
+    return text
+  }
+
+  func offloadWriteClipboard(_ text: String) {
+    DispatchQueue.main.async {
+      UIPasteboard.general.string = text
+    }
+  }
+
+  func offloadNotify(title: String, body: String) {
+    postLocalNotification(args: ["title": title, "text": body], result: { _ in })
+  }
+
+  func offloadSpeakTts(_ text: String) {
+    DispatchQueue.main.async { [weak self] in
+      self?.speakTts(text: text, utteranceId: UUID().uuidString)
+    }
+  }
+
+  func offloadOpenUrl(_ urlString: String) -> Bool {
+    guard let url = URL(string: urlString) else { return false }
+    DispatchQueue.main.async {
+      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+    return true
+  }
+
+  func offloadShareText(_ text: String) {
+    DispatchQueue.main.async { [weak self] in
+      self?.presentShareSheet(items: [text], args: [:], result: { _ in })
+    }
+  }
+
+  func offloadVibrate() {
+    DispatchQueue.main.async {
+      AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+    }
+  }
+
+  func offloadCurrentLocation() -> [String: Any] {
+    let sem = DispatchSemaphore(value: 0)
+    var payload: [String: Any] = ["available": false]
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { sem.signal(); return }
+      self.requestCurrentLocationIos { res in
+        if let dict = res as? [String: Any] {
+          payload = dict
+        }
+        sem.signal()
+      }
+    }
+    _ = sem.wait(timeout: .now() + 9.0)
+    return payload
   }
 }

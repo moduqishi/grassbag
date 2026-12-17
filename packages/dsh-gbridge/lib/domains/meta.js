@@ -97,7 +97,7 @@ export function detectDshVersion(ctx) {
 }
 
 export function resolveLocalWebServerInfo(ctx) {
-  const ws = ctx?.get?.('webServer') ?? ctx?.webServer ?? null;
+  const ws = (typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer) ?? null;
   if (!ws) {
     return { available: false, host: '127.0.0.1', port: null, origin: null, canProxyOnLan: false };
   }
@@ -144,7 +144,7 @@ export function resolveLocalWebServerInfo(ctx) {
     ? '127.0.0.1'
     : (host.includes(':') && !host.startsWith('[') ? `[${host}]` : host);
   const origin = port ? `http://${cleanHost}:${port}` : null;
-  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  const conn = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection;
   const hasFrontend = ctx?.get?.('clientModules') !== undefined || typeof conn?.authenticatedUrl === 'function';
   return {
     available: true,

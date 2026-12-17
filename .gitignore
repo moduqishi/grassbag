@@ -34,6 +34,9 @@ runtime/.staging/
 runtime/out/
 app/android/app/src/main/assets/runtime/*.gbag
 app/android/app/src/main/assets/runtime/runtime-manifest.json
+app/ios/LocalPackages/GrassBagIosContainer/Vendor/
+app/ios/LocalPackages/GrassBagIosContainer/Resources/runtime/*.gbag
+app/ios/LocalPackages/GrassBagIosContainer/Resources/runtime/runtime-manifest.json
 
 # Local secrets & logs
 .env

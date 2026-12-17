@@ -609,9 +609,9 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
     bool? isAndroidOverride,
     bool userStoppedLocalEngine = false,
   }) {
-    final isAndroid = isAndroidOverride ?? GrassBagNativeBridge.instance.isAndroidNative;
+    final isMobile = isAndroidOverride ?? GrassBagNativeBridge.instance.supportsMobileContainer;
     final isLocalActive = s.hosts.isEmpty || s.activeHost.isLocal;
-    if (isAndroid && isLocalActive && !s.nativeStatusHydrated) {
+    if (isMobile && isLocalActive && !s.nativeStatusHydrated) {
       return false;
     }
     if (s.connectionPhase == ConnectionPhase.connecting ||
@@ -625,7 +625,7 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
       // On an initialized local container that wasn't explicitly stopped by the user,
       // wait until the container actually boots AND connects (closes the race where splash
       // exited while `prewarmInBackground` hadn't yet transitioned `stopped -> starting`!).
-      if (isAndroid &&
+      if (isMobile &&
           rt.initialized &&
           !userStoppedLocalEngine &&
           rt.engineState != 'error' &&
@@ -666,14 +666,14 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
     bool? isAndroidOverride,
     bool userStoppedLocalEngine = false,
   }) {
-    final isAndroid = isAndroidOverride ?? GrassBagNativeBridge.instance.isAndroidNative;
+    final isMobile = isAndroidOverride ?? GrassBagNativeBridge.instance.supportsMobileContainer;
     final isLocalActive = s.hosts.isEmpty || s.activeHost.isLocal;
     final hasHardError = s.connectionPhase == ConnectionPhase.error ||
         (isLocalActive && s.nativeRuntimeStatus.engineState == 'error');
     if (hasHardError) {
       return const Duration(milliseconds: 450);
     }
-    final bootingLocalContainer = isAndroid &&
+    final bootingLocalContainer = isMobile &&
         isLocalActive &&
         s.nativeStatusHydrated &&
         !userStoppedLocalEngine &&
@@ -864,7 +864,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
   bool _isOnboardingDecisionPending() {
     final s = ref.read(appProvider);
-    if (!GrassBagNativeBridge.instance.isAndroidNative) return false;
+    if (!GrassBagNativeBridge.instance.supportsMobileContainer) return false;
     if (s.onboardingCompleted || s.nativeRuntimeStatus.initialized) return false;
     if (s.hosts.any((h) => !h.isLocal)) return false;
     return !s.nativeStatusHydrated;

@@ -875,25 +875,21 @@ class _SettingsNavList extends ConsumerWidget {
         (curHost.isLocal && local.hasLocalUpdates)
             ? (t.isDark ? const Color(0xFFF0B24C) : const Color(0xFFB86C11))
             : (t.isDark ? const Color(0xFF63B4E4) : const Color(0xFF236185)),
-        GrassBagAppleNativeUi.isIosOrIpad ? '远程主机' : '本机与远程主机',
+        '本机与远程主机',
         curHost.needsAuth
             ? '待授权'
             : (curHost.lastError != null
                 ? '连接异常'
                 : ((curHost.isLocal && local.hasLocalUpdates)
                     ? '本机可更新 v${local.dshLatest}'
-                    : (curHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative
+                    : (curHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer
                         ? state.hostStatusBadge(local)
-                        : (GrassBagAppleNativeUi.isIosOrIpad && curHost.isLocal
-                            ? (state.hosts.where((h) => !h.isLocal).isEmpty
-                                ? '待添加电脑主机'
-                                : '已保存 ${state.hosts.where((h) => !h.isLocal).length} 台')
-                            : '${curHost.name} · ${state.hosts.length} 台')))),
+                        : '${curHost.name} · ${state.hosts.length} 台'))),
         (!curHost.isConnectedUsable && !curHost.needsAuth) ||
             state.hostHasError(curHost) ||
             (curHost.isLocal && local.hasLocalUpdates) ||
             (curHost.isLocal &&
-                GrassBagNativeBridge.instance.isAndroidNative &&
+                GrassBagNativeBridge.instance.supportsMobileContainer &&
                 !state.nativeRuntimeStatus.initialized),
       ),
       (
@@ -980,7 +976,7 @@ class _SettingsNavList extends ConsumerWidget {
     // The local detail normally lives under Hosts. Make it searchable directly
     // without adding a second permanent host row or switching the active host.
     final searchLocal = q.isNotEmpty &&
-        GrassBagNativeBridge.instance.isAndroidNative &&
+        GrassBagNativeBridge.instance.supportsMobileContainer &&
         !manifestSections.any((section) => section.id == SettingsSection.local.manifestId);
     final groups = [
       if (searchLocal)
@@ -2291,7 +2287,7 @@ class _SettingsDetailBody extends ConsumerWidget {
       case SettingsSection.hosts:
         final local = state.localHost;
         final rt = state.nativeRuntimeStatus;
-        final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
+        final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer;
         final isDeploying = isAndroidLocal &&
             state.runtimeProgressPct > 0 &&
             state.runtimeProgressPct < 100;
@@ -2299,7 +2295,6 @@ class _SettingsDetailBody extends ConsumerWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
             GrassBagGroupedSection(
               header: GrassBagAppleNativeUi.isMacOs
                   ? '本机 Mac 引擎（Local DSH）'
@@ -2465,7 +2460,6 @@ class _SettingsDetailBody extends ConsumerWidget {
               ],
             ),
             const SizedBox(height: 18),
-            ],
             if (remotes.isNotEmpty) ...[
               GrassBagGroupedSection(
                 header: '远程主机（免插件直连或管理凭证）',
@@ -2658,7 +2652,7 @@ class _SettingsDetailBody extends ConsumerWidget {
             ),
             // Native engine logs and bundled Ubuntu version belong to this
             // Android installation, never to a paired or direct host.
-            if (state.activeHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) ...[
+            if (state.activeHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) ...[
               const SizedBox(height: 14),
               const _EngineLogsConsole(showSummaryWhenEmpty: true, maxLines: 12),
             ],
@@ -3832,7 +3826,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final appState = ref.read(appProvider);
       final rt = appState.nativeRuntimeStatus;
       final macCatalog = appState.macDshCatalog;
-      final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
+      final isAndroidOnlyLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
+      final isIosLocal = !kIsWeb && GrassBagNativeBridge.instance.isIosNative;
+      final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer;
       final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
       final progressStage = appState.runtimeProgressStage;
       final coreUpdateRunning = isAndroidLocal && progressStage.startsWith('upgrade_');
@@ -4258,21 +4254,23 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     ),
                     title: const Text('gbridge 内置连接桥'),
                     subtitle: Text(rt.localBridgeIdentityLabel),
-                    trailing: _runtimeCheckButton(
-                      tier: tier,
-                      checking: _checkingLocalBridge,
-                      latest: result?.sameBuild == true,
-                      failed: result?.error == true,
-                      alternateLabel: !_checkingLocalBridge && includesBridge ? '更新 App' : null,
-                      onCheck: () {
-                        if (includesBridge &&
-                            ref.read(appProvider).appUpdateInfo?.versionKey == offer.versionKey) {
-                          unawaited(showAppUpdateSheet(context, ref));
-                        } else {
-                          unawaited(_checkLocalBridge());
-                        }
-                      },
-                    ),
+                    trailing: isAndroidOnlyLocal
+                        ? _runtimeCheckButton(
+                            tier: tier,
+                            checking: _checkingLocalBridge,
+                            latest: result?.sameBuild == true,
+                            failed: result?.error == true,
+                            alternateLabel: !_checkingLocalBridge && includesBridge ? '更新 App' : null,
+                            onCheck: () {
+                              if (includesBridge &&
+                                  ref.read(appProvider).appUpdateInfo?.versionKey == offer.versionKey) {
+                                unawaited(showAppUpdateSheet(context, ref));
+                              } else {
+                                unawaited(_checkLocalBridge());
+                              }
+                            },
+                          )
+                        : Text('已内置', style: TextStyle(fontSize: 12, color: t.ok)),
                   );
                 }),
               if (isAndroidLocal && rt.canRollback && rt.dshPrevVersion.isNotEmpty)
@@ -4489,6 +4487,19 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               header: '本机容器初始化与维护',
               dividerIndent: 62,
               children: [
+                if (isIosLocal)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.bolt_fill,
+                      color: t.primary,
+                      size: 34,
+                      iconSize: 16,
+                    ),
+                    title: const Text('双层容器运行架构'),
+                    subtitle: const Text('NodeMobile 24 原生执行 DSH 核心，iSH-ARM64 运行 Alpine 终端与 Linux 工具'),
+                    trailing: Text('iSH + NodeMobile', style: TextStyle(fontSize: 12, color: t.text3)),
+                  )
+                else
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
                     icon: CupertinoIcons.bolt_fill,
@@ -4611,6 +4622,19 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   ),
                   onTap: () => showRuntimeMirrorSheet(context, ref),
                 ),
+                if (isIosLocal)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.folder_fill,
+                      color: t.ok,
+                      size: 34,
+                      iconSize: 16,
+                    ),
+                    title: const Text('系统「文件」App 共享工作区'),
+                    subtitle: const Text('已在系统「文件 → 我的 iPhone/iPad → GrassBag」开放共享目录'),
+                    trailing: Text('已开启', style: TextStyle(fontSize: 12, color: t.ok)),
+                  )
+                else
                 Builder(
                   builder: (_) {
                     final needsStoragePerm = GrassBagNativeBridge.instance.isAndroidNative &&
@@ -4693,7 +4717,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   subtitle: Text(
                     containerMaintenanceBlocked
                         ? '正在更新 DSH，更新结束后可校验或修复'
-                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? 'Ubuntu 24.04.5 + Node 24 + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 Ubuntu 24.04.5 + Node 24 + DSH')}',
+                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? '${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 ${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + DSH')}',
                   ),
                   trailing: _SmallPill(
                     label: rt.initialized
@@ -4730,7 +4754,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   title: const Text('保留 /root 重建容器'),
                   subtitle: Text(containerMaintenanceBlocked
                       ? '正在更新 DSH，更新结束后可重建'
-                      : '重装 Ubuntu，保留 /root 下的项目、密钥和对话'),
+                      : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 下的项目、密钥和对话'),
                   showChevron: !containerMaintenanceBlocked,
                   onTap: containerMaintenanceBlocked ? null : () async {
                     if (_confirmingRebuild) return;
@@ -5112,7 +5136,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       insideGlass: true,
                       onTap: () => ctrl.probeAndRefreshHost(host.id),
                     ),
-                    if (!host.isLocal && !GrassBagAppleNativeUi.isIosOrIpad) ...[
+                    if (!host.isLocal) ...[
                       const SizedBox(width: 8),
                       GrassBagSecondaryGlassButton(
                         label: '切回本机',

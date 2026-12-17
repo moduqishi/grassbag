@@ -381,7 +381,7 @@ async function resolveSessionPageArgs(ctx, gateway, sessionId, maxMessages, { be
   if (sessionPageRequiresThroughSeq(gateway)) {
     let throughSeq = null;
     try {
-      const liveSession = ctx?.get?.('sessions')?.get?.(sessionId) ?? ctx?.sessions?.get?.(sessionId);
+      const liveSession = (typeof ctx?.get === 'function' ? ctx.get('sessions') : ctx?.sessions)?.get?.(sessionId);
       if (typeof liveSession?.seq === 'number' && Number.isFinite(liveSession.seq)) {
         throughSeq = Math.max(-1, Math.trunc(liveSession.seq) - 1);
       }

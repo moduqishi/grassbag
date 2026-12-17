@@ -5102,7 +5102,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
     // Pre-flight guard: preserve user's draft when local Android engine is still booting
     // or not deployed, host is connecting/reconnecting, remote host awaits auth, or connected DSH has 0 models!
-    if (GrassBagNativeBridge.instance.isAndroidNative &&
+    if (GrassBagNativeBridge.instance.supportsMobileContainer &&
         appSnapshot.activeHost.isLocal &&
         (appSnapshot.nativeStatusHydrated || appSnapshot.loadingSessions) &&
         !appSnapshot.nativeRuntimeStatus.engineRunning) {

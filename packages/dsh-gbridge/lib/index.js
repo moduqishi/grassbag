@@ -298,7 +298,7 @@ export function listReachableNetworkInterfaces({ refresh = false } = {}) {
 
 function inspectWebServerBinding(ctx) {
   const info = resolveLocalWebServerInfo(ctx);
-  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  const conn = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection;
   const rawHost = info.rawHost || info.host || null;
   const loopback = isLoopbackHost(rawHost);
   const allowsRemote = Boolean(conn?.allowsRemoteAuthorities);
@@ -327,7 +327,7 @@ async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = f
   if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 10 * 60_000) {
     return cached.cookieHeader;
   }
-  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  const conn = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection;
   if (typeof conn?.authenticatedUrl !== 'function') {
     cache.set(wsInfo.port, { cookieHeader: '', fetchedAt: Date.now() });
     return '';

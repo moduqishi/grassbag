@@ -422,7 +422,7 @@ class ManagedHost {
   static String defaultLocalContainerEnv() {
     final native = GrassBagNativeBridge.instance;
     if (native.isMacOsNative) return 'macOS（检测中）';
-    if (native.isIosNative) return '远程宿主机';
+    if (native.isIosNative) return 'Alpine 3.21 aarch64 (iSH) · NodeMobile 24';
     if (kIsWeb) return 'Web 浏览器';
     return 'Ubuntu 24.04.5 · Node 24.22.3';
   }
@@ -2068,14 +2068,14 @@ class GrassBagAppState {
       GrassBagNativeBridge.instance.isMacOsNative;
 
   bool hostIsHealthy(ManagedHost host) {
-    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       return nativeRuntimeStatus.engineRunning && host.bridged;
     }
     return (host.bridged || host.directMode) && host.online;
   }
 
   bool hostHasError(ManagedHost host) {
-    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       return nativeRuntimeStatus.engineState == 'error' ||
           (host.lastError != null && host.lastError!.isNotEmpty);
     }
@@ -2093,7 +2093,7 @@ class GrassBagAppState {
     }
     if (host.isLocal &&
         !kIsWeb &&
-        GrassBagNativeBridge.instance.isAndroidNative &&
+        GrassBagNativeBridge.instance.supportsMobileContainer &&
         (!nativeStatusHydrated ||
             nativeRuntimeStatus.engineState == 'starting' ||
             (runtimeProgressPct > 0 && runtimeProgressPct < 100))) {
@@ -2109,7 +2109,7 @@ class GrassBagAppState {
       localHost.updatingDsh || runtimeDshUpdating;
 
   String hostStatusLabel(ManagedHost host) {
-    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final rt = nativeRuntimeStatus;
       if (runtimeDshUpdating) return '正在更新本机 DSH…';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
@@ -2131,9 +2131,6 @@ class GrassBagAppState {
       return '容器已就绪 · 待启动';
     }
     if (host.isLocal) {
-      if (GrassBagNativeBridge.instance.isIosNative) {
-        return '未添加电脑主机 · 点击扫码或粘贴连接';
-      }
       if (host.needsAuth) return '已发现本机 DSH · 完成一次授权即可连接';
       if (host.bridged && host.online) return 'DSH ${host.dshVersion} · 运行中';
       if (host.directMode && host.online) return '本机直连 · 运行中';
@@ -2165,7 +2162,7 @@ class GrassBagAppState {
   }
 
   String hostStatusBadge(ManagedHost host) {
-    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final rt = nativeRuntimeStatus;
       if (runtimeDshUpdating) return '更新 DSH 中';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
@@ -5594,7 +5591,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final hostLower = uri.host.toLowerCase();
     final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
-    if (isIos && isLoopbackHost(hostLower)) {
+    if (isIos && isLoopbackHost(hostLower) && port != 13080) {
       return '$hostLower 指的是这台 iPhone/iPad 自己，不是你的电脑。请换成电脑上显示的局域网连接链接，或直接扫描电脑上的二维码。';
     }
     if (isAndroid && isLoopbackHost(hostLower) && port != 13080) {
@@ -5914,7 +5911,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   static GrassBagAppState _initialState() {
     final isMacNative = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-    final isIosNative = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     final defaultWebHostUrl = kIsWeb
         ? (readBrowserQueryParam('host')?.trim().isNotEmpty == true
             ? readBrowserQueryParam('host')!.trim()
@@ -6003,12 +5999,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final savedActiveHostId = p?['activeHostId']?.toString();
-    final firstRemoteHost = initialHosts.where((h) => !h.isLocal).firstOrNull;
     final initialActiveHostId = (savedActiveHostId != null &&
-            !(isIosNative && savedActiveHostId == 'local' && firstRemoteHost != null) &&
             initialHosts.any((h) => h.id == savedActiveHostId))
         ? savedActiveHostId
-        : (isIosNative && firstRemoteHost != null ? firstRemoteHost.id : 'local');
+        : 'local';
 
     return GrassBagAppState(
       isDark: initialDark,
@@ -6028,7 +6022,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       skippedAppUpdateVersion: initialSkippedVer,
       onboardingCompleted: initialOnboarding,
       activeHostId: initialActiveHostId,
-      nativeStatusHydrated: !GrassBagNativeBridge.instance.isAndroidNative,
+      nativeStatusHydrated: !GrassBagNativeBridge.instance.supportsMobileContainer,
       hosts: initialHosts,
       sessions: const [],
       turns: const [],
@@ -6500,7 +6494,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               );
             });
           }
-        } else if (evt.type == 'toolkit_inventory_ready' && native.isAndroidNative) {
+        } else if (evt.type == 'toolkit_inventory_ready' && native.supportsMobileContainer) {
           // A read-only status receipt: do not restart, auto-connect or change a proxy.
           unawaited(_refreshToolkitInventoryOnly(native));
         } else if (evt.type == 'engine_state') {
@@ -6559,7 +6553,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               unawaited(_tryConnectLiveHost(state.activeHost, gen: gen, restoreLastSession: false));
             }
           }
-        } else if (evt.type == 'runtime.state' && native.isMacOsNative) {
+        } else if (evt.type == 'runtime.state' && native.isAppleNative) {
           final parsed = NativeRuntimeStatus.fromMap(evt.data);
           state = state.copyWith(
             nativeStatusHydrated: true,
@@ -6832,7 +6826,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     //    events from `GrassBagApplication.onCreate` are NEVER missed!
     Future<void>? earlyNativeStatusFuture;
     bool earlyNativeIncludedAutoConnect = false;
-    if (isAndroid) {
+    if (native.supportsMobileContainer) {
       _attachAndroidNativeEventStream();
       // If `main()` already preloaded `activeHostId == 'local'`, kick off ONE single
       // `refreshNativeStatus(connectGen: initialGen)` at t=0ms (eliminating duplicate startup IPC!).
@@ -7088,18 +7082,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               for (final cur in state.hosts)
                 if (!restoredHosts.any((r) => r.id == cur.id)) cur,
             ];
-      final rawNextActiveHostId = userSwitchedDuringHydrate
+      final nextActiveHostId = userSwitchedDuringHydrate
           ? state.activeHostId
           : (restoredActiveHostId ?? state.activeHostId);
-      final fallbackIosRemote = native.isIosNative
-          ? mergedHosts.where((h) => !h.isLocal).firstOrNull
-          : null;
-      final nextActiveHostId = (!userSwitchedDuringHydrate &&
-              native.isIosNative &&
-              rawNextActiveHostId == 'local' &&
-              fallbackIosRemote != null)
-          ? fallbackIosRemote.id
-          : rawNextActiveHostId;
       final nextActiveIsRemote = mergedHosts.any((h) => h.id == nextActiveHostId && !h.isLocal);
       final markRemoteConnecting = !userSwitchedDuringHydrate &&
           nextActiveIsRemote &&
@@ -7333,8 +7318,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       } else if (native.isMacOsNative) {
         unawaited(_probeAndConnectLocalMacDsh(gen: bootGen, silent: true));
+      } else if (native.isIosNative) {
+        if (_liveClient == null || state.connectionPhase != ConnectionPhase.connected) {
+          state = state.copyWith(loadingSessions: state.sessions.isEmpty);
+        }
+        if (earlyNativeIncludedAutoConnect && earlyNativeStatusFuture != null) {
+          await earlyNativeStatusFuture;
+        } else {
+          await refreshNativeStatus(connectGen: bootGen);
+        }
       } else {
-        // iOS / iPadOS with zero saved remote hosts: stay cleanly disconnected (zero 3.6s splash stall).
         state = state.copyWith(
           connectionPhase: ConnectionPhase.disconnected,
           loadingSessions: false,
@@ -7575,6 +7568,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       unawaited(native.ensureAccessibilityAutoHeal());
       // refreshNativeStatus already fetches runtime + permissions + safety in a single parallel batch!
       unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
+    } else if (native.isIosNative) {
+      unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
     } else if (native.isMacOsNative &&
         state.activeHost.isLocal &&
         state.connectionPhase != ConnectionPhase.connected &&
@@ -7596,7 +7591,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       if (client.stream.phase != ConnectionPhase.connected) {
         client.stream.reconnectNow();
-        if (state.activeHost.isLocal && native.isAndroidNative && !_userStoppedLocalEngine) {
+        if (state.activeHost.isLocal && native.supportsMobileContainer && !_userStoppedLocalEngine) {
           unawaited(() async {
             await native.ensureLocalEngineHealthy(
               trigger: 'resume_disconnected',
@@ -7629,7 +7624,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         client.resetConnectionPool();
         client.stream.reconnectNow();
-        if (state.activeHost.isLocal && native.isAndroidNative && !_userStoppedLocalEngine) {
+        if (state.activeHost.isLocal && native.supportsMobileContainer && !_userStoppedLocalEngine) {
           unawaited(() async {
             await native.ensureLocalEngineHealthy(
               trigger: 'resume_dead_ws',
@@ -7660,7 +7655,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
     } else if (((!state.activeHost.isLocal) ||
-            (!native.isAndroidNative && state.activeHost.address.startsWith('http'))) &&
+            (!native.supportsMobileContainer && state.activeHost.address.startsWith('http'))) &&
         !state.activeHost.needsAuth &&
         state.connectionPhase != ConnectionPhase.connecting &&
         state.connectionPhase != ConnectionPhase.needsAuth) {
@@ -8284,7 +8279,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
         // Bounded background self-heal if native engine still runs (e.g. slow Cordis reload or
         // transient socket/token rotation right after boot).
-        if (GrassBagNativeBridge.instance.isAndroidNative &&
+        if (GrassBagNativeBridge.instance.supportsMobileContainer &&
             !_userStoppedLocalEngine &&
             _localConnectRecoveryRound < 3) {
           final round = ++_localConnectRecoveryRound;
@@ -8326,8 +8321,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> bootstrapLocalRuntime() async {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) {
-      showToast('本机内置 Linux 运行环境仅支持 Android 设备；桌面与 Web 请直接连接本机或远程 DSH', tone: ToastTone.info);
+    if (!native.supportsMobileContainer) {
+      showToast('本机内置 Linux 运行环境仅支持 Android 与 iOS 设备；桌面与 Web 请直接连接本机或远程 DSH', tone: ToastTone.info);
       return;
     }
     if (!containerMaintenanceStillAvailable()) return;
@@ -8370,7 +8365,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> cancelLocalRuntimeBootstrap() async {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) return;
+    if (!native.supportsMobileContainer) return;
     final result = await native.cancelRuntimeBootstrap();
     if (!mounted || result['cancelling'] != true) return;
     showToast(
@@ -8383,7 +8378,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<String?> setLocalRuntimeMirrorUrl(String url) async {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) return '仅 Android 本机环境支持配置下载源';
+    if (!native.supportsMobileContainer) return '仅移动端本机容器环境支持配置下载源';
     final res = await native.setRuntimeMirrorUrl(url);
     await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
     if (!mounted) return null;
@@ -9060,7 +9055,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final ips = await _refreshDeviceLocalIps();
       final rawFound = await GrassBagNativeBridge.instance.scanLanHosts(port: port);
       if (!mounted) return;
-      final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
+      final isMobile = GrassBagNativeBridge.instance.supportsMobileContainer;
       final localUri = Uri.tryParse(state.localHost.address);
       // Double-filter against self device IPs & loopback so the phone itself never shows up as remote.
       final found = rawFound.where((item) {
@@ -9069,7 +9064,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return !isSelfDeviceUri(
           uri,
           ips,
-          isAndroidNative: isAndroid,
+          isAndroidNative: isMobile,
           localHostUri: localUri,
         );
       }).toList(growable: false);
@@ -13901,7 +13896,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> setPermission(String permId) => _setPermission(permId);
 
   Future<void> setConversationPermission(String permId) {
-    final localAndroid = GrassBagNativeBridge.instance.isAndroidNative &&
+    final localAndroid = GrassBagNativeBridge.instance.supportsMobileContainer &&
         state.activeHost.isLocal && state.liveCapabilities?.host.isLocalAndroid == true;
     // The ordinary home had always selected the host's default. On a blank
     // home there is no DSH session to switch, so write/read the real default;
@@ -17951,7 +17946,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return;
     }
-    if (native.isAndroidNative) {
+    if (native.supportsMobileContainer) {
       if (_restartingLocalEngine) {
         showToast('本机引擎正在重启中，请稍候…', tone: ToastTone.info);
         return;
@@ -17986,8 +17981,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (state.activeHost.isLocal) {
           state = state.copyWith(engineLogs: logs);
         }
+        final distroLabel = native.isIosNative ? 'Alpine + NodeMobile' : 'Ubuntu';
         showToast(
-          res['ok'] == true ? '本机 Ubuntu + DSH 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
+          res['ok'] == true ? '本机 $distroLabel + DSH 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
           tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
         );
       } finally {
@@ -18063,7 +18059,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> cleanLocalCache() async {
     handleMemoryPressure(severe: false);
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
+    if (native.supportsMobileContainer) {
       final res = await native.cleanRuntimeCache();
       await refreshNativeStatus();
       final kb = (res['freedKb'] as num?)?.toInt() ?? 0;
@@ -18075,12 +18071,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> rebuildLocalContainer(String token) async {
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
+    if (native.supportsMobileContainer) {
       if (!containerMaintenanceStillAvailable()) return;
       final coreEpoch = _bootstrapCoreEpoch;
       bool sameOwner() => mounted && coreEpoch == _bootstrapCoreEpoch &&
           !state.coreUpdateBlocksContainerMaintenance;
-      showToast('正在保留 /root 重建 Ubuntu 容器…', tone: ToastTone.info);
+      final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
+      showToast('正在保留 /root 重建 $distro 容器…', tone: ToastTone.info);
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;
       _userStoppedLocalEngine = false;
@@ -18111,7 +18108,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> refreshEngineLogs({bool forceLocal = false}) async {
-    // Only populate Android native engine logs when viewing the local Android host (or Local Host Detail).
     if (!forceLocal && !state.activeHost.isLocal) return;
     final logs = await GrassBagNativeBridge.instance.getEngineLogs();
     if (mounted && (forceLocal || state.activeHost.isLocal) && logs.isNotEmpty) {
@@ -18124,12 +18120,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (idx < 0 || state.containerToolkits[idx].installed || state.containerToolkits[idx].installing) return;
     final item = state.containerToolkits[idx];
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) {
-      showToast('容器工具链扩展仅适用于 Android 本机内置 Ubuntu 容器', tone: ToastTone.info);
+    final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
+    final pkgMgr = native.isIosNative ? 'apk' : 'apt';
+    if (!native.supportsMobileContainer) {
+      showToast('容器工具链扩展仅适用于移动端本机内置 Linux 容器', tone: ToastTone.info);
       return;
     }
     if (!state.nativeRuntimeStatus.containerExtracted) {
-      showToast('请先初始化本机 Ubuntu 容器后再安装工具链', tone: ToastTone.warn);
+      showToast('请先初始化本机 $distro 容器后再安装工具链', tone: ToastTone.warn);
       return;
     }
     final anyOtherInstalling = state.containerToolkits.any((t) => t.installing && t.id != toolkitId);
@@ -18141,7 +18139,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     showToast(
       anyOtherInstalling
           ? '已加入安装队列，前一项完成后自动部署「${item.name}」…'
-          : '正在通过 apt 安装「${item.name}」…',
+          : '正在通过 $pkgMgr 安装「${item.name}」…',
       tone: ToastTone.info,
     );
     final res = await native.installToolkit(item.id, item.packages);
@@ -18155,7 +18153,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ],
     );
     if (ok) {
-      showToast('已真实部署「${item.name}」到本机 Ubuntu 容器');
+      showToast('已真实部署「${item.name}」到本机 $distro 容器');
     } else {
       showError('安装工具链「${item.name}」失败', error: res['error'] ?? '请检查容器网络后重试');
     }
@@ -18165,10 +18163,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final target = state.hosts.firstWhere((h) => h.id == hostId, orElse: () => state.activeHost);
     final isActive = target.id == state.activeHostId;
     showToast('正在探测 ${target.name}…', tone: ToastTone.info);
-    if (target.isLocal && GrassBagNativeBridge.instance.isIosNative) {
-      showToast('iPhone / iPad 不运行本地引擎，请扫码或粘贴链接连接远程电脑 DSH 主机', tone: ToastTone.info);
-      return;
-    }
     if (target.isLocal && GrassBagNativeBridge.instance.isMacOsNative) {
       _userStoppedLocalEngine = false;
       await _probeAndConnectLocalMacDsh(
@@ -18200,7 +18194,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           loadingSessions: true,
         );
       }
-      if (native.isAndroidNative) {
+      if (native.supportsMobileContainer) {
         await native.ensureLocalEngineHealthy(
           trigger: 'manual_probe',
           allowRestart: !_userStoppedLocalEngine,
@@ -18502,7 +18496,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       if (hasHosts) {
         final existingById = {for (final h in state.hosts) h.id: h};
-        final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
+        final isMobile = GrassBagNativeBridge.instance.supportsMobileContainer;
         final localUri = Uri.tryParse(state.localHost.address);
         String normAddr(String raw) => _stripQueryToken(raw).trim().toLowerCase().replaceFirst(RegExp(r'/+$'), '');
         final imported = rawHosts
@@ -18531,7 +18525,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               );
             })
             .where((h) {
-              if (h.isLocal || !isAndroid) return true;
+              if (h.isLocal || !isMobile) return true;
               final hUri = Uri.tryParse(h.address);
               if (hUri == null) return true;
               return !isSelfDeviceUri(
@@ -23746,16 +23740,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_tryConnectLiveHost(effectiveTarget, gen: gen));
       }
     } else if (effectiveTarget.isLocal) {
-      if (GrassBagNativeBridge.instance.isIosNative) {
-        state = state.copyWith(
-          loadingSessions: false,
-          hydratingDomains: false,
-          connectionPhase: ConnectionPhase.disconnected,
-        );
-        showToast('iPhone / iPad 请添加或选择远程电脑 DSH 主机', tone: ToastTone.info);
-        return;
-      }
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.supportsMobileContainer) {
         unawaited(refreshEngineLogs());
       }
       if (awaitConnect) {
@@ -25395,7 +25380,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted || !identical(_liveClient, client)) return;
       final prev = state.connectionPhase;
       final isLocalAndroid =
-          hostId == 'local' && GrassBagNativeBridge.instance.isAndroidNative;
+          hostId == 'local' && GrassBagNativeBridge.instance.supportsMobileContainer;
       if (phase == ConnectionPhase.needsAuth) {
         _reconnectGraceTimer?.cancel();
         _reconnectGraceTimer = null;
@@ -25662,7 +25647,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// 2) 6s -> probe native health (no restart) + force-rebind UDS/TCP transport failover
   /// 3) 14s -> ask native RuntimeController to heal/restart if unhealthy (subject to its 3/5min budget)
   void _armLocalReconnectEscalation(GbridgeClient client) {
-    if (_localEscalationTimer != null || !GrassBagNativeBridge.instance.isAndroidNative) {
+    if (_localEscalationTimer != null || !GrassBagNativeBridge.instance.supportsMobileContainer) {
       return;
     }
     void scheduleStep(int step, Duration delay) {
@@ -27172,7 +27157,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               (hostUri == null || !isLoopbackHost(hostUri.host));
           var openedExternally = false;
           if (!isRemoteNonLoopback) {
-            if (GrassBagNativeBridge.instance.isAndroidNative) {
+            if (GrassBagNativeBridge.instance.supportsMobileContainer) {
               await GrassBagNativeBridge.instance.openExternalUrl(url);
               openedExternally = true;
             } else {
@@ -28634,13 +28619,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (targetHost != null) {
         GbridgeClient? oneShot;
         try {
-          if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+          if (targetHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
             final rt = await GrassBagNativeBridge.instance.getRuntimeStatus();
             final sock = rt?.bridgeSocketPath.trim() ?? '';
+            final httpAddr = rt?.bridgeHttpUrl.trim() ?? '';
             final tok = rt?.bridgeToken.trim() ?? '';
             if (sock.isNotEmpty && tok.isNotEmpty) {
               oneShot = GbridgeClient(
                 HostEndpoint.unix(socketPath: sock, token: tok),
+                autoReconnect: false,
+                timeout: const Duration(seconds: 6),
+              );
+            } else if (httpAddr.startsWith('http') && tok.isNotEmpty) {
+              oneShot = GbridgeClient(
+                HostEndpoint.http(baseUri: Uri.parse(httpAddr), token: tok),
                 autoReconnect: false,
                 timeout: const Duration(seconds: 6),
               );
@@ -28793,7 +28785,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// GrassBag's fast slim native cold-start profile.
   Future<bool> ensureLocalWebUiReady() async {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative || !state.activeHost.isLocal) return true;
+    if (!native.supportsMobileContainer || !state.activeHost.isLocal) return true;
     final wt = state.liveCapabilities?.domains['webTicket'];
     if (wt?.clientModulesMounted != false) return true;
     showToast('正在按需加载官方网页版前端组件…', tone: ToastTone.info);
@@ -28846,7 +28838,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? navTarget,
   }) async {
     final targetHost = host ?? state.activeHost;
-    if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (targetHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final ready = await ensureLocalWebUiReady();
       if (!ready || !mounted) return null;
     }
@@ -28934,7 +28926,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
         final authUrl = ticket.authenticatedUrl.trim();
         if (authUrl.isNotEmpty) {
-          if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+          if (targetHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
             final base = Uri.parse(state.nativeRuntimeStatus.bridgeHttpUrl);
             final parsed = Uri.tryParse(authUrl);
             if (parsed != null && parsed.hasScheme) {
@@ -28970,7 +28962,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       } catch (_) {}
     }
-    if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (targetHost.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final direct = state.nativeRuntimeStatus.dshWebUrl.trim();
       if (direct.startsWith('http://') || direct.startsWith('https://')) {
         return _appendNavHashToUrl(direct, navKind, navTarget);
@@ -29502,7 +29494,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (state.checkingUpdate) return;
     final client = _liveClient;
     final native = GrassBagNativeBridge.instance;
-    final useLocalRegistry = native.isAndroidNative && state.activeHost.isLocal;
+    final useLocalRegistry = native.supportsMobileContainer && state.activeHost.isLocal;
     if (client == null && !useLocalRegistry) {
       if (!silent) showToast('请先连接到 DSH 主机后再检查更新', tone: ToastTone.warn);
       return;
@@ -29572,7 +29564,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final local = state.localHost;
     if (local.updatingDsh) return;
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative && _bootstrappingLocal) {
+    if (native.supportsMobileContainer && _bootstrappingLocal) {
       showToast('容器维护完成后再更新 DSH。', tone: ToastTone.info);
       return;
     }
@@ -29580,12 +29572,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('当前 DSH v${local.dshVersion} 已是最新版本', tone: ToastTone.info);
       return;
     }
-    if (native.isAndroidNative) _bootstrapCoreEpoch++;
+    if (native.supportsMobileContainer) _bootstrapCoreEpoch++;
     state = state.copyWith(
       hosts: [for (final h in state.hosts) h.isLocal ? h.copyWith(updatingDsh: true) : h],
     );
 
-    if (native.isAndroidNative) {
+    if (native.supportsMobileContainer) {
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;
       if (isLocalActive) {
@@ -29641,7 +29633,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> revertLocalDsh() async {
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.supportsMobileContainer) {
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;
       if (isLocalActive) {
@@ -29667,7 +29659,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('已原子回滚到 LKG 槽位 v$restored', tone: ToastTone.info);
       return;
     }
-    showToast('仅本机 Android 双槽位运行时支持原子版本回滚', tone: ToastTone.info);
+    showToast('仅本机移动端双槽位运行时支持原子版本回滚', tone: ToastTone.info);
   }
 
   Future<void> upgradeLocalContainer() async {
@@ -30177,7 +30169,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void setEngineFlags({bool? autoFold, bool? proxy}) {
     state = state.copyWith(autoFoldSteps: autoFold, useSystemProxy: proxy);
     _persistPrefs();
-    if (proxy != null && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (proxy != null && GrassBagNativeBridge.instance.supportsMobileContainer) {
       unawaited(GrassBagNativeBridge.instance.setSystemProxy(proxy));
       showToast(
         proxy ? '已开启本机容器系统代理转发，重启引擎或新开终端后生效' : '已关闭系统代理转发',

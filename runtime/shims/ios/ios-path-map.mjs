@@ -1,0 +1,120 @@
+/**
+ * Bidirectional host <-> Alpine (iSH-ARM64 fakefs bind-mount) path translation.
+ *
+ * Host directories bind-mounted into iSH-ARM64 Alpine:
+ *   - process.env.GRASSBAG_IOS_HOST_HOME      <-> /root
+ *   - process.env.DSH_IOS_DOCUMENTS           <-> /var/grassbag/documents
+ *   - process.env.GRASSBAG_IOS_SHARED_TMP     <-> /tmp/grassbag-shared
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+function safeRealpath(p) {
+  if (!p) return '';
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function buildMountPairs() {
+  const pairs = [];
+  const addPair = (hostRaw, guestPath) => {
+    if (!hostRaw) return;
+    const resolved = path.resolve(hostRaw);
+    const real = safeRealpath(hostRaw);
+    pairs.push({ host: real, guest: guestPath });
+    if (resolved !== real) {
+      pairs.push({ host: resolved, guest: guestPath });
+    }
+    // iOS Simulator & device often alias /var <-> /private/var
+    if (real.startsWith('/private/var/')) {
+      pairs.push({ host: real.slice('/private'.length), guest: guestPath });
+    } else if (real.startsWith('/var/')) {
+      pairs.push({ host: `/private${real}`, guest: guestPath });
+    }
+  };
+
+  addPair(process.env.GRASSBAG_IOS_HOST_HOME || process.env.HOME, '/root');
+  addPair(process.env.DSH_IOS_DOCUMENTS, '/var/grassbag/documents');
+  addPair(process.env.GRASSBAG_IOS_SHARED_TMP || process.env.TMPDIR, '/tmp/grassbag-shared');
+
+  // Sort longest host path first so nested subdirectories match the most specific mount.
+  pairs.sort((a, b) => b.host.length - a.host.length);
+  return pairs;
+}
+
+export function hostPathToGuest(inputPath) {
+  if (!inputPath || typeof inputPath !== 'string') return '/root/workspace';
+  const normalized = path.resolve(inputPath);
+  for (const { host, guest } of buildMountPairs()) {
+    if (normalized === host) return guest;
+    if (normalized.startsWith(`${host}/`)) {
+      return `${guest}${normalized.slice(host.length)}`;
+    }
+  }
+  if (inputPath.startsWith('/root') || inputPath.startsWith('/tmp') || inputPath.startsWith('/var/grassbag')) {
+    return inputPath;
+  }
+  return '/root/workspace';
+}
+
+export function guestPathToHost(guestPath) {
+  if (!guestPath || typeof guestPath !== 'string') {
+    return process.env.GRASSBAG_IOS_HOST_HOME || process.env.HOME || '/';
+  }
+  const home = process.env.GRASSBAG_IOS_HOST_HOME || process.env.HOME || '';
+  const docs = process.env.DSH_IOS_DOCUMENTS || '';
+  const sharedTmp = process.env.GRASSBAG_IOS_SHARED_TMP || process.env.TMPDIR || '';
+
+  if (home && (guestPath === '/root' || guestPath.startsWith('/root/'))) {
+    return `${home}${guestPath.slice('/root'.length)}`;
+  }
+  if (docs && (guestPath === '/var/grassbag/documents' || guestPath.startsWith('/var/grassbag/documents/'))) {
+    return `${docs}${guestPath.slice('/var/grassbag/documents'.length)}`;
+  }
+  if (sharedTmp && (guestPath === '/tmp/grassbag-shared' || guestPath.startsWith('/tmp/grassbag-shared/'))) {
+    return `${sharedTmp}${guestPath.slice('/tmp/grassbag-shared'.length)}`;
+  }
+  return guestPath;
+}
+
+export function translateArgForGuest(arg) {
+  if (typeof arg !== 'string' || arg.length === 0) return arg;
+  for (const { host, guest } of buildMountPairs()) {
+    if (arg === host) return guest;
+    if (arg.includes(host)) {
+      return arg.split(host).join(guest);
+    }
+  }
+  return arg;
+}
+
+export function buildGuestEnvironment(rawEnv = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v === undefined || v === null) continue;
+    if (
+      k === 'NODE_OPTIONS' ||
+      k === 'DYLD_INSERT_LIBRARIES' ||
+      k === 'GRASSBAG_IOS_SUPERVISOR_TOKEN'
+    ) {
+      continue;
+    }
+    out[k] = translateArgForGuest(String(v));
+  }
+  out.HOME = '/root';
+  out.DSH_HOME = '/root/.dsh';
+  out.TERM = out.TERM || 'xterm-256color';
+  out.LANG = out.LANG || 'C.UTF-8';
+  out.PATH =
+    '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin';
+  if (process.env.IOS_NATIVE_RPC_PORT) {
+    out.IOS_NATIVE_RPC_PORT = process.env.IOS_NATIVE_RPC_PORT;
+  }
+  if (process.env.IOS_NATIVE_RPC_TOKEN) {
+    out.IOS_NATIVE_RPC_TOKEN = process.env.IOS_NATIVE_RPC_TOKEN;
+  }
+  return out;
+}

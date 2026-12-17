@@ -1,0 +1,144 @@
+name: iOS Runtime Assets Release
+
+# 独立构建并发布不可变的 iOS / iPadOS ARM64 运行时资产发行版（如 ios-runtime-arm64-r1）：
+#   - ios-alpine-arm64.gbag (Alpine Linux 3.21.3 aarch64 fakefs + 终端基础组件, ~3.8 MB)
+#   - ios-engine-init.gbag  (@deepseek-ai/dsh + dsh-gbridge + NodeMobile 兼容层, ~135 MB)
+#   - runtime-manifest.json (含 SHA-256 与镜像下载链)
+#   - SHA256SUMS.txt
+# 仅在需要升级底层 Alpine 容器或 DSH 版本时手动触发；以 --latest=false 发布，绝不抢占 App 正式版 Latest 标签。
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_tag:
+        description: Immutable iOS runtime release tag (e.g. ios-runtime-arm64-r1)
+        required: true
+        default: 'ios-runtime-arm64-r1'
+        type: string
+      alpine_version:
+        description: Alpine Linux minirootfs version
+        required: false
+        default: '3.21.3'
+        type: string
+      dsh_version:
+        description: "@deepseek-ai/dsh version"
+        required: false
+        default: '0.3.0-rc.2'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-runtime-release-${{ inputs.runtime_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_publish_ios_runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce immutable runtime tag (never overwrite published assets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+        run: |
+          if [[ -z "${RUNTIME_TAG}" || ! "${RUNTIME_TAG}" =~ ^ios-runtime-[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "::error::无效的 iOS 运行时标签 '${RUNTIME_TAG}'，请使用不可变版本标识（例如 ios-runtime-arm64-r1）。"
+            exit 1
+          fi
+          if gh release view "${RUNTIME_TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            echo "::error::iOS 运行时资产发行版 ${RUNTIME_TAG} 已存在。轻量 IPA 通过 runtime/ios-runtime-lock.json 锁定体积与 SHA-256，严禁覆盖既有资产；请递增为新标签并同步更新 runtime/ios-runtime-lock.json。"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${RUNTIME_TAG}" >/dev/null 2>&1; then
+            echo "::error::Git 标签 ${RUNTIME_TAG} 已存在，禁止覆盖不可变运行时标签。"
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache upstream Alpine & npm downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            runtime/.staging/dl
+            ~/.npm
+          key: grassbag-ios-runtime-v1-alpine-${{ inputs.alpine_version }}-dsh-${{ inputs.dsh_version }}
+
+      - name: Build full iOS ARM64 runtime bundles
+        env:
+          ALPINE_VERSION: ${{ inputs.alpine_version }}
+          DSH_VERSION: ${{ inputs.dsh_version }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/ios-runtime-release"
+          bash runtime/scripts/build-ios-runtime-bundle.sh \
+            --full \
+            --payloads-only \
+            --fetch \
+            --runtime-tag "${RUNTIME_TAG}" \
+            --github-repo "${RELEASE_REPO}" \
+            --out "${OUT_DIR}"
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum ios-alpine-arm64.gbag ios-engine-init.gbag runtime-manifest.json > SHA256SUMS.txt
+          )
+          ls -lh "${OUT_DIR}"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Publish immutable GitHub iOS Runtime Release (never marked Latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/ios-runtime-release"
+          NOTES="${RUNNER_TEMP}/ios-runtime-notes.md"
+          cat > "${NOTES}" <<EOF
+          ## GrassBag iOS / iPadOS ARM64 运行时资产包（\`${RUNTIME_TAG}\`）
+
+          供轻量版 GrassBag iOS / iPadOS IPA 在首次启用本机独立运行模式时按需断点续传下载与 SHA-256 校验（**非 App 安装包**）：
+
+          - 容器底包：\`ios-alpine-arm64.gbag\`（Alpine Linux \`${{ inputs.alpine_version }}\` \`aarch64\` \`fakefs\`）
+          - 引擎底包：\`ios-engine-init.gbag\`（\`@deepseek-ai/dsh@${{ inputs.dsh_version }}\` + \`dsh-gbridge\`）
+          - 清单文件：\`runtime-manifest.json\`
+
+          ### SHA-256 校验值
+          \`\`\`text
+          $(cat "${OUT_DIR}/SHA256SUMS.txt")
+          \`\`\`
+          EOF
+
+          if gh release view "${RUNTIME_TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            echo "::error::运行时资产发行版 ${RUNTIME_TAG} 已在构建期间发布，拒绝覆盖既有不可变资产。"
+            exit 1
+          fi
+          gh release create "${RUNTIME_TAG}" \
+            "${OUT_DIR}/ios-alpine-arm64.gbag" \
+            "${OUT_DIR}/ios-engine-init.gbag" \
+            "${OUT_DIR}/runtime-manifest.json" \
+            "${OUT_DIR}/SHA256SUMS.txt" \
+            --repo "${RELEASE_REPO}" \
+            --target "$GITHUB_SHA" \
+            --title "GrassBag iOS Runtime (${RUNTIME_TAG})" \
+            --notes-file "${NOTES}" \
+            --latest=false

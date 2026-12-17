@@ -103,6 +103,7 @@ class ChatEmptyState extends ConsumerWidget {
     final tip = kEmptyTips[state.tipIndex % kEmptyTips.length];
     final rt = state.nativeRuntimeStatus;
     final isAndroidNative = GrassBagNativeBridge.instance.isAndroidNative;
+    final isMobileContainer = GrassBagNativeBridge.instance.supportsMobileContainer;
     final isHostTransientConnecting = state.connectionPhase == ConnectionPhase.connecting ||
         state.connectionPhase == ConnectionPhase.reconnecting ||
         state.connectionPhase == ConnectionPhase.bootstrapping;
@@ -115,12 +116,11 @@ class ChatEmptyState extends ConsumerWidget {
         !state.isDshConnected &&
         !isHostTransientConnecting;
     final isIosOrIpad = GrassBagAppleNativeUi.isIosOrIpad;
-    final showLocalDesktopErrorBanner = !isAndroidNative &&
+    final showLocalDesktopErrorBanner = !isMobileContainer &&
         state.hostIsLocal &&
         !state.isDshConnected &&
         !isHostTransientConnecting &&
-        (isIosOrIpad ||
-            GrassBagAppleNativeUi.isMacOs ||
+        (GrassBagAppleNativeUi.isMacOs ||
             state.connectionPhase == ConnectionPhase.error);
     final showNoModelOnboarding = !showLocalContainerBanner &&
         !showRemoteStatusBanner &&

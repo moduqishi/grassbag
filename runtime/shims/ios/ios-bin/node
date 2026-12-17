@@ -1,0 +1,9 @@
+#!/bin/sh
+# Delegate `node` inside Alpine to native ARM64 NodeMobile 24 Worker unless guest /usr/bin/node is installed & forced.
+if [ "${ISH_FORCE_GUEST_NODE:-0}" = "1" ] && [ -x /usr/bin/node ]; then
+  exec /usr/bin/node "$@"
+fi
+if [ -x /usr/bin/node ] && [ ! -f /etc/grassbag-rpc.env ] && [ -z "${IOS_NATIVE_RPC_PORT:-}" ]; then
+  exec /usr/bin/node "$@"
+fi
+exec /usr/local/bin/ios-rpc node "$@"

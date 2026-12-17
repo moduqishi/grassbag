@@ -1,0 +1,2236 @@
+import CryptoKit
+import Darwin
+import Foundation
+import ImageIO
+import Network
+import UIKit
+import UniformTypeIdentifiers
+
+public protocol IosNativeOffloadDelegate: AnyObject {
+  func offloadDeviceInfo() -> [String: Any]
+  func offloadReadClipboard() -> String
+  func offloadWriteClipboard(_ text: String)
+  func offloadNotify(title: String, body: String)
+  func offloadSpeakTts(_ text: String)
+  func offloadOpenUrl(_ urlString: String) -> Bool
+  func offloadShareText(_ text: String)
+  func offloadVibrate()
+  func offloadCurrentLocation() -> [String: Any]
+}
+
+public final class IosRuntimeController {
+  public static let shared = IosRuntimeController()
+
+  public var onEmitEvent: ((String, [String: Any]) -> Void)?
+  public weak var offloadDelegate: IosNativeOffloadDelegate?
+
+  private let stateLock = NSLock()
+  private let engineLifecycleLock = NSRecursiveLock()
+  private let workerQueue = DispatchQueue(label: "dev.grassbag.ios.runtime-worker", qos: .userInitiated, attributes: .concurrent)
+
+  private let fm = FileManager.default
+  private let runtimeRoot: URL
+  private let cacheRoot: URL
+  private let backupsDir: URL
+  public let homeDir: URL
+  public let workspaceDir: URL
+  public let dshHomeDir: URL
+  public let sharedDocumentsDir: URL
+  public let sharedTmpDir: URL
+  private let alpineRootfsDir: URL
+  private let slotsDir: URL
+  private let shimsDir: URL
+  private let gbridgeDir: URL
+  private let dnsResolvFile: URL
+  private let rpcEnvFile: URL
+  private let stateJsonFile: URL
+
+  private var rpcServer: IosLocalHttpServer?
+  private let nativeRpcToken: String
+  private var supervisorPort: UInt16 = 0
+  private let supervisorToken: String
+
+  private var pathMonitor: NWPathMonitor?
+  private var isMeteredNetwork = false
+
+  private var engineState: String = "stopped"
+  private var engineRunning: Bool = false
+  private var engineError: String?
+  private var activeSlot: String = "slot-a"
+  private var lkgSlot: String = "slot-a"
+  private var canRollback: Bool = false
+  private var dshPrevVersion: String = ""
+  private var bridgePort: Int = 13180
+  private var bridgeHttpUrl: String = "http://127.0.0.1:13180"
+  private var dshWebUrl: String = ""
+  private var bridgeToken: String
+  private var bridgeReady: Bool = false
+  private var useSystemProxy: Bool = false
+  private var customMirrorUrl: String = ""
+  private var currentRebuildToken: String = ""
+  private var installedToolkits: [String] = []
+  private var toolkitInventoryComplete: Bool = false
+
+  private var bootstrapActive: Bool = false
+  private var bootstrapCancelled: Bool = false
+  private var activeDownloadTask: URLSessionDataTask?
+
+  private var engineLogs: [String] = []
+  private let maxLogLines = 320
+
+  // Active iSH job ID -> guest PID mapping for `/v1/ish/exec-stream` & `/v1/ish/kill`
+  private let jobLock = NSLock()
+  private var activeIshJobs: [String: Int32] = [:]
+
+  private init() {
+    let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+    let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+
+    self.runtimeRoot = appSupport.appendingPathComponent("grassbag-runtime", isDirectory: true)
+    self.cacheRoot = caches.appendingPathComponent("grassbag-ios-runtime-dl", isDirectory: true)
+    self.backupsDir = docs.appendingPathComponent("GrassBagBackups", isDirectory: true)
+    self.homeDir = runtimeRoot.appendingPathComponent("home", isDirectory: true)
+    self.workspaceDir = homeDir.appendingPathComponent("workspace", isDirectory: true)
+    self.dshHomeDir = homeDir.appendingPathComponent(".dsh", isDirectory: true)
+    self.sharedDocumentsDir = docs.appendingPathComponent("workspace", isDirectory: true)
+    self.sharedTmpDir = runtimeRoot.appendingPathComponent("tmp", isDirectory: true)
+    self.alpineRootfsDir = runtimeRoot.appendingPathComponent("alpine-rootfs", isDirectory: true)
+    self.slotsDir = runtimeRoot.appendingPathComponent("slots", isDirectory: true)
+    self.shimsDir = runtimeRoot.appendingPathComponent("shims", isDirectory: true)
+    self.gbridgeDir = runtimeRoot.appendingPathComponent("gbridge-current", isDirectory: true)
+    self.dnsResolvFile = runtimeRoot.appendingPathComponent("resolv.conf", isDirectory: false)
+    self.rpcEnvFile = runtimeRoot.appendingPathComponent("grassbag-rpc.env", isDirectory: false)
+    self.stateJsonFile = runtimeRoot.appendingPathComponent("runtime-state.json", isDirectory: false)
+
+    self.nativeRpcToken = Self.randomHexToken()
+    self.supervisorToken = Self.randomHexToken()
+    self.bridgeToken = Self.randomHexToken()
+
+    for dir in [runtimeRoot, cacheRoot, backupsDir, homeDir, workspaceDir, dshHomeDir, sharedDocumentsDir, sharedTmpDir, slotsDir] {
+      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    var rv = URLResourceValues()
+    rv.isExcludedFromBackup = true
+    var mutableRuntimeRoot = runtimeRoot
+    try? mutableRuntimeRoot.setResourceValues(rv)
+
+    loadPersistedState()
+    startNetworkMonitor()
+    startNativeRpcServer()
+
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(onAppWillEnterForeground),
+      name: UIApplication.willEnterForegroundNotification,
+      object: nil
+    )
+  }
+
+  private static func randomHexToken(byteCount: Int = 24) -> String {
+    var bytes = [UInt8](repeating: 0, count: byteCount)
+    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    return bytes.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func allocateFreeLoopbackPort() -> UInt16 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 { return 19481 }
+    defer { Darwin.close(fd) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let ok = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+      }
+    }
+    if !ok { return 19481 }
+    var bound = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let got = withUnsafeMutablePointer(to: &bound) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.getsockname(fd, sa, &len) == 0
+      }
+    }
+    return got ? UInt16(bigEndian: bound.sin_port) : 19481
+  }
+
+  // MARK: - Persistence & Resource Bundle Discovery
+
+  private func loadPersistedState() {
+    guard let data = try? Data(contentsOf: stateJsonFile),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return
+    }
+    activeSlot = (obj["activeSlot"] as? String) ?? "slot-a"
+    lkgSlot = (obj["lkgSlot"] as? String) ?? activeSlot
+    canRollback = (obj["canRollback"] as? Bool) ?? false
+    dshPrevVersion = (obj["dshPrevVersion"] as? String) ?? ""
+    customMirrorUrl = (obj["customMirrorUrl"] as? String) ?? ""
+    useSystemProxy = (obj["useSystemProxy"] as? Bool) ?? false
+    if let savedToken = obj["bridgeToken"] as? String, savedToken.count >= 24 {
+      bridgeToken = savedToken
+    }
+    if let tk = obj["installedToolkits"] as? [String] {
+      installedToolkits = tk
+      toolkitInventoryComplete = true
+    }
+  }
+
+  private func savePersistedState() {
+    let payload: [String: Any] = [
+      "activeSlot": activeSlot,
+      "lkgSlot": lkgSlot,
+      "canRollback": canRollback,
+      "dshPrevVersion": dshPrevVersion,
+      "customMirrorUrl": customMirrorUrl,
+      "useSystemProxy": useSystemProxy,
+      "bridgeToken": bridgeToken,
+      "installedToolkits": installedToolkits,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
+      try? data.write(to: stateJsonFile, options: .atomic)
+    }
+  }
+
+  private func runtimeResourceBundle() -> Bundle? {
+    let podBundle = Bundle(for: IosRuntimeController.self)
+    if let url = podBundle.url(forResource: "GrassBagIosRuntime", withExtension: "bundle"),
+       let b = Bundle(url: url) {
+      return b
+    }
+    if let url = Bundle.main.url(forResource: "GrassBagIosRuntime", withExtension: "bundle"),
+       let b = Bundle(url: url) {
+      return b
+    }
+    if let fwDir = Bundle.main.privateFrameworksPath {
+      let candidate = URL(fileURLWithPath: fwDir)
+        .appendingPathComponent("GrassBagIosContainer.framework/GrassBagIosRuntime.bundle")
+      if let b = Bundle(url: candidate) { return b }
+    }
+    return podBundle
+  }
+
+  private func bundledAssetURL(_ filename: String) -> URL? {
+    if let bundle = runtimeResourceBundle() {
+      let direct = bundle.bundleURL.appendingPathComponent(filename)
+      if fm.fileExists(atPath: direct.path) { return direct }
+      let nested = bundle.bundleURL.appendingPathComponent("runtime/\(filename)")
+      if fm.fileExists(atPath: nested.path) { return nested }
+    }
+    let mainNested = Bundle.main.bundleURL.appendingPathComponent("GrassBagIosRuntime.bundle/\(filename)")
+    if fm.fileExists(atPath: mainNested.path) { return mainNested }
+    return nil
+  }
+
+  private func loadBundledManifest() -> [String: Any]? {
+    guard let url = bundledAssetURL("runtime-manifest.json"),
+          let data = try? Data(contentsOf: url),
+          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return nil
+    }
+    return json
+  }
+
+  private func hasBundledHeavyPayloads(manifest: [String: Any]?) -> Bool {
+    guard let arts = manifest?["artifacts"] as? [String: Any],
+          let baseObj = arts["baseRootfs"] as? [String: Any],
+          let engObj = arts["engineInit"] as? [String: Any] else {
+      return false
+    }
+    let baseFile = (baseObj["filename"] as? String) ?? "ios-alpine-arm64.gbag"
+    let engFile = (engObj["filename"] as? String) ?? "ios-engine-init.gbag"
+    return bundledAssetURL(baseFile) != nil && bundledAssetURL(engFile) != nil
+  }
+
+  // MARK: - Network Monitor & Foreground Health
+
+  private func startNetworkMonitor() {
+    let monitor = NWPathMonitor()
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self else { return }
+      let metered = path.isExpensive || path.isConstrained
+      self.stateLock.lock()
+      let changed = (metered != self.isMeteredNetwork)
+      self.isMeteredNetwork = metered
+      self.stateLock.unlock()
+      GbIshBridge.shared.refreshSystemDns()
+      if changed {
+        self.emit("network_changed", [:])
+      }
+    }
+    monitor.start(queue: DispatchQueue(label: "dev.grassbag.ios.net-monitor", qos: .utility))
+    self.pathMonitor = monitor
+  }
+
+  @objc private func onAppWillEnterForeground() {
+    GbIshBridge.shared.refreshSystemDns()
+    stateLock.lock()
+    let wasRunning = engineRunning
+    stateLock.unlock()
+    if wasRunning {
+      workerQueue.async { [weak self] in
+        _ = self?.ensureLocalEngineHealthy(trigger: "foreground", allowRestart: true)
+      }
+    }
+  }
+
+  private func emit(_ type: String, _ data: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      self?.onEmitEvent?(type, data)
+    }
+  }
+
+  private func appendLog(_ line: String) {
+    let trimmed = line.trimmingCharacters(in: .newlines)
+    if trimmed.isEmpty { return }
+    stateLock.lock()
+    engineLogs.append(trimmed)
+    if engineLogs.count > maxLogLines {
+      engineLogs.removeFirst(engineLogs.count - maxLogLines)
+    }
+    stateLock.unlock()
+    emit("engine_log", ["line": trimmed])
+  }
+
+  // MARK: - Status Inspection
+
+  private func isContainerExtracted() -> Bool {
+    let dataDir = alpineRootfsDir.appendingPathComponent("data")
+    let metaDb = alpineRootfsDir.appendingPathComponent("meta.db")
+    return fm.fileExists(atPath: dataDir.path) && fm.fileExists(atPath: metaDb.path)
+  }
+
+  private func slotDirectory(_ slot: String) -> URL {
+    slotsDir.appendingPathComponent(slot, isDirectory: true)
+  }
+
+  private func isSlotExtracted(_ slot: String) -> Bool {
+    let binJs = slotDirectory(slot).appendingPathComponent("node_modules/@deepseek-ai/dsh/lib/bin.js")
+    return fm.fileExists(atPath: binJs.path)
+  }
+
+  private func readInstalledDshVersion(slot: String) -> String? {
+    let pkg = slotDirectory(slot).appendingPathComponent("node_modules/@deepseek-ai/dsh/package.json")
+    guard let data = try? Data(contentsOf: pkg),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let ver = obj["version"] as? String, !ver.isEmpty else {
+      return nil
+    }
+    return ver
+  }
+
+  private func readInstalledBridgeInfo() -> (version: String, sha256: String, state: String) {
+    let pkg = gbridgeDir.appendingPathComponent("package.json")
+    let stamp = gbridgeDir.appendingPathComponent(".gbridge-sha256")
+    let manifest = loadBundledManifest()
+    let bundledSha = ((manifest?["artifacts"] as? [String: Any])?["gbridge"] as? [String: Any])?["sha256"] as? String ?? ""
+    guard let data = try? Data(contentsOf: pkg),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let ver = obj["version"] as? String, !ver.isEmpty else {
+      return ("", "", "missing")
+    }
+    let installedSha = ((try? String(contentsOf: stamp, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let state: String
+    if installedSha.isEmpty || bundledSha.isEmpty {
+      state = "unknown"
+    } else if installedSha == bundledSha {
+      state = "bundled"
+    } else {
+      state = "different"
+    }
+    return (ver, installedSha, state)
+  }
+
+  private func calculateHomeSizeKb() -> Int {
+    guard let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+      return 0
+    }
+    var bytes: Int64 = 0
+    var count = 0
+    for case let fileURL as URL in enumerator {
+      count += 1
+      if count > 4000 { break }
+      if let sz = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+        bytes += Int64(sz)
+      }
+    }
+    return Int(bytes / 1024)
+  }
+
+  private func computeDownloadEstimate(manifest: [String: Any]?, slotOk: Bool = false) -> (total: Int64, remaining: Int64, hasPartial: Bool) {
+    guard let arts = manifest?["artifacts"] as? [String: Any] else {
+      return (0, 0, false)
+    }
+    var total: Int64 = 0
+    var remaining: Int64 = 0
+    var hasPartial = false
+
+    let keys = slotOk ? ["baseRootfs"] : ["baseRootfs", "engineInit"]
+    for key in keys {
+      guard let item = arts[key] as? [String: Any] else { continue }
+      let filename = (item["filename"] as? String) ?? ""
+      let expectedBytes = (item["bytes"] as? NSNumber)?.int64Value ?? 0
+      if expectedBytes <= 0 || filename.isEmpty { continue }
+      total += expectedBytes
+
+      let finalCache = cacheRoot.appendingPathComponent(filename)
+      let partCache = cacheRoot.appendingPathComponent("\(filename).part")
+      if fm.fileExists(atPath: finalCache.path),
+         let sz = (try? fm.attributesOfItem(atPath: finalCache.path)[.size] as? NSNumber)?.int64Value,
+         sz == expectedBytes {
+        hasPartial = true
+      } else if fm.fileExists(atPath: partCache.path),
+                let sz = (try? fm.attributesOfItem(atPath: partCache.path)[.size] as? NSNumber)?.int64Value,
+                sz > 0 {
+        hasPartial = true
+        remaining += max(0, expectedBytes - sz)
+      } else {
+        remaining += expectedBytes
+      }
+    }
+    return (total, remaining, hasPartial && remaining < total)
+  }
+
+  public func getStatus(forRebuild: Bool = false) -> [String: Any] {
+    let manifest = loadBundledManifest()
+    let hasBundled = manifest != nil
+    let hasPayloads = hasBundledHeavyPayloads(manifest: manifest)
+    let containerOk = isContainerExtracted()
+    stateLock.lock()
+    let curSlot = activeSlot
+    if forRebuild && currentRebuildToken.isEmpty {
+      currentRebuildToken = Self.randomHexToken(byteCount: 32)
+    }
+    let rebuildTok = forRebuild ? currentRebuildToken : ""
+    let st = engineState
+    let running = engineRunning
+    let err = engineError
+    let lkg = lkgSlot
+    let rollback = canRollback && isSlotExtracted(lkgSlot) && lkgSlot != activeSlot
+    let prevVer = dshPrevVersion
+    let mirror = customMirrorUrl
+    let bootBusy = bootstrapActive
+    let metered = isMeteredNetwork
+    let httpUrl = bridgeHttpUrl
+    let webUrl = dshWebUrl
+    let bTok = bridgeToken
+    let bReady = bridgeReady
+    let proxyOn = useSystemProxy
+    let toolkits = installedToolkits
+    let tkComplete = toolkitInventoryComplete
+    stateLock.unlock()
+
+    let slotOk = isSlotExtracted(curSlot)
+    let initDone = containerOk && slotOk
+    let bootstrapDshVer = (manifest?["dshVersion"] as? String) ?? "0.3.0-rc.2"
+    let installedDshVer = readInstalledDshVersion(slot: curSlot) ?? bootstrapDshVer
+    let bundledBridgeVer = (manifest?["bridgeVersion"] as? String) ?? "0.2.2"
+    let bridgeInfo = readInstalledBridgeInfo()
+    let containerVer = (manifest?["containerVersion"] as? String) ?? "Alpine 3.21 aarch64 (iSH) · NodeMobile 24"
+    let releaseTag = (manifest?["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1"
+
+    let dl = hasPayloads ? (Int64(0), Int64(0), false) : computeDownloadEstimate(manifest: manifest, slotOk: forRebuild ? slotOk : slotOk)
+    let effectiveTotal = (!initDone || forRebuild) ? dl.0 : 0
+    let effectiveRemaining = (!initDone || forRebuild) ? dl.1 : 0
+    let effectiveBundledOnly = hasPayloads || effectiveTotal == 0
+    let effectiveDelivery: String
+    if effectiveBundledOnly {
+      effectiveDelivery = "bundled"
+    } else if effectiveRemaining == 0 {
+      effectiveDelivery = "verified-cache"
+    } else {
+      effectiveDelivery = "remote"
+    }
+    let effectiveMetered = (effectiveDelivery == "remote") ? metered : false
+    let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+
+    var effectiveError = err
+    if effectiveError == nil, let unsupported = GbNodeMobileBridge.shared.unsupportedReason {
+      effectiveError = unsupported
+    }
+
+    var map: [String: Any] = [
+      "initialized": initDone,
+      "containerExtracted": containerOk,
+      "slotExtracted": slotOk,
+      "engineState": st,
+      "engineRunning": running,
+      "activeSlot": curSlot,
+      "lkgSlot": lkg,
+      "canRollback": rollback,
+      "dshVersion": installedDshVer,
+      "dshBootstrapVersion": bootstrapDshVer,
+      "dshPrevVersion": prevVer,
+      "bridgeVersion": bundledBridgeVer,
+      "localBridgeState": bridgeInfo.state,
+      "localBridgeInstalledVersion": bridgeInfo.version,
+      "localBridgeArchiveSha256": bridgeInfo.sha256,
+      "containerVersion": containerVer,
+      "executorMode": "ish+nodemobile",
+      "configuredExecutorMode": "ish+nodemobile",
+      "hasTawcroot": false,
+      "hasProot": false,
+      "hasBundledAssets": hasBundled,
+      "hasBundledRuntimePayloads": forRebuild ? effectiveBundledOnly : hasPayloads,
+      "runtimeDelivery": effectiveDelivery,
+      "runtimeReleaseTag": releaseTag,
+      "rebuildToken": rebuildTok,
+      "runtimeTotalBytes": effectiveTotal,
+      "runtimeDownloadBytes": effectiveRemaining,
+      "hasPartialDownload": effectiveRemaining < effectiveTotal,
+      "isMeteredNetwork": effectiveMetered,
+      "customRuntimeMirrorUrl": mirror,
+      "bootstrapActive": bootBusy,
+      "homePath": homeDir.path,
+      "homeSizeKb": calculateHomeSizeKb(),
+      "bridgeSocketPath": "",
+      "bridgeHttpUrl": httpUrl,
+      "dshWebUrl": webUrl,
+      "bridgeToken": bTok,
+      "phoneSocketPath": "",
+      "droidSocketPath": "",
+      "udsReady": false,
+      "bridgeReady": bReady,
+      "sdcardMounted": false,
+      "useSystemProxy": proxyOn,
+      "installedToolkits": toolkits,
+      "toolkitInventoryComplete": tkComplete,
+      "deviceAbi": "arm64",
+      "sdkInt": osMajor,
+    ]
+    if let e = effectiveError, !e.isEmpty {
+      map["engineError"] = e
+    }
+    return map
+  }
+
+  private func emitRuntimeState() {
+    let snap = getStatus()
+    emit("runtime.state", snap)
+    emit("engine_state", ["engineState": snap["engineState"] ?? "stopped", "engineRunning": snap["engineRunning"] ?? false])
+  }
+
+  // MARK: - Bootstrap, Resumable Download & SHA-256 Verification
+
+  private func withBackgroundTask<T>(name: String, _ work: () throws -> T) rethrows -> T {
+    var bgId: UIBackgroundTaskIdentifier = .invalid
+    DispatchQueue.main.sync {
+      bgId = UIApplication.shared.beginBackgroundTask(withName: name) {
+        if bgId != .invalid {
+          UIApplication.shared.endBackgroundTask(bgId)
+          bgId = .invalid
+        }
+      }
+    }
+    defer {
+      if bgId != .invalid {
+        let toEnd = bgId
+        DispatchQueue.main.async {
+          UIApplication.shared.endBackgroundTask(toEnd)
+        }
+      }
+    }
+    return try work()
+  }
+
+  private func syncBundledOverlaysIfNeeded(manifest: [String: Any]?) throws {
+    engineLifecycleLock.lock()
+    defer { engineLifecycleLock.unlock() }
+    let arts = manifest?["artifacts"] as? [String: Any]
+
+    if let shimsUrl = bundledAssetURL("ios-shims.gbag") {
+      let expectedSha = ((arts?["shims"] as? [String: Any])?["sha256"] as? String) ?? ""
+      let stampUrl = shimsDir.appendingPathComponent(".shims-sha256")
+      let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if !fm.fileExists(atPath: shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path) ||
+         (!expectedSha.isEmpty && curSha != expectedSha) {
+        let stage = runtimeRoot.appendingPathComponent("shims.stage.\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stage) }
+        try IosTarGzExtractor.extractTarGz(from: shimsUrl, to: stage, expectedSha256: expectedSha.isEmpty ? nil : expectedSha)
+        if !expectedSha.isEmpty {
+          try expectedSha.write(to: stage.appendingPathComponent(".shims-sha256"), atomically: true, encoding: .utf8)
+        }
+        try? fm.removeItem(at: shimsDir)
+        try fm.moveItem(at: stage, to: shimsDir)
+      }
+    }
+
+    if let bridgeUrl = bundledAssetURL("gbridge.gbag") {
+      let expectedSha = ((arts?["gbridge"] as? [String: Any])?["sha256"] as? String) ?? ""
+      let stampUrl = gbridgeDir.appendingPathComponent(".gbridge-sha256")
+      let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if !fm.fileExists(atPath: gbridgeDir.appendingPathComponent("lib/index.js").path) ||
+         (!expectedSha.isEmpty && curSha != expectedSha) {
+        let stage = runtimeRoot.appendingPathComponent("gbridge.stage.\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stage) }
+        try IosTarGzExtractor.extractTarGz(from: bridgeUrl, to: stage, expectedSha256: expectedSha.isEmpty ? nil : expectedSha)
+        if !expectedSha.isEmpty {
+          try expectedSha.write(to: stage.appendingPathComponent(".gbridge-sha256"), atomically: true, encoding: .utf8)
+        }
+        try? fm.removeItem(at: gbridgeDir)
+        try fm.moveItem(at: stage, to: gbridgeDir)
+      }
+    }
+  }
+
+  private func candidateUrlsForArtifact(item: [String: Any], manifest: [String: Any]) -> [URL] {
+    let filename = (item["filename"] as? String) ?? ""
+    let repo = (manifest["githubRepo"] as? String) ?? "moduqishi/grassbag"
+    let tag = (manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1"
+    let directUrl = "https://github.com/\(repo)/releases/download/\(tag)/\(filename)"
+
+    stateLock.lock()
+    let custom = customMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    stateLock.unlock()
+
+    var rawUrls: [String] = []
+    if !custom.isEmpty {
+      let clean = custom.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      if clean.contains("/releases/download/") || clean.hasPrefix("http://127.0.0.1:") {
+        rawUrls.append("\(clean)/\(filename)")
+      } else {
+        rawUrls.append("\(clean)/\(directUrl)")
+      }
+    }
+    if let urls = item["urls"] as? [String] {
+      rawUrls.append(contentsOf: urls)
+    } else {
+      rawUrls.append("https://gh-proxy.com/\(directUrl)")
+      rawUrls.append("https://ghfast.top/\(directUrl)")
+      rawUrls.append(directUrl)
+    }
+
+    var out: [URL] = []
+    var seen = Set<String>()
+    for s in rawUrls {
+      guard seen.insert(s).inserted, let u = URL(string: s) else { continue }
+      let scheme = (u.scheme ?? "").lowercased()
+      let isLoopbackHttp = (scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost"))
+      if scheme == "https" || isLoopbackHttp {
+        out.append(u)
+      }
+    }
+    return out
+  }
+
+  private func acquireArtifactArchive(
+    key: String,
+    label: String,
+    manifest: [String: Any],
+    pctStart: Int,
+    pctEnd: Int
+  ) throws -> URL {
+    guard let arts = manifest["artifacts"] as? [String: Any],
+          let item = arts[key] as? [String: Any],
+          let filename = item["filename"] as? String, !filename.isEmpty else {
+      throw IosArchiveError.fileNotFound(key)
+    }
+    let expectedSha = ((item["sha256"] as? String) ?? "").lowercased()
+    let expectedBytes = (item["bytes"] as? NSNumber)?.int64Value ?? 0
+
+    if let bundled = bundledAssetURL(filename) {
+      emit("runtime_progress", [
+        "percent": pctStart,
+        "message": "正在校验内置 \(label)…",
+        "stage": "verify_\(key)",
+        "canCancel": false,
+      ])
+      if !expectedSha.isEmpty {
+        let got = try IosTarGzExtractor.sha256Hex(of: bundled)
+        if got != expectedSha {
+          throw IosArchiveError.sha256Mismatch(expected: expectedSha, actual: got)
+        }
+      }
+      return bundled
+    }
+
+    try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+    let destFile = cacheRoot.appendingPathComponent(filename)
+    let partFile = cacheRoot.appendingPathComponent("\(filename).part")
+
+    if fm.fileExists(atPath: destFile.path) {
+      if expectedSha.isEmpty || (try? IosTarGzExtractor.sha256Hex(of: destFile)) == expectedSha {
+        return destFile
+      }
+      try? fm.removeItem(at: destFile)
+    }
+
+    let urls = candidateUrlsForArtifact(item: item, manifest: manifest)
+    guard !urls.isEmpty else {
+      throw IosArchiveError.decompressionFailed("无可用的 HTTPS 下载源：\(filename)")
+    }
+
+    var lastErr: Error?
+    for candidateURL in urls {
+      stateLock.lock()
+      let cancelled = bootstrapCancelled
+      stateLock.unlock()
+      if cancelled {
+        throw NSError(domain: "GrassBagIosContainer", code: -999, userInfo: [NSLocalizedDescriptionKey: "已取消下载"])
+      }
+
+      do {
+        try downloadWithResume(
+          from: candidateURL,
+          partFile: partFile,
+          expectedTotalBytes: expectedBytes,
+          label: label,
+          pctStart: pctStart,
+          pctEnd: pctEnd - 2
+        )
+        emit("runtime_progress", [
+          "percent": pctEnd - 1,
+          "message": "正在校验 \(label) SHA-256…",
+          "stage": "verify_\(key)",
+          "canCancel": false,
+        ])
+        if !expectedSha.isEmpty {
+          let actualSha = try IosTarGzExtractor.sha256Hex(of: partFile)
+          if actualSha != expectedSha {
+            try? fm.removeItem(at: partFile)
+            throw IosArchiveError.sha256Mismatch(expected: expectedSha, actual: actualSha)
+          }
+        }
+        try? fm.removeItem(at: destFile)
+        try fm.moveItem(at: partFile, to: destFile)
+        return destFile
+      } catch {
+        lastErr = error
+        stateLock.lock()
+        let wasCancelled = bootstrapCancelled
+        stateLock.unlock()
+        if wasCancelled { throw error }
+        appendLog("[grassbag-ios] 下载源 \(candidateURL.host ?? "") 失败：\(error.localizedDescription)，尝试下一镜像…")
+      }
+    }
+
+    throw lastErr ?? IosArchiveError.decompressionFailed("下载 \(label) 失败")
+  }
+
+  private func downloadWithResume(
+    from url: URL,
+    partFile: URL,
+    expectedTotalBytes: Int64,
+    label: String,
+    pctStart: Int,
+    pctEnd: Int
+  ) throws {
+    let existingOffset: Int64
+    if fm.fileExists(atPath: partFile.path),
+       let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value,
+       sz > 0 && (expectedTotalBytes <= 0 || sz < expectedTotalBytes) {
+      existingOffset = sz
+    } else {
+      if existingOffsetNeededReset(partFile: partFile, expectedTotalBytes: expectedTotalBytes) {
+        return
+      }
+      try? fm.removeItem(at: partFile)
+      existingOffset = 0
+    }
+
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+    if existingOffset > 0 {
+      req.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    var streamError: Error?
+
+    final class StreamDelegate: NSObject, URLSessionDataDelegate {
+      let partFile: URL
+      let initialOffset: Int64
+      let expectedTotal: Int64
+      let onProgress: (Int64, Int64) -> Void
+      let onFinish: (Error?) -> Void
+      var handle: FileHandle?
+      var written: Int64 = 0
+      var totalBytes: Int64 = 0
+      var failed: Error?
+
+      init(
+        partFile: URL,
+        initialOffset: Int64,
+        expectedTotal: Int64,
+        onProgress: @escaping (Int64, Int64) -> Void,
+        onFinish: @escaping (Error?) -> Void
+      ) {
+        self.partFile = partFile
+        self.initialOffset = initialOffset
+        self.expectedTotal = expectedTotal
+        self.onProgress = onProgress
+        self.onFinish = onFinish
+      }
+
+      func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+      ) {
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+          let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+          failed = IosArchiveError.decompressionFailed("HTTP \(code)")
+          completionHandler(.cancel)
+          return
+        }
+        let fm = FileManager.default
+        do {
+          if http.statusCode == 206 && initialOffset > 0 {
+            handle = try FileHandle(forWritingTo: partFile)
+            try handle?.seekToEnd()
+            written = initialOffset
+            totalBytes = expectedTotal > 0 ? expectedTotal : (initialOffset + max(0, response.expectedContentLength))
+          } else {
+            try? fm.removeItem(at: partFile)
+            fm.createFile(atPath: partFile.path, contents: nil)
+            handle = try FileHandle(forWritingTo: partFile)
+            written = 0
+            totalBytes = expectedTotal > 0 ? expectedTotal : max(0, response.expectedContentLength)
+          }
+          completionHandler(.allow)
+        } catch {
+          failed = error
+          completionHandler(.cancel)
+        }
+      }
+
+      func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failed == nil else { return }
+        if written + Int64(data.count) > 512 * 1024 * 1024 {
+          failed = IosArchiveError.decompressionFailed("运行时下载超出 512 MiB 安全上限")
+          dataTask.cancel()
+          return
+        }
+        do {
+          try handle?.write(contentsOf: data)
+          written += Int64(data.count)
+          onProgress(written, totalBytes)
+        } catch {
+          failed = error
+          dataTask.cancel()
+        }
+      }
+
+      func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        try? handle?.close()
+        handle = nil
+        onFinish(failed ?? error)
+      }
+    }
+
+    var lastReportTime = Date.distantPast
+    let delegate = StreamDelegate(
+      partFile: partFile,
+      initialOffset: existingOffset,
+      expectedTotal: expectedTotalBytes,
+      onProgress: { [weak self] cur, tot in
+        guard let self else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastReportTime) < 0.18 && cur < tot { return }
+        lastReportTime = now
+        let ratio = tot > 0 ? min(1.0, Double(cur) / Double(tot)) : 0.5
+        let pct = pctStart + Int(Double(max(1, pctEnd - pctStart)) * ratio)
+        let curMb = String(format: "%.1f", Double(cur) / (1024.0 * 1024.0))
+        let totMb = tot > 0 ? String(format: "%.1f", Double(tot) / (1024.0 * 1024.0)) : "?"
+        self.emit("runtime_progress", [
+          "percent": min(99, max(1, pct)),
+          "message": "正在下载 \(label)（\(curMb) / \(totMb) MB）…",
+          "stage": "download",
+          "canCancel": true,
+        ])
+      },
+      onFinish: { err in
+        streamError = err
+        sem.signal()
+      }
+    )
+
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 30
+    cfg.timeoutIntervalForResource = 900
+    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    defer { session.finishTasksAndInvalidate() }
+
+    let task = session.dataTask(with: req)
+    stateLock.lock()
+    activeDownloadTask = task
+    stateLock.unlock()
+    task.resume()
+    sem.wait()
+
+    stateLock.lock()
+    if activeDownloadTask === task { activeDownloadTask = nil }
+    stateLock.unlock()
+
+    if let err = streamError {
+      throw err
+    }
+  }
+
+  private func existingOffsetNeededReset(partFile: URL, expectedTotalBytes: Int64) -> Bool {
+    guard expectedTotalBytes > 0,
+          fm.fileExists(atPath: partFile.path),
+          let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value else {
+      return false
+    }
+    return sz == expectedTotalBytes
+  }
+
+  public func bootstrapRuntime(completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      let res = self.withBackgroundTask(name: "GrassBagIosBootstrap") {
+        self.performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
+      }
+      completion(res)
+    }
+  }
+
+  public func cancelBootstrap() -> [String: Any] {
+    stateLock.lock()
+    bootstrapCancelled = true
+    let task = activeDownloadTask
+    activeDownloadTask = nil
+    stateLock.unlock()
+    task?.cancel()
+    emit("runtime_progress", ["percent": 0, "message": "已取消部署下载", "stage": "", "canCancel": false])
+    emitRuntimeState()
+    return ["ok": true, "cancelled": true]
+  }
+
+  public func setRuntimeMirrorUrl(_ url: String) -> [String: Any] {
+    let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    stateLock.lock()
+    customMirrorUrl = trimmed
+    savePersistedState()
+    stateLock.unlock()
+    emitRuntimeState()
+    return ["ok": true, "url": trimmed, "status": getStatus()]
+  }
+
+  private func performBootstrapSync(forceExtractContainer: Bool, forceExtractSlot: Bool) -> [String: Any] {
+    engineLifecycleLock.lock()
+    defer { engineLifecycleLock.unlock() }
+
+    if let unsupported = GbNodeMobileBridge.shared.unsupportedReason {
+      stateLock.lock()
+      engineError = unsupported
+      stateLock.unlock()
+      emitRuntimeState()
+      return ["ok": false, "error": unsupported]
+    }
+
+    guard let manifest = loadBundledManifest() else {
+      let msg = "未找到 iOS 运行时清单文件（runtime-manifest.json）"
+      return ["ok": false, "error": msg]
+    }
+
+    stateLock.lock()
+    if bootstrapActive {
+      stateLock.unlock()
+      return ["ok": false, "error": "本机运行时正在部署中，请稍候"]
+    }
+    bootstrapActive = true
+    bootstrapCancelled = false
+    engineError = nil
+    let targetSlot = activeSlot
+    stateLock.unlock()
+    emitRuntimeState()
+
+    defer {
+      stateLock.lock()
+      bootstrapActive = false
+      activeDownloadTask = nil
+      stateLock.unlock()
+      emitRuntimeState()
+    }
+
+    do {
+      emit("runtime_progress", ["percent": 3, "message": "正在同步本机兼容垫片与连接桥…", "stage": "shims", "canCancel": false])
+      try syncBundledOverlaysIfNeeded(manifest: manifest)
+
+      if forceExtractContainer || !isContainerExtracted() {
+        let alpineTar = try acquireArtifactArchive(
+          key: "baseRootfs",
+          label: "Alpine Linux ARM64 容器镜像",
+          manifest: manifest,
+          pctStart: 6,
+          pctEnd: 32
+        )
+        emit("runtime_progress", ["percent": 35, "message": "正在部署 Alpine Linux 3.21 容器文件系统…", "stage": "extract_base", "canCancel": false])
+        let stage = runtimeRoot.appendingPathComponent("alpine.stage.\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stage) }
+        try IosTarGzExtractor.extractTarGz(from: alpineTar, to: stage)
+        if fm.fileExists(atPath: alpineRootfsDir.path) {
+          let trash = runtimeRoot.appendingPathComponent("alpine.old.\(UUID().uuidString)")
+          try? fm.moveItem(at: alpineRootfsDir, to: trash)
+          try? fm.removeItem(at: trash)
+        }
+        try fm.moveItem(at: stage, to: alpineRootfsDir)
+        appendLog("[grassbag-ios] Alpine Linux ARM64 容器（fakefs）部署完成")
+      }
+
+      if forceExtractSlot || !isSlotExtracted(targetSlot) {
+        let engineTar = try acquireArtifactArchive(
+          key: "engineInit",
+          label: "DeepSeek Harness 核心引擎包",
+          manifest: manifest,
+          pctStart: 38,
+          pctEnd: 82
+        )
+        emit("runtime_progress", ["percent": 85, "message": "正在解包 DSH 核心引擎与依赖（\(targetSlot)）…", "stage": "extract_engine", "canCancel": false])
+        let stage = slotsDir.appendingPathComponent("\(targetSlot).stage.\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stage) }
+        try IosTarGzExtractor.extractTarGz(from: engineTar, to: stage)
+        let destSlot = slotDirectory(targetSlot)
+        if fm.fileExists(atPath: destSlot.path) {
+          let trash = slotsDir.appendingPathComponent("\(targetSlot).old.\(UUID().uuidString)")
+          try? fm.moveItem(at: destSlot, to: trash)
+          try? fm.removeItem(at: trash)
+        }
+        try fm.moveItem(at: stage, to: destSlot)
+        appendLog("[grassbag-ios] DSH 核心槽位 \(targetSlot) 解包完成")
+      }
+
+      emit("runtime_progress", ["percent": 92, "message": "正在启动本机 DSH 引擎与 Alpine 容器…", "stage": "start_engine", "canCancel": false])
+      let startRes = startEngineSync()
+      if (startRes["ok"] as? Bool) != true {
+        let errStr = (startRes["error"] as? String) ?? "启动本机 DSH 引擎失败"
+        emit("runtime_progress", ["percent": 0, "message": errStr, "stage": "", "canCancel": false])
+        return ["ok": false, "error": errStr, "status": getStatus()]
+      }
+      emit("runtime_progress", ["percent": 100, "message": "本机容器与 DSH 引擎准备就绪", "stage": "done", "canCancel": false])
+      return ["ok": true, "status": getStatus()]
+    } catch {
+      let msg = error.localizedDescription
+      stateLock.lock()
+      engineError = msg
+      stateLock.unlock()
+      emit("runtime_progress", ["percent": 0, "message": msg, "stage": "", "canCancel": false])
+      appendLog("[grassbag-ios] 部署失败：\(msg)")
+      return ["ok": false, "error": msg]
+    }
+  }
+
+  // MARK: - Engine Start / Stop / Restart / Health Check
+
+  public func startEngine(completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      let res = self.withBackgroundTask(name: "GrassBagIosEngineStart") {
+        self.startEngineSync()
+      }
+      completion(res)
+    }
+  }
+
+  public func stopEngine() -> [String: Any] {
+    _ = stopEngineSync()
+    return ["ok": true, "status": getStatus()]
+  }
+
+  public func restartEngine(completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      _ = self.stopEngineSync()
+      let res = self.withBackgroundTask(name: "GrassBagIosEngineRestart") {
+        self.startEngineSync()
+      }
+      completion(res)
+    }
+  }
+
+  public func ensureLocalEngineHealthy(trigger: String, allowRestart: Bool) -> [String: Any] {
+    stateLock.lock()
+    let running = engineRunning
+    let url = bridgeHttpUrl
+    let tok = bridgeToken
+    stateLock.unlock()
+
+    if running && probeGbridgeCapabilities(baseUrl: url, token: tok) {
+      return ["ok": true, "address": url, "token": tok, "healthy": true]
+    }
+    if !allowRestart {
+      return ["ok": false, "healthy": false, "error": "本机 DSH 引擎未就绪"]
+    }
+    appendLog("[grassbag-ios] 触发健康自愈检查（trigger=\(trigger)）…")
+    return startEngineSync()
+  }
+
+  public func enableLocalWebUi(completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      let res = self.ensureLocalEngineHealthy(trigger: "local_webui", allowRestart: true)
+      self.stateLock.lock()
+      let webUrl = self.dshWebUrl
+      self.stateLock.unlock()
+      var out = res
+      out["dshWebUrl"] = webUrl
+      completion(out)
+    }
+  }
+
+  private func startEngineSync() -> [String: Any] {
+    engineLifecycleLock.lock()
+    defer { engineLifecycleLock.unlock() }
+
+    if let unsupported = GbNodeMobileBridge.shared.unsupportedReason {
+      stateLock.lock()
+      engineState = "error"
+      engineRunning = false
+      engineError = unsupported
+      stateLock.unlock()
+      emitRuntimeState()
+      return ["ok": false, "error": unsupported]
+    }
+
+    if !isContainerExtracted() || !isSlotExtracted(activeSlot) {
+      let boot = performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
+      if (boot["ok"] as? Bool) != true {
+        return boot
+      }
+    } else if let manifest = loadBundledManifest() {
+      try? syncBundledOverlaysIfNeeded(manifest: manifest)
+    }
+
+    stateLock.lock()
+    let alreadyRunning = engineRunning
+    let existingUrl = bridgeHttpUrl
+    let existingWeb = dshWebUrl
+    let existingTok = bridgeToken
+    stateLock.unlock()
+
+    if (alreadyRunning && !existingUrl.isEmpty && probeGbridgeCapabilities(baseUrl: existingUrl, token: existingTok)) {
+      return ["ok": true, "address": existingUrl, "dshWebUrl": existingWeb, "token": existingTok]
+    }
+
+    stateLock.lock()
+    engineState = "starting"
+    engineError = nil
+    let curSlot = activeSlot
+    let tok = bridgeToken
+    let proxyEnabled = useSystemProxy
+    stateLock.unlock()
+    emitRuntimeState()
+
+    // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env`
+    startNativeRpcServer()
+    let rpcPort = rpcServer?.port ?? 0
+    let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
+    try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
+
+    // 2. Boot NodeMobile 24 Supervisor thread once per process FIRST (before iSH installs its SIGUSR1 handler)
+    if supervisorPort == 0 {
+      supervisorPort = Self.allocateFreeLoopbackPort()
+    }
+    let supScript = shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path
+    do {
+      try GbNodeMobileBridge.shared.startSupervisor(
+        withScriptPath: supScript,
+        homeDir: homeDir.path,
+        tmpDir: sharedTmpDir.path,
+        supervisorPort: supervisorPort,
+        supervisorToken: supervisorToken,
+        nativeRpcPort: rpcPort,
+        nativeRpcToken: nativeRpcToken
+      )
+    } catch {
+      let msg = error.localizedDescription.isEmpty ? "启动 NodeMobile 24 引擎失败" : error.localizedDescription
+      failEngineStart(msg)
+      return ["ok": false, "error": msg]
+    }
+
+    // Wait up to 8s for supervisor health endpoint
+    if !waitForSupervisorHealth(timeoutSec: 8.0) {
+      let msg = "NodeMobile 24 宿主守护线程响应超时"
+      failEngineStart(msg)
+      return ["ok": false, "error": msg]
+    }
+
+    // 3. Boot embedded iSH-ARM64 Alpine Linux kernel & re-assert iSH's non-SA_RESTART SIGUSR1 handler
+    do {
+      try GbIshBridge.shared.boot(
+        withRootPath: alpineRootfsDir.path,
+        hostHomePath: homeDir.path,
+        hostDocumentsPath: sharedDocumentsDir.path,
+        hostSharedTmpPath: sharedTmpDir.path,
+        dnsResolvConfPath: dnsResolvFile.path,
+        rpcEnvFilePath: rpcEnvFile.path
+      )
+      GbIshBridge.shared.reassertSignalHandlers()
+    } catch {
+      let msg = error.localizedDescription.isEmpty ? "启动 iSH-ARM64 Alpine 容器失败" : error.localizedDescription
+      failEngineStart(msg)
+      return ["ok": false, "error": msg]
+    }
+
+    // 4. Ask supervisor to launch `@deepseek-ai/dsh` + `dsh-gbridge` Worker
+    let proxyUrl = proxyEnabled ? resolveSystemHttpProxyUrl() : ""
+    let startBody: [String: Any] = [
+      "engineDir": slotDirectory(curSlot).path,
+      "gbridgeDir": gbridgeDir.path,
+      "dshHome": dshHomeDir.path,
+      "homeDir": homeDir.path,
+      "workspaceDir": workspaceDir.path,
+      "documentsDir": sharedDocumentsDir.path,
+      "sharedTmpDir": sharedTmpDir.path,
+      "webPort": 13080,
+      "bridgePort": 13180,
+      "bridgeSocketPath": "",
+      "bridgeToken": tok,
+      "proxyUrl": proxyUrl,
+    ]
+    let startResp = callSupervisor(method: "POST", path: "/v1/worker/start", body: startBody, timeoutSec: 12.0)
+    if (startResp?["ok"] as? Bool) != true {
+      let msg = (startResp?["error"] as? String) ?? "启动 DSH Worker 失败"
+      failEngineStart(msg)
+      return ["ok": false, "error": msg]
+    }
+
+    let chosenPort = (startResp?["port"] as? NSNumber)?.intValue ?? 13180
+    let candidateBaseUrl = "http://127.0.0.1:\(chosenPort)"
+    let runtimeDescriptorUrl = dshHomeDir.appendingPathComponent("gbridge-runtime.json")
+    try? fm.removeItem(at: runtimeDescriptorUrl)
+
+    // 5. Poll `/gbridge/v1/capabilities` for readiness (up to 65 seconds on `--jitless` cold boot)
+    let deadline = Date().addingTimeInterval(65.0)
+    var ready = false
+    while Date() < deadline {
+      if let rtData = try? Data(contentsOf: runtimeDescriptorUrl),
+         let rtObj = (try? JSONSerialization.jsonObject(with: rtData)) as? [String: Any],
+         let rtPort = (rtObj["port"] as? NSNumber)?.intValue,
+         rtPort > 0 {
+        stateLock.lock()
+        bridgePort = rtPort
+        bridgeHttpUrl = "http://127.0.0.1:\(rtPort)"
+        stateLock.unlock()
+      }
+      stateLock.lock()
+      let liveBase = bridgePort != chosenPort && bridgePort > 0 ? "http://127.0.0.1:\(bridgePort)" : candidateBaseUrl
+      stateLock.unlock()
+      if probeGbridgeCapabilities(baseUrl: liveBase, token: tok) {
+        stateLock.lock()
+        bridgeHttpUrl = liveBase
+        if dshWebUrl.isEmpty {
+          dshWebUrl = "\(liveBase)/?token=\(tok)"
+        }
+        stateLock.unlock()
+        ready = true
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.22)
+    }
+
+    if !ready {
+      let msg = "等待本机 DSH 连接桥（gbridge）就绪超时，请查看引擎日志"
+      failEngineStart(msg)
+      return ["ok": false, "error": msg]
+    }
+
+    let installedVer = readInstalledDshVersion(slot: curSlot) ?? "0.3.0-rc.2"
+    stateLock.lock()
+    engineState = "running"
+    engineRunning = true
+    bridgeReady = true
+    engineError = nil
+    let finalHttp = bridgeHttpUrl
+    let finalWeb = dshWebUrl
+    stateLock.unlock()
+
+    appendLog("[grassbag-ios] 本机 DSH v\(installedVer) + Alpine 容器已就绪 (\(finalHttp))")
+    emit("engine_ready", [
+      "bridgeSocketPath": "",
+      "bridgeHttpUrl": finalHttp,
+      "dshWebUrl": finalWeb,
+      "bridgeToken": tok,
+      "dshVersion": installedVer,
+      "executorMode": "ish+nodemobile",
+      "udsReady": false,
+    ])
+    emitRuntimeState()
+    return [
+      "ok": true,
+      "address": finalHttp,
+      "dshWebUrl": finalWeb,
+      "token": tok,
+      "dshVersion": installedVer,
+    ]
+  }
+
+  private func failEngineStart(_ message: String) {
+    stateLock.lock()
+    engineState = "error"
+    engineRunning = false
+    bridgeReady = false
+    engineError = message
+    stateLock.unlock()
+    appendLog("[grassbag-ios] 启动失败：\(message)")
+    emitRuntimeState()
+  }
+
+  private func stopEngineSync() -> Bool {
+    engineLifecycleLock.lock()
+    defer { engineLifecycleLock.unlock() }
+
+    if GbNodeMobileBridge.shared.isStarted && supervisorPort > 0 {
+      _ = callSupervisor(method: "POST", path: "/v1/worker/stop", body: [:], timeoutSec: 5.0)
+    }
+    stateLock.lock()
+    engineState = "stopped"
+    engineRunning = false
+    bridgeReady = false
+    stateLock.unlock()
+    appendLog("[grassbag-ios] 本机 DSH 引擎已停止")
+    emitRuntimeState()
+    return true
+  }
+
+  private func resolveSystemHttpProxyUrl() -> String {
+    guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+          (settings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue == true,
+          let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
+          let port = settings[kCFNetworkProxiesHTTPPort as String] as? NSNumber,
+          !host.isEmpty && port.intValue > 0 else {
+      return ""
+    }
+    return "http://\(host):\(port.intValue)"
+  }
+
+  private func waitForSupervisorHealth(timeoutSec: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSec)
+    while Date() < deadline {
+      if let res = callSupervisor(method: "GET", path: "/v1/health", body: nil, timeoutSec: 1.0),
+         (res["ok"] as? Bool) == true {
+        return true
+      }
+      Thread.sleep(forTimeInterval: 0.12)
+    }
+    return false
+  }
+
+  private func callSupervisor(method: String, path: String, body: [String: Any]?, timeoutSec: TimeInterval) -> [String: Any]? {
+    guard supervisorPort > 0, let url = URL(string: "http://127.0.0.1:\(supervisorPort)\(path)") else {
+      return nil
+    }
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
+    req.httpMethod = method
+    req.setValue("Bearer \(supervisorToken)", forHTTPHeaderField: "Authorization")
+    if let body {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    }
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = timeoutSec
+    let session = URLSession(configuration: cfg)
+    defer { session.finishTasksAndInvalidate() }
+
+    let sem = DispatchSemaphore(value: 0)
+    var out: [String: Any]?
+    session.dataTask(with: req) { data, _, _ in
+      if let data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        out = obj
+      }
+      sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + timeoutSec + 0.5)
+    return out
+  }
+
+  private func probeGbridgeCapabilities(baseUrl: String, token: String) -> Bool {
+    guard let url = URL(string: "\(baseUrl)/gbridge/v1/capabilities") else { return false }
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.6)
+    if !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 1.6
+    let session = URLSession(configuration: cfg)
+    defer { session.finishTasksAndInvalidate() }
+
+    let sem = DispatchSemaphore(value: 0)
+    var ok = false
+    session.dataTask(with: req) { _, resp, _ in
+      if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+        ok = true
+      }
+      sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + 1.8)
+    return ok
+  }
+
+  // MARK: - Maintenance, A/B Upgrade, Rollback, Toolkits & Backups
+
+  public func getEngineLogs() -> [String] {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return engineLogs
+  }
+
+  private func directoryBytes(_ dir: URL) -> Int64 {
+    guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+    var total: Int64 = 0
+    for case let u as URL in enumerator {
+      if let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+        total += Int64(sz)
+      }
+    }
+    return total
+  }
+
+  public func cleanCache() -> [String: Any] {
+    var freedBytes: Int64 = 0
+    if !bootstrapActive {
+      freedBytes += directoryBytes(cacheRoot)
+      try? fm.removeItem(at: cacheRoot)
+      try? fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+    }
+    let v8Cache = homeDir.appendingPathComponent(".cache/v8-compile-cache")
+    freedBytes += directoryBytes(v8Cache)
+    try? fm.removeItem(at: v8Cache)
+    emitRuntimeState()
+    return ["ok": true, "freedKb": freedBytes / 1024, "status": getStatus()]
+  }
+
+  public func rebuildContainerPreserveHome(rebuildToken: String?, completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      self.stateLock.lock()
+      let expected = self.currentRebuildToken
+      self.currentRebuildToken = ""
+      self.stateLock.unlock()
+
+      guard let supplied = rebuildToken, !supplied.isEmpty, !expected.isEmpty, supplied == expected else {
+        completion(["ok": false, "error": "重建确认凭证已失效，请重新打开确认弹窗"])
+        return
+      }
+
+      _ = self.stopEngineSync()
+      let canReplaceRootfs = !GbIshBridge.shared.isBooted
+      let res = self.withBackgroundTask(name: "GrassBagIosRebuild") {
+        self.performBootstrapSync(forceExtractContainer: canReplaceRootfs, forceExtractSlot: true)
+      }
+      if (res["ok"] as? Bool) == true {
+        completion(self.startEngineSync())
+      } else {
+        completion(res)
+      }
+    }
+  }
+
+  public func performAbUpgrade(version: String, remoteUrl: String?, completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      let res = self.withBackgroundTask(name: "GrassBagIosUpgrade") { () -> [String: Any] in
+        // Fast bridge-only hot update if remoteUrl points to dsh-gbridge.tgz
+        if let urlStr = remoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
+          guard let u = URL(string: urlStr), u.scheme?.lowercased() == "https" else {
+            return ["ok": false, "error": "仅允许通过 HTTPS 更新连接桥或引擎包"]
+          }
+          do {
+            self.emit("runtime_progress", ["percent": 20, "message": "正在下载更新包…", "stage": "upgrade_download", "canCancel": false])
+            let tmpArchive = self.cacheRoot.appendingPathComponent("upgrade-\(UUID().uuidString).tgz")
+            defer { try? self.fm.removeItem(at: tmpArchive) }
+            try self.downloadWithResume(from: u, partFile: tmpArchive, expectedTotalBytes: 0, label: "更新包", pctStart: 20, pctEnd: 70)
+            let sha = try IosTarGzExtractor.sha256Hex(of: tmpArchive)
+            let stage = self.runtimeRoot.appendingPathComponent("gbridge.upgrade.\(UUID().uuidString)")
+            defer { try? self.fm.removeItem(at: stage) }
+            try IosTarGzExtractor.extractTarGz(from: tmpArchive, to: stage)
+            let pkgRoot = self.fm.fileExists(atPath: stage.appendingPathComponent("package/package.json").path)
+              ? stage.appendingPathComponent("package")
+              : stage
+            guard self.fm.fileExists(atPath: pkgRoot.appendingPathComponent("lib/index.js").path) else {
+              return ["ok": false, "error": "归档内未找到有效的 dsh-gbridge 插件结构"]
+            }
+            try sha.write(to: pkgRoot.appendingPathComponent(".gbridge-sha256"), atomically: true, encoding: .utf8)
+            try? self.fm.removeItem(at: self.gbridgeDir)
+            try self.fm.moveItem(at: pkgRoot, to: self.gbridgeDir)
+            self.emit("runtime_progress", ["percent": 100, "message": "连接桥热更新完成", "stage": "", "canCancel": false])
+            if self.engineRunning {
+              _ = self.stopEngineSync()
+              return self.startEngineSync()
+            }
+            self.emitRuntimeState()
+            return ["ok": true, "status": self.getStatus()]
+          } catch {
+            self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+            return ["ok": false, "error": error.localizedDescription]
+          }
+        }
+
+        // Standard A/B DSH core slot refresh from current verified runtime engine archive
+        self.stateLock.lock()
+        let curSlot = self.activeSlot
+        let nextSlot = (curSlot == "slot-a") ? "slot-b" : "slot-a"
+        self.stateLock.unlock()
+
+        let prevVer = self.readInstalledDshVersion(slot: curSlot) ?? ""
+        guard let manifest = self.loadBundledManifest() else {
+          return ["ok": false, "error": "缺少运行时清单"]
+        }
+        do {
+          let engineTar = try self.acquireArtifactArchive(
+            key: "engineInit",
+            label: "DSH 核心包",
+            manifest: manifest,
+            pctStart: 10,
+            pctEnd: 75
+          )
+          self.emit("runtime_progress", ["percent": 82, "message": "正在写入备用槽位 \(nextSlot)…", "stage": "upgrade_extract", "canCancel": false])
+          let stage = self.slotsDir.appendingPathComponent("\(nextSlot).stage.\(UUID().uuidString)")
+          defer { try? self.fm.removeItem(at: stage) }
+          try IosTarGzExtractor.extractTarGz(from: engineTar, to: stage)
+          let dest = self.slotDirectory(nextSlot)
+          try? self.fm.removeItem(at: dest)
+          try self.fm.moveItem(at: stage, to: dest)
+
+          self.stateLock.lock()
+          self.lkgSlot = curSlot
+          self.activeSlot = nextSlot
+          self.canRollback = true
+          self.dshPrevVersion = prevVer
+          self.savePersistedState()
+          self.stateLock.unlock()
+
+          self.emit("runtime_progress", ["percent": 100, "message": "已切换至 \(nextSlot)", "stage": "", "canCancel": false])
+          if self.engineRunning {
+            _ = self.stopEngineSync()
+            return self.startEngineSync()
+          }
+          self.emitRuntimeState()
+          return ["ok": true, "status": self.getStatus()]
+        } catch {
+          self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+          return ["ok": false, "error": error.localizedDescription]
+        }
+      }
+      completion(res)
+    }
+  }
+
+  public func rollbackLkg(completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      self.stateLock.lock()
+      let lkg = self.lkgSlot
+      let cur = self.activeSlot
+      guard self.canRollback && lkg != cur && self.isSlotExtracted(lkg) else {
+        self.stateLock.unlock()
+        completion(["ok": false, "error": "当前没有可回退的备用槽位"])
+        return
+      }
+      self.activeSlot = lkg
+      self.canRollback = false
+      self.savePersistedState()
+      let wasRunning = self.engineRunning
+      self.stateLock.unlock()
+
+      if wasRunning {
+        _ = self.stopEngineSync()
+        completion(self.startEngineSync())
+      } else {
+        self.emitRuntimeState()
+        completion(["ok": true, "status": self.getStatus()])
+      }
+    }
+  }
+
+  public func setExecutorMode(_ mode: String) -> [String: Any] {
+    return getStatus()
+  }
+
+  public func setSystemProxy(_ enabled: Bool) -> [String: Any] {
+    stateLock.lock()
+    useSystemProxy = enabled
+    savePersistedState()
+    stateLock.unlock()
+    emitRuntimeState()
+    return ["ok": true, "status": getStatus()]
+  }
+
+  public func installToolkit(id: String, packages: [String], completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      if !GbIshBridge.shared.isBooted {
+        let startRes = self.startEngineSync()
+        if (startRes["ok"] as? Bool) != true {
+          completion(startRes)
+          return
+        }
+      }
+
+      // Map Debian/Ubuntu package names to Alpine `apk` equivalents where needed
+      let apkMap: [String: String] = [
+        "python3-pip": "py3-pip",
+        "python3-venv": "python3",
+        "fd-find": "fd",
+        "openssh-client": "openssh-client",
+        "sqlite3": "sqlite",
+        "build-essential": "build-base",
+      ]
+      var apkPkgs: [String] = []
+      for p in packages {
+        let clean = p.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { continue }
+        apkPkgs.append(apkMap[clean] ?? clean)
+      }
+      if apkPkgs.isEmpty {
+        apkPkgs = ["git", "curl", "jq", "ripgrep", "bash", "python3"]
+      }
+
+      self.emit("runtime_progress", [
+        "percent": 25,
+        "message": "正在通过 Alpine apk 安装工具包（\(apkPkgs.joined(separator: ", "))）…",
+        "stage": "toolkit_\(id)",
+        "canCancel": false,
+      ])
+
+      var argv = ["apk", "add", "--no-cache"]
+      argv.append(contentsOf: apkPkgs)
+
+      let sem = DispatchSemaphore(value: 0)
+      var exitStatus: Int32 = -1
+      var errText = ""
+
+      let pid = GbIshBridge.shared.executeArgv(
+        argv,
+        cwd: "/root",
+        environment: nil,
+        stdinData: nil,
+        onStdout: { [weak self] data in
+          if let s = String(data: data, encoding: .utf8) {
+            self?.appendLog("[apk] \(s)")
+          }
+        },
+        onStderr: { [weak self] data in
+          if let s = String(data: data, encoding: .utf8) {
+            errText += s
+            self?.appendLog("[apk] \(s)")
+          }
+        },
+        onExit: { code in
+          exitStatus = code
+          sem.signal()
+        }
+      )
+
+      if pid < 0 {
+        self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+        completion(["ok": false, "error": "无法在 Alpine 容器内启动 apk"])
+        return
+      }
+
+      _ = sem.wait(timeout: .now() + 300)
+      self.emit("runtime_progress", ["percent": 100, "message": "工具包安装结束", "stage": "", "canCancel": false])
+
+      if exitStatus == 0 {
+        self.stateLock.lock()
+        if !id.isEmpty && !self.installedToolkits.contains(id) {
+          self.installedToolkits.append(id)
+        }
+        self.toolkitInventoryComplete = true
+        self.savePersistedState()
+        self.stateLock.unlock()
+        self.emitRuntimeState()
+        completion(["ok": true, "installedToolkits": self.installedToolkits, "status": self.getStatus()])
+      } else {
+        completion(["ok": false, "error": errText.isEmpty ? "apk 安装失败 (exit=\(exitStatus))" : errText])
+      }
+    }
+  }
+
+  // MARK: - Encrypted Backup Export / List / Preview / Restore
+
+  public func exportEncryptedBackup(passphrase: String) -> [String: Any] {
+    guard passphrase.count >= 4 else {
+      return ["ok": false, "error": "备份口令至少需要 4 个字符"]
+    }
+    do {
+      var filesDict: [String: String] = [:]
+      var count = 0
+      if let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+        for case let fileURL as URL in enumerator {
+          let rel = fileURL.path.replacingOccurrences(of: homeDir.path + "/", with: "")
+          if rel.hasPrefix(".cache/") || rel.contains("/node_modules/") { continue }
+          if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
+             vals.isRegularFile == true,
+             let data = try? Data(contentsOf: fileURL),
+             data.count <= 16 * 1024 * 1024 {
+            filesDict[rel] = data.base64EncodedString()
+            count += 1
+          }
+        }
+      }
+      let formatter = ISO8601DateFormatter()
+      let payload: [String: Any] = [
+        "format": "grassbag-ios-backup-v1",
+        "createdAt": formatter.string(from: Date()),
+        "fileCount": count,
+        "dshVersion": readInstalledDshVersion(slot: activeSlot) ?? "0.3.0-rc.2",
+        "files": filesDict,
+      ]
+      let plain = try JSONSerialization.data(withJSONObject: payload)
+      let encrypted = try IosTarGzExtractor.encryptBackupBundle(plainJsonData: plain, passphrase: passphrase)
+      let stamp = Int(Date().timeIntervalSince1970)
+      let outFile = backupsDir.appendingPathComponent("GrassBag-iOS-Backup-\(stamp).gbag.enc")
+      try encrypted.write(to: outFile, options: .atomic)
+      return [
+        "ok": true,
+        "path": outFile.path,
+        "filename": outFile.lastPathComponent,
+        "bytes": encrypted.count,
+        "fileCount": count,
+      ]
+    } catch {
+      return ["ok": false, "error": error.localizedDescription]
+    }
+  }
+
+  public func listEncryptedBackups() -> [String: Any] {
+    let urls = (try? fm.contentsOfDirectory(at: backupsDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+    var items: [[String: Any]] = []
+    for u in urls where u.pathExtension == "enc" {
+      let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+      items.append([
+        "path": u.path,
+        "filename": u.lastPathComponent,
+        "bytes": vals?.fileSize ?? 0,
+        "modifiedMs": Int64((vals?.contentModificationDate ?? Date()).timeIntervalSince1970 * 1000),
+      ])
+    }
+    items.sort { (($0["modifiedMs"] as? Int64) ?? 0) > (($1["modifiedMs"] as? Int64) ?? 0) }
+    return ["ok": true, "backups": items]
+  }
+
+  public func previewEncryptedBackup(path: String, passphrase: String) -> [String: Any] {
+    do {
+      let data = try Data(contentsOf: URL(fileURLWithPath: path))
+      let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
+      guard let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any] else {
+        return ["ok": false, "error": "备份元数据解析失败"]
+      }
+      return [
+        "ok": true,
+        "createdAt": obj["createdAt"] ?? "",
+        "fileCount": obj["fileCount"] ?? 0,
+        "dshVersion": obj["dshVersion"] ?? "",
+      ]
+    } catch {
+      return ["ok": false, "error": "口令不正确或备份文件已损坏"]
+    }
+  }
+
+  public func restoreEncryptedBackup(path: String, passphrase: String, completion: @escaping ([String: Any]) -> Void) {
+    workerQueue.async {
+      do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
+        guard let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
+              let files = obj["files"] as? [String: String] else {
+          completion(["ok": false, "error": "备份内容无效"])
+          return
+        }
+        let wasRunning = self.engineRunning
+        if wasRunning { _ = self.stopEngineSync() }
+        var restored = 0
+        for (rel, b64) in files {
+          if rel.contains("..") || rel.hasPrefix("/") { continue }
+          guard let fileBytes = Data(base64Encoded: b64) else { continue }
+          let target = self.homeDir.appendingPathComponent(rel)
+          try self.fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try fileBytes.write(to: target, options: .atomic)
+          restored += 1
+        }
+        if wasRunning {
+          _ = self.startEngineSync()
+        }
+        completion(["ok": true, "restoredFiles": restored])
+      } catch {
+        completion(["ok": false, "error": "恢复失败：\(error.localizedDescription)"])
+      }
+    }
+  }
+
+  // MARK: - Interactive Multi-Tab POSIX PTY (`term.*` for Flutter xterm)
+
+  public func startLocalShell(tabId: String, cwd: String?, cols: Int, rows: Int) -> [String: Any] {
+    if !GbIshBridge.shared.isBooted {
+      if !isContainerExtracted() {
+        return ["ok": false, "error": "请先初始化并启动本机 DSH 容器"]
+      }
+      let rpcPort = rpcServer?.port ?? 0
+      let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
+      try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
+      do {
+        try GbIshBridge.shared.boot(
+          withRootPath: alpineRootfsDir.path,
+          hostHomePath: homeDir.path,
+          hostDocumentsPath: sharedDocumentsDir.path,
+          hostSharedTmpPath: sharedTmpDir.path,
+          dnsResolvConfPath: dnsResolvFile.path,
+          rpcEnvFilePath: rpcEnvFile.path
+        )
+      } catch {
+        return ["ok": false, "error": error.localizedDescription.isEmpty ? "Alpine 容器启动失败" : error.localizedDescription]
+      }
+    }
+
+    let guestCwd: String
+    if let rawCwd = cwd, !rawCwd.isEmpty {
+      if rawCwd.hasPrefix(homeDir.path) {
+        let suffix = String(rawCwd.dropFirst(homeDir.path.count))
+        guestCwd = "/root" + suffix
+      } else if rawCwd.hasPrefix("/") {
+        guestCwd = rawCwd
+      } else {
+        guestCwd = "/root/workspace"
+      }
+    } else {
+      guestCwd = "/root/workspace"
+    }
+
+    let ok = GbIshBridge.shared.openPtyTab(
+      tabId,
+      cwd: guestCwd,
+      cols: Int32(cols),
+      rows: Int32(rows),
+      environment: [
+        "IOS_NATIVE_RPC_PORT": "\(rpcServer?.port ?? 0)",
+        "IOS_NATIVE_RPC_TOKEN": nativeRpcToken,
+      ],
+      onOutput: { [weak self] chunk in
+        let str = String(decoding: chunk, as: UTF8.self)
+        self?.emit("local_term_data", ["tabId": tabId, "data": str])
+      },
+      onExit: { [weak self] code in
+        self?.emit("local_term_exit", ["tabId": tabId, "exitCode": Int(code)])
+      }
+    )
+
+    if ok {
+      emit("local_term_mode", ["tabId": tabId, "isPty": true])
+      return ["ok": true, "tabId": tabId, "isPty": true, "mode": "pty", "cwd": guestCwd]
+    }
+    return ["ok": false, "error": "无法在 Alpine 容器中分配 PTY 终端"]
+  }
+
+  public func writeLocalShell(tabId: String, data: String) -> Bool {
+    guard let utf8 = data.data(using: .utf8) else { return false }
+    return GbIshBridge.shared.writePtyTab(tabId, data: utf8)
+  }
+
+  public func resizeLocalShell(tabId: String, cols: Int, rows: Int) -> Bool {
+    return GbIshBridge.shared.resizePtyTab(tabId, cols: Int32(cols), rows: Int32(rows))
+  }
+
+  public func signalLocalShell(tabId: String, signal: String) -> Bool {
+    return GbIshBridge.shared.signalPtyTab(tabId, signalName: signal)
+  }
+
+  public func closeLocalShell(tabId: String) {
+    GbIshBridge.shared.closePtyTab(tabId)
+  }
+
+  // MARK: - Internal Native RPC Server (iSH Streaming, Sharp ImageIO & Native Offloads)
+
+  private func startNativeRpcServer() {
+    if let srv = rpcServer, srv.port > 0 { return }
+    let srv = IosLocalHttpServer(token: nativeRpcToken) { [weak self] req in
+      guard let self else { return .json(500, ["ok": false, "error": "disposed"]) }
+      return self.handleRpcRequest(req)
+    }
+    _ = srv.start()
+    self.rpcServer = srv
+  }
+
+  private func handleRpcRequest(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
+    switch (req.method, req.path) {
+    case ("POST", "/v1/host/event"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let type = obj["type"] as? String else {
+        return .json(400, ["ok": false])
+      }
+      let data = (obj["data"] as? [String: Any]) ?? [:]
+      handleSupervisorEvent(type: type, data: data)
+      return .json(200, ["ok": true])
+
+    case ("POST", "/v1/ish/exec-stream"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let argv = obj["argv"] as? [String], !argv.isEmpty else {
+        return .json(400, ["ok": false, "error": "invalid argv"])
+      }
+      let jobId = (obj["jobId"] as? String) ?? UUID().uuidString
+      let cwd = (obj["cwd"] as? String) ?? "/root/workspace"
+      let env = obj["env"] as? [String: String]
+      let stdinB64 = (obj["stdinBase64"] as? String) ?? ""
+      let stdinData = stdinB64.isEmpty ? nil : Data(base64Encoded: stdinB64)
+
+      return .stream { [weak self] writer in
+        guard let self else {
+          writer.finish()
+          return
+        }
+        let pid = GbIshBridge.shared.executeArgv(
+          argv,
+          cwd: cwd,
+          environment: env,
+          stdinData: stdinData,
+          onStdout: { chunk in
+            writer.writeNdjson(["type": "stdout", "dataBase64": chunk.base64EncodedString()])
+          },
+          onStderr: { chunk in
+            writer.writeNdjson(["type": "stderr", "dataBase64": chunk.base64EncodedString()])
+          },
+          onExit: { [weak self] code in
+            self?.jobLock.lock()
+            self?.activeIshJobs.removeValue(forKey: jobId)
+            self?.jobLock.unlock()
+            writer.writeNdjson(["type": "exit", "exitCode": Int(code)])
+            writer.finish()
+          }
+        )
+        if pid < 0 {
+          writer.writeNdjson(["type": "error", "error": "Failed to spawn process in iSH-ARM64 Alpine container", "exitCode": 127])
+          writer.finish()
+        } else {
+          self.jobLock.lock()
+          self.activeIshJobs[jobId] = pid
+          self.jobLock.unlock()
+        }
+      }
+
+    case ("POST", "/v1/ish/kill"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let jobId = obj["jobId"] as? String else {
+        return .json(400, ["ok": false])
+      }
+      let sig = (obj["signal"] as? String) ?? "SIGTERM"
+      jobLock.lock()
+      let pid = activeIshJobs[jobId] ?? -1
+      jobLock.unlock()
+      let ok = pid > 1 ? GbIshBridge.shared.signalProcessGroup(pid, signalName: sig) : false
+      return .json(200, ["ok": ok])
+
+    case ("POST", "/v1/ish/pty-stream"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let tabId = obj["tabId"] as? String else {
+        return .json(400, ["ok": false])
+      }
+      let cwd = (obj["cwd"] as? String) ?? "/root/workspace"
+      let cols = (obj["cols"] as? NSNumber)?.int32Value ?? 80
+      let rows = (obj["rows"] as? NSNumber)?.int32Value ?? 24
+      let env = obj["env"] as? [String: String]
+      return .stream { writer in
+        let opened = GbIshBridge.shared.openPtyTab(
+          tabId,
+          cwd: cwd,
+          cols: cols,
+          rows: rows,
+          environment: env,
+          onOutput: { chunk in
+            writer.writeNdjson(["type": "data", "dataBase64": chunk.base64EncodedString()])
+          },
+          onExit: { code in
+            writer.writeNdjson(["type": "exit", "exitCode": Int(code)])
+            writer.finish()
+          }
+        )
+        if !opened {
+          writer.writeNdjson(["type": "exit", "exitCode": 1])
+          writer.finish()
+        }
+      }
+
+    case ("POST", "/v1/ish/pty-write"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let tabId = obj["tabId"] as? String,
+            let b64 = obj["dataBase64"] as? String,
+            let data = Data(base64Encoded: b64) else {
+        return .json(400, ["ok": false])
+      }
+      return .json(200, ["ok": GbIshBridge.shared.writePtyTab(tabId, data: data)])
+
+    case ("POST", "/v1/ish/pty-resize"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let tabId = obj["tabId"] as? String else {
+        return .json(400, ["ok": false])
+      }
+      let cols = (obj["cols"] as? NSNumber)?.int32Value ?? 80
+      let rows = (obj["rows"] as? NSNumber)?.int32Value ?? 24
+      return .json(200, ["ok": GbIshBridge.shared.resizePtyTab(tabId, cols: cols, rows: rows)])
+
+    case ("POST", "/v1/ish/pty-signal"):
+      guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+            let tabId = obj["tabId"] as? String else {
+        return .json(400, ["ok": false])
+      }
+      let sig = (obj["signal"] as? String) ?? "SIGINT"
+      return .json(200, ["ok": GbIshBridge.shared.signalPtyTab(tabId, signalName: sig)])
+
+    case ("POST", "/v1/ish/pty-close"):
+      if let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+         let tabId = obj["tabId"] as? String {
+        GbIshBridge.shared.closePtyTab(tabId)
+      }
+      return .json(200, ["ok": true])
+
+    case ("POST", "/v1/image/transform"):
+      return handleImageTransform(req)
+
+    case ("POST", "/v1/droid-plain"):
+      return handlePlainOffload(req)
+
+    default:
+      return .json(404, ["ok": false, "error": "not_found"])
+    }
+  }
+
+  private func handleSupervisorEvent(type: String, data: [String: Any]) {
+    switch type {
+    case "engine_log":
+      if let line = data["line"] as? String {
+        appendLog(line)
+      }
+    case "worker_booting":
+      if let port = (data["port"] as? NSNumber)?.intValue, port > 0 {
+        stateLock.lock()
+        bridgePort = port
+        bridgeHttpUrl = "http://127.0.0.1:\(port)"
+        stateLock.unlock()
+      }
+    case "engine_web_url":
+      if let url = data["dshWebUrl"] as? String, !url.isEmpty {
+        stateLock.lock()
+        dshWebUrl = url
+        stateLock.unlock()
+        emit("engine_web_url", ["dshWebUrl": url])
+      }
+    case "worker_exited":
+      let code = (data["exitCode"] as? NSNumber)?.intValue ?? 0
+      stateLock.lock()
+      let wasRunning = engineRunning
+      engineRunning = false
+      bridgeReady = false
+      if wasRunning {
+        engineState = "stopped"
+      }
+      stateLock.unlock()
+      appendLog("[grassbag-ios] DSH Worker 已退出 (code=\(code))")
+      emitRuntimeState()
+    default:
+      break
+    }
+  }
+
+  private func handleImageTransform(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
+    guard let image = UIImage(data: req.body) else {
+      return .json(400, ["ok": false, "error": "invalid_image"])
+    }
+    let format = (req.query["format"] ?? "jpeg").lowercased()
+    let quality = max(10, min(100, Int(req.query["quality"] ?? "84") ?? 84))
+    let maxW = Int(req.query["width"] ?? "0") ?? 0
+    let maxH = Int(req.query["height"] ?? "0") ?? 0
+    let withoutEnlargement = (req.query["withoutEnlargement"] ?? "1") != "0"
+
+    let srcSize = image.size
+    var targetSize = srcSize
+    if maxW > 0 || maxH > 0 {
+      let sx = maxW > 0 ? CGFloat(maxW) / max(1, srcSize.width) : .greatestFiniteMagnitude
+      let sy = maxH > 0 ? CGFloat(maxH) / max(1, srcSize.height) : .greatestFiniteMagnitude
+      let scale = min(sx, sy)
+      if !withoutEnlargement || scale < 1.0 {
+        targetSize = CGSize(
+          width: max(1, round(srcSize.width * scale)),
+          height: max(1, round(srcSize.height * scale))
+        )
+      }
+    }
+
+    let rendererFmt = UIGraphicsImageRendererFormat()
+    rendererFmt.scale = 1.0
+    rendererFmt.opaque = (format != "png")
+    let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFmt)
+    let rendered = renderer.image { ctx in
+      if format != "png" {
+        UIColor.white.setFill()
+        ctx.fill(CGRect(origin: .zero, size: targetSize))
+      }
+      image.draw(in: CGRect(origin: .zero, size: targetSize))
+    }
+
+    if format == "png", let png = rendered.pngData() {
+      return .immediate(status: 200, contentType: "image/png", body: png)
+    }
+    if let jpg = rendered.jpegData(compressionQuality: CGFloat(quality) / 100.0) {
+      return .immediate(status: 200, contentType: "image/jpeg", body: jpg)
+    }
+    return .json(500, ["ok": false, "error": "encode_failed"])
+  }
+
+  private func handlePlainOffload(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
+    let bodyStr = String(decoding: req.body, as: UTF8.self)
+    var form: [String: String] = [:]
+    for pair in bodyStr.split(separator: "&") {
+      if let eq = pair.firstIndex(of: "=") {
+        form[String(pair[..<eq])] = String(pair[pair.index(after: eq)...])
+      }
+    }
+    let action = form["action"] ?? "info"
+    let guestCwd = decodeBase64Utf8(form["cwd"]) ?? "/root/workspace"
+    let stdinText = decodeBase64Utf8(form["stdin"]) ?? ""
+    var args: [String] = []
+    if let rawArgs = form["args"], !rawArgs.isEmpty {
+      for part in rawArgs.split(separator: ",") {
+        if let s = decodeBase64Utf8(String(part)) {
+          args.append(s)
+        }
+      }
+    }
+
+    let hostCwd: String
+    if guestCwd == "/root" || guestCwd.hasPrefix("/root/") {
+      hostCwd = homeDir.path + String(guestCwd.dropFirst("/root".count))
+    } else if guestCwd.hasPrefix("/var/grassbag/documents") {
+      hostCwd = sharedDocumentsDir.path + String(guestCwd.dropFirst("/var/grassbag/documents".count))
+    } else {
+      hostCwd = workspaceDir.path
+    }
+
+    switch action {
+    case "node":
+      // Delegate `node` inside Alpine directly to native ARM64 NodeMobile 24 Worker!
+      let mappedArgs = args.map { a -> String in
+        if a.hasPrefix("/root/") {
+          return homeDir.path + String(a.dropFirst("/root".count))
+        }
+        return a
+      }
+      if let res = callSupervisor(
+        method: "POST",
+        path: "/v1/worker/exec-node",
+        body: ["argv": mappedArgs, "cwd": hostCwd, "stdinText": stdinText],
+        timeoutSec: 120.0
+      ) {
+        let out = (res["stdout"] as? String) ?? ""
+        let err = (res["stderr"] as? String) ?? ""
+        let code = (res["exitCode"] as? NSNumber)?.intValue ?? 0
+        return .text(code == 0 ? 200 : 500, out + err)
+      }
+      return .text(500, "NodeMobile worker execution unavailable\n")
+
+    case "rg":
+      return .text(200, runFallbackSearch(args: args, cwd: hostCwd))
+
+    case "info":
+      let info = offloadDelegate?.offloadDeviceInfo() ?? ["platform": "iOS", "arch": "arm64"]
+      let json = (try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted])) ?? Data("{}".utf8)
+      return .immediate(status: 200, contentType: "application/json", body: json)
+
+    case "clip":
+      let textToWrite = !args.isEmpty ? args.joined(separator: " ") : stdinText
+      if textToWrite.isEmpty {
+        return .text(200, (offloadDelegate?.offloadReadClipboard() ?? "") + "\n")
+      } else {
+        offloadDelegate?.offloadWriteClipboard(textToWrite)
+        return .text(200, "ok\n")
+      }
+
+    case "notify":
+      let title = args.first ?? "GrassBag"
+      let body = args.count > 1 ? args.dropFirst().joined(separator: " ") : stdinText
+      offloadDelegate?.offloadNotify(title: title, body: body)
+      return .text(200, "ok\n")
+
+    case "tts":
+      let text = !args.isEmpty ? args.joined(separator: " ") : stdinText
+      offloadDelegate?.offloadSpeakTts(text)
+      return .text(200, "ok\n")
+
+    case "open":
+      if let target = args.first, offloadDelegate?.offloadOpenUrl(target) == true {
+        return .text(200, "opened \(target)\n")
+      }
+      return .text(400, "missing or invalid URL\n")
+
+    case "share":
+      let text = !args.isEmpty ? args.joined(separator: " ") : stdinText
+      offloadDelegate?.offloadShareText(text)
+      return .text(200, "ok\n")
+
+    case "vibrate":
+      offloadDelegate?.offloadVibrate()
+      return .text(200, "ok\n")
+
+    case "location":
+      let loc = offloadDelegate?.offloadCurrentLocation() ?? ["available": false]
+      let json = (try? JSONSerialization.data(withJSONObject: loc, options: [.prettyPrinted])) ?? Data("{}".utf8)
+      return .immediate(status: 200, contentType: "application/json", body: json)
+
+    default:
+      return .text(400, "unknown action: \(action)\n")
+    }
+  }
+
+  private func decodeBase64Utf8(_ b64: String?) -> String? {
+    guard let b64, !b64.isEmpty, let d = Data(base64Encoded: b64) else { return nil }
+    return String(data: d, encoding: .utf8)
+  }
+
+  private func runFallbackSearch(args: [String], cwd: String) -> String {
+    // Fast native recursive regex search fallback when Alpine `ripgrep` hasn't been installed yet via `apk add ripgrep`.
+    var patternStr: String?
+    var searchPaths: [String] = []
+    var filesOnly = false
+    var caseInsensitive = false
+    var skipNext = false
+
+    for (i, a) in args.enumerated() {
+      if skipNext { skipNext = false; continue }
+      if a == "--files" { filesOnly = true; continue }
+      if a == "-i" || a == "--ignore-case" { caseInsensitive = true; continue }
+      if ["-g", "--glob", "-t", "--type", "-m", "--max-count", "-A", "-B", "-C"].contains(a) {
+        skipNext = (i + 1 < args.count)
+        continue
+      }
+      if a.hasPrefix("-") { continue }
+      if !filesOnly && patternStr == nil {
+        patternStr = a
+      } else {
+        let mapped = a.hasPrefix("/root/")
+          ? (homeDir.path + String(a.dropFirst("/root".count)))
+          : (a.hasPrefix("/") ? a : URL(fileURLWithPath: cwd).appendingPathComponent(a).path)
+        searchPaths.append(mapped)
+      }
+    }
+    if searchPaths.isEmpty { searchPaths = [cwd] }
+
+    var lines: [String] = []
+    let regexOpts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+    let regex = patternStr.flatMap { try? NSRegularExpression(pattern: $0, options: regexOpts) }
+
+    for root in searchPaths {
+      let rootURL = URL(fileURLWithPath: root)
+      guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+        continue
+      }
+      for case let fileURL as URL in enumerator {
+        if lines.count >= 500 { break }
+        if fileURL.path.contains("/node_modules/") || fileURL.path.contains("/.git/") { continue }
+        guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+        let displayPath = fileURL.path.hasPrefix(homeDir.path)
+          ? ("/root" + String(fileURL.path.dropFirst(homeDir.path.count)))
+          : fileURL.path
+        if filesOnly {
+          lines.append(displayPath)
+          continue
+        }
+        guard let regex,
+              let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+        for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
+          let range = NSRange(line.startIndex..<line.endIndex, in: line)
+          if regex.firstMatch(in: line, options: [], range: range) != nil {
+            lines.append("\(displayPath):\(idx + 1):\(line)")
+            if lines.count >= 500 { break }
+          }
+        }
+      }
+    }
+    return lines.isEmpty ? "" : (lines.joined(separator: "\n") + "\n")
+  }
+}

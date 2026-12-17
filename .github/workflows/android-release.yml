@@ -419,6 +419,19 @@ jobs:
             --dart-define=GRASSBAG_GBRIDGE_RELEASE_TAG="${GRASSBAG_GBRIDGE_RELEASE_TAG}" \
             --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }}
 
+      - name: Cache iOS NodeMobile & iSH-ARM64 prebuilt vendors
+        uses: actions/cache@v4
+        with:
+          path: |
+            runtime/.staging/dl
+            app/ios/LocalPackages/GrassBagIosContainer/Vendor
+          key: grassbag-ios-vendors-v1-${{ hashFiles('runtime/scripts/build-ios-vendors.sh', 'runtime/scripts/fakefsify.py') }}
+
+      - name: Build iOS container vendors & lean runtime overlays
+        run: |
+          bash runtime/scripts/build-ios-vendors.sh
+          bash runtime/scripts/build-ios-runtime-bundle.sh --thin --github-repo "${{ github.repository }}"
+
       - name: Build Universal iOS & iPadOS Release app (UIKit + Metal, unsigned)
         working-directory: ${{ env.FLUTTER_WORKDIR }}
         env:

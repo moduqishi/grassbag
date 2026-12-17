@@ -2090,7 +2090,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // Double-tap guard: ignore second tap once the first prompt has already transitioned off empty state.
     if (!s.isEmptyChat || s.isStreaming) return;
     final ctrl = ref.read(appProvider.notifier);
-    if (GrassBagNativeBridge.instance.isAndroidNative &&
+    if (GrassBagNativeBridge.instance.supportsMobileContainer &&
         s.activeHost.isLocal &&
         !s.isDshConnected &&
         !s.nativeRuntimeStatus.engineRunning) {
@@ -2496,17 +2496,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
     // Empty chat -> instant iOS Liquid Glass Host Switcher!
     if (appState.isEmptyChat) {
-      final hosts = GrassBagNativeBridge.instance.isIosNative
-          ? appState.hosts.where((h) => !h.isLocal).toList(growable: false)
-          : appState.hosts;
+      final hosts = appState.hosts;
       return GrassBagLongPressMenuSpec(
         headerTitle: '切换运行主机',
         headerSubtitle: host.isLocal
             ? (GrassBagNativeBridge.instance.isMacOsNative
                 ? '当前：本机 Mac 环境'
-                : (GrassBagNativeBridge.instance.isIosNative
-                    ? '当前：未连接电脑主机'
-                    : '当前：本机运行环境'))
+                : '当前：本机运行环境')
             : '当前：${host.address}',
         menuWidth: 248.0,
         preferAbove: false,
@@ -3065,7 +3061,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         !remoteUsable &&
         !isHostTransientConnecting;
     final showLocalDesktopErrorBanner = !shellSlice.isEmptyChat &&
-        !GrassBagNativeBridge.instance.isAndroidNative &&
+        !GrassBagNativeBridge.instance.supportsMobileContainer &&
         shellSlice.hostIsLocal &&
         shellSlice.connectionPhase == ConnectionPhase.error;
     // Empty chat already renders `_LocalRuntimeBanner` inside `ChatEmptyState` — avoid duplicate banners!
@@ -3075,21 +3071,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         localStep != AndroidRuntimeStep.checking &&
         localStep != AndroidRuntimeStep.connecting;
     final hostHealthy = shellSlice.hostIsLocal
-        ? (GrassBagNativeBridge.instance.isAndroidNative
+        ? (GrassBagNativeBridge.instance.supportsMobileContainer
             ? (shellSlice.nativeEngineState == 'running' &&
                 shellSlice.connectionPhase == ConnectionPhase.connected)
             : shellSlice.connectionPhase == ConnectionPhase.connected)
         : (remoteUsable && shellSlice.connectionPhase == ConnectionPhase.connected);
     final hostHasErr = shellSlice.connectionPhase == ConnectionPhase.error ||
         (shellSlice.hostIsLocal &&
-            GrassBagNativeBridge.instance.isAndroidNative &&
+            GrassBagNativeBridge.instance.supportsMobileContainer &&
             shellSlice.nativeEngineState == 'error');
     final hostNeedsAuth = shellSlice.connectionPhase == ConnectionPhase.needsAuth ||
         shellSlice.hostLastErrorCode == 'needs_auth' ||
         shellSlice.hostLastErrorCode == 'html_proxy';
     final hostIsConnecting = isHostTransientConnecting ||
         (shellSlice.hostIsLocal &&
-            GrassBagNativeBridge.instance.isAndroidNative &&
+            GrassBagNativeBridge.instance.supportsMobileContainer &&
             (!shellSlice.nativeStatusHydrated ||
                 shellSlice.nativeEngineState == 'starting' ||
                 (shellSlice.runtimeProgressPct > 0 && shellSlice.runtimeProgressPct < 100)));

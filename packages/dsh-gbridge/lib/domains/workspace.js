@@ -871,9 +871,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const homeReal = safeRealpath(homedir());
     if (homeReal) allowedRoots.push(homeReal);
     if (isLocalAndroid) {
-      for (const androidRoot of ['/sdcard', '/storage/emulated/0']) {
-        if (existsSync(androidRoot)) {
-          const r = safeRealpath(androidRoot);
+      const extraRoots = ['/sdcard', '/storage/emulated/0', process.env.DSH_IOS_DOCUMENTS].filter(Boolean);
+      for (const mobileRoot of extraRoots) {
+        if (existsSync(mobileRoot)) {
+          const r = safeRealpath(mobileRoot);
           if (r) allowedRoots.push(r);
         }
       }
@@ -2105,7 +2106,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (Number.isInteger(Number(lanPort)) && Number(lanPort) > 0) {
       excluded.add(Number(lanPort));
     }
-    const webPort = Number(ctx?.get?.('webServer')?.port ?? ctx?.webServer?.port ?? 0);
+    const webPort = Number((typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer)?.port ?? 0);
     if (Number.isInteger(webPort) && webPort > 0) {
       excluded.add(webPort);
     }
@@ -2118,7 +2119,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 5037) {
       throw new GbridgeError(400, 'gbridge/invalid_preview_port', 'preview port must be an unprivileged user port (1024-65535)');
     }
-    const ownWebPort = Number(ctx?.get?.('webServer')?.port ?? ctx?.webServer?.port ?? 0);
+    const ownWebPort = Number((typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer)?.port ?? 0);
     if ((Number.isInteger(Number(lanPort)) && port === Number(lanPort)) || (ownWebPort > 0 && port === ownWebPort)) {
       throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge server port');
     }

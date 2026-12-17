@@ -202,7 +202,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
     }
     final state = ref.read(appProvider);
     final host = state.activeHost;
-    if (host.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (host.isLocal && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final localUrl = state.nativeRuntimeStatus.dshWebUrl.trim();
       if (localUrl.startsWith('http://') || localUrl.startsWith('https://')) {
         return localUrl;

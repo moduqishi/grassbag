@@ -969,8 +969,9 @@ class GrassBagNativeBridge {
   bool get isAppleNative => isIosNative || isMacOsNative;
   bool get hasNativeChannel => isAndroidNative || isAppleNative;
   bool get supportsAndroidContainer => isAndroidNative;
-  bool get supportsManagedLocalEngine => isAndroidNative || isMacOsNative;
-  bool get supportsLocalDshHost => isAndroidNative || isMacOsNative || kIsWeb;
+  bool get supportsMobileContainer => isAndroidNative || isIosNative;
+  bool get supportsManagedLocalEngine => isAndroidNative || isIosNative || isMacOsNative;
+  bool get supportsLocalDshHost => isAndroidNative || isIosNative || isMacOsNative || kIsWeb;
   bool get supportsInAppSelfUpdate => isAndroidNative;
   bool get isPluginVerified => _pluginVerified;
   bool get isPluginAvailable => hasNativeChannel || _pluginVerified;
@@ -1165,35 +1166,35 @@ class GrassBagNativeBridge {
       _safeInvokeMap(
         'runtime.installToolkit',
         {'id': id, 'packages': packages},
-        '仅 Android 本机 Linux 容器支持在线安装工具链',
+        '仅移动端本机 Linux 容器支持在线安装工具链',
       );
 
   Future<Map<String, dynamic>> exportEncryptedBackup(String passphrase) =>
       _safeInvokeMap(
         'runtime.exportBackup',
         {'passphrase': passphrase},
-        '仅 Android 原生环境支持加密归档导出',
+        '仅移动端原生容器环境支持加密归档导出',
       );
 
   Future<Map<String, dynamic>> listEncryptedBackups() =>
       _safeInvokeMap(
         'runtime.listBackups',
         null,
-        '仅 Android 原生环境支持管理本机加密备份',
+        '仅移动端原生容器环境支持管理本机加密备份',
       );
 
   Future<Map<String, dynamic>> previewEncryptedBackup(String path, String passphrase) =>
       _safeInvokeMap(
         'runtime.previewBackup',
         {'path': path, 'passphrase': passphrase},
-        '仅 Android 原生环境支持校验加密备份',
+        '仅移动端原生容器环境支持校验加密备份',
       );
 
   Future<Map<String, dynamic>> restoreEncryptedBackup(String path, String passphrase) =>
       _safeInvokeMap(
         'runtime.restoreBackup',
         {'path': path, 'passphrase': passphrase},
-        '仅 Android 原生环境支持恢复加密备份',
+        '仅移动端原生容器环境支持恢复加密备份',
       );
 
   Future<bool> shareBackupFile(String path, String filename) async {

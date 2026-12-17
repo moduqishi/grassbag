@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 4,
+  "platform": "ios",
+  "arch": "arm64",
+  "runtimeTag": "ios-runtime-arm64-r1",
+  "githubRepo": "moduqishi/grassbag",
+  "containerVersion": "Alpine 3.21.3 aarch64 (iSH) · NodeMobile 24.24.0",
+  "alpineVersion": "3.21.3",
+  "nodeVersion": "24.24.0",
+  "dshVersion": "0.3.0-rc.2",
+  "dshSpec": "@deepseek-ai/dsh@0.3.0-rc.2",
+  "engineInstallPolicy": "fresh-only",
+  "mirrorPrefixes": [
+    "https://gh-proxy.com/",
+    "https://ghfast.top/"
+  ],
+  "artifacts": {
+    "baseRootfs": {
+      "filename": "ios-alpine-arm64.gbag",
+      "sha256": "bbb260052d88a088a853dc00b447eb4abd17d39693caef50f210d2e91525a437",
+      "bytes": 3918377
+    },
+    "engineInit": {
+      "filename": "ios-engine-init.gbag",
+      "sha256": "772f44dd409f367e3bf9f300e4fde6bf5ba182acaa7fb3b332d0028abf351753",
+      "bytes": 141586929
+    }
+  }
+}

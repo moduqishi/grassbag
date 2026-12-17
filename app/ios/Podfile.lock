@@ -1,5 +1,6 @@
 PODS:
   - Flutter (1.0.0)
+  - GrassBagIosContainer (1.0.0)
   - liquid_glass_widgets (0.0.1):
     - Flutter
   - mobile_scanner (7.0.0):
@@ -14,6 +15,7 @@ PODS:
 
 DEPENDENCIES:
   - Flutter (from `Flutter`)
+  - GrassBagIosContainer (from `LocalPackages/GrassBagIosContainer`)
   - liquid_glass_widgets (from `.symlinks/plugins/liquid_glass_widgets/ios`)
   - mobile_scanner (from `.symlinks/plugins/mobile_scanner/darwin`)
   - shared_preferences_foundation (from `.symlinks/plugins/shared_preferences_foundation/darwin`)
@@ -22,6 +24,8 @@ DEPENDENCIES:
 EXTERNAL SOURCES:
   Flutter:
     :path: Flutter
+  GrassBagIosContainer:
+    :path: LocalPackages/GrassBagIosContainer
   liquid_glass_widgets:
     :path: ".symlinks/plugins/liquid_glass_widgets/ios"
   mobile_scanner:
@@ -33,11 +37,12 @@ EXTERNAL SOURCES:
 
 SPEC CHECKSUMS:
   Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
+  GrassBagIosContainer: 604ae0eaee5761c52c0d7c341e0fffe5427b16c6
   liquid_glass_widgets: b18ae3ebb4ddb3c58b0b8552566362fcc9791e22
   mobile_scanner: 9157936403f5a0644ca3779a38ff8404c5434a93
   shared_preferences_foundation: 7036424c3d8ec98dfe75ff1667cb0cd531ec82bb
   webview_flutter_wkwebview: 8ebf4fded22593026f7dbff1fbff31ea98573c8d
 
-PODFILE CHECKSUM: 6a3e7f0189fd7a5e78fec5ccc3f9d3b82f9ef438
+PODFILE CHECKSUM: dba3299088cabf723c5ca2db41f7f89fe63946f5
 
 COCOAPODS: 1.17.0

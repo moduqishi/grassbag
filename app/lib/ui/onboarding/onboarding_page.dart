@@ -69,6 +69,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
 
   bool get _isAndroidDevice =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool get _isIosDevice =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+  bool get _isMobileContainerDevice => _isAndroidDevice || _isIosDevice;
 
   @override
   void initState() {
@@ -79,15 +82,17 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
       duration: const Duration(milliseconds: 920),
     );
     _pageCtrl.addListener(_onPageScroll);
-    if (!_isAndroidDevice) {
+    if (!_isMobileContainerDevice) {
       _selectedMode = 1;
     } else {
       _selectedMode = ref.read(appProvider).activeHost.isLocal ? 0 : 1;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          unawaited(ref.read(appProvider.notifier).refreshPermissionsOnly());
-        }
-      });
+      if (_isAndroidDevice) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            unawaited(ref.read(appProvider.notifier).refreshPermissionsOnly());
+          }
+        });
+      }
     }
     _keepRemoteCardMounted = !(!ref.read(appProvider).activeHost.isLocal &&
         ref.read(appProvider).activeHost.isConnectedUsable);
@@ -326,13 +331,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final rt = slice.nativeRuntimeStatus;
-    final isBootstrappingNow = _isAndroidDevice &&
+    final isBootstrappingNow = _isMobileContainerDevice &&
         (_bootstrapping ||
             rt.bootstrapActive ||
             (slice.activeHost.isLocal && slice.connectionPhase == ConnectionPhase.bootstrapping) ||
             (slice.runtimeProgressPct > 0 && slice.runtimeProgressPct < 100));
-    final localStep = _isAndroidDevice ? _localStep(rt, isBootstrappingNow) : null;
-    final localReady = _isAndroidDevice
+    final localStep = _isMobileContainerDevice ? _localStep(rt, isBootstrappingNow) : null;
+    final localReady = _isMobileContainerDevice
         ? localStep == _LocalStep.ready
         : (slice.activeHost.isLocal && slice.activeHost.isConnectedUsable);
     // Native process state and the selected host's live transport are
@@ -599,13 +604,15 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     bool isWide,
     GrassBagGlassTier tier,
   ) {
-    final features = _isAndroidDevice
+    final features = _isMobileContainerDevice
         ? [
             (
               icon: CupertinoIcons.cube_box_fill,
               color: t.primary,
               title: '本机独立 Linux 运行环境',
-              desc: '按需下载 Ubuntu 与 DeepSeek Harness 核心，部署完成后可离线写代码、跑工具链。',
+              desc: _isIosDevice
+                  ? '按需下载 Alpine (iSH) 与 NodeMobile + DSH 核心，无需电脑即可在 iPhone / iPad 本地运行。'
+                  : '按需下载 Ubuntu 与 DeepSeek Harness 核心，部署完成后可离线写代码、跑工具链。',
             ),
             (
               icon: CupertinoIcons.desktopcomputer,
@@ -614,10 +621,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               desc: '自动发现同局域网 Mac / PC，一条链接 30 天免密同步全部会话。',
             ),
             (
-              icon: CupertinoIcons.hand_draw_fill,
+              icon: _isIosDevice
+                  ? CupertinoIcons.chevron_left_slash_chevron_right
+                  : CupertinoIcons.hand_draw_fill,
               color: t.warn,
-              title: '原生终端与手机安全操控',
-              desc: '融合多标签终端、文件对比与安全护栏，让 AI 真正替你落地执行。',
+              title: _isIosDevice ? '原生多标签终端与文件互通' : '原生终端与手机安全操控',
+              desc: _isIosDevice
+                  ? '内置 POSIX PTY 终端、apk 软件包扩展与系统「文件」App 实时共享工作区。'
+                  : '融合多标签终端、文件对比与安全护栏，让 AI 真正替你落地执行。',
             ),
           ]
         : [
@@ -693,7 +704,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               ),
               const SizedBox(height: 8),
               Text(
-                _isAndroidDevice
+                _isMobileContainerDevice
                     ? '装进口袋里的全能开发与执行代理\n按「连主机 → 配模型 → 开始对话」三步完成准备'
                     : '跨设备连接 DeepSeek Harness 的统一工作台\n按「连主机 → 验证模型 → 开始对话」三步完成准备',
                 textAlign: TextAlign.center,
@@ -780,7 +791,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   ) {
     final progress = (runtimeProgressPct / 100.0).clamp(0.0, 1.0);
     final isBootstrappingNow = localStep == _LocalStep.deploying;
-    final isRemoteThin = _isAndroidDevice && !rt.hasBundledRuntimePayloads;
+    final isRemoteThin = _isMobileContainerDevice && !rt.hasBundledRuntimePayloads;
     final cached = rt.cachedRuntimePendingVerification;
     final downloadAction = cached
         ? '校验并部署'
@@ -794,12 +805,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
       localStep, rt, activeHost,
       connectionPhase == ConnectionPhase.connected && activeHost.isConnectedUsable,
     );
-    final launcherDisplay =
-        rt.executorMode.startsWith('proot') ? '标准兼容内核' : '高速原生内核';
-    final localInstalled = _isAndroidDevice && rt.initialized;
+    final launcherDisplay = _isIosDevice
+        ? 'iSH + NodeMobile 双层架构'
+        : (rt.executorMode.startsWith('proot') ? '标准兼容内核' : '高速原生内核');
+    final localInstalled = _isMobileContainerDevice && rt.initialized;
     final localStopped = localStep == _LocalStep.stopped;
     final localStarting = localStep == _LocalStep.starting;
-    final desktopLocalConnected = !_isAndroidDevice &&
+    final desktopLocalConnected = !_isMobileContainerDevice &&
         connectionPhase == ConnectionPhase.connected &&
         activeHost.isLocal &&
         activeHost.isConnectedUsable;
@@ -826,57 +838,55 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               ),
               const SizedBox(height: 6),
               Text(
-                _isAndroidDevice
+                _isMobileContainerDevice
                     ? '本机无需电脑，直连无需插件。'
-                    : (GrassBagAppleNativeUi.isIosOrIpad
-                        ? '扫码或粘贴链接，连接电脑上的 DSH。'
-                        : '使用本机 DSH 服务，或连接远程主机。'),
+                    : '使用本机 DSH 服务，或连接远程主机。',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, height: 1.42, color: t.text2),
               ),
               const SizedBox(height: 16),
 
-              // 2-Card Interactive Mode Selector (hidden on iOS/iPadOS where remote host pairing is the sole primary path)
-              if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: _ModeChoiceCard(
-                        icon: _isAndroidDevice
-                            ? CupertinoIcons.device_phone_portrait
-                            : CupertinoIcons.device_laptop,
-                        title: _isAndroidDevice
-                            ? '本机独立运行'
-                            : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
-                        subtitle: _isAndroidDevice
-                            ? (localInstalled
-                                ? (localReady ? '引擎运行中' : '已安装')
-                                : (isRemoteThin ? rt.runtimeDownloadSummary : '内置 Ubuntu'))
-                            : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
-                        badge: localReady
-                            ? '已就绪'
-                            : (_isAndroidDevice && !localInstalled && !localHasError ? '推荐' : null),
-                        badgeOk: localReady,
-                        selected: _selectedMode == 0,
-                        onTap: () => setState(() => _selectedMode = 0),
-                      ),
+              // 2-Card Interactive Mode Selector
+              Row(
+                children: [
+                  Expanded(
+                    child: _ModeChoiceCard(
+                      icon: _isMobileContainerDevice
+                          ? CupertinoIcons.device_phone_portrait
+                          : CupertinoIcons.device_laptop,
+                      title: _isMobileContainerDevice
+                          ? '本机独立运行'
+                          : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
+                      subtitle: _isMobileContainerDevice
+                          ? (localInstalled
+                              ? (localReady ? '引擎运行中' : '已安装')
+                              : (isRemoteThin
+                                  ? rt.runtimeDownloadSummary
+                                  : (_isIosDevice ? '内置 Alpine' : '内置 Ubuntu')))
+                          : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
+                      badge: localReady
+                          ? '已就绪'
+                          : (_isMobileContainerDevice && !localInstalled && !localHasError ? '推荐' : null),
+                      badgeOk: localReady,
+                      selected: _selectedMode == 0,
+                      onTap: () => setState(() => _selectedMode = 0),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _ModeChoiceCard(
-                        icon: CupertinoIcons.desktopcomputer,
-                        title: '连接远程电脑',
-                        subtitle: '电脑或服务器',
-                        badge: remoteConnected ? '已接入' : '免装插件',
-                        badgeOk: remoteConnected,
-                        selected: _selectedMode == 1,
-                        onTap: () => setState(() => _selectedMode = 1),
-                      ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _ModeChoiceCard(
+                      icon: CupertinoIcons.desktopcomputer,
+                      title: '连接远程电脑',
+                      subtitle: '电脑或服务器',
+                      badge: remoteConnected ? '已接入' : '免装插件',
+                      badgeOk: remoteConnected,
+                      selected: _selectedMode == 1,
+                      onTap: () => setState(() => _selectedMode = 1),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-              ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
 
               AnimatedSize(
                 duration: GrassBagMotion.duration(
@@ -900,7 +910,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       if (currentChild != null) currentChild,
                     ],
                   ),
-                  child: (!GrassBagAppleNativeUi.isIosOrIpad && _selectedMode == 0)
+                  child: (_selectedMode == 0)
                     ? KeyedSubtree(
                         key: const ValueKey('mode-local'),
                         child: GrassBagCard(
@@ -927,7 +937,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          _isAndroidDevice
+                                          _isMobileContainerDevice
                                               ? '本机 DSH 环境'
                                               : '本地 DeepSeek Harness',
                                           style: TextStyle(
@@ -938,8 +948,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          _isAndroidDevice
-                                              ? '${rt.containerVersion} · $launcherDisplay'
+                                          _isMobileContainerDevice
+                                              ? (_isIosDevice
+                                                  ? rt.containerVersion
+                                                  : '${rt.containerVersion} · $launcherDisplay')
                                               : '自动连接本机 127.0.0.1:3080',
                                           style: TextStyle(fontSize: 11.5, color: t.text3),
                                         ),
@@ -950,15 +962,15 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               ),
                               const SizedBox(height: 12),
                               Text(
-                                _isAndroidDevice
+                                _isMobileContainerDevice
                                     ? (localInstalled
-                                        ? '工作区和工具在手机上运行，无需电脑。使用云端模型仍需联网。'
+                                        ? '工作区和工具在本机运行，无需电脑。使用云端模型仍需联网。'
                                         : isRemoteThin
                                             ? (cached
                                                 ? '校验失败可能重新下载。使用云端模型仍需联网。'
                                                 : '下载支持断点续传和 SHA-256 校验。使用云端模型仍需联网。')
                                             : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
-                                    : '当前非 Android 设备，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
+                                    : '当前为桌面 / Web 环境，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
                                 style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                               ),
                               if (isBootstrappingNow) ...[
@@ -1001,7 +1013,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   insideGlass: true,
                                   onTap: _startInstalledEngine,
                                 ),
-                              ] else if (_isAndroidDevice && !localInstalled && !localStarting) ...[
+                              ] else if (_isMobileContainerDevice && !localInstalled && !localStarting) ...[
                                 const SizedBox(height: 14),
                                 if (isBootstrappingNow && runtimeProgressCanCancel)
                                   Row(
@@ -1069,7 +1081,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                     ),
                                   ),
                                 ],
-                              ] else if (!_isAndroidDevice) ...[
+                              ] else if (!_isMobileContainerDevice) ...[
                                 const SizedBox(height: 14),
                                 if (desktopLocalConnected)
                                   GrassBagStatusBanner(
@@ -1304,11 +1316,11 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           : '运行环境待配置',
                       subtitle: envReady
                           ? (activeHost.isLocal
-                              ? (_isAndroidDevice
+                              ? (_isMobileContainerDevice
                                   ? '本机独立 Linux 与 DSH 引擎已接入'
                                   : '本机 DeepSeek Harness (${activeHost.address}) 已接入')
                               : '${activeHost.address} · ${activeHost.latency}')
-                          : (_isAndroidDevice
+                          : (_isMobileContainerDevice
                               ? '可返回上一步一键部署本机容器或连接远程电脑'
                               : '可返回上一步连接本机服务或配置远程主机'),
                       trailing: envReady

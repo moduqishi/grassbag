@@ -30,6 +30,7 @@ target 'Runner' do
   use_frameworks!
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+  pod 'GrassBagIosContainer', :path => 'LocalPackages/GrassBagIosContainer'
   target 'RunnerTests' do
     inherit! :search_paths
   end
@@ -42,6 +43,30 @@ post_install do |installer|
       if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.0
         config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
       end
+      config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386 x86_64'
+      ldflags = config.build_settings['OTHER_LDFLAGS']
+      if ldflags.is_a?(String)
+        config.build_settings['OTHER_LDFLAGS'] = ldflags.gsub('-framework "NodeMobile"', '-weak_framework "NodeMobile"')
+      elsif ldflags.is_a?(Array)
+        fixed = []
+        idx = 0
+        while idx < ldflags.length
+          if ldflags[idx] == '-framework' && ldflags[idx + 1] == '"NodeMobile"'
+            fixed << '-weak_framework' << '"NodeMobile"'
+            idx += 2
+          else
+            fixed << ldflags[idx]
+            idx += 1
+          end
+        end
+        config.build_settings['OTHER_LDFLAGS'] = fixed
+      end
     end
+  end
+
+  Dir.glob(File.join(__dir__, 'Pods', 'Target Support Files', '**', '*.xcconfig')).each do |xcconfig_path|
+    text = File.read(xcconfig_path)
+    updated = text.gsub('-framework "NodeMobile"', '-weak_framework "NodeMobile"')
+    File.write(xcconfig_path, updated) if updated != text
   end
 end

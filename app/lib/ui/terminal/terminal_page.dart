@@ -560,13 +560,22 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       'term-${hostId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}-${++_tabSeq}-${DateTime.now().millisecondsSinceEpoch}';
 
   String _resolveLocalCwd(GrassBagAppState appState) {
+    if (appState.isTemporaryChat) {
+      final tempCwd = appState.temporaryChatCwd?.trim() ?? '';
+      if (tempCwd.startsWith('/')) return tempCwd;
+      return '/tmp';
+    }
     final wsPath = appState.activeWorkspaceItem?.path.trim() ?? '';
     if (wsPath.startsWith('/')) return wsPath;
     if (appState.activeWorkspace.startsWith('/')) return appState.activeWorkspace;
-    return GrassBagNativeBridge.instance.isAndroidNative ? '/root/workspace' : '~';
+    return GrassBagNativeBridge.instance.supportsMobileContainer ? '/root/workspace' : '~';
   }
 
   String _resolveRemoteCwd(GrassBagAppState appState) {
+    if (appState.isTemporaryChat) {
+      final tempCwd = appState.temporaryChatCwd?.trim() ?? '';
+      return tempCwd;
+    }
     final raw = (appState.activeSession?.cwd?.trim().isNotEmpty == true)
         ? appState.activeSession!.cwd!.trim()
         : (appState.activeWorkspaceItem?.path.trim().isNotEmpty == true
@@ -631,8 +640,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _boundIsTemporary = appState.isTemporaryChat;
     _boundRenderGen = appState.sessionRenderGen;
 
-    // Strictly isolate host backends: Android local shell is ONLY allowed for `host.isLocal`!
-    final canUseAndroidLocal = native.isAndroidNative && host.isLocal;
+    // Strictly isolate host backends: mobile local container shell is ONLY allowed for `host.isLocal`!
+    final canUseAndroidLocal = native.supportsMobileContainer && host.isLocal;
 
     final initialTid = widget.initialTerminalId?.trim() ?? '';
     final attachExistingRemote = live != null && initialTid.isNotEmpty;
@@ -923,7 +932,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final native = GrassBagNativeBridge.instance;
     final appState = ref.read(appProvider);
     final host = appState.activeHost;
-    final canUseAndroidLocal = native.isAndroidNative && host.isLocal;
+    final canUseAndroidLocal = native.supportsMobileContainer && host.isLocal;
     final backend = (live != null && !canUseAndroidLocal)
         ? _TermBackend.remoteWs
         : (canUseAndroidLocal ? _TermBackend.androidLocal : _TermBackend.simulated);
@@ -1440,10 +1449,10 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       }
     }
     if (!mounted || tab.closed) return;
-    // NEVER fall back to Android local shell when connected to a REMOTE host!
+    // NEVER fall back to local container shell when connected to a REMOTE host!
     if (tab.hostId == 'local' &&
         ref.read(appProvider).activeHost.isLocal &&
-        GrassBagNativeBridge.instance.isAndroidNative) {
+        GrassBagNativeBridge.instance.supportsMobileContainer) {
       _nativeSub ??= GrassBagNativeBridge.instance.events.listen(_onNativeEvent);
       await _tryUpgradeToAndroidLocalShell(tab);
     } else {
@@ -1480,11 +1489,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       tab.sentRows = tab.lastRows;
       unawaited(GrassBagNativeBridge.instance.resizeLocalShell(tab.id, tab.lastCols, tab.lastRows));
     }
-    final hasUbuntu = ref.read(appProvider).nativeRuntimeStatus.containerExtracted;
-    final banner = hasUbuntu
-        ? (tab.isLocalPty
-            ? '✓ 已接入本机 Ubuntu 24.04.5 实时 PTY (/bin/bash · Node 24)'
-            : '✓ 已接入本机 Ubuntu 24.04.5 容器 (/bin/bash · Node 24)')
+    final hasContainer = ref.read(appProvider).nativeRuntimeStatus.containerExtracted;
+    final isIos = GrassBagNativeBridge.instance.isIosNative;
+    final banner = hasContainer
+        ? (isIos
+            ? '✓ 已接入本机 Alpine 3.21 (iSH-ARM64) 实时 PTY (/bin/bash · NodeMobile 24)'
+            : (tab.isLocalPty
+                ? '✓ 已接入本机 Ubuntu 24.04.5 实时 PTY (/bin/bash · Node 24)'
+                : '✓ 已接入本机 Ubuntu 24.04.5 容器 (/bin/bash · Node 24)'))
         : '✓ 已接入 Android 本机真实 Shell (/system/bin/sh)';
     tab.terminal.write('\r\n\x1b[32m$banner\x1b[0m\r\n');
     if (!tab.isLocalPty) {
@@ -1720,7 +1732,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final native = GrassBagNativeBridge.instance;
     final appState = ref.read(appProvider);
     final host = appState.activeHost;
-    final canUseAndroidLocal = native.isAndroidNative && host.isLocal;
+    final canUseAndroidLocal = native.supportsMobileContainer && host.isLocal;
 
     final backend = (live != null && !canUseAndroidLocal)
         ? _TermBackend.remoteWs
@@ -2170,7 +2182,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         final appState = ref.read(appProvider);
         final live = ref.read(appProvider.notifier).liveClient;
         final isAndroidLocal =
-            GrassBagNativeBridge.instance.isAndroidNative && appState.activeHost.isLocal;
+            GrassBagNativeBridge.instance.supportsMobileContainer && appState.activeHost.isLocal;
         if (live != null) {
           _ensureWsSubscription(live);
         }

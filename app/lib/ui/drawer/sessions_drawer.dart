@@ -2305,7 +2305,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           child: LayoutBuilder(
             builder: (context, box) {
               final compact = MediaQuery.sizeOf(context).height < 490 && box.maxWidth >= 230;
-              final title = (host.isLocal && GrassBagAppleNativeUi.isIosOrIpad) ? '连接电脑主机' : host.name;
+              final title = host.name;
               final showMode =
                   !host.isLocal && state.hostIsHealthy && !state.hostIsConnecting && !host.needsAuth;
               final latency = host.latency.trim();

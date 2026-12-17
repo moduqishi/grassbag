@@ -1,0 +1,6 @@
+#!/bin/sh
+# Use Alpine `rg` (ripgrep) if installed via `apk add ripgrep`, otherwise BusyBox `grep -rnE` fallback.
+if [ -x /usr/bin/rg ]; then
+  exec /usr/bin/rg "$@"
+fi
+exec /usr/local/bin/ios-rpc rg "$@"

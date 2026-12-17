@@ -10366,6 +10366,7 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
 }
 
 Future<bool> _confirmContainerRebuild(BuildContext context, NativeRuntimeStatus rt) {
+  final distro = GrassBagNativeBridge.instance.isIosNative ? 'Alpine' : 'Ubuntu';
   final download = switch (rt.runtimeDelivery) {
     'bundled' => '从安装包重建，无需下载。',
     'verified-cache' => '本地安装包已校验，无需下载。',
@@ -10376,7 +10377,7 @@ Future<bool> _confirmContainerRebuild(BuildContext context, NativeRuntimeStatus 
   return showGrassBagConfirmDialog(
     context,
     title: '保留 /root 重建容器？',
-    message: '将停止引擎、关闭终端并重建 Ubuntu。/root 下的项目、密钥和对话会保留，'
+    message: '将停止引擎、关闭终端并重建 $distro。/root 下的项目、密钥和对话会保留，'
         '容器内其他位置的改动可能丢失。\n\n$download${rt.isMeteredNetwork ? '当前网络按流量计费。' : ''}',
     confirmLabel: '开始重建',
     isDestructive: true,
@@ -10401,8 +10402,8 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
 }) async {
   final native = GrassBagNativeBridge.instance;
   final ctrl = ref.read(appProvider.notifier);
-  if (rebuild && !native.isAndroidNative) return;
-  if (native.isAndroidNative) {
+  if (rebuild && !native.supportsMobileContainer) return;
+  if (native.supportsMobileContainer) {
     final coreEpoch = ctrl.bootstrapCoreEpoch;
     if (!ctrl.containerMaintenanceStillAvailable(coreEpoch)) return;
     // The same network must cover both reads AND the time spent deciding.
@@ -10451,9 +10452,10 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
       final amount = rt.formattedDownloadSize.isEmpty
           ? '下载量暂无法确认'
           : '${rt.hasPartialDownload ? '还需' : '预计'}下载约 ${rt.formattedDownloadSize}';
+      final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
       final detail = cached
           ? '先校验已缓存的安装包。校验失败时会重新下载受影响的文件。'
-          : '本机环境包含 Ubuntu、Node 24 和 DSH。$amount，支持断点续传。';
+          : '本机环境包含 $distro、Node 24 和 DSH。$amount，支持断点续传。';
       final ok = await showGrassBagConfirmDialog(
         context,
         title: title,

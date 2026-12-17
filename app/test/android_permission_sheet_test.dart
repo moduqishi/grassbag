@@ -190,4 +190,57 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+  testWidgets(
+    'Ordinary pending permission identifies current and next without changing authorization',
+    (t) async {
+      final ctrl = await _openApp(t, narrow: true);
+      ctrl.state = ctrl.state.copyWith(activePermissionId: 'read-only');
+      final pending = (scope: ctrl.state.chatScope, permission: 'workspace-write', model: null, plan: null);
+      ctrl.state = ctrl.state.copyWith(deferredChatControls: pending, isStreaming: true);
+      await t.pumpAndSettle();
+      final semantics = t.ensureSemantics();
+      const summary = '当前：只读模式\n下一条：工作区内修改';
+      final summaryKey = _key('ordinary-staged-permission-summary');
+      try {
+        await t.tap(_key('composer-plus-btn'));
+        await t.pumpAndSettle();
+        final permission = _key('composer-plus-permission');
+        await t.ensureVisible(permission);
+        await t.pumpAndSettle();
+        expect(find.descendant(of: permission, matching: find.text(summary)), findsOneWidget);
+        final permissionSemantics = t.getSemantics(permission).getSemanticsData();
+        expect(permissionSemantics.value, summary);
+        await t.tap(permission.hitTestable());
+        await t.pumpAndSettle();
+
+        expect(summaryKey.hitTestable(), findsOneWidget);
+        expect(find.text(summary), findsOneWidget);
+        expect(t.getSemantics(summaryKey).getSemanticsData().label, summary);
+        expect(t.widget<Semantics>(_tier('workspace-write')).properties.checked, isTrue);
+        expect(ctrl.state.activePermissionId, 'read-only');
+        expect(ctrl.selected, isEmpty);
+
+        // A canceled or discarded request can never present itself as active.
+        ctrl.state = ctrl.state.copyWith(clearDeferredChatControls: true);
+        await t.pumpAndSettle();
+        expect(summaryKey, findsNothing);
+        expect(t.widget<Semantics>(_tier('read-only')).properties.checked, isTrue);
+        expect(ctrl.state.activePermissionId, 'read-only');
+
+        // Only an actual applied receipt transitions the currently active tier.
+        ctrl.state = ctrl.state.copyWith(activePermissionId: 'workspace-write');
+        await t.pumpAndSettle();
+        expect(summaryKey, findsNothing);
+        expect(t.widget<Semantics>(_tier('workspace-write')).properties.checked, isTrue);
+        expect(ctrl.selected, isEmpty);
+        expect(t.takeException(), isNull);
+      } finally {
+        semantics.dispose();
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump(const Duration(seconds: 12));
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
 }

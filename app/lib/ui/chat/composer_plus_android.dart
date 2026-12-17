@@ -122,12 +122,13 @@ class AndroidComposerPlus extends StatelessWidget {
                   style: TextStyle(color: t.text, fontSize: 14, height: 1.25),
                 );
                 if (a.detail == null) return heading;
-                final stacked = box.maxWidth < 200 ||
+                final multiline = a.detail!.contains('\n');
+                final stacked = multiline || box.maxWidth < 200 ||
                     MediaQuery.textScalerOf(context).scale(14) > 20;
                 final value = Text(
                   a.detail!,
-                  maxLines: stacked ? 2 : 1,
-                  overflow: TextOverflow.ellipsis,
+                  maxLines: multiline ? null : (stacked ? 2 : 1),
+                  overflow: multiline ? TextOverflow.visible : TextOverflow.ellipsis,
                   textAlign: stacked ? TextAlign.start : TextAlign.end,
                   style: TextStyle(color: ink, fontSize: 12.5, height: 1.25),
                 );

@@ -14165,11 +14165,34 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (!state.effectivePermissionTiers.any((tier) => tier.id == permission)) {
           throw const FormatException('当前主机已不提供所选权限');
         }
-        await _setScopedSessionPermission(client, sid, permission);
-        if (!current()) return false;
-        _permissionSelectionGen++;
-        state = state.copyWith(activePermissionId: permission);
-        if (state.activeHost.isLocal) _syncNativeChatPermissionPreset(permission);
+        if (scope.temporary || isEphemeralSessionId(sid)) {
+          await _setScopedSessionPermission(client, sid, permission);
+          if (!current()) return false;
+          _permissionSelectionGen++;
+          state = state.copyWith(activePermissionId: permission);
+          if (state.activeHost.isLocal) _syncNativeChatPermissionPreset(permission);
+        } else {
+          final applied = await _serializeNamespaceWrite(
+            'chat-permission:$hostGen:$sid', () async {
+              if (!current()) return false;
+              final permissionGen = _permissionSelectionGen;
+              await _setScopedSessionPermission(client, sid, permission);
+              if (!_isStillLive(client, gen: hostGen) || state.chatScope != scope ||
+                  state.liveCapabilities?.bootId != bootId) {
+                return false;
+              }
+              // A newer draft invalidates sending, not this host's receipt.
+              // Keep the effective permission distinct from the next choice.
+              if (_permissionSelectionGen == permissionGen) {
+                _permissionSelectionGen++;
+              }
+              state = state.copyWith(activePermissionId: permission);
+              if (state.activeHost.isLocal) _syncNativeChatPermissionPreset(permission);
+              return true;
+            },
+          );
+          if (!applied || !current()) return false;
+        }
       }
       final plan = requested.plan;
       if (plan != null && plan != state.planMode) {

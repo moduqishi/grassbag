@@ -3640,6 +3640,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final perm = snap.composerPermission;
+    final stagedPermission = ordinaryStagedPermissionCopy(snap);
     final isMobileCameraCapable = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
             defaultTargetPlatform == TargetPlatform.iOS);
@@ -3689,7 +3690,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           onTap: () => _triggerQuickInsertToken('@'),
         ),
         GrassBagContextMenuItem(
-          label: '操作权限 · ${perm.name}',
+          label: '操作权限 · ${stagedPermission?.current ?? perm.name}',
+          subtitle: stagedPermission?.next,
           icon: perm.risky
               ? CupertinoIcons.exclamationmark_shield_fill
               : (perm.id == 'read-only'
@@ -10200,14 +10202,15 @@ class _PopoverActionRow extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: LayoutBuilder(builder: (context, box) {
-                final stack = box.maxWidth < 192 || MediaQuery.textScalerOf(context).scale(14) > 17;
+                final multiline = trailingText.contains('\n');
+                final stack = multiline || box.maxWidth < 192 || MediaQuery.textScalerOf(context).scale(14) > 17;
                 final name =
                     Text(title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: t.text));
                 final value = Text(
                   trailingText,
                   textAlign: stack ? TextAlign.start : TextAlign.end,
-                  maxLines: stack ? 2 : 1,
-                  overflow: TextOverflow.ellipsis,
+                  maxLines: multiline ? null : (stack ? 2 : 1),
+                  overflow: multiline ? TextOverflow.visible : TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: warnTrailing ? FontWeight.w600 : FontWeight.w400,
@@ -10334,6 +10337,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           activePreset: s.activePreset,
           activePermission: s.composerPermission,
           permissionLabel: s.composerPermissionLabel,
+          stagedPermission: ordinaryStagedPermissionCopy(s),
           planMode: s.selectedPlanMode,
           teamMode: s.teamMode,
           isTemporaryChat: s.isTemporaryChat,
@@ -10346,6 +10350,10 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final perm = slice.activePermission;
+    final stagedPermission = slice.stagedPermission;
+    final permissionDetail = stagedPermission == null
+        ? slice.permissionLabel
+        : '${stagedPermission.current}\n${stagedPermission.next}';
     final isMobileCameraCapable = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
@@ -10397,7 +10405,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
           AndroidPlusAction('permission', '操作权限',
               perm.risky ? CupertinoIcons.exclamationmark_shield : CupertinoIcons.lock_shield,
               routed(() => showPermissionSheet(context, ref)),
-              detail: slice.permissionLabel, warning: perm.risky),
+              detail: permissionDetail, warning: perm.risky),
           AndroidPlusAction('plan', '计划模式', CupertinoIcons.list_bullet_indent,
               () => inScope(() => unawaited(ctrl.setPlanMode(!ref.read(appProvider).selectedPlanMode))),
               value: slice.planMode),
@@ -10602,7 +10610,7 @@ class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
                             : CupertinoIcons.checkmark_shield_fill),
                     iconColor: perm.risky ? t.warn : (perm.id == 'read-only' ? t.text2 : t.ok),
                     title: '操作权限',
-                    trailingText: perm.name,
+                    trailingText: permissionDetail,
                     warnTrailing: perm.risky,
                     onTap: () {
                       widget.onClose();

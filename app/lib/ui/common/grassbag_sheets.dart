@@ -3542,6 +3542,17 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
   );
 }
 
+/// Display only: a staged choice is not authority for the current reply.
+({String current, String next})? ordinaryStagedPermissionCopy(GrassBagAppState state) {
+  final staged = state.nextChatControls?.permission;
+  if (state.isTemporaryChat || staged == null || staged == state.activePermissionId) return null;
+  final id = state.activePermissionId;
+  final active = state.effectivePermissionTiers.where((tier) => tier.id == id).firstOrNull ??
+      kPermissionTiers.where((tier) => tier.id == id).firstOrNull;
+  final currentName = active?.name ?? (id == 'custom' ? '自定义权限' : '权限待确认');
+  return (current: '当前：$currentName', next: '下一条：${state.composerPermission.name}');
+}
+
 void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? morphFrom}) {
   final openingScope = ref.read(appProvider).chatScope;
   final useAndroidList = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -3563,6 +3574,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
               request: s.pendingChatPermission,
               deferredPermission: s.nextChatControls?.permission,
               selection: s.composerPermission.id,
+              stagedCopy: ordinaryStagedPermissionCopy(s),
               allowedPrefixes: s.sessionAllowedCommandPrefixes,
             ),
           ),
@@ -3680,6 +3692,19 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (state.stagedCopy case final copy?)
+              Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 6, 10),
+                child: Semantics(
+                  key: const ValueKey('ordinary-staged-permission-summary'),
+                  container: true,
+                  liveRegion: true,
+                  child: Text(
+                    '${copy.current}\n${copy.next}',
+                    style: TextStyle(fontSize: 12.5, height: 1.35, color: t.text2),
+                  ),
+                ),
+              ),
             if (useAndroidList) ...tierRows else _SheetSectionCard(children: tierRows),
             if (prefixes.isNotEmpty && useAndroidList)
               _AndroidPermissionRules(

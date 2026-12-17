@@ -778,18 +778,33 @@ class AppUpdateService {
       }
       AppReleaseInfo? app;
       Map<String, dynamic>? selected;
+      ParsedAppVersion? latest;
       for (final raw in releases.whereType<Map<String, dynamic>>()) {
         if (raw['draft'] == true || raw['prerelease'] == true) continue;
         final info = _publishedAppRelease(raw, requireApk: true);
         if (info == null) continue;
-        if (app == null || isRemoteReleaseNewer(
-          currentVersion: app.versionName, currentBuild: app.buildNumber ?? 0, remote: info,
-        )) {
+        final tagVersion = parseAppVersion(info.tagName);
+        if (tagVersion == null) {
+          return const LocalBridgeReleaseCheck(
+            '无法核对官方 Android 发行版本，未提供更新。$noStandalone',
+            error: true,
+          );
+        }
+        // An App update may replace the bundled bridge; inequality alone does
+        // not establish release order. Keep this stricter than the App updater.
+        final build = info.buildNumber;
+        final order = build == null
+            ? tagVersion
+            : parseAppVersion('${tagVersion.versionString}+$build') ?? tagVersion;
+        if (latest == null || compareAppVersions(order, latest) > 0) {
           app = info;
           selected = raw;
+          latest = order;
         }
       }
-      if (app == null || selected == null) return const LocalBridgeReleaseCheck(noStandalone);
+      if (app == null || selected == null || latest == null) {
+        return const LocalBridgeReleaseCheck(noStandalone);
+      }
       final markers = marker.allMatches(app.body).take(2).toList();
       final asset = (selected['assets'] as List?)?.whereType<Map<String, dynamic>>()
           .where((a) => a['name'] == app!.apkName).singleOrNull;
@@ -812,10 +827,18 @@ class AppUpdateService {
       if (installedArchiveSha256 == coverage[2]) {
         return const LocalBridgeReleaseCheck('官方 APK 随附的连接桥与已安装构建相同。$noStandalone', sameBuild: true);
       }
-      if (isBundledActiveSlot && isRemoteReleaseNewer(
-        currentVersion: currentAppVersion, currentBuild: currentAppBuild, remote: app,
-      )) {
-        return LocalBridgeReleaseCheck('GrassBag v${app.versionLabel} 已包含另一版内置连接桥。', app: app);
+      if (isBundledActiveSlot) {
+        final installedApp = parseAppVersion('$currentAppVersion+$currentAppBuild') ??
+            parseAppVersion(currentAppVersion);
+        if (installedApp == null) {
+          return const LocalBridgeReleaseCheck(
+            '无法核对本机 App 版本，未提供更新。$noStandalone',
+            error: true,
+          );
+        }
+        if (compareAppVersions(latest, installedApp) > 0) {
+          return LocalBridgeReleaseCheck('GrassBag v${app.versionLabel} 已包含另一版内置连接桥。', app: app);
+        }
       }
       return const LocalBridgeReleaseCheck('当前槽的构建与官方 APK 随附构建不同，不能替它判断升降级。$noStandalone');
     } on TimeoutException {

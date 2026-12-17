@@ -14,10 +14,14 @@ const _beforeHash = 'ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 AppUpdateHttpResponse respond(Object json) =>
     AppUpdateHttpResponse(statusCode: 200, body: jsonEncode(json));
 
-Map<String, dynamic> appRelease({String? advertisedDigest = _apkHash, bool marker = true}) {
-  const folder = 'https://github.com/moduqishi/grassbag/releases/download/v1.3.8/';
+Map<String, dynamic> appRelease({
+  String? advertisedDigest = _apkHash,
+  bool marker = true,
+  String tag = 'v1.3.8',
+}) {
+  final folder = 'https://github.com/moduqishi/grassbag/releases/download/${Uri.encodeComponent(tag)}/';
   return {
-    'tag_name': 'v1.3.8',
+    'tag_name': tag,
     'published_at': '2026-12-15T18:00:00Z',
     'body': '- APK SHA-256: `$_apkHash`\n'
         '${marker ? "<!-- grassbag-android-bridge-v1 apk=$_apkHash bridge=$_bridgeHash version=0.2.9 -->" : ""}',
@@ -98,6 +102,67 @@ void main() {
     expect((await checkBridge([appRelease()], installed: '')).message, contains('历史构建校验记录'));
     expect((await checkBridge([appRelease()], bundled: false)).app, isNull);
     expect((await checkBridge([appRelease()], appVersion: '1.3.8', appBuild: 129)).app, isNull);
+  });
+
+  test('bridge check cannot offer an older APK based on an unparseable installed version', () async {
+    final release = appRelease();
+    final unknown = await checkBridge([release], appVersion: '1.3.9 (local QA)', appBuild: 130);
+    expect(unknown.error, isTrue);
+    expect(unknown.sameBuild, isFalse);
+    expect(unknown.app, isNull);
+    expect(unknown.message, contains('无法核对本机 App 版本'));
+
+    // Independently verified identity does not require an App version comparison.
+    final equal = await checkBridge([release], installed: _bridgeHash, appVersion: '版本未知');
+    expect(equal.sameBuild, isTrue);
+    expect(equal.error, isFalse);
+    expect(equal.app, isNull);
+  });
+
+  test('unknown official Android version never implies latest or an older fallback APK', () async {
+    final malformed = appRelease(tag: 'custom-android');
+    final valid = appRelease();
+    for (final releases in [
+      [malformed],
+      [valid, malformed],
+      [malformed, valid],
+    ]) {
+      final outcome = await checkBridge(releases, installed: _bridgeHash);
+      expect(outcome.error, isTrue);
+      expect(outcome.sameBuild, isFalse);
+      expect(outcome.app, isNull);
+      expect(outcome.message, contains('无法核对官方 Android 发行版本'));
+    }
+  });
+
+  test('known official App build ordering is preserved when the version name matches', () async {
+    final release = appRelease();
+    final older = await checkBridge([release], appVersion: '1.3.8', appBuild: 128);
+    final newer = await checkBridge([release], appVersion: '1.3.8', appBuild: 130);
+    expect(older.app?.buildNumber, 129);
+    expect(older.error, isFalse);
+    expect(newer.app, isNull);
+    expect(newer.sameBuild, isFalse);
+  });
+
+  test('bridge metadata request errors never produce confirmation or an App candidate', () async {
+    for (final behavior in <Future<AppUpdateHttpResponse> Function()>[
+      () async => throw StateError('offline'),
+      () async => const AppUpdateHttpResponse(statusCode: 503, body: ''),
+      () => Completer<AppUpdateHttpResponse>().future,
+    ]) {
+      final service = AppUpdateService(fetcher: (_, {timeout = const Duration(seconds: 6)}) => behavior());
+      final outcome = await service.checkOfficialAndroidBridge(
+        installedArchiveSha256: _beforeHash,
+        isBundledActiveSlot: true,
+        currentAppVersion: '1.3.7',
+        currentAppBuild: 128,
+        timeout: const Duration(milliseconds: 20),
+      );
+      expect(outcome.error, isTrue);
+      expect(outcome.sameBuild, isFalse);
+      expect(outcome.app, isNull);
+    }
   });
 
   test('missing coverage, mismatched asset and desktop archives never claim an Android bridge update', () async {

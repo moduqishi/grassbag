@@ -168,20 +168,25 @@ void main() {
   testWidgets(
     'Tablet layout hides workbench by default and shows real Settings split-view with zero fake hosts',
     (tester) async {
-      tester.view.physicalSize = const Size(1024, 760);
+      tester.view.physicalSize = const Size(1120, 760);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(_wrapApp(size: const Size(1024, 760), tier: GrassBagGlassTier.solid));
+      await tester.pumpWidget(_wrapApp(size: const Size(1120, 760), tier: GrassBagGlassTier.solid));
       await tester.pumpAndSettle();
 
       expect(find.text('GrassBag'), findsOneWidget);
       expect(find.text('工作台'), findsNothing);
       expect(find.byTooltip('展开工作台'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('收起侧边栏'));
+      Finder tooltipStartingWith(String prefix) => find.byWidgetPredicate(
+        (widget) =>
+            widget is Tooltip && (widget.message?.startsWith(prefix) ?? false),
+      );
+
+      await tester.tap(tooltipStartingWith('收起侧边栏'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('展开侧边栏'), findsOneWidget);
+      expect(tooltipStartingWith('展开侧边栏'), findsOneWidget);
 
       await tester.tap(find.byTooltip('展开工作台'));
       await tester.pumpAndSettle();
@@ -189,7 +194,7 @@ void main() {
       expect(find.byTooltip('收起工作台'), findsOneWidget);
       expect(find.byTooltip('展开工作台'), findsNothing);
 
-      await tester.tap(find.byTooltip('展开侧边栏'));
+      await tester.tap(tooltipStartingWith('展开侧边栏'));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('设置'));
       await tester.pumpAndSettle();

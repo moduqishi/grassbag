@@ -32,6 +32,7 @@ import '../chat/chat_message_viewport.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
+import '../command/command_palette_shortcut.dart';
 import '../common/android_runtime_action.dart';
 import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
@@ -43,6 +44,7 @@ import '../features/jobs_page.dart';
 import '../features/mini_app_home_entry.dart';
 import '../features/mini_app_review.dart';
 import '../features/mini_app_studio_ide.dart';
+import '../features/mini_apps_page.dart';
 import '../features/plugins_center_page.dart';
 import '../features/schedules_page.dart';
 import '../features/sdui_extensions_page.dart';
@@ -2429,6 +2431,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
   }
 
+  void _openMiniApps() {
+    _dismissKeyboardAndPopovers();
+    Navigator.of(context).push(
+      GrassBagAdaptivePageRoute<void>(
+        builder: (_) => MiniAppsCenterPage(
+          onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
+        ),
+      ),
+    );
+  }
+
+  void _openCommandPalette() {
+    _dismissKeyboardAndPopovers();
+    final ctrl = CommandPaletteControllerScope.maybeOf(context) ??
+        CommandPaletteController.instance;
+    ctrl.open();
+  }
+
   void _openAllFeatures() {
     _dismissKeyboardAndPopovers();
     Navigator.of(context).push(
@@ -3272,7 +3292,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // Dual-pane (Sidebar + Chat + Workbench) requires `>= 1140pt` via `GbViewportMetrics` so the
     // center chat stage and composer NEVER squish into a narrow strip!
     final canDualPane = metrics.canShowDualPanes;
-    final effectiveSidebarWidth = metrics.resolveSidebarWidth(shellSlice.tabletSidebarWidth);
+    final preferredSidebarWidth = (canDualPane &&
+            (shellSlice.tabletSidebarWidth - 280.0).abs() < 0.5)
+        ? 304.0
+        : shellSlice.tabletSidebarWidth;
+    final effectiveSidebarWidth = metrics.resolveSidebarWidth(preferredSidebarWidth);
     final effectiveWorkbenchWidth = metrics.resolveWorkbenchWidth(
       shellSlice.tabletWorkbenchWidth,
       sidebarOpen: shellSlice.tabletSidebarOpen,
@@ -3681,11 +3705,18 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final showPhoneWorkbenchBtn = !isTab &&
                                 !shellSlice.isEmptyChat &&
                                 barBox.maxWidth >= 280.0;
+                            final showPadToolbarNewChat =
+                                isTab && shellSlice.tabletSidebarOpen && barBox.maxWidth >= 460.0;
+                            final showPadToolbarCmd = isTab && barBox.maxWidth >= 380.0;
                             final leftChromeW = showTopLeftBtn
                                 ? ((isTab && !shellSlice.tabletSidebarOpen) ? 106.0 : 52.0)
                                 : 0.0;
                             final rightChromeW = showTopRightBtn
-                                ? (showPhoneWorkbenchBtn ? 104.0 : 52.0)
+                                ? (isTab
+                                    ? (showPadToolbarNewChat
+                                        ? 152.0
+                                        : (showPadToolbarCmd ? 104.0 : 52.0))
+                                    : (showPhoneWorkbenchBtn ? 104.0 : 52.0))
                                 : 0.0;
                             final sideClearance = math.max(leftChromeW, rightChromeW);
                             // Do not squeeze a title, live status and disclosure
@@ -4048,6 +4079,53 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
+                                        if (isTab) ...[
+                                          if (showPadToolbarNewChat) ...[
+                                            SizedBox(
+                                              width: 42,
+                                              height: 42,
+                                              child: _TopFloatingGlassLens(
+                                                tier: shellSlice.glassTier,
+                                                isCircle: true,
+                                                child: GrassBagGlassCircleButton(
+                                                  key: const ValueKey('pad-toolbar-new-chat'),
+                                                  icon: CupertinoIcons.square_pencil,
+                                                  iconSize: 18.5,
+                                                  size: 42,
+                                                  useOwnLayer: false,
+                                                  tooltip: '新对话 (⌘N)',
+                                                  tier: shellSlice.glassTier,
+                                                  onTap: () {
+                                                    _dismissKeyboardAndPopovers();
+                                                    _requestStartNewChat();
+                                                  },
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                          ],
+                                          if (showPadToolbarCmd) ...[
+                                            SizedBox(
+                                              width: 42,
+                                              height: 42,
+                                              child: _TopFloatingGlassLens(
+                                                tier: shellSlice.glassTier,
+                                                isCircle: true,
+                                                child: GrassBagGlassCircleButton(
+                                                  key: const ValueKey('pad-toolbar-cmd-palette'),
+                                                  icon: CupertinoIcons.command,
+                                                  iconSize: 17.5,
+                                                  size: 42,
+                                                  useOwnLayer: false,
+                                                  tooltip: '命令面板 (⌘K)',
+                                                  tier: shellSlice.glassTier,
+                                                  onTap: _openCommandPalette,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                          ],
+                                        ],
                                         if (showPhoneWorkbenchBtn) ...[
                                           SizedBox(
                                             width: 44,
@@ -4992,6 +5070,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     isTabletDocked: true,
                     dockedWidth: effectiveSidebarWidth,
                     backHandlerNotifier: _drawerBackHandler,
+                    workbenchOpen: effectiveTabWorkbenchOpen,
+                    onOpenWorkbench: () {
+                      final nextOpen = !effectiveTabWorkbenchOpen;
+                      if (nextOpen && !canDualPane && shellSlice.tabletSidebarOpen) {
+                        ctrl.setTabletSidebarOpen(false);
+                      }
+                      ctrl.setTabletWorkbenchOpen(nextOpen);
+                    },
+                    onOpenMiniApps: _openMiniApps,
                     onOpenTerminal: _openTerminal,
                     onOpenFeatures: _openAllFeatures,
                     onOpenSettings: () => _openSettings(),
@@ -5359,6 +5446,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openPhoneDrawer();
           }
         },
+        const SingleActivator(LogicalKeyboardKey.backslash, meta: true): () {
+          if (isTab) {
+            ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+          }
+        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.backslash, control: true): () {
+            if (isTab) {
+              ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+            }
+          },
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openCommandPalette,
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openCommandPalette,
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
             if (isTab) {

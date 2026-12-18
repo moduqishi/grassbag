@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' show GlassAccessibilityData;
 
 import '../../theme/grassbag_glass.dart';
@@ -54,6 +55,26 @@ class GrassBagPageTransitionsBuilder extends PageTransitionsBuilder {
 
   /// Continuous superellipse corner radius for centered floating Pad sheets.
   static const double kPadSheetCornerRadius = 28.0;
+
+  /// Apple iPadOS HIG Floating Sidebar outer continuous corner radius (`26pt`).
+  static const double kPadSidebarOuterRadius = 26.0;
+
+  /// Uniform inset padding inside Floating Sidebars (`12pt` left / right / bottom).
+  static const double kPadSidebarInnerPadding = 12.0;
+
+  /// Exact concentric corner radius for items inside a `26pt` floating sidebar with
+  /// `12pt` inset padding: `concentricRadius(26.0, 12.0) == 14.0pt`.
+  static const double kPadSidebarInnerRadius = 14.0;
+
+  /// Apple iPadOS HIG Concentric Corner Radii formula:
+  /// `R_inner = max(minRadius, R_outer - insetPadding)` so nested continuous
+  /// superellipses stay mathematically parallel with even corner spacing.
+  static double concentricRadius(
+    double outerRadius,
+    double insetPadding, {
+    double minRadius = 8.0,
+  }) =>
+      math.max(minRadius, outerRadius - insetPadding);
 
   /// Returns whether [context] represents a Pad / Tablet / wide desktop viewport
   /// that should use Apple iPadOS 27 spatial depth transitions.
@@ -599,33 +620,56 @@ class _AdaptiveEdgeBackGestureDetectorState<T>
   }
 }
 
-/// Golden-ratio centered floating Apple iPadOS 27 Liquid Glass form sheet route for Pad,
-/// degrading gracefully to a rounded bottom-anchored sheet on Phone viewports.
+/// Apple iPadOS HIG modal presentation sizing presets for [GrassBagPadSheetRoute].
+enum GrassBagPadSheetStyle {
+  /// Compact centered Form Sheet (`600pt` max width) for quick forms, host pairing & pickers.
+  formSheet(600.0, 740.0),
+
+  /// Generous centered Page Sheet (`820pt` max width) for rich multi-column detail & inspectors.
+  pageSheet(820.0, 820.0);
+
+  const GrassBagPadSheetStyle(this.defaultMaxWidth, this.defaultMaxHeight);
+  final double defaultMaxWidth;
+  final double defaultMaxHeight;
+}
+
+/// Golden-ratio centered floating Apple iPadOS 27 Liquid Glass Form Sheet / Page Sheet route
+/// for Pad, degrading gracefully to a rounded bottom-anchored sheet on Phone viewports.
 ///
-/// Never stretches a modal form clumsily across an entire 11"/13" tablet display!
+/// Follows Apple iPadOS HIG modal interaction rules:
+/// - Centered Form Sheet (`600pt`) or Page Sheet (`820pt`) with `28pt` continuous superellipse corners;
+/// - Real translucent optical Liquid Glass (`GrassBagGlass` / `GrassBagFresnelGlassSurface`) + soft backdrop blur;
+/// - Interactive pull-down-to-dismiss grabber handle, tap-outside barrier dismissal, and `Esc` key dismissal!
 class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
   GrassBagPadSheetRoute({
     required this.builder,
     this.title,
     this.leading,
     this.trailing,
-    this.maxWidth = 600.0,
-    this.maxHeight = 760.0,
+    this.sheetStyle = GrassBagPadSheetStyle.formSheet,
+    double? maxWidth,
+    double? maxHeight,
     this.borderRadius = GrassBagPageTransitionsBuilder.kPadSheetCornerRadius,
     this.dismissible = true,
+    this.showGrabber = true,
+    this.doneLabel,
     this.barrierSemanticsLabel = '关闭浮层',
     this.glassTier,
     super.settings,
-  });
+  })  : maxWidth = maxWidth ?? sheetStyle.defaultMaxWidth,
+        maxHeight = maxHeight ?? sheetStyle.defaultMaxHeight;
 
   final WidgetBuilder builder;
   final String? title;
   final Widget? leading;
   final Widget? trailing;
+  final GrassBagPadSheetStyle sheetStyle;
   final double maxWidth;
   final double maxHeight;
   final double borderRadius;
   final bool dismissible;
+  final bool showGrabber;
+  final String? doneLabel;
   final String barrierSemanticsLabel;
   final GrassBagGlassTier? glassTier;
 
@@ -683,14 +727,25 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             leading: leading,
             trailing: trailing,
             tier: tier,
+            showGrabber: showGrabber && dismissible,
+            doneLabel: doneLabel,
             child: child,
           )
         : child;
 
-    return AnimatedBuilder(
-      animation: animation,
-      child: RepaintBoundary(child: sheetBody),
-      builder: (context, cachedBody) {
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        if (dismissible)
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            Navigator.of(context).maybePop();
+          },
+      },
+      child: Focus(
+        autofocus: true,
+        child: AnimatedBuilder(
+          animation: animation,
+          child: RepaintBoundary(child: sheetBody),
+          builder: (context, cachedBody) {
         final raw = animation.value.clamp(0.0, 1.0);
         final isReversing = animation.status == AnimationStatus.reverse;
         final curved = reduceMotion
@@ -834,7 +889,12 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
               maxWidth: resolvedMaxW,
               maxHeight: resolvedMaxH,
             ),
-            child: glassSurface,
+            child: dismissible
+                ? _PadSheetDragDismissHost(
+                    onDismiss: () => Navigator.of(context).maybePop(),
+                    child: glassSurface,
+                  )
+                : glassSurface,
           );
 
           card = Opacity(
@@ -918,6 +978,96 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           ],
         );
       },
+        ),
+      ),
+    );
+  }
+}
+
+/// Interactive pull-down-to-dismiss wrapper matching Apple iPadOS sheet physics:
+/// subtle rubber-band resistance upward, 1:1 follow downward, pop when dragged >= 108pt
+/// or flung >= 720px/s, otherwise smooth spring snap-back.
+class _PadSheetDragDismissHost extends StatefulWidget {
+  const _PadSheetDragDismissHost({
+    required this.onDismiss,
+    required this.child,
+  });
+
+  final VoidCallback onDismiss;
+  final Widget child;
+
+  @override
+  State<_PadSheetDragDismissHost> createState() => _PadSheetDragDismissHostState();
+}
+
+class _PadSheetDragDismissHostState extends State<_PadSheetDragDismissHost>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _snapCtrl;
+  double _dragOffset = 0.0;
+  double _snapStart = 0.0;
+  bool _dismissed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        setState(() {
+          _dragOffset = ui.lerpDouble(_snapStart, 0.0, Curves.easeOutCubic.transform(_snapCtrl.value))!;
+        });
+      });
+  }
+
+  @override
+  void dispose() {
+    _snapCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onDragUpdate(DragUpdateDetails d) {
+    if (_dismissed) return;
+    _snapCtrl.stop();
+    final delta = d.primaryDelta ?? 0.0;
+    setState(() {
+      if (_dragOffset + delta < 0.0) {
+        _dragOffset = (_dragOffset + delta * 0.22).clamp(-26.0, 0.0);
+      } else {
+        _dragOffset = (_dragOffset + delta).clamp(-26.0, 320.0);
+      }
+    });
+  }
+
+  void _onDragEnd(DragEndDetails d) {
+    if (_dismissed) return;
+    final vy = d.velocity.pixelsPerSecond.dy;
+    if (_dragOffset >= 108.0 || vy >= 720.0) {
+      _dismissed = true;
+      widget.onDismiss();
+      return;
+    }
+    _snapStart = _dragOffset;
+    _snapCtrl.forward(from: 0.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      key: const ValueKey('grassbag-pad-sheet-drag-handle'),
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragUpdate: _onDragUpdate,
+      onVerticalDragEnd: _onDragEnd,
+      onVerticalDragCancel: () {
+        if (_dragOffset != 0.0 && !_dismissed) {
+          _snapStart = _dragOffset;
+          _snapCtrl.forward(from: 0.0);
+        }
+      },
+      child: Transform.translate(
+        offset: Offset(0.0, _dragOffset),
+        child: widget.child,
+      ),
     );
   }
 }
@@ -928,6 +1078,8 @@ class _PadSheetChromeWrapper extends StatelessWidget {
     this.leading,
     this.trailing,
     required this.tier,
+    required this.showGrabber,
+    this.doneLabel,
     required this.child,
   });
 
@@ -935,6 +1087,8 @@ class _PadSheetChromeWrapper extends StatelessWidget {
   final Widget? leading;
   final Widget? trailing;
   final GrassBagGlassTier tier;
+  final bool showGrabber;
+  final String? doneLabel;
   final Widget child;
 
   @override
@@ -944,8 +1098,25 @@ class _PadSheetChromeWrapper extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (showGrabber)
+          Padding(
+            padding: const EdgeInsets.only(top: 9, bottom: 2),
+            child: Center(
+              child: Container(
+                key: const ValueKey('grassbag-pad-sheet-grabber'),
+                width: 38,
+                height: 4.5,
+                decoration: BoxDecoration(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.24)
+                      : const Color(0x280E1E32),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+          ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          padding: EdgeInsets.fromLTRB(18, showGrabber ? 6 : 14, 18, 6),
           child: SizedBox(
             height: 42,
             child: GrassBagGlassBarLayer(
@@ -956,13 +1127,13 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                   if (leading != null)
                     Align(alignment: Alignment.centerLeft, child: leading!),
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 52),
+                    padding: const EdgeInsets.symmetric(horizontal: 68),
                     child: GrassBagGlass(
                       tier: tier,
                       useOwnLayer: true,
                       elevated: true,
                       borderRadius: 999,
-                      height: 38,
+                      height: 36,
                       padding: const EdgeInsets.symmetric(horizontal: 18),
                       child: Center(
                         widthFactor: 1.0,
@@ -983,15 +1154,63 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                   Align(
                     alignment: Alignment.centerRight,
                     child: trailing ??
-                        GrassBagGlassCircleButton(
-                          icon: CupertinoIcons.xmark,
-                          size: 38,
-                          iconSize: 16,
-                          tooltip: '关闭',
-                          tier: tier,
-                          useOwnLayer: true,
-                          onTap: () => Navigator.of(context).maybePop(),
-                        ),
+                        (doneLabel != null
+                            ? MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GrassBagSpringTap(
+                                  onTap: () => Navigator.of(context).maybePop(),
+                                  borderRadius: 999,
+                                  haptic: true,
+                                  child: Builder(
+                                    builder: (_) {
+                                      final hsl = HSLColor.fromColor(t.primary);
+                                      final pillColor = t.isDark
+                                          ? hsl
+                                              .withLightness(math.min(hsl.lightness, 0.44))
+                                              .withSaturation(math.max(hsl.saturation, 0.78))
+                                              .toColor()
+                                          : t.primary;
+                                      return Container(
+                                        height: 36,
+                                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                                        decoration: ShapeDecoration(
+                                          color: pillColor,
+                                          shape: const StadiumBorder(),
+                                          shadows: [
+                                            BoxShadow(
+                                              color: pillColor.withValues(alpha: 0.28),
+                                              blurRadius: 10,
+                                              offset: const Offset(0, 3),
+                                            ),
+                                          ],
+                                        ),
+                                        child: Center(
+                                          widthFactor: 1.0,
+                                          child: Text(
+                                            doneLabel!,
+                                            maxLines: 1,
+                                            style: const TextStyle(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w600,
+                                              letterSpacing: -0.15,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              )
+                            : GrassBagGlassCircleButton(
+                                icon: CupertinoIcons.xmark,
+                                size: 36,
+                                iconSize: 15.5,
+                                tooltip: '关闭',
+                                tier: tier,
+                                useOwnLayer: true,
+                                onTap: () => Navigator.of(context).maybePop(),
+                              )),
                   ),
                 ],
               ),
@@ -1004,18 +1223,21 @@ class _PadSheetChromeWrapper extends StatelessWidget {
   }
 }
 
-/// Convenience helper presenting a golden-ratio floating Liquid Glass sheet on Pad
-/// (and a clean rounded bottom sheet on Phone).
+/// Convenience helper presenting a golden-ratio floating Liquid Glass Form Sheet or
+/// Page Sheet on Pad (and a clean rounded bottom sheet on Phone).
 Future<T?> showGrassBagPadSheet<T>(
   BuildContext context, {
   required WidgetBuilder builder,
   String? title,
   Widget? leading,
   Widget? trailing,
-  double maxWidth = 600.0,
-  double maxHeight = 760.0,
+  GrassBagPadSheetStyle sheetStyle = GrassBagPadSheetStyle.formSheet,
+  double? maxWidth,
+  double? maxHeight,
   double borderRadius = GrassBagPageTransitionsBuilder.kPadSheetCornerRadius,
   bool dismissible = true,
+  bool showGrabber = true,
+  String? doneLabel,
   GrassBagGlassTier? glassTier,
 }) {
   return Navigator.of(context).push<T>(
@@ -1024,10 +1246,13 @@ Future<T?> showGrassBagPadSheet<T>(
       title: title,
       leading: leading,
       trailing: trailing,
+      sheetStyle: sheetStyle,
       maxWidth: maxWidth,
       maxHeight: maxHeight,
       borderRadius: borderRadius,
       dismissible: dismissible,
+      showGrabber: showGrabber,
+      doneLabel: doneLabel,
       glassTier: glassTier,
     ),
   );
@@ -1044,8 +1269,8 @@ class GrassBagSplitDetailSwitcher extends StatefulWidget {
     super.key,
     required this.child,
     this.direction = 0,
-    this.duration = const Duration(milliseconds: 240),
-    this.reverseDuration = const Duration(milliseconds: 160),
+    this.duration = const Duration(milliseconds: 220),
+    this.reverseDuration = const Duration(milliseconds: 150),
     this.alignment = Alignment.topCenter,
     this.microGlidePx = 12.0,
   });

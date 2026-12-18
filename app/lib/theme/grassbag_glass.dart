@@ -134,6 +134,21 @@ abstract final class GrassBagGlassConfig {
   @visibleForTesting
   static bool? webOpticalEngineOverrideForTesting;
 
+  /// Optional test hook allowing widget tests to exercise the native Impeller shader
+  /// backdrop path deterministically.
+  @visibleForTesting
+  static bool? supportsNativeShaderBackdropOverrideForTesting;
+
+  /// True when Impeller's native fragment-shader backdrop pipeline (`ImageFilter.shader`)
+  /// is active (iOS, macOS, Android Impeller), so `GrassBagGlass` and `GrassBagGlassBarLayer`
+  /// already render real single-pass optical refraction & frost without needing Skia/Web
+  /// `BackdropFilter` double-wrap fallbacks.
+  static bool get supportsNativeShaderBackdrop {
+    final override = supportsNativeShaderBackdropOverrideForTesting;
+    if (override != null) return override;
+    return ui.ImageFilter.isShaderFilterSupported;
+  }
+
   /// True on Flutter Web (SkWasm / CanvasKit WebGL2) and non-Impeller Skia hosts
   /// (`!ui.ImageFilter.isShaderFilterSupported`) where Impeller's `ImageFilter.shader`
   /// is unavailable, routing all floating chrome, buttons, sheets, switches, sliders,
@@ -3780,15 +3795,46 @@ class GrassBagGlassSwitch extends StatelessWidget {
       );
     }
 
-    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
-      return GrassBagUiAdapter.of(context).buildSwitch(
-        context,
-        value: value,
-        onChanged: onChanged,
-        tier: effectiveTier,
-        activeColor: resolvedActive,
+    if (GrassBagAppleNativeUi.isApplePlatform) {
+      return ValueListenableBuilder<bool>(
+        valueListenable: GrassBagAppleNativeUi.enabled,
+        builder: (ctx, _, __) {
+          if (GrassBagAppleNativeUi.shouldUseAppleHigControls(ctx)) {
+            return GrassBagUiAdapter.of(ctx).buildSwitch(
+              ctx,
+              value: value,
+              onChanged: onChanged,
+              tier: effectiveTier,
+              activeColor: resolvedActive,
+            );
+          }
+          return _buildNonAppleSwitch(
+            ctx,
+            t: t,
+            effectiveTier: effectiveTier,
+            resolvedActive: resolvedActive,
+            resolvedInactive: resolvedInactive,
+          );
+        },
       );
     }
+
+    return _buildNonAppleSwitch(
+      context,
+      t: t,
+      effectiveTier: effectiveTier,
+      resolvedActive: resolvedActive,
+      resolvedInactive: resolvedInactive,
+    );
+  }
+
+  Widget _buildNonAppleSwitch(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required GrassBagGlassTier effectiveTier,
+    required Color resolvedActive,
+    required Color resolvedInactive,
+  }) {
 
     if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
         effectiveTier == GrassBagGlassTier.liquid) {
@@ -4257,16 +4303,59 @@ class GrassBagSegmentedControl extends StatelessWidget {
       );
     }
 
-    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
-      return GrassBagUiAdapter.of(context).buildSegmentedControl(
-        context,
-        labels: labels,
-        selectedIndex: safeIdx,
-        onSelected: handleSelect,
-        tier: effectiveTier,
-        height: height,
+    if (GrassBagAppleNativeUi.isApplePlatform) {
+      return ValueListenableBuilder<bool>(
+        valueListenable: GrassBagAppleNativeUi.enabled,
+        builder: (ctx, _, __) {
+          if (GrassBagAppleNativeUi.shouldUseAppleHigControls(ctx)) {
+            return GrassBagUiAdapter.of(ctx).buildSegmentedControl(
+              ctx,
+              labels: labels,
+              selectedIndex: safeIdx,
+              onSelected: handleSelect,
+              tier: effectiveTier,
+              height: height,
+            );
+          }
+          return _buildNonAppleSegmentedControl(
+            ctx,
+            t: t,
+            effectiveTier: effectiveTier,
+            safeIdx: safeIdx,
+            handleSelect: handleSelect,
+            bg: bg,
+            indicator: indicator,
+            selectedStyle: selectedStyle,
+            unselectedStyle: unselectedStyle,
+          );
+        },
       );
     }
+
+    return _buildNonAppleSegmentedControl(
+      context,
+      t: t,
+      effectiveTier: effectiveTier,
+      safeIdx: safeIdx,
+      handleSelect: handleSelect,
+      bg: bg,
+      indicator: indicator,
+      selectedStyle: selectedStyle,
+      unselectedStyle: unselectedStyle,
+    );
+  }
+
+  Widget _buildNonAppleSegmentedControl(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required GrassBagGlassTier effectiveTier,
+    required int safeIdx,
+    required ValueChanged<int> handleSelect,
+    required Color bg,
+    required Color indicator,
+    required TextStyle selectedStyle,
+    required TextStyle unselectedStyle,
+  }) {
 
     if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
         effectiveTier == GrassBagGlassTier.liquid) {
@@ -5104,19 +5193,59 @@ class GrassBagGlassSlider extends StatelessWidget {
       );
     }
 
-    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
-      return GrassBagUiAdapter.of(context).buildSlider(
-        context,
-        value: clampedVal,
-        min: min,
-        max: safeMax,
-        divisions: divisions,
-        activeColor: resolvedActive,
-        tier: resolvedTier,
-        onChanged: onChanged,
-        onChangeEnd: onChangeEnd,
+    if (GrassBagAppleNativeUi.isApplePlatform) {
+      return ValueListenableBuilder<bool>(
+        valueListenable: GrassBagAppleNativeUi.enabled,
+        builder: (ctx, _, __) {
+          if (GrassBagAppleNativeUi.shouldUseAppleHigControls(ctx)) {
+            return GrassBagUiAdapter.of(ctx).buildSlider(
+              ctx,
+              value: clampedVal,
+              min: min,
+              max: safeMax,
+              divisions: divisions,
+              activeColor: resolvedActive,
+              tier: resolvedTier,
+              onChanged: onChanged,
+              onChangeEnd: onChangeEnd,
+            );
+          }
+          return _buildNonAppleSlider(
+            ctx,
+            t: t,
+            resolvedTier: resolvedTier,
+            clampedVal: clampedVal,
+            safeMax: safeMax,
+            enabled: enabled,
+            resolvedActive: resolvedActive,
+            resolvedInactive: resolvedInactive,
+          );
+        },
       );
     }
+
+    return _buildNonAppleSlider(
+      context,
+      t: t,
+      resolvedTier: resolvedTier,
+      clampedVal: clampedVal,
+      safeMax: safeMax,
+      enabled: enabled,
+      resolvedActive: resolvedActive,
+      resolvedInactive: resolvedInactive,
+    );
+  }
+
+  Widget _buildNonAppleSlider(
+    BuildContext context, {
+    required GrassBagTokens t,
+    required GrassBagGlassTier resolvedTier,
+    required double clampedVal,
+    required double safeMax,
+    required bool enabled,
+    required Color resolvedActive,
+    required Color resolvedInactive,
+  }) {
 
     if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
         resolvedTier == GrassBagGlassTier.liquid) {

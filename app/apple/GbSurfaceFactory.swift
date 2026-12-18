@@ -99,7 +99,10 @@ private final class GBSurfaceContainer: UIView {
     self.store = store
     host = UIHostingController(rootView: GBSurfaceRoot(store: store))
     super.init(frame: frame)
+    backgroundColor = .clear
+    isOpaque = false
     host.view.backgroundColor = .clear
+    host.view.isOpaque = false
     host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     clipsToBounds = true
     applyAppearance(store.isDarkAppearance)
@@ -126,6 +129,13 @@ private final class GBSurfaceContainer: UIView {
       update()
     } else {
       DispatchQueue.main.async(execute: update)
+    }
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if host.view.superview === self && host.view.frame != bounds {
+      host.view.frame = bounds
     }
   }
 
@@ -439,6 +449,7 @@ private struct GBNodeView: View {
   let node: GBNode
   let store: GBSurfaceStore
   let material: String
+  var inSection: Bool = false
   @Environment(\.sizeCategory) private var sizeCategory
   @Environment(\.gbPalette) private var palette
   // Keep immediate native control feedback and IME editing state while Dart
@@ -555,7 +566,7 @@ private struct GBNodeView: View {
         VStack(alignment: .leading, spacing: rows ? 8 : 12) {
           ForEach(node.children) { child in
             if rows && child.id != node.children.first?.id { Divider().padding(.leading, 46) }
-            GBNodeView(node: child, store: store, material: material)
+            GBNodeView(node: child, store: store, material: material, inSection: true)
           }
         }.modifier(GBCard(material: material))
         if !node.text("footer").isEmpty {
@@ -564,7 +575,20 @@ private struct GBNodeView: View {
       }
     case .grid:
       let count = sizeCategory.isAccessibilityCategory ? 1 : (node.props["columns"] as? Int ?? 2)
-      LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: count), spacing: spacing) { children }
+      let hasOddTrailing = count == 2 && node.children.count > 1 && node.children.count % 2 == 1
+      let gridItems = hasOddTrailing ? Array(node.children.dropLast()) : node.children
+      VStack(alignment: .leading, spacing: spacing) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: count), spacing: spacing) {
+          ForEach(gridItems) { child in
+            GBNodeView(node: child, store: store, material: material)
+              .frame(maxWidth: .infinity)
+          }
+        }
+        if hasOddTrailing, let last = node.children.last {
+          GBNodeView(node: last, store: store, material: material, inSection: false)
+            .frame(maxWidth: .infinity)
+        }
+      }
     default:
       EmptyView()
     }
@@ -618,7 +642,7 @@ private struct GBNodeView: View {
          .contentShape(Rectangle())
       }.buttonStyle(.plain).disabled(!node.events.contains("press"))
     } else if node.kind == .item {
-      Button {
+      let rowButton = Button {
         store.send(node, "press")
       } label: {
         HStack(spacing: 12) {
@@ -633,6 +657,11 @@ private struct GBNodeView: View {
       .buttonStyle(.plain)
       .accessibilityAddTraits(node.flag("selected") ? .isSelected : [])
       .disabled(!node.events.contains("press"))
+      if inSection {
+        rowButton
+      } else {
+        rowButton.modifier(GBCard(material: material))
+      }
     } else {
       let prominent = node.text("buttonStyle") == "borderedProminent" || node.text("buttonStyle") == "primary"
       let role: ButtonRole? = node.text("role") == "destructive" ? .destructive : nil
@@ -693,6 +722,7 @@ private struct GBNodeView: View {
         Group {
           if node.kind == .secureField {
             SecureField(placeholder, text: input)
+              .textFieldStyle(.roundedBorder)
           } else if node.kind == .search {
             HStack {
               Image(systemName: "magnifyingglass").foregroundColor(.secondary)
@@ -705,8 +735,9 @@ private struct GBNodeView: View {
             }.modifier(GBCard(material: material))
           } else {
             TextField(placeholder, text: input)
+              .textFieldStyle(.roundedBorder)
           }
-        }.textFieldStyle(.roundedBorder)
+        }
          .onSubmit { store.send(node, "submit", value: input.wrappedValue) }
       }
     default:

@@ -2006,6 +2006,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.glassTier,
                 s.glassOpticalStrength,
                 s.hapticsEnabled,
+                s.useAppleNativeUi,
                 s.thermalGlassThrottled,
                 s.thermalReliefLevel,
                 s.chatFontSize,

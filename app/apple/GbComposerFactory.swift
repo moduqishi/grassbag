@@ -285,6 +285,7 @@ private final class GBMobileEditor: UITextView, UITextViewDelegate, GBEditorEndp
     super.init(frame: frame, textContainer: nil)
     wire.endpoint = self
     backgroundColor = .clear
+    isOpaque = false
     delegate = self
     isEditable = false
     isSelectable = true

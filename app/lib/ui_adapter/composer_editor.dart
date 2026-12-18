@@ -313,6 +313,12 @@ class _GbComposerEditorState extends State<GbComposerEditor> {
       }
     }
     if (!allowed || _failed || _sticky) {
+      if (!allowed) {
+        // Explicit user toggle-off clears sticky/failed latches so re-enabling
+        // Apple Native UI later cleanly re-engages the native editor.
+        _sticky = false;
+        _failed = false;
+      }
       if (_native) {
         final restoreFocus = widget.focusNode.hasFocus;
         _detach();

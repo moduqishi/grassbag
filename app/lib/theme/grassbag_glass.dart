@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart'
@@ -18,7 +19,24 @@ import '../services/native_bridge.dart';
 import '../ui_adapter/ui_adapter.dart';
 import 'apple_native_widgets.dart';
 import 'grassbag_theme.dart';
+import 'grassbag_web_liquid_glass_engine.dart';
 import 'kyant_liquid_glass.dart';
+
+export 'grassbag_web_liquid_glass_engine.dart'
+    show
+        GrassBagWebBackdropCaptureContext,
+        GrassBagWebBackdropController,
+        GrassBagWebBackdropRegistry,
+        GrassBagWebBackdropScope,
+        GrassBagWebBackdropSnapshot,
+        GrassBagWebGlassStyle,
+        GrassBagWebInteractiveGlassButton,
+        GrassBagWebInteractiveGlassSurface,
+        GrassBagWebLiquidGlass,
+        GrassBagWebLiquidGlassEngine,
+        GrassBagWebLiquidSegmentedControl,
+        GrassBagWebLiquidSlider,
+        GrassBagWebLiquidSwitch;
 
 export 'apple_native_widgets.dart'
     show
@@ -110,6 +128,27 @@ abstract final class GrassBagGlassConfig {
   /// Optional test hook allowing widget tests to exercise the Android Kyant0 engine deterministically.
   @visibleForTesting
   static bool? kyantLiquidEngineOverrideForTesting;
+
+  /// Optional test hook allowing widget/golden tests to force the non-Impeller
+  /// full Android-parity optical Liquid Glass engine on or off deterministically.
+  @visibleForTesting
+  static bool? webOpticalEngineOverrideForTesting;
+
+  /// True on Flutter Web (SkWasm / CanvasKit WebGL2) and non-Impeller Skia hosts
+  /// (`!ui.ImageFilter.isShaderFilterSupported`) where Impeller's `ImageFilter.shader`
+  /// is unavailable, routing all floating chrome, buttons, sheets, switches, sliders,
+  /// and segmented controls through our 1:1 Android-parity `grassbag_liquid_glass_web.frag`
+  /// optical refraction & dispersion engine + live [GrassBagWebBackdropScope]!
+  ///
+  /// Native Impeller platforms (`Android`, `iOS`, `macOS` when `isShaderFilterSupported == true`)
+  /// always return `false`, keeping every native pipeline 100% untouched.
+  static bool get useWebOpticalLiquidEngine {
+    final override = webOpticalEngineOverrideForTesting;
+    if (override != null) return override;
+    if (ui.ImageFilter.isShaderFilterSupported) return false;
+    if (kIsWeb) return true;
+    return !useKyantLiquidEngine && defaultTargetPlatform != TargetPlatform.iOS;
+  }
 
   /// True on Android when rendering live Liquid Glass: routes all floating chrome, buttons,
   /// sheets, switches, sliders, and segmented controls through our faithful single-pass Kyant0
@@ -1722,9 +1761,7 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
               ));
 
     final hasElevationShadow = elevated && !innerWell;
-    // On CanvasKit Web, use `BlurStyle.outer` directly on `ShapeDecoration` so translucent
-    // cards never spawn an extra `Stack` + `ClipPath(evenOdd RSuperellipse)` stencil pass!
-    final useInlineOuterShadow = hasElevationShadow && (isSolid || kIsWeb);
+    final useInlineOuterShadow = hasElevationShadow && isSolid;
     final solidShadows = !useInlineOuterShadow
         ? null
         : [
@@ -1794,7 +1831,7 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
     // Clip translucent card shadows strictly to the unshifted exterior (`_InverseGlassShapeClipper`
     // + `BlurStyle.normal`) so there is ZERO shadow bleed inside translucent cards AND ZERO 3px
     // unshadowed crescent gap under the bottom edge!
-    if (hasElevationShadow && !isSolid && !kIsWeb) {
+    if (hasElevationShadow && !isSolid) {
       final shadowShape = isCircle
           ? const CircleBorder()
           : (isCapsuleShape
@@ -1858,13 +1895,17 @@ class GrassBagGlassPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
+    final content = Stack(
       fit: StackFit.expand,
       children: [
         const GrassBagCanvasBackground(),
         child,
       ],
     );
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine) {
+      return GrassBagWebBackdropScope(child: content);
+    }
+    return content;
   }
 }
 
@@ -1905,9 +1946,10 @@ class GrassBagGlassBarLayer extends StatelessWidget {
     if (effectiveTier == GrassBagGlassTier.solid || platformViewBackdrop) {
       return child;
     }
-    // Android buttons own their individual clipped backdrops. Keep the
-    // enclosing sheet's glass boundary intact when the bar is nested.
-    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+    // Android & Web full-optical buttons own their individual clipped shader passes
+    // over the shared page backdrop without `AdaptiveLiquidGlassLayer` overhead.
+    if ((GrassBagGlassConfig.useKyantLiquidEngine ||
+            GrassBagGlassConfig.useWebOpticalLiquidEngine) &&
         effectiveTier == GrassBagGlassTier.liquid) {
       return child;
     }
@@ -2074,7 +2116,8 @@ class _GrassBagMaterializeTransitionState
     }
     // Fade the foreground *inside* each lens. Wrapping the backdrop in an
     // opacity layer instead would separate it from the content it samples.
-    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+    if ((GrassBagGlassConfig.useKyantLiquidEngine ||
+            GrassBagGlassConfig.useWebOpticalLiquidEngine) &&
         effectiveTier == GrassBagGlassTier.liquid) {
       final body = (!reduceMotion && widget.scaleFrom != 1.0)
           ? ScaleTransition(
@@ -2371,6 +2414,74 @@ class GrassBagGlass extends StatelessWidget {
         tintColor != null ||
         (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+
+    // Web & Non-Impeller 1:1 Android-parity optical Liquid Glass pipeline:
+    // full curved SDF lens refraction, chromatic dispersion, Regular tone-mapping,
+    // Rec.709 vibrancy, 45° opposite-corner specular rim, and live backdrop sampling!
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      final reduceDispersion = GrassBagGlassConfig.shouldReduceKyantDispersion;
+      // Match Android's `composer-pill` Regular optical glass directly instead of
+      // letting the legacy non-Kyant translucent frost veil override Regular mode!
+      final effectiveWebTint =
+          key == const ValueKey('composer-pill') ? null : tintColor;
+      var webStyle = isOverlayPlatter
+          ? GrassBagWebGlassStyle.sheet(
+              t,
+              effectiveTier,
+              isDialog: isDialog,
+              tintColor: effectiveWebTint,
+              opticalStrength: opticalStrength,
+              reduceDispersion: reduceDispersion,
+            )
+          : GrassBagWebGlassStyle.chrome(
+              t,
+              effectiveTier,
+              elevated: elevated,
+              clear: clearGlass,
+              tintColor: effectiveWebTint,
+              opticalStrength: opticalStrength,
+              reduceDispersion: reduceDispersion,
+            );
+      if (androidForegroundLegibility &&
+          (webStyle.regularSamples > 0 || (useSheetSettings && !isDialog))) {
+        webStyle = webStyle.copyWith(
+          surfaceColor: webStyle.surfaceColor.withValues(alpha: 0.85),
+        );
+      }
+      if (height != null && height! <= 52.0 && webStyle.refractionHeight > height! * 0.42) {
+        webStyle = webStyle.copyWith(
+          refractionHeight: math.min(webStyle.refractionHeight, height! * 0.40),
+        );
+      }
+      final isCapsuleWeb = !isOval && borderRadius >= 900;
+      final reveal = materializeAnim != null && materialize!.fadeForeground;
+      final inkGate = androidInkRevealGate;
+      return GrassBagWebInteractiveGlassSurface(
+        style: webStyle,
+        borderRadius: BorderRadius.circular(borderRadius),
+        isCapsule: isCapsuleWeb,
+        isCircle: isOval,
+        interactiveGlow: interactiveGlow,
+        width: width,
+        height: height,
+        padding: padding,
+        alignment: alignment,
+        visibility: materializeAnim == null ? GrassBagMaterializeScope.progressOf(context) : 1.0,
+        materializeAnimation: materializeAnim,
+        foregroundBuilder: !reveal
+            ? null
+            : inkGate == null
+                ? _revealForeground
+                : (vis, child) => _revealForeground(
+                      inkGate.transform(vis),
+                      child,
+                    ),
+        clipBehavior: clipBehavior,
+        child: reveal ? GrassBagMaterializeScope(child: child) : child,
+      );
+    }
 
     // Android Kyant0 Liquid Glass pipeline: crystal-clear curved SDF lens refraction,
     // Rec.709 vibrancy, 45° opposite-corner specular rim, and touch-following InteractiveHighlight!
@@ -2838,6 +2949,46 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         platformViewBackdrop || tintColor != null || (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
 
+    // Web & Non-Impeller 1:1 Android-parity circle droplet button:
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      var btnStyle = GrassBagWebGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: tintColor,
+        regular: !clearGlass,
+        clear: clearGlass,
+        opticalStrength: opticalStrength,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(btnStyle.refractionHeight, size * 0.38);
+      if (btnStyle.refractionHeight > maxRefractionH) {
+        btnStyle = btnStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      final webBtn = Semantics(
+        button: true,
+        label: tooltip,
+        child: GrassBagWebInteractiveGlassButton(
+          style: btnStyle,
+          isCircle: true,
+          isCapsule: false,
+          width: size,
+          height: size,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          child: iconWidget,
+        ),
+      );
+      return tooltip != null
+          ? Tooltip(message: tooltip!, excludeFromSemantics: true, child: webBtn)
+          : webBtn;
+    }
+
     // Android Kyant0 `LiquidButton` circle droplet: single-pass curved crystal lens,
     // magnetic tanh stretch, and touch-point radial spotlight!
     if (GrassBagGlassConfig.useKyantLiquidEngine &&
@@ -3119,6 +3270,45 @@ class GrassBagGlassPillButton extends StatelessWidget {
         tintColor != null ||
         (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+
+    // Web & Non-Impeller 1:1 Android-parity stadium pill button:
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      var pillStyle = GrassBagWebGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: prominent ? (tintColor ?? t.primary) : tintColor,
+        elevated: prominent,
+        regular: !clearGlass,
+        clear: clearGlass,
+        opticalStrength: opticalStrength,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(pillStyle.refractionHeight, height * 0.40);
+      if (pillStyle.refractionHeight > maxRefractionH) {
+        pillStyle = pillStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      final isCapsuleWeb = borderRadius >= 900;
+      return Semantics(
+        button: true,
+        child: GrassBagWebInteractiveGlassButton(
+          style: pillStyle,
+          isCapsule: isCapsuleWeb,
+          isCircle: false,
+          borderRadius: BorderRadius.circular(borderRadius),
+          height: height,
+          padding: padding,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          child: child,
+        ),
+      );
+    }
 
     // Android Kyant0 `LiquidButton` stadium pill: single-pass curved SDF lens, BlendMode.hue
     // prominent tinting, opposite-corner 45° specular rim, and touch spotlight!
@@ -3600,6 +3790,18 @@ class GrassBagGlassSwitch extends StatelessWidget {
       );
     }
 
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      return GrassBagWebLiquidSwitch(
+        value: value,
+        onChanged: onChanged,
+        activeColor: resolvedActive,
+        inactiveColor: resolvedInactive,
+        opticalStrength: resolveAmbientGlassOpticalStrength(context),
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+    }
+
     if (GrassBagGlassConfig.useKyantLiquidEngine &&
         effectiveTier == GrassBagGlassTier.liquid) {
       return KyantLiquidSwitch(
@@ -4063,6 +4265,37 @@ class GrassBagSegmentedControl extends StatelessWidget {
         onSelected: handleSelect,
         tier: effectiveTier,
         height: height,
+      );
+    }
+
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      if (labels.length >= 6) {
+        return _GrassBagScrollableSolidSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: handleSelect,
+          height: height,
+          bgColor: bg,
+          indicatorColor: indicator,
+          selectedStyle: selectedStyle,
+          unselectedStyle: unselectedStyle,
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: GrassBagWebLiquidSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: handleSelect,
+          selectedStyle: selectedStyle,
+          unselectedStyle: unselectedStyle,
+          bgColor: bg,
+          indicatorColor: t.isDark ? indicator : Colors.white,
+          height: height,
+          opticalStrength: resolveAmbientGlassOpticalStrength(context),
+          reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+        ),
       );
     }
 
@@ -4880,6 +5113,22 @@ class GrassBagGlassSlider extends StatelessWidget {
         divisions: divisions,
         activeColor: resolvedActive,
         tier: resolvedTier,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+      );
+    }
+
+    if (GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        resolvedTier == GrassBagGlassTier.liquid) {
+      return GrassBagWebLiquidSlider(
+        value: clampedVal,
+        min: min,
+        max: safeMax,
+        divisions: divisions,
+        activeColor: resolvedActive,
+        inactiveColor: resolvedInactive,
+        opticalStrength: resolveAmbientGlassOpticalStrength(context),
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
         onChanged: onChanged,
         onChangeEnd: onChangeEnd,
       );
@@ -6513,6 +6762,60 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
     final s = resolveAmbientGlassOpticalStrength(context);
 
     if (!renderAsSolidCapsule &&
+        GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        (effectiveTier == GrassBagGlassTier.liquid ||
+            effectiveTier == GrassBagGlassTier.frosted)) {
+      var primaryStyle = GrassBagWebGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: bg,
+        elevated: true,
+        opticalStrength: s,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      ).copyWith(
+        tintColor: bg.withValues(alpha: t.isDark ? 0.90 : 0.94),
+        highlightAlpha: t.isDark ? 0.68 : 0.84,
+        shadows: [
+          BoxShadow(
+            color: bg.withValues(alpha: t.isDark ? 0.34 : 0.28),
+            blurRadius: hero ? 18.0 : 14.0,
+            offset: Offset(0, hero ? 6.0 : 4.0),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: t.isDark ? 0.24 : 0.08),
+            blurRadius: 8.0,
+            offset: const Offset(0, 2.0),
+          ),
+        ],
+      );
+      final maxRefractionH = math.min(primaryStyle.refractionHeight, height * 0.40);
+      if (primaryStyle.refractionHeight > maxRefractionH) {
+        primaryStyle = primaryStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      return Semantics(
+        button: true,
+        enabled: active,
+        label: label,
+        child: GrassBagWebInteractiveGlassButton(
+          style: primaryStyle,
+          isCapsule: true,
+          isCircle: false,
+          height: height,
+          enabled: active,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: active
+              ? () {
+                  GrassBagHaptics.confirm();
+                  onTap!();
+                }
+              : null,
+          child: labelRow,
+        ),
+      );
+    }
+
+    if (!renderAsSolidCapsule &&
         GrassBagGlassConfig.useKyantLiquidEngine &&
         (effectiveTier == GrassBagGlassTier.liquid ||
             effectiveTier == GrassBagGlassTier.frosted)) {
@@ -6750,6 +7053,51 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
 
     final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
     final s = resolveAmbientGlassOpticalStrength(context);
+
+    if (!renderAsSolidCapsule &&
+        GrassBagGlassConfig.useWebOpticalLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      var secondaryStyle = GrassBagWebGlassStyle.button(
+        t,
+        effectiveTier,
+        surfaceColor: destructive
+            ? t.err.withValues(alpha: t.isDark ? 0.24 : 0.14)
+            : (accentForeground
+                ? t.primary.withValues(alpha: t.isDark ? 0.20 : 0.12)
+                : null),
+        opticalStrength: s,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(secondaryStyle.refractionHeight, height * 0.40);
+      if (secondaryStyle.refractionHeight > maxRefractionH) {
+        secondaryStyle = secondaryStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      return Semantics(
+        button: true,
+        enabled: active,
+        label: label,
+        child: GrassBagWebInteractiveGlassButton(
+          style: secondaryStyle,
+          isCapsule: true,
+          isCircle: false,
+          height: height,
+          enabled: active,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: active
+              ? () {
+                  if (destructive) {
+                    GrassBagHaptics.destructive();
+                  } else {
+                    GrassBagHaptics.selection();
+                  }
+                  onTap?.call();
+                }
+              : null,
+          child: labelRow,
+        ),
+      );
+    }
 
     if (!renderAsSolidCapsule &&
         GrassBagGlassConfig.useKyantLiquidEngine &&

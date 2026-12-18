@@ -233,8 +233,12 @@ class _GrassBagKineticLogoPainter extends CustomPainter {
   static Path _buildFullAssembledSilhouette() {
     final ears = Path.combine(PathOperation.union, _leftLeafPath, _rightLeafPath);
     final full = Path.combine(PathOperation.union, _bodyPath, ears);
-    final cutouts = Path()
-      ..addPath(_collarPath, Offset.zero)
+    final bodyWithCollar = Path.combine(PathOperation.difference, full, _collarPath);
+    // Punch both strictly-interior pill eyes with evenOdd fill rule so SkWasm,
+    // CanvasKit WebGL2, Skia VM tests, and Impeller render identical crisp eyes.
+    return Path()
+      ..fillType = PathFillType.evenOdd
+      ..addPath(bodyWithCollar, Offset.zero)
       ..addRRect(
         RRect.fromRectAndRadius(
           const Rect.fromLTWH(25.6, 34.2, 4.4, 7.4),
@@ -247,7 +251,6 @@ class _GrassBagKineticLogoPainter extends CustomPainter {
           const Radius.circular(2.2),
         ),
       );
-    return Path.combine(PathOperation.difference, full, cutouts);
   }
 
   static double _seg(double t, double a, double b, [Curve curve = Curves.easeOutCubic]) {

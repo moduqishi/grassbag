@@ -11,6 +11,7 @@ import 'mini_app_permissions.dart';
 import 'mini_app_registry.dart';
 import 'mini_app_edit_scope.dart';
 import 'mini_app_skill_registry.dart';
+import 'mini_app_theme.dart';
 import 'scripting_package_importer.dart';
 import 'scripting_modules.dart';
 import 'scripting_parser.dart';
@@ -291,11 +292,46 @@ class GbMiniAppTestRunner {
   /// Maximum console log entries returned per transient preview push.
   static const int maxTransientConsoleLogs = 30;
 
+  /// Maximum total serialized UTF-8 byte budget per transient preview session (512 KiB).
+  static const int maxTransientStorageBytes = 512 * 1024;
+
+  /// Idle TTL after which transient preview sessions are lazily evicted.
+  static const Duration transientPreviewSessionTtl = Duration(minutes: 15);
+
   static const int _maxTransientStorageKeys = 256;
   static const int _maxLayoutWarnings = 16;
 
-  static final LinkedHashMap<String, Map<String, Object?>> _transientPreviewStorage =
-      LinkedHashMap<String, Map<String, Object?>>();
+  static DateTime Function() _transientClock = DateTime.now;
+
+  static final LinkedHashMap<String, _TransientPreviewSessionEntry>
+      _transientPreviewStorage =
+      LinkedHashMap<String, _TransientPreviewSessionEntry>();
+
+  /// Last transient preview package constructed by [runTransientPreviewPush],
+  /// exposed for deterministic verification of merged metadata & theme.
+  @visibleForTesting
+  static GbMiniAppPackage? debugLastTransientPreviewPackage;
+
+  /// Overrides the clock used for transient preview TTL eviction in unit tests.
+  @visibleForTesting
+  static void setTransientPreviewClockForTest(DateTime Function()? clock) {
+    _transientClock = clock ?? DateTime.now;
+  }
+
+  static void _evictExpiredTransientSessions([DateTime? now]) {
+    if (_transientPreviewStorage.isEmpty) return;
+    final current = now ?? _transientClock();
+    final expired = <String>[];
+    for (final entry in _transientPreviewStorage.entries) {
+      if (current.difference(entry.value.lastAccessedAt) >=
+          transientPreviewSessionTtl) {
+        expired.add(entry.key);
+      }
+    }
+    for (final key in expired) {
+      _transientPreviewStorage.remove(key);
+    }
+  }
 
   /// Clears isolated ephemeral memory storage for a single transient preview session.
   static void clearTransientPreviewSession(String previewSessionId) {
@@ -305,34 +341,123 @@ class GbMiniAppTestRunner {
   /// Clears all isolated ephemeral memory storage for transient preview sessions.
   static void clearAllTransientPreviewSessions() {
     _transientPreviewStorage.clear();
+    debugLastTransientPreviewPackage = null;
   }
 
   /// Exposes active transient preview session count for unit testing & diagnostics.
   @visibleForTesting
-  static int get transientPreviewSessionCount => _transientPreviewStorage.length;
+  static int get transientPreviewSessionCount {
+    _evictExpiredTransientSessions();
+    return _transientPreviewStorage.length;
+  }
 
   /// Returns an isolated snapshot of a transient preview session's memory storage.
   @visibleForTesting
   static Map<String, Object?>? debugTransientPreviewStorage(String previewSessionId) {
-    final store = _transientPreviewStorage[previewSessionId];
-    if (store == null) return null;
-    return Map<String, Object?>.unmodifiable(_cloneTransientValue(store) as Map<String, Object?>);
+    _evictExpiredTransientSessions();
+    final entry = _transientPreviewStorage[previewSessionId];
+    if (entry == null) return null;
+    return Map<String, Object?>.unmodifiable(
+      _cloneTransientValue(entry.store) as Map<String, Object?>,
+    );
   }
 
-  static Map<String, Object?> _acquireTransientStorage(
+  /// Returns tracked byte usage of a transient preview session's memory storage.
+  @visibleForTesting
+  static int? debugTransientPreviewStorageBytes(String previewSessionId) {
+    _evictExpiredTransientSessions();
+    return _transientPreviewStorage[previewSessionId]?.totalBytes;
+  }
+
+  static _TransientPreviewSessionEntry _acquireTransientStorage(
     String sessionId, {
     required bool resetStorage,
   }) {
+    final now = _transientClock();
+    _evictExpiredTransientSessions(now);
     if (resetStorage) {
       _transientPreviewStorage.remove(sessionId);
     }
     final existing = _transientPreviewStorage.remove(sessionId);
-    final store = existing ?? <String, Object?>{};
-    _transientPreviewStorage[sessionId] = store;
+    final entry = existing ??
+        _TransientPreviewSessionEntry(
+          store: <String, Object?>{},
+          lastAccessedAt: now,
+        );
+    entry.lastAccessedAt = now;
+    _transientPreviewStorage[sessionId] = entry;
     while (_transientPreviewStorage.length > maxTransientPreviewSessions) {
       _transientPreviewStorage.remove(_transientPreviewStorage.keys.first);
     }
-    return store;
+    return entry;
+  }
+
+  static int _estimateTransientEntryBytes(String key, Object? value) {
+    final keyBytes = utf8.encode(key).length;
+    try {
+      return keyBytes + utf8.encode(jsonEncode(value)).length;
+    } catch (_) {
+      return keyBytes + utf8.encode(value.toString()).length;
+    }
+  }
+
+  static Map<String, dynamic> _cloneThemeMap(
+    Map<Object?, Object?> raw, {
+    int depth = 0,
+  }) {
+    if (depth > 16) return <String, dynamic>{};
+    final out = <String, dynamic>{};
+    var count = 0;
+    for (final entry in raw.entries) {
+      if (++count > 256) break;
+      final key = entry.key?.toString();
+      if (key == null || key.isEmpty) continue;
+      out[key] = _cloneThemeValue(entry.value, depth: depth + 1);
+    }
+    return out;
+  }
+
+  static dynamic _cloneThemeValue(Object? value, {int depth = 0}) {
+    if (depth > 16 ||
+        value == null ||
+        value is bool ||
+        value is num ||
+        value is String) {
+      return value;
+    }
+    if (value is Map) {
+      return _cloneThemeMap(value, depth: depth + 1);
+    }
+    if (value is List) {
+      return <dynamic>[
+        for (final item in value.take(256))
+          _cloneThemeValue(item, depth: depth + 1),
+      ];
+    }
+    return value.toString();
+  }
+
+  static Map<String, dynamic> _mergeThemeMaps(
+    Map<String, dynamic> base,
+    Map<String, dynamic> override, {
+    int depth = 0,
+  }) {
+    final merged = _cloneThemeMap(base, depth: depth);
+    if (depth > 16) return merged;
+    for (final entry in override.entries) {
+      final existing = merged[entry.key];
+      final incoming = entry.value;
+      if (existing is Map && incoming is Map) {
+        merged[entry.key] = _mergeThemeMaps(
+          _cloneThemeMap(existing, depth: depth + 1),
+          _cloneThemeMap(incoming, depth: depth + 1),
+          depth: depth + 1,
+        );
+      } else {
+        merged[entry.key] = _cloneThemeValue(incoming, depth: depth + 1);
+      }
+    }
+    return merged;
   }
 
   static Object? _cloneTransientValue(Object? value, {int depth = 0}) {
@@ -356,7 +481,12 @@ class GbMiniAppTestRunner {
     return value.toString();
   }
 
-  static Map<String, Object?> _buildTransientStorageApi(Map<String, Object?> store) {
+  static Map<String, Object?> _buildTransientStorageApi(
+    _TransientPreviewSessionEntry entry, {
+    void Function(String message)? onDiagnosticError,
+  }) {
+    final store = entry.store;
+
     Object? getFn(List<Object?> args) {
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       if (key.isEmpty) return null;
@@ -368,20 +498,41 @@ class GbMiniAppTestRunner {
       if (key.isEmpty) return false;
       final val = args.length > 1 ? _cloneTransientValue(args[1]) : null;
       if (val == null) {
-        store.remove(key);
+        if (store.containsKey(key)) {
+          final oldBytes = _estimateTransientEntryBytes(key, store.remove(key));
+          entry.totalBytes = math.max(0, entry.totalBytes - oldBytes);
+        }
         return true;
       }
-      if (!store.containsKey(key) && store.length >= _maxTransientStorageKeys) {
+      final hadKey = store.containsKey(key);
+      if (!hadKey && store.length >= _maxTransientStorageKeys) {
+        onDiagnosticError?.call(
+          '瞬态预览 Storage 超出单会话 $_maxTransientStorageKeys 键上限，已拒绝写入键 "$key"',
+        );
+        return false;
+      }
+      final oldBytes = hadKey ? _estimateTransientEntryBytes(key, store[key]) : 0;
+      final newBytes = _estimateTransientEntryBytes(key, val);
+      final nextTotalBytes = math.max(0, entry.totalBytes - oldBytes) + newBytes;
+      if (nextTotalBytes > maxTransientStorageBytes) {
+        onDiagnosticError?.call(
+          '瞬态预览 Storage 超出单会话 ${maxTransientStorageBytes ~/ 1024} KiB 字节上限，'
+          '已拒绝写入键 "$key"（预计 $nextTotalBytes B > $maxTransientStorageBytes B）',
+        );
         return false;
       }
       store[key] = val;
+      entry.totalBytes = nextTotalBytes;
       return true;
     }
 
     Object? removeFn(List<Object?> args) {
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       if (key.isEmpty) return false;
-      return store.remove(key) != null;
+      if (!store.containsKey(key)) return false;
+      final oldBytes = _estimateTransientEntryBytes(key, store.remove(key));
+      entry.totalBytes = math.max(0, entry.totalBytes - oldBytes);
+      return true;
     }
 
     return <String, Object?>{
@@ -398,6 +549,7 @@ class GbMiniAppTestRunner {
       'keys': ScriptingHostFunction.sync((_) => store.keys.toList()),
       'clear': ScriptingHostFunction.sync((_) {
         store.clear();
+        entry.totalBytes = 0;
         return true;
       }),
     };
@@ -610,6 +762,20 @@ class GbMiniAppTestRunner {
     final resetStorage = payload['resetStorage'] == true;
     final sessionStore = _acquireTransientStorage(sessionId, resetStorage: resetStorage);
 
+    final rawPayloadTheme = payload['theme'];
+    if (rawPayloadTheme is Map) {
+      final overrideTheme = _cloneThemeMap(rawPayloadTheme);
+      final existingTheme = meta['theme'];
+      if (existingTheme is Map) {
+        meta['theme'] = _mergeThemeMaps(
+          _cloneThemeMap(existingTheme),
+          overrideTheme,
+        );
+      } else {
+        meta['theme'] = overrideTheme;
+      }
+    }
+
     final previewName = (payload['name']?.toString().trim().isNotEmpty == true
             ? payload['name'].toString().trim()
             : (meta['name']?.toString().trim().isNotEmpty == true
@@ -623,6 +789,7 @@ class GbMiniAppTestRunner {
       subtitle: meta['description']?.toString() ?? '',
       icon: meta['icon']?.toString() ?? 'sparkles',
       accent: meta['color']?.toString() ?? 'teal',
+      theme: MiniAppThemeConfig.tryParse(meta['theme']),
       version: '0.0.0-preview',
       author: 'Transient Preview',
       builtIn: false,
@@ -633,21 +800,43 @@ class GbMiniAppTestRunner {
       files: files,
       permissions: const <String>[],
       scriptingMeta: meta,
-      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      updatedAtMs: _transientClock().millisecondsSinceEpoch,
     );
+    debugLastTransientPreviewPackage = transientPkg;
 
     final bridge = MiniAppHostBridge(
       package: transientPkg,
       validationOnly: true,
       persistKv: false,
     );
-    final transientStorageApi = _buildTransientStorageApi(sessionStore);
+    final transientStorageApi = _buildTransientStorageApi(
+      sessionStore,
+      onDiagnosticError: (message) {
+        if (!errors.contains(message)) errors.add(message);
+      },
+    );
     final engine = ScriptingEngine(
       files: files,
       entryFile: resolvedEntry,
       restrictedPreview: true,
       hostBindingsBuilder: (eng) {
         final bindings = Map<String, Object?>.of(bridge.buildBindings(eng));
+        final scriptBinding = bindings['Script'];
+        if (scriptBinding is Map<String, Object?>) {
+          bindings['Script'] = <String, Object?>{
+            ...scriptBinding,
+            'metadata': <String, Object?>{
+              'id': transientPkg.id,
+              'name': transientPkg.name,
+              'description': transientPkg.subtitle,
+              'version': transientPkg.version,
+              'author': transientPkg.author,
+              'icon': transientPkg.icon,
+              'color': transientPkg.accent,
+              ..._cloneThemeMap(transientPkg.scriptingMeta),
+            },
+          };
+        }
         bindings['Storage'] = transientStorageApi;
         bindings['localStorage'] = transientStorageApi;
         return bindings;
@@ -1961,4 +2150,15 @@ class GbMiniAppTestRunner {
       if (opened) 'openedStudio': true,
     };
   }
+}
+
+class _TransientPreviewSessionEntry {
+  _TransientPreviewSessionEntry({
+    required this.store,
+    required this.lastAccessedAt,
+  });
+
+  final Map<String, Object?> store;
+  DateTime lastAccessedAt;
+  int totalBytes = 0;
 }

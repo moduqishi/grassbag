@@ -1979,6 +1979,9 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
       _activeDetent = _resolveInitialDetent();
       _dragDeltaY = 0.0;
       _isDragging = false;
+    } else if (oldWidget.isPresented && !widget.isPresented) {
+      _dragDeltaY = 0.0;
+      _isDragging = false;
     } else if (!_orderedDetents.contains(_activeDetent)) {
       _activeDetent = _resolveInitialDetent();
     }
@@ -2082,8 +2085,6 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.isPresented) return widget.backgroundChild;
-
     final theme = resolveMiniAppShellTheme(context, tier: widget.tier);
     final animDuration = theme.reduceMotion
         ? Duration.zero
@@ -2095,13 +2096,15 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
         mainAxisSize: MainAxisSize.min,
         children: [
           widget.backgroundChild,
-          const SizedBox(height: 12),
-          _buildSheetSurface(
-            context: context,
-            theme: theme,
-            bounded: false,
-            viewportHeight: 420.0,
-          ),
+          if (widget.isPresented) ...[
+            const SizedBox(height: 12),
+            _buildSheetSurface(
+              context: context,
+              theme: theme,
+              bounded: false,
+              viewportHeight: 420.0,
+            ),
+          ],
         ],
       );
     }
@@ -2128,28 +2131,35 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
 
         final dismissProgress =
             (translateDown / math.max(120.0, baseSheetH * 0.7)).clamp(0.0, 1.0);
-        final depthProgress =
-            widget.fullScreenCover ? 0.0 : (1.0 - dismissProgress);
-        final double stageScale = (theme.reduceMotion || widget.fullScreenCover)
+        final bool applyDepthRecession =
+            widget.isPresented && !widget.fullScreenCover;
+        final double depthProgress =
+            applyDepthRecession ? (1.0 - dismissProgress) : 0.0;
+        final double stageScale = (theme.reduceMotion || !applyDepthRecession)
             ? 1.0
             : ui.lerpDouble(1.0, 0.95, depthProgress)!;
-        final double stageRadius = (theme.reduceMotion || widget.fullScreenCover)
+        final double stageRadius = (theme.reduceMotion || !applyDepthRecession)
             ? 0.0
             : ui.lerpDouble(0.0, 18.0, depthProgress)!;
-        final double scrimAlpha = widget.fullScreenCover
-            ? 0.0
-            : (theme.isDark ? 0.40 : 0.22) * depthProgress;
+        final double scrimAlpha = applyDepthRecession
+            ? (theme.isDark ? 0.40 : 0.22) * depthProgress
+            : 0.0;
 
-        final Widget stagedBackground = (theme.reduceMotion || widget.fullScreenCover)
+        // Keep `widget.backgroundChild` mounted at a stable ancestor slot across
+        // `isPresented` transitions so its State, input controllers, and scroll
+        // offsets are never disposed/recreated when opening or dismissing the sheet.
+        final Widget stagedBackground = theme.reduceMotion
             ? KeyedSubtree(
                 key: const ValueKey('scripting-interactive-sheet-depth-stage'),
                 child: widget.backgroundChild,
               )
             : DecoratedBox(
                 decoration: BoxDecoration(
-                  color: theme.isDark
-                      ? Colors.black
-                      : Colors.black.withValues(alpha: 0.90),
+                  color: applyDepthRecession
+                      ? (theme.isDark
+                          ? Colors.black
+                          : Colors.black.withValues(alpha: 0.90))
+                      : Colors.transparent,
                 ),
                 child: AnimatedScale(
                   key: const ValueKey('scripting-interactive-sheet-depth-stage'),
@@ -2158,6 +2168,8 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
                   curve: Curves.easeOutCubic,
                   child: ClipRSuperellipse(
                     borderRadius: BorderRadius.circular(stageRadius),
+                    clipBehavior:
+                        stageRadius > 0.0 ? Clip.antiAlias : Clip.none,
                     child: widget.backgroundChild,
                   ),
                 ),
@@ -2167,7 +2179,7 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
           fit: StackFit.expand,
           children: [
             Positioned.fill(child: stagedBackground),
-            if (!widget.fullScreenCover)
+            if (widget.isPresented && !widget.fullScreenCover)
               Positioned.fill(
                 child: GestureDetector(
                   key: const ValueKey('scripting-interactive-sheet-backdrop'),
@@ -2182,25 +2194,26 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
                   ),
                 ),
               ),
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: Transform.translate(
-                offset: Offset(0, translateDown),
-                child: AnimatedContainer(
-                  key: const ValueKey('scripting-interactive-sheet-surface'),
-                  duration: _isDragging ? Duration.zero : animDuration,
-                  curve: Curves.easeOutCubic,
-                  width: double.infinity,
-                  height: liveSheetH,
-                  child: _buildSheetSurface(
-                    context: ctx,
-                    theme: theme,
-                    bounded: true,
-                    viewportHeight: viewportH,
+            if (widget.isPresented)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Transform.translate(
+                  offset: Offset(0, translateDown),
+                  child: AnimatedContainer(
+                    key: const ValueKey('scripting-interactive-sheet-surface'),
+                    duration: _isDragging ? Duration.zero : animDuration,
+                    curve: Curves.easeOutCubic,
+                    width: double.infinity,
+                    height: liveSheetH,
+                    child: _buildSheetSurface(
+                      context: ctx,
+                      theme: theme,
+                      bounded: true,
+                      viewportHeight: viewportH,
+                    ),
                   ),
                 ),
               ),
-            ),
           ],
         );
       },

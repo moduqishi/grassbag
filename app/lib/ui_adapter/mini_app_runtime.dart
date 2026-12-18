@@ -550,17 +550,27 @@ class LayoutOverflowRecord {
 /// Lightweight, bounded layout overflow telemetry helper for Mini-App runtime and
 /// hot-preview diagnostics.
 ///
-/// Chains cleanly onto the previous [FlutterError.onError] handler without swallowing
-/// uncaught exceptions, and caps retained records to [maxEntries] (default 20) to
-/// guarantee zero unbounded memory growth.
+/// Registers active instances into a single static root dispatcher on
+/// [FlutterError.onError] so out-of-order `attach`/`detach` never corrupts the
+/// global error handler chain or leaks detached instances, and caps retained
+/// records to [maxEntries] (default 20) to guarantee zero unbounded memory growth.
 class LayoutOverflowCapture {
   LayoutOverflowCapture({this.maxEntries = 20})
       : assert(maxEntries > 0, 'maxEntries must be positive');
 
   final int maxEntries;
   final List<LayoutOverflowRecord> _entries = <LayoutOverflowRecord>[];
-  FlutterExceptionHandler? _previousHandler;
   bool _attached = false;
+
+  static final List<LayoutOverflowCapture> _activeCaptures =
+      <LayoutOverflowCapture>[];
+  static FlutterExceptionHandler? _rootPreviousHandler;
+  static FlutterExceptionHandler? _reentrantPreviousHandler;
+  static bool _isDispatching = false;
+  static bool _isDispatchingReentrant = false;
+
+  @visibleForTesting
+  static int get activeCaptureCount => _activeCaptures.length;
 
   List<LayoutOverflowRecord> get entries =>
       List<LayoutOverflowRecord>.unmodifiable(_entries);
@@ -588,27 +598,79 @@ class LayoutOverflowCapture {
     return true;
   }
 
-  void _handleFlutterError(FlutterErrorDetails details) {
-    captureDetails(details);
-    _previousHandler?.call(details);
+  static void _dispatchFlutterError(FlutterErrorDetails details) {
+    if (_isDispatching) {
+      // A third-party handler wrapped `_dispatchFlutterError` and re-entered it
+      // while we are already dispatching. Break the recursion and forward at
+      // most once to the stashed underlying root handler if present.
+      if (_isDispatchingReentrant) return;
+      final fallback = _reentrantPreviousHandler;
+      if (fallback != null && !identical(fallback, _dispatchFlutterError)) {
+        _isDispatchingReentrant = true;
+        try {
+          fallback(details);
+        } finally {
+          _isDispatchingReentrant = false;
+        }
+      }
+      return;
+    }
+
+    _isDispatching = true;
+    try {
+      if (_activeCaptures.isNotEmpty) {
+        final snapshot = List<LayoutOverflowCapture>.of(_activeCaptures);
+        for (final capture in snapshot) {
+          capture.captureDetails(details);
+        }
+      }
+      final previous = _rootPreviousHandler;
+      if (_activeCaptures.isEmpty &&
+          identical(FlutterError.onError, _dispatchFlutterError)) {
+        FlutterError.onError = previous;
+        _rootPreviousHandler = _reentrantPreviousHandler;
+        _reentrantPreviousHandler = null;
+      }
+      if (previous != null && !identical(previous, _dispatchFlutterError)) {
+        previous(details);
+      }
+    } finally {
+      _isDispatching = false;
+    }
   }
 
   /// Attaches a non-destructive observer to [FlutterError.onError].
   void attach() {
     if (_attached) return;
-    _previousHandler = FlutterError.onError;
-    FlutterError.onError = _handleFlutterError;
+    if (_activeCaptures.isEmpty) {
+      final current = FlutterError.onError;
+      if (!identical(current, _dispatchFlutterError)) {
+        if (_rootPreviousHandler != null &&
+            !identical(_rootPreviousHandler, current) &&
+            !identical(_rootPreviousHandler, _dispatchFlutterError)) {
+          _reentrantPreviousHandler ??= _rootPreviousHandler;
+        }
+        _rootPreviousHandler = current;
+        FlutterError.onError = _dispatchFlutterError;
+      }
+    }
+    _activeCaptures.add(this);
     _attached = true;
   }
 
-  /// Detaches the observer and restores the previous [FlutterError.onError] handler.
+  /// Detaches the observer and restores the root [FlutterError.onError] handler
+  /// once no active captures remain.
   void detach() {
     if (!_attached) return;
-    if (identical(FlutterError.onError, _handleFlutterError)) {
-      FlutterError.onError = _previousHandler;
-    }
-    _previousHandler = null;
     _attached = false;
+    _activeCaptures.remove(this);
+    if (_activeCaptures.isEmpty) {
+      if (identical(FlutterError.onError, _dispatchFlutterError)) {
+        FlutterError.onError = _rootPreviousHandler;
+        _rootPreviousHandler = _reentrantPreviousHandler;
+        _reentrantPreviousHandler = null;
+      }
+    }
   }
 
   void clear() {

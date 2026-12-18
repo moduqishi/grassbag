@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/grassbag_glass.dart';
+import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/preview_webview_pane.dart';
 import 'gb_rich_components.dart';
+import 'mini_app_theme.dart';
 import 'ui_backend.dart';
 
 /// Resolves the active [GbUiRenderBackend] for any widget or Mini-App subtree.
@@ -382,6 +384,29 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
         GbSemanticTone.neutral => t.text,
       };
 
+  static Color _styleToneColor(GrassBagIos27Style style, GbSemanticTone tone) =>
+      switch (tone) {
+        GbSemanticTone.accent => style.primary,
+        GbSemanticTone.ok => style.ok,
+        GbSemanticTone.warn => style.warn,
+        GbSemanticTone.error => style.error,
+        GbSemanticTone.muted => style.textMuted,
+        GbSemanticTone.neutral => style.text,
+      };
+
+  static Color _styleToneSoftColor(
+    GrassBagIos27Style style,
+    GbSemanticTone tone,
+  ) =>
+      switch (tone) {
+        GbSemanticTone.accent => style.primarySoft,
+        GbSemanticTone.ok => style.okSoft,
+        GbSemanticTone.warn => style.warnSoft,
+        GbSemanticTone.error => style.errorSoft,
+        GbSemanticTone.muted || GbSemanticTone.neutral =>
+          style.surfaceSecondary,
+      };
+
   @override
   Widget buildSwitch(
     BuildContext context, {
@@ -390,11 +415,15 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required GrassBagGlassTier tier,
     Color? activeColor,
   }) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final resolvedActive = activeColor ??
-        (t.isDark ? const Color(0xFF30D158) : const Color(0xFF34C759));
+        (style.miniTheme != null
+            ? style.primary
+            : (style.isDark
+                ? const Color(0xFF30D158)
+                : const Color(0xFF34C759)));
     final resolvedInactive =
-        t.isDark ? const Color(0x4DEBEBF5) : const Color(0x363C3C43);
+        style.isDark ? const Color(0x4DEBEBF5) : const Color(0x363C3C43);
     return GbAppleHigSwitch(
       value: value,
       onChanged: onChanged,
@@ -416,13 +445,14 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     Color? activeColor,
     required GrassBagGlassTier tier,
   }) {
-    final t = GrassBagTokens.of(context);
-    final rawActive = activeColor ?? t.primary;
-    final resolvedActive = (t.isDark && rawActive.computeLuminance() > 0.65)
-        ? Color.lerp(rawActive, t.cardSolid, 0.30)!
+    final style = GrassBagIos27Style.of(context);
+    final rawActive = activeColor ?? style.primary;
+    final resolvedActive = (style.isDark && rawActive.computeLuminance() > 0.65)
+        ? Color.lerp(rawActive, style.surfaceSolid, 0.30)!
         : rawActive;
-    final resolvedInactive =
-        t.isDark ? const Color(0x38FFFFFF) : const Color(0x200F172A);
+    final resolvedInactive = style.miniTheme != null
+        ? style.surfaceSecondary
+        : (style.isDark ? const Color(0x38FFFFFF) : const Color(0x200F172A));
     return GbAppleHigSlider(
       value: value,
       min: min,
@@ -467,49 +497,22 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     bool expanded = false,
     bool insideGlass = true,
   }) {
-    final effectiveTap = loading ? null : onTap;
-    final Widget btn = switch (variant) {
-      GbButtonVariant.primary => GrassBagPrimaryGlassButton(
-          label: loading ? '$label…' : label,
-          icon: icon,
-          height: height,
-          tier: tier,
-          insideGlass: insideGlass,
-          enabled: effectiveTap != null,
-          onTap: effectiveTap,
-        ),
-      GbButtonVariant.danger => GrassBagSecondaryGlassButton(
-          label: loading ? '$label…' : label,
-          icon: icon,
-          height: height,
-          tier: tier,
-          insideGlass: insideGlass,
-          destructive: true,
-          enabled: effectiveTap != null,
-          onTap: effectiveTap,
-        ),
-      GbButtonVariant.ghost => GrassBagSecondaryGlassButton(
-          label: loading ? '$label…' : label,
-          icon: icon,
-          height: height,
-          tier: tier,
-          insideGlass: true,
-          accentForeground: true,
-          enabled: effectiveTap != null,
-          onTap: effectiveTap,
-        ),
-      GbButtonVariant.secondary => GrassBagSecondaryGlassButton(
-          label: loading ? '$label…' : label,
-          icon: icon,
-          height: height,
-          tier: tier,
-          insideGlass: insideGlass,
-          enabled: effectiveTap != null,
-          onTap: effectiveTap,
-        ),
+    final buttonVariant = switch (variant) {
+      GbButtonVariant.primary => GrassBagIos27ButtonStyle.primary,
+      GbButtonVariant.danger => GrassBagIos27ButtonStyle.destructive,
+      GbButtonVariant.ghost => GrassBagIos27ButtonStyle.ghost,
+      GbButtonVariant.secondary => GrassBagIos27ButtonStyle.secondary,
     };
-    if (!expanded) return btn;
-    return SizedBox(width: double.infinity, child: btn);
+    return GrassBagIos27ActionButton(
+      label: label,
+      icon: icon,
+      height: height,
+      variant: buttonVariant,
+      loading: loading,
+      expanded: expanded,
+      enabled: onTap != null,
+      onTap: loading ? null : onTap,
+    );
   }
 
   @override
@@ -523,7 +526,7 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     ValueChanged<String>? onChanged,
     ValueChanged<String>? onSubmitted,
   }) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final field = GrassBagTextField(
       controller: controller,
       placeholder: placeholder,
@@ -542,10 +545,10 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
           padding: const EdgeInsets.only(left: 2, bottom: 6),
           child: Text(
             label.trim(),
-            style: TextStyle(
+            style: style.textStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w600,
-              color: t.text2,
+              color: style.textSecondary,
             ),
           ),
         ),
@@ -561,16 +564,72 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required String selected,
     required ValueChanged<String> onSelected,
   }) {
+    final style = GrassBagIos27Style.of(context);
+    final radius = style.controlRadius();
+    final isCapsule = radius >= 900.0;
     return Wrap(
       spacing: 8,
       runSpacing: 8,
       children: [
         for (final opt in options)
-          GrassBagFilterChip(
-            label: opt,
-            selected: opt == selected,
-            onTap: () => onSelected(opt),
-          ),
+          () {
+            final isSel = opt == selected;
+            final bg = isSel
+                ? style.primary
+                : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
+                    ? style.surfaceSolid
+                    : (style.surfaceStyle == MiniAppSurfaceStyle.solid
+                        ? style.surfaceSecondary
+                        : (style.isDark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.white.withValues(alpha: 0.72))));
+            final fg = isSel ? style.onPrimary : style.textSecondary;
+            final side = isSel
+                ? BorderSide.none
+                : BorderSide(color: style.border, width: style.borderWidth);
+            final ShapeBorder shape = isCapsule
+                ? StadiumBorder(side: side)
+                : RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(radius),
+                    side: side,
+                  );
+            return Semantics(
+              button: true,
+              selected: isSel,
+              label: opt,
+              child: GrassBagSpringTap(
+                onTap: () {
+                  GrassBagHaptics.selection();
+                  onSelected(opt);
+                },
+                pressedScale: 0.97,
+                borderRadius: isCapsule ? 999.0 : radius,
+                child: AnimatedContainer(
+                  duration: GrassBagMotion.duration(
+                    context,
+                    const Duration(milliseconds: 160),
+                  ),
+                  curve: Curves.easeOutCubic,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6.5,
+                  ),
+                  decoration: ShapeDecoration(color: bg, shape: shape),
+                  child: Text(
+                    opt,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.textStyle(
+                      fontSize: 12.2,
+                      fontWeight: isSel ? FontWeight.w600 : FontWeight.w500,
+                      letterSpacing: -0.1,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }(),
       ],
     );
   }
@@ -583,10 +642,15 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     EdgeInsetsGeometry padding = const EdgeInsets.all(14),
     bool elevated = false,
   }) {
-    return GrassBagCard(
-      borderRadius: borderRadius,
-      padding: padding,
-      elevated: elevated,
+    final style = GrassBagIos27Style.of(context);
+    final resolvedPadding = (padding == const EdgeInsets.all(14) &&
+            style.miniTheme != null &&
+            style.miniTheme!.density != MiniAppDensity.regular)
+        ? EdgeInsets.all(style.miniTheme!.spacing.cardPadding)
+        : padding;
+    return GrassBagNeutralGlassCard(
+      borderRadius: style.scaleRadius(borderRadius),
+      padding: resolvedPadding,
       child: child,
     );
   }
@@ -597,20 +661,92 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required String label,
     GbSemanticTone tone = GbSemanticTone.neutral,
   }) {
-    final t = GrassBagTokens.of(context);
-    final color = toneColor(t, tone);
+    final style = GrassBagIos27Style.of(context);
+    final rawColor = _styleToneColor(style, tone);
+    final isNeutral =
+        tone == GbSemanticTone.neutral || tone == GbSemanticTone.muted;
+    final Color bg;
+    final Color borderCol;
+    if (style.surfaceStyle == MiniAppSurfaceStyle.outlined) {
+      bg = style.surfaceSolid;
+      borderCol = isNeutral
+          ? style.border
+          : rawColor.withValues(alpha: style.isDark ? 0.42 : 0.34);
+    } else if (style.surfaceStyle == MiniAppSurfaceStyle.solid) {
+      bg = isNeutral
+          ? style.surfaceSecondary
+          : Color.alphaBlend(
+              rawColor.withValues(alpha: style.isDark ? 0.20 : 0.12),
+              style.surfaceSolid,
+            );
+      borderCol = isNeutral
+          ? style.border
+          : rawColor.withValues(
+              alpha: style.highContrast ? 0.55 : (style.isDark ? 0.30 : 0.22),
+            );
+    } else {
+      bg = isNeutral
+          ? (style.isDark
+              ? Colors.white.withValues(alpha: 0.10)
+              : const Color(0x0E122436))
+          : rawColor.withValues(alpha: style.isDark ? 0.18 : 0.11);
+      borderCol = isNeutral
+          ? style.border
+          : rawColor.withValues(alpha: style.isDark ? 0.28 : 0.18);
+    }
+
+    final effectiveSurface = Color.alphaBlend(bg, style.surfaceSolid);
+    final fg = MiniAppThemeColorUtils.ensureContrast(
+      isNeutral
+          ? (tone == GbSemanticTone.muted ? style.textMuted : style.textSecondary)
+          : (style.isDark ? Color.lerp(rawColor, Colors.white, 0.20)! : rawColor),
+      effectiveSurface,
+      minRatio: style.highContrast
+          ? MiniAppThemeColorUtils.kWcagAaaContrast
+          : MiniAppThemeColorUtils.kWcagAaContrast,
+    );
+    final badgeRadius = style.preset == MiniAppThemePreset.minimalFlat
+        ? style.scaleRadius(8.0)
+        : 999.0;
+    final ShapeBorder shape = badgeRadius >= 900.0
+        ? StadiumBorder(
+            side: BorderSide(color: borderCol, width: style.borderWidth),
+          )
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(badgeRadius),
+            side: BorderSide(color: borderCol, width: style.borderWidth),
+          );
+
     return Align(
       alignment: Alignment.centerLeft,
-      child: GrassBagFresnelGlassSurface(
-        isPill: true,
-        innerWell: true,
-        tintColor: color.withValues(alpha: t.isDark ? 0.22 : 0.12),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 4),
+        decoration: ShapeDecoration(color: bg, shape: shape),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!isNeutral) ...[
+              Container(
+                width: 5.5,
+                height: 5.5,
+                decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 5.5),
+            ],
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style.textStyle(
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.05,
+                  color: fg,
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -623,9 +759,11 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     String? label,
     GbSemanticTone tone = GbSemanticTone.accent,
   }) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final clamped = ratio.isFinite ? ratio.clamp(0.0, 1.0).toDouble() : 0.0;
-    final barColor = tone == GbSemanticTone.neutral ? t.primary : toneColor(t, tone);
+    final barColor = tone == GbSemanticTone.neutral
+        ? style.primary
+        : _styleToneColor(style, tone);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -638,14 +776,17 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12.5, color: t.text2),
+                  style: style.textStyle(
+                    fontSize: 12.5,
+                    color: style.textSecondary,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
               Text(
                 '${(clamped * 100).round()}%',
-                style: TextStyle(
-                  fontSize: 12,
+                style: style.textStyle(
+                  fontSize: 12.0,
                   fontWeight: FontWeight.w600,
                   fontFeatures: const [FontFeature.tabularFigures()],
                   color: barColor,
@@ -658,7 +799,7 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
         GrassBagProgressBar(
           value: clamped,
           height: 6.5,
-          trackColor: t.fill1,
+          trackColor: style.surfaceSecondary,
           color: barColor,
         ),
       ],
@@ -672,27 +813,104 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required String message,
     GbSemanticTone tone = GbSemanticTone.warn,
   }) {
-    final bannerTone = switch (tone) {
-      GbSemanticTone.ok => GrassBagBannerTone.ok,
-      GbSemanticTone.error => GrassBagBannerTone.error,
-      GbSemanticTone.accent || GbSemanticTone.neutral || GbSemanticTone.muted =>
-        GrassBagBannerTone.info,
-      GbSemanticTone.warn => GrassBagBannerTone.warn,
+    final style = GrassBagIos27Style.of(context);
+    final accent = switch (tone) {
+      GbSemanticTone.ok => style.ok,
+      GbSemanticTone.error => style.error,
+      GbSemanticTone.warn => style.warn,
+      GbSemanticTone.accent ||
+      GbSemanticTone.neutral ||
+      GbSemanticTone.muted =>
+        style.primary,
+    };
+    final softBg = switch (tone) {
+      GbSemanticTone.ok => style.okSoft,
+      GbSemanticTone.error => style.errorSoft,
+      GbSemanticTone.warn => style.warnSoft,
+      GbSemanticTone.accent ||
+      GbSemanticTone.neutral ||
+      GbSemanticTone.muted =>
+        style.primarySoft,
     };
     final icon = switch (tone) {
       GbSemanticTone.ok => CupertinoIcons.checkmark_circle_fill,
       GbSemanticTone.error => CupertinoIcons.exclamationmark_triangle_fill,
-      GbSemanticTone.accent || GbSemanticTone.neutral || GbSemanticTone.muted =>
+      GbSemanticTone.accent ||
+      GbSemanticTone.neutral ||
+      GbSemanticTone.muted =>
         CupertinoIcons.info_circle_fill,
       GbSemanticTone.warn => CupertinoIcons.exclamationmark_circle_fill,
     };
-    return GrassBagStatusBanner(
-      tone: bannerTone,
-      icon: icon,
-      title: (title != null && title.isNotEmpty) ? title : null,
-      message: message,
-      borderRadius: 16,
+
+    final bg = style.surfaceStyle == MiniAppSurfaceStyle.outlined
+        ? style.surfaceSolid
+        : (style.surfaceStyle == MiniAppSurfaceStyle.solid
+            ? Color.alphaBlend(
+                accent.withValues(alpha: style.isDark ? 0.15 : 0.08),
+                style.surfaceSolid,
+              )
+            : softBg);
+    final borderCol = accent.withValues(
+      alpha: style.highContrast
+          ? 0.62
+          : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
+              ? 0.36
+              : (style.isDark ? 0.28 : 0.18)),
+    );
+
+    return Container(
       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(style.scaleRadius(16.0)),
+          side: BorderSide(color: borderCol, width: style.borderWidth),
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          GrassBagFrostedIconBadge(
+            icon: icon,
+            accent: accent,
+            size: 30.0,
+            iconSize: 15.0,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (title != null && title.isNotEmpty)
+                  Text(
+                    title,
+                    style: style.textStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.15,
+                      color: style.text,
+                    ),
+                  ),
+                if (message.isNotEmpty) ...[
+                  if (title != null && title.isNotEmpty)
+                    const SizedBox(height: 2.5),
+                  Text(
+                    message,
+                    style: style.textStyle(
+                      fontSize: 12.2,
+                      height: style.bodyLineHeight,
+                      color: (title != null && title.isNotEmpty)
+                          ? style.textSecondary
+                          : style.text,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -704,41 +922,85 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     String? delta,
     GbSemanticTone tone = GbSemanticTone.neutral,
   }) {
-    final t = GrassBagTokens.of(context);
-    final color = toneColor(t, tone);
-    return GrassBagCard(
-      borderRadius: 18,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    final style = GrassBagIos27Style.of(context);
+    final rawTone = _styleToneColor(style, tone);
+    final isNeutral =
+        tone == GbSemanticTone.neutral || tone == GbSemanticTone.muted;
+    final valueColor = isNeutral
+        ? style.text
+        : MiniAppThemeColorUtils.ensureContrast(
+            style.isDark ? Color.lerp(rawTone, Colors.white, 0.16)! : rawTone,
+            style.surfaceSolid,
+            minRatio: MiniAppThemeColorUtils.kWcagAaContrast,
+          );
+    final deltaSoft = _styleToneSoftColor(style, tone);
+
+    return GrassBagNeutralGlassCard(
+      borderRadius: style.scaleRadius(18.0),
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11.5, color: t.text3),
+          Row(
+            children: [
+              if (!isNeutral) ...[
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: valueColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style.textStyle(
+                    fontSize: 11.8,
+                    fontWeight: FontWeight.w500,
+                    color: style.textMuted,
+                  ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 5),
+          const SizedBox(height: 6),
           Text(
             value,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 17,
+            style: style.textStyle(
+              fontSize: 18.5,
               fontWeight: FontWeight.w700,
-              letterSpacing: -0.3,
+              letterSpacing: -0.35,
               fontFeatures: const [FontFeature.tabularFigures()],
-              color: color,
+              color: valueColor,
             ),
           ),
           if (delta != null && delta.isNotEmpty) ...[
-            const SizedBox(height: 3),
-            Text(
-              delta,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: color),
+            const SizedBox(height: 5),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+              decoration: ShapeDecoration(
+                color: isNeutral ? style.surfaceSecondary : deltaSoft,
+                shape: const StadiumBorder(),
+              ),
+              child: Text(
+                delta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style.textStyle(
+                  fontSize: 11.0,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: isNeutral ? style.textSecondary : valueColor,
+                ),
+              ),
             ),
           ],
         ],
@@ -756,11 +1018,29 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     bool showChevron = false,
     VoidCallback? onTap,
   }) {
+    final style = GrassBagIos27Style.of(context);
     return GrassBagListTile(
       leading: leading,
-      title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      title: Text(
+        title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style.textStyle(
+          fontSize: 14.8,
+          fontWeight: FontWeight.w500,
+          color: style.text,
+        ),
+      ),
       subtitle: (subtitle != null && subtitle.isNotEmpty)
-          ? Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis)
+          ? Text(
+              subtitle,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: style.textStyle(
+                fontSize: 12.2,
+                color: style.textMuted,
+              ),
+            )
           : null,
       trailing: trailing,
       showChevron: showChevron,
@@ -778,13 +1058,15 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     VoidCallback? onAction,
     required GrassBagGlassTier tier,
   }) {
-    return GrassBagEmptyStateCard(
+    final style = GrassBagIos27Style.of(context);
+    return GrassBagFramelessEmptyState(
       icon: icon,
       title: title,
       subtitle: subtitle,
       actionLabel: actionLabel,
       onAction: onAction,
-      tier: tier,
+      primaryAction: true,
+      tier: style.miniTheme?.glassTier ?? tier,
     );
   }
 
@@ -1628,25 +1910,40 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (labels.isEmpty) return const SizedBox.shrink();
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final safeIdx = selectedIndex.clamp(0, labels.length - 1);
-    final resolvedH = compactDesktop ? height.clamp(30.0, 38.0) : height.clamp(34.0, 44.0);
-    final bg = t.isDark ? const Color(0x30787880) : const Color(0x16767680);
-    final thumbBg = t.isDark ? const Color(0xFF343E4E) : Colors.white;
+    final resolvedH =
+        compactDesktop ? height.clamp(30.0, 38.0) : height.clamp(34.0, 44.0);
+    final isOutlined = style.surfaceStyle == MiniAppSurfaceStyle.outlined;
+    final bg = style.miniTheme != null
+        ? style.surfaceSecondary
+        : (style.isDark ? const Color(0x30787880) : const Color(0x16767680));
+    final thumbBg = style.miniTheme != null
+        ? style.surfaceSolid
+        : (style.isDark ? const Color(0xFF343E4E) : Colors.white);
     final fontSize = resolvedH <= 34 ? 12.2 : 13.0;
-    final selectedStyle = TextStyle(
+    final selectedStyle = style.textStyle(
       fontSize: fontSize,
       fontWeight: FontWeight.w600,
       letterSpacing: -0.15,
       fontFeatures: const [FontFeature.tabularFigures()],
-      color: t.isDark ? Colors.white : t.text,
+      color: style.text,
     );
-    final unselectedStyle = TextStyle(
+    final unselectedStyle = style.textStyle(
       fontSize: fontSize,
       fontWeight: FontWeight.w500,
       letterSpacing: -0.1,
       fontFeatures: const [FontFeature.tabularFigures()],
-      color: t.text2,
+      color: style.textSecondary,
+    );
+    final useRoundedRect = resolvedH < 36.0 ||
+        isOutlined ||
+        style.preset == MiniAppThemePreset.editorial;
+    final outerRadius = style.scaleRadius(9.5);
+    final thumbRadius = style.scaleRadius(7.5);
+    final thumbSide = BorderSide(
+      color: style.border,
+      width: style.borderWidth,
     );
 
     return LayoutBuilder(
@@ -1663,63 +1960,79 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
           if (w > longestLabelEst) longestLabelEst = w;
         }
         final equalSlotW = (maxW - 6.0) / labels.length;
-        final needsScroll = labels.length >= 6 || equalSlotW < math.max(54.0, longestLabelEst);
+        final needsScroll =
+            labels.length >= 6 || equalSlotW < math.max(54.0, longestLabelEst);
 
         if (needsScroll) {
+          final ShapeBorder scrollOuterShape = useRoundedRect
+              ? RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(outerRadius),
+                  side: isOutlined
+                      ? BorderSide(color: style.border, width: style.borderWidth)
+                      : BorderSide.none,
+                )
+              : StadiumBorder(
+                  side: isOutlined
+                      ? BorderSide(color: style.border, width: style.borderWidth)
+                      : BorderSide.none,
+                );
+          final ShapeBorder scrollThumbShape = useRoundedRect
+              ? RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(thumbRadius),
+                  side: thumbSide,
+                )
+              : StadiumBorder(side: thumbSide);
+
           return Container(
             height: resolvedH,
             decoration: ShapeDecoration(
               color: bg,
-              shape: const StadiumBorder(),
+              shape: scrollOuterShape,
             ),
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                padding: const EdgeInsets.all(2.5),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < labels.length; i++)
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            if (i != safeIdx) {
-                              HapticFeedback.selectionClick();
-                              onSelected(i);
-                            }
-                          },
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
-                            curve: Curves.easeOutCubic,
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.symmetric(horizontal: 13),
-                            decoration: ShapeDecoration(
-                              color: i == safeIdx ? thumbBg : Colors.transparent,
-                              shape: const StadiumBorder(),
-                              shadows: (i == safeIdx && !t.isDark)
-                                  ? const [
-                                      BoxShadow(
-                                        color: Color(0x16000000),
-                                        blurRadius: 5,
-                                        offset: Offset(0, 1.5),
-                                      ),
-                                    ]
-                                  : null,
-                            ),
-                            child: Text(
-                              labels[i],
-                              maxLines: 1,
-                              softWrap: false,
-                              style: i == safeIdx ? selectedStyle : unselectedStyle,
+              borderRadius: BorderRadius.circular(useRoundedRect ? outerRadius : 999),
+              child: GrassBagEdgeFadeMask(
+                fadeEnd: true,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.all(2.5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < labels.length; i++)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              if (i != safeIdx) {
+                                HapticFeedback.selectionClick();
+                                onSelected(i);
+                              }
+                            },
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 180),
+                              curve: Curves.easeOutCubic,
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(horizontal: 13),
+                              decoration: ShapeDecoration(
+                                color: i == safeIdx ? thumbBg : Colors.transparent,
+                                shape: i == safeIdx
+                                    ? scrollThumbShape
+                                    : const StadiumBorder(),
+                              ),
+                              child: Text(
+                                labels[i],
+                                maxLines: 1,
+                                softWrap: false,
+                                style: i == safeIdx ? selectedStyle : unselectedStyle,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1729,28 +2042,20 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
         final alignX = labels.length <= 1
             ? 0.0
             : (-1.0 + (2.0 * safeIdx) / (labels.length - 1));
-        final useRoundedRect = resolvedH < 36.0;
         final ShapeBorder outerShape = useRoundedRect
-            ? RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9.5))
+            ? RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(outerRadius),
+                side: isOutlined
+                    ? BorderSide(color: style.border, width: style.borderWidth)
+                    : BorderSide.none,
+              )
             : const StadiumBorder();
         final ShapeBorder thumbShape = useRoundedRect
             ? RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(7.5),
-                side: BorderSide(
-                  color: t.isDark
-                      ? Colors.white.withValues(alpha: 0.10)
-                      : Colors.black.withValues(alpha: 0.05),
-                  width: 0.5,
-                ),
+                borderRadius: BorderRadius.circular(thumbRadius),
+                side: thumbSide,
               )
-            : StadiumBorder(
-                side: BorderSide(
-                  color: t.isDark
-                      ? Colors.white.withValues(alpha: 0.10)
-                      : Colors.black.withValues(alpha: 0.05),
-                  width: 0.5,
-                ),
-              );
+            : StadiumBorder(side: thumbSide);
         return Container(
           height: resolvedH,
           padding: const EdgeInsets.all(2.5),
@@ -1769,19 +2074,18 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                       if (i < labels.length - 1)
                         AnimatedOpacity(
                           duration: const Duration(milliseconds: 160),
-                          opacity: (i == safeIdx || i + 1 == safeIdx) ? 0.0 : 1.0,
+                          opacity:
+                              (i == safeIdx || i + 1 == safeIdx) ? 0.0 : 1.0,
                           child: Container(
                             width: 0.6,
                             height: resolvedH * 0.44,
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.16)
-                                : Colors.black.withValues(alpha: 0.14),
+                            color: style.borderStrong.withValues(alpha: 0.55),
                           ),
                         ),
                     ],
                   ],
                 ),
-              // Sliding active pill thumb
+              // Sliding active pill thumb (clean hairline border, zero dirty drop shadows)
               AnimatedAlign(
                 duration: const Duration(milliseconds: 210),
                 curve: Curves.easeOutCubic,
@@ -1793,26 +2097,6 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                     decoration: ShapeDecoration(
                       color: thumbBg,
                       shape: thumbShape,
-                      shadows: t.isDark
-                          ? const [
-                              BoxShadow(
-                                color: Color(0x30000000),
-                                blurRadius: 5,
-                                offset: Offset(0, 1.5),
-                              ),
-                            ]
-                          : const [
-                              BoxShadow(
-                                color: Color(0x14000000),
-                                blurRadius: 1.5,
-                                offset: Offset(0, 0.5),
-                              ),
-                              BoxShadow(
-                                color: Color(0x1C000000),
-                                blurRadius: 7,
-                                offset: Offset(0, 2),
-                              ),
-                            ],
                     ),
                   ),
                 ),
@@ -1834,13 +2118,16 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                           },
                           child: Center(
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
                               child: Text(
                                 labels[i],
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 textAlign: TextAlign.center,
-                                style: i == safeIdx ? selectedStyle : unselectedStyle,
+                                style: i == safeIdx
+                                    ? selectedStyle
+                                    : unselectedStyle,
                               ),
                             ),
                           ),

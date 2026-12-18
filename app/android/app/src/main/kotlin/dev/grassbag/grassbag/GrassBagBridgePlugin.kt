@@ -24,7 +24,6 @@ import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
@@ -60,6 +59,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -69,6 +69,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -335,7 +336,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         synchronized(lifecycleLock) {
             detached = false
         }
-        activePlugin = this
+        activePluginRef = WeakReference(this)
         AdbPrivilegeController.init(activity.applicationContext)
         AdbPrivilegeController.addListener(adbPrivilegeListener)
         VirtualDisplayController.addStateListener(virtualDisplayListener)
@@ -406,8 +407,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             detached = true
             runtime
         }
-        if (activePlugin === this) {
-            activePlugin = null
+        if (activePluginRef?.get() === this) {
+            activePluginRef = null
         }
         unregisterWindowDragAndDropListener()
         unregisterPowerThermalMonitors()
@@ -2566,16 +2567,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     ): Pair<ByteArray, String> {
         val lowerMime = origMime.lowercase()
         val isHeic = lowerMime.contains("heic") || lowerMime.contains("heif")
-        val orientation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            runCatching {
-                ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        } else {
-            ExifInterface.ORIENTATION_NORMAL
-        }
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
         val needsRotation = orientation != ExifInterface.ORIENTATION_NORMAL &&
             orientation != ExifInterface.ORIENTATION_UNDEFINED
         if (!isHeic && !needsRotation && rawBytes.size <= maxBytes) {
@@ -4343,11 +4340,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         private const val PREFS_PENDING_NOTIF_ACTIONS = "gb_pending_notif_actions"
 
         @Volatile
-        private var activePlugin: GrassBagBridgePlugin? = null
+        private var activePluginRef: WeakReference<GrassBagBridgePlugin>? = null
         private val pendingNotificationActionQueue = ArrayList<Map<String, String>>()
 
         fun hasActiveUi(): Boolean {
-            val live = activePlugin ?: return false
+            val live = activePluginRef?.get() ?: return false
             return !live.detached && live.eventSink != null
         }
 
@@ -4356,7 +4353,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             payload: Map<String, String>,
             onSettled: (() -> Unit)? = null
         ) {
-            val live = activePlugin
+            val live = activePluginRef?.get()
             if (live != null && !live.detached && live.eventSink != null) {
                 // Deliver ONCE directly over live EventSink (do NOT leave a duplicate in the queue
                 // that would re-fire after Dart's 180s dedupe window expires!).
@@ -4494,7 +4491,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
         fun drainQueuedNotificationActions(ctx: Context? = null): List<Map<String, String>> {
             synchronized(pendingNotificationActionQueue) {
-                val resolvedCtx = ctx ?: activePlugin?.activity?.applicationContext
+                val resolvedCtx = ctx ?: activePluginRef?.get()?.activity?.applicationContext
                 val copy = if (resolvedCtx != null) {
                     readPersistedActionsLocked(resolvedCtx)
                 } else {

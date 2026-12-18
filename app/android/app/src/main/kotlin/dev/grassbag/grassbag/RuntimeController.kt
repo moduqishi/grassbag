@@ -33,6 +33,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.LinkedList
+import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -2690,12 +2691,12 @@ class RuntimeController private constructor(
                                         (downloaded.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0)
                                     } else 0.0
                                     val pct = (pctStart + (frac * pctSpan).toInt()).coerceIn(pctStart, pctStart + pctSpan)
-                                    val doneMb = String.format("%.1f", downloaded / (1024.0 * 1024.0))
-                                    val totMb = if (totalBytes > 0L) String.format("%.1f", totalBytes / (1024.0 * 1024.0)) else "?"
+                                    val doneMb = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                                    val totMb = if (totalBytes > 0L) String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0)) else "?"
                                     val speedStr = if (speedBytesPerSec >= 1024.0 * 1024.0) {
-                                        String.format("%.1f MB/s", speedBytesPerSec / (1024.0 * 1024.0))
+                                        String.format(Locale.US, "%.1f MB/s", speedBytesPerSec / (1024.0 * 1024.0))
                                     } else {
-                                        String.format("%.0f KB/s", speedBytesPerSec / 1024.0)
+                                        String.format(Locale.US, "%.0f KB/s", speedBytesPerSec / 1024.0)
                                     }
                                     sendProgress(
                                         "downloading",
@@ -2993,7 +2994,7 @@ class RuntimeController private constructor(
         Log.i(TAG, redacted)
         synchronized(engineLogs) {
             engineLogs.add(redacted)
-            while (engineLogs.size > 240) engineLogs.removeFirst()
+            while (engineLogs.size > 240) engineLogs.removeAt(0)
         }
         var shouldSchedule = false
         synchronized(logBatchLock) {
@@ -3700,7 +3701,7 @@ class RuntimeController private constructor(
                 if (ok) {
                     val bootMs = (engineRes["bootMs"] as? Number)?.toLong() ?: 0L
                     val execTag = engineRes["executorMode"]?.toString() ?: "tawcroot"
-                    val sec = if (bootMs > 0) String.format("%.1fs", bootMs / 1000.0) else ""
+                    val sec = if (bootMs > 0) String.format(Locale.US, "%.1fs", bootMs / 1000.0) else ""
                     sendProgress("ready", 100, "本机 Ubuntu + Node 24 + DSH 引擎已就绪 ($execTag${if (sec.isNotEmpty()) " · $sec" else ""})")
                     terminal = mapOf("ok" to true, "engineStarted" to true, "bootMs" to bootMs)
                 } else {

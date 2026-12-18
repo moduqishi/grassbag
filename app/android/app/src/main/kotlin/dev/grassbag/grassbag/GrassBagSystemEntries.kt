@@ -23,6 +23,8 @@ import android.service.quicksettings.TileService
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.app.RemoteInput
+import androidx.core.service.quicksettings.PendingIntentActivityWrapper
+import androidx.core.service.quicksettings.TileServiceCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -252,18 +254,14 @@ class GrassBagQuickAskTileService : TileService() {
             putExtra(GrassBagEngineService.EXTRA_NOTIFY_KIND, "quick_ask")
         }
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pi = PendingIntent.getActivity(
-                    applicationContext,
-                    7910,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                startActivityAndCollapse(pi)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
-            }
+            val wrapper = PendingIntentActivityWrapper(
+                applicationContext,
+                7910,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT,
+                false
+            )
+            TileServiceCompat.startActivityAndCollapse(this, wrapper)
         }
     }
 }
@@ -308,18 +306,14 @@ class GrassBagControlTileService : TileService() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pi = PendingIntent.getActivity(
-                    applicationContext,
-                    7911,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                startActivityAndCollapse(pi)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
-            }
+            val wrapper = PendingIntentActivityWrapper(
+                applicationContext,
+                7911,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT,
+                false
+            )
+            TileServiceCompat.startActivityAndCollapse(this, wrapper)
         }
     }
 }

@@ -598,20 +598,17 @@ internal object LiquidGlassOverlayKit {
             return super.onFilterTouchEventForSecurity(event)
         }
 
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    pressedVisual = true
-                    animate().scaleX(0.91f).scaleY(0.91f).setDuration(90L).start()
-                    invalidate()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pressedVisual = false
-                    animate().scaleX(1f).scaleY(1f).setDuration(150L).start()
-                    invalidate()
-                }
+        override fun setPressed(pressed: Boolean) {
+            super.setPressed(pressed)
+            if (pressedVisual != pressed) {
+                pressedVisual = pressed
+                animate()
+                    .scaleX(if (pressed) 0.91f else 1f)
+                    .scaleY(if (pressed) 0.91f else 1f)
+                    .setDuration(if (pressed) 90L else 150L)
+                    .start()
+                invalidate()
             }
-            return super.onTouchEvent(event)
         }
 
         override fun onDraw(canvas: Canvas) {

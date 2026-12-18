@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { parseVersionLine } from './flutter_version.mjs';
 
@@ -31,28 +32,66 @@ function runGit(args, options = {}) {
   return typeof output === 'string' ? output.trim() : '';
 }
 
-function main() {
-  const options = parseArgs(process.argv.slice(2));
-  const branch = options.branch ?? 'release-version';
-  const sourceFile = options['source-file'] ?? 'app/pubspec.yaml';
-  const repoRoot = runGit(['rev-parse', '--show-toplevel']);
+export function resolveSafeTargetPath(worktreeDir, targetFile) {
+  if (typeof targetFile !== 'string' || targetFile.trim().length === 0) {
+    throw new Error('Target file path must be a non-empty relative path.');
+  }
+  if (path.isAbsolute(targetFile)) {
+    throw new Error(`Target file path must be relative to worktree root: ${targetFile}`);
+  }
+  const resolvedRoot = path.resolve(worktreeDir);
+  const resolvedTarget = path.resolve(resolvedRoot, targetFile);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  const relPosix = rel.split(path.sep).join('/');
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel) ||
+    relPosix === '.git' ||
+    relPosix.startsWith('.git/')
+  ) {
+    throw new Error(`Target file path escapes worktree root: ${targetFile}`);
+  }
+  return { targetPath: resolvedTarget, relativeTarget: relPosix };
+}
+
+export function syncReleaseVersionBranch({
+  cwd,
+  branch = 'release-version',
+  sourceFile = 'app/pubspec.yaml',
+  targetFile,
+  message = 'chore: sync release version state',
+} = {}) {
+  const repoRoot = runGit(['rev-parse', '--show-toplevel'], { cwd });
   const sourcePath = path.resolve(repoRoot, sourceFile);
   const relSource = path.relative(repoRoot, sourcePath);
   const defaultTargetFile =
     !relSource.startsWith('..') && !path.isAbsolute(relSource) ? relSource : 'app/pubspec.yaml';
-  const targetFile = options['target-file'] ?? defaultTargetFile;
-  const message = options.message ?? 'chore: sync release version state';
+  const effectiveTargetFile = targetFile ?? defaultTargetFile;
 
   if (!fs.existsSync(sourcePath)) {
     throw new Error(`Source file not found: ${sourcePath}`);
   }
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-release-version-'));
+  let tempOrphanBranch = null;
   const cleanup = () => {
     try {
       runGit(['worktree', 'remove', '--force', tempDir], { cwd: repoRoot, stdio: 'ignore' });
     } catch {
       // ignore cleanup failures
+    }
+    if (tempOrphanBranch) {
+      try {
+        runGit(['update-ref', '-d', `refs/heads/${tempOrphanBranch}`], {
+          cwd: repoRoot,
+          stdio: 'ignore',
+        });
+      } catch {
+        // ignore cleanup failures
+      }
     }
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -62,6 +101,8 @@ function main() {
   };
 
   try {
+    const { targetPath, relativeTarget } = resolveSafeTargetPath(tempDir, effectiveTargetFile);
+
     try {
       runGit(['fetch', 'origin', `${branch}:refs/remotes/origin/${branch}`], {
         cwd: repoRoot,
@@ -82,12 +123,9 @@ function main() {
     }
 
     if (hasRemoteBranch) {
+      // Stay on detached HEAD so we never fail when `branch` is checked out in another worktree.
       runGit(['worktree', 'add', '--detach', tempDir, `refs/remotes/origin/${branch}`], {
         cwd: repoRoot,
-        stdio: 'ignore',
-      });
-      runGit(['checkout', '-B', branch, `refs/remotes/origin/${branch}`], {
-        cwd: tempDir,
         stdio: 'ignore',
       });
     } else {
@@ -95,7 +133,8 @@ function main() {
         cwd: repoRoot,
         stdio: 'ignore',
       });
-      runGit(['checkout', '--orphan', branch], { cwd: tempDir, stdio: 'ignore' });
+      tempOrphanBranch = `grassbag-sync-orphan-${process.pid}-${Date.now()}`;
+      runGit(['checkout', '--orphan', tempOrphanBranch], { cwd: tempDir, stdio: 'ignore' });
       try {
         runGit(['rm', '-rf', '.'], { cwd: tempDir, stdio: 'ignore' });
       } catch {
@@ -103,7 +142,6 @@ function main() {
       }
     }
 
-    const targetPath = path.resolve(tempDir, targetFile);
     const nextVersion = parseVersionLine(fs.readFileSync(sourcePath, 'utf8'));
     if (fs.existsSync(targetPath)) {
       const existingVersion = parseVersionLine(fs.readFileSync(targetPath, 'utf8'));
@@ -131,7 +169,7 @@ function main() {
       );
     }
 
-    runGit(['add', targetFile, 'README.md'], { cwd: tempDir, stdio: 'ignore' });
+    runGit(['add', '--', relativeTarget, 'README.md'], { cwd: tempDir, stdio: 'ignore' });
 
     let hasChanges = true;
     try {
@@ -142,26 +180,48 @@ function main() {
     }
 
     if (!hasChanges) {
-      process.stdout.write(`No version state changes for ${branch}.\n`);
-      return;
+      return { changed: false, branch, targetFile: relativeTarget };
     }
 
-    runGit(['config', 'user.name', 'github-actions[bot]'], { cwd: tempDir, stdio: 'ignore' });
     runGit(
-      ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'],
+      [
+        '-c',
+        'user.name=github-actions[bot]',
+        '-c',
+        'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+        'commit',
+        '-m',
+        message,
+      ],
       { cwd: tempDir, stdio: 'ignore' },
     );
-    runGit(['commit', '-m', message], { cwd: tempDir, stdio: 'ignore' });
-    runGit(['push', 'origin', `HEAD:${branch}`], { cwd: tempDir, stdio: 'ignore' });
-    process.stdout.write(`Synced ${targetFile} to ${branch}.\n`);
+    runGit(['push', 'origin', `HEAD:refs/heads/${branch}`], { cwd: tempDir, stdio: 'ignore' });
+    return { changed: true, branch, targetFile: relativeTarget };
   } finally {
     cleanup();
   }
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : `${error}`}\n`);
-  process.exitCode = 1;
+function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const result = syncReleaseVersionBranch({
+    branch: options.branch ?? 'release-version',
+    sourceFile: options['source-file'] ?? 'app/pubspec.yaml',
+    targetFile: options['target-file'],
+    message: options.message ?? 'chore: sync release version state',
+  });
+  if (!result.changed) {
+    process.stdout.write(`No version state changes for ${result.branch}.\n`);
+    return;
+  }
+  process.stdout.write(`Synced ${result.targetFile} to ${result.branch}.\n`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : `${error}`}\n`);
+    process.exitCode = 1;
+  }
 }

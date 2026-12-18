@@ -18,6 +18,15 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/diagnostics.js',
   'package/lib/ephemeral-sessions.js',
   'package/lib/ephemeral-sqlite-purge.js',
+  'package/lib/gateway.js',
+  'package/lib/stream-hub.js',
+  'package/lib/ws-server.js',
+  'package/lib/normalizer.js',
+  'package/lib/workspace-search.js',
+  'package/lib/domains/chat.js',
+  'package/lib/domains/meta.js',
+  'package/lib/domains/system.js',
+  'package/lib/domains/workspace.js',
   'package/lib/qr-svg.js',
   'package/lib/pairing-ui.js',
   'package/lib/plugin-auto-update.js',
@@ -60,6 +69,7 @@ export function packGbridgePlugin({
     throw new Error('packages/dsh-gbridge/package.json must not be marked private');
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gbridge-pack-'));
+  let createdOutDir = null;
   try {
     const packStdout = execFileSync(
       'npm',
@@ -85,7 +95,13 @@ export function packGbridgePlugin({
       }
     }
 
-    const finalOut = path.resolve(outPath || path.join(tmpDir, 'dsh-gbridge.tgz'));
+    let finalOut;
+    if (outPath) {
+      finalOut = path.resolve(outPath);
+    } else {
+      createdOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gbridge-pack-out-'));
+      finalOut = path.join(createdOutDir, 'dsh-gbridge.tgz');
+    }
     fs.mkdirSync(path.dirname(finalOut), { recursive: true });
     fs.copyFileSync(generatedPath, finalOut);
 
@@ -99,6 +115,11 @@ export function packGbridgePlugin({
       sha256,
       entriesCount: entries.size,
     };
+  } catch (err) {
+    if (createdOutDir) {
+      fs.rmSync(createdOutDir, { recursive: true, force: true });
+    }
+    throw err;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

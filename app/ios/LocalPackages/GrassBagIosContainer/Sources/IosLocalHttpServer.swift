@@ -415,6 +415,14 @@ public final class IosLocalHttpServer {
       headers[k] = v
     }
 
+    // Strictly authenticate every call with per-boot Bearer token before allocating/reading the body (constant-time comparison)
+    let auth = headers["authorization"] ?? ""
+    let expectedAuth = "Bearer \(token)"
+    if token.isEmpty || !Self.constantTimeEqual(auth, expectedAuth) {
+      sendImmediate(fd: fd, status: 401, contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8))
+      return
+    }
+
     if let clStr = headers["content-length"] {
       guard let cl = Int(clStr), cl >= 0, cl <= 32 * 1024 * 1024 else {
         sendImmediate(fd: fd, status: 400, contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
@@ -431,14 +439,6 @@ public final class IosLocalHttpServer {
         return
       }
       body.append(buf, count: n)
-    }
-
-    // Strictly authenticate every call with per-boot Bearer token (constant-time comparison)
-    let auth = headers["authorization"] ?? ""
-    let expectedAuth = "Bearer \(token)"
-    if token.isEmpty || !Self.constantTimeEqual(auth, expectedAuth) {
-      sendImmediate(fd: fd, status: 401, contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8))
-      return
     }
 
     var pathOnly = rawTarget

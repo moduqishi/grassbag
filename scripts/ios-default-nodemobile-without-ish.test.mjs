@@ -28,6 +28,15 @@ const CONTROLLER_SWIFT = path.join(
   ROOT_DIR,
   'app/ios/LocalPackages/GrassBagIosContainer/Sources/IosRuntimeController.swift',
 );
+const EXTRACTOR_SWIFT = path.join(
+  ROOT_DIR,
+  'app/ios/LocalPackages/GrassBagIosContainer/Sources/IosTarGzExtractor.swift',
+);
+const HTTP_SERVER_SWIFT = path.join(
+  ROOT_DIR,
+  'app/ios/LocalPackages/GrassBagIosContainer/Sources/IosLocalHttpServer.swift',
+);
+const BUILD_BUNDLE_SH = path.join(ROOT_DIR, 'runtime/scripts/build-ios-runtime-bundle.sh');
 const SOURCES_DIR = path.join(
   ROOT_DIR,
   'app/ios/LocalPackages/GrassBagIosContainer/Sources',
@@ -146,6 +155,56 @@ test('IosRuntimeController.swift degrades cleanly to nodemobile-only without iSH
     src,
     /case \("POST", "\/v1\/ish\/pty-stream"\):[\s\S]*?writer\.writeNdjson\(\["type": "error", "error": errMsg, "exitCode": 127\]\)/,
   );
+});
+
+test('R9-A1: rebuild download estimate passes slotOk: false, engine_ready includes ishAvailable, r1 fallbacks updated to r2, and RPC auth precedes body read', () => {
+  const controller = fs.readFileSync(CONTROLLER_SWIFT, 'utf8');
+  const extractor = fs.readFileSync(EXTRACTOR_SWIFT, 'utf8');
+  const httpServer = fs.readFileSync(HTTP_SERVER_SWIFT, 'utf8');
+  const buildBundle = fs.readFileSync(BUILD_BUNDLE_SH, 'utf8');
+
+  // 1. Rebuild download estimate forces slotOk: false so engineInit is included in both modes
+  assert.equal(
+    /forRebuild\s*\?\s*slotOk\s*:\s*slotOk/.test(controller),
+    false,
+    'Identity ternary forRebuild ? slotOk : slotOk must be removed',
+  );
+  assert.match(
+    controller,
+    /computeDownloadEstimate\(manifest:\s*manifest,\s*slotOk:\s*forRebuild \? false : slotOk\)/,
+  );
+  assert.match(
+    controller,
+    /if isIshAvailable \{\s*keys = slotOk \? \["baseRootfs"\] : \["baseRootfs", "engineInit"\]\s*\} else \{\s*keys = slotOk \? \[\] : \["engineInit"\]\s*\}/,
+  );
+
+  // 2. Deprecated ios-runtime-arm64-r1 fallbacks updated to ios-runtime-arm64-r2
+  assert.equal(controller.includes('ios-runtime-arm64-r1'), false, 'IosRuntimeController.swift must not fall back to r1');
+  assert.equal(extractor.includes('ios-runtime-arm64-r1'), false, 'IosTarGzExtractor.swift must not fall back to r1');
+  assert.equal(buildBundle.includes('ios-runtime-arm64-r1'), false, 'build-ios-runtime-bundle.sh must not fall back to r1');
+  assert.match(controller, /let releaseTag = \(manifest\?\["runtimeTag"\] as\? String\) \?\? "ios-runtime-arm64-r2"/);
+  assert.match(controller, /let releaseTag = \(\(manifest\["runtimeTag"\] as\? String\) \?\? "ios-runtime-arm64-r2"\)/);
+  assert.match(extractor, /let tag = \(\(manifest\["runtimeTag"\] as\? String\) \?\? "ios-runtime-arm64-r2"\)/);
+  assert.match(buildBundle, /RUNTIME_TAG="\$\{RUNTIME_TAG:-ios-runtime-arm64-r2\}"/);
+
+  // 3. engine_ready payload includes ishAvailable alongside executorMode
+  assert.match(
+    controller,
+    /emit\("engine_ready",\s*\[[\s\S]*?"executorMode":\s*currentExecutorMode,[\s\S]*?"ishAvailable":\s*isIshAvailable,[\s\S]*?\]\)/,
+  );
+
+  // 4. Local RPC server checks Bearer token (constant-time) before content-length parsing and body read loop
+  const authIdx = httpServer.indexOf('Self.constantTimeEqual(auth, expectedAuth)');
+  const contentLengthIdx = httpServer.indexOf('headers["content-length"]');
+  const bodySubdataIdx = httpServer.indexOf('var body = raw.subdata(in: bodyStart..<raw.count)');
+  const bodyLoopIdx = httpServer.indexOf('while body.count < expectedContentLength');
+  assert.ok(authIdx > 0, 'IosLocalHttpServer.swift must perform constantTimeEqual auth check');
+  assert.ok(contentLengthIdx > 0, 'IosLocalHttpServer.swift must parse content-length header');
+  assert.ok(bodySubdataIdx > 0, 'IosLocalHttpServer.swift must slice initial body bytes');
+  assert.ok(bodyLoopIdx > 0, 'IosLocalHttpServer.swift must loop to read remaining body');
+  assert.ok(authIdx < contentLengthIdx, 'Bearer auth must execute before content-length parsing');
+  assert.ok(authIdx < bodySubdataIdx, 'Bearer auth must execute before body allocation');
+  assert.ok(authIdx < bodyLoopIdx, 'Bearer auth must execute before body recv loop');
 });
 
 test('GbIshBridge.m stub message matches unified degradation copy', () => {

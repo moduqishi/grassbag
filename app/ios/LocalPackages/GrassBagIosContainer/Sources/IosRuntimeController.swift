@@ -820,9 +820,9 @@ public final class IosRuntimeController {
     let containerVer = isIshAvailable
       ? ((manifest?["containerVersion"] as? String) ?? "Alpine 3.21 aarch64 (iSH) · NodeMobile 24")
       : "NodeMobile 24 (轻量模式)"
-    let releaseTag = (manifest?["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1"
+    let releaseTag = (manifest?["runtimeTag"] as? String) ?? "ios-runtime-arm64-r2"
 
-    let dl = hasPayloads ? (Int64(0), Int64(0), false) : computeDownloadEstimate(manifest: manifest, slotOk: forRebuild ? slotOk : slotOk)
+    let dl = hasPayloads ? (Int64(0), Int64(0), false) : computeDownloadEstimate(manifest: manifest, slotOk: forRebuild ? false : slotOk)
     let effectiveTotal = (!initDone || forRebuild) ? dl.0 : 0
     let effectiveRemaining = (!initDone || forRebuild) ? dl.1 : 0
     let effectiveBundledOnly = hasPayloads || effectiveTotal == 0
@@ -1002,7 +1002,7 @@ public final class IosRuntimeController {
           let filename = item["filename"] as? String, !filename.isEmpty else {
       throw IosArchiveError.fileNotFound(key)
     }
-    let releaseTag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1")
+    let releaseTag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r2")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let expectedSha = ((item["sha256"] as? String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2003,6 +2003,7 @@ public final class IosRuntimeController {
       "bridgeToken": tok,
       "dshVersion": installedVer,
       "executorMode": currentExecutorMode,
+      "ishAvailable": isIshAvailable,
       "udsReady": false,
     ])
     emitRuntimeState()

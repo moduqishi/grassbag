@@ -82,7 +82,7 @@ read_lock_field() {
 }
 
 RUNTIME_TAG="${RUNTIME_TAG_OVERRIDE:-${RUNTIME_TAG:-$(read_lock_field runtimeTag)}}"
-RUNTIME_TAG="${RUNTIME_TAG:-ios-runtime-arm64-r1}"
+RUNTIME_TAG="${RUNTIME_TAG:-ios-runtime-arm64-r2}"
 GITHUB_REPO="${GITHUB_REPO_OVERRIDE:-${GITHUB_REPO:-$(read_lock_field githubRepo)}}"
 GITHUB_REPO="${GITHUB_REPO:-moduqishi/grassbag}"
 DSH_VERSION="${DSH_VERSION:-$(read_lock_field dshVersion)}"

@@ -21,6 +21,14 @@ const HELLO_TIMEOUT_MS = 15_000;
 const MAX_RESUME_TEXT = 128 * 1024;
 const DEFAULT_UPLINK_MAX_ITEMS = 512;
 const DEFAULT_UPLINK_MAX_BYTES = 1 * 1024 * 1024;
+export const DEFAULT_WS_BACKPRESSURE_SOFT_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_WS_BACKPRESSURE_HARD_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_WS_BACKPRESSURE_UDS_SOFT_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const DEFAULT_WS_BACKPRESSURE_UDS_HARD_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const DEFAULT_WS_BACKPRESSURE_GRACE_MS = 5_000;
+export const DEFAULT_WS_BACKPRESSURE_UDS_GRACE_MS = 8_000;
+export const DEFAULT_WS_BACKPRESSURE_STALL_MS = 10_000;
+const BACKPRESSURE_NOTICE_COOLDOWN_MS = 1_000;
 
 const BULK_DELTA_TYPES = new Set(['job.output', 'tool.output', 'tool.delta', 'term.data']);
 const BULK_CHUNK_TYPES = new Set([
@@ -295,6 +303,10 @@ export class StreamHub {
     durableReplayMaxBytes = DEFAULT_DURABLE_REPLAY_MAX_BYTES,
     uplinkMaxItems = DEFAULT_UPLINK_MAX_ITEMS,
     uplinkMaxBytes = DEFAULT_UPLINK_MAX_BYTES,
+    wsBackpressureSoftBytes = null,
+    wsBackpressureHardBytes = null,
+    wsBackpressureGraceMs = null,
+    wsBackpressureStallMs = null,
   } = {}) {
     this.bootId = bootId || randomUUID();
     this.gateway = gateway;
@@ -307,6 +319,18 @@ export class StreamHub {
     this.durableReplayMaxBytes = durableReplayMaxBytes;
     this.uplinkMaxItems = uplinkMaxItems;
     this.uplinkMaxBytes = uplinkMaxBytes;
+    this.wsBackpressureSoftBytes = typeof wsBackpressureSoftBytes === 'number' && wsBackpressureSoftBytes > 0
+      ? wsBackpressureSoftBytes
+      : null;
+    this.wsBackpressureHardBytes = typeof wsBackpressureHardBytes === 'number' && wsBackpressureHardBytes > 0
+      ? wsBackpressureHardBytes
+      : null;
+    this.wsBackpressureGraceMs = typeof wsBackpressureGraceMs === 'number' && wsBackpressureGraceMs > 0
+      ? wsBackpressureGraceMs
+      : null;
+    this.wsBackpressureStallMs = typeof wsBackpressureStallMs === 'number' && wsBackpressureStallMs > 0
+      ? wsBackpressureStallMs
+      : null;
 
     this.seq = 0;
     this.ring = []; // { seq, bytes, frame }
@@ -1010,41 +1034,146 @@ export class StreamHub {
     }
 
     const nowMs = frame.ts;
-    for (const client of this.clients.values()) {
+    const isBulk = isBulkDeltaFrame(frame);
+    const isTerminal = isTerminalEventType(type);
+    for (const client of [...this.clients.values()]) {
       if (!client.welcomed || !client.channels.has(channel)) continue;
-      const buffered = client.ws.socket?.writableLength ?? 0;
-      const isUds = client.mode === 'uds';
-      const softLimit = isUds ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
-      const hardLimit = isUds ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
-      const graceMs = isUds ? 8_000 : 5_000;
-      if (buffered > hardLimit) {
-        try { client.ws.close(1013, 'slow consumer'); } catch (err) { ignoreCleanupError(err); }
-        this._detachClient(client);
+      const bp = this._evaluateClientBackpressure(client, nowMs);
+      if (bp.state === 'closed') {
         continue;
       }
-      if (buffered > softLimit) {
-        if (!client.congestedSince) {
-          client.congestedSince = nowMs;
-        } else if (nowMs - client.congestedSince >= graceMs) {
-          try { client.ws.close(1013, 'slow consumer'); } catch (err) { ignoreCleanupError(err); }
-          this._detachClient(client);
-          continue;
-        }
-      } else if (client.congestedSince) {
-        client.congestedSince = 0;
+      if (bp.state === 'soft' && isDelta && isBulk && !isTerminal) {
+        this._shedClientBulkDelta(client, frame, bp, nowMs);
+        continue;
       }
-      const isBulk = isBulkDeltaFrame(frame);
       const effectiveDelayMs = isBulk
         ? (typeof client.toolOutputCoalesceMs === 'number' ? client.toolOutputCoalesceMs : client.coalesceMs)
         : client.coalesceMs;
-      if (isDelta && !isTerminalEventType(type) && effectiveDelayMs > 0) {
+      if (isDelta && !isTerminal && effectiveDelayMs > 0) {
         this._enqueueDelta(client, frame, bytes, { isBulk, delayMs: effectiveDelayMs });
       } else {
-        this._flushClientDeltas(client);
+        this._flushClientDeltas(client, { dropBulk: bp.state === 'soft', nowMs });
+        if (!this.clients.has(client.id) || client.ws.closed) continue;
         client.ws.sendText(getSerialized());
+        if (seq > client.lastDeliveredSeq) client.lastDeliveredSeq = seq;
       }
     }
     return frame;
+  }
+
+  _getClientBufferedAmount(client) {
+    const ws = client?.ws;
+    if (!ws) return 0;
+    if (typeof ws.bufferedAmount === 'number' && Number.isFinite(ws.bufferedAmount)) {
+      return Math.max(0, ws.bufferedAmount);
+    }
+    const len = ws.socket?.writableLength;
+    return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
+  }
+
+  _getClientBackpressureLimits(client) {
+    const isUds = client?.mode === 'uds';
+    const softLimit = this.wsBackpressureSoftBytes ?? (
+      isUds ? DEFAULT_WS_BACKPRESSURE_UDS_SOFT_BYTES : DEFAULT_WS_BACKPRESSURE_SOFT_BYTES
+    );
+    const hardLimit = this.wsBackpressureHardBytes ?? (
+      isUds ? DEFAULT_WS_BACKPRESSURE_UDS_HARD_BYTES : DEFAULT_WS_BACKPRESSURE_HARD_BYTES
+    );
+    const graceMs = this.wsBackpressureGraceMs ?? (
+      isUds ? DEFAULT_WS_BACKPRESSURE_UDS_GRACE_MS : DEFAULT_WS_BACKPRESSURE_GRACE_MS
+    );
+    const stallMs = this.wsBackpressureStallMs ?? (
+      isUds ? DEFAULT_WS_BACKPRESSURE_STALL_MS * 2 : DEFAULT_WS_BACKPRESSURE_STALL_MS
+    );
+    return { softLimit, hardLimit: Math.max(softLimit, hardLimit), graceMs, stallMs };
+  }
+
+  _closeSlowConsumer(client, reason = 'slow consumer backpressure') {
+    if (!client) return;
+    try { client.ws.close(1013, reason); } catch (err) { ignoreCleanupError(err); }
+    this._detachClient(client);
+  }
+
+  _evaluateClientBackpressure(client, nowMs = Date.now()) {
+    const buffered = this._getClientBufferedAmount(client);
+    const { softLimit, hardLimit, graceMs, stallMs } = this._getClientBackpressureLimits(client);
+    const stallDurationMs = typeof client.ws?.backpressureDurationMs === 'number' &&
+      Number.isFinite(client.ws.backpressureDurationMs)
+      ? client.ws.backpressureDurationMs
+      : 0;
+    if (buffered >= hardLimit) {
+      this._closeSlowConsumer(client, 'slow consumer backpressure');
+      return { state: 'closed', buffered, softLimit, hardLimit };
+    }
+    if (buffered > 0 && stallDurationMs >= stallMs) {
+      this._closeSlowConsumer(client, 'slow consumer send stalled');
+      return { state: 'closed', buffered, softLimit, hardLimit };
+    }
+    if (buffered >= softLimit) {
+      if (!client.congestedSince) {
+        client.congestedSince = nowMs;
+      } else if (nowMs - client.congestedSince >= graceMs) {
+        this._closeSlowConsumer(client, 'slow consumer backpressure');
+        return { state: 'closed', buffered, softLimit, hardLimit };
+      }
+      return { state: 'soft', buffered, softLimit, hardLimit };
+    }
+    if (client.congestedSince) {
+      client.congestedSince = 0;
+    }
+    if (client.backpressureNeedsResync) {
+      client.backpressureNeedsResync = false;
+    }
+    return { state: 'ok', buffered, softLimit, hardLimit };
+  }
+
+  _dropPendingBulkDeltas(client) {
+    let droppedCount = 0;
+    if (client.bulkCoalesceTimer) {
+      clearTimeout(client.bulkCoalesceTimer);
+      client.bulkCoalesceTimer = null;
+    }
+    if (client.pendingBulkDeltas && client.pendingBulkDeltas.size > 0) {
+      for (const item of client.pendingBulkDeltas.values()) {
+        droppedCount += Array.isArray(item?.batch) ? item.batch.length : 1;
+        if (typeof item?.seq === 'number' && item.seq > client.backpressureLastDroppedSeq) {
+          client.backpressureLastDroppedSeq = item.seq;
+        }
+      }
+      client.pendingBulkDeltas.clear();
+    }
+    client.pendingBulkDeltaBytes = 0;
+    return droppedCount;
+  }
+
+  _shedClientBulkDelta(client, frame, bp, nowMs = Date.now()) {
+    const droppedQueued = this._dropPendingBulkDeltas(client);
+    client.backpressureDroppedBulkCount += 1 + droppedQueued;
+    client.backpressureNeedsResync = true;
+    if (typeof frame?.seq === 'number' && frame.seq > client.backpressureLastDroppedSeq) {
+      client.backpressureLastDroppedSeq = frame.seq;
+    }
+    if (!client.backpressureNoticeSentAt || nowMs - client.backpressureNoticeSentAt >= BACKPRESSURE_NOTICE_COOLDOWN_MS) {
+      client.backpressureNoticeSentAt = nowMs;
+      client.ws.sendJson({
+        op: 'event',
+        seq: frame.seq,
+        channel: frame.channel,
+        type: 'stream.backpressure',
+        ts: nowMs,
+        data: {
+          level: 'soft',
+          action: 'bulk_shed',
+          resyncRequired: true,
+          bufferedBytes: bp.buffered,
+          softLimitBytes: bp.softLimit,
+          hardLimitBytes: bp.hardLimit,
+          droppedBulkCount: client.backpressureDroppedBulkCount,
+          resumeFromSeq: client.lastDeliveredSeq || 0,
+          droppedThroughSeq: client.backpressureLastDroppedSeq || frame.seq,
+        },
+      });
+    }
   }
 
   /** Attach an upgraded WebSocket connection to the hub. */
@@ -1089,6 +1218,11 @@ export class StreamHub {
       helloTimer: null,
       congestedSince: 0,
       lastAckSeq: 0,
+      lastDeliveredSeq: 0,
+      backpressureDroppedBulkCount: 0,
+      backpressureNeedsResync: false,
+      backpressureLastDroppedSeq: 0,
+      backpressureNoticeSentAt: 0,
       missedPongs: 0,
     };
     this.clients.set(connId, state);
@@ -1300,7 +1434,12 @@ export class StreamHub {
           pendingInteractions: this.listPendingInteractions(),
         });
         let lastDeliveredSeq = canResume ? msg.resumeFromSeq : 0;
+        const { hardLimit: replayHardLimit } = this._getClientBackpressureLimits(client);
         for (const entry of replayFrames) {
+          if (this._getClientBufferedAmount(client) >= replayHardLimit) {
+            this._closeSlowConsumer(client, 'slow consumer backpressure');
+            return;
+          }
           if (typeof entry.serialized === 'string') {
             client.ws.sendText(entry.serialized);
           } else {
@@ -1309,6 +1448,9 @@ export class StreamHub {
           if (typeof entry.seq === 'number' && entry.seq > lastDeliveredSeq) {
             lastDeliveredSeq = entry.seq;
           }
+        }
+        if (lastDeliveredSeq > client.lastDeliveredSeq) {
+          client.lastDeliveredSeq = lastDeliveredSeq;
         }
         // Mark client welcomed strictly AFTER `welcome` and replay frames are queued so live
         // broadcasts can never interleave ahead of the handshake!
@@ -2303,6 +2445,9 @@ export class StreamHub {
   }
 
   _sendMergedDelta(client, merged) {
+    if (typeof merged?.seq === 'number' && merged.seq > client.lastDeliveredSeq) {
+      client.lastDeliveredSeq = merged.seq;
+    }
     if (merged.batch.length === 1) {
       client.ws.sendJson({
         op: 'delta',
@@ -2394,11 +2539,24 @@ export class StreamHub {
     }
     client.pendingDeltaBytes = 0;
     if (!client.pendingDeltas || client.pendingDeltas.size === 0) return;
+    if (!this.clients.has(client.id) || client.ws.closed) {
+      client.pendingDeltas.clear();
+      return;
+    }
+    const bp = this._evaluateClientBackpressure(client, Date.now());
+    if (bp.state === 'closed') {
+      client.pendingDeltas.clear();
+      return;
+    }
     const ordered = client.pendingDeltas.size > 1
       ? [...client.pendingDeltas.values()].sort((a, b) => a.seq - b.seq)
       : [...client.pendingDeltas.values()];
     client.pendingDeltas.clear();
     for (const merged of ordered) {
+      if (bp.state === 'soft' && isBulkDeltaFrame(merged)) {
+        this._shedClientBulkDelta(client, merged, bp, Date.now());
+        continue;
+      }
       this._sendMergedDelta(client, merged);
     }
   }
@@ -2410,16 +2568,37 @@ export class StreamHub {
     }
     client.pendingBulkDeltaBytes = 0;
     if (!client.pendingBulkDeltas || client.pendingBulkDeltas.size === 0) return;
+    if (!this.clients.has(client.id) || client.ws.closed) {
+      client.pendingBulkDeltas.clear();
+      return;
+    }
+    const nowMs = Date.now();
+    const bp = this._evaluateClientBackpressure(client, nowMs);
+    if (bp.state === 'closed') {
+      client.pendingBulkDeltas.clear();
+      return;
+    }
     const ordered = client.pendingBulkDeltas.size > 1
       ? [...client.pendingBulkDeltas.values()].sort((a, b) => a.seq - b.seq)
       : [...client.pendingBulkDeltas.values()];
     client.pendingBulkDeltas.clear();
+    if (bp.state === 'soft') {
+      const last = ordered[ordered.length - 1];
+      let droppedExtra = 0;
+      for (const item of ordered) {
+        droppedExtra += Array.isArray(item?.batch) ? item.batch.length : 1;
+      }
+      // _shedClientBulkDelta adds 1; add remaining count first so total matches dropped items.
+      if (droppedExtra > 1) client.backpressureDroppedBulkCount += droppedExtra - 1;
+      this._shedClientBulkDelta(client, last, bp, nowMs);
+      return;
+    }
     for (const merged of ordered) {
       this._sendMergedDelta(client, merged);
     }
   }
 
-  _flushClientDeltas(client) {
+  _flushClientDeltas(client, { dropBulk = false, nowMs = Date.now() } = {}) {
     if (client.coalesceTimer) {
       clearTimeout(client.coalesceTimer);
       client.coalesceTimer = null;
@@ -2433,14 +2612,45 @@ export class StreamHub {
     const hasFast = Boolean(client.pendingDeltas && client.pendingDeltas.size > 0);
     const hasBulk = Boolean(client.pendingBulkDeltas && client.pendingBulkDeltas.size > 0);
     if (!hasFast && !hasBulk) return;
+    if (!this.clients.has(client.id) || client.ws.closed) {
+      client.pendingDeltas?.clear?.();
+      client.pendingBulkDeltas?.clear?.();
+      return;
+    }
+    const bp = this._evaluateClientBackpressure(client, nowMs);
+    if (bp.state === 'closed') {
+      client.pendingDeltas?.clear?.();
+      client.pendingBulkDeltas?.clear?.();
+      return;
+    }
+    const shouldDropBulk = dropBulk || bp.state === 'soft';
     const all = [];
     if (hasFast) {
-      for (const item of client.pendingDeltas.values()) all.push(item);
+      for (const item of client.pendingDeltas.values()) {
+        if (shouldDropBulk && isBulkDeltaFrame(item)) {
+          this._shedClientBulkDelta(client, item, bp, nowMs);
+        } else {
+          all.push(item);
+        }
+      }
       client.pendingDeltas.clear();
     }
     if (hasBulk) {
-      for (const item of client.pendingBulkDeltas.values()) all.push(item);
-      client.pendingBulkDeltas.clear();
+      if (shouldDropBulk) {
+        const items = [...client.pendingBulkDeltas.values()].sort((a, b) => a.seq - b.seq);
+        client.pendingBulkDeltas.clear();
+        if (items.length > 0) {
+          let droppedExtra = 0;
+          for (const item of items) {
+            droppedExtra += Array.isArray(item?.batch) ? item.batch.length : 1;
+          }
+          if (droppedExtra > 1) client.backpressureDroppedBulkCount += droppedExtra - 1;
+          this._shedClientBulkDelta(client, items[items.length - 1], bp, nowMs);
+        }
+      } else {
+        for (const item of client.pendingBulkDeltas.values()) all.push(item);
+        client.pendingBulkDeltas.clear();
+      }
     }
     if (all.length > 1) {
       all.sort((a, b) => a.seq - b.seq);
@@ -2478,9 +2688,13 @@ export class StreamHub {
   }
 
   _sendHeartbeats() {
+    const nowMs = Date.now();
     for (const client of [...this.clients.values()]) {
       if (client.ws.closed) {
         this._detachClient(client);
+        continue;
+      }
+      if (this._evaluateClientBackpressure(client, nowMs).state === 'closed') {
         continue;
       }
       // Allow up to 4 missed pings (80s) so backgrounded mobile clients waiting on phone-control

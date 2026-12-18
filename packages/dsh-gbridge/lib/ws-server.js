@@ -81,6 +81,8 @@ export class GbridgeWsConnection extends EventEmitter {
     this.meta = meta;
     this.closed = false;
     this._closeFrameExchanged = false;
+    this._backpressureActive = false;
+    this._drainWaitStartedAt = 0;
     this._chunks = (head && head.length > 0) ? [Buffer.from(head)] : [];
     this._bufferedBytes = (head && head.length > 0) ? head.length : 0;
     this._fragOpcode = null;
@@ -96,6 +98,11 @@ export class GbridgeWsConnection extends EventEmitter {
       }
     }
     socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('drain', () => {
+      this._backpressureActive = false;
+      this._drainWaitStartedAt = 0;
+      if (!this.closed) this.emit('drain');
+    });
     socket.on('error', (err) => {
       if (!this.closed) this.emit('error', err);
       this._markClosed(1006, 'socket error');
@@ -108,10 +115,29 @@ export class GbridgeWsConnection extends EventEmitter {
     }
   }
 
+  get bufferedAmount() {
+    if (this.closed || this.socket?.destroyed) return 0;
+    const len = this.socket?.writableLength;
+    return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
+  }
+
+  get backpressureDurationMs() {
+    if (this.closed || !this._drainWaitStartedAt) return 0;
+    return Math.max(0, Date.now() - this._drainWaitStartedAt);
+  }
+
   _safeWrite(buf) {
     if (this.closed || this.socket.destroyed) return false;
     try {
-      return this.socket.write(buf);
+      const ok = this.socket.write(buf);
+      if (!ok) {
+        if (!this._drainWaitStartedAt) this._drainWaitStartedAt = Date.now();
+        this._backpressureActive = true;
+      } else if (this.bufferedAmount === 0) {
+        this._backpressureActive = false;
+        this._drainWaitStartedAt = 0;
+      }
+      return ok;
     } catch {
       this._markClosed(1006, 'write error');
       return false;
@@ -190,6 +216,8 @@ export class GbridgeWsConnection extends EventEmitter {
   _markClosed(code, reason) {
     if (this.closed) return;
     this.closed = true;
+    this._backpressureActive = false;
+    this._drainWaitStartedAt = 0;
     this._chunks.length = 0;
     this._bufferedBytes = 0;
     this._fragChunks = [];

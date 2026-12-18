@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'models.dart';
 import 'raw_ws.dart';
+import 'reconnect_backoff.dart';
 import 'vanilla_normalizer.dart';
 
 /// Pure-Dart multiplexed WebSocket engine speaking stock `@deepseek-ai/dsh`'s
@@ -25,7 +26,15 @@ class VanillaDshMuxEngine {
     this.coalesceWindow = const Duration(milliseconds: 16),
     this.onAutoApprove,
     this.onPassWaterfall,
-  });
+    math.Random? reconnectRandom,
+  }) : _reconnectBackoff = ReconnectBackoff(
+          baseDelay: const Duration(milliseconds: 500),
+          maxDelay: const Duration(seconds: 30),
+          slowPollAfterAttempts: maxAutoReconnectAttempts,
+          slowPollMinDelay: const Duration(seconds: 24),
+          slowPollMaxDelay: const Duration(seconds: 30),
+          random: reconnectRandom,
+        );
 
   static const int maxAutoReconnectAttempts = 10;
 
@@ -51,7 +60,7 @@ class VanillaDshMuxEngine {
   final Map<String, _PendingVanillaInteraction> _pendingInteractions =
       <String, _PendingVanillaInteraction>{};
   final Map<String, _CoalescedDeltaBatch> _pendingDeltas = <String, _CoalescedDeltaBatch>{};
-  static final math.Random _jitterRng = math.Random();
+  final ReconnectBackoff _reconnectBackoff;
 
   GbridgeRawWebSocket? _ws;
   StreamSubscription<String>? _wsSub;
@@ -70,7 +79,6 @@ class VanillaDshMuxEngine {
   int _seq = 0;
   int _streamSeq = 0;
   int _connEpoch = 0;
-  int _reconnectAttempt = 0;
   bool _hasConnectedOnce = false;
   bool _disposed = false;
   bool _manualDisconnect = false;
@@ -115,6 +123,7 @@ class VanillaDshMuxEngine {
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
   ConnectionPhase get phase => _phase;
   int get lastSeq => _seq;
+  int get reconnectAttempt => _reconnectBackoff.attempt;
   String? get eventsClientId => _eventsClientId;
   String? get hostHome => _hostHome;
 
@@ -235,7 +244,7 @@ class VanillaDshMuxEngine {
 
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
       if (epoch != _connEpoch) return info;
-      _reconnectAttempt = 0;
+      _reconnectBackoff.reset();
       _startIdleWatchdog(epoch);
 
       // 3) Re-open every subscribed channel not already opened by handshake listeners.
@@ -266,7 +275,7 @@ class VanillaDshMuxEngine {
           if (willReconnect) {
             if (_pendingImmediateReconnect) {
               _pendingImmediateReconnect = false;
-              _reconnectAttempt = 0;
+              _reconnectBackoff.reset();
               _setPhase(ConnectionPhase.reconnecting);
               _scheduleReconnect(immediate: true);
             } else {
@@ -302,6 +311,7 @@ class VanillaDshMuxEngine {
   void _finishHandshake(int epoch, Completer<WelcomeInfo> completer) {
     if (epoch != _connEpoch || completer.isCompleted) return;
     _hasConnectedOnce = true;
+    _reconnectBackoff.reset();
     _setPhase(ConnectionPhase.connected);
     final welcome = WelcomeInfo(
       bootId: _bootId,
@@ -574,7 +584,7 @@ class VanillaDshMuxEngine {
       _pendingImmediateReconnect = false;
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
-      _reconnectAttempt = 0;
+      _reconnectBackoff.reset();
       unawaited(connect().catchError((_) => const WelcomeInfo(
             bootId: '',
             currentSeq: 0,
@@ -731,6 +741,9 @@ class VanillaDshMuxEngine {
     final type = msg['type']?.toString() ?? '';
     final streamId = msg['streamId']?.toString() ?? '';
     if (streamId.isEmpty) return;
+    if (_phase == ConnectionPhase.connected && _reconnectBackoff.attempt > 0) {
+      _reconnectBackoff.reset();
+    }
 
     // 1) One-shot stream responses (`workspace/follow`, `mcpManager/watch`, `job/list`).
     final oneShot = _oneShotWaiters[streamId];
@@ -1630,21 +1643,8 @@ class VanillaDshMuxEngine {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
-    final int delayMs;
-    if (immediate) {
-      delayMs = 0;
-    } else if (_reconnectAttempt >= maxAutoReconnectAttempts) {
-      // Adaptive infinite slow-poll (30s +/- 20%) so transient Wi-Fi loss or desktop sleep
-      // automatically recovers without draining battery or permanently bricking the session.
-      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4;
-      delayMs = (30000 * jitterFactor).round().clamp(24000, 36000);
-    } else {
-      final baseMs = (700 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(700, 15000);
-      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
-      delayMs = (baseMs * jitterFactor).round().clamp(500, 18000);
-    }
-    _reconnectAttempt++;
-    _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+    final delay = immediate ? Duration.zero : _reconnectBackoff.nextDelay();
+    _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
       if (_disposed || _manualDisconnect) return;
       connect().catchError((_) => const WelcomeInfo(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'models.dart';
@@ -58,6 +59,22 @@ class GbridgeHttpTransport {
     Object? body,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
+  }) async {
+    throw const GbridgeException(
+      status: 503,
+      code: 'gbridge/web_preview_only',
+      message: 'Direct socket transport is disabled in Flutter Web preview mode.',
+    );
+  }
+
+  Future<Map<String, dynamic>> requestJsonCancellable(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Object? body,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+    Future<void>? cancelSignal,
   }) async {
     throw const GbridgeException(
       status: 503,
@@ -133,6 +150,7 @@ class GbridgeStreamClient {
     this.coalesceMs = 16,
     this.toolOutputCoalesceMs = 100,
     this.autoReconnect = true,
+    math.Random? reconnectRandom,
   });
 
   final GbridgeHttpTransport transport;
@@ -152,6 +170,7 @@ class GbridgeStreamClient {
   ConnectionPhase get phase => ConnectionPhase.disconnected;
   WelcomeInfo? get lastWelcome => null;
   int get lastSeq => 0;
+  int get reconnectAttempt => 0;
 
   void attachVanillaMux(VanillaDshMuxEngine? engine) {}
 

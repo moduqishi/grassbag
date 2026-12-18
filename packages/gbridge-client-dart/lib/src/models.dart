@@ -98,6 +98,7 @@ class GbridgeException implements Exception {
   bool get isAuthError => status == 401 || status == 403;
   bool get isNotFound => status == 404;
   bool get isUnsupported => status == 501 || code == 'gbridge/endpoint_unsupported';
+  bool get isCancelled => code == 'gbridge/cancelled';
 
   @override
   String toString() => 'GbridgeException($status $code: $message)';

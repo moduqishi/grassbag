@@ -26,6 +26,8 @@
     "!test/workspace-search.test.mjs",
     "!test/patrol_r3_hardening.test.mjs",
     "!test/stream_throttle_and_checkpoint_diff.test.mjs",
+    "!test/search_abort_and_ws_backpressure.test.mjs",
+    "!test/gbridge-optimization-hardening.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

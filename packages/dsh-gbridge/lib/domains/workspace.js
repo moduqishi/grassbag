@@ -1097,31 +1097,69 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     });
   }, { domain: 'files' });
 
-  router.get('/workspaces/:id/files/search', async (_req, res, { params, searchParams, peer }) => {
+  router.get('/workspaces/:id/files/search', async (req, res, { params, searchParams, peer }) => {
     const q = searchParams.get('q');
     const regex = searchParams.get('regex');
     const caseSensitive = searchParams.get('caseSensitive');
     const globs = searchParams.getAll('glob');
     const maxResults = searchParams.get('maxResults');
     const subPath = searchParams.get('path');
-    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    if (!dirPath) {
-      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    const abortController = new AbortController();
+    const abortSearch = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    const onReqClose = () => {
+      if (!res.writableEnded && (!req.complete || req.destroyed || req.aborted)) {
+        abortSearch();
+      }
+    };
+    const onSocketClose = () => {
+      if (!res.writableEnded) {
+        abortSearch();
+      }
+    };
+    if (req?.aborted || req?.destroyed || res?.destroyed) {
+      abortSearch();
     }
-    // Enforce workspace containment before handing off to the search engine.
-    const { realBase } = assertContainedWorkspacePath(dirPath, subPath);
-    const result = await searchWorkspaceContent(realBase, {
-      q,
-      regex,
-      caseSensitive,
-      glob: globs.length > 0 ? globs : undefined,
-      maxResults,
-      path: subPath,
-    });
-    sendJson(res, 200, {
-      v: 1,
-      ...result,
-    });
+    req?.on?.('aborted', abortSearch);
+    req?.on?.('close', onReqClose);
+    res?.on?.('close', abortSearch);
+    req?.socket?.on?.('close', onSocketClose);
+    try {
+      const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+      if (abortController.signal.aborted) return;
+      if (!dirPath) {
+        throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+      }
+      // Enforce workspace containment before handing off to the search engine.
+      const { realBase } = assertContainedWorkspacePath(dirPath, subPath);
+      const result = await searchWorkspaceContent(realBase, {
+        q,
+        regex,
+        caseSensitive,
+        glob: globs.length > 0 ? globs : undefined,
+        maxResults,
+        path: subPath,
+        signal: abortController.signal,
+      });
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
+      sendJson(res, 200, {
+        v: 1,
+        ...result,
+      });
+    } catch (err) {
+      if (err?.code === 'gbridge/search_aborted' && (abortController.signal.aborted || res.writableEnded || res.destroyed)) {
+        return;
+      }
+      throw err;
+    } finally {
+      req?.off?.('aborted', abortSearch);
+      req?.off?.('close', onReqClose);
+      res?.off?.('close', abortSearch);
+      req?.socket?.off?.('close', onSocketClose);
+    }
   }, { domain: 'files' });
 
   router.get('/workspaces/:id/files/read', async (_req, res, { params, searchParams, peer }) => {

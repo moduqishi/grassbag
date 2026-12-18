@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:flutter/gestures.dart'
     show
         GestureDisposition,
@@ -93,9 +94,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _olderHistoryArmed = true;
   ChatSessionScope? _olderHistoryRequestScope;
   final _composerHeightNotifier = ValueNotifier<double>(108.0);
+  static const Duration _inChatSearchDebounceDelay = Duration(milliseconds: 120);
+  static const Duration _inChatSearchStreamThrottleDelay = Duration(milliseconds: 250);
+
   final _inChatSearchCtrl = TextEditingController();
   final _inChatSearchFocus = FocusNode();
   final _shellShortcutFocus = FocusNode(debugLabel: 'grassbag-shell-shortcuts');
+  final _inChatSearchMatchesNotifier = ValueNotifier<List<InChatSearchHit>>(const []);
+  final _inChatSearchCache = GrassBagInChatSearchCache();
   bool _inChatSearchOpen = false;
   String _inChatSearchQuery = '';
   int _inChatSearchCursor = 0;
@@ -104,6 +110,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   String? _highlightedTurnId;
   Timer? _highlightClearTimer;
   Timer? _inChatSearchDebounceTimer;
+  Timer? _inChatSearchThrottleTimer;
+  DateTime? _lastInChatSearchScanAt;
+  bool _jobsRouteOpen = false;
   DateTime? _lastBackPressedAt;
   bool _androidComposerHadSoftKeyboard = false;
 
@@ -503,7 +512,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     WidgetsBinding.instance.removeObserver(this);
     _phoneDrawerPrewarmTimer?.cancel();
     _highlightClearTimer?.cancel();
+    _highlightClearTimer = null;
     _inChatSearchDebounceTimer?.cancel();
+    _inChatSearchDebounceTimer = null;
+    _inChatSearchThrottleTimer?.cancel();
+    _inChatSearchThrottleTimer = null;
+    _inChatSearchCache.reset();
+    _inChatSearchMatchesNotifier.dispose();
     _inChatSearchCtrl.dispose();
     _inChatSearchFocus.dispose();
     _shellShortcutFocus.dispose();
@@ -1118,37 +1133,200 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         );
   }
 
-  List<({String turnId, int occInTurn, double relOffset})> _computeInChatSearchHits(
-    List<NormalizedTurn> turns,
-    String rawQuery,
-  ) {
-    final q = rawQuery.trim().toLowerCase();
-    if (q.isEmpty) return const [];
-    final hits = <({String turnId, int occInTurn, double relOffset})>[];
-    for (final turn in turns) {
-      final offsets = locateSearchOccurrencesInTurn(turn, q);
-      if (offsets.isNotEmpty) {
-        for (var k = 0; k < offsets.length; k++) {
-          hits.add((turnId: turn.turnId, occInTurn: k, relOffset: offsets[k]));
-        }
-        continue;
-      }
-      // Fallback check for notice / action-card steps not weighted in locateSearchOccurrencesInTurn
-      final extraHit = turn.steps.any((step) {
-        return switch (step) {
-          NoticeStep s => s.text.toLowerCase().contains(q),
-          ActionCardStep s =>
-            (s.sdui['title']?.toString().toLowerCase().contains(q) ?? false) ||
-                (s.sdui['text']?.toString().toLowerCase().contains(q) ?? false) ||
-                (s.sdui['summary']?.toString().toLowerCase().contains(q) ?? false),
-          _ => false,
-        };
+  void _clearHighlightedTurn({bool notify = true}) {
+    _highlightClearTimer?.cancel();
+    _highlightClearTimer = null;
+    if (_highlightedTurnId == null && _activeOccurrenceInTurn == 0) return;
+    if (notify && mounted) {
+      setState(() {
+        _highlightedTurnId = null;
+        _activeOccurrenceInTurn = 0;
       });
-      if (extraHit) {
-        hits.add((turnId: turn.turnId, occInTurn: 0, relOffset: 0.4));
+    } else {
+      _highlightedTurnId = null;
+      _activeOccurrenceInTurn = 0;
+    }
+  }
+
+  void _openJobsPage() {
+    if (!mounted || widget.isSplashCovered || _jobsRouteOpen) return;
+    _dismissKeyboardAndPopovers();
+    if (_drawerCtrl.value > 0.01) {
+      _animateDrawerTo(0.0);
+    }
+    _jobsRouteOpen = true;
+    try {
+      unawaited(
+        Navigator.of(context)
+            .push(
+              GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+            )
+            .whenComplete(() {
+              _jobsRouteOpen = false;
+            }),
+      );
+    } catch (_) {
+      _jobsRouteOpen = false;
+      rethrow;
+    }
+  }
+
+  List<InChatSearchHit> _commitInChatSearchQuery(
+    String rawQuery, {
+    bool jumpToLatest = false,
+    bool preserveHighlighted = false,
+  }) {
+    if (rawQuery.trim().isEmpty) {
+      _inChatSearchCache.reset();
+      if (_inChatSearchMatchesNotifier.value.isNotEmpty) {
+        _inChatSearchMatchesNotifier.value = const [];
+      }
+      if (_inChatSearchQuery.isNotEmpty ||
+          _inChatSearchCursor != 0 ||
+          _highlightedTurnId != null ||
+          _activeOccurrenceInTurn != 0) {
+        setState(() {
+          _inChatSearchQuery = '';
+          _inChatSearchCursor = 0;
+          _activeOccurrenceInTurn = 0;
+          _highlightedTurnId = null;
+        });
+      }
+      return const [];
+    }
+
+    final turns = ref.read(appProvider).turns;
+    final matches = _inChatSearchCache.compute(turns, rawQuery);
+    _lastInChatSearchScanAt = DateTime.now();
+    if (!GrassBagInChatSearchCache.hitsEqual(_inChatSearchMatchesNotifier.value, matches)) {
+      _inChatSearchMatchesNotifier.value = matches;
+    }
+
+    var nextCursor = _inChatSearchCursor;
+    if (matches.isEmpty) {
+      nextCursor = 0;
+    } else if (jumpToLatest) {
+      nextCursor = matches.length - 1;
+    } else if (preserveHighlighted && _highlightedTurnId != null) {
+      final keptIdx = matches.indexWhere(
+        (m) => m.turnId == _highlightedTurnId && m.occInTurn == _activeOccurrenceInTurn,
+      );
+      nextCursor = keptIdx >= 0 ? keptIdx : nextCursor.clamp(0, matches.length - 1);
+    } else {
+      nextCursor = nextCursor.clamp(0, matches.length - 1);
+    }
+
+    final shouldClearHighlight = matches.isEmpty &&
+        (_highlightedTurnId != null || _activeOccurrenceInTurn != 0);
+    if (_inChatSearchQuery != rawQuery ||
+        _inChatSearchCursor != nextCursor ||
+        shouldClearHighlight) {
+      setState(() {
+        _inChatSearchQuery = rawQuery;
+        _inChatSearchCursor = nextCursor;
+        if (matches.isEmpty) {
+          _highlightedTurnId = null;
+          _activeOccurrenceInTurn = 0;
+        }
+      });
+    }
+
+    if (jumpToLatest && matches.isNotEmpty) {
+      final latest = matches[nextCursor];
+      _jumpToTurnById(
+        latest.turnId,
+        relativeTurnOffset: latest.relOffset,
+        occurrenceInTurn: latest.occInTurn,
+      );
+    }
+    return matches;
+  }
+
+  void _onInChatSearchChanged(String rawQuery) {
+    _inChatSearchDebounceTimer?.cancel();
+    _inChatSearchDebounceTimer = null;
+    _inChatSearchThrottleTimer?.cancel();
+    _inChatSearchThrottleTimer = null;
+
+    if (rawQuery.trim().isEmpty) {
+      _commitInChatSearchQuery('');
+      return;
+    }
+
+    _inChatSearchDebounceTimer = Timer(_inChatSearchDebounceDelay, () {
+      _inChatSearchDebounceTimer = null;
+      if (!mounted || !_inChatSearchOpen) return;
+      _commitInChatSearchQuery(_inChatSearchCtrl.text, jumpToLatest: true);
+    });
+  }
+
+  void _scheduleInChatSearchRefreshForTurnsChange() {
+    if (!_inChatSearchOpen) return;
+    if (_inChatSearchDebounceTimer?.isActive ?? false) return;
+    final liveQuery = _inChatSearchQuery;
+    if (liveQuery.trim().isEmpty) return;
+    if (_inChatSearchThrottleTimer?.isActive ?? false) return;
+
+    final isStreaming = ref.read(appProvider).isStreaming;
+    final now = DateTime.now();
+    final elapsed = _lastInChatSearchScanAt == null
+        ? _inChatSearchStreamThrottleDelay
+        : now.difference(_lastInChatSearchScanAt!);
+
+    if (!isStreaming && elapsed >= _inChatSearchStreamThrottleDelay) {
+      _commitInChatSearchQuery(liveQuery, preserveHighlighted: true);
+      return;
+    }
+
+    final wait = isStreaming
+        ? _inChatSearchStreamThrottleDelay
+        : (_inChatSearchStreamThrottleDelay - elapsed);
+    _inChatSearchThrottleTimer = Timer(
+      wait > Duration.zero ? wait : _inChatSearchStreamThrottleDelay,
+      () {
+        _inChatSearchThrottleTimer = null;
+        if (!mounted || !_inChatSearchOpen) return;
+        if (_inChatSearchDebounceTimer?.isActive ?? false) return;
+        if (_inChatSearchQuery.trim().isEmpty) return;
+        _commitInChatSearchQuery(_inChatSearchQuery, preserveHighlighted: true);
+      },
+    );
+  }
+
+  Future<void> _handleInChatSearchLoadOlderTurns() async {
+    await _handleLoadOlderTurns();
+    if (!mounted || !_inChatSearchOpen) return;
+    final rawInput = _inChatSearchCtrl.text;
+    if (rawInput.trim().isEmpty) return;
+    _inChatSearchDebounceTimer?.cancel();
+    _inChatSearchDebounceTimer = null;
+    _inChatSearchThrottleTimer?.cancel();
+    _inChatSearchThrottleTimer = null;
+    final prevId = _highlightedTurnId;
+    final prevOcc = _activeOccurrenceInTurn;
+    final matches = _commitInChatSearchQuery(rawInput);
+    final keptIdx = prevId != null
+        ? matches.indexWhere(
+            (m) => m.turnId == prevId && m.occInTurn == prevOcc,
+          )
+        : -1;
+    if (keptIdx >= 0) {
+      if (_inChatSearchCursor != keptIdx) {
+        setState(() => _inChatSearchCursor = keptIdx);
+      }
+    } else {
+      if (_inChatSearchCursor != 0) {
+        setState(() => _inChatSearchCursor = 0);
+      }
+      if (matches.isNotEmpty) {
+        final first = matches.first;
+        _jumpToTurnById(
+          first.turnId,
+          relativeTurnOffset: first.relOffset,
+          occurrenceInTurn: first.occInTurn,
+        );
       }
     }
-    return hits;
   }
 
   void _openInChatSearch() {
@@ -1163,8 +1341,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _closeInChatSearch() {
-    if (!_inChatSearchOpen) return;
     _inChatSearchDebounceTimer?.cancel();
+    _inChatSearchDebounceTimer = null;
+    _inChatSearchThrottleTimer?.cancel();
+    _inChatSearchThrottleTimer = null;
+    _inChatSearchCache.reset();
+    if (_inChatSearchMatchesNotifier.value.isNotEmpty) {
+      _inChatSearchMatchesNotifier.value = const [];
+    }
+    _highlightClearTimer?.cancel();
+    _highlightClearTimer = null;
+    if (!_inChatSearchOpen) {
+      _clearHighlightedTurn();
+      return;
+    }
     _inChatSearchFocus.unfocus();
     setState(() {
       _inChatSearchOpen = false;
@@ -1421,8 +1611,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _stepInChatSearchMatch(int delta) {
-    final turns = ref.read(appProvider).turns;
-    final matches = _computeInChatSearchHits(turns, _inChatSearchQuery);
+    final rawInput = _inChatSearchCtrl.text;
+    if (rawInput.trim().isEmpty) return;
+    final pendingRefresh = (_inChatSearchDebounceTimer?.isActive ?? false) ||
+        (_inChatSearchThrottleTimer?.isActive ?? false) ||
+        _inChatSearchQuery != rawInput ||
+        _inChatSearchCache.cachedNormalizedQuery != rawInput.trim().toLowerCase();
+    final matches = pendingRefresh
+        ? (() {
+            _inChatSearchDebounceTimer?.cancel();
+            _inChatSearchDebounceTimer = null;
+            _inChatSearchThrottleTimer?.cancel();
+            _inChatSearchThrottleTimer = null;
+            return _commitInChatSearchQuery(rawInput, preserveHighlighted: true);
+          })()
+        : _inChatSearchMatchesNotifier.value;
     if (matches.isEmpty) return;
     final next = (_inChatSearchCursor + delta) % matches.length;
     final normalized = next < 0 ? next + matches.length : next;
@@ -2257,9 +2460,27 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           onOpenSchedules: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const SchedulesPage()),
           ),
-          onOpenJobs: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
-          ),
+          onOpenJobs: () {
+            if (_jobsRouteOpen) {
+              Navigator.of(featCtx).pop();
+              return;
+            }
+            _jobsRouteOpen = true;
+            try {
+              unawaited(
+                Navigator.of(featCtx)
+                    .pushReplacement(
+                      GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+                    )
+                    .whenComplete(() {
+                      _jobsRouteOpen = false;
+                    }),
+              );
+            } catch (_) {
+              _jobsRouteOpen = false;
+              rethrow;
+            }
+          },
           onOpenSdui: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
           ),
@@ -2703,7 +2924,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
     void resetScrollAnchoring() {
       _resetOlderHistoryTrigger();
+      _activeTypingCount = 0;
       _disarmStreamBottomPin();
+      _clearHighlightedTurn();
       _lastMaxScrollExtent = 0.0;
       _upwardScrollAccum = 0.0;
       _animatedTurnIds.clear();
@@ -2744,12 +2967,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       !next.$2!.startsWith('pending-session-')));
           if (!isPendingPromotion) {
             _lastAnchoredSessionKey = null;
+            _activeTypingCount = 0;
+            _disarmStreamBottomPin();
+            _closeInChatSearch();
           }
           if (!isPendingPromotion && _editingContextNotifier.value != null) {
             _editingContextNotifier.value = null;
-          }
-          if (!isPendingPromotion && _inChatSearchOpen) {
-            _closeInChatSearch();
           }
           if (_showScrollToBottomNotifier.value) {
             _showScrollToBottomNotifier.value = false;
@@ -2770,6 +2993,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (prev != null && next != prev) {
         _lastAnchoredSessionKey = null;
         resetScrollAnchoring();
+        _closeInChatSearch();
         if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
         if (_editingContextNotifier.value != null) _editingContextNotifier.value = null;
         final isDesktop = kIsWeb ||
@@ -2802,6 +3026,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (prev != null && prev != next) {
         _lastAnchoredSessionKey = null;
         resetScrollAnchoring();
+        _closeInChatSearch();
         clearTurnProcessCaches();
         if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
         if (_editingContextNotifier.value != null) _editingContextNotifier.value = null;
@@ -2809,13 +3034,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     });
 
     ref.listen<int>(appProvider.select((s) => s.openJobsSignal), (prev, next) {
-      if (prev != null && next != prev && mounted) {
-        if (_drawerCtrl.value > 0.01) {
-          _animateDrawerTo(0.0);
-        }
-        Navigator.of(context).push(
-          GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
-        );
+      if (prev != null && next != prev) {
+        _openJobsPage();
+      }
+    });
+
+    // Refresh active in-chat search hits via incremental cache + 250ms streaming throttle
+    // without ever watching `s.turns` in `build()`!
+    ref.listen<List<NormalizedTurn>>(appProvider.select((s) => s.turns), (prev, next) {
+      if (!identical(prev, next)) {
+        _scheduleInChatSearchRefreshForTurnsChange();
       }
     });
 
@@ -2896,6 +3124,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       } else if (next == true && _userScrolledAway) {
         _refreshScrollToBottomVisibility();
       } else if (prev == true && next == false) {
+        if (_inChatSearchOpen &&
+            _inChatSearchQuery.trim().isNotEmpty &&
+            !(_inChatSearchDebounceTimer?.isActive ?? false) &&
+            (_inChatSearchThrottleTimer?.isActive ?? false)) {
+          _inChatSearchThrottleTimer?.cancel();
+          _inChatSearchThrottleTimer = null;
+          _commitInChatSearchQuery(_inChatSearchQuery, preserveHighlighted: true);
+        }
         if (!_userScrolledAway) {
           _armStreamBottomPin(settleWindowMs: 420);
           _handleLargeStreamGrowth();
@@ -4005,71 +4241,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   query: _inChatSearchQuery,
                                   cursor: _inChatSearchCursor,
                                   tier: shellSlice.glassTier,
-                                  computeMatches: _computeInChatSearchHits,
-                                  onChanged: (q) {
-                                    final turns = ref.read(appProvider).turns;
-                                    final matches = _computeInChatSearchHits(turns, q);
-                                    _inChatSearchDebounceTimer?.cancel();
-                                    final initialIdx = matches.isNotEmpty ? matches.length - 1 : 0;
-                                    setState(() {
-                                      _inChatSearchQuery = q;
-                                      _inChatSearchCursor = initialIdx;
-                                      if (matches.isEmpty) {
-                                        _highlightedTurnId = null;
-                                        _activeOccurrenceInTurn = 0;
-                                      }
-                                    });
-                                    if (matches.isNotEmpty) {
-                                      _inChatSearchDebounceTimer = Timer(
-                                        const Duration(milliseconds: 120),
-                                        () {
-                                          if (!mounted || !_inChatSearchOpen) return;
-                                          final liveMatches = _computeInChatSearchHits(
-                                            ref.read(appProvider).turns,
-                                            _inChatSearchQuery,
-                                          );
-                                          if (liveMatches.isNotEmpty) {
-                                            final targetIdx = liveMatches.length - 1;
-                                            if (_inChatSearchCursor != targetIdx) {
-                                              setState(() => _inChatSearchCursor = targetIdx);
-                                            }
-                                            final latest = liveMatches[targetIdx];
-                                            _jumpToTurnById(
-                                              latest.turnId,
-                                              relativeTurnOffset: latest.relOffset,
-                                              occurrenceInTurn: latest.occInTurn,
-                                            );
-                                          }
-                                        },
-                                      );
-                                    }
-                                  },
+                                  matchesListenable: _inChatSearchMatchesNotifier,
+                                  onChanged: _onInChatSearchChanged,
                                   onStep: _stepInChatSearchMatch,
                                   onClose: _closeInChatSearch,
-                                  onLoadOlderTurns: _handleLoadOlderTurns,
-                                  onLoadedOlderMatches: (matches) {
-                                    if (!mounted) return;
-                                    final prevId = _highlightedTurnId;
-                                    final prevOcc = _activeOccurrenceInTurn;
-                                    final keptIdx = prevId != null
-                                        ? matches.indexWhere(
-                                            (m) => m.turnId == prevId && m.occInTurn == prevOcc,
-                                          )
-                                        : -1;
-                                    if (keptIdx >= 0) {
-                                      setState(() => _inChatSearchCursor = keptIdx);
-                                    } else {
-                                      setState(() => _inChatSearchCursor = 0);
-                                      if (matches.isNotEmpty) {
-                                        final first = matches.first;
-                                        _jumpToTurnById(
-                                          first.turnId,
-                                          relativeTurnOffset: first.relOffset,
-                                          occurrenceInTurn: first.occInTurn,
-                                        );
-                                      }
-                                    }
-                                  },
+                                  onLoadOlderTurns: _handleInChatSearchLoadOlderTurns,
                                 ),
                               ),
                             ),
@@ -4623,9 +4799,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       context,
                       ref,
                       backgroundOnly: true,
-                      onOpenJobs: () => Navigator.of(context).push(
-                        GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
-                      ),
+                      onOpenJobs: _openJobsPage,
                       onOpenHosts: () => _openSettings(
                         initialSection: SettingsSection.hosts,
                         hostDetailId: shellSlice.hostId,
@@ -8481,6 +8655,197 @@ class _BackgroundApprovalBannerPillState
   }
 }
 
+typedef InChatSearchHit = ({String turnId, int occInTurn, double relOffset});
+
+/// Incremental, content-fingerprinted cache for in-chat search hits.
+///
+/// Avoids rescanning unchanged historical turns during streaming or unrelated rebuilds:
+/// - Unchanged turns hit an O(1) pointer/content-equality check and reuse cached per-turn hits.
+/// - Only turns whose searchable text actually changed are scanned.
+/// - Fully clears cached turn references on [reset] so old conversations are never retained.
+@visibleForTesting
+class GrassBagInChatSearchCache {
+  GrassBagInChatSearchCache({
+    List<InChatSearchHit> Function(NormalizedTurn turn, String normalizedQuery)? scanTurn,
+  }) : _scanTurn = scanTurn ?? scanInChatSearchHitsForTurn;
+
+  final List<InChatSearchHit> Function(NormalizedTurn turn, String normalizedQuery) _scanTurn;
+
+  String _cachedNormalizedQuery = '';
+  List<NormalizedTurn>? _lastTurnsRef;
+  List<InChatSearchHit> _cachedHits = const [];
+  final Map<String, ({NormalizedTurn turn, List<InChatSearchHit> hits})> _perTurnCache =
+      <String, ({NormalizedTurn turn, List<InChatSearchHit> hits})>{};
+
+  @visibleForTesting
+  int debugTurnScanCount = 0;
+
+  @visibleForTesting
+  int debugComputeCallCount = 0;
+
+  String get cachedNormalizedQuery => _cachedNormalizedQuery;
+  List<InChatSearchHit> get cachedHits => _cachedHits;
+
+  static List<InChatSearchHit> scanInChatSearchHitsForTurn(
+    NormalizedTurn turn,
+    String normalizedQuery,
+  ) {
+    if (normalizedQuery.isEmpty) return const [];
+    final offsets = locateSearchOccurrencesInTurn(turn, normalizedQuery);
+    if (offsets.isNotEmpty) {
+      return <InChatSearchHit>[
+        for (var k = 0; k < offsets.length; k++)
+          (turnId: turn.turnId, occInTurn: k, relOffset: offsets[k]),
+      ];
+    }
+    // Fallback check for notice / action-card steps not weighted in locateSearchOccurrencesInTurn
+    final extraHit = turn.steps.any((step) {
+      return switch (step) {
+        NoticeStep s => s.text.toLowerCase().contains(normalizedQuery),
+        ActionCardStep s =>
+          (s.sdui['title']?.toString().toLowerCase().contains(normalizedQuery) ?? false) ||
+              (s.sdui['text']?.toString().toLowerCase().contains(normalizedQuery) ?? false) ||
+              (s.sdui['summary']?.toString().toLowerCase().contains(normalizedQuery) ?? false),
+        _ => false,
+      };
+    });
+    if (extraHit) {
+      return <InChatSearchHit>[
+        (turnId: turn.turnId, occInTurn: 0, relOffset: 0.4),
+      ];
+    }
+    return const [];
+  }
+
+  static bool _searchableStepEquals(Object a, Object b) {
+    if (identical(a, b)) return true;
+    if (a.runtimeType != b.runtimeType) return false;
+    return switch ((a, b)) {
+      (ReasoningStep x, ReasoningStep y) => x.text == y.text,
+      (ToolStep x, ToolStep y) =>
+        x.name == y.name && x.title == y.title && x.summary == y.summary,
+      (NoticeStep x, NoticeStep y) => x.text == y.text,
+      (ActionCardStep x, ActionCardStep y) =>
+        x.sdui['title'] == y.sdui['title'] &&
+        x.sdui['text'] == y.sdui['text'] &&
+        x.sdui['summary'] == y.sdui['summary'],
+      _ => true,
+    };
+  }
+
+  static bool _turnSearchableContentEquals(NormalizedTurn a, NormalizedTurn b) {
+    if (identical(a, b)) return true;
+    if (a.turnId != b.turnId ||
+        a.userMessage?.text != b.userMessage?.text ||
+        a.assistantText != b.assistantText ||
+        a.errorMessage != b.errorMessage) {
+      return false;
+    }
+    if (identical(a.steps, b.steps)) return true;
+    if (a.steps.length != b.steps.length) return false;
+    for (var i = 0; i < a.steps.length; i++) {
+      if (!_searchableStepEquals(a.steps[i], b.steps[i])) return false;
+    }
+    return true;
+  }
+
+  static bool hitsEqual(List<InChatSearchHit> a, List<InChatSearchHit> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  List<InChatSearchHit> compute(List<NormalizedTurn> turns, String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) {
+      reset();
+      return const [];
+    }
+    if (q == _cachedNormalizedQuery && identical(_lastTurnsRef, turns)) {
+      return _cachedHits;
+    }
+    debugComputeCallCount++;
+    if (q != _cachedNormalizedQuery) {
+      _perTurnCache.clear();
+      _cachedNormalizedQuery = q;
+    }
+    final nextCache = <String, ({NormalizedTurn turn, List<InChatSearchHit> hits})>{};
+    final hits = <InChatSearchHit>[];
+    for (final turn in turns) {
+      final prev = _perTurnCache[turn.turnId];
+      final List<InChatSearchHit> turnHits;
+      if (prev != null && _turnSearchableContentEquals(prev.turn, turn)) {
+        turnHits = prev.hits;
+      } else {
+        debugTurnScanCount++;
+        turnHits = _scanTurn(turn, q);
+      }
+      nextCache[turn.turnId] = (turn: turn, hits: turnHits);
+      if (turnHits.isNotEmpty) {
+        hits.addAll(turnHits);
+      }
+    }
+    _perTurnCache
+      ..clear()
+      ..addAll(nextCache);
+    _lastTurnsRef = turns;
+    if (!hitsEqual(_cachedHits, hits)) {
+      _cachedHits = List<InChatSearchHit>.unmodifiable(hits);
+    }
+    return _cachedHits;
+  }
+
+  void reset() {
+    _cachedNormalizedQuery = '';
+    _lastTurnsRef = null;
+    _cachedHits = const [];
+    _perTurnCache.clear();
+  }
+}
+
+@visibleForTesting
+int debugInChatSearchComputeCountOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._inChatSearchCache.debugComputeCallCount;
+
+@visibleForTesting
+int debugInChatSearchTurnScanCountOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._inChatSearchCache.debugTurnScanCount;
+
+@visibleForTesting
+int debugActiveTypingCountOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._activeTypingCount;
+
+@visibleForTesting
+bool debugStickToBottomOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._scrollCtrl.stickToBottom;
+
+@visibleForTesting
+void debugSimulateTypingActiveChanged(State<GrassBagShell> state, bool active) =>
+    (state as _GrassBagShellState)._handleTypingActiveChanged(active);
+
+@visibleForTesting
+String? debugHighlightedTurnIdOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._highlightedTurnId;
+
+@visibleForTesting
+bool debugHasActiveHighlightTimerOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._highlightClearTimer?.isActive ?? false;
+
+@visibleForTesting
+void debugJumpToTurnById(
+  State<GrassBagShell> state,
+  String turnId, {
+  bool highlight = true,
+}) =>
+    (state as _GrassBagShellState)._jumpToTurnById(turnId, highlight: highlight);
+
+@visibleForTesting
+bool debugJobsRouteOpenOf(State<GrassBagShell> state) =>
+    (state as _GrassBagShellState)._jobsRouteOpen;
+
 /// Compact floating Liquid Glass In-Chat Search bar (`Cmd/Ctrl+F`, visible top search button, or header menu).
 /// Explicitly displays loaded search scope and offers 1-tap "加载更早继续搜" when older turns exist.
 class _InChatSearchBar extends ConsumerWidget {
@@ -8490,12 +8855,11 @@ class _InChatSearchBar extends ConsumerWidget {
     required this.query,
     required this.cursor,
     required this.tier,
-    required this.computeMatches,
+    required this.matchesListenable,
     required this.onChanged,
     required this.onStep,
     required this.onClose,
     this.onLoadOlderTurns,
-    this.onLoadedOlderMatches,
   });
 
   final TextEditingController controller;
@@ -8503,314 +8867,306 @@ class _InChatSearchBar extends ConsumerWidget {
   final String query;
   final int cursor;
   final GrassBagGlassTier tier;
-  final List<({String turnId, int occInTurn, double relOffset})> Function(
-    List<NormalizedTurn>,
-    String,
-  ) computeMatches;
+  final ValueListenable<List<InChatSearchHit>> matchesListenable;
   final ValueChanged<String> onChanged;
   final ValueChanged<int> onStep;
   final VoidCallback onClose;
   final Future<void> Function()? onLoadOlderTurns;
-  final ValueChanged<List<({String turnId, int occInTurn, double relOffset})>>?
-      onLoadedOlderMatches;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final slice = ref.watch(
       appProvider.select(
         (s) => (
-          turns: s.turns,
+          turnsCount: s.turns.length,
           hasMoreTurns: s.hasMoreTurns,
           loadingOlderTurns: s.loadingOlderTurns,
         ),
       ),
     );
     final ctrl = ref.read(appProvider.notifier);
-    final turns = slice.turns;
-    final matches = computeMatches(turns, query);
     final t = GrassBagTokens.of(context);
     final hasQuery = query.trim().isNotEmpty;
-    final countLabel = !hasQuery
-        ? ''
-        : (matches.isEmpty
-            ? '0 / 0'
-            : '${(cursor % matches.length) + 1} / ${matches.length}');
     final placeholder = slice.hasMoreTurns
-        ? '在已加载的 ${turns.length} 轮中搜索…'
-        : '搜索本对话全部 ${turns.length} 轮…';
-    return GrassBagGlass(
-      tier: tier,
-      borderRadius: 22,
-      elevated: true,
-      interactiveGlow: false,
-      padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+        ? '在已加载的 ${slice.turnsCount} 轮中搜索…'
+        : '搜索本对话全部 ${slice.turnsCount} 轮…';
+    return ValueListenableBuilder<List<InChatSearchHit>>(
+      valueListenable: matchesListenable,
+      builder: (context, matches, _) {
+        final countLabel = !hasQuery
+            ? ''
+            : (matches.isEmpty
+                ? '0 / 0'
+                : '${(cursor % matches.length) + 1} / ${matches.length}');
+        return GrassBagGlass(
+          tier: tier,
+          borderRadius: 22,
+          elevated: true,
+          interactiveGlow: false,
+          padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Icon(CupertinoIcons.search, size: 15, color: t.text3),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Focus(
-                  canRequestFocus: false,
-                  skipTraversal: true,
-                  onKeyEvent: (_, event) {
-                    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-                      return KeyEventResult.ignored;
-                    }
-                    final composing = controller.value.composing;
-                    if (composing.isValid && !composing.isCollapsed) {
-                      return KeyEventResult.ignored;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                      if (matches.isNotEmpty) onStep(-1);
-                      return KeyEventResult.handled;
-                    }
-                    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-                      if (matches.isNotEmpty) onStep(1);
-                      return KeyEventResult.handled;
-                    }
-                    if (event is KeyDownEvent &&
-                        (event.logicalKey == LogicalKeyboardKey.enter ||
-                            event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
-                        HardwareKeyboard.instance.isShiftPressed) {
-                      if (matches.isNotEmpty) onStep(-1);
-                      return KeyEventResult.handled;
-                    }
-                    return KeyEventResult.ignored;
-                  },
-                  child: CupertinoTextField(
-                    controller: controller,
-                    focusNode: focusNode,
-                    placeholder: placeholder,
-                    placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
-                    style: TextStyle(fontSize: 13.5, color: t.text),
-                    cursorColor: t.primary,
-                    contextMenuBuilder: buildGrassBagEditableContextMenu,
-                    decoration: const BoxDecoration(),
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    textInputAction: TextInputAction.search,
-                    onChanged: onChanged,
-                    onSubmitted: (_) => onStep(1),
-                  ),
-                ),
-              ),
-              AnimatedSize(
-                duration: GrassBagMotion.duration(
-                  context,
-                  const Duration(milliseconds: 160),
-                  reduced: const Duration(milliseconds: 1),
-                ),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.centerRight,
-                child: hasQuery
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(width: 6),
-                          Text(
-                            countLabel,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: matches.isEmpty ? t.err : t.text3,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Tooltip(
-                            message: '清空搜索词',
-                            excludeFromSemantics: true,
-                            child: Semantics(
-                              button: true,
-                              label: '清空搜索词',
-                              child: GrassBagSpringTap(
-                                haptic: true,
-                                enablePointerGlow: false,
-                                minHitWidth: 36,
-                                minHitHeight: 38,
-                                onTap: () {
-                                  controller.clear();
-                                  onChanged('');
-                                  focusNode.requestFocus();
-                                },
-                                child: SizedBox(
-                                  width: 34,
-                                  height: 36,
-                                  child: Center(
-                                    child: Icon(
-                                      CupertinoIcons.clear_circled_solid,
-                                      size: 15,
-                                      color: t.text3.withValues(alpha: 0.78),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Container(
-                            width: 0.6,
-                            height: 16,
-                            margin: const EdgeInsets.symmetric(horizontal: 5),
-                            color: t.sep,
-                          ),
-                          Tooltip(
-                            message: '上一条匹配（Shift+Enter）',
-                            excludeFromSemantics: true,
-                            child: Semantics(
-                              button: true,
-                              enabled: matches.isNotEmpty,
-                              label: '上一条匹配',
-                              child: GrassBagSpringTap(
-                                enabled: matches.isNotEmpty,
-                                haptic: true,
-                                enablePointerGlow: false,
-                                minHitWidth: 38,
-                                minHitHeight: 38,
-                                onTap: () => onStep(-1),
-                                child: SizedBox(
-                                  width: 36,
-                                  height: 36,
-                                  child: Center(
-                                    child: Icon(
-                                      CupertinoIcons.chevron_up,
-                                      size: 15,
-                                      color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Tooltip(
-                            message: '下一条匹配（Enter）',
-                            excludeFromSemantics: true,
-                            child: Semantics(
-                              button: true,
-                              enabled: matches.isNotEmpty,
-                              label: '下一条匹配',
-                              child: GrassBagSpringTap(
-                                enabled: matches.isNotEmpty,
-                                haptic: true,
-                                enablePointerGlow: false,
-                                minHitWidth: 38,
-                                minHitHeight: 38,
-                                onTap: () => onStep(1),
-                                child: SizedBox(
-                                  width: 36,
-                                  height: 36,
-                                  child: Center(
-                                    child: Icon(
-                                      CupertinoIcons.chevron_down,
-                                      size: 15,
-                                      color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                        ],
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              Tooltip(
-                message: '关闭搜索',
-                excludeFromSemantics: true,
-                child: Semantics(
-                  button: true,
-                  label: '关闭搜索',
-                  child: GrassBagSpringTap(
-                    haptic: true,
-                    enablePointerGlow: false,
-                    minHitWidth: 38,
-                    minHitHeight: 38,
-                    onTap: onClose,
-                    child: SizedBox(
-                      width: 36,
-                      height: 36,
-                      child: Center(
-                        child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
+              Row(
+                children: [
+                  Icon(CupertinoIcons.search, size: 15, color: t.text3),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Focus(
+                      canRequestFocus: false,
+                      skipTraversal: true,
+                      onKeyEvent: (_, event) {
+                        if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+                          return KeyEventResult.ignored;
+                        }
+                        final composing = controller.value.composing;
+                        if (composing.isValid && !composing.isCollapsed) {
+                          return KeyEventResult.ignored;
+                        }
+                        if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                          if (matches.isNotEmpty) onStep(-1);
+                          return KeyEventResult.handled;
+                        }
+                        if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                          if (matches.isNotEmpty) onStep(1);
+                          return KeyEventResult.handled;
+                        }
+                        if (event is KeyDownEvent &&
+                            (event.logicalKey == LogicalKeyboardKey.enter ||
+                                event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+                            HardwareKeyboard.instance.isShiftPressed) {
+                          if (matches.isNotEmpty) onStep(-1);
+                          return KeyEventResult.handled;
+                        }
+                        return KeyEventResult.ignored;
+                      },
+                      child: CupertinoTextField(
+                        controller: controller,
+                        focusNode: focusNode,
+                        placeholder: placeholder,
+                        placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
+                        style: TextStyle(fontSize: 13.5, color: t.text),
+                        cursorColor: t.primary,
+                        contextMenuBuilder: buildGrassBagEditableContextMenu,
+                        decoration: const BoxDecoration(),
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        textInputAction: TextInputAction.search,
+                        onChanged: onChanged,
+                        onSubmitted: (_) => onStep(1),
                       ),
                     ),
                   ),
-                ),
-              ),
-            ],
-          ),
-          if (slice.hasMoreTurns) ...[
-            Divider(height: 0.5, color: t.sep),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(2, 5, 4, 3),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      slice.hasMoreTurns
-                          ? '检索范围：已加载的 ${turns.length} 轮（不含更早记录）'
-                          : '检索范围：已含本对话全部 ${turns.length} 轮',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: t.text3),
+                  AnimatedSize(
+                    duration: GrassBagMotion.duration(
+                      context,
+                      const Duration(milliseconds: 160),
+                      reduced: const Duration(milliseconds: 1),
                     ),
-                  ),
-                  if (slice.hasMoreTurns) ...[
-                    const SizedBox(width: 8),
-                    GrassBagSpringTap(
-                      key: const ValueKey('inchat-search-load-older-btn'),
-                      enabled: !slice.loadingOlderTurns,
-                      pressedScale: 0.94,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      onTap: () async {
-                        if (onLoadOlderTurns != null) {
-                          await onLoadOlderTurns!();
-                        } else {
-                          await ctrl.loadOlderTurns();
-                        }
-                        if (!context.mounted) return;
-                        final updated = ref.read(appProvider).turns;
-                        if (hasQuery) {
-                          final nextMatches = computeMatches(updated, query);
-                          onLoadedOlderMatches?.call(nextMatches);
-                        }
-                      },
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: true,
-                        interactive: true,
-                        tintColor: t.primarySoft,
-                        padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (slice.loadingOlderTurns) ...[
-                              GrassBagActivityIndicator(radius: 5.5, color: t.primary),
-                              const SizedBox(width: 5),
-                            ],
-                            Text(
-                              slice.loadingOlderTurns ? '加载中…' : '继续查找更早记录',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: t.primary,
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.centerRight,
+                    child: hasQuery
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox(width: 6),
+                              Text(
+                                countLabel,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: matches.isEmpty ? t.err : t.text3,
+                                ),
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 4),
+                              Tooltip(
+                                message: '清空搜索词',
+                                excludeFromSemantics: true,
+                                child: Semantics(
+                                  button: true,
+                                  label: '清空搜索词',
+                                  child: GrassBagSpringTap(
+                                    haptic: true,
+                                    enablePointerGlow: false,
+                                    minHitWidth: 36,
+                                    minHitHeight: 38,
+                                    onTap: () {
+                                      controller.clear();
+                                      onChanged('');
+                                      focusNode.requestFocus();
+                                    },
+                                    child: SizedBox(
+                                      width: 34,
+                                      height: 36,
+                                      child: Center(
+                                        child: Icon(
+                                          CupertinoIcons.clear_circled_solid,
+                                          size: 15,
+                                          color: t.text3.withValues(alpha: 0.78),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                width: 0.6,
+                                height: 16,
+                                margin: const EdgeInsets.symmetric(horizontal: 5),
+                                color: t.sep,
+                              ),
+                              Tooltip(
+                                message: '上一条匹配（Shift+Enter）',
+                                excludeFromSemantics: true,
+                                child: Semantics(
+                                  button: true,
+                                  enabled: matches.isNotEmpty,
+                                  label: '上一条匹配',
+                                  child: GrassBagSpringTap(
+                                    enabled: matches.isNotEmpty,
+                                    haptic: true,
+                                    enablePointerGlow: false,
+                                    minHitWidth: 38,
+                                    minHitHeight: 38,
+                                    onTap: () => onStep(-1),
+                                    child: SizedBox(
+                                      width: 36,
+                                      height: 36,
+                                      child: Center(
+                                        child: Icon(
+                                          CupertinoIcons.chevron_up,
+                                          size: 15,
+                                          color: matches.isEmpty
+                                              ? t.text3.withValues(alpha: 0.4)
+                                              : t.text2,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Tooltip(
+                                message: '下一条匹配（Enter）',
+                                excludeFromSemantics: true,
+                                child: Semantics(
+                                  button: true,
+                                  enabled: matches.isNotEmpty,
+                                  label: '下一条匹配',
+                                  child: GrassBagSpringTap(
+                                    enabled: matches.isNotEmpty,
+                                    haptic: true,
+                                    enablePointerGlow: false,
+                                    minHitWidth: 38,
+                                    minHitHeight: 38,
+                                    onTap: () => onStep(1),
+                                    child: SizedBox(
+                                      width: 36,
+                                      height: 36,
+                                      child: Center(
+                                        child: Icon(
+                                          CupertinoIcons.chevron_down,
+                                          size: 15,
+                                          color: matches.isEmpty
+                                              ? t.text3.withValues(alpha: 0.4)
+                                              : t.text2,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                  Tooltip(
+                    message: '关闭搜索',
+                    excludeFromSemantics: true,
+                    child: Semantics(
+                      button: true,
+                      label: '关闭搜索',
+                      child: GrassBagSpringTap(
+                        haptic: true,
+                        enablePointerGlow: false,
+                        minHitWidth: 38,
+                        minHitHeight: 38,
+                        onTap: onClose,
+                        child: SizedBox(
+                          width: 36,
+                          height: 36,
+                          child: Center(
+                            child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
+                          ),
                         ),
                       ),
                     ),
-                  ],
+                  ),
                 ],
               ),
-            ),
-          ],
-        ],
-      ),
+              if (slice.hasMoreTurns) ...[
+                Divider(height: 0.5, color: t.sep),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 5, 4, 3),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '检索范围：已加载的 ${slice.turnsCount} 轮（不含更早记录）',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: t.text3),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GrassBagSpringTap(
+                        key: const ValueKey('inchat-search-load-older-btn'),
+                        enabled: !slice.loadingOlderTurns,
+                        pressedScale: 0.94,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        onTap: () async {
+                          if (onLoadOlderTurns != null) {
+                            await onLoadOlderTurns!();
+                          } else {
+                            await ctrl.loadOlderTurns();
+                          }
+                        },
+                        child: GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          interactive: true,
+                          tintColor: t.primarySoft,
+                          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (slice.loadingOlderTurns) ...[
+                                GrassBagActivityIndicator(radius: 5.5, color: t.primary),
+                                const SizedBox(width: 5),
+                              ],
+                              Text(
+                                slice.loadingOlderTurns ? '加载中…' : '继续查找更早记录',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }

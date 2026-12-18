@@ -622,7 +622,7 @@ export function mountMiniAppTools(
     });
   }
 
-  async function executeOfflineTool(opName, rawArgs, execCtx) {
+  async function executeOfflineTool(opName, rawArgs, execCtx, { sessionPolicy } = {}) {
     if (disposed) return { ok: false, code: 'disposed', retryable: false, error: '小程序插件已卸载' };
     const args = rawArgs ?? {};
     if (!isPlainObject(args)) {
@@ -658,7 +658,26 @@ export function mountMiniAppTools(
       }
       let writtenRelPath = null;
       if (args.outputPath !== undefined && args.outputPath !== null && args.outputPath !== '') {
-        const baseDir = workspaceRoot || execCtx?.agent?.cwd || execCtx?.cwd || ctx?.config?.workspaceRoot || process.cwd();
+        if (sessionPolicy === 'read-only') {
+          return {
+            ok: false,
+            offline: true,
+            code: 'READ_ONLY_SESSION',
+            retryable: false,
+            error: '当前会话为只读模式，禁止将小程序打包文件写入磁盘（可省略 outputPath 仅返回 base64）。',
+          };
+        }
+        const baseDir = [workspaceRoot, execCtx?.agent?.cwd, execCtx?.cwd, ctx?.config?.workspaceRoot]
+          .find((candidate) => typeof candidate === 'string' && candidate.trim());
+        if (!baseDir) {
+          return {
+            ok: false,
+            offline: true,
+            code: 'NO_WORKSPACE_ROOT',
+            retryable: false,
+            error: '未配置允许的工作区根目录，禁止将小程序打包文件写入磁盘（可省略 outputPath 仅返回 base64）。',
+          };
+        }
         const safe = await resolveSafeOutputTarget(baseDir, args.outputPath);
         if (!safe.ok) {
           return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: safe.error };
@@ -763,7 +782,12 @@ export function mountMiniAppTools(
               return { ok: false, retryable: false, code: 'closed_session', error: '已关闭或已删除的会话不会读取或调用小程序。' };
             }
             if (opName === 'scaffold' || opName === 'validate' || opName === 'package') {
-              return executeOfflineTool(opName, args, execCtx);
+              return executeOfflineTool(
+                opName,
+                args,
+                execCtx,
+                opName === 'package' ? { sessionPolicy: miniAppSessionPolicy(ctx, session) } : undefined,
+              );
             }
             if (opName === 'preview_push') {
               const checked = validatePreviewPushPayload(args ?? {});

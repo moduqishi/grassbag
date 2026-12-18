@@ -3368,9 +3368,22 @@ public final class IosRuntimeController {
     case ("POST", "/v1/droid-plain"):
       return handlePlainOffload(req)
 
+    case ("POST", "/v1/phone-control"):
+      return handlePhoneControlRpc(req)
+
     default:
       return .json(404, ["ok": false, "error": "not_found"])
     }
+  }
+
+  private func handlePhoneControlRpc(_ req: IosHttpRequest) -> IosHttpResponse {
+    guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+          let action = obj["action"] as? String, !action.isEmpty else {
+      return .json(400, ["ok": false, "errorCode": "invalid_request", "error": "missing action"])
+    }
+    let params = (obj["params"] as? [String: Any]) ?? [:]
+    let result = GbIosPhoneControlBridge.shared.handleRpcAction(action: action, params: params)
+    return .json(result.status, result.body)
   }
 
   private func handleSupervisorEvent(type: String, data: [String: Any]) {

@@ -178,6 +178,87 @@ bool isMiniAppLoopbackOrLinkLocalHost(String rawHost) {
   return false;
 }
 
+/// Asynchronous DNS host resolver signature (defaults to [InternetAddress.lookup],
+/// injectable in tests for deterministic offline SSRF / fail-closed verification).
+typedef MiniAppHostResolver = Future<List<InternetAddress>> Function(String host);
+
+/// Pure SSRF guard for initial HTTP/WebSocket targets:
+/// - Always blocks link-local / cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`,
+///   `::ffff:169.254.x.x`) both syntactically and after DNS resolution.
+/// - When [blockLoopback] is `true` (e.g. remote script imports), also blocks
+///   `localhost`, loopback (`127.0.0.0/8`, `::1`), and unspecified (`0.0.0.0/8`, `::`).
+void validateMiniAppInitialTarget({
+  required Uri targetUri,
+  bool blockLoopback = false,
+  Iterable<InternetAddress>? resolvedTargetAddresses,
+  String targetLabel = '网络请求',
+}) {
+  if (targetUri.host.trim().isEmpty) {
+    throw StateError('安全策略拦截：$targetLabel目标缺少主机名');
+  }
+  if (isMiniAppLinkLocalHost(targetUri.host)) {
+    throw StateError('安全策略拦截：禁止$targetLabel访问链路本地/元数据地址 (${targetUri.host})');
+  }
+  if (blockLoopback && isMiniAppLoopbackOrLinkLocalHost(targetUri.host)) {
+    throw StateError('安全策略拦截：禁止$targetLabel访问本机回环或链路本地地址 (${targetUri.host})');
+  }
+
+  if (resolvedTargetAddresses != null) {
+    if (resolvedTargetAddresses.isEmpty) {
+      throw StateError(
+        '安全策略拦截：$targetLabel目标域名 DNS 解析结果为空，已按 fail-closed 策略拒绝 (${targetUri.host})',
+      );
+    }
+    for (final addr in resolvedTargetAddresses) {
+      if (isMiniAppLinkLocalAddress(addr)) {
+        throw StateError(
+          '安全策略拦截：$targetLabel目标域名解析至链路本地/元数据地址 (${targetUri.host} -> ${addr.address})',
+        );
+      }
+      if (blockLoopback && isMiniAppLoopbackOrLinkLocalAddress(addr)) {
+        throw StateError(
+          '安全策略拦截：$targetLabel目标域名解析至本机回环地址 (${targetUri.host} -> ${addr.address})',
+        );
+      }
+    }
+  }
+}
+
+/// Resolves non-literal domain names and validates the resulting IP addresses
+/// fail-closed: any DNS lookup failure or empty result rejects the request.
+Future<void> _validateMiniAppHostWithDnsFailClosed({
+  required Uri targetUri,
+  required void Function(List<InternetAddress> resolved) validateResolved,
+  required Duration Function() remainingBudget,
+  required String targetLabel,
+  MiniAppHostResolver? hostResolver,
+}) async {
+  final normHost = _normalizeHostLiteral(targetUri.host);
+  if (normHost.isEmpty) {
+    throw StateError('安全策略拦截：$targetLabel目标缺少主机名');
+  }
+  // IP literals are already checked syntactically; no DNS lookup needed.
+  if (InternetAddress.tryParse(normHost) != null) return;
+
+  final resolver = hostResolver ?? InternetAddress.lookup;
+  final List<InternetAddress> resolved;
+  try {
+    resolved = await resolver(normHost).timeout(remainingBudget());
+  } on TimeoutException {
+    rethrow;
+  } catch (e) {
+    throw StateError(
+      '安全策略拦截：$targetLabel目标主机 DNS 解析失败，已按 fail-closed 策略拒绝 (${targetUri.host}: $e)',
+    );
+  }
+  if (resolved.isEmpty) {
+    throw StateError(
+      '安全策略拦截：$targetLabel目标主机 DNS 解析结果为空，已按 fail-closed 策略拒绝 (${targetUri.host})',
+    );
+  }
+  validateResolved(resolved);
+}
+
 /// Pure SSRF redirect guard: blocks external hosts from redirecting to loopback
 /// or link-local targets (syntactically or via resolved DNS [resolvedTargetAddresses]),
 /// and always blocks redirects to link-local/metadata addresses.
@@ -205,6 +286,11 @@ void validateMiniAppHttpRedirectTarget({
   }
 
   if (resolvedTargetAddresses != null) {
+    if (resolvedTargetAddresses.isEmpty) {
+      throw StateError(
+        '安全策略拦截：重定向目标域名 DNS 解析结果为空，已按 fail-closed 策略拒绝 (${targetUri.host})',
+      );
+    }
     for (final addr in resolvedTargetAddresses) {
       if (isMiniAppLinkLocalAddress(addr)) {
         throw StateError(
@@ -236,6 +322,7 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   Duration timeout = const Duration(seconds: 20),
   int maxRedirects = 5,
   bool treatInitialHostAsExternalForTest = false,
+  MiniAppHostResolver? hostResolver,
 }) async {
   final initialUri = Uri.tryParse(url.trim());
   if (initialUri == null ||
@@ -253,6 +340,30 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     }
     return left;
   }
+
+  final initialLabel = scriptImport ? '远程脚本导入' : 'HTTP 请求';
+  // Syntactic SSRF check on initial target (always blocks link-local/metadata;
+  // also blocks loopback/localhost for remote script imports).
+  validateMiniAppInitialTarget(
+    targetUri: initialUri,
+    blockLoopback: scriptImport,
+    targetLabel: initialLabel,
+  );
+  // DNS-level SSRF check (fail-closed) on initial target before opening socket.
+  await _validateMiniAppHostWithDnsFailClosed(
+    targetUri: initialUri,
+    remainingBudget: remainingBudget,
+    targetLabel: initialLabel,
+    hostResolver: hostResolver,
+    validateResolved: (resolved) {
+      validateMiniAppInitialTarget(
+        targetUri: initialUri,
+        blockLoopback: scriptImport,
+        resolvedTargetAddresses: resolved,
+        targetLabel: initialLabel,
+      );
+    },
+  );
 
   final client = HttpClient()..connectionTimeout = timeout;
   try {
@@ -302,24 +413,21 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
           treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
         );
 
-        // DNS-level SSRF check for domain names to block DNS-rebinding/localtest redirects
-        final normNextHost = _normalizeHostLiteral(nextUri.host);
-        if (InternetAddress.tryParse(normNextHost) == null && normNextHost.isNotEmpty) {
-          List<InternetAddress>? resolved;
-          try {
-            resolved = await InternetAddress.lookup(normNextHost).timeout(remainingBudget());
-          } catch (_) {
-            resolved = null;
-          }
-          if (resolved != null && resolved.isNotEmpty) {
+        // DNS-level SSRF check (fail-closed) for domain names to block DNS-rebinding/localtest redirects
+        await _validateMiniAppHostWithDnsFailClosed(
+          targetUri: nextUri,
+          remainingBudget: remainingBudget,
+          targetLabel: 'HTTP 重定向',
+          hostResolver: hostResolver,
+          validateResolved: (resolved) {
             validateMiniAppHttpRedirectTarget(
               initialUri: initialUri,
               targetUri: nextUri,
               resolvedTargetAddresses: resolved,
               treatInitialHostAsExternalForTest: treatInitialHostAsExternalForTest,
             );
-          }
-        }
+          },
+        );
 
         if (!_isSameOrigin(currentUri, nextUri)) {
           currentHeaders.removeWhere((k, _) {
@@ -848,8 +956,9 @@ class MiniAppWebSocketHandle {
     this.onMessage,
     this.onError,
     this.onClose,
+    MiniAppHostResolver? hostResolver,
   }) {
-    unawaited(_open(url, protocols));
+    unawaited(_open(url, protocols, hostResolver: hostResolver));
   }
 
   final void Function()? onOpen;
@@ -875,16 +984,60 @@ class MiniAppWebSocketHandle {
     onClose?.call(code, reason);
   }
 
-  Future<void> _open(String url, List<String>? protocols) async {
+  Future<void> _open(
+    String url,
+    List<String>? protocols, {
+    MiniAppHostResolver? hostResolver,
+  }) async {
     final uri = Uri.tryParse(url.trim());
-    if (uri == null || (uri.scheme != 'ws' && uri.scheme != 'wss')) {
+    if (uri == null ||
+        (uri.scheme != 'ws' && uri.scheme != 'wss') ||
+        uri.host.trim().isEmpty) {
       onError?.call('仅支持 ws:// 或 wss:// WebSocket 地址: $url');
       _notifyClosed(1006, 'invalid_url');
       return;
     }
+    const connectTimeout = Duration(seconds: 15);
+    final stopwatch = Stopwatch()..start();
+    Duration remainingBudget() {
+      final left = connectTimeout - stopwatch.elapsed;
+      if (left <= Duration.zero) {
+        throw TimeoutException(
+          'WebSocket 连接超时 (${connectTimeout.inMilliseconds}ms)',
+          connectTimeout,
+        );
+      }
+      return left;
+    }
+
     try {
+      // Syntactic SSRF check (blocks link-local / cloud metadata addresses)
+      validateMiniAppInitialTarget(
+        targetUri: uri,
+        blockLoopback: false,
+        targetLabel: 'WebSocket 连接',
+      );
+      // DNS-level SSRF check (fail-closed)
+      await _validateMiniAppHostWithDnsFailClosed(
+        targetUri: uri,
+        remainingBudget: remainingBudget,
+        targetLabel: 'WebSocket 连接',
+        hostResolver: hostResolver,
+        validateResolved: (resolved) {
+          validateMiniAppInitialTarget(
+            targetUri: uri,
+            blockLoopback: false,
+            resolvedTargetAddresses: resolved,
+            targetLabel: 'WebSocket 连接',
+          );
+        },
+      );
+      if (_closeRequested) {
+        _notifyClosed(_pendingCloseCode, _pendingCloseReason);
+        return;
+      }
       final ws = await WebSocket.connect(uri.toString(), protocols: protocols)
-          .timeout(const Duration(seconds: 15));
+          .timeout(remainingBudget());
       if (_closeRequested) {
         await ws.close(_pendingCloseCode, _pendingCloseReason).catchError((_) {});
         _notifyClosed(_pendingCloseCode, _pendingCloseReason);

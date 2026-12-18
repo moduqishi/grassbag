@@ -6,6 +6,7 @@ import Darwin
 import Flutter
 import Foundation
 import GrassBagIosContainer
+import Network
 import PDFKit
 import Photos
 import PhotosUI
@@ -62,6 +63,187 @@ private func gbClearMethodChannel(_ channel: FlutterMethodChannel) {
   } else {
     DispatchQueue.main.async {
       channel.setMethodCallHandler(nil)
+    }
+  }
+}
+
+private func runOnMainSync<T>(_ block: () -> T) -> T {
+  if Thread.isMainThread {
+    return block()
+  }
+  return DispatchQueue.main.sync(execute: block)
+}
+
+private let gbMaxAttachmentBytes = 32 * 1024 * 1024
+private let gbMaxShareFileBytes = 64 * 1024 * 1024
+private let gbPdfMaxDocs = 8
+private let gbPdfMaxDimension = 4096
+private let gbPdfMaxPixels = 16_000_000
+private let gbSpeechRmsMinIntervalNs: UInt64 = 60_000_000 // ~16Hz
+
+private func gbComputePdfRenderSize(
+  boxWidth: CGFloat,
+  boxHeight: CGFloat,
+  requestedWidth: Int,
+  maxDimension: Int = gbPdfMaxDimension,
+  maxPixels: Int = gbPdfMaxPixels
+) -> (width: Int, height: Int) {
+  let safeBoxW = (boxWidth.isFinite && boxWidth > 0) ? Double(boxWidth) : 612.0
+  let safeBoxH = (boxHeight.isFinite && boxHeight > 0) ? Double(boxHeight) : 792.0
+  let aspect = safeBoxH / safeBoxW
+  let clampedDim = max(1, maxDimension)
+  let clampedPixels = max(1, maxPixels)
+  let reqW = max(120, min(clampedDim, requestedWidth))
+
+  var w = Double(reqW)
+  var h = w * aspect
+  if !h.isFinite || h <= 0 {
+    h = Double(reqW) * 1.414
+  }
+
+  if h > Double(clampedDim) {
+    let scale = Double(clampedDim) / h
+    w *= scale
+    h = Double(clampedDim)
+  }
+  if w > Double(clampedDim) {
+    let scale = Double(clampedDim) / w
+    h *= scale
+    w = Double(clampedDim)
+  }
+  let area = w * h
+  if area > Double(clampedPixels) {
+    let scale = sqrt(Double(clampedPixels) / area)
+    w *= scale
+    h *= scale
+  }
+
+  var targetW = max(1, min(clampedDim, Int(w.rounded())))
+  var targetH = max(1, min(clampedDim, Int(h.rounded())))
+  while Int64(targetW) * Int64(targetH) > Int64(clampedPixels) {
+    if targetW >= targetH && targetW > 1 {
+      targetW -= 1
+    } else if targetH > 1 {
+      targetH -= 1
+    } else {
+      break
+    }
+  }
+  return (targetW, targetH)
+}
+
+private func gbSanitizeShareFilename(_ rawName: String?) -> String {
+  guard let raw = rawName, !raw.isEmpty else { return "export.bin" }
+  let cleaned = raw
+    .replacingOccurrences(of: "\0", with: "")
+    .replacingOccurrences(of: "\\", with: "/")
+  let candidate = (cleaned as NSString).lastPathComponent
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  let filteredScalars = candidate.unicodeScalars.filter { scalar in
+    !CharacterSet.controlCharacters.contains(scalar) && scalar != "/" && scalar != "\\"
+  }
+  let safe = String(String.UnicodeScalarView(filteredScalars))
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  if safe.isEmpty || safe == "." || safe == ".." || safe.allSatisfy({ $0 == "." }) {
+    return "export.bin"
+  }
+  if safe.count > 180 {
+    let ns = safe as NSString
+    let ext = ns.pathExtension
+    if !ext.isEmpty && ext.count <= 16 {
+      let stemMax = max(1, 180 - ext.count - 1)
+      let stem = String(ns.deletingPathExtension.prefix(stemMax))
+      if !stem.isEmpty && stem != "." && stem != ".." {
+        return "\(stem).\(ext)"
+      }
+    }
+    return String(safe.prefix(180))
+  }
+  return safe
+}
+
+private func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL: URL) -> Bool {
+  let rootPath = rootDirectoryURL.standardizedFileURL.resolvingSymlinksInPath().path
+  let candPath = candidateURL.standardizedFileURL.resolvingSymlinksInPath().path
+  guard !rootPath.isEmpty, !candPath.isEmpty, candPath != rootPath else { return false }
+  let rootPrefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+  return candPath.hasPrefix(rootPrefix)
+}
+
+private func gbCookieMatches(
+  domain: String,
+  path: String,
+  isSecure: Bool,
+  expiresDate: Date?,
+  requestHost: String,
+  requestPath: String,
+  requestScheme: String,
+  now: Date = Date()
+) -> Bool {
+  if let expires = expiresDate, expires <= now {
+    return false
+  }
+  if isSecure && requestScheme.lowercased() != "https" {
+    return false
+  }
+  let host = requestHost.lowercased()
+  let dom = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+  guard !host.isEmpty, !dom.isEmpty, host == dom || host.hasSuffix(".\(dom)") else {
+    return false
+  }
+  let reqPath = requestPath.isEmpty ? "/" : requestPath
+  let cookiePath = path.isEmpty ? "/" : path
+  if reqPath == cookiePath {
+    return true
+  }
+  guard reqPath.hasPrefix(cookiePath) else {
+    return false
+  }
+  if cookiePath.hasSuffix("/") {
+    return true
+  }
+  return reqPath[cookiePath.endIndex] == "/"
+}
+
+private final class LanScanCancelToken {
+  private let lock = NSLock()
+  private var cancelled = false
+  private var handlers: [() -> Void] = []
+
+  var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+
+  func addCancelHandler(_ handler: @escaping () -> Void) {
+    let runImmediately: Bool
+    lock.lock()
+    if cancelled {
+      runImmediately = true
+    } else {
+      handlers.append(handler)
+      runImmediately = false
+    }
+    lock.unlock()
+    if runImmediately {
+      handler()
+    }
+  }
+
+  func cancel() {
+    let toRun: [() -> Void]
+    lock.lock()
+    if cancelled {
+      lock.unlock()
+      return
+    }
+    cancelled = true
+    toRun = handlers
+    handlers.removeAll()
+    lock.unlock()
+    for handler in toRun {
+      handler()
     }
   }
 }
@@ -449,6 +631,18 @@ final class GrassBagIosNativeSegmentedFactory: NSObject, FlutterPlatformViewFact
 
 private final class IosAnchorMenuButton: UIButton {
   var onMenuDismissed: (() -> Void)?
+
+  deinit {
+    if let cb = onMenuDismissed {
+      onMenuDismissed = nil
+      if Thread.isMainThread {
+        cb()
+      } else {
+        DispatchQueue.main.async { cb() }
+      }
+    }
+  }
+
   override func contextMenuInteraction(
     _ interaction: UIContextMenuInteraction,
     willEndFor configuration: UIContextMenuConfiguration,
@@ -457,10 +651,14 @@ private final class IosAnchorMenuButton: UIButton {
     super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
     if let animator = animator {
       animator.addCompletion { [weak self] in
-        self?.onMenuDismissed?()
+        guard let self = self, let cb = self.onMenuDismissed else { return }
+        self.onMenuDismissed = nil
+        cb()
       }
     } else {
-      onMenuDismissed?()
+      let cb = onMenuDismissed
+      onMenuDismissed = nil
+      cb?()
     }
   }
 }
@@ -489,6 +687,9 @@ final class GrassBagIosBridge: NSObject,
   private var pendingScriptingImports: [[String: Any]] = []
   private var pendingPickerResult: FlutterResult?
   private weak var activeMenuAnchor: IosAnchorMenuButton?
+  private var pendingContextMenuResolve: ((String?) -> Void)?
+  private var activeMenuToken: UUID?
+  private var notificationObservers: [NSObjectProtocol] = []
 
   // Native Audio Player & CoreLocation
   private var mediaPlayer: AVPlayer?
@@ -496,8 +697,14 @@ final class GrassBagIosBridge: NSObject,
   private var pendingLocationResults: [FlutterResult] = []
   private var locationTimeoutWork: DispatchWorkItem?
 
-  // PDFKit cache
+  // PDFKit cache (accessed exclusively on pdfQueue)
+  private let pdfQueue = DispatchQueue(label: "dev.grassbag.ios.pdf", qos: .userInitiated)
   private var pdfDocs: [String: PDFDocument] = [:]
+  private var pdfDocOrder: [String] = []
+
+  // LAN scan cancellation
+  private let lanScanLock = NSLock()
+  private var activeLanScanToken: LanScanCancelToken?
 
   // Speech, WAV recording & TTS
   private var audioRecorder: AVAudioRecorder?
@@ -505,6 +712,7 @@ final class GrassBagIosBridge: NSObject,
   private var audioEngine: AVAudioEngine?
   private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
   private var speechTask: SFSpeechRecognitionTask?
+  private var speechGeneration: UInt64 = 0
   private let ttsSynth = AVSpeechSynthesizer()
   private var activeUtteranceId: String?
 
@@ -517,11 +725,23 @@ final class GrassBagIosBridge: NSObject,
     }
   }
 
+  deinit {
+    for token in notificationObservers {
+      NotificationCenter.default.removeObserver(token)
+    }
+    notificationObservers.removeAll()
+  }
+
   static func register(with registrar: FlutterPluginRegistrar) {
     shared.attach(with: registrar)
   }
 
   func attach(with registrar: FlutterPluginRegistrar) {
+    for token in notificationObservers {
+      NotificationCenter.default.removeObserver(token)
+    }
+    notificationObservers.removeAll()
+
     let messenger = registrar.messenger()
     let mChannel = FlutterMethodChannel(name: "dev.grassbag/native", binaryMessenger: messenger)
     registrar.addMethodCallDelegate(self, channel: mChannel)
@@ -540,17 +760,35 @@ final class GrassBagIosBridge: NSObject,
     registrar.register(GrassBagIosNativeSegmentedFactory(messenger: messenger), withId: "dev.grassbag/native_segmented")
 
     UNUserNotificationCenter.current().delegate = self
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(onPowerOrThermalChanged(_:)),
-      name: ProcessInfo.thermalStateDidChangeNotification,
-      object: nil
+    let center = NotificationCenter.default
+    notificationObservers.append(
+      center.addObserver(
+        forName: ProcessInfo.thermalStateDidChangeNotification,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        guard let self = self else { return }
+        self.emitEvent("device.power_thermal", data: self.currentPowerThermalMap())
+      }
     )
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(onPowerOrThermalChanged(_:)),
-      name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
-      object: nil
+    notificationObservers.append(
+      center.addObserver(
+        forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        guard let self = self else { return }
+        self.emitEvent("device.power_thermal", data: self.currentPowerThermalMap())
+      }
+    )
+    notificationObservers.append(
+      center.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        self?.evictAllPdfDocs()
+      }
     )
   }
 
@@ -621,10 +859,6 @@ final class GrassBagIosBridge: NSObject,
     DispatchQueue.main.async { [weak self] in
       self?.eventSink?(["type": type, "data": data])
     }
-  }
-
-  @objc private func onPowerOrThermalChanged(_ note: Notification) {
-    emitEvent("device.power_thermal", data: currentPowerThermalMap())
   }
 
   // MARK: - MethodChannel Dispatcher
@@ -726,7 +960,7 @@ final class GrassBagIosBridge: NSObject,
     case "device.saveImage":
       saveImageToPhotos(args: args, result: result)
     case "clipboard.readItem":
-      result(readClipboardBinaryIos())
+      readClipboardBinaryIos(result: result)
     case "qr.decodeImage":
       guard let typed = args["bytes"] as? FlutterStandardTypedData else {
         result(nil)
@@ -742,14 +976,12 @@ final class GrassBagIosBridge: NSObject,
         result(["ok": false, "error": "missing_bytes"])
         return
       }
-      result(openPdf(typed.data))
+      openPdf(typed.data, result: result)
     case "pdf.renderPage":
-      result(renderPdfPage(args: args))
+      renderPdfPage(args: args, result: result)
     case "pdf.close":
-      if let docId = args["docId"] as? String {
-        pdfDocs.removeValue(forKey: docId)
-      }
-      result(true)
+      let docId = args["docId"] as? String
+      closePdf(docId: docId, result: result)
 
     // 6. LAN Discovery & Local IPs
     case "device.localIps":
@@ -956,14 +1188,26 @@ final class GrassBagIosBridge: NSObject,
         DispatchQueue.main.async { result(res) }
       }
     case "runtime.shareBackupFile":
-      let path = (args["path"] as? String) ?? ""
-      let filename = (args["filename"] as? String) ?? "GrassBag-iOS-Backup.gbag.enc"
-      let fileUrl = URL(fileURLWithPath: path)
-      guard FileManager.default.fileExists(atPath: fileUrl.path) else {
+      let path = ((args["path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let filename = gbSanitizeShareFilename((args["filename"] as? String) ?? "GrassBag-iOS-Backup.gbag.enc")
+      guard !path.isEmpty,
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
         result(false)
         return
       }
-      presentShareSheet(items: [fileUrl], args: ["subject": filename], result: result)
+      let backupsRoot = docs.appendingPathComponent("GrassBagBackups", isDirectory: true)
+      let rawUrl = URL(fileURLWithPath: path)
+      guard gbIsPathStrictlyInsideDirectory(candidateURL: rawUrl, rootDirectoryURL: backupsRoot) else {
+        result(false)
+        return
+      }
+      let resolvedUrl = rawUrl.standardizedFileURL.resolvingSymlinksInPath()
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: resolvedUrl.path, isDirectory: &isDir), !isDir.boolValue else {
+        result(false)
+        return
+      }
+      presentShareSheet(items: [resolvedUrl], args: ["subject": filename], result: result)
 
     case "term.start":
       let tabId = (args["tabId"] as? String) ?? "local-1"
@@ -1011,19 +1255,34 @@ final class GrassBagIosBridge: NSObject,
   // MARK: - Native UIKit UIMenu & UIAlertController
 
   private func showNativeContextMenu(args: [String: Any], result: @escaping FlutterResult) {
+    if let prevResolve = pendingContextMenuResolve {
+      pendingContextMenuResolve = nil
+      activeMenuToken = nil
+      prevResolve(nil)
+    }
+    activeMenuAnchor?.onMenuDismissed = nil
+    activeMenuAnchor?.removeFromSuperview()
+    activeMenuAnchor = nil
+
     guard let topVC = gbTopViewController(), let hostView = topVC.view else {
       result(nil)
       return
     }
-    activeMenuAnchor?.removeFromSuperview()
 
     var didResolve = false
     var selectedId: String?
-    func resolveOnce(_ value: String?) {
+    let menuToken = UUID()
+    activeMenuToken = menuToken
+    let resolveOnce: (String?) -> Void = { [weak self] value in
       guard !didResolve else { return }
       didResolve = true
+      if self?.activeMenuToken == menuToken {
+        self?.pendingContextMenuResolve = nil
+        self?.activeMenuToken = nil
+      }
       result(value)
     }
+    pendingContextMenuResolve = resolveOnce
 
     let rawTitle = (args["headerTitle"] as? String) ?? ""
     let rawSubtitle = (args["headerSubtitle"] as? String) ?? ""
@@ -1106,8 +1365,13 @@ final class GrassBagIosBridge: NSObject,
       btn.tintColor = .clear
       btn.menu = menu
       btn.showsMenuAsPrimaryAction = true
-      btn.onMenuDismissed = { [weak btn] in
-        btn?.removeFromSuperview()
+      btn.onMenuDismissed = { [weak self, weak btn] in
+        if let btn = btn {
+          btn.removeFromSuperview()
+          if self?.activeMenuAnchor === btn {
+            self?.activeMenuAnchor = nil
+          }
+        }
         resolveOnce(selectedId)
       }
       hostView.addSubview(btn)
@@ -1341,18 +1605,39 @@ final class GrassBagIosBridge: NSObject,
       cb?(nil)
       return
     }
-    let scoped = url.startAccessingSecurityScopedResource()
-    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    do {
-      let data = try Data(contentsOf: url)
-      cb?([
-        "name": url.lastPathComponent,
-        "mimeType": mimeForURL(url),
-        "size": data.count,
-        "bytes": FlutterStandardTypedData(bytes: data),
-      ])
-    } catch {
-      cb?(["error": "读取文件失败：\(error.localizedDescription)"])
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let scoped = url.startAccessingSecurityScopedResource()
+      defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+      do {
+        if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           fileSize > gbMaxAttachmentBytes {
+          DispatchQueue.main.async {
+            cb?(["error": "所选文件超过 32 MB 限制，请压缩后再试"])
+          }
+          return
+        }
+        let data = try Data(contentsOf: url)
+        guard data.count <= gbMaxAttachmentBytes else {
+          DispatchQueue.main.async {
+            cb?(["error": "所选文件超过 32 MB 限制，请压缩后再试"])
+          }
+          return
+        }
+        let mime = self?.mimeForURL(url) ?? "application/octet-stream"
+        let name = url.lastPathComponent
+        DispatchQueue.main.async {
+          cb?([
+            "name": name,
+            "mimeType": mime,
+            "size": data.count,
+            "bytes": FlutterStandardTypedData(bytes: data),
+          ])
+        }
+      } catch {
+        DispatchQueue.main.async {
+          cb?(["error": "读取文件失败：\(error.localizedDescription)"])
+        }
+      }
     }
   }
 
@@ -1387,25 +1672,63 @@ final class GrassBagIosBridge: NSObject,
     picker.dismiss(animated: true)
     let cb = pendingPickerResult
     pendingPickerResult = nil
-    guard let img = (info[.editedImage] ?? info[.originalImage]) as? UIImage,
-          let jpg = img.jpegData(compressionQuality: 0.88) else {
+    guard let img = (info[.editedImage] ?? info[.originalImage]) as? UIImage else {
       cb?(["error": "无法编码拍摄照片"])
       return
     }
-    cb?([
-      "name": "photo-\(Int(Date().timeIntervalSince1970)).jpg",
-      "mimeType": "image/jpeg",
-      "size": jpg.count,
-      "bytes": FlutterStandardTypedData(bytes: jpg),
-    ])
+    DispatchQueue.global(qos: .userInitiated).async {
+      let encoded: Data? = autoreleasepool {
+        if let jpg = img.jpegData(compressionQuality: 0.88), jpg.count <= gbMaxAttachmentBytes {
+          return jpg
+        }
+        if let fallback = img.jpegData(compressionQuality: 0.72), fallback.count <= gbMaxAttachmentBytes {
+          return fallback
+        }
+        return nil
+      }
+      DispatchQueue.main.async {
+        guard let jpg = encoded else {
+          cb?(["error": "无法编码拍摄照片或图片体积超过限制"])
+          return
+        }
+        cb?([
+          "name": "photo-\(Int(Date().timeIntervalSince1970)).jpg",
+          "mimeType": "image/jpeg",
+          "size": jpg.count,
+          "bytes": FlutterStandardTypedData(bytes: jpg),
+        ])
+      }
+    }
   }
 
-  private func presentShareSheet(items: [Any], args: [String: Any], result: @escaping FlutterResult) {
+  private func presentShareSheet(
+    items: [Any],
+    args: [String: Any],
+    cleanupURL: URL? = nil,
+    result: @escaping FlutterResult
+  ) {
+    func removeTempIfNeeded() {
+      guard let cleanupURL = cleanupURL else { return }
+      DispatchQueue.global(qos: .utility).async {
+        try? FileManager.default.removeItem(at: cleanupURL)
+      }
+    }
     guard let topVC = gbTopViewController(), let hostView = topVC.view else {
+      removeTempIfNeeded()
       result(false)
       return
     }
     let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
+    if let cleanupURL = cleanupURL {
+      var didCleanup = false
+      activityVC.completionWithItemsHandler = { _, _, _, _ in
+        guard !didCleanup else { return }
+        didCleanup = true
+        DispatchQueue.global(qos: .utility).async {
+          try? FileManager.default.removeItem(at: cleanupURL)
+        }
+      }
+    }
     if let pop = activityVC.popoverPresentationController {
       pop.sourceView = hostView
       if let ox = (args["originX"] as? NSNumber)?.doubleValue,
@@ -1424,10 +1747,7 @@ final class GrassBagIosBridge: NSObject,
   }
 
   private func shareFileIos(args: [String: Any], result: @escaping FlutterResult) {
-    let rawName = ((args["filename"] as? String)?.isEmpty == false)
-      ? (args["filename"] as? String)!
-      : "export.bin"
-    let safeName = (rawName as NSString).lastPathComponent
+    let safeName = gbSanitizeShareFilename(args["filename"] as? String)
     let payloadData: Data
     if let typed = args["bytes"] as? FlutterStandardTypedData {
       payloadData = typed.data
@@ -1437,14 +1757,36 @@ final class GrassBagIosBridge: NSObject,
       result(false)
       return
     }
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("grassbag_ephemeral", isDirectory: true)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let fileURL = dir.appendingPathComponent(safeName)
-    do {
-      try payloadData.write(to: fileURL, options: [.atomic])
-      presentShareSheet(items: [fileURL], args: args, result: result)
-    } catch {
+    guard payloadData.count <= gbMaxShareFileBytes else {
       result(false)
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let baseDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("grassbag_ephemeral", isDirectory: true)
+      let shareDir = baseDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      let fileURL = shareDir.appendingPathComponent(safeName)
+      guard gbIsPathStrictlyInsideDirectory(candidateURL: fileURL, rootDirectoryURL: shareDir) else {
+        DispatchQueue.main.async { result(false) }
+        return
+      }
+      do {
+        try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+        try payloadData.write(to: fileURL, options: [.atomic])
+        DispatchQueue.main.async {
+          guard let self = self else {
+            DispatchQueue.global(qos: .utility).async {
+              try? FileManager.default.removeItem(at: shareDir)
+            }
+            result(false)
+            return
+          }
+          self.presentShareSheet(items: [fileURL], args: args, cleanupURL: shareDir, result: result)
+        }
+      } catch {
+        try? FileManager.default.removeItem(at: shareDir)
+        DispatchQueue.main.async { result(false) }
+      }
     }
   }
 
@@ -1475,17 +1817,35 @@ final class GrassBagIosBridge: NSObject,
     }
   }
 
-  private func readClipboardBinaryIos() -> [String: Any]? {
+  private func readClipboardBinaryIos(result: @escaping FlutterResult) {
     let pb = UIPasteboard.general
-    if let img = pb.image, let png = img.pngData() {
-      return [
-        "name": "clipboard-\(Int(Date().timeIntervalSince1970)).png",
-        "mimeType": "image/png",
-        "size": png.count,
-        "bytes": FlutterStandardTypedData(bytes: png),
-      ]
+    guard pb.hasImages, let img = pb.image else {
+      result(nil)
+      return
     }
-    return nil
+    DispatchQueue.global(qos: .userInitiated).async {
+      let encoded: (data: Data, ext: String, mime: String)? = autoreleasepool {
+        if let png = img.pngData(), png.count <= gbMaxAttachmentBytes {
+          return (png, "png", "image/png")
+        }
+        if let jpg = img.jpegData(compressionQuality: 0.88), jpg.count <= gbMaxAttachmentBytes {
+          return (jpg, "jpg", "image/jpeg")
+        }
+        return nil
+      }
+      DispatchQueue.main.async {
+        guard let item = encoded else {
+          result(nil)
+          return
+        }
+        result([
+          "name": "clipboard-\(Int(Date().timeIntervalSince1970)).\(item.ext)",
+          "mimeType": item.mime,
+          "size": item.data.count,
+          "bytes": FlutterStandardTypedData(bytes: item.data),
+        ])
+      }
+    }
   }
 
   private func decodeQrFromBytes(_ data: Data, result: @escaping FlutterResult) {
@@ -1503,70 +1863,124 @@ final class GrassBagIosBridge: NSObject,
     }
   }
 
-  private func openPdf(_ data: Data) -> [String: Any] {
-    guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
-      return ["ok": false, "error": "无法解析 PDF 文档"]
+  private func evictAllPdfDocs() {
+    pdfQueue.async { [weak self] in
+      self?.pdfDocs.removeAll()
+      self?.pdfDocOrder.removeAll()
     }
-    let docId = UUID().uuidString
-    pdfDocs[docId] = doc
-    var pages: [[String: Int]] = []
-    for i in 0..<doc.pageCount {
-      let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
-      pages.append([
-        "width": max(1, Int(bounds.width.rounded())),
-        "height": max(1, Int(bounds.height.rounded())),
-      ])
-    }
-    return [
-      "ok": true,
-      "docId": docId,
-      "pageCount": doc.pageCount,
-      "pages": pages,
-    ]
   }
 
-  private func renderPdfPage(args: [String: Any]) -> FlutterStandardTypedData? {
+  private func closePdf(docId: String?, result: @escaping FlutterResult) {
+    guard let docId = docId, !docId.isEmpty else {
+      result(true)
+      return
+    }
+    pdfQueue.async { [weak self] in
+      self?.pdfDocs.removeValue(forKey: docId)
+      self?.pdfDocOrder.removeAll { $0 == docId }
+      DispatchQueue.main.async { result(true) }
+    }
+  }
+
+  private func openPdf(_ data: Data, result: @escaping FlutterResult) {
+    pdfQueue.async { [weak self] in
+      let response: [String: Any] = autoreleasepool {
+        guard let self = self else {
+          return ["ok": false, "error": "桥接实例已释放"]
+        }
+        guard !data.isEmpty, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
+          return ["ok": false, "error": "无法解析 PDF 文档"]
+        }
+        let docId = UUID().uuidString
+        self.pdfDocs[docId] = doc
+        self.pdfDocOrder.removeAll { $0 == docId }
+        self.pdfDocOrder.append(docId)
+        while self.pdfDocOrder.count > gbPdfMaxDocs {
+          let evicted = self.pdfDocOrder.removeFirst()
+          self.pdfDocs.removeValue(forKey: evicted)
+        }
+        var pages: [[String: Int]] = []
+        pages.reserveCapacity(doc.pageCount)
+        for i in 0..<doc.pageCount {
+          let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+          pages.append([
+            "width": max(1, Int(bounds.width.rounded())),
+            "height": max(1, Int(bounds.height.rounded())),
+          ])
+        }
+        return [
+          "ok": true,
+          "docId": docId,
+          "pageCount": doc.pageCount,
+          "pages": pages,
+        ]
+      }
+      DispatchQueue.main.async { result(response) }
+    }
+  }
+
+  private func renderPdfPage(args: [String: Any], result: @escaping FlutterResult) {
     guard let docId = args["docId"] as? String,
-          let pageIdx = (args["pageIndex"] as? NSNumber)?.intValue,
-          let doc = pdfDocs[docId],
-          let page = doc.page(at: pageIdx) else {
-      return nil
+          let pageIdx = (args["pageIndex"] as? NSNumber)?.intValue else {
+      result(nil)
+      return
     }
-    let targetW = max(120, min(4096, (args["widthPx"] as? NSNumber)?.intValue ?? 1200))
-    let box = page.bounds(for: .mediaBox)
-    let aspect = box.width > 1 ? (box.height / box.width) : 1.414
-    let targetH = max(120, Int((CGFloat(targetW) * aspect).rounded()))
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = 1.0
-    format.opaque = true
-    let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: format)
-    let img = renderer.image { ctx in
-      UIColor.white.setFill()
-      ctx.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-      let cg = ctx.cgContext
-      cg.translateBy(x: 0, y: CGFloat(targetH))
-      cg.scaleBy(x: 1.0, y: -1.0)
-      let scale = CGFloat(targetW) / max(1.0, box.width)
-      cg.scaleBy(x: scale, y: scale)
-      cg.translateBy(x: -box.minX, y: -box.minY)
-      page.draw(with: .mediaBox, to: cg)
+    let requestedW = (args["widthPx"] as? NSNumber)?.intValue ?? 1200
+    pdfQueue.async { [weak self] in
+      let typed: FlutterStandardTypedData? = autoreleasepool {
+        guard let self = self,
+              let doc = self.pdfDocs[docId],
+              pageIdx >= 0, pageIdx < doc.pageCount,
+              let page = doc.page(at: pageIdx) else {
+          return nil
+        }
+        // Touch LRU order
+        self.pdfDocOrder.removeAll { $0 == docId }
+        self.pdfDocOrder.append(docId)
+
+        let box = page.bounds(for: .mediaBox)
+        let (targetW, targetH) = gbComputePdfRenderSize(
+          boxWidth: box.width,
+          boxHeight: box.height,
+          requestedWidth: requestedW
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: format)
+        let img = renderer.image { ctx in
+          let cg = ctx.cgContext
+          cg.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
+          cg.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+          cg.translateBy(x: 0, y: CGFloat(targetH))
+          cg.scaleBy(x: 1.0, y: -1.0)
+          let scaleX = CGFloat(targetW) / max(1.0, box.width)
+          let scaleY = CGFloat(targetH) / max(1.0, box.height)
+          let scale = min(scaleX, scaleY)
+          cg.scaleBy(x: scale, y: scale)
+          cg.translateBy(x: -box.minX, y: -box.minY)
+          page.draw(with: .mediaBox, to: cg)
+        }
+        guard let png = img.pngData() else { return nil }
+        return FlutterStandardTypedData(bytes: png)
+      }
+      DispatchQueue.main.async { result(typed) }
     }
-    guard let png = img.pngData() else { return nil }
-    return FlutterStandardTypedData(bytes: png)
   }
 
   // MARK: - LAN Discovery, Bonjour (_grassbag._tcp) & Local IPs
 
-  private func discoverBonjourServicesSync(timeoutSec: TimeInterval = 0.70) -> [(host: String, port: Int, name: String)] {
+  private func discoverBonjourServicesAsync(
+    timeoutSec: TimeInterval = 0.70,
+    cancelToken: LanScanCancelToken,
+    completion: @escaping ([(host: String, port: Int, name: String)]) -> Void
+  ) {
     final class Collector: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
-      let lock = NSLock()
       var resolving: [NetService] = []
       var results: [(host: String, port: Int, name: String)] = []
 
       func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        lock.lock()
         resolving.append(service)
-        lock.unlock()
         service.delegate = self
         service.resolve(withTimeout: 0.55)
       }
@@ -1594,34 +2008,47 @@ final class GrassBagIosBridge: NSObject,
         }
         let targetHost = resolvedIp ?? sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
         guard !targetHost.isEmpty else { return }
-        lock.lock()
         if !results.contains(where: { $0.host == targetHost && $0.port == port }) {
           results.append((host: targetHost, port: port, name: sender.name))
         }
-        lock.unlock()
       }
     }
 
-    let collector = Collector()
-    let doneSem = DispatchSemaphore(value: 0)
     DispatchQueue.main.async {
+      if cancelToken.isCancelled {
+        completion([])
+        return
+      }
+      let collector = Collector()
       let browser = NetServiceBrowser()
       browser.delegate = collector
-      browser.searchForServices(ofType: "_grassbag._tcp.", inDomain: "local.")
-      DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) {
+      var finished = false
+      var timeoutWork: DispatchWorkItem?
+
+      let finishOnce: () -> Void = {
+        guard !finished else { return }
+        finished = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
         browser.stop()
-        collector.lock.lock()
-        for s in collector.resolving { s.stop() }
+        browser.delegate = nil
+        for s in collector.resolving {
+          s.stop()
+          s.delegate = nil
+        }
         collector.resolving.removeAll()
-        collector.lock.unlock()
-        doneSem.signal()
+        completion(collector.results)
       }
+
+      cancelToken.addCancelHandler {
+        DispatchQueue.main.async { finishOnce() }
+      }
+
+      let work = DispatchWorkItem { finishOnce() }
+      timeoutWork = work
+      browser.searchForServices(ofType: "_grassbag._tcp.", inDomain: "local.")
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec, execute: work)
     }
-    _ = doneSem.wait(timeout: .now() + timeoutSec + 0.35)
-    collector.lock.lock()
-    let out = collector.results
-    collector.lock.unlock()
-    return out
   }
 
   private func parseSseProbeJson(_ data: Data?) -> [String: Any]? {
@@ -1663,182 +2090,326 @@ final class GrassBagIosBridge: NSObject,
     return addresses
   }
 
-  private func probeEndpointSync(host: String, port: Int, session: URLSession) -> [String: Any]? {
-    var probeMeta: [String: Any]?
-    var latencyMs = 1
+  private func sanitizeDshVer(_ raw: String?) -> String {
+    guard let v = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return "" }
+    let low = v.lowercased()
+    if low == "desktop" || low == "unknown" || low == "web" || low == "gbridge" || low == "lan-bridge" {
+      return ""
+    }
+    return v.rangeOfCharacter(from: .decimalDigits) != nil ? v : ""
+  }
 
-    if let probeURL = URL(string: "http://\(host):\(port)/plugins/events?probe=1") {
-      let sem0 = DispatchSemaphore(value: 0)
-      let start0 = DispatchTime.now()
-      var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.45)
-      pReq.httpMethod = "GET"
-      session.dataTask(with: pReq) { data, resp, _ in
-        defer { sem0.signal() }
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
-        if let parsed = self.parseSseProbeJson(data) {
-          probeMeta = parsed
-          latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start0.uptimeNanoseconds) / 1_000_000))
+  private func tcpPrecheckAsync(
+    host: String,
+    port: Int,
+    queue: DispatchQueue,
+    timeoutSec: TimeInterval = 0.35,
+    cancelToken: LanScanCancelToken,
+    completion: @escaping (Bool) -> Void
+  ) {
+    guard !cancelToken.isCancelled,
+          let rawPort = UInt16(exactly: port),
+          let nwPort = NWEndpoint.Port(rawValue: rawPort) else {
+      queue.async { completion(false) }
+      return
+    }
+    let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+    var completed = false
+    var timeoutWork: DispatchWorkItem?
+
+    let finish: (Bool) -> Void = { reachable in
+      guard !completed else { return }
+      completed = true
+      timeoutWork?.cancel()
+      timeoutWork = nil
+      conn.stateUpdateHandler = nil
+      conn.cancel()
+      completion(reachable)
+    }
+
+    let work = DispatchWorkItem { finish(false) }
+    timeoutWork = work
+
+    conn.stateUpdateHandler = { state in
+      switch state {
+      case .ready:
+        finish(true)
+      case .failed, .cancelled:
+        finish(false)
+      default:
+        break
+      }
+    }
+
+    cancelToken.addCancelHandler {
+      queue.async { finish(false) }
+    }
+
+    conn.start(queue: queue)
+    queue.asyncAfter(deadline: .now() + timeoutSec, execute: work)
+  }
+
+  private func probeEndpointAsync(
+    host: String,
+    port: Int,
+    session: URLSession,
+    queue: DispatchQueue,
+    cancelToken: LanScanCancelToken,
+    completion: @escaping ([String: Any]?) -> Void
+  ) {
+    func probeHealth() {
+      guard !cancelToken.isCancelled,
+            let healthURL = URL(string: "http://\(host):\(port)/api/health") else {
+        queue.async { completion(nil) }
+        return
+      }
+      var hReq = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.50)
+      hReq.httpMethod = "GET"
+      let start2 = DispatchTime.now()
+      let task = session.dataTask(with: hReq) { _, resp, _ in
+        var hit: [String: Any]?
+        if !cancelToken.isCancelled,
+           let http = resp as? HTTPURLResponse,
+           http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
+          let ms = Int((DispatchTime.now().uptimeNanoseconds - start2.uptimeNanoseconds) / 1_000_000)
+          hit = [
+            "name": "dsh web (\(host):\(port))",
+            "address": "http://\(host):\(port)",
+            "latencyMs": max(1, ms),
+            "isDsh": true,
+            "hasGbridge": false,
+            "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
+            "surface": "vanilla",
+          ]
         }
-      }.resume()
-      _ = sem0.wait(timeout: .now() + 0.55)
-    }
-
-    func sanitizeDshVer(_ raw: String?) -> String {
-      guard let v = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return "" }
-      let low = v.lowercased()
-      if low == "desktop" || low == "unknown" || low == "web" || low == "gbridge" || low == "lan-bridge" {
-        return ""
+        queue.async { completion(hit) }
       }
-      return v.rangeOfCharacter(from: .decimalDigits) != nil ? v : ""
+      cancelToken.addCancelHandler { task.cancel() }
+      task.resume()
     }
 
-    if let meta = probeMeta {
-      let hasGbridge = (meta["hasGbridge"] as? Bool) ?? false
-      let surfaceRaw = (meta["surface"] as? String) ?? (hasGbridge ? "lan-bridge" : "vanilla")
-      let hostNameRaw = (meta["hostName"] as? String) ?? ""
-      let cleanHost = hostNameRaw.replacingOccurrences(of: ".local", with: "")
-      var dshVer = ""
-      if let graph = meta["graph"] as? [String: Any],
-         let release = graph["release"] as? [String: Any],
-         let ver = release["version"] as? String {
-        dshVer = sanitizeDshVer(ver)
+    func probeCapabilities() {
+      guard !cancelToken.isCancelled,
+            let gbridgeURL = URL(string: "http://\(host):\(port)/gbridge/v1/capabilities") else {
+        queue.async { completion(nil) }
+        return
       }
-      return [
-        "name": cleanHost.isEmpty ? "DSH (\(host):\(port))" : "\(cleanHost) (:\(port))",
-        "address": "http://\(host):\(port)",
-        "latencyMs": latencyMs,
-        "isDsh": true,
-        "hasGbridge": hasGbridge,
-        "requiresAuth": (meta["requiresAuth"] as? Bool) ?? true,
-        "surface": surfaceRaw == "desktop" ? "lan-bridge" : surfaceRaw,
-        "dshVersion": dshVer,
-      ]
+      var req = URLRequest(url: gbridgeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
+      req.httpMethod = "GET"
+      let start = DispatchTime.now()
+      let task = session.dataTask(with: req) { [weak self] data, resp, _ in
+        guard let self = self, !cancelToken.isCancelled else {
+          queue.async { completion(nil) }
+          return
+        }
+        if let http = resp as? HTTPURLResponse,
+           http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
+          let ms = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+          var dshVer = ""
+          if let data = data,
+             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            dshVer = self.sanitizeDshVer(json["dshVersion"] as? String)
+          }
+          let found: [String: Any] = [
+            "name": "DSH (\(host):\(port))",
+            "address": "http://\(host):\(port)",
+            "latencyMs": max(1, ms),
+            "isDsh": true,
+            "hasGbridge": true,
+            "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
+            "surface": port == 3081 ? "lan-bridge" : "gbridge",
+            "dshVersion": dshVer,
+          ]
+          queue.async { completion(found) }
+          return
+        }
+        probeHealth()
+      }
+      cancelToken.addCancelHandler { task.cancel() }
+      task.resume()
     }
 
-    let sem = DispatchSemaphore(value: 0)
-    var found: [String: Any]?
-    let start = DispatchTime.now()
-
-    guard let gbridgeURL = URL(string: "http://\(host):\(port)/gbridge/v1/capabilities") else { return nil }
-    var req = URLRequest(url: gbridgeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
-    req.httpMethod = "GET"
-    session.dataTask(with: req) { data, resp, _ in
-      defer { sem.signal() }
-      guard let http = resp as? HTTPURLResponse else { return }
-      let ms = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
-      if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
+    guard !cancelToken.isCancelled else {
+      queue.async { completion(nil) }
+      return
+    }
+    guard let probeURL = URL(string: "http://\(host):\(port)/plugins/events?probe=1") else {
+      probeCapabilities()
+      return
+    }
+    var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.45)
+    pReq.httpMethod = "GET"
+    let start0 = DispatchTime.now()
+    let task = session.dataTask(with: pReq) { [weak self] data, resp, _ in
+      guard let self = self, !cancelToken.isCancelled else {
+        queue.async { completion(nil) }
+        return
+      }
+      if let http = resp as? HTTPURLResponse,
+         http.statusCode == 200,
+         let meta = self.parseSseProbeJson(data) {
+        let latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start0.uptimeNanoseconds) / 1_000_000))
+        let hasGbridge = (meta["hasGbridge"] as? Bool) ?? false
+        let surfaceRaw = (meta["surface"] as? String) ?? (hasGbridge ? "lan-bridge" : "vanilla")
+        let hostNameRaw = (meta["hostName"] as? String) ?? ""
+        let cleanHost = hostNameRaw.replacingOccurrences(of: ".local", with: "")
         var dshVer = ""
-        if let data = data,
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          dshVer = sanitizeDshVer(json["dshVersion"] as? String)
+        if let graph = meta["graph"] as? [String: Any],
+           let release = graph["release"] as? [String: Any],
+           let ver = release["version"] as? String {
+          dshVer = self.sanitizeDshVer(ver)
         }
-        found = [
-          "name": "DSH (\(host):\(port))",
+        let hit: [String: Any] = [
+          "name": cleanHost.isEmpty ? "DSH (\(host):\(port))" : "\(cleanHost) (:\(port))",
           "address": "http://\(host):\(port)",
-          "latencyMs": max(1, ms),
+          "latencyMs": latencyMs,
           "isDsh": true,
-          "hasGbridge": true,
-          "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
-          "surface": port == 3081 ? "lan-bridge" : "gbridge",
+          "hasGbridge": hasGbridge,
+          "requiresAuth": (meta["requiresAuth"] as? Bool) ?? true,
+          "surface": surfaceRaw == "desktop" ? "lan-bridge" : surfaceRaw,
           "dshVersion": dshVer,
         ]
+        queue.async { completion(hit) }
+        return
       }
-    }.resume()
-    _ = sem.wait(timeout: .now() + 0.65)
-    if found != nil { return found }
-
-    guard let healthURL = URL(string: "http://\(host):\(port)/api/health") else { return nil }
-    var hReq = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.50)
-    hReq.httpMethod = "GET"
-    let sem2 = DispatchSemaphore(value: 0)
-    let start2 = DispatchTime.now()
-    session.dataTask(with: hReq) { _, resp, _ in
-      defer { sem2.signal() }
-      guard let http = resp as? HTTPURLResponse else { return }
-      if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
-        let ms = Int((DispatchTime.now().uptimeNanoseconds - start2.uptimeNanoseconds) / 1_000_000)
-        found = [
-          "name": "dsh web (\(host):\(port))",
-          "address": "http://\(host):\(port)",
-          "latencyMs": max(1, ms),
-          "isDsh": true,
-          "hasGbridge": false,
-          "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
-          "surface": "vanilla",
-        ]
-      }
-    }.resume()
-    _ = sem2.wait(timeout: .now() + 0.60)
-    return found
+      probeCapabilities()
+    }
+    cancelToken.addCancelHandler { task.cancel() }
+    task.resume()
   }
 
   private func scanLanHosts(port: Int, result: @escaping FlutterResult) {
-    DispatchQueue.global(qos: .userInitiated).async {
-      let cfg = URLSessionConfiguration.ephemeral
-      cfg.timeoutIntervalForRequest = 0.55
-      cfg.timeoutIntervalForResource = 0.65
-      cfg.httpMaximumConnectionsPerHost = 4
-      let session = URLSession(configuration: cfg)
-      defer { session.finishTasksAndInvalidate() }
+    let token = LanScanCancelToken()
+    lanScanLock.lock()
+    let previous = activeLanScanToken
+    activeLanScanToken = token
+    lanScanLock.unlock()
+    previous?.cancel()
 
-      let bonjourHits = self.discoverBonjourServicesSync(timeoutSec: 0.70)
-      let ports = Array(Set([port, 3081, 3080])).sorted()
-      var targets: [(String, Int)] = []
-      for b in bonjourHits {
-        if !targets.contains(where: { $0.0 == b.host && $0.1 == b.port }) {
-          targets.append((b.host, b.port))
+    let scanQueue = DispatchQueue(label: "dev.grassbag.ios.lanscan", qos: .userInitiated)
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 0.55
+    cfg.timeoutIntervalForResource = 0.65
+    cfg.httpMaximumConnectionsPerHost = 4
+    let session = URLSession(configuration: cfg)
+
+    let overallBudget = DispatchWorkItem { [weak token] in
+      token?.cancel()
+    }
+    scanQueue.asyncAfter(deadline: .now() + 12.0, execute: overallBudget)
+
+    discoverBonjourServicesAsync(timeoutSec: 0.70, cancelToken: token) { [weak self] bonjourHits in
+      scanQueue.async {
+        guard let self = self else {
+          overallBudget.cancel()
+          session.invalidateAndCancel()
+          DispatchQueue.main.async { result([]) }
+          return
         }
-      }
-      let localIps = self.getLocalIPv4Addresses()
-      for ip in localIps.prefix(2) {
-        let parts = ip.split(separator: ".")
-        guard parts.count == 4, parts[0] == "192" || parts[0] == "10" || parts[0] == "172" else { continue }
-        let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
-        for hostOctet in 1...254 {
-          let candidate = "\(prefix).\(hostOctet)"
-          if localIps.contains(candidate) { continue }
-          for p in ports {
-            targets.append((candidate, p))
+        let validPorts = Array(Set([port, 3081, 3080].filter { $0 > 0 && $0 <= 65535 })).sorted()
+        var targets: [(String, Int)] = []
+        var seenTargets = Set<String>()
+        for b in bonjourHits where b.port > 0 && b.port <= 65535 {
+          let key = "\(b.host):\(b.port)"
+          if seenTargets.insert(key).inserted {
+            targets.append((b.host, b.port))
           }
         }
-      }
-
-      let lock = NSLock()
-      var discovered: [[String: Any]] = []
-      var seenAddresses = Set<String>()
-      let queue = OperationQueue()
-      queue.maxConcurrentOperationCount = 48
-      for (h, p) in targets {
-        queue.addOperation {
-          if let hit = self.probeEndpointSync(host: h, port: p, session: session),
-             let addr = hit["address"] as? String {
-            lock.lock()
-            if seenAddresses.insert(addr).inserted {
-              discovered.append(hit)
+        let localIps = self.getLocalIPv4Addresses()
+        let localIpSet = Set(localIps)
+        for ip in localIps.prefix(2) {
+          let parts = ip.split(separator: ".")
+          guard parts.count == 4, parts[0] == "192" || parts[0] == "10" || parts[0] == "172" else { continue }
+          let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
+          for hostOctet in 1...254 {
+            let candidate = "\(prefix).\(hostOctet)"
+            if localIpSet.contains(candidate) { continue }
+            for p in validPorts {
+              let key = "\(candidate):\(p)"
+              if seenTargets.insert(key).inserted {
+                targets.append((candidate, p))
+              }
             }
-            lock.unlock()
           }
         }
+
+        let maxConcurrent = 16
+        var nextIndex = 0
+        var inFlight = 0
+        var finished = false
+        var discovered: [[String: Any]] = []
+        var seenAddresses = Set<String>()
+
+        func finishScanIfDone() {
+          guard !finished, inFlight == 0, (nextIndex >= targets.count || token.isCancelled) else { return }
+          finished = true
+          overallBudget.cancel()
+          self.lanScanLock.lock()
+          if self.activeLanScanToken === token {
+            self.activeLanScanToken = nil
+          }
+          self.lanScanLock.unlock()
+          session.finishTasksAndInvalidate()
+          discovered.sort { (($0["latencyMs"] as? Int) ?? 999) < (($1["latencyMs"] as? Int) ?? 999) }
+          DispatchQueue.main.async { result(discovered) }
+        }
+
+        func pump() {
+          while inFlight < maxConcurrent && nextIndex < targets.count && !token.isCancelled {
+            let (h, p) = targets[nextIndex]
+            nextIndex += 1
+            inFlight += 1
+            self.tcpPrecheckAsync(host: h, port: p, queue: scanQueue, timeoutSec: 0.35, cancelToken: token) { [weak self] open in
+              guard let self = self, open, !token.isCancelled else {
+                inFlight -= 1
+                pump()
+                finishScanIfDone()
+                return
+              }
+              self.probeEndpointAsync(host: h, port: p, session: session, queue: scanQueue, cancelToken: token) { hit in
+                if let hit = hit, let addr = hit["address"] as? String, seenAddresses.insert(addr).inserted {
+                  discovered.append(hit)
+                }
+                inFlight -= 1
+                pump()
+                finishScanIfDone()
+              }
+            }
+          }
+          finishScanIfDone()
+        }
+
+        pump()
       }
-      queue.waitUntilAllOperationsAreFinished()
-      discovered.sort { (($0["latencyMs"] as? Int) ?? 999) < (($1["latencyMs"] as? Int) ?? 999) }
-      DispatchQueue.main.async { result(discovered) }
     }
   }
 
   // MARK: - WKWebView Cookies
 
   private func getWebViewCookies(for url: URL, result: @escaping FlutterResult) {
-    let host = url.host?.lowercased() ?? ""
+    let reqHost = url.host ?? ""
+    let reqPath = url.path.isEmpty ? "/" : url.path
+    let reqScheme = url.scheme ?? ""
+    let now = Date()
     WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
       let matched = cookies.filter { c in
-        let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return host == dom || host.hasSuffix(".\(dom)")
+        gbCookieMatches(
+          domain: c.domain,
+          path: c.path,
+          isSecure: c.isSecure,
+          expiresDate: c.expiresDate,
+          requestHost: reqHost,
+          requestPath: reqPath,
+          requestScheme: reqScheme,
+          now: now
+        )
       }
-      if matched.isEmpty {
-        result(nil)
-      } else {
-        result(matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
+      DispatchQueue.main.async {
+        if matched.isEmpty {
+          result(nil)
+        } else {
+          result(matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
+        }
       }
     }
   }
@@ -1873,14 +2444,15 @@ final class GrassBagIosBridge: NSObject,
 
   private func startSpeechListening(localeId: String?, result: @escaping FlutterResult) {
     stopSpeechListening(cancel: true)
-    SFSpeechRecognizer.requestAuthorization { auth in
+    let requestGen = speechGeneration
+    SFSpeechRecognizer.requestAuthorization { [weak self] auth in
       guard auth == .authorized else {
         DispatchQueue.main.async {
           result(["ok": false, "error": "未授予系统语音识别权限"])
         }
         return
       }
-      AVAudioSession.sharedInstance().requestRecordPermission { micGranted in
+      AVAudioSession.sharedInstance().requestRecordPermission { [weak self] micGranted in
         guard micGranted else {
           DispatchQueue.main.async {
             result(["ok": false, "error": "未授予麦克风权限"])
@@ -1888,6 +2460,10 @@ final class GrassBagIosBridge: NSObject,
           return
         }
         DispatchQueue.main.async {
+          guard let self = self, self.speechGeneration == requestGen else {
+            result(["ok": false, "error": "语音识别请求已取消"])
+            return
+          }
           self.beginSpeechEngine(localeId: localeId, result: result)
         }
       }
@@ -1901,56 +2477,100 @@ final class GrassBagIosBridge: NSObject,
       result(["ok": false, "error": "当前语言环境暂不支持系统语音识别"])
       return
     }
+    speechGeneration &+= 1
+    let sessionGen = speechGeneration
+
+    var createdEngine: AVAudioEngine?
+    var createdReq: SFSpeechAudioBufferRecognitionRequest?
+    var tapInstalled = false
+    var audioSessionActivated = false
+
+    func cleanupFailedStart() {
+      if let engine = createdEngine {
+        engine.stop()
+        if tapInstalled {
+          engine.inputNode.removeTap(onBus: 0)
+        }
+      }
+      createdReq?.endAudio()
+      if audioSessionActivated {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+      }
+    }
+
     do {
       let audioSession = AVAudioSession.sharedInstance()
       try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
       try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+      audioSessionActivated = true
 
       let engine = AVAudioEngine()
+      createdEngine = engine
       let req = SFSpeechAudioBufferRecognitionRequest()
       req.shouldReportPartialResults = true
+      createdReq = req
+
       let inputNode = engine.inputNode
       let format = inputNode.outputFormat(forBus: 0)
+      guard format.sampleRate > 0 && format.channelCount > 0 else {
+        cleanupFailedStart()
+        result(["ok": false, "error": "当前设备音频输入通道不可用"])
+        return
+      }
       inputNode.removeTap(onBus: 0)
+      var lastRmsEmitNs: UInt64 = 0
       inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
         req.append(buffer)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard nowNs &- lastRmsEmitNs >= gbSpeechRmsMinIntervalNs else { return }
         if let ch = buffer.floatChannelData?[0] {
           let len = Int(buffer.frameLength)
           if len > 0 {
+            lastRmsEmitNs = nowNs
             var sum: Float = 0
             for i in 0..<len { sum += ch[i] * ch[i] }
             let rms = sqrt(sum / Float(len))
             let db = 20.0 * log10(max(rms, 0.00001))
-            self?.emitEvent("speech.rms", data: ["rms": Double(rms), "rmsDb": Double(db)])
+            DispatchQueue.main.async { [weak self] in
+              guard let self = self, self.speechGeneration == sessionGen else { return }
+              self.eventSink?(["type": "speech.rms", "data": ["rms": Double(rms), "rmsDb": Double(db)]])
+            }
           }
         }
       }
+      tapInstalled = true
       engine.prepare()
       try engine.start()
+
       self.audioEngine = engine
       self.speechRequest = req
       emitEvent("speech.state", data: ["state": "listening"])
       self.speechTask = recognizer.recognitionTask(with: req) { [weak self] res, err in
-        if let res = res {
-          let text = res.bestTranscription.formattedString
-          if res.isFinal {
-            self?.emitEvent("speech.final", data: ["text": text])
-          } else {
-            self?.emitEvent("speech.partial", data: ["text": text])
+        DispatchQueue.main.async {
+          guard let self = self, self.speechGeneration == sessionGen else { return }
+          if let res = res {
+            let text = res.bestTranscription.formattedString
+            if res.isFinal {
+              self.eventSink?(["type": "speech.final", "data": ["text": text]])
+            } else {
+              self.eventSink?(["type": "speech.partial", "data": ["text": text]])
+            }
           }
-        }
-        if let err = err {
-          self?.emitEvent("speech.error", data: ["code": "speech_error", "message": err.localizedDescription])
-          self?.stopSpeechListening(cancel: false)
+          if let err = err {
+            self.eventSink?(["type": "speech.error", "data": ["code": "speech_error", "message": err.localizedDescription]])
+            self.stopSpeechListening(cancel: false)
+          }
         }
       }
       result(["ok": true, "started": true])
     } catch {
+      cleanupFailedStart()
       result(["ok": false, "error": error.localizedDescription])
     }
   }
 
   private func stopSpeechListening(cancel: Bool) {
+    speechGeneration &+= 1
     if let engine = audioEngine {
       engine.stop()
       engine.inputNode.removeTap(onBus: 0)
@@ -2018,11 +2638,19 @@ final class GrassBagIosBridge: NSObject,
     audioRecorder = nil
     wavRecordURL = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    defer { try? FileManager.default.removeItem(at: url) }
-    if let data = try? Data(contentsOf: url), !data.isEmpty {
-      result(FlutterStandardTypedData(bytes: data))
-    } else {
-      result(nil)
+    DispatchQueue.global(qos: .userInitiated).async {
+      defer { try? FileManager.default.removeItem(at: url) }
+      if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+         fileSize > gbMaxAttachmentBytes {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      if let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= gbMaxAttachmentBytes {
+        let typed = FlutterStandardTypedData(bytes: data)
+        DispatchQueue.main.async { result(typed) }
+      } else {
+        DispatchQueue.main.async { result(nil) }
+      }
     }
   }
 
@@ -2330,23 +2958,26 @@ final class GrassBagIosBridge: NSObject,
 extension GrassBagIosBridge: IosNativeOffloadDelegate {
   func offloadDeviceInfo() -> [String: Any] {
     var out = currentPowerThermalMap()
-    DispatchQueue.main.sync {
+    let deviceFields: [String: Any] = runOnMainSync {
       UIDevice.current.isBatteryMonitoringEnabled = true
-      out["deviceModel"] = UIDevice.current.model
-      out["systemName"] = UIDevice.current.systemName
-      out["systemVersion"] = UIDevice.current.systemVersion
-      out["idiom"] = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
-      out["batteryLevel"] = UIDevice.current.batteryLevel
+      return [
+        "deviceModel": UIDevice.current.model,
+        "systemName": UIDevice.current.systemName,
+        "systemVersion": UIDevice.current.systemVersion,
+        "idiom": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone",
+        "batteryLevel": UIDevice.current.batteryLevel,
+      ]
+    }
+    for (k, v) in deviceFields {
+      out[k] = v
     }
     return out
   }
 
   func offloadReadClipboard() -> String {
-    var text = ""
-    DispatchQueue.main.sync {
-      text = UIPasteboard.general.string ?? ""
+    return runOnMainSync {
+      UIPasteboard.general.string ?? ""
     }
-    return text
   }
 
   func offloadWriteClipboard(_ text: String) {
@@ -2386,18 +3017,27 @@ extension GrassBagIosBridge: IosNativeOffloadDelegate {
   }
 
   func offloadCurrentLocation() -> [String: Any] {
+    if Thread.isMainThread {
+      return ["available": false, "message": "主线程不可同步阻塞等待定位结果"]
+    }
     let sem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
     var payload: [String: Any] = ["available": false]
     DispatchQueue.main.async { [weak self] in
       guard let self else { sem.signal(); return }
       self.requestCurrentLocationIos { res in
         if let dict = res as? [String: Any] {
+          lock.lock()
           payload = dict
+          lock.unlock()
         }
         sem.signal()
       }
     }
     _ = sem.wait(timeout: .now() + 9.0)
-    return payload
+    lock.lock()
+    let snapshot = payload
+    lock.unlock()
+    return snapshot
   }
 }

@@ -203,6 +203,8 @@ class RuntimeValidationTest(unittest.TestCase):
                     self.assertNotIn("GITHUB_TOKEN", env)
                     self.assertNotIn("NODE_AUTH_TOKEN", env)
                     self.assertEqual(env["NPM_CONFIG_USERCONFIG"], "/dev/null")
+                    self.assertNotEqual(env["NPM_CONFIG_GLOBALCONFIG"], env["NPM_CONFIG_USERCONFIG"])
+                    self.assertTrue(env["NPM_CONFIG_GLOBALCONFIG"].startswith(str(root)))
                     if args[0] == "node":
                         return subprocess.CompletedProcess(args, stdout="v24.24.0\n", returncode=0)
                     self.assertEqual(args[:6], ["bash", str(guard.BUILDER), "--full", "--payloads-only",
@@ -219,6 +221,25 @@ class RuntimeValidationTest(unittest.TestCase):
                 tag_check.assert_called_once_with("ios-runtime-arm64-r2")
                 fetch.assert_called_once()
                 self.assertFalse(any(root.glob("gb-runtime-ci-*")))
+
+    def test_committed_r2_lock_and_reviewed_recipe_match_exact_hashes(self):
+        lock, lock_sha = guard.read_json(guard.LOCK)
+        if lock["runtimeTag"] == "ios-runtime-arm64-r1":
+            self.skipTest("repository still holds historical r1 lock")
+        self.assertGreater(guard.validate_lock(lock), 1)
+        review, _ = guard.read_json(guard.REVIEW)
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": guard.REPO,
+            "GITHUB_REPOSITORY_ID": guard.REPO_ID,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": APPROVED,
+            "IOS_RUNTIME_REVIEWED_BUILD_COMMIT": APPROVED,
+        }
+        guard.allow_build(lock, lock_sha, review, env, APPROVED)
+        npm_lock = Path("runtime/pins") / f"dsh-{lock['dshVersion']}.package-lock.json"
+        guard.exact_file(npm_lock, 8 * 1024 * 1024, review["npmLockSha256"])
 
 
 def missing_http(url, code):

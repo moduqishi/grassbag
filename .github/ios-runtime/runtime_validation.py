@@ -167,7 +167,8 @@ def build(lock, review, runner_temp, base_env):
         acquire_alpine(alpine, stage_downloads / f"alpine-minirootfs-{alpine}-aarch64.tar.gz",
                        review["alpineArchiveSha256"])
         env = {"PATH": base_env["PATH"], "HOME": str(home), "TMPDIR": str(work), "LC_ALL": "C",
-               "NPM_CONFIG_USERCONFIG": "/dev/null", "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
+               "NPM_CONFIG_USERCONFIG": "/dev/null",
+               "NPM_CONFIG_GLOBALCONFIG": str(home / "empty-global.npmrc"),
                "NPM_CONFIG_CACHE": str(home / "npm"), "CURL_HOME": str(home)}
         # The existing builder uses this preverified Alpine file, the pinned npm lock and npm ci.
         # Do not stream dependency logs, path names or archive contents to this public run.

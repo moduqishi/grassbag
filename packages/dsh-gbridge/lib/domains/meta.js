@@ -192,6 +192,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
   const filesFeatures = featuresOf([
     ['workspaces', has('workspace/create')],
     ['browse', true],
+    ['search', true],
     ['write', true],
     ['changes', true],
     ['gitOps', true],

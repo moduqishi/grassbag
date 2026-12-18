@@ -99,11 +99,19 @@ internal object LiquidGlassOverlayKit {
         NEUTRAL
     }
 
+    enum class RimGlowMode {
+        NONE,
+        SIRI_RUNNING,
+        TAKEOVER_AMBER
+    }
+
     enum class Glyph {
         PAUSE,
         PLAY,
         STOP,
         COLLAPSE_ORB,
+        MINIMIZE_PILL,
+        PIP_RESTORE,
         EXPAND_FULL,
         CHEVRON_UP,
         CHEVRON_DOWN,
@@ -398,6 +406,124 @@ internal object LiquidGlassOverlayKit {
         }
     """
 
+    // Android 13+ (API 33+) Refined Mini Apple Siri 5-Color Silk Edge Rim AGSL Shader.
+    // Hugs the exact continuous superellipse perimeter of the floating PiP / Expanded glass frame
+    // with a restrained 1.8–2.4dp luminous silk filament (or gentle warm-gold breathing aura during
+    // pause / human takeover), returning half4(0.0) across the entire interior viewport.
+    private const val AGSL_MINI_SIRI_RIM_GLOW = """
+        uniform float2 uSize;
+        uniform float uRadius;
+        uniform float uPhase;
+        uniform float uRimWidth;
+        uniform float uMode;
+        uniform float uIsDark;
+
+        float sdSuperellipseRim(float2 coord, float2 halfSize, float radius) {
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = clamp(radius, 0.0, minHalf);
+            float zone = min(r * 1.528665, minHalf);
+            float2 q = abs(coord) - (halfSize - float2(zone));
+            if (q.x <= 0.0 || q.y <= 0.0) {
+                return max(q.x, q.y) - zone;
+            }
+            if (r >= minHalf - 0.5) {
+                return length(q) - r;
+            }
+            float ratio = clamp(0.29289322 * r / max(zone, 0.001), 0.02, 0.29289322);
+            float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.0);
+            float2 m = max(q / max(zone, 0.001), float2(0.0001));
+            float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
+            return (pNorm - 1.0) * zone;
+        }
+
+        float3 sampleSiri5(float phase) {
+            float t = fract(phase) * 5.0;
+            float f = fract(t);
+            float s = f * f * (3.0 - 2.0 * f);
+            float3 c0 = float3(0.302, 0.651, 1.000); // Electric Blue (#4DA6FF)
+            float3 c1 = float3(0.220, 0.851, 0.961); // Ice Cyan (#38D9F5)
+            float3 c2 = float3(0.659, 0.333, 0.969); // Vivid Violet (#A855F7)
+            float3 c3 = float3(1.000, 0.369, 0.612); // Rose Magenta (#FF5E9C)
+            float3 c4 = float3(1.000, 0.690, 0.404); // Warm Peach (#FFB067)
+            if (t < 1.0) return mix(c0, c1, s);
+            if (t < 2.0) return mix(c1, c2, s);
+            if (t < 3.0) return mix(c2, c3, s);
+            if (t < 4.0) return mix(c3, c4, s);
+            return mix(c4, c0, s);
+        }
+
+        float3 sampleWarmGold(float phase) {
+            float t = fract(phase) * 3.0;
+            float f = fract(t);
+            float s = f * f * (3.0 - 2.0 * f);
+            float3 g0 = float3(0.961, 0.620, 0.043); // Warm Amber (#F59E0B)
+            float3 g1 = float3(0.992, 0.827, 0.302); // Soft Champagne Gold (#FCD34D)
+            float3 g2 = float3(0.984, 0.573, 0.235); // Warm Apricot (#FB923C)
+            if (t < 1.0) return mix(g0, g1, s);
+            if (t < 2.0) return mix(g1, g2, s);
+            return mix(g2, g0, s);
+        }
+
+        half4 main(float2 fragCoord) {
+            float2 halfSize = uSize * 0.5;
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = min(uRadius, minHalf);
+            float2 p = fragCoord - halfSize;
+            float sd = sdSuperellipseRim(p, halfSize, r);
+            if (sd > 0.9) {
+                return half4(0.0);
+            }
+            float inset = max(0.0, -sd);
+            float feather = uRimWidth * 3.1;
+            if (inset > feather) {
+                return half4(0.0);
+            }
+
+            float edgeClip = smoothstep(0.9, -0.5, sd);
+            float theta = atan(p.y, p.x);
+            float angleNorm = (theta / 6.2831853) + 0.5;
+            float breath = 0.5 + 0.5 * sin(uPhase * 6.2831853);
+
+            float3 col;
+            float coreAlpha;
+            float haloAlpha;
+            if (uMode > 0.5) {
+                // Warm-Gold gentle breathing takeover rim
+                float phase = angleNorm - uPhase * 0.45;
+                col = sampleWarmGold(phase);
+                float breathScale = 0.72 + 0.28 * breath;
+                float coreMask = exp(-pow(inset / max(uRimWidth * 0.82, 0.8), 1.85) * 1.45);
+                float haloMask = exp(-inset / max(uRimWidth * 1.65, 1.2))
+                    * (1.0 - smoothstep(uRimWidth * 1.8, feather, inset));
+                coreAlpha = coreMask * (uIsDark > 0.5 ? 0.84 : 0.78) * breathScale;
+                haloAlpha = haloMask * (uIsDark > 0.5 ? 0.26 : 0.20) * breathScale;
+                col = mix(col, float3(1.0, 0.97, 0.88), coreMask * 0.28);
+            } else {
+                // Restrained Apple Siri 5-color silk marquee rim
+                float swirl = 0.03 * sin(theta * 2.0 + uPhase * 6.2831853);
+                float phase = angleNorm - uPhase + swirl;
+                float3 siriMain = sampleSiri5(phase);
+                float3 siriAlt = sampleSiri5(phase + 0.16);
+                float wave = 0.82 + 0.18 * sin(theta * 3.0 - uPhase * 6.2831853 * 2.0);
+                float localCore = uRimWidth * (0.76 + 0.24 * wave);
+                float coreMask = exp(-pow(inset / max(localCore * 0.82, 0.8), 1.85) * 1.55);
+                float haloMask = exp(-inset / max(uRimWidth * 1.55, 1.2))
+                    * (1.0 - smoothstep(uRimWidth * 1.7, feather, inset));
+                float comet1 = pow(max(0.0, cos((angleNorm - uPhase * 1.35) * 6.2831853)), 16.0);
+                float comet2 = pow(max(0.0, cos((angleNorm + uPhase * 0.85 + 0.5) * 6.2831853)), 18.0) * 0.70;
+                float glint = (comet1 + comet2) * coreMask * 0.42;
+                col = mix(siriAlt, siriMain, clamp(coreMask * 0.85 + 0.15, 0.0, 1.0));
+                col = mix(col, float3(1.0, 0.99, 1.0), clamp(coreMask * 0.26 + glint, 0.0, 0.72));
+                coreAlpha = coreMask * (uIsDark > 0.5 ? 0.86 : 0.80);
+                haloAlpha = haloMask * (uIsDark > 0.5 ? 0.24 : 0.18);
+                coreAlpha = clamp(coreAlpha + glint * 0.35, 0.0, 0.94);
+            }
+
+            float outA = clamp(haloAlpha + coreAlpha * (1.0 - haloAlpha * 0.35), 0.0, 0.95) * edgeClip;
+            return half4(half3(clamp(col, 0.0, 1.0)) * half(outA), half(outA));
+        }
+    """
+
     /**
      * Sculpted Liquid Glass surface container supporting dynamic corner radius morphing,
      * 135° directional paraxial specular rim bevel, status aura tint, and optional progressive
@@ -497,6 +623,34 @@ internal object LiquidGlassOverlayKit {
                 }
             }
 
+        /** Opt-in delicate luminous edge rim mode (default [RimGlowMode.NONE] keeps PR #153 unchanged). */
+        var rimGlowMode: RimGlowMode = RimGlowMode.NONE
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        /** Continuous `0f..1f` animation phase driving [rimGlowMode] silk flow & gentle breathing. */
+        var rimGlowPhase: Float = 0f
+            set(value) {
+                if (field != value) {
+                    field = value
+                    if (rimGlowMode != RimGlowMode.NONE) invalidate()
+                }
+            }
+
+        /** Restrained silk edge rim filament width in dp (`1.8–2.4dp` recommended). */
+        var rimGlowWidthDp: Float = 2.1f
+            set(value) {
+                val c = value.coerceIn(1.2f, 3.2f)
+                if (field != c) {
+                    field = c
+                    if (rimGlowMode != RimGlowMode.NONE) invalidate()
+                }
+            }
+
         private val plateRect = RectF()
         private val rimRect = RectF()
         private val holdRect = RectF()
@@ -505,6 +659,11 @@ internal object LiquidGlassOverlayKit {
         private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
+        private val rimGlowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimGlowFallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val rimGlowMatrix = android.graphics.Matrix()
         private val innerSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
@@ -519,6 +678,11 @@ internal object LiquidGlassOverlayKit {
 
         private val agslShader: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(AGSL_LIQUID_GLASS_PLATE) }.getOrNull()
+        } else {
+            null
+        }
+        private val agslRimGlowShader: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(AGSL_MINI_SIRI_RIM_GLOW) }.getOrNull()
         } else {
             null
         }
@@ -641,9 +805,74 @@ internal object LiquidGlassOverlayKit {
 
             rimPaint.strokeWidth = strokeW
             rimPaint.shader = rimShader
-            rimPaint.alpha = if (hasAgslRim) 145 else 255
+            rimPaint.alpha = when {
+                rimGlowMode != RimGlowMode.NONE -> if (hasAgslRim) 90 else 140
+                hasAgslRim -> 145
+                else -> 255
+            }
             canvas.drawRoundRect(rimRect, r, r, rimPaint)
             rimPaint.alpha = 255
+
+            // Opt-in delicate Apple Siri / Warm-Gold luminous edge rim (zero interior washout)
+            if (rimGlowMode != RimGlowMode.NONE) {
+                val outerR = min(cornerRadiusPx, min(w, h) / 2f)
+                val glowW = dpF(context, rimGlowWidthDp)
+                var drewAgslGlow = false
+                val gShader = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    agslRimGlowShader as? RuntimeShader
+                } else {
+                    null
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && gShader != null) {
+                    drewAgslGlow = runCatching {
+                        gShader.setFloatUniform("uSize", w, h)
+                        gShader.setFloatUniform("uRadius", outerR)
+                        gShader.setFloatUniform("uPhase", rimGlowPhase)
+                        gShader.setFloatUniform("uRimWidth", glowW)
+                        gShader.setFloatUniform("uMode", if (rimGlowMode == RimGlowMode.TAKEOVER_AMBER) 1f else 0f)
+                        gShader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
+                        rimGlowFillPaint.shader = gShader
+                        plateRect.set(0f, 0f, w, h)
+                        canvas.drawRoundRect(plateRect, outerR, outerR, rimGlowFillPaint)
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!drewAgslGlow) {
+                    val colors = if (rimGlowMode == RimGlowMode.TAKEOVER_AMBER) {
+                        intArrayOf(
+                            Color.parseColor("#F59E0B"),
+                            Color.parseColor("#FCD34D"),
+                            Color.parseColor("#FB923C"),
+                            Color.parseColor("#F59E0B")
+                        )
+                    } else {
+                        intArrayOf(
+                            Color.parseColor("#4DA6FF"),
+                            Color.parseColor("#38D9F5"),
+                            Color.parseColor("#A855F7"),
+                            Color.parseColor("#FF5E9C"),
+                            Color.parseColor("#FFB067"),
+                            Color.parseColor("#4DA6FF")
+                        )
+                    }
+                    val sweep = android.graphics.SweepGradient(w * 0.5f, h * 0.5f, colors, null)
+                    rimGlowMatrix.setRotate(rimGlowPhase * 360f, w * 0.5f, h * 0.5f)
+                    sweep.setLocalMatrix(rimGlowMatrix)
+                    val gInset = glowW * 0.55f
+                    val gr = (outerR - gInset).coerceAtLeast(0f)
+                    rimRect.set(gInset, gInset, w - gInset, h - gInset)
+                    rimGlowFallbackPaint.shader = sweep
+                    rimGlowFallbackPaint.strokeWidth = glowW
+                    val breath = 0.78f + 0.22f * (0.5f + 0.5f * sin(rimGlowPhase * Math.PI.toFloat() * 2f))
+                    rimGlowFallbackPaint.alpha = if (rimGlowMode == RimGlowMode.TAKEOVER_AMBER) {
+                        (200 * breath).roundToInt().coerceIn(110, 230)
+                    } else {
+                        if (palette.isDark) 210 else 190
+                    }
+                    canvas.drawRoundRect(rimRect, gr, gr, rimGlowFallbackPaint)
+                    rimGlowFallbackPaint.shader = null
+                }
+            }
 
             // Progressive 1-second hold-to-stop Brick-Rose ring
             if (holdStopProgress > 0.01f) {
@@ -1255,6 +1484,34 @@ internal object LiquidGlassOverlayKit {
                     lineTo(cx + s * 0.42f, cy + s * 0.32f)
                 }
                 canvas.drawPath(path, paint)
+            }
+            Glyph.MINIMIZE_PILL -> {
+                // SF Symbols `arrow.down.right.and.arrow.up.left`: crisp inward diagonal collapse arrows
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    // Top-right arrow pointing inward toward center
+                    moveTo(cx + s * 0.68f, cy - s * 0.68f)
+                    lineTo(cx + s * 0.16f, cy - s * 0.16f)
+                    moveTo(cx + s * 0.58f, cy - s * 0.16f)
+                    lineTo(cx + s * 0.14f, cy - s * 0.16f)
+                    lineTo(cx + s * 0.14f, cy - s * 0.58f)
+                    // Bottom-left arrow pointing inward toward center
+                    moveTo(cx - s * 0.68f, cy + s * 0.68f)
+                    lineTo(cx - s * 0.16f, cy + s * 0.16f)
+                    moveTo(cx - s * 0.58f, cy + s * 0.16f)
+                    lineTo(cx - s * 0.14f, cy + s * 0.16f)
+                    lineTo(cx - s * 0.14f, cy + s * 0.58f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            Glyph.PIP_RESTORE -> {
+                // SF Symbols `pip.exit` / clean rounded mini-screen frame with inset glass preview tile
+                paint.style = Paint.Style.STROKE
+                val outerBox = RectF(cx - s * 0.72f, cy - s * 0.58f, cx + s * 0.72f, cy + s * 0.58f)
+                canvas.drawRoundRect(outerBox, s * 0.24f, s * 0.24f, paint)
+                paint.style = Paint.Style.FILL
+                val innerTile = RectF(cx + s * 0.04f, cy - s * 0.04f, cx + s * 0.48f, cy + s * 0.34f)
+                canvas.drawRoundRect(innerTile, s * 0.12f, s * 0.12f, paint)
             }
             Glyph.EXPAND_FULL, Glyph.RESIZE -> {
                 paint.style = Paint.Style.STROKE

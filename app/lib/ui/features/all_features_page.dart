@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
@@ -135,8 +136,10 @@ class AllFeaturesPage extends ConsumerWidget {
     void notifyUnsupported(String featureName, String domain) {
       final isDirect = state.activeHost.directMode || caps?.bridgeVersion == 'direct';
       final reason = caps?.domains[domain]?.reason ?? '';
+      final bridgePkg = state.kernel.descriptor.bridgePackageName.trim();
+      final bridgeSuffix = bridgePkg.isNotEmpty ? '（$bridgePkg）' : '';
       final hint = (isDirect || reason == 'direct_mode')
-          ? '「$featureName」需要远程主机安装连接助手插件（dsh-gbridge）后启用'
+          ? '「$featureName」需要远程主机安装连接助手插件$bridgeSuffix后启用'
           : '当前主机未开放「$featureName」接口（$domain 不可用）';
       ctrl.showToast(hint, tone: ToastTone.info);
     }
@@ -227,8 +230,8 @@ class AllFeaturesPage extends ConsumerWidget {
             icon: CupertinoIcons.globe,
             symbol: 'globe',
             color: t.isDark ? const Color(0xFF45B9AA) : const Color(0xFF34766F),
-            title: '官方网页版',
-            subtitle: '打开 DSH 网页版',
+            title: '网页工作台',
+            subtitle: '打开内核网页端',
             onTap: onOpenWebUi,
           ),
         ],
@@ -385,7 +388,7 @@ class AllFeaturesPage extends ConsumerWidget {
     final tileWidth = ((isWide ? 780.0 : sz.width) - 32 - 10 * (columns - 1)) / columns;
     // Reserve a second title line only if the six-character heading needs it.
     final wrapTitle = tileWidth - 24 < 6 * 14.5 * textScaleFactor;
-    final cardExtent = 64 + (wrapTitle ? 80.0 : 60.0) * textScaleFactor;
+    final cardExtent = 72 + (wrapTitle ? 80.0 : 60.0) * textScaleFactor;
 
     // Both renderers use the exact same filtered features, live badges,
     // connection checks and navigation closures. Never dispatch a command
@@ -475,7 +478,7 @@ class AllFeaturesPage extends ConsumerWidget {
                         SliverPadding(padding: EdgeInsets.only(top: topPad + 76)),
                         for (var si = 0; si < sections.length; si++) ...[
                           SliverPadding(
-                            padding: EdgeInsets.fromLTRB(28, si == 0 ? 2 : 18, 28, 7),
+                            padding: EdgeInsets.fromLTRB(26, si == 0 ? 4 : 20, 26, 8),
                             sliver: SliverToBoxAdapter(
                               child: Text(
                                 sections[si].title,
@@ -488,20 +491,10 @@ class AllFeaturesPage extends ConsumerWidget {
                               ),
                             ),
                           ),
-                          SliverPadding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
-                            sliver: SliverGrid(
-                              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: columns,
-                                mainAxisSpacing: 10,
-                                crossAxisSpacing: 10,
-                                mainAxisExtent: cardExtent,
-                              ),
-                              delegate: SliverChildBuilderDelegate(
-                                (_, i) => _FeatureGridCard(spec: sections[si].tiles[i]),
-                                childCount: sections[si].tiles.length,
-                              ),
-                            ),
+                          ..._buildBalancedSectionSlivers(
+                            tiles: sections[si].tiles,
+                            columns: columns,
+                            cardExtent: cardExtent,
                           ),
                         ],
                         SliverPadding(padding: EdgeInsets.only(bottom: botPad + 28)),
@@ -529,6 +522,46 @@ class AllFeaturesPage extends ConsumerWidget {
       ),
     );
   }
+  List<Widget> _buildBalancedSectionSlivers({
+    required List<_FeatureTileSpec> tiles,
+    required int columns,
+    required double cardExtent,
+  }) {
+    if (tiles.isEmpty) return const [];
+    // When a 2-column section has an odd tile count, promote the single
+    // trailing tile into a balanced full-width quick-action glass strip so
+    // the grid never leaves an unbalanced empty half-row void.
+    final promoteTrailing = columns == 2 && tiles.length.isOdd;
+    final gridCount = promoteTrailing ? tiles.length - 1 : tiles.length;
+    return [
+      if (gridCount > 0)
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              mainAxisSpacing: 11,
+              crossAxisSpacing: 11,
+              mainAxisExtent: cardExtent,
+            ),
+            delegate: SliverChildBuilderDelegate(
+              (_, i) => _FeatureGridCard(spec: tiles[i]),
+              childCount: gridCount,
+            ),
+          ),
+        ),
+      if (promoteTrailing)
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(16, gridCount > 0 ? 11 : 0, 16, 0),
+          sliver: SliverToBoxAdapter(
+            child: _FeatureFullWidthTile(
+              key: ValueKey('feature-full-tile:${tiles.last.symbol}'),
+              spec: tiles.last,
+            ),
+          ),
+        ),
+    ];
+  }
 }
 
 class _FeatureGridCard extends StatelessWidget {
@@ -542,80 +575,254 @@ class _FeatureGridCard extends StatelessWidget {
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.6,
       child: GrassBagSpringTap(
-        pressedScale: 0.96,
-        borderRadius: 23,
+        pressedScale: 0.965,
+        borderRadius: 24,
         haptic: true,
         onTap: spec.onTap,
-        child: GrassBagCard(
-        borderRadius: 23,
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                GrassBagSquircleIcon(
-                  icon: spec.icon,
-                  color: spec.color,
-                  size: 36,
-                  iconSize: 17,
-                ),
-                if (spec.badgeText != null && spec.badgeText!.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: GrassBagFresnelGlassSurface(
-                      isPill: true,
-                      innerWell: true,
-                      tintColor: spec.badgeBg ?? t.fill1,
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                      child: Text(
-                        spec.badgeText!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.0,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: spec.badgeColor ?? t.text2,
-                        ),
+        child: _FeatureNeutralGlassCard(
+          borderRadius: 24,
+          accent: spec.color,
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  GrassBagFrostedIconBadge(
+                    icon: spec.icon,
+                    accent: spec.color,
+                    size: 40,
+                    borderRadius: 12.5,
+                    iconSize: 19,
+                  ),
+                  if (spec.badgeText != null && spec.badgeText!.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: _FeatureStatusPill(
+                        label: spec.badgeText!,
+                        accent: spec.badgeColor,
+                        background: spec.badgeBg,
                       ),
                     ),
+                  ],
+                ],
+              ),
+              // Anchor titles to the icon, not to the number of caption lines.
+              SizedBox(height: MediaQuery.textScalerOf(context).scale(11).clamp(11.0, 15.0)),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    spec.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      height: 1.28,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.25,
+                      color: t.text,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    spec.subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, height: 1.3, color: t.text3),
                   ),
                 ],
-              ],
-            ),
-            // Anchor titles to the icon, not to the number of caption lines.
-            SizedBox(height: MediaQuery.textScalerOf(context).scale(9).clamp(9.0, 14.0)),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  spec.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    height: 1.3,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.2,
-                    color: t.text,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  spec.subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, height: 1.28, color: t.text3),
-                ),
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
+    );
+  }
+}
+
+/// Balanced full-width Apple Control-Center quick-action glass strip used when
+/// a 2-column section has an odd trailing tile (zero orphan half-row voids).
+class _FeatureFullWidthTile extends StatelessWidget {
+  const _FeatureFullWidthTile({super.key, required this.spec});
+
+  final _FeatureTileSpec spec;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.6,
+      child: GrassBagSpringTap(
+        pressedScale: 0.98,
+        borderRadius: 22,
+        haptic: true,
+        onTap: spec.onTap,
+        child: _FeatureNeutralGlassCard(
+          borderRadius: 22,
+          accent: spec.color,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+          child: Row(
+            children: [
+              GrassBagFrostedIconBadge(
+                icon: spec.icon,
+                accent: spec.color,
+                size: 40,
+                borderRadius: 12.5,
+                iconSize: 19,
+              ),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      spec.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.25,
+                        color: t.text,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      spec.subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, height: 1.28, color: t.text3),
+                    ),
+                  ],
+                ),
+              ),
+              if (spec.badgeText != null && spec.badgeText!.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                _FeatureStatusPill(
+                  label: spec.badgeText!,
+                  accent: spec.badgeColor,
+                  background: spec.badgeBg,
+                ),
+              ],
+              const SizedBox(width: 6),
+              Icon(
+                CupertinoIcons.chevron_right,
+                size: 14,
+                color: t.text3.withValues(alpha: 0.72),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Calm, airy Apple Control-Center / iOS 27 translucent Liquid Glass surface.
+/// Uses native [GrassBagFresnelGlassSurface] (`elevated: false`,
+/// `paintTopSheen: false`) with uniform translucency and zero diagonal glossy
+/// gradients, heavy drop shadows, or nested inner glass layers.
+class _FeatureNeutralGlassCard extends StatelessWidget {
+  const _FeatureNeutralGlassCard({
+    required this.child,
+    this.borderRadius = 24.0,
+    this.accent,
+    this.padding,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final Color? accent;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(alpha: 0.52)
+            : Colors.white.withValues(alpha: 0.74));
+
+    if (highContrast) {
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: t.sepStrong, width: 1.0),
+          ),
+        ),
+        child: padding != null ? Padding(padding: padding!, child: child) : child,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      padding: padding,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+/// Flat-translucent status pill inside feature cards with uniform `0.5px`
+/// micro-border — eliminates secondary nested glass surfaces inside cards.
+class _FeatureStatusPill extends StatelessWidget {
+  const _FeatureStatusPill({
+    required this.label,
+    this.accent,
+    this.background,
+  });
+
+  final String label;
+  final Color? accent;
+  final Color? background;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isNeutral = accent == null || accent == t.text3;
+    final fg = isNeutral
+        ? t.text3
+        : (t.isDark ? Color.lerp(accent!, Colors.white, 0.22)! : accent!);
+    final bg = isNeutral
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.065) : const Color(0x0D0E1E32))
+        : (background ?? accent!.withValues(alpha: t.isDark ? 0.16 : 0.10));
+    final rim = isNeutral
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : const Color(0x140E1E32))
+        : accent!.withValues(alpha: t.isDark ? 0.28 : 0.18);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: StadiumBorder(
+          side: BorderSide(color: rim, width: 0.5),
+        ),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.1,
+          fontFeatures: const [FontFeature.tabularFigures()],
+          color: fg,
+        ),
       ),
     );
   }

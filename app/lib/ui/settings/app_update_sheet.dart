@@ -2,12 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/material.dart' show Colors, Divider;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../services/app_update_service.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
+import '../../theme/grassbag_mascot.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../onboarding/onboarding_page.dart';
@@ -80,135 +83,120 @@ class _AppUpdateSheetBodyState extends ConsumerState<_AppUpdateSheetBody> {
     final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
     final hasLocalApk = s.appUpdateLocalApkPath != null && s.appUpdateLocalApkPath!.isNotEmpty;
 
+    final hasErr = s.appUpdateError != null && s.appUpdateError!.isNotEmpty;
+    final (statusLabel, statusFg, statusDot) = s.checkingAppUpdate
+        ? ('检查中', t.primary, true)
+        : s.hasAppUpdate
+            ? ('可更新', t.primary, true)
+            : hasErr
+                ? ('检查失败', t.warn, true)
+                : release != null
+                    ? ('最新', t.ok, true)
+                    : ('待检查', t.text3, false);
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        GrassBagSheetSection(
-          borderRadius: 16,
-          padding: const EdgeInsets.all(14),
-          children: [
-            Row(
-              children: [
-              ClipRSuperellipse(
-                borderRadius: BorderRadius.circular(14),
-                child: Image.asset(
-                  'assets/brand/grassbag_app_icon_1024.png',
-                  width: 48,
-                  height: 48,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => GrassBagSquircleIcon(
-                    icon: CupertinoIcons.sparkles,
-                    color: t.primary,
-                    size: 48,
-                    iconSize: 22,
+        Padding(
+          padding: const EdgeInsets.only(bottom: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const _UpdateBrandEmblem(
+                size: 46,
+                borderRadius: 14,
+                compactHalo: true,
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'GrassBag',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.35,
+                      color: t.text,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  _UpdateStatusPill(
+                    label: statusLabel,
+                    accent: statusFg,
+                    neutral: !statusDot,
+                    showDot: statusDot,
+                    compact: true,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              if (release != null && s.hasAppUpdate)
+                _VersionTransitionPill(
+                  key: const ValueKey('update-sheet-version-pill'),
+                  fromVersion: s.appVersionLabel,
+                  toVersion: release.versionLabel,
+                  centered: true,
+                  compact: true,
+                )
+              else
+                Text(
+                  '当前版本 v${s.appVersionLabel}',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.text2,
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          'GrassBag',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            color: t.text,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Builder(
-                          builder: (_) {
-                            final hasErr =
-                                s.appUpdateError != null && s.appUpdateError!.isNotEmpty;
-                            final (label, fg, bg) = s.checkingAppUpdate
-                                ? ('检查中', t.primary, t.primarySoft)
-                                : s.hasAppUpdate
-                                    ? ('可更新', t.primary, t.primarySoft)
-                                    : hasErr
-                                        ? ('检查失败', t.warn, t.warnSoft)
-                                        : release != null
-                                            ? ('最新', t.ok, t.okSoft)
-                                            : ('待检查', t.text3, t.fill1);
-                            return GrassBagFresnelGlassSurface(
-                              isPill: true,
-                              innerWell: true,
-                              tintColor: bg,
-                              padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
-                              child: Text(
-                                label,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: fg,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      release != null && s.hasAppUpdate
-                          ? 'v${s.appVersionLabel}  →  v${release.versionLabel}'
-                          : '当前版本 v${s.appVersionLabel}',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: s.hasAppUpdate ? t.primary : t.text2,
-                      ),
-                    ),
-                    if (release != null) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        [
-                          if (release.publishedAt != null)
-                            '发布于 ${_formatDate(release.publishedAt!.toLocal())}',
-                          if (release.formattedApkSize.isNotEmpty)
-                            'APK ${release.formattedApkSize}',
-                        ].join(' · '),
-                        style: TextStyle(fontSize: 11.5, color: t.text3),
-                      ),
-                    ],
-                  ],
+              if (release != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  [
+                    if (release.publishedAt != null)
+                      '发布于 ${_formatDate(release.publishedAt!.toLocal())}',
+                    if (release.formattedApkSize.isNotEmpty)
+                      'APK ${release.formattedApkSize}',
+                  ].join(' · '),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 11, color: t.text3),
                 ),
-              ),
+              ],
             ],
           ),
-          ],
         ),
         if (s.appUpdateError != null && s.appUpdateError!.isNotEmpty) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.warn,
             message: s.appUpdateError!,
             borderRadius: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           ),
         ],
         if (release != null && release.body.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text(
-            '更新日志',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: t.text2,
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              '更新日志',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.1,
+                color: t.text3,
+              ),
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           GrassBagSheetSection(
             borderRadius: 16,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
             children: [
               ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 186),
+                constraints: const BoxConstraints(maxHeight: 136),
                 child: SingleChildScrollView(
                   physics: const BouncingScrollPhysics(),
                   child: _ReleaseNotesBlock(markdown: release.body),
@@ -222,7 +210,7 @@ class _AppUpdateSheetBodyState extends ConsumerState<_AppUpdateSheetBody> {
             release.apkDownloadUrl != null &&
             !hasLocalApk &&
             !kIsWeb) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: 9),
           _MirrorRouteSelectorCard(
             probing: s.appUpdateMirrorProbing,
             results: s.appUpdateMirrorResults,
@@ -233,7 +221,7 @@ class _AppUpdateSheetBodyState extends ConsumerState<_AppUpdateSheetBody> {
           ),
         ],
         if (s.appUpdateDownloading) ...[
-          const SizedBox(height: 14),
+          const SizedBox(height: 9),
           _DownloadProgressCard(
             progress: s.appUpdateDownloadProgress,
             receivedBytes: s.appUpdateDownloadBytes,
@@ -242,10 +230,11 @@ class _AppUpdateSheetBodyState extends ConsumerState<_AppUpdateSheetBody> {
             sourceLabel: s.appUpdateDownloadSource,
             insideSheet: true,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           GrassBagSecondaryGlassButton(
             label: '取消下载',
             icon: CupertinoIcons.xmark,
+            height: 40,
             tier: s.glassTier,
             insideGlass: true,
             onTap: ctrl.cancelAppUpdateDownload,
@@ -412,118 +401,81 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                     ? '已是最新版本 · 上次检测 ${_formatTime(s.lastAppUpdateCheckedAt!.toLocal())}'
                     : '下载前自动并行测速优选最快镜像线路，失败自动切换备用源与 GitHub 官方源');
 
+    final platformLabel = kIsWeb
+        ? 'GrassBag 网页端'
+        : (defaultTargetPlatform == TargetPlatform.android
+            ? 'GrassBag Android 客户端'
+            : (GrassBagAppleNativeUi.isMacOs
+                ? 'GrassBag macOS 客户端'
+                : (GrassBagAppleNativeUi.isIpad(context)
+                    ? 'GrassBag iPadOS 客户端'
+                    : 'GrassBag iOS 客户端')));
+    final dividerColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : const Color(0x140E1E32);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        GrassBagCard(
-          borderRadius: 24,
-          padding: const EdgeInsets.all(18),
-          child: Row(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 4, 8, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              DecoratedBox(
-                decoration: ShapeDecoration(
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  shadows: [
-                    BoxShadow(
-                      color: t.primary.withValues(alpha: t.isDark ? 0.34 : 0.24),
-                      blurRadius: 16,
-                      offset: const Offset(0, 5),
-                    ),
-                  ],
-                ),
-                child: CustomPaint(
-                  foregroundPainter: s.glassTier == GrassBagGlassTier.solid
-                      ? null
-                      : GrassBagFresnelRimPainter(
-                          isDark: t.isDark,
-                          borderRadius: 18,
-                          accent: t.primaryHi,
-                          tinted: true,
-                          frosted: s.glassTier == GrassBagGlassTier.frosted,
-                          strokeWidth: 0.9,
-                        ),
-                  child: ClipRSuperellipse(
-                    borderRadius: BorderRadius.circular(18),
-                    child: Image.asset(
-                      'assets/brand/grassbag_app_icon_1024.png',
-                      width: 60,
-                      height: 60,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => GrassBagSquircleIcon(
-                        icon: CupertinoIcons.sparkles,
-                        color: t.primary,
-                        size: 60,
-                        iconSize: 28,
-                      ),
+              const _UpdateBrandEmblem(
+                key: ValueKey('app-about-brand-icon'),
+                size: 74,
+                borderRadius: 21,
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'GrassBag',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.45,
+                      color: t.text,
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  _UpdateStatusPill(
+                    label: kGrassBagBuildChannel == 'beta' ? 'Beta' : 'Stable',
+                    accent: t.primary,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              Text(
+                '当前版本 v${s.appVersionLabel}',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: t.text2,
                 ),
               ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          'GrassBag',
-                          style: TextStyle(
-                            fontSize: 19,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.3,
-                            color: t.text,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          tintColor: t.primary.withValues(alpha: t.isDark ? 0.22 : 0.13),
-                          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
-                          child: Text(
-                            kGrassBagBuildChannel == 'beta' ? 'Beta' : 'Stable',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: t.primary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '当前版本 v${s.appVersionLabel}',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: t.text2,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      kIsWeb
-                          ? 'GrassBag 网页端'
-                          : (defaultTargetPlatform == TargetPlatform.android
-                              ? 'GrassBag Android 客户端'
-                              : (GrassBagAppleNativeUi.isMacOs
-                                  ? 'GrassBag macOS 客户端'
-                                  : (GrassBagAppleNativeUi.isIpad(context)
-                                      ? 'GrassBag iPadOS 客户端'
-                                      : 'GrassBag iOS 客户端'))),
-                      style: TextStyle(fontSize: 12, color: t.text3),
-                    ),
-                  ],
+              if (release != null && s.hasAppUpdate) ...[
+                const SizedBox(height: 10),
+                _VersionTransitionPill(
+                  key: const ValueKey('app-about-version-pill'),
+                  fromVersion: s.appVersionLabel,
+                  toVersion: release.versionLabel,
+                  centered: true,
                 ),
+              ],
+              const SizedBox(height: 6),
+              Text(
+                platformLabel,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: t.text3),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 14),
         if (s.appUpdateError != null && s.appUpdateError!.isNotEmpty) ...[
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.warn,
@@ -549,167 +501,221 @@ class AppAboutAndUpdateView extends ConsumerWidget {
           const SizedBox(height: 12),
         ],
         if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
-        GrassBagGroupedSection(
-          header: '版本更新（GitHub Releases）',
-          footer: statusText,
-          dividerIndent: 56,
-          children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: s.hasAppUpdate
-                    ? CupertinoIcons.arrow_down_circle_fill
-                    : CupertinoIcons.checkmark_seal_fill,
-                color: s.hasAppUpdate ? t.primary : t.ok,
-                size: 32,
-                iconSize: 16,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 7),
+            child: Text(
+              '软件更新',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.1,
+                color: t.text3,
               ),
-              title: Text(
-                s.hasAppUpdate && release != null
-                    ? '发现新版本 v${release.versionLabel}'
-                    : '检查新版本',
-              ),
-              subtitle: Text(
-                s.appUpdateDownloading
-                    ? (s.appUpdateDownloadSource.isNotEmpty
-                        ? '正在更新：${s.appUpdateDownloadSource}'
-                        : '正在下载安装包…')
-                    : (s.hasAppUpdate
-                        ? (GrassBagNativeBridge.instance.isAndroidNative
-                            ? '查看更新日志并下载 APK'
-                            : '查看更新日志并前往下载')
-                        : (GrassBagNativeBridge.instance.isAndroidNative
-                            ? '每 6 小时自动检测更新'
-                            : '检查 GitHub Releases 最新版本')),
-              ),
-              trailing: s.checkingAppUpdate
-                  ? SizedBox(
-                      width: 64,
-                      height: 32,
-                      child: Center(
-                        child: GrassBagActivityIndicator(radius: 9, color: t.primary),
-                      ),
-                    )
-                  : GrassBagSecondaryGlassButton(
-                      label: s.appUpdateDownloading
-                          ? '下载中…'
-                          : (s.hasAppUpdate ? '去更新' : '检查更新'),
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      tier: s.glassTier,
-                      insideGlass: true,
-                      accentForeground: s.hasAppUpdate,
-                      onTap: () {
-                        if (s.hasAppUpdate) {
-                          unawaited(showAppUpdateSheet(context, ref));
-                        } else {
-                          unawaited(() async {
-                            final res = await ctrl.checkForAppUpdate(manual: true);
-                            if (context.mounted &&
-                                res.ok &&
-                                res.release != null &&
-                                ref.read(appProvider).hasAppUpdate) {
-                              await showAppUpdateSheet(context, ref);
-                            }
-                          }());
-                        }
-                      },
-                    ),
-              onTap: () {
-                if (s.hasAppUpdate) {
-                  unawaited(showAppUpdateSheet(context, ref));
-                } else if (!s.checkingAppUpdate) {
-                  unawaited(() async {
-                    final res = await ctrl.checkForAppUpdate(manual: true);
-                    if (context.mounted &&
-                        res.ok &&
-                        res.release != null &&
-                        ref.read(appProvider).hasAppUpdate) {
-                      await showAppUpdateSheet(context, ref);
-                    }
-                  }());
-                }
-              },
             ),
-            if (s.appUpdateDownloading)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _DownloadProgressCard(
-                      progress: s.appUpdateDownloadProgress,
-                      receivedBytes: s.appUpdateDownloadBytes,
-                      totalBytes: s.appUpdateTotalBytes,
-                      speedBytesPerSec: s.appUpdateDownloadSpeedBytesPerSec,
-                      sourceLabel: s.appUpdateDownloadSource,
-                      insideSheet: true,
-                    ),
-                    const SizedBox(height: 8),
-                    GrassBagSecondaryGlassButton(
-                      label: '取消下载',
-                      height: 40,
-                      tier: s.glassTier,
-                      insideGlass: true,
-                      onTap: ctrl.cancelAppUpdateDownload,
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        ],
-        GrassBagGroupedSection(
-          header: '项目与发版渠道',
-          dividerIndent: 56,
-          children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.sparkles,
-                color: t.isDark ? const Color(0xFF4AC885) : const Color(0xFF1F9D63),
-                size: 32,
-                iconSize: 15,
-              ),
-              title: const Text('欢迎与引导'),
-              showChevron: true,
-              onTap: () {
-                Navigator.of(context).push(
-                  GrassBagPageRoute<void>(
-                    builder: (_) => const OnboardingPage(isFirstLaunch: false),
+          ),
+          _UpdateNeutralGlassCard(
+            borderRadius: 22,
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                GrassBagListTile(
+                  leading: GrassBagFrostedIconBadge(
+                    icon: s.hasAppUpdate
+                        ? CupertinoIcons.arrow_down_circle_fill
+                        : CupertinoIcons.checkmark_seal_fill,
+                    accent: s.hasAppUpdate ? t.primary : t.ok,
+                    size: 36,
+                    borderRadius: 11,
+                    iconSize: 17,
                   ),
-                );
-              },
+                  title: Text(
+                    s.hasAppUpdate && release != null
+                        ? '发现新版本 v${release.versionLabel}'
+                        : '检查新版本',
+                  ),
+                  subtitle: Text(
+                    s.appUpdateDownloading
+                        ? (s.appUpdateDownloadSource.isNotEmpty
+                            ? '正在更新：${s.appUpdateDownloadSource}'
+                            : '正在下载安装包…')
+                        : (s.hasAppUpdate
+                            ? (GrassBagNativeBridge.instance.isAndroidNative
+                                ? '查看更新日志并下载 APK'
+                                : '查看更新日志并前往下载')
+                            : (GrassBagNativeBridge.instance.isAndroidNative
+                                ? '每 6 小时自动检测更新'
+                                : '检查 GitHub Releases 最新版本')),
+                  ),
+                  trailing: s.checkingAppUpdate
+                      ? SizedBox(
+                          width: 64,
+                          height: 32,
+                          child: Center(
+                            child: GrassBagActivityIndicator(radius: 9, color: t.primary),
+                          ),
+                        )
+                      : GrassBagSecondaryGlassButton(
+                          label: s.appUpdateDownloading
+                              ? '下载中…'
+                              : (s.hasAppUpdate ? '去更新' : '检查更新'),
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tier: s.glassTier,
+                          insideGlass: true,
+                          accentForeground: s.hasAppUpdate,
+                          onTap: () {
+                            if (s.hasAppUpdate) {
+                              unawaited(showAppUpdateSheet(context, ref));
+                            } else {
+                              unawaited(() async {
+                                final res = await ctrl.checkForAppUpdate(manual: true);
+                                if (context.mounted &&
+                                    res.ok &&
+                                    res.release != null &&
+                                    ref.read(appProvider).hasAppUpdate) {
+                                  await showAppUpdateSheet(context, ref);
+                                }
+                              }());
+                            }
+                          },
+                        ),
+                  onTap: () {
+                    if (s.hasAppUpdate) {
+                      unawaited(showAppUpdateSheet(context, ref));
+                    } else if (!s.checkingAppUpdate) {
+                      unawaited(() async {
+                        final res = await ctrl.checkForAppUpdate(manual: true);
+                        if (context.mounted &&
+                            res.ok &&
+                            res.release != null &&
+                            ref.read(appProvider).hasAppUpdate) {
+                          await showAppUpdateSheet(context, ref);
+                        }
+                      }());
+                    }
+                  },
+                ),
+                if (s.appUpdateDownloading) ...[
+                  Divider(
+                    height: 0.5,
+                    thickness: 0.5,
+                    indent: 14,
+                    endIndent: 14,
+                    color: dividerColor,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _DownloadProgressCard(
+                          progress: s.appUpdateDownloadProgress,
+                          receivedBytes: s.appUpdateDownloadBytes,
+                          totalBytes: s.appUpdateTotalBytes,
+                          speedBytesPerSec: s.appUpdateDownloadSpeedBytesPerSec,
+                          sourceLabel: s.appUpdateDownloadSource,
+                          frameless: true,
+                        ),
+                        const SizedBox(height: 12),
+                        GrassBagSecondaryGlassButton(
+                          label: '取消下载',
+                          icon: CupertinoIcons.xmark,
+                          height: 38,
+                          tier: s.glassTier,
+                          insideGlass: true,
+                          onTap: ctrl.cancelAppUpdateDownload,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                color: t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
-                size: 32,
-                iconSize: 15,
-              ),
-              title: const Text('GitHub 开源仓库'),
-              subtitle: const Text(kGrassBagGitHubRepo),
-              showChevron: true,
-              onTap: () => unawaited(ctrl.openGitHubRepoPage()),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 7, 12, 0),
+            child: Text(
+              statusText,
+              style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
             ),
-            if (!GrassBagAppleNativeUi.isIosOrIpad)
+          ),
+          const SizedBox(height: 18),
+        ],
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 7),
+          child: Text(
+            '项目与发版渠道',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.1,
+              color: t.text3,
+            ),
+          ),
+        ),
+        _UpdateNeutralGlassCard(
+          borderRadius: 22,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               GrassBagListTile(
-                leading: GrassBagSquircleIcon(
-                  icon: CupertinoIcons.cube_box_fill,
-                  color: t.primary,
-                  size: 32,
-                  iconSize: 15,
+                leading: GrassBagFrostedIconBadge(
+                  icon: CupertinoIcons.sparkles,
+                  accent: t.isDark ? const Color(0xFF4AC885) : const Color(0xFF1F9D63),
+                  size: 34,
+                  borderRadius: 10.5,
+                  iconSize: 16,
                 ),
-                title: Text(
-                  GrassBagNativeBridge.instance.isAndroidNative
-                      ? '全部历史版本与 APK 下载'
-                      : '全部历史版本与安装包下载',
-                ),
-                subtitle: const Text('GitHub Releases · 双分支自动递增发版'),
+                title: const Text('欢迎与引导'),
                 showChevron: true,
-                onTap: () => unawaited(ctrl.openAppReleasePage()),
+                onTap: () {
+                  Navigator.of(context).push(
+                    GrassBagPageRoute<void>(
+                      builder: (_) => const OnboardingPage(isFirstLaunch: false),
+                    ),
+                  );
+                },
               ),
-          ],
+              Divider(height: 0.5, thickness: 0.5, indent: 60, endIndent: 14, color: dividerColor),
+              GrassBagListTile(
+                leading: GrassBagFrostedIconBadge(
+                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                  accent: t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
+                  size: 34,
+                  borderRadius: 10.5,
+                  iconSize: 16,
+                ),
+                title: const Text('GitHub 开源仓库'),
+                subtitle: const Text(kGrassBagGitHubRepo),
+                showChevron: true,
+                onTap: () => unawaited(ctrl.openGitHubRepoPage()),
+              ),
+              if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
+                Divider(height: 0.5, thickness: 0.5, indent: 60, endIndent: 14, color: dividerColor),
+                GrassBagListTile(
+                  leading: GrassBagFrostedIconBadge(
+                    icon: CupertinoIcons.cube_box_fill,
+                    accent: t.primary,
+                    size: 34,
+                    borderRadius: 10.5,
+                    iconSize: 16,
+                  ),
+                  title: Text(
+                    GrassBagNativeBridge.instance.isAndroidNative
+                        ? '全部历史版本与 APK 下载'
+                        : '全部历史版本与安装包下载',
+                  ),
+                  subtitle: const Text('GitHub Releases · 双分支自动递增发版'),
+                  showChevron: true,
+                  onTap: () => unawaited(ctrl.openAppReleasePage()),
+                ),
+              ],
+            ],
+          ),
         ),
       ],
     );
@@ -760,21 +766,10 @@ class _MirrorRouteSelectorCard extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 7),
-            GrassBagFresnelGlassSurface(
-              isPill: true,
-              innerWell: true,
-              tintColor: probing
-                  ? t.primarySoft
-                  : (isAutoMode ? t.okSoft : t.primarySoft),
-              padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
-              child: Text(
-                probing ? '测速中…' : (isAutoMode ? '自动优选' : '手动指定'),
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                  color: probing ? t.primary : (isAutoMode ? t.ok : t.primary),
-                ),
-              ),
+            _UpdateStatusPill(
+              label: probing ? '测速中…' : (isAutoMode ? '自动优选' : '手动指定'),
+              accent: probing ? t.primary : (isAutoMode ? t.ok : t.primary),
+              compact: true,
             ),
             const Spacer(),
             if (!isAutoMode && !disabled) ...[
@@ -834,31 +829,35 @@ class _MirrorRouteSelectorCard extends StatelessWidget {
             style: TextStyle(fontSize: 11.5, color: t.text3),
           )
         else
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: [
-                for (var i = 0; i < results.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 7),
-                  _MirrorRouteChip(
-                    result: results[i],
-                    isFastest: fastestOk != null &&
-                        results[i].uri.toString() == fastestOk.uri.toString(),
-                    isSelected: activeUri != null &&
-                        results[i].uri.toString() == activeUri,
-                    disabled: disabled || !results[i].ok,
-                    onTap: () {
-                      final uriStr = results[i].uri.toString();
-                      if (fastestOk != null && uriStr == fastestOk.uri.toString()) {
-                        onSelectRoute(null);
-                      } else {
-                        onSelectRoute(uriStr);
-                      }
-                    },
-                  ),
+          GrassBagEdgeFadeMask(
+            fadeFraction: 0.12,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.only(right: 18),
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: [
+                  for (var i = 0; i < results.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 7),
+                    _MirrorRouteChip(
+                      result: results[i],
+                      isFastest: fastestOk != null &&
+                          results[i].uri.toString() == fastestOk.uri.toString(),
+                      isSelected: activeUri != null &&
+                          results[i].uri.toString() == activeUri,
+                      disabled: disabled || !results[i].ok,
+                      onTap: () {
+                        final uriStr = results[i].uri.toString();
+                        if (fastestOk != null && uriStr == fastestOk.uri.toString()) {
+                          onSelectRoute(null);
+                        } else {
+                          onSelectRoute(uriStr);
+                        }
+                      },
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
       ],
@@ -887,60 +886,83 @@ class _MirrorRouteChip extends StatelessWidget {
     final metricText = result.ok
         ? '${result.formattedSpeed}${result.latencyMs > 0 ? ' · ${result.latencyMs}ms' : ''}'
         : (result.error?.isNotEmpty == true ? result.error! : '不可用');
+    final fillColor = isSelected
+        ? t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10)
+        : (result.ok
+            ? (t.isDark
+                ? Colors.white.withValues(alpha: 0.055)
+                : const Color(0x0A0E1E32))
+            : (t.isDark
+                ? Colors.white.withValues(alpha: 0.025)
+                : const Color(0x050E1E32)));
+    final borderColor = isSelected
+        ? t.primary.withValues(alpha: t.isDark ? 0.34 : 0.24)
+        : (result.ok
+            ? (t.isDark
+                ? Colors.white.withValues(alpha: 0.10)
+                : const Color(0x140E1E32))
+            : (t.isDark
+                ? Colors.white.withValues(alpha: 0.06)
+                : const Color(0x0E0E1E32)));
+    final activeFg = t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary;
     return GrassBagSpringTap(
       enablePointerGlow: false,
       haptic: true,
       enabled: !disabled,
       onTap: onTap,
-      child: GrassBagFresnelGlassSurface(
-        borderRadius: 12,
-        innerWell: true,
-        tintColor: isSelected
-            ? t.primarySoft
-            : (result.ok ? t.fill1 : t.fill1.withValues(alpha: 0.45)),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (isSelected) ...[
-                  Icon(CupertinoIcons.checkmark_circle_fill, size: 12, color: t.primary),
-                  const SizedBox(width: 4),
-                ],
-                Text(
-                  result.label,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
-                    color: result.ok ? (isSelected ? t.primary : t.text) : t.text3,
-                  ),
-                ),
-                if (isFastest) ...[
-                  const SizedBox(width: 5),
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fillColor,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: borderColor, width: 0.5),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isSelected) ...[
+                    Icon(CupertinoIcons.checkmark_circle_fill, size: 12, color: activeFg),
+                    const SizedBox(width: 4),
+                  ],
                   Text(
-                    '最快',
+                    result.label,
                     style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: t.ok,
+                      fontSize: 11.5,
+                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                      color: result.ok ? (isSelected ? activeFg : t.text) : t.text3,
                     ),
                   ),
+                  if (isFastest) ...[
+                    const SizedBox(width: 5),
+                    Text(
+                      '最快',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: t.ok,
+                      ),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              metricText,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: result.ok ? (isSelected ? t.primary : t.text2) : t.text3,
               ),
-            ),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                metricText,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: result.ok ? (isSelected ? activeFg : t.text2) : t.text3,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -955,6 +977,7 @@ class _DownloadProgressCard extends StatelessWidget {
     this.speedBytesPerSec = 0,
     this.sourceLabel = '',
     this.insideSheet = false,
+    this.frameless = false,
   });
 
   final double? progress;
@@ -963,6 +986,7 @@ class _DownloadProgressCard extends StatelessWidget {
   final int speedBytesPerSec;
   final String sourceLabel;
   final bool insideSheet;
+  final bool frameless;
 
   @override
   Widget build(BuildContext context) {
@@ -1003,32 +1027,49 @@ class _DownloadProgressCard extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 8),
-        GrassBagProgressBar(
+        const SizedBox(height: 9),
+        _UpdateFlatProgressBar(
           value: determinate ? progress!.clamp(0.0, 1.0) : null,
-          height: 6,
           color: t.primary,
-          trackColor: t.fill1,
         ),
-        const SizedBox(height: 5),
-        Text(
-          '$bytesLabel$speedLabel',
-          style: TextStyle(
-            fontSize: 11,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            color: t.text3,
-          ),
+        const SizedBox(height: 7),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                bytesLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: t.text3,
+                ),
+              ),
+            ),
+            if (speedLabel.isNotEmpty)
+              Text(
+                _formatSpeed(speedBytesPerSec),
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: t.text2,
+                ),
+              ),
+          ],
         ),
       ],
     );
+    if (frameless) return content;
     if (insideSheet) {
       return GrassBagSheetSection(
         borderRadius: 16,
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         children: [content],
       );
     }
-    return GrassBagCard(
+    return _UpdateNeutralGlassCard(
       borderRadius: 16,
       padding: const EdgeInsets.all(12),
       child: content,
@@ -1223,4 +1264,293 @@ String _formatTime(DateTime dt) {
   final h = dt.hour.toString().padLeft(2, '0');
   final m = dt.minute.toString().padLeft(2, '0');
   return '$h:$m';
+}
+
+/// Calm, uniform Apple iOS 27 translucent glass card using native
+/// [GrassBagFresnelGlassSurface] (`elevated: false`, `paintTopSheen: false`)
+/// with zero diagonal glossy gradients or heavy drop shadows.
+class _UpdateNeutralGlassCard extends StatelessWidget {
+  const _UpdateNeutralGlassCard({
+    required this.child,
+    this.borderRadius = 22.0,
+    this.padding,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(alpha: 0.54)
+            : Colors.white.withValues(alpha: 0.76));
+
+    if (highContrast) {
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: t.sepStrong, width: 1.0),
+          ),
+        ),
+        child: padding != null ? Padding(padding: padding!, child: child) : child,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      padding: padding,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+/// Calm, uniform micro-frosted superellipse GrassBag brand emblem powered by
+/// [GrassBagFrostedIconBadge] and the transparent vector [GrassBagMascot] —
+/// zero pure-white PNG square, zero diagonal glossy highlight slash, zero
+/// colored drop shadow, and zero tinted Fresnel rim.
+class _UpdateBrandEmblem extends StatelessWidget {
+  const _UpdateBrandEmblem({
+    super.key,
+    required this.size,
+    required this.borderRadius,
+    this.compactHalo = false,
+  });
+
+  final double size;
+  final double borderRadius;
+  final bool compactHalo;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: compactHalo ? 2 : 4),
+      child: GrassBagFrostedIconBadge(
+        accent: t.primary,
+        size: size,
+        borderRadius: borderRadius,
+        child: GrassBagMascot(size: size * 0.68),
+      ),
+    );
+  }
+}
+
+/// Flat-translucent semantic status pill with uniform `0.5px` micro-border and
+/// zero nested glass refraction.
+class _UpdateStatusPill extends StatelessWidget {
+  const _UpdateStatusPill({
+    required this.label,
+    required this.accent,
+    this.neutral = false,
+    this.showDot = false,
+    this.compact = false,
+  });
+
+  final String label;
+  final Color accent;
+  final bool neutral;
+  final bool showDot;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = neutral
+        ? t.text3
+        : (t.isDark ? Color.lerp(accent, Colors.white, 0.22)! : accent);
+    final bg = neutral
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.065) : const Color(0x0D0E1E32))
+        : accent.withValues(alpha: t.isDark ? 0.16 : 0.10);
+    final rim = neutral
+        ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : const Color(0x140E1E32))
+        : accent.withValues(alpha: t.isDark ? 0.28 : 0.18);
+
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 7.5 : 8.5,
+        vertical: compact ? 2.0 : 2.5,
+      ),
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: StadiumBorder(
+          side: BorderSide(color: rim, width: 0.5),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (showDot) ...[
+            Container(
+              width: 5,
+              height: 5,
+              decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: compact ? 10.5 : 11,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.1,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Minimal flat-translucent version transition capsule (`vOld → vNew`) using
+/// tabular numerals and a uniform `0.5px` micro-border.
+class _VersionTransitionPill extends StatelessWidget {
+  const _VersionTransitionPill({
+    super.key,
+    required this.fromVersion,
+    required this.toVersion,
+    this.centered = false,
+    this.compact = false,
+  });
+
+  final String fromVersion;
+  final String toVersion;
+  final bool centered;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final activeFg = t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary;
+    final bg = t.isDark
+        ? t.primary.withValues(alpha: 0.13)
+        : t.primary.withValues(alpha: 0.08);
+    final rim = t.isDark
+        ? t.primary.withValues(alpha: 0.26)
+        : t.primary.withValues(alpha: 0.18);
+
+    return Align(
+      alignment: centered ? Alignment.center : Alignment.centerLeft,
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 10 : 11,
+          vertical: compact ? 3 : 4.5,
+        ),
+        decoration: ShapeDecoration(
+          color: bg,
+          shape: StadiumBorder(
+            side: BorderSide(color: rim, width: 0.5),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                'v$fromVersion',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: t.text2,
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 7),
+              child: Icon(
+                CupertinoIcons.arrow_right,
+                size: 11.5,
+                color: activeFg.withValues(alpha: 0.72),
+              ),
+            ),
+            Flexible(
+              child: Text(
+                'v$toVersion',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: activeFg,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Flat-translucent capsule progress bar with uniform `0.5px` track micro-border
+/// and clean semantic fill (falls back to [GrassBagProgressBar] when indeterminate).
+class _UpdateFlatProgressBar extends StatelessWidget {
+  const _UpdateFlatProgressBar({
+    required this.value,
+    required this.color,
+  });
+
+  final double? value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final trackColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : const Color(0x120E1E32);
+    if (value == null) {
+      return GrassBagProgressBar(
+        value: null,
+        height: 6,
+        color: color,
+        trackColor: trackColor,
+      );
+    }
+    final clamped = value!.clamp(0.0, 1.0);
+    final fillFg = t.isDark ? Color.lerp(color, Colors.white, 0.14)! : color;
+    final trackSide = BorderSide(
+      color: t.isDark
+          ? Colors.white.withValues(alpha: 0.10)
+          : const Color(0x140E1E32),
+      width: 0.5,
+    );
+    return Container(
+      height: 6.5,
+      decoration: ShapeDecoration(
+        color: trackColor,
+        shape: StadiumBorder(side: trackSide),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: FractionallySizedBox(
+          widthFactor: clamped,
+          heightFactor: 1.0,
+          child: DecoratedBox(
+            decoration: ShapeDecoration(
+              color: fillFg,
+              shape: const StadiumBorder(),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

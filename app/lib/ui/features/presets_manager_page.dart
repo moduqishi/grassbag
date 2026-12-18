@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/archive_preview_utils.dart';
@@ -15,10 +16,15 @@ import '../common/grassbag_sheets.dart';
 import '../web/web_embed.dart';
 
 // Preparing a preset is local. Only an explicit submit on the same host and
-// chat can install it. Direct DSH Web is a transport, not a client platform.
+// chat can install it. Direct kernel web mode is a transport, not a client platform.
 String? _presetWriteHint(GrassBagAppState state) {
+  final desc = state.kernel.descriptor;
+  final bridgePkg = desc.bridgePackageName.trim();
   if (state.connectionPhase == ConnectionPhase.connected) {
-    return state.activeHost.directMode ? '直连仅支持浏览和切换。保存需启用 dsh-gbridge。' : null;
+    if (!state.activeHost.directMode) return null;
+    return bridgePkg.isNotEmpty
+        ? '直连仅支持浏览和切换。保存需启用 $bridgePkg。'
+        : '直连仅支持浏览和切换。保存需启用连接助手。';
   }
   if (state.activeHost.isLocal &&
       GrassBagNativeBridge.instance.supportsMobileContainer &&
@@ -26,7 +32,7 @@ String? _presetWriteHint(GrassBagAppState state) {
       !state.nativeRuntimeStatus.initialized) {
     return '可先编辑，保存前请部署并连接本机引擎。';
   }
-  return '可先编辑，连接 DSH 后再保存。';
+  return '可先编辑，连接 ${desc.effectiveShortName} 后再保存。';
 }
 
 /// Full Local Agent Preset Import & Management Page.
@@ -161,64 +167,6 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                           padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
                           sliver: SliverList.list(
                             children: [
-                              if (slice.writeHint case final hint?) ...[
-                                GrassBagStatusBanner(
-                                  tone: connected ? GrassBagBannerTone.info : GrassBagBannerTone.warn,
-                                  icon: connected ? CupertinoIcons.info_circle_fill : CupertinoIcons.wifi_exclamationmark,
-                                  title: connected ? 'DSH 直连模式' : '未连接到 DSH 主机',
-                                  message: hint,
-                                  borderRadius: 18,
-                                  padding: const EdgeInsets.all(12),
-                                  trailing: (connected && slice.isDirectMode)
-                                      ? GrassBagSecondaryGlassButton(
-                                          label: slice.installingHelper ? '安装中…' : '启用助手',
-                                          height: 30,
-                                          padding: const EdgeInsets.symmetric(horizontal: 11),
-                                          tier: slice.glassTier,
-                                          insideGlass: true,
-                                          accentForeground: true,
-                                          onTap: slice.installingHelper
-                                              ? null
-                                              : () => unawaited(ctrl.installHelperOnHost(slice.activeHostId)),
-                                        )
-                                      : null,
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-                              if (hasPendingRestart) ...[
-                                GrassBagStatusBanner(
-                                  tone: GrassBagBannerTone.info,
-                                  icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
-                                  title: '新导入或修改的预设待重启生效',
-                                  message: slice.isLocalHost
-                                      ? '已保存到本机，重启引擎后即可使用。'
-                                      : '已保存到远程主机，重启该主机的 DSH 服务后即可使用。',
-                                  borderRadius: 18,
-                                  padding: const EdgeInsets.all(12),
-                                  trailing: slice.isLocalHost
-                                      ? GrassBagSecondaryGlassButton(
-                                          label: '立即重启',
-                                          height: 30,
-                                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                                          tier: slice.glassTier,
-                                          insideGlass: true,
-                                          accentForeground: true,
-                                          onTap: () => unawaited(ctrl.restartLocalEngine()),
-                                        )
-                                      : null,
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-
-                              _PresetHeroActionsCard(
-                                glassTier: slice.glassTier,
-                                onImport: openImport,
-                                onCreate: openCreate,
-                                onExportAll: canManage && hasExportablePresets ? _exportAllZip : null,
-                                exportingAll: _exportingAll,
-                              ),
-                              const SizedBox(height: 12),
-
                               // A refresh may shrink the catalog. Don't hide a live filter.
                               if (slice.presets.length >= 4 || _query.isNotEmpty) ...[
                                 GrassBagGlassSearchBar(
@@ -227,16 +175,61 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   placeholder: '筛选预设名称、ID 或描述…',
                                   onChanged: (v) => setState(() => _query = v),
                                 ),
-                                const SizedBox(height: 14),
+                                const SizedBox(height: 10),
+                              ],
+
+                              _PresetCompactToolbar(
+                                glassTier: slice.glassTier,
+                                onImport: openImport,
+                                onCreate: openCreate,
+                                onExportAll: canManage && hasExportablePresets ? _exportAllZip : null,
+                                exportingAll: _exportingAll,
+                              ),
+                              const SizedBox(height: 12),
+
+                              if (slice.writeHint case final hint?) ...[
+                                _PresetCompactNoticeStrip(
+                                  accent: connected ? t.primary : t.warn,
+                                  icon: connected
+                                      ? CupertinoIcons.info_circle_fill
+                                      : CupertinoIcons.wifi_exclamationmark,
+                                  title: connected ? '原生直连模式' : '未连接到主机',
+                                  detail: hint,
+                                  actionLabel: (connected && slice.isDirectMode)
+                                      ? (slice.installingHelper ? '安装中…' : '启用助手')
+                                      : null,
+                                  onAction: (connected && slice.isDirectMode && !slice.installingHelper)
+                                      ? () => unawaited(ctrl.installHelperOnHost(slice.activeHostId))
+                                      : null,
+                                ),
+                                const SizedBox(height: 10),
+                              ],
+                              if (hasPendingRestart) ...[
+                                _PresetCompactNoticeStrip(
+                                  accent: t.primary,
+                                  icon: CupertinoIcons.arrow_2_circlepath,
+                                  title: '新导入或修改的预设待重启生效',
+                                  detail: slice.isLocalHost
+                                      ? '重启本机引擎生效'
+                                      : '重启引擎服务生效',
+                                  actionLabel: slice.isLocalHost ? '立即重启' : null,
+                                  onAction: slice.isLocalHost
+                                      ? () => unawaited(ctrl.restartLocalEngine())
+                                      : null,
+                                ),
+                                const SizedBox(height: 12),
                               ],
                               if (q.isNotEmpty && filtered.isEmpty)
-                                GrassBagEmptyStateCard(
+                                GrassBagFramelessEmptyState(
+                                  key: const ValueKey('presets-search-empty-hero'),
                                   icon: CupertinoIcons.search,
                                   title: '没有匹配的预设',
                                   subtitle: '试试名称、ID 或描述',
                                   actionLabel: '清除搜索',
                                   actionIcon: CupertinoIcons.xmark_circle,
+                                  primaryAction: false,
                                   tier: slice.glassTier,
+                                  padding: const EdgeInsets.fromLTRB(24, 60, 24, 40),
                                   onAction: () {
                                     _searchCtrl.clear();
                                     setState(() => _query = '');
@@ -244,16 +237,17 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                 )
                               else ...[
                                 if (localPresets.isNotEmpty || q.isEmpty) ...[
-                                  GrassBagGroupedSection(
+                                  _PresetsNeutralGlassGroup(
                                     header: '本地导入与自定义预设 (${localPresets.length})',
                                     dividerIndent: 60,
                                     children: [
                                       if (localPresets.isEmpty)
                                         GrassBagListTile(
-                                          leading: GrassBagSquircleIcon(
+                                          leading: GrassBagFrostedIconBadge(
                                             icon: CupertinoIcons.tray_arrow_down_fill,
-                                            color: t.primary,
-                                            size: 34,
+                                            accent: t.primary,
+                                            size: 36,
+                                            borderRadius: 11,
                                             iconSize: 16,
                                           ),
                                           title: Text('还没有本地预设', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
@@ -273,7 +267,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   const SizedBox(height: 16),
                                 ],
                                 if (otherPresets.isNotEmpty)
-                                  GrassBagGroupedSection(
+                                  _PresetsNeutralGlassGroup(
                                     header: '内置与插件预设 (${otherPresets.length})',
                                     dividerIndent: 60,
                                     children: [
@@ -287,7 +281,14 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                     ],
                                   )
                                 else if (connected && filtered.isEmpty && !canManage)
-                                  Text('暂无可用预设', style: TextStyle(color: t.text2)),
+                                  GrassBagFramelessEmptyState(
+                                    key: const ValueKey('presets-catalog-empty-hero'),
+                                    icon: CupertinoIcons.sparkles,
+                                    title: '暂无可用预设',
+                                    subtitle: '同步主机后即可浏览全部预设',
+                                    tier: slice.glassTier,
+                                    padding: const EdgeInsets.fromLTRB(24, 60, 24, 40),
+                                  ),
                               ],
                             ],
                           ),
@@ -360,12 +361,12 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     return GrassBagListTile(
       selected: isActive,
       showChevron: true,
-      leading: GrassBagSquircleIcon(
+      leading: GrassBagFrostedIconBadge(
         icon: iconData,
-        color: iconColor,
+        accent: iconColor,
         size: 36,
+        borderRadius: 11,
         iconSize: 17,
-        filled: isActive,
       ),
       title: Wrap(
         spacing: 5,
@@ -402,8 +403,11 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
   }
 }
 
-class _PresetHeroActionsCard extends StatelessWidget {
-  const _PresetHeroActionsCard({
+/// Frameless, lightweight floating preset action bar directly on the ambient
+/// canvas — eliminates the heavy top white hero card so the preset catalog and
+/// open-canvas empty state breathe effortlessly.
+class _PresetCompactToolbar extends StatelessWidget {
+  const _PresetCompactToolbar({
     required this.glassTier,
     this.exportingAll = false,
     required this.onImport,
@@ -420,84 +424,210 @@ class _PresetHeroActionsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final compact = MediaQuery.sizeOf(context).width < 12 * MediaQuery.textScalerOf(context).scale(15) + 156;
-    return GrassBagCard(
-      borderRadius: 20,
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    final compact = MediaQuery.sizeOf(context).width <
+        12 * MediaQuery.textScalerOf(context).scale(15) + 156;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
             children: [
-              GrassBagSquircleIcon(
-                icon: CupertinoIcons.sparkles,
-                color: t.primary,
-                size: 36,
-                iconSize: 18,
-                filled: true,
+              Icon(
+                CupertinoIcons.sparkles,
+                size: 12.5,
+                color: t.primary.withValues(alpha: 0.85),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 5),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '智能体角色预设包',
-                      style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: t.text),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '支持 ZIP、TGZ、YML、JSON 和 Markdown',
-                      style: TextStyle(fontSize: 12.5, color: t.text2, height: 1.35),
-                    ),
-                  ],
+                child: Text(
+                  '智能体角色预设包',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.1,
+                    color: t.text3,
+                  ),
                 ),
               ),
-              if (onExportAll != null) ...[
-                const SizedBox(width: 8),
+              if (onExportAll != null)
                 Tooltip(
                   message: '导出全部本地预设',
                   excludeFromSemantics: true,
-                  child: GrassBagSecondaryGlassButton(
-                    label: exportingAll ? '导出中…' : (compact ? '导出' : '批量导出'),
-                    icon: CupertinoIcons.square_arrow_up,
-                    height: 32,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    tier: glassTier,
-                    insideGlass: true,
+                  child: GrassBagSpringTap(
+                    enablePointerGlow: false,
+                    haptic: true,
                     enabled: !exportingAll,
-                    onTap: exportingAll ? null : onExportAll,
+                    onTap: () => onExportAll?.call(),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                      decoration: ShapeDecoration(
+                        color: t.isDark
+                            ? Colors.white.withValues(alpha: 0.065)
+                            : Colors.white.withValues(alpha: 0.65),
+                        shape: StadiumBorder(
+                          side: BorderSide(
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.11)
+                                : const Color(0x160E1E32),
+                            width: 0.5,
+                          ),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            CupertinoIcons.square_arrow_up,
+                            size: 11.5,
+                            color: exportingAll ? t.text3 : t.text2,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            exportingAll ? '导出中…' : (compact ? '导出' : '批量导出'),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: exportingAll ? t.text3 : t.text2,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: GrassBagPrimaryGlassButton(
+                label: compact ? '导入' : '导入本地预设',
+                icon: CupertinoIcons.tray_arrow_down_fill,
+                height: 38,
+                tier: glassTier,
+                onTap: onImport,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                label: compact ? '新建' : '新建预设',
+                icon: CupertinoIcons.plus_circle_fill,
+                height: 38,
+                tier: glassTier,
+                accentForeground: true,
+                onTap: onCreate,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// Ultra-lightweight single-row translucent semantic notice strip replacing
+/// heavy multi-line status banner blocks at the top of the presets page.
+class _PresetCompactNoticeStrip extends StatelessWidget {
+  const _PresetCompactNoticeStrip({
+    required this.accent,
+    required this.icon,
+    required this.title,
+    required this.detail,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final Color accent;
+  final IconData icon;
+  final String title;
+  final String detail;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
+    final fill = accent.withValues(alpha: t.isDark ? 0.13 : 0.085);
+    final border = accent.withValues(alpha: t.isDark ? 0.26 : 0.18);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: border, width: 0.5),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 15, color: fg),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Wrap(
+              spacing: 5,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    height: 1.32,
+                    color: t.text,
+                  ),
+                ),
+                Text(
+                  '· $detail',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w400,
+                    height: 1.32,
+                    color: t.text2,
                   ),
                 ),
               ],
-            ],
+            ),
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagPrimaryGlassButton(
-                  label: compact ? '导入' : '导入本地预设',
-                  icon: CupertinoIcons.tray_arrow_down_fill,
-                  height: 40,
-                  tier: glassTier,
-                  onTap: onImport,
+          if (actionLabel != null) ...[
+            const SizedBox(width: 8),
+            GrassBagSpringTap(
+              enablePointerGlow: false,
+              haptic: true,
+              enabled: onAction != null,
+              onTap: () => onAction?.call(),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: ShapeDecoration(
+                  color: accent.withValues(alpha: t.isDark ? 0.22 : 0.14),
+                  shape: StadiumBorder(
+                    side: BorderSide(color: border, width: 0.5),
+                  ),
+                ),
+                child: Text(
+                  actionLabel!,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: fg,
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: compact ? '新建' : '新建预设',
-                  icon: CupertinoIcons.plus_circle_fill,
-                  height: 40,
-                  tier: glassTier,
-                  insideGlass: true,
-                  accentForeground: true,
-                  onTap: onCreate,
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ],
       ),
     );
@@ -517,15 +647,27 @@ class _PresetTag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = t.isDark ? Color.lerp(color, Colors.white, 0.22)! : color;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-      decoration: BoxDecoration(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: ShapeDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(6),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: color.withValues(alpha: t.isDark ? 0.28 : 0.18),
+            width: 0.5,
+          ),
+        ),
       ),
       child: Text(
         label,
-        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.1,
+          color: fg,
+        ),
       ),
     );
   }
@@ -708,7 +850,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             title: '预设待重启引擎后生效',
             message: isLocalHost
                 ? '重启本机引擎即可完成加载并用于对话。'
-                : '在目标主机重启 DSH 服务即可完成加载并用于对话。',
+                : '在目标主机重启引擎服务即可完成加载并用于对话。',
             borderRadius: 14,
             padding: const EdgeInsets.all(10),
             trailing: isLocalHost
@@ -1005,7 +1147,7 @@ void showImportPresetSheet(BuildContext context, WidgetRef ref) {
   showGrassBagSheet<void>(
     context,
     title: '导入本地预设',
-    subtitle: '支持 DSH 导出 .zip / .tgz、cordis.patch.yml、.json 及 .md 提示词',
+    subtitle: '支持导出 .zip / .tgz、预设补丁 YAML、.json 及 .md 提示词',
     icon: CupertinoIcons.tray_arrow_down_fill,
     expandable: true,
     preferredHeight: 540,
@@ -1118,6 +1260,9 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernelShortName = ref.watch(
+      appProvider.select((s) => s.kernel.descriptor.effectiveShortName),
+    );
 
     if (ref.watch(appProvider.select((s) => s.chatScope)) != widget.owner) {
       return const Text('主机或对话已切换，请关闭后重新打开。');
@@ -1160,14 +1305,14 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                       ),
                       child: Row(
                         children: [
-                          GrassBagSquircleIcon(
+                          GrassBagFrostedIconBadge(
                             icon: _picked != null
                                 ? CupertinoIcons.doc_checkmark_fill
                                 : CupertinoIcons.folder_badge_plus,
-                            color: t.primary,
+                            accent: t.primary,
                             size: 40,
+                            borderRadius: 12,
                             iconSize: 20,
-                            filled: _picked != null,
                           ),
                           const SizedBox(width: 12),
                           Expanded(
@@ -1206,9 +1351,9 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text('内容格式：', style: TextStyle(fontSize: 12.5, color: t.text2)),
-                        for (final fmt in const [
+                        for (final fmt in [
                           ('prompt-inject.md', '人设 Markdown'),
-                          ('preset.insert.yml', 'DSH YAML'),
+                          ('preset.insert.yml', '$kernelShortName YAML'),
                           ('preset.json', 'JSON'),
                         ])
                           GrassBagFilterChip(
@@ -1764,6 +1909,131 @@ class _InlineInputField extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           placeholder: hint,
           onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+}
+
+/// Calm, uniform Apple iOS 27 translucent glass surface using native
+/// [GrassBagFresnelGlassSurface] (`elevated: false`, `paintTopSheen: false`)
+/// with zero diagonal glossy gradients or heavy drop shadows.
+class _PresetsNeutralGlassCard extends StatelessWidget {
+  const _PresetsNeutralGlassCard({
+    required this.child,
+    this.borderRadius = 22.0,
+    this.padding,
+    this.clip = false,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final EdgeInsetsGeometry? padding;
+  final bool clip;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.06)!.withValues(alpha: 0.54)
+            : Colors.white.withValues(alpha: 0.76));
+
+    if (highContrast) {
+      Widget content = padding != null ? Padding(padding: padding!, child: child) : child;
+      if (clip) {
+        content = ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(borderRadius),
+          child: content,
+        );
+      }
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: t.sepStrong, width: 1.0),
+          ),
+        ),
+        child: content,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      padding: padding,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+/// Grouped list container rendered as a pure translucent surface with
+/// uniform `0.5px` micro-border and `0.5px` inset row dividers.
+class _PresetsNeutralGlassGroup extends StatelessWidget {
+  const _PresetsNeutralGlassGroup({
+    required this.header,
+    required this.children,
+    this.dividerIndent = 60.0,
+  });
+
+  final String header;
+  final List<Widget> children;
+  final double dividerIndent;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final dividerColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : const Color(0x140E1E32);
+    final rows = <Widget>[];
+    for (var i = 0; i < children.length; i++) {
+      rows.add(children[i]);
+      if (i < children.length - 1) {
+        rows.add(
+          Divider(
+            height: 0.5,
+            thickness: 0.5,
+            indent: dividerIndent,
+            endIndent: 14,
+            color: dividerColor,
+          ),
+        );
+      }
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 7),
+          child: Text(
+            header,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.1,
+              color: t.text3,
+            ),
+          ),
+        ),
+        _PresetsNeutralGlassCard(
+          borderRadius: 20,
+          clip: true,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
         ),
       ],
     );

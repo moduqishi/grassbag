@@ -124,6 +124,15 @@ object VirtualDisplayController {
 
     @Volatile
     private var displayLifecycle: DisplayLifecycle? = null
+    // Identity is per installed display, not the reusable Android display ID.
+    internal class MonitorUiOwner internal constructor(val displayId: Int)
+
+    @Volatile
+    private var publishedMonitorUiOwner: MonitorUiOwner? = null
+
+    internal fun monitorUiOwner(displayId: Int): MonitorUiOwner? =
+        publishedMonitorUiOwner?.takeIf { it.displayId == displayId }
+
     private var lifecycleManager: DisplayManager? = null
     private var lifecycleListener: DisplayManager.DisplayListener? = null
 
@@ -667,6 +676,7 @@ object VirtualDisplayController {
                     currentDisplayId = dispId
                     synchronized(lastFrameLock) {
                         displayLifecycle = lifecycle
+                        publishedMonitorUiOwner = MonitorUiOwner(dispId)
                         imageReader = reader
                         frameRelay = relay
                         attachedSurface = targetSurface
@@ -733,6 +743,7 @@ object VirtualDisplayController {
                 currentDisplayId = dispId
                 synchronized(lastFrameLock) {
                     displayLifecycle = lifecycle
+                    publishedMonitorUiOwner = MonitorUiOwner(dispId)
                     imageReader = reader
                     frameRelay = relay
                     attachedSurface = targetSurface
@@ -987,6 +998,7 @@ object VirtualDisplayController {
                             false
                         } else {
                             lifecycle.removed = true
+                            publishedMonitorUiOwner = null
                             observeDisplayStateLocked(null)
                             recordDisplayEventOwnerLocked()
                             true
@@ -1040,6 +1052,7 @@ object VirtualDisplayController {
     private fun releaseDisplayLocked(releaseRemote: Boolean = true): Int {
         val prevId = currentDisplayId
         val wasPrivHosted = isPrivilegedHosted
+        publishedMonitorUiOwner = null
         currentDisplayId = Display.INVALID_DISPLAY
         isPrivilegedHosted = false
         hostedDisplay = null
@@ -1084,6 +1097,18 @@ object VirtualDisplayController {
         recordDisplayEventOwnerLocked()
         if (prevId != Display.INVALID_DISPLAY) Log.i(TAG, "VirtualDisplay stopped: id=$prevId")
         return prevId
+    }
+
+    internal fun stopFromMonitorUi(owner: MonitorUiOwner): Boolean {
+        val stopped = synchronized(lock) {
+            if (publishedMonitorUiOwner !== owner || currentDisplayId != owner.displayId ||
+                displayLifecycle?.removed != false
+            ) return@synchronized false
+            releaseDisplayLocked(releaseRemote = true)
+            true
+        }
+        if (stopped) notifyStateChanged()
+        return stopped
     }
 
     fun stop(hideMonitor: Boolean = true) {

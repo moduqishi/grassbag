@@ -125,10 +125,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
     private class PreviewSurface(val texture: SurfaceTexture, val surface: Surface) {
         private var released = false
-        fun release() {
+        fun release(detachFromController: Boolean = true) {
             if (released) return
             released = true
-            VirtualDisplayController.detachPreviewSurface(surface)
+            if (detachFromController) VirtualDisplayController.detachPreviewSurface(surface)
             runCatching { surface.release() }
         }
     }
@@ -194,6 +194,9 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
     @Volatile
     private var boundDisplayId: Int = Display.INVALID_DISPLAY
+
+    // Bound to the current window on the main thread, not acquired at close-click time.
+    private var boundMonitorOwner: VirtualDisplayController.MonitorUiOwner? = null
 
     @Volatile
     private var taskOwner: PhoneDisplayTurns.Turn? = null
@@ -288,20 +291,23 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         expandFromDock: Boolean = false,
         displayId: Int = VirtualDisplayController.activeDisplayId()
     ) {
+        val monitorOwner = VirtualDisplayController.monitorUiOwner(displayId) ?: return
         mainHandler.post {
-            showNow(width, height, appLabel, actionLabel, expandFromDock, displayId, owner = null)
+            showNow(width, height, appLabel, actionLabel, expandFromDock, monitorOwner, owner = null)
         }
     }
 
     internal fun showTaskIfReady(displayId: Int) {
+        val monitorOwner = VirtualDisplayController.monitorUiOwner(displayId) ?: return
         val step = SafetyGate.displayTurns.pending(displayId) ?: return
         mainHandler.post {
-            if (SafetyGate.displayTurns.pending(displayId) !== step ||
+            if (VirtualDisplayController.monitorUiOwner(displayId) !== monitorOwner ||
+                SafetyGate.displayTurns.pending(displayId) !== step ||
                 !SafetyGate.isTurnActiveForSession(step.turn.session, step.turn.id) ||
                 SafetyGate.isEmergencyStoppedForCall(step.turn.id) ||
                 VirtualDisplayController.inputFrameTicket(displayId) == null
             ) return@post
-            if (container != null && boundDisplayId == displayId) {
+            if (container != null && boundMonitorOwner === monitorOwner) {
                 if (taskOwner != null) taskOwner = step.turn
                 if (step.expand && isDocked()) {
                     transitionMode(DisplayMode.MONITOR, animate = true)
@@ -311,7 +317,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 return@post
             }
             val (w, h) = VirtualDisplayController.displaySize()
-            showNow(w, h, currentAppLabel, currentActionLabel, false, displayId, step.turn)
+            showNow(w, h, currentAppLabel, currentActionLabel, false, monitorOwner, step.turn)
         }
     }
 
@@ -330,20 +336,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         appLabel: String?,
         actionLabel: String?,
         expandFromDock: Boolean,
-        displayId: Int,
+        monitorOwner: VirtualDisplayController.MonitorUiOwner,
         owner: PhoneDisplayTurns.Turn?
     ) {
-        if (displayId <= Display.DEFAULT_DISPLAY ||
-            displayId != VirtualDisplayController.activeDisplayId()
-        ) return
-
-        val differentDisplay = displayId != boundDisplayId
-        if (differentDisplay && container != null) {
-            // Cleanly re-mount if switching to a brand-new virtual display ID.
-            dismissImmediateOnMain()
-        }
-
-        boundDisplayId = displayId
+        if (monitorOwner.displayId != VirtualDisplayController.activeDisplayId()) return
+        val differentDisplay = bindMonitorUiOwner(monitorOwner) ?: return
         taskOwner = owner
         completedFlag = false
         if (width > 0 && height > 0) {
@@ -379,6 +376,20 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         mode = DisplayMode.MONITOR
         dockTucked = false
         mountWindow()
+    }
+
+    private fun bindMonitorUiOwner(owner: VirtualDisplayController.MonitorUiOwner): Boolean? {
+        val id = owner.displayId
+        if (id <= Display.DEFAULT_DISPLAY || VirtualDisplayController.monitorUiOwner(id) !== owner) return null
+        val differentDisplay = boundMonitorOwner !== owner
+        if (differentDisplay && container != null) {
+            // A late texture from this window can still be attached to the reused ID.
+            // Retire by exact Surface reference unless our own worker confirmed teardown.
+            dismissImmediateOnMain()
+        }
+        boundDisplayId = id
+        boundMonitorOwner = owner
+        return differentDisplay
     }
 
     fun dock(toRight: Boolean = true) {
@@ -503,9 +514,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
-    private fun dismissImmediateOnMain() {
+    private fun dismissImmediateOnMain(displayReleased: Boolean = false) {
         cancelTimers()
         boundDisplayId = Display.INVALID_DISPLAY
+        boundMonitorOwner = null
         taskOwner = null
         completedFlag = false
         framePhase = MonitorFramePhase.WAITING
@@ -513,7 +525,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         stepCount.set(0)
         LiquidGlassOverlayKit.EdgeSlotRegistry.virtualMonitorDockSlot = null
 
-        detachPreviewSurfaceLocked()
+        detachPreviewSurfaceLocked(detachFromController = !displayReleased)
         val view = container
         val wm = attachedWm
         container = null
@@ -526,23 +538,24 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
-    private fun animateAndDismissOnMain() {
+    private fun animateAndDismissOnMain(displayReleased: Boolean = false) {
         val view = container ?: run {
-            dismissImmediateOnMain()
+            dismissImmediateOnMain(displayReleased)
             return
         }
         val wm = attachedWm ?: run {
-            dismissImmediateOnMain()
+            dismissImmediateOnMain(displayReleased)
             return
         }
         val lp = layoutParams
         cancelTimers()
         boundDisplayId = Display.INVALID_DISPLAY
+        boundMonitorOwner = null
         taskOwner = null
         MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
         stepCount.set(0)
         LiquidGlassOverlayKit.EdgeSlotRegistry.virtualMonitorDockSlot = null
-        detachPreviewSurfaceLocked()
+        detachPreviewSurfaceLocked(detachFromController = !displayReleased)
 
         container = null
         attachedWm = null
@@ -572,11 +585,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
-    private fun detachPreviewSurfaceLocked() {
+    private fun detachPreviewSurfaceLocked() = detachPreviewSurfaceLocked(detachFromController = true)
+
+    private fun detachPreviewSurfaceLocked(detachFromController: Boolean) {
         val prev = ownedSurface
         ownedSurface = null
         textureView = null
-        prev?.release()
+        prev?.release(detachFromController)
     }
 
     private fun clearSubViewRefs() {
@@ -897,12 +912,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(30f), dp(32f))
             contentDescription = "关闭虚拟屏"
-            setOnClickListener {
-                LiquidGlassOverlayKit.performTickHaptic(this, heavy = true)
-                Thread({
-                    VirtualDisplayController.stop(hideMonitor = true)
-                }, "gb-vdisp-ui-stop").apply { isDaemon = true; start() }
-            }
+            setOnClickListener { closeFromMonitorUi(this) }
         }
         headerCloseBtn = closeBtn
         row.addView(closeBtn)
@@ -910,6 +920,25 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         // Header is always draggable to reposition the Mini-Phone (even during Takeover!)
         attachMiniPhoneDragListener(row, allowTapHint = false)
         return row
+    }
+
+    private fun closeFromMonitorUi(button: LiquidGlassOverlayKit.ConcentricDiscButton) {
+        if (headerCloseBtn !== button) return
+        val window = container ?: return
+        val owner = boundMonitorOwner ?: return
+        LiquidGlassOverlayKit.performTickHaptic(button, heavy = true)
+        Thread({
+            if (VirtualDisplayController.stopFromMonitorUi(owner)) {
+                mainHandler.post {
+                    if (container === window && boundMonitorOwner === owner &&
+                        VirtualDisplayController.monitorUiOwner(owner.displayId) == null
+                    ) {
+                        // The worker tore down that producer; retire only this window's wrapper.
+                        animateAndDismissOnMain(displayReleased = true)
+                    }
+                }
+            }
+        }, "gb-vdisp-ui-stop").apply { isDaemon = true; start() }
     }
 
     @SuppressLint("ClickableViewAccessibility")

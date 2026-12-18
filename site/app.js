@@ -321,87 +321,128 @@
 })();
 
 // ---------------------------------------------------------------------------
-// 5. One-Sentence Mini-App Composer
+// 5. Act 3B Magnetic Mini-App Interactive Controls + Preset Switcher
 // ---------------------------------------------------------------------------
 (() => {
-  const form = document.getElementById('composerForm');
-  const input = document.getElementById('composerInput');
-  const chips = Array.from(document.querySelectorAll('.composer-chip'));
-  const feedback = document.getElementById('composerFeedback');
-  const fbText = document.getElementById('composerFeedbackText');
-  const fbStep = document.getElementById('composerFeedbackStep');
+  const appEl = document.getElementById('magApp');
+  const nameEl = document.getElementById('magAppName');
+  const tagEl = document.getElementById('magAppTag');
+  const badgeEl = document.getElementById('magAppBadge');
+  const views = {
+    focus: document.getElementById('magViewFocus'),
+    page: document.getElementById('magViewPage'),
+    pulse: document.getElementById('magViewPulse'),
+  };
+  const presetBtns = Array.from(document.querySelectorAll('.mag-preset-btn'));
+  const startBtn = document.getElementById('magStartBtn');
+  const timeEl = document.getElementById('magDialTime');
+  const subEl = document.getElementById('magDialSub');
+  const chips = Array.from(document.querySelectorAll('#magModChips .mag-chip'));
 
-  if (!form || !input || !feedback) return;
+  const presetMeta = {
+    focus: { name: '澄息', tag: '番茄专注', badge: '松林微雨' },
+    page: { name: '拾页', tag: '书摘卡片', badge: '已收藏' },
+    pulse: { name: '脉搏', tag: '习惯打卡', badge: '今日 67%' },
+  };
 
-  let timers = [];
-  function clearTimers() {
-    timers.forEach((t) => clearTimeout(t));
-    timers = [];
+  presetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.preset || 'focus';
+      presetBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      if (appEl) appEl.dataset.preset = key;
+      const m = presetMeta[key] || presetMeta.focus;
+      if (nameEl) nameEl.textContent = m.name;
+      if (tagEl) tagEl.textContent = m.tag;
+      if (badgeEl) badgeEl.textContent = m.badge;
+      Object.entries(views).forEach(([k, el]) => {
+        if (el) el.hidden = k !== key;
+      });
+      if (window.__GB_TRIGGER_MAG__) window.__GB_TRIGGER_MAG__(key);
+    });
+  });
+
+  if (!startBtn || !timeEl) return;
+
+  let totalSec = 25 * 60;
+  let remainSec = totalSec;
+  let running = false;
+  let timer = null;
+
+  function render() {
+    const mm = String(Math.floor(remainSec / 60)).padStart(2, '0');
+    const ss = String(remainSec % 60).padStart(2, '0');
+    timeEl.textContent = `${mm}:${ss}`;
+    startBtn.textContent = running ? '暂停专注' : '开始专注';
+    startBtn.classList.toggle('is-running', running);
+    if (subEl) subEl.textContent = running ? '专注中' : '轻点开始';
   }
 
-  function triggerBuild(text) {
-    const clean = text.trim();
-    if (!clean) {
-      input.focus();
-      return;
+  startBtn.addEventListener('click', () => {
+    running = !running;
+    if (running) {
+      timer = setInterval(() => {
+        if (remainSec > 0) {
+          remainSec -= 1;
+          render();
+        } else {
+          running = false;
+          clearInterval(timer);
+          timer = null;
+          render();
+        }
+      }, 1000);
+    } else if (timer) {
+      clearInterval(timer);
+      timer = null;
     }
-    clearTimers();
-    feedback.hidden = false;
-    fbText.textContent = `正在理解需求：「${clean.slice(0, 18)}${clean.length > 18 ? '…' : ''}」`;
-    fbStep.textContent = '1 / 3';
-
-    timers.push(
-      setTimeout(() => {
-        fbText.textContent = '正在编排界面与本地状态…';
-        fbStep.textContent = '2 / 3';
-      }, 650),
-      setTimeout(() => {
-        fbText.textContent = '已就绪 · 在 GrassBag 客户端里说一句话即可直接生成';
-        fbStep.textContent = '3 / 3';
-      }, 1450)
-    );
-  }
-
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    triggerBuild(input.value || input.placeholder.replace(/^比如：|……$/g, ''));
+    render();
   });
 
   chips.forEach((chip) => {
     chip.addEventListener('click', () => {
-      const p = chip.dataset.prompt || '';
-      input.value = p;
-      input.focus();
-      triggerBuild(p);
+      chips.forEach((c) => c.classList.remove('is-active'));
+      chip.classList.add('is-active');
+      if (badgeEl && appEl?.dataset.preset === 'focus') {
+        badgeEl.textContent = chip.dataset.track || '松林微雨';
+      }
+      const min = Number(chip.dataset.min || 25);
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      running = false;
+      totalSec = min * 60;
+      remainSec = totalSec;
+      render();
     });
   });
+
+  render();
 })();
 
 // ---------------------------------------------------------------------------
-// 6. Core Workbench — 3-State Tabs + Diff Expand + 一键接管
+// 6. Act 4 Mobile-First Complete Experience (多代理 / 代码台 / 操作手机)
 // ---------------------------------------------------------------------------
 (() => {
   const meta = {
     multi: {
-      title: '拆给多个代理，同时推进。',
-      sub: '一个窗口里看清任务分工、每一行代码改动，以及后台自动执行的关键节点。',
+      bar: 'GrassBag · 多代理',
       panel: 'panelMulti',
     },
     code: {
-      title: '改了哪一行，抬眼就看清。',
-      sub: '真实展示 v2.2.5 到 v2.2.6 的精简改动：iOS 安装包从 171.3 MB 降至 34.2 MB。',
+      bar: 'GrassBag · 代码台',
       panel: 'panelCode',
     },
     screen: {
-      title: '后台替你跑完，关键一步等你点头。',
-      sub: '自动化流程在独立虚拟屏里安静运转，需要确认时随时一键接管。',
+      bar: 'GrassBag · 操作手机',
       panel: 'panelScreen',
     },
   };
 
   const tabs = Array.from(document.querySelectorAll('.wb-tab'));
-  const titleEl = document.getElementById('wbTitle');
-  const subEl = document.getElementById('wbSub');
+  const copyCards = Array.from(document.querySelectorAll('.mob-exp-card'));
+  const shellEl = document.getElementById('mobPhoneShell');
+  const barTitle = document.getElementById('mobBarTitle');
 
   function activate(mode) {
     const m = meta[mode];
@@ -411,8 +452,13 @@
       tab.classList.toggle('is-active', active);
       tab.setAttribute('aria-selected', String(active));
     });
-    if (titleEl) titleEl.textContent = m.title;
-    if (subEl) subEl.textContent = m.sub;
+    copyCards.forEach((c) => {
+      const show = c.dataset.copy === mode;
+      c.hidden = !show;
+      c.classList.toggle('is-active', show);
+    });
+    if (shellEl) shellEl.dataset.mode = mode;
+    if (barTitle) barTitle.textContent = m.bar;
     Object.values(meta).forEach(({ panel }) => {
       const el = document.getElementById(panel);
       if (!el) return;
@@ -433,33 +479,44 @@
     expandBtn.addEventListener('click', () => {
       const open = diffExtra.hidden;
       diffExtra.hidden = !open;
-      expandBtn.textContent = open ? '收起上下文' : '展开上下文 (2 行)';
+      expandBtn.textContent = open ? '收起上下文' : '展开上下文';
     });
   }
 
-  // Virtual display 一键接管
+  // 操作手机: virtual screen toggle, inline supplement note, warm amber 一键接管
   const takeoverBtn = document.getElementById('takeoverBtn');
   const vdispPill = document.getElementById('vdispPill');
+  const capText = document.getElementById('pcCapText');
+  const vdispToggle = document.getElementById('pcVdispToggle');
   const vdispViewport = document.getElementById('vdispViewport');
   const vdispModeLabel = document.getElementById('vdispModeLabel');
   const vdispTip = document.getElementById('vdispTip');
   const vcConfirmBtn = document.getElementById('vcConfirmBtn');
+  const suppInput = document.getElementById('pcSuppInput');
+  const suppBtn = document.getElementById('pcSuppBtn');
   let manual = false;
+  let bgVirtual = true;
 
   function renderTakeover() {
-    if (!takeoverBtn) return;
-    takeoverBtn.dataset.manual = String(manual);
-    takeoverBtn.textContent = manual ? '交回后台自动执行' : '一键接管';
-    if (vdispPill) {
-      vdispPill.dataset.manual = String(manual);
-      vdispPill.textContent = manual ? '已人工接管' : '自动执行中';
+    if (takeoverBtn) {
+      takeoverBtn.dataset.manual = String(manual);
+      takeoverBtn.textContent = manual ? '交回自动执行' : '一键接管';
     }
+    if (shellEl) shellEl.dataset.manual = String(manual);
+    if (vdispPill) vdispPill.dataset.manual = String(manual);
     if (vdispViewport) vdispViewport.dataset.manual = String(manual);
-    if (vdispModeLabel) vdispModeLabel.textContent = manual ? '你正在操作' : '后台托管';
+    if (capText) capText.textContent = manual ? '已人工接管 · 可自由操作' : '自动操作中 · 第 2/4 步';
+    if (vdispModeLabel) {
+      vdispModeLabel.textContent = manual
+        ? '你正在亲自操作'
+        : bgVirtual
+          ? '后台虚拟屏运行中'
+          : '前台胶囊控制中';
+    }
     if (vdispTip) {
       vdispTip.textContent = manual
-        ? '你已获得完整控制权，处理完成后点上方按钮即可让任务继续在后台跑。'
-        : '后台执行期间不打断你的前台操作，需要时点一下就能立刻接手。';
+        ? '已交给你完全控制，核对完成后点左侧即可交回继续执行。'
+        : '点一下即可人工接手，处理完随时交回继续跑。';
     }
   }
 
@@ -469,20 +526,150 @@
       renderTakeover();
     });
   }
-
+  if (vdispToggle) {
+    vdispToggle.addEventListener('click', () => {
+      bgVirtual = !bgVirtual;
+      vdispToggle.setAttribute('aria-pressed', String(bgVirtual));
+      vdispToggle.textContent = bgVirtual ? '虚拟屏' : '前台';
+      renderTakeover();
+    });
+  }
   if (vcConfirmBtn) {
     vcConfirmBtn.addEventListener('click', () => {
-      vcConfirmBtn.textContent = '已确认 · 等待发布';
+      vcConfirmBtn.textContent = '已确认';
       vcConfirmBtn.disabled = true;
       vcConfirmBtn.style.background = '#0f7a52';
+      if (capText) capText.textContent = '正在收尾 · 第 4/4 步';
+    });
+  }
+  if (suppBtn && suppInput) {
+    suppBtn.addEventListener('click', () => {
+      const note = suppInput.value.trim() || '顺便挑次日达的';
+      if (capText) capText.textContent = `已补充：「${note.slice(0, 10)}」`;
+      suppInput.value = '';
     });
   }
 })();
 
 // ---------------------------------------------------------------------------
-// 7. Release Manifest Hydration & CLI Copy
+// 7. Hero Smart Multi-Platform Split Download Pill + Release Hydration
 // ---------------------------------------------------------------------------
 (() => {
+  const splitEl = document.getElementById('heroDlSplit');
+  const primaryLink = document.getElementById('heroDlPrimary');
+  const primaryLabel = document.getElementById('heroDlLabel');
+  const toggleBtn = document.getElementById('heroDlToggle');
+  const menuEl = document.getElementById('heroDlMenu');
+  const menuListEl = document.getElementById('heroDlPopoverList');
+  const menuVerEl = document.getElementById('heroDlPopoverVer');
+
+  const fallbackPlatforms = {
+    macos: {
+      key: 'macos',
+      name: 'macOS',
+      format: 'ZIP',
+      btnLabel: '下载 macOS 版',
+      note: 'M 系列原生桌面端',
+      sizeLabel: '16.5 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-macos-arm64.zip',
+    },
+    android: {
+      key: 'android',
+      name: 'Android',
+      format: 'APK',
+      btnLabel: '下载 Android 版',
+      note: 'Android 8.0+ · ARM64',
+      sizeLabel: '45.0 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-arm64-v8a.apk',
+    },
+    ios: {
+      key: 'ios',
+      name: 'iOS / iPadOS',
+      format: 'IPA',
+      btnLabel: '下载 iOS / iPadOS 版',
+      note: '15+ 远程 · 17+ 本机引擎',
+      sizeLabel: '34.2 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa',
+    },
+  };
+
+  function detectDeviceKey() {
+    const uad = navigator.userAgentData?.platform || '';
+    const plat = navigator.platform || '';
+    const ua = navigator.userAgent || '';
+    const touch = navigator.maxTouchPoints || 0;
+    const hint = `${uad} ${plat} ${ua}`.toLowerCase();
+
+    if (/android/.test(hint)) return 'android';
+    if (/iphone|ipad|ipod/.test(hint)) return 'ios';
+    if (/macintel|macintosh/.test(hint) && touch > 1) return 'ios';
+    if (/mac/.test(hint)) return 'macos';
+    return 'other';
+  }
+
+  function setMenuOpen(open) {
+    if (!menuEl || !toggleBtn) return;
+    menuEl.hidden = !open;
+    toggleBtn.setAttribute('aria-expanded', String(open));
+    if (splitEl) splitEl.classList.toggle('is-open', open);
+  }
+
+  function renderHeroSplit(platforms, tag) {
+    if (!primaryLink || !primaryLabel || !menuListEl) return;
+    const detected = detectDeviceKey();
+    const order = ['macos', 'android', 'ios'];
+    if (menuVerEl && tag) menuVerEl.textContent = tag;
+
+    if (detected === 'other') {
+      primaryLink.href = '#download';
+      primaryLink.removeAttribute('target');
+      primaryLabel.textContent = '下载客户端';
+    } else {
+      const cur = platforms[detected];
+      primaryLink.href = cur.downloadUrl;
+      primaryLabel.textContent = cur.btnLabel;
+    }
+
+    const others = detected === 'other' ? order : order.filter((k) => k !== detected);
+    menuListEl.innerHTML = '';
+    others.forEach((key) => {
+      const p = platforms[key];
+      const a = document.createElement('a');
+      a.className = 'dl-popover-item';
+      a.href = p.downloadUrl;
+      a.setAttribute('role', 'menuitem');
+      a.setAttribute('rel', 'noopener');
+      a.innerHTML = `
+        <div class="dpi-left">
+          <strong>${p.name}</strong>
+          <span>${p.note}</span>
+        </div>
+        <div class="dpi-right">
+          <span class="dpi-size">${p.sizeLabel}</span>
+          <span class="dpi-fmt">${p.format}</span>
+        </div>
+      `;
+      menuListEl.appendChild(a);
+    });
+  }
+
+  if (toggleBtn && menuEl) {
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMenuOpen(menuEl.hidden);
+    });
+    document.addEventListener('click', (e) => {
+      if (splitEl && !splitEl.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    });
+  }
+
+  renderHeroSplit(fallbackPlatforms, 'v2.2.6');
+
   const copyBtn = document.getElementById('cliCopyBtn');
   const cliCmd = document.getElementById('cliCmd');
   if (copyBtn && cliCmd) {
@@ -510,6 +697,18 @@
       if (heroTag) heroTag.textContent = tag;
       const dlVer = document.getElementById('dlVersionText');
       if (dlVer) dlVer.textContent = `最新版本 ${tag} · ${date}`;
+
+      const hydrated = { ...fallbackPlatforms };
+      ['android', 'macos', 'ios'].forEach((key) => {
+        const p = data.platforms?.[key];
+        if (!p) return;
+        hydrated[key] = {
+          ...hydrated[key],
+          sizeLabel: p.sizeLabel || hydrated[key].sizeLabel,
+          downloadUrl: p.downloadUrl || hydrated[key].downloadUrl,
+        };
+      });
+      renderHeroSplit(hydrated, tag);
 
       const map = [
         ['android', 'sizeAndroid', 'linkAndroid', false],

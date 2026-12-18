@@ -16,7 +16,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
@@ -334,11 +334,50 @@ export function getBundledSkillsDir() {
   }
 }
 
+const isSafeSkillSeg = (n) => typeof n === 'string' && n.length > 0 && !n.startsWith('.') && n !== '..' && !/[\\/\x00]/.test(n);
+const inRealDir = (root, cand) => cand === root || cand.startsWith(`${root}${sep}`);
+
+async function collectBundledSkillFiles(rootReal, curDir, rel = '', out = []) {
+  for (const d of (await readdir(curDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (d.isSymbolicLink() || !isSafeSkillSeg(d.name)) continue;
+    const abs = join(curDir, d.name);
+    if (!inRealDir(rootReal, await realpath(abs))) continue;
+    const nextRel = rel ? `${rel}/${d.name}` : d.name;
+    if (d.isDirectory()) await collectBundledSkillFiles(rootReal, abs, nextRel, out);
+    else if (d.isFile()) {
+      const content = await readFile(abs, 'utf8');
+      out.push({ relPath: nextRel, content, hash: sha256OfText(content) });
+    }
+  }
+  return out;
+}
+
+async function resolveSafeSkillTarget(dstDir, dstReal, relPath) {
+  const segs = relPath.split('/');
+  if (!segs.length || !segs.every(isSafeSkillSeg)) throw new Error(`unsafe skill path: ${relPath}`);
+  const dstFile = resolve(dstDir, ...segs);
+  if (!dstFile.startsWith(`${dstDir}${sep}`)) throw new Error(`skill path escapes root: ${relPath}`);
+  let probe = dstDir;
+  for (const seg of segs) {
+    probe = join(probe, seg);
+    try {
+      if ((await lstat(probe)).isSymbolicLink()) throw new Error(`symlink refused: ${relPath}`);
+    } catch (e) {
+      if (e?.code === 'ENOENT') break;
+      throw e;
+    }
+  }
+  const parent = dirname(dstFile);
+  await mkdir(parent, { recursive: true });
+  if (!inRealDir(dstReal, await realpath(parent))) throw new Error(`target escapes root: ${relPath}`);
+  return dstFile;
+}
+
 async function seedBundledSkills({ ctx, logger = null }) {
   const summary = { seeded: [], upgraded: [], kept: [], errors: [] };
   const bundledRoot = getBundledSkillsDir();
   if (!bundledRoot || !existsSync(bundledRoot)) return summary;
-  const targetRoot = getDshSkillsRoot(ctx);
+  const targetRoot = resolve(getDshSkillsRoot(ctx));
   let entries = [];
   try {
     entries = await readdir(bundledRoot, { withFileTypes: true });
@@ -348,43 +387,62 @@ async function seedBundledSkills({ ctx, logger = null }) {
   }
 
   for (const dirent of entries) {
-    if (!dirent.isDirectory()) continue;
+    if (!dirent.isDirectory() || dirent.isSymbolicLink() || !isSafeSkillSeg(dirent.name)) continue;
     const skillName = dirent.name;
-    const srcSkillFile = join(bundledRoot, skillName, 'SKILL.md');
-    if (!existsSync(srcSkillFile)) continue;
+    const srcDir = resolve(bundledRoot, skillName);
+    if (!existsSync(join(srcDir, 'SKILL.md'))) continue;
     try {
-      const content = await readFile(srcSkillFile, 'utf8');
-      const contentHash = sha256OfText(content);
-      const dstDir = join(targetRoot, skillName);
-      const dstFile = join(dstDir, 'SKILL.md');
-      const metaFile = join(dstDir, '.grassbag-skill-seed.json');
-
-      if (existsSync(dstFile)) {
-        const existing = await readFile(dstFile, 'utf8');
-        const existingHash = sha256OfText(existing);
-        if (existingHash === contentHash) {
-          summary.kept.push(skillName);
-          continue;
-        }
-        let seededHash = '';
-        if (existsSync(metaFile)) {
-          try {
-            seededHash = String(JSON.parse(await readFile(metaFile, 'utf8'))?.hash || '');
-          } catch (_) {}
-        }
-        if (seededHash && seededHash === existingHash) {
-          await writeFile(dstFile, content, 'utf8');
-          await writeFile(metaFile, JSON.stringify({ hash: contentHash, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
-          summary.upgraded.push(skillName);
-        } else {
-          summary.kept.push(skillName);
-        }
-      } else {
-        await mkdir(dstDir, { recursive: true });
-        await writeFile(dstFile, content, 'utf8');
-        await writeFile(metaFile, JSON.stringify({ hash: contentHash, seededAt: new Date().toISOString() }, null, 2), 'utf8');
-        summary.seeded.push(skillName);
+      const bundledFiles = await collectBundledSkillFiles(await realpath(srcDir), srcDir);
+      if (!bundledFiles.some((f) => f.relPath === 'SKILL.md')) continue;
+      const dstDir = resolve(targetRoot, skillName);
+      if (!dstDir.startsWith(`${targetRoot}${sep}`)) continue;
+      if (existsSync(dstDir)) {
+        const st = await lstat(dstDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`unsafe skill dir: ${skillName}`);
       }
+      const hadSkill = existsSync(join(dstDir, 'SKILL.md'));
+      await mkdir(dstDir, { recursive: true });
+      const dstReal = await realpath(dstDir);
+      const metaFile = join(dstDir, '.grassbag-skill-seed.json');
+      let prevMeta = null;
+      if (existsSync(metaFile)) {
+        try {
+          if (!(await lstat(metaFile)).isSymbolicLink()) prevMeta = JSON.parse(await readFile(metaFile, 'utf8'));
+        } catch (_) {}
+      }
+      const prevFiles = (prevMeta?.files && typeof prevMeta.files === 'object') ? { ...prevMeta.files } : {};
+      if (!Object.prototype.hasOwnProperty.call(prevFiles, 'SKILL.md') && typeof prevMeta?.hash === 'string' && prevMeta.hash) {
+        prevFiles['SKILL.md'] = prevMeta.hash;
+      }
+      const nextFiles = { ...prevFiles };
+      let wroteNew = false;
+      let wroteUpgrade = false;
+      for (const file of bundledFiles) {
+        const dstFile = await resolveSafeSkillTarget(dstDir, dstReal, file.relPath);
+        if (existsSync(dstFile)) {
+          const existingHash = sha256OfText(await readFile(dstFile, 'utf8'));
+          if (existingHash === file.hash) {
+            nextFiles[file.relPath] = file.hash;
+          } else if (typeof prevFiles[file.relPath] === 'string' && prevFiles[file.relPath] === existingHash) {
+            await writeFile(dstFile, file.content, 'utf8');
+            nextFiles[file.relPath] = file.hash;
+            wroteUpgrade = true;
+          } else {
+            nextFiles[file.relPath] = null;
+          }
+        } else {
+          await writeFile(dstFile, file.content, 'utf8');
+          nextFiles[file.relPath] = file.hash;
+          wroteNew = true;
+        }
+      }
+      if (wroteNew || wroteUpgrade || !prevMeta?.files || Object.keys(nextFiles).some((k) => prevFiles[k] !== nextFiles[k])) {
+        const tsKey = hadSkill ? 'updatedAt' : 'seededAt';
+        await writeFile(metaFile, JSON.stringify({ hash: nextFiles['SKILL.md'] || null, files: nextFiles, [tsKey]: new Date().toISOString() }, null, 2), 'utf8');
+      }
+      if (!hadSkill) summary.seeded.push(skillName);
+      else if (wroteUpgrade || wroteNew) summary.upgraded.push(skillName);
+      else summary.kept.push(skillName);
     } catch (err) {
       summary.errors.push({ id: skillName, error: String(err?.message || err) });
       logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `bundled skill seeding failed (${skillName})` });

@@ -1,0 +1,6 @@
+# 设计系统与主题引擎
+
+- 5 预设（默认 `liquidGlass`/`ios27-liquid-glass`）：`liquidGlass`(`liquidGlass`,blur 20,opacity 0.76,radius 1.0)；`minimalFlat`(`outlined`,0,0.96,0.85)；`editorial`(`solid`,0,1.0,0.75)；`solidNative`(`solid`,0,1.0,0.9)；`custom`(`frosted`,16,0.82,1.0)。
+- `script.json` `theme` 枚举与限幅：`surfaceStyle`(`liquidGlass|frosted|solid|outlined`)、`colorScheme`(`system|light|dark`)、`density`(`compact|comfortable|spacious`)、`fontFamily`(`system|editorial|mono|rounded`)、`background.type`(`ambientGradient|solid|linearGradient|image`，`imageAsset` 仅相对路径)；`glassBlur` `0..32`、`glassOpacity` `0.35..1.0`、`radiusScale` `0.4..1.6`（硬限 `[0.4,1.8]`）、`typographyScale` `0.85..1.35`、`allowUserOverride` 默认 `true`。
+- 配色：`accentColor` 支持 `teal|mist|moss|dusk|amber|graphite|indigo` 或 `#RRGGBB`；可选 `lightPalette`/`darkPalette`（自动 WCAG AA 4.5:1）。暗色恒中性午夜黑灰，禁泥绿染屏与 45° 斜杠。
+- 运行时：`<ThemeProvider preset={p} accentColor="#B85D3B">` 实时换肤；`useTheme()` 返 `{ preset, surfaceStyle, colorScheme, isDark, accentColor, reducedMotion, colors, radius, spacing, glass, typography }`；`useReducedMotion()` 返布尔值；`<ErrorBoundary fallback={(err, reset) => ...} onError={...}>` 隔离异常（默认 `AlertBanner`）；`memo(Comp)` 缓存列表项，配 `key` 与 `fontFamily:"monospace"`。

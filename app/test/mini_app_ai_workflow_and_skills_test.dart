@@ -11,6 +11,7 @@ import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/features/mini_apps_page.dart';
+import 'package:grassbag/ui_adapter/mini_app_edit_scope.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -764,6 +765,70 @@ Navigation.present(
       expect(GbMiniAppRegistry.instance.findById(starter.id), isNotNull);
       expect(ctrl.state.draftHydratedSignal, greaterThan(prevSig));
       expect(ctrl.getComposerDraftForActiveHost(), contains(starter.id));
+    });
+
+    test('GbMiniAppAiSkill v5.0 syncs core protocol directives and enhanced buildMainChatPrompt parameters', () {
+      expect(GbMiniAppAiSkill.skillVersion, '5.0.0');
+      const md = GbMiniAppAiSkill.skillMarkdown;
+      for (final token in [
+        'version: 5.0.0',
+        'protocol: 3',
+        'miniapp_scaffold',
+        'miniapp_validate',
+        'miniapp_preview_push',
+        'miniapp_package',
+        'liquidGlass',
+        'ThemeProvider',
+        'ErrorBoundary',
+        'references/design-system.md',
+        'references/components-api.md',
+        'references/anti-patterns.md',
+        'references/showcase-templates.md',
+      ]) {
+        expect(md, contains(token), reason: 'skillMarkdown missing $token');
+      }
+
+      // Legacy signature remains 100% compatible.
+      final legacyPrompt = GbMiniAppAiSkill.buildMainChatPrompt(
+        userInstruction: '做一个喝水打卡器',
+        isNewApp: true,
+        includeAiSkill: true,
+      );
+      expect(legacyPrompt, contains('miniapp_validate'));
+      expect(legacyPrompt, contains('miniapp_preview_push'));
+      expect(legacyPrompt, contains('skills.ts'));
+      expect(legacyPrompt, isNot(contains('DSH')));
+
+      // New optional style & capability parameters render cleanly without tripping checkOnly.
+      final richPrompt = GbMiniAppAiSkill.buildMainChatPrompt(
+        userInstruction: '做一个专注看板',
+        isNewApp: true,
+        themePreset: 'editorial',
+        accentColor: '#B85D3B',
+        appFormFactor: 'liquid-glass-dashboard',
+        customStyleNote: '使用等宽数字展示专注分钟数',
+        exposeAiSkill: true,
+        enableInAppAi: true,
+        kernelShortName: 'GrassBag-Core',
+      );
+      expect(richPrompt, contains('editorial'));
+      expect(richPrompt, contains('#B85D3B'));
+      expect(richPrompt, contains('liquid-glass-dashboard'));
+      expect(richPrompt, contains('使用等宽数字展示专注分钟数'));
+      expect(richPrompt, contains('GrassBag.ai'));
+      expect(richPrompt, contains('ErrorBoundary'));
+      expect(richPrompt, contains('skills.ts'));
+      expect(richPrompt, contains('GrassBag-Core'));
+      expect(richPrompt, isNot(contains('DSH')));
+      expect(
+        MiniAppEditScope(
+          request: richPrompt,
+          full: true,
+          readOnly: false,
+          current: () => true,
+        ).checkOnly,
+        isFalse,
+      );
     });
   });
 }

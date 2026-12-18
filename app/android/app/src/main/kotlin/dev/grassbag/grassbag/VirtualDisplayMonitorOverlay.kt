@@ -10,10 +10,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -508,10 +510,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     private var pulseLoopRunning = false
-    private val pulseCallback = object : Choreographer.FrameCallback {
+    private val pulseCallback: Choreographer.FrameCallback = object : Choreographer.FrameCallback {
         private var lastNs = 0L
         override fun doFrame(frameTimeNanos: Long) {
-            if (container == null) {
+            if (!pulseLoopGate.beginFrame(shouldRunPulseLoop())) {
                 pulseLoopRunning = false
                 return
             }
@@ -523,9 +525,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 dockedMedallion?.pulsePhase = phase
                 (standbyOverlay as? StandbyShimmerView)?.tickPhase(phase)
             }
-            Choreographer.getInstance().postFrameCallback(this)
+            pulseLoopRunning = pulseLoopGate.finishFrame(shouldRunPulseLoop())
         }
     }
+    private val pulseLoopGate = OverlayPulseLoopGate(
+        postFrame = { Choreographer.getInstance().postFrameCallback(pulseCallback) },
+        removeFrame = { runCatching { Choreographer.getInstance().removeFrameCallback(pulseCallback) } }
+    )
 
     init {
         loadSavedPrefs()
@@ -1001,6 +1007,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     private fun cancelTimers() {
+        stopPulseLoop()
         snapAnimator?.cancel()
         snapAnimator = null
         actionToastHideRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1319,9 +1326,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 .setDuration(220L)
                 .setInterpolator(OvershootInterpolator(0.82f))
                 .start()
-            ensurePulseLoop()
+            syncPulseLoop()
             pulseActionToast(currentActionLabel)
         } else {
+            cancelTimers()
             container = null
             layoutParams = null
             attachedWm = null
@@ -3499,6 +3507,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 "正在准备虚拟屏画面…"
             }
         }
+        syncPulseLoop()
 
         val stepNum = stepCount.get()
         val cleanApp = currentAppLabel.trim().takeIf { it.isNotEmpty() && it != "虚拟屏" }
@@ -3744,10 +3753,25 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         anim.start()
     }
 
+    private fun shouldRunPulseLoop(): Boolean = shouldRunVirtualMonitorPulse(
+        hasContainer = container != null,
+        rimGlowMode = container?.rimGlowMode ?: LiquidGlassOverlayKit.RimGlowMode.NONE,
+        standbyVisible = standbyOverlay?.visibility == View.VISIBLE
+    )
+
     private fun ensurePulseLoop() {
-        if (pulseLoopRunning || container == null) return
-        pulseLoopRunning = true
-        Choreographer.getInstance().postFrameCallback(pulseCallback)
+        pulseLoopGate.start(shouldRunPulseLoop())
+        pulseLoopRunning = pulseLoopGate.isRunning
+    }
+
+    private fun stopPulseLoop() {
+        pulseLoopGate.stop()
+        pulseLoopRunning = false
+    }
+
+    private fun syncPulseLoop() {
+        pulseLoopGate.sync(shouldRunPulseLoop())
+        pulseLoopRunning = pulseLoopGate.isRunning
     }
 
     // -------------------------------------------------------------------------
@@ -3760,13 +3784,30 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     ) : FrameLayout(context) {
         private var phase = 0f
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val glowMatrix = Matrix()
+        private var cachedWidth = -1f
+        private var cachedHeight = -1f
+        private var cachedIsDark = false
+        private var cachedAccent = 0
+        private var bgShader: LinearGradient? = null
+        private var glowShader: RadialGradient? = null
+
+        companion object {
+            private val BG_TOP_DARK = 0xFF111B24.toInt()
+            private val BG_TOP_LIGHT = 0xFFE6EFF5.toInt()
+            private val BG_BOT_DARK = 0xFF0B1218.toInt()
+            private val BG_BOT_LIGHT = 0xFFD9E6EE.toInt()
+        }
 
         init {
             setWillNotDraw(false)
         }
 
         fun updatePalette(p: LiquidGlassOverlayKit.GlassPalette) {
+            if (palette == p) return
             palette = p
+            bgShader = null
+            glowShader = null
             invalidate()
         }
 
@@ -3777,24 +3818,46 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
         }
 
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 1f || h <= 1f) return
-            val bgTop = if (palette.isDark) Color.parseColor("#111B24") else Color.parseColor("#E6EFF5")
-            val bgBot = if (palette.isDark) Color.parseColor("#0B1218") else Color.parseColor("#D9E6EE")
-            paint.shader = LinearGradient(0f, 0f, 0f, h, bgTop, bgBot, Shader.TileMode.CLAMP)
-            canvas.drawRect(0f, 0f, w, h, paint)
-
-            val cx = w * (0.2f + 0.6f * (0.5f + 0.5f * kotlin.math.sin(phase * Math.PI.toFloat() * 2f)))
-            paint.shader = android.graphics.RadialGradient(
-                cx,
-                h * 0.45f,
+        private fun ensureShaders(w: Float, h: Float) {
+            if (bgShader != null &&
+                glowShader != null &&
+                cachedWidth == w &&
+                cachedHeight == h &&
+                cachedIsDark == palette.isDark &&
+                cachedAccent == palette.accent
+            ) {
+                return
+            }
+            val bgTop = if (palette.isDark) BG_TOP_DARK else BG_TOP_LIGHT
+            val bgBot = if (palette.isDark) BG_BOT_DARK else BG_BOT_LIGHT
+            bgShader = LinearGradient(0f, 0f, 0f, h, bgTop, bgBot, Shader.TileMode.CLAMP)
+            glowShader = RadialGradient(
+                0f,
+                0f,
                 max(w, h) * 0.55f,
                 ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 42 else 28),
                 Color.TRANSPARENT,
                 Shader.TileMode.CLAMP
             )
+            cachedWidth = w
+            cachedHeight = h
+            cachedIsDark = palette.isDark
+            cachedAccent = palette.accent
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 1f || h <= 1f) return
+            ensureShaders(w, h)
+            paint.shader = bgShader
+            canvas.drawRect(0f, 0f, w, h, paint)
+
+            val cx = w * (0.2f + 0.6f * (0.5f + 0.5f * kotlin.math.sin(phase * Math.PI.toFloat() * 2f)))
+            val radial = glowShader ?: return
+            glowMatrix.setTranslate(cx, h * 0.45f)
+            radial.setLocalMatrix(glowMatrix)
+            paint.shader = radial
             canvas.drawRect(0f, 0f, w, h, paint)
         }
     }
@@ -3826,10 +3889,22 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         private var typeBadge: String? = null
         private var typeUntilMs = 0L
 
+        private val swipeDashEffect = DashPathEffect(floatArrayOf(12f, 0f), 0f)
+        private val trailMatrix = Matrix()
+        private val trailMatrixValues = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 1f, 0f,
+            0f, 0f, 1f
+        )
+        private var cachedTrailAccent = 0
+        private var trailShader: LinearGradient? = null
+
         private val fxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
+            strokeWidth = LiquidGlassOverlayKit.dpF(context, 3.2f)
+            pathEffect = swipeDashEffect
         }
         private val swipePath = Path()
         private val badgeRect = RectF()
@@ -3839,8 +3914,24 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
 
         fun updatePalette(p: LiquidGlassOverlayKit.GlassPalette) {
+            if (palette == p) return
             palette = p
+            trailShader = null
             invalidate()
+        }
+
+        private fun ensureTrailShader(): LinearGradient {
+            val existing = trailShader
+            if (existing != null && cachedTrailAccent == palette.accent) return existing
+            val created = LinearGradient(
+                0f, 0f, 1f, 0f,
+                ColorUtils.setAlphaComponent(palette.accent, 24),
+                ColorUtils.setAlphaComponent(palette.accent, 215),
+                Shader.TileMode.CLAMP
+            )
+            cachedTrailAccent = palette.accent
+            trailShader = created
+            return created
         }
 
         fun clearAll() {
@@ -3874,14 +3965,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             val now = SystemClock.uptimeMillis()
             var active = false
 
-            val tIt = taps.iterator()
-            while (tIt.hasNext()) {
-                val t = tIt.next()
+            var tapIdx = 0
+            while (tapIdx < taps.size) {
+                val t = taps[tapIdx]
                 val el = now - t.startMs
                 if (el >= t.ttlMs) {
-                    tIt.remove()
+                    taps.removeAt(tapIdx)
                     continue
                 }
+                tapIdx++
                 active = true
                 val frac = (el.toFloat() / t.ttlMs.toFloat()).coerceIn(0f, 1f)
                 val fade = (1f - frac) * (1f - frac)
@@ -3900,14 +3992,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 canvas.drawCircle(px, py, r, fxPaint)
             }
 
-            val sIt = swipes.iterator()
-            while (sIt.hasNext()) {
-                val s = sIt.next()
+            var swipeIdx = 0
+            while (swipeIdx < swipes.size) {
+                val s = swipes[swipeIdx]
                 val el = now - s.startMs
                 if (el >= s.ttlMs) {
-                    sIt.remove()
+                    swipes.removeAt(swipeIdx)
                     continue
                 }
+                swipeIdx++
                 active = true
                 val frac = (el.toFloat() / s.ttlMs.toFloat()).coerceIn(0f, 1f)
                 val head = (frac * 1.4f).coerceIn(0f, 1f)
@@ -3917,14 +4010,27 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 val hx = sx + (s.nx2 * w - sx) * head
                 val hy = sy + (s.ny2 * h - sy) * head
 
-                trailPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 3.2f)
-                trailPaint.pathEffect = DashPathEffect(floatArrayOf(12f, 0f), 0f)
-                trailPaint.shader = LinearGradient(
-                    sx, sy, hx, hy,
-                    ColorUtils.setAlphaComponent(palette.accent, (24 * fade).roundToInt()),
-                    ColorUtils.setAlphaComponent(palette.accent, (215 * fade).roundToInt()),
-                    Shader.TileMode.CLAMP
-                )
+                val dx = hx - sx
+                val dy = hy - sy
+                val m = trailMatrixValues
+                if (dx != 0f || dy != 0f) {
+                    m[Matrix.MSCALE_X] = dx
+                    m[Matrix.MSKEW_X] = -dy
+                    m[Matrix.MSKEW_Y] = dy
+                    m[Matrix.MSCALE_Y] = dx
+                } else {
+                    m[Matrix.MSCALE_X] = 1f
+                    m[Matrix.MSKEW_X] = 0f
+                    m[Matrix.MSKEW_Y] = 0f
+                    m[Matrix.MSCALE_Y] = 1f
+                }
+                m[Matrix.MTRANS_X] = sx
+                m[Matrix.MTRANS_Y] = sy
+                trailMatrix.setValues(m)
+                val shader = ensureTrailShader()
+                shader.setLocalMatrix(trailMatrix)
+                trailPaint.shader = shader
+                trailPaint.alpha = (255 * fade).roundToInt().coerceIn(0, 255)
                 swipePath.reset()
                 swipePath.moveTo(sx, sy)
                 swipePath.lineTo(hx, hy)
@@ -3956,5 +4062,76 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
             if (active) postInvalidateOnAnimation()
         }
+    }
+}
+
+internal fun shouldRunVirtualMonitorPulse(
+    hasContainer: Boolean,
+    rimGlowMode: LiquidGlassOverlayKit.RimGlowMode,
+    standbyVisible: Boolean
+): Boolean = hasContainer && (rimGlowMode != LiquidGlassOverlayKit.RimGlowMode.NONE || standbyVisible)
+
+/**
+ * Single-flight Choreographer frame-callback lifecycle gate shared by
+ * [VirtualDisplayMonitorOverlay] and [PhoneOverlayController].
+ * Prevents duplicate registrations, stale/re-entrant rescheduling, and lost
+ * wakeups when an overlay window is torn down and recreated in the same frame.
+ */
+internal class OverlayPulseLoopGate(
+    private val postFrame: () -> Unit,
+    private val removeFrame: () -> Unit
+) {
+    var isRunning: Boolean = false
+        private set
+
+    fun start(shouldRun: Boolean = true): Boolean {
+        if (!shouldRun || isRunning) return false
+        isRunning = true
+        try {
+            postFrame()
+        } catch (t: Throwable) {
+            isRunning = false
+            throw t
+        }
+        return true
+    }
+
+    fun stop(): Boolean {
+        val wasRunning = isRunning
+        isRunning = false
+        if (wasRunning) {
+            removeFrame()
+        }
+        return wasRunning
+    }
+
+    fun sync(shouldRun: Boolean) {
+        if (shouldRun) {
+            start(true)
+        } else {
+            stop()
+        }
+    }
+
+    fun beginFrame(shouldRun: Boolean): Boolean {
+        if (!isRunning || !shouldRun) {
+            isRunning = false
+            return false
+        }
+        return true
+    }
+
+    fun finishFrame(shouldRun: Boolean): Boolean {
+        if (!isRunning || !shouldRun) {
+            isRunning = false
+            return false
+        }
+        try {
+            postFrame()
+        } catch (t: Throwable) {
+            isRunning = false
+            throw t
+        }
+        return true
     }
 }

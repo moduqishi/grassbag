@@ -71,7 +71,50 @@ class GbAppleHigStepper extends StatelessWidget {
     final canDec = enabled && value - step >= min - 1e-9;
     final canInc = enabled && value + step <= max + 1e-9;
 
+    final floatingTier = style.highContrast || style.reduceTransparency
+        ? GrassBagGlassTier.solid
+        : (style.miniTheme?.floatingGlassTier ?? style.glassTier);
+    final useGlass = floatingTier != GrassBagGlassTier.solid &&
+        style.surfaceStyle != MiniAppSurfaceStyle.outlined;
+
     Widget buildControl() {
+      final row = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _StepperHalfButton(
+            icon: CupertinoIcons.minus,
+            enabled: canDec,
+            onStep: () {
+              final next = (value - step).clamp(min, max);
+              onChanged?.call(step is int && value is int ? next.round() : next);
+            },
+          ),
+          Container(
+            width: 0.5,
+            height: 18,
+            color: style.borderStrong.withValues(alpha: 0.55),
+          ),
+          _StepperHalfButton(
+            icon: CupertinoIcons.plus,
+            enabled: canInc,
+            onStep: () {
+              final next = (value + step).clamp(min, max);
+              onChanged?.call(step is int && value is int ? next.round() : next);
+            },
+          ),
+        ],
+      );
+      if (useGlass) {
+        return GrassBagGlass(
+          tier: floatingTier,
+          borderRadius: 999.0,
+          height: 32.0,
+          clearGlass: false,
+          interactiveGlow: true,
+          clipBehavior: Clip.antiAlias,
+          child: row,
+        );
+      }
       return Container(
         height: 32,
         decoration: ShapeDecoration(
@@ -88,32 +131,7 @@ class GbAppleHigStepper extends StatelessWidget {
           ),
         ),
         clipBehavior: Clip.antiAlias,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _StepperHalfButton(
-              icon: CupertinoIcons.minus,
-              enabled: canDec,
-              onStep: () {
-                final next = (value - step).clamp(min, max);
-                onChanged?.call(step is int && value is int ? next.round() : next);
-              },
-            ),
-            Container(
-              width: 0.5,
-              height: 18,
-              color: style.borderStrong.withValues(alpha: 0.55),
-            ),
-            _StepperHalfButton(
-              icon: CupertinoIcons.plus,
-              enabled: canInc,
-              onStep: () {
-                final next = (value + step).clamp(min, max);
-                onChanged?.call(step is int && value is int ? next.round() : next);
-              },
-            ),
-          ],
-        ),
+        child: row,
       );
     }
 

@@ -6,12 +6,15 @@ import 'package:flutter/foundation.dart';
 
 import '../data/grassbag_storage.dart';
 import '../services/native_bridge.dart';
+import 'mini_app_flagship_templates.dart';
 import 'mini_app_home.dart';
 import 'mini_app_import_plan.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
 import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
+
+export 'mini_app_flagship_templates.dart';
 
 /// Persistent registry managing GrassBag's built-in showcase Mini-Apps and user-authored
 /// custom native apps built on top of `GbUiProtocol v1` & the UI Adapter Layer.
@@ -26,6 +29,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
   bool get loaded => _loaded;
   List<GbMiniAppPackage> get customApps => List<GbMiniAppPackage>.unmodifiable(_customApps);
   List<GbMiniAppPackage> get builtInApps => kBuiltInMiniApps;
+  List<GbMiniAppPackage> get flagshipApps => kFlagshipMiniApps;
 
   /// All installed apps: user custom apps first, followed by built-in apps not overridden by id.
   List<GbMiniAppPackage> get allApps {
@@ -765,6 +769,9 @@ GbMiniAppPackage createBlankMiniAppTemplate() {
 /// Built-in showcase native Mini-Apps proving GrassBag's UI Adapter across offline state,
 /// multi-page navigation, forms, sliders, switches, segmented filters, and DSH AI dispatch.
 final List<GbMiniAppPackage> kBuiltInMiniApps = <GbMiniAppPackage>[
+  // 0. Phase 3 M3-D Official Flagship Standalone-App Showcases (澄息 / 拾页 / 脉搏)
+  ...kFlagshipMiniApps,
+
   // 0A. Flagship Scripting TSX Showcase: Full SwiftUI/Scripting + GrassBag Rich Components Gallery!
   GbMiniAppPackage(
     id: 'scripting-showcase-studio',

@@ -1364,7 +1364,8 @@ void main() {
           find.byKey(const ValueKey('scripting-docked-tab-bar')),
           findsOneWidget,
         );
-        expect(find.byType(BackdropFilter), findsNothing);
+        // Editorial docked bar still mounts real GrassBagGlass on floating chrome
+        expect(find.byType(GrassBagGlass), findsOneWidget);
 
         await tester.pumpWidget(
           _wrapMiniAppTestHost(
@@ -1546,7 +1547,7 @@ void main() {
           find.byKey(const ValueKey('scripting-collapsible-nav-title-capsule')),
           findsNothing,
         );
-        expect(find.byType(BackdropFilter), findsNothing);
+        expect(find.byType(GrassBagGlass), findsNothing);
 
         controller.jumpTo(120.0);
         await tester.pumpAndSettle();
@@ -1564,7 +1565,7 @@ void main() {
           find.byKey(const ValueKey('scripting-collapsible-nav-inline-title')),
           findsOneWidget,
         );
-        expect(find.byType(BackdropFilter), findsOneWidget);
+        expect(find.byType(GrassBagGlass), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1609,7 +1610,7 @@ void main() {
           find.byKey(const ValueKey('scripting-interactive-sheet-depth-stage')),
         );
         expect(depthScale.scale, closeTo(0.95, 0.001));
-        expect(find.byType(BackdropFilter), findsOneWidget);
+        expect(find.byType(GrassBagGlass), findsOneWidget);
 
         final grabberFinder = find.byKey(
           const ValueKey('scripting-interactive-sheet-grabber'),
@@ -1720,7 +1721,7 @@ void main() {
           find.byKey(const ValueKey('scripting-ios27-alert-dialog')),
           findsOneWidget,
         );
-        expect(find.byType(BackdropFilter), findsOneWidget);
+        expect(find.byType(GrassBagGlass), findsOneWidget);
         expect(find.text('立即导出'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -1795,7 +1796,10 @@ void main() {
         expect(resolved, isNotNull);
         expect(resolved!.preset, MiniAppThemePreset.editorial);
         expect(resolved.surfaceStyle, MiniAppSurfaceStyle.solid);
-        expect(find.byType(BackdropFilter), findsNothing);
+        // Floating Dock chrome mounts real optical Liquid Glass even on editorial content preset
+        final hasRealGlass = find.byType(KyantInteractiveGlassSurface).evaluate().isNotEmpty ||
+            find.byType(GrassBagGlass).evaluate().isNotEmpty;
+        expect(hasRealGlass, isTrue);
 
         final rendererSrc =
             File('lib/ui_adapter/scripting_widget_renderer.dart').readAsStringSync();

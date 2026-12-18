@@ -9,6 +9,7 @@ import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/preview_webview_pane.dart';
 import 'gb_rich_components.dart';
+import 'mini_app_floating_capsule.dart';
 import 'mini_app_theme.dart';
 import 'ui_backend.dart';
 
@@ -416,6 +417,19 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     Color? activeColor,
   }) {
     final style = GrassBagIos27Style.of(context);
+    final floatingTier = style.highContrast || style.reduceTransparency || tier == GrassBagGlassTier.solid
+        ? GrassBagGlassTier.solid
+        : (style.miniTheme?.floatingGlassTier ?? tier);
+    if (onChanged != null &&
+        floatingTier != GrassBagGlassTier.solid &&
+        !GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GrassBagGlassSwitch(
+        value: value,
+        onChanged: onChanged,
+        activeColor: activeColor,
+        tier: floatingTier,
+      );
+    }
     final resolvedActive = activeColor ??
         (style.miniTheme != null
             ? style.primary
@@ -446,6 +460,26 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required GrassBagGlassTier tier,
   }) {
     final style = GrassBagIos27Style.of(context);
+    final safeMin = min.isFinite ? min : 0.0;
+    final safeMax = (max.isFinite && max > safeMin) ? max : safeMin + 1.0;
+    final safeValue = value.isFinite ? value.clamp(safeMin, safeMax).toDouble() : safeMin;
+    final floatingTier = style.highContrast || style.reduceTransparency || tier == GrassBagGlassTier.solid
+        ? GrassBagGlassTier.solid
+        : (style.miniTheme?.floatingGlassTier ?? tier);
+    if (onChanged != null &&
+        floatingTier != GrassBagGlassTier.solid &&
+        !GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GrassBagGlassSlider(
+        value: safeValue,
+        min: safeMin,
+        max: safeMax,
+        divisions: divisions,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+        activeColor: activeColor,
+        tier: floatingTier,
+      );
+    }
     final rawActive = activeColor ?? style.primary;
     final resolvedActive = (style.isDark && rawActive.computeLuminance() > 0.65)
         ? Color.lerp(rawActive, style.surfaceSolid, 0.30)!
@@ -475,12 +509,33 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     required GrassBagGlassTier tier,
     double height = 38.0,
   }) {
-    return GbAppleHigSegmentedControl(
-      labels: labels,
-      selectedIndex: selectedIndex,
-      onSelected: onSelected,
-      height: height,
-      compactDesktop: GrassBagAppleNativeUi.isMacOs,
+    final style = GrassBagIos27Style.of(context);
+    final floatingTier = style.highContrast || style.reduceTransparency || tier == GrassBagGlassTier.solid
+        ? GrassBagGlassTier.solid
+        : (style.miniTheme?.floatingGlassTier ?? tier);
+    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GbMiniAppAvoidanceRegion(
+        weight: 3.2,
+        label: 'segmented_control',
+        child: GbAppleHigSegmentedControl(
+          labels: labels,
+          selectedIndex: selectedIndex,
+          onSelected: onSelected,
+          height: height,
+          compactDesktop: GrassBagAppleNativeUi.isMacOs,
+        ),
+      );
+    }
+    return GbMiniAppAvoidanceRegion(
+      weight: 3.2,
+      label: 'segmented_control',
+      child: GrassBagSegmentedControl(
+        labels: labels,
+        selectedIndex: selectedIndex,
+        onSelected: onSelected,
+        tier: floatingTier,
+        height: (height - 4.0).clamp(32.0, 40.0),
+      ),
     );
   }
 
@@ -567,6 +622,10 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     final style = GrassBagIos27Style.of(context);
     final radius = style.controlRadius();
     final isCapsule = radius >= 900.0;
+    final floatingTier = style.highContrast || style.reduceTransparency
+        ? GrassBagGlassTier.solid
+        : (style.miniTheme?.floatingGlassTier ?? style.glassTier);
+    final useGlassChips = floatingTier != GrassBagGlassTier.solid;
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -574,6 +633,35 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
         for (final opt in options)
           () {
             final isSel = opt == selected;
+            final fg = isSel ? style.onPrimary : style.textSecondary;
+            if (useGlassChips) {
+              return Semantics(
+                button: true,
+                selected: isSel,
+                label: opt,
+                child: GrassBagGlassPillButton(
+                  tier: floatingTier,
+                  height: 32.0,
+                  borderRadius: isCapsule ? 999.0 : radius,
+                  clearGlass: false,
+                  prominent: isSel,
+                  tintColor: isSel ? style.primary : null,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  onTap: () => onSelected(opt),
+                  child: Text(
+                    opt,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.textStyle(
+                      fontSize: 12.2,
+                      fontWeight: isSel ? FontWeight.w600 : FontWeight.w500,
+                      letterSpacing: -0.1,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              );
+            }
             final bg = isSel
                 ? style.primary
                 : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
@@ -583,7 +671,6 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
                         : (style.isDark
                             ? Colors.white.withValues(alpha: 0.08)
                             : Colors.white.withValues(alpha: 0.72))));
-            final fg = isSel ? style.onPrimary : style.textSecondary;
             final side = isSel
                 ? BorderSide.none
                 : BorderSide(color: style.border, width: style.borderWidth);

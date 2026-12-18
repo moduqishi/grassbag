@@ -496,7 +496,7 @@ Navigation.present(<View />);
         expect(
           find.descendant(
             of: find.byType(MiniAppFloatingCapsule),
-            matching: find.byType(BackdropFilter),
+            matching: find.byType(GrassBagGlass),
           ),
           findsOneWidget,
         );
@@ -575,6 +575,47 @@ Navigation.present(<View />);
         );
         await tester.pump();
 
+        // Layer-2 floating chrome stays real hardware Liquid Glass even on minimalFlat content!
+        expect(
+          find.descendant(
+            of: find.byType(MiniAppFloatingCapsule),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(MiniAppFloatingCapsule),
+            matching: find.byType(InkWell),
+          ),
+          findsNothing,
+        );
+
+        // Under highContrast / solid tier, degrades cleanly to solid/outlined with zero BackdropFilter.
+        final highContrastTheme = MiniAppThemeResolver.resolve(
+          config: const MiniAppThemeConfig(preset: MiniAppThemePreset.minimalFlat),
+          hostBrightness: Brightness.light,
+          highContrast: true,
+        );
+        await tester.pumpWidget(
+          _wrapHostApp(
+            MiniAppThemeScope(
+              theme: highContrastTheme,
+              child: Center(
+                child: SizedBox(
+                  width: 76,
+                  height: 32,
+                  child: MiniAppFloatingCapsule(
+                    onOpenMenu: () {},
+                    onBackOrClose: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
         expect(
           find.descendant(
             of: find.byType(MiniAppFloatingCapsule),
@@ -585,7 +626,7 @@ Navigation.present(<View />);
         expect(
           find.descendant(
             of: find.byType(MiniAppFloatingCapsule),
-            matching: find.byType(InkWell),
+            matching: find.byType(GrassBagGlass),
           ),
           findsNothing,
         );

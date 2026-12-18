@@ -497,7 +497,7 @@ class _ScNodeWidget extends StatelessWidget {
                     16,
                     MediaQuery.paddingOf(ctx).top + 14,
                     16,
-                    24,
+                    math.max(24.0, MediaQuery.paddingOf(ctx).bottom + 18.0),
                   ),
                   child: Center(
                     child: ConstrainedBox(
@@ -916,58 +916,49 @@ class _ScNodeWidget extends StatelessWidget {
     }
 
     final botSafeInset = MediaQuery.paddingOf(context).bottom;
-    final usesBottomGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
-    final bottomBarContainer = bottomBarItems.isNotEmpty
-        ? Container(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              8,
-              16,
-              math.max(10.0, botSafeInset + 6.0),
-            ),
-            decoration: BoxDecoration(
-              color: usesBottomGlass
-                  ? miniAppShellGlassTint(
-                      shellTheme,
-                      lightAlphaScale: 0.84,
-                      darkAlphaScale: 0.84,
-                      minAlpha: 0.58,
-                      maxAlpha: 0.86,
-                    )
-                  : shellTheme.colors.surfaceSolid,
-              border: Border(
-                top: BorderSide(
-                  color: shellTheme.highContrast
-                      ? shellTheme.colors.borderStrong
-                      : shellTheme.colors.border,
-                  width: shellTheme.surface.borderWidth,
-                ),
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                for (final b in bottomBarItems)
-                  _renderToolbarItem(context, t, b, fg: fg),
-              ],
-            ),
-          )
-        : null;
-    final Widget? bottomBarWidget = bottomBarContainer != null
+    final bottomGlassTier = resolveMiniAppFloatingGlassTier(shellTheme, tier: tier);
+    final usesBottomGlass = bottomGlassTier != GrassBagGlassTier.solid;
+    final bottomBarRow = Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        for (final b in bottomBarItems)
+          _renderToolbarItem(context, t, b, fg: fg),
+      ],
+    );
+    final bottomBarPad = EdgeInsets.fromLTRB(
+      16,
+      8,
+      16,
+      math.max(10.0, botSafeInset + 6.0),
+    );
+    final Widget? bottomBarWidget = bottomBarItems.isNotEmpty
         ? GbMiniAppAvoidanceRegion(
             weight: 3.5,
             label: 'nav_bottom_bar',
             child: usesBottomGlass
-                ? ClipRect(
-                    child: BackdropFilter(
-                      filter: ui.ImageFilter.blur(
-                        sigmaX: shellTheme.surface.glassBlur.clamp(16.0, 24.0),
-                        sigmaY: shellTheme.surface.glassBlur.clamp(16.0, 24.0),
-                      ),
-                      child: bottomBarContainer,
-                    ),
+                ? GrassBagGlass(
+                    tier: bottomGlassTier,
+                    borderRadius: 0.0,
+                    clearGlass: false,
+                    padding: bottomBarPad,
+                    clipBehavior: Clip.antiAlias,
+                    child: bottomBarRow,
                   )
-                : bottomBarContainer,
+                : Container(
+                    padding: bottomBarPad,
+                    decoration: BoxDecoration(
+                      color: shellTheme.colors.surfaceSolid,
+                      border: Border(
+                        top: BorderSide(
+                          color: shellTheme.highContrast
+                              ? shellTheme.colors.borderStrong
+                              : shellTheme.colors.border,
+                          width: shellTheme.surface.borderWidth,
+                        ),
+                      ),
+                    ),
+                    child: bottomBarRow,
+                  ),
           )
         : null;
 
@@ -1782,10 +1773,16 @@ class _ScNodeWidget extends StatelessWidget {
     final spacing = _asDouble(props['spacing']) ?? 10.0;
     final radius = _asDouble(props['cornerRadius']) ?? 22.0;
     final tint = GrassBagUiAdapter.resolveColor(props['tint'], t);
-    return GrassBagFresnelGlassSurface(
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(shellTheme, tier: tier);
+    return GrassBagGlass(
+      tier: effectiveTier,
       borderRadius: radius,
-      tintColor: tint?.withValues(alpha: t.isDark ? 0.22 : 0.14),
+      clearGlass: true,
+      interactiveGlow: true,
+      tintColor: tint?.withValues(alpha: t.isDark ? 0.24 : 0.16),
       padding: _parseEdgeInsets(props['padding']) ?? const EdgeInsets.all(14),
+      clipBehavior: Clip.antiAlias,
       child: _buildVStack(context, t, spacing: spacing, fg: fg),
     );
   }
@@ -1856,10 +1853,34 @@ class _ScNodeWidget extends StatelessWidget {
     if (isHorizontal) {
       final scroll = SingleChildScrollView(
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
+        padding: const EdgeInsets.symmetric(vertical: 2),
         physics: const BouncingScrollPhysics(),
         child: _buildHStack(context, t, fg: fg, unboundedWidth: true),
       );
-      if (props['edgeFade'] == false || props['fadeEdges'] == false) {
+      bool containsGlassControl(List<Object?> kids, {int depth = 2}) {
+        if (depth < 0) return false;
+        for (final k in kids) {
+          if (k is! ScriptingVNode) continue;
+          if (k.tag == 'Chip' ||
+              k.tag == 'Chips' ||
+              k.tag == 'GlassEffectContainer' ||
+              k.props['glassEffect'] != null ||
+              (k.tag == 'Button' &&
+                  (k.props['buttonStyle']?.toString().toLowerCase().contains('glass') ?? false))) {
+            return true;
+          }
+          if (containsGlassControl(k.children, depth: depth - 1)) return true;
+        }
+        return false;
+      }
+      // Avoid wrapping hardware Kyant Liquid Glass backdrop filters inside a
+      // ShaderMask offscreen saveLayer subpass (which clips/shifts BackdropFilter
+      // coordinates on Impeller Vulkan).
+      if (props['edgeFade'] == false ||
+          props['fadeEdges'] == false ||
+          (GrassBagGlassConfig.useKyantLiquidEngine &&
+              containsGlassControl(node.children))) {
         return scroll;
       }
       return GrassBagEdgeFadeMask(
@@ -2133,6 +2154,35 @@ class _ScNodeWidget extends StatelessWidget {
       for (final c in validRaw) _renderChild(c, fg: fg),
     ];
 
+    final explicitSurface = MiniAppSurfaceStyle.parseOrNull(props['surfaceStyle']);
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final useRealGlassCard = explicitSurface == MiniAppSurfaceStyle.liquidGlass ||
+        explicitSurface == MiniAppSurfaceStyle.frosted;
+    final cardRadius = iosStyle.scaleRadius(
+      _asDouble(props['cornerRadius']) ?? 20.0,
+    );
+    final cardInner = GbGroupedCardScope(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0 && !hideSep)
+              Divider(
+                height: iosStyle.borderWidth,
+                thickness: iosStyle.borderWidth,
+                indent: 16,
+                color: sepTint,
+              ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+              child: children[i],
+            ),
+          ],
+        ],
+      ),
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -2154,33 +2204,21 @@ class _ScNodeWidget extends StatelessWidget {
           ),
         if (singleDisclosure)
           children.first
+        else if (useRealGlassCard)
+          GrassBagGlass(
+            tier: resolveMiniAppFloatingGlassTier(shellTheme, tier: tier),
+            borderRadius: cardRadius,
+            useCardQuality: true,
+            clearGlass: explicitSurface == MiniAppSurfaceStyle.liquidGlass,
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            clipBehavior: Clip.antiAlias,
+            child: cardInner,
+          )
         else
           GrassBagNeutralGlassCard(
-            borderRadius: iosStyle.scaleRadius(
-              _asDouble(props['cornerRadius']) ?? 20.0,
-            ),
+            borderRadius: cardRadius,
             padding: const EdgeInsets.symmetric(vertical: 2),
-            child: GbGroupedCardScope(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < children.length; i++) ...[
-                    if (i > 0 && !hideSep)
-                      Divider(
-                        height: iosStyle.borderWidth,
-                        thickness: iosStyle.borderWidth,
-                        indent: 16,
-                        color: sepTint,
-                      ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                      child: children[i],
-                    ),
-                  ],
-                ],
-              ),
-            ),
+            child: cardInner,
           ),
         if (footer != null)
           Padding(
@@ -2922,27 +2960,53 @@ class _ScNodeWidget extends StatelessWidget {
     // Authentic iOS 27 SwiftUI `glass` / `glassProminent` optical crystal Liquid Glass capsule
     if (style == 'glass' || style == 'glassprominent') {
       final prominent = style == 'glassprominent';
+      final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+      final effectiveTier = resolveMiniAppFloatingGlassTier(shellTheme, tier: tier);
       final fgCol = prominent
           ? MiniAppThemeColorUtils.accessibleOnColor(accentColor)
           : (iosStyle.isDark
               ? Color.lerp(accentColor, Colors.white, 0.18)!
               : accentColor);
-      return wrapInteractive(
-        ScriptingIos27GlassSurface(
-          tier: tier,
-          height: resolvedHeight,
-          width: isCircleShape ? resolvedHeight : null,
-          isPill: borderShapeRaw != 'roundedrectangle' && !isCircleShape,
-          isCircle: isCircleShape,
-          borderRadius: BorderRadius.circular(12),
-          useBackdropFilter: false,
-          elevatedShadow: false,
-          tintColor: prominent
-              ? accentColor.withValues(alpha: iosStyle.isDark ? 0.86 : 0.90)
-              : (tint?.withValues(alpha: iosStyle.isDark ? 0.20 : 0.12)),
-          padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
-          alignment: Alignment.center,
-          child: buildStyledBtnContent(fgCol),
+      if (isCircleShape && resolvedIcon != null && isIconOnlyBtn) {
+        return GbMiniAppAvoidanceRegion(
+          weight: 2.2,
+          label: 'button',
+          child: Opacity(
+            opacity: disabled ? 0.44 : 1.0,
+            child: IgnorePointer(
+              ignoring: disabled,
+              child: GrassBagGlassCircleButton(
+                icon: resolvedIcon,
+                tier: effectiveTier,
+                size: resolvedHeight,
+                iconSize: fontSize + 1.0,
+                iconColor: fgCol,
+                tintColor: prominent ? accentColor : tint,
+                clearGlass: !prominent,
+                onTap: () => _fire(cb),
+              ),
+            ),
+          ),
+        );
+      }
+      final pill = GrassBagGlassPillButton(
+        tier: effectiveTier,
+        height: resolvedHeight,
+        borderRadius: borderShapeRaw == 'roundedrectangle' ? 12.0 : 999.0,
+        prominent: prominent,
+        clearGlass: !prominent,
+        tintColor: prominent ? accentColor : tint,
+        padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
+        onTap: () => _fire(cb),
+        child: buildStyledBtnContent(fgCol),
+      );
+      final core = expanded ? SizedBox(width: double.infinity, child: pill) : pill;
+      return GbMiniAppAvoidanceRegion(
+        weight: 2.2,
+        label: 'button',
+        child: Opacity(
+          opacity: disabled ? 0.44 : 1.0,
+          child: IgnorePointer(ignoring: disabled, child: core),
         ),
       );
     }
@@ -4984,6 +5048,62 @@ class _ScNodeWidget extends StatelessWidget {
         ? BorderSide.none
         : BorderSide(color: iosStyle.border, width: iosStyle.borderWidth);
 
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final floatingTier = resolveMiniAppFloatingGlassTier(shellTheme, tier: tier);
+    final useGlassChip = floatingTier != GrassBagGlassTier.solid &&
+        !iosStyle.highContrast &&
+        !iosStyle.reduceTransparency;
+
+    final chipContent = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (iconName != null && iconName.isNotEmpty) ...[
+          Icon(GrassBagUiAdapter.resolveIcon(iconName), size: 13.5, color: fg),
+          const SizedBox(width: 5),
+        ],
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: iosStyle.textStyle(
+            fontSize: 12.2,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: fg,
+          ),
+        ),
+      ],
+    );
+
+    if (useGlassChip) {
+      if (cb != null) {
+        return Semantics(
+          button: true,
+          selected: selected,
+          label: label,
+          child: GrassBagGlassPillButton(
+            tier: floatingTier,
+            height: 32.0,
+            borderRadius: isCapsule ? 999.0 : radius,
+            clearGlass: false,
+            prominent: selected,
+            tintColor: selected ? iosStyle.primary : null,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            onTap: () => _fire(cb),
+            child: chipContent,
+          ),
+        );
+      }
+      return GrassBagGlass(
+        tier: floatingTier,
+        borderRadius: isCapsule ? 999.0 : radius,
+        clearGlass: false,
+        tintColor: selected ? iosStyle.primary : null,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
+        clipBehavior: Clip.antiAlias,
+        child: chipContent,
+      );
+    }
+
     final chip = AnimatedContainer(
       duration: iosStyle.reduceMotion
           ? Duration.zero
@@ -4999,25 +5119,7 @@ class _ScNodeWidget extends StatelessWidget {
                 side: side,
               ),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (iconName != null && iconName.isNotEmpty) ...[
-            Icon(GrassBagUiAdapter.resolveIcon(iconName), size: 13.5, color: fg),
-            const SizedBox(width: 5),
-          ],
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: iosStyle.textStyle(
-              fontSize: 12.2,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: fg,
-            ),
-          ),
-        ],
-      ),
+      child: chipContent,
     );
     if (cb == null) return chip;
     return MouseRegion(
@@ -5310,7 +5412,8 @@ class _ScNodeWidget extends StatelessWidget {
         borderRadius: BorderRadius.circular(glassRadius),
         isPill: glassPill,
         isCircle: glassCircle,
-        useBackdropFilter: false,
+        clearGlass: true,
+        interactiveGlow: glassInteractive,
         elevatedShadow: false,
         tintColor: effectiveTint,
         child: w,
@@ -5381,7 +5484,7 @@ class _ScNodeWidget extends StatelessWidget {
         borderRadius: BorderRadius.circular(bgShape.radius ?? 18.0),
         isPill: bgShape.isPill,
         isCircle: bgShape.isCircle,
-        useBackdropFilter: false,
+        clearGlass: true,
         elevatedShadow: false,
         tintColor: matTint,
         child: w,
@@ -5802,7 +5905,6 @@ class _ScNodeWidget extends StatelessWidget {
     required VoidCallback onDismiss,
   }) {
     final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
-    final usesGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
 
     Widget buildCapsuleActionBtn(
       String label, {
@@ -5873,11 +5975,8 @@ class _ScNodeWidget extends StatelessWidget {
       tier: tier,
       width: 288,
       borderRadius: BorderRadius.circular(24),
-      blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(22.0, 28.0) : 0.0,
-      lightTopAlpha: 0.84,
-      lightBottomAlpha: 0.74,
-      darkTopAlpha: 0.74,
-      darkBottomAlpha: 0.64,
+      clearGlass: false,
+      isDialog: true,
       padding: const EdgeInsets.fromLTRB(18, 20, 18, 16),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -5971,7 +6070,6 @@ class _ScNodeWidget extends StatelessWidget {
     required VoidCallback onDismiss,
   }) {
     final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
-    final usesGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
     final divColor = shellTheme.highContrast
         ? shellTheme.colors.borderStrong
         : shellTheme.colors.border;
@@ -5986,11 +6084,8 @@ class _ScNodeWidget extends StatelessWidget {
             theme: shellTheme,
             tier: tier,
             borderRadius: BorderRadius.circular(22),
-            blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(22.0, 28.0) : 0.0,
-            lightTopAlpha: 0.84,
-            lightBottomAlpha: 0.74,
-            darkTopAlpha: 0.74,
-            darkBottomAlpha: 0.64,
+            clearGlass: false,
+            isDialog: true,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6084,11 +6179,8 @@ class _ScNodeWidget extends StatelessWidget {
                 tier: tier,
                 isPill: true,
                 height: 50,
-                blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(20.0, 26.0) : 0.0,
-                lightTopAlpha: 0.90,
-                lightBottomAlpha: 0.82,
-                darkTopAlpha: 0.78,
-                darkBottomAlpha: 0.68,
+                clearGlass: false,
+                isDialog: true,
                 alignment: Alignment.center,
                 child: Text(
                   '取消',
@@ -7137,18 +7229,78 @@ class _ScIos27SearchBarState extends State<_ScIos27SearchBar> {
   @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
-    final isGlass = style.surfaceStyle == MiniAppSurfaceStyle.liquidGlass ||
-        style.surfaceStyle == MiniAppSurfaceStyle.frosted;
-    final fill = isGlass
-        ? (style.isDark
-            ? Colors.white.withValues(alpha: _focused ? 0.12 : 0.08)
-            : Colors.white.withValues(alpha: _focused ? 0.88 : 0.72))
-        : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
-            ? style.surfaceSolid
-            : style.surfaceSecondary);
+    final shellTheme = resolveMiniAppShellTheme(context, tier: widget.tier);
+    final floatingTier = resolveMiniAppFloatingGlassTier(
+      shellTheme,
+      tier: widget.tier,
+    );
+    final useRealGlass = floatingTier != GrassBagGlassTier.solid &&
+        !style.highContrast &&
+        !style.reduceTransparency;
+    final fill = style.surfaceStyle == MiniAppSurfaceStyle.outlined
+        ? style.surfaceSolid
+        : style.surfaceSecondary;
     final borderColor = _focused
         ? style.primary
         : (style.highContrast ? style.borderStrong : style.border);
+
+    final row = Row(
+      children: [
+        Icon(
+          CupertinoIcons.search,
+          size: 16,
+          color: _focused ? style.primary : style.textMuted,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: TextField(
+            controller: _ctrl,
+            focusNode: _focusNode,
+            onChanged: (v) {
+              setState(() {});
+              widget.onChanged(v);
+            },
+            onSubmitted: widget.onSubmitted,
+            style: style.textStyle(fontSize: 14.0, color: style.text),
+            cursorColor: style.primary,
+            decoration: InputDecoration(
+              isDense: true,
+              border: InputBorder.none,
+              hintText: widget.placeholder,
+              hintStyle: style.textStyle(fontSize: 14.0, color: style.textMuted),
+              contentPadding: const EdgeInsets.symmetric(vertical: 8),
+            ),
+          ),
+        ),
+        if (_ctrl.text.isNotEmpty)
+          GestureDetector(
+            onTap: () {
+              _ctrl.clear();
+              setState(() {});
+              widget.onChanged('');
+            },
+            child: Icon(
+              CupertinoIcons.clear_circled_solid,
+              size: 16,
+              color: style.textMuted,
+            ),
+          ),
+      ],
+    );
+
+    if (useRealGlass) {
+      return GrassBagGlass(
+        key: const ValueKey('scripting-ios27-search-bar'),
+        tier: floatingTier,
+        borderRadius: 999.0,
+        height: 40.0,
+        clearGlass: true,
+        interactiveGlow: true,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        clipBehavior: Clip.antiAlias,
+        child: row,
+      );
+    }
 
     return AnimatedContainer(
       key: const ValueKey('scripting-ios27-search-bar'),
@@ -7174,49 +7326,7 @@ class _ScIos27SearchBarState extends State<_ScIos27SearchBar> {
               ]
             : null,
       ),
-      child: Row(
-        children: [
-          Icon(
-            CupertinoIcons.search,
-            size: 16,
-            color: _focused ? style.primary : style.textMuted,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: TextField(
-              controller: _ctrl,
-              focusNode: _focusNode,
-              onChanged: (v) {
-                setState(() {});
-                widget.onChanged(v);
-              },
-              onSubmitted: widget.onSubmitted,
-              style: style.textStyle(fontSize: 14.0, color: style.text),
-              cursorColor: style.primary,
-              decoration: InputDecoration(
-                isDense: true,
-                border: InputBorder.none,
-                hintText: widget.placeholder,
-                hintStyle: style.textStyle(fontSize: 14.0, color: style.textMuted),
-                contentPadding: const EdgeInsets.symmetric(vertical: 8),
-              ),
-            ),
-          ),
-          if (_ctrl.text.isNotEmpty)
-            GestureDetector(
-              onTap: () {
-                _ctrl.clear();
-                setState(() {});
-                widget.onChanged('');
-              },
-              child: Icon(
-                CupertinoIcons.clear_circled_solid,
-                size: 16,
-                color: style.textMuted,
-              ),
-            ),
-        ],
-      ),
+      child: row,
     );
   }
 }

@@ -3658,7 +3658,10 @@ class GrassBagSegmentedControl extends StatelessWidget {
     final bg = t.isDark ? const Color(0x38787880) : const Color(0x1B767680);
     final indicator = t.isDark ? const Color(0x36FFFFFF) : const Color(0xFFFFFFFF);
     final solidIndicator = t.isDark ? const Color(0xFF363E4F) : Colors.white;
+    final ambientStyle = DefaultTextStyle.of(context).style;
     final selectedStyle = TextStyle(
+      fontFamily: ambientStyle.fontFamily,
+      fontFamilyFallback: ambientStyle.fontFamilyFallback,
       fontSize: height <= 34 ? 12.5 : 13.0,
       fontWeight: FontWeight.w600,
       letterSpacing: -0.15,
@@ -3666,6 +3669,8 @@ class GrassBagSegmentedControl extends StatelessWidget {
       color: t.isDark ? Colors.white : t.text,
     );
     final unselectedStyle = TextStyle(
+      fontFamily: ambientStyle.fontFamily,
+      fontFamilyFallback: ambientStyle.fontFamilyFallback,
       fontSize: height <= 34 ? 12.5 : 13.0,
       fontWeight: FontWeight.w500,
       letterSpacing: -0.1,
@@ -6150,6 +6155,7 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
     final useOwn = !renderAsSolidCapsule;
 
     final compact = height <= 34;
+    final hero = height >= 46;
     final clampedScaler = compact
         ? MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.2)
         : null;
@@ -6160,8 +6166,8 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (icon != null) ...[
-            Icon(icon, size: compact ? 14 : 16, color: fg),
-            SizedBox(width: compact ? 4.5 : 6),
+            Icon(icon, size: compact ? 14 : (hero ? 18 : 16), color: fg),
+            SizedBox(width: compact ? 4.5 : (hero ? 7 : 6)),
           ],
           Flexible(
             child: Text(
@@ -6170,9 +6176,9 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               textScaler: clampedScaler,
               style: TextStyle(
-                fontSize: compact ? 12.2 : 13.5,
+                fontSize: compact ? 12.2 : (hero ? 15.0 : 13.5),
                 fontWeight: FontWeight.w600,
-                letterSpacing: -0.15,
+                letterSpacing: hero ? -0.1 : -0.15,
                 color: fg,
               ),
             ),
@@ -6186,7 +6192,8 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
 
     if (!renderAsSolidCapsule &&
         GrassBagGlassConfig.useKyantLiquidEngine &&
-        effectiveTier == GrassBagGlassTier.liquid) {
+        (effectiveTier == GrassBagGlassTier.liquid ||
+            effectiveTier == GrassBagGlassTier.frosted)) {
       var primaryStyle = KyantLiquidGlassStyle.button(
         t,
         effectiveTier,
@@ -6194,6 +6201,23 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
         elevated: true,
         opticalStrength: s,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      ).copyWith(
+        // Keep vivid, high-contrast theme accent on primary CTAs in both Light & Dark modes
+        // while preserving Liquid Glass edge speculars and depth shadow.
+        tintColor: bg.withValues(alpha: t.isDark ? 0.90 : 0.94),
+        highlightAlpha: t.isDark ? 0.68 : 0.84,
+        shadows: [
+          BoxShadow(
+            color: bg.withValues(alpha: t.isDark ? 0.34 : 0.28),
+            blurRadius: hero ? 18.0 : 14.0,
+            offset: Offset(0, hero ? 6.0 : 4.0),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: t.isDark ? 0.24 : 0.08),
+            blurRadius: 8.0,
+            offset: const Offset(0, 2.0),
+          ),
+        ],
       );
       final maxRefractionH = math.min(primaryStyle.refractionHeight, height * 0.40);
       if (primaryStyle.refractionHeight > maxRefractionH) {

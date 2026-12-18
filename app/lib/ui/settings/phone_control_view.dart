@@ -531,12 +531,12 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                       const SizedBox(height: 8),
                       Text(
                         !slice.isLocalHost
-                            ? '提示：当前为远程主机，切回「本机引擎」即可直接体验自然语言实操。'
+                            ? '切回「本机引擎」即可使用自然语言操控。'
                             : (!slice.isDshConnected
                                 ? (slice.localInitialized
-                                    ? '提示：本机 DSH 引擎未连接，点击上方按钮即可启动或查看本机环境状态。'
-                                    : '提示：请先部署并启动本机 DSH 环境后再体验自然语言实操。')
-                                : '提示：配置可用模型后即可发起自然语言手机实操。'),
+                                    ? '本机引擎未连接，点击上方按钮可启动或查看状态。'
+                                    : '部署并启动本机运行环境后即可使用自然语言操控。')
+                                : '配置可用模型后即可发起自然语言操控。'),
                         style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
                       ),
                     ],
@@ -637,7 +637,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
         // 2. Experience, Overlay & Motion Preferences (Auto-Return + Edge Aurora + Gesture FX)
         GrassBagGroupedSection(
           header: '操控体验与动效',
-          footer: '操控时轻点底部胶囊可展开控制，拖至边缘可收成浮球，长按 1 秒急停。',
+          footer: '轻点底部胶囊展开控制，拖至边缘收成浮球，长按 1 秒急停。',
           dividerIndent: 56,
           children: [
             GrassBagListTile(

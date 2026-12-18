@@ -2225,7 +2225,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                                               const Duration(milliseconds: 180),
                                             ),
                                             curve: Curves.easeOutCubic,
-                                            style: TextStyle(
+                                            style: DefaultTextStyle.of(context).style.copyWith(
                                               fontSize: 13,
                                               fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                                               color: selected ? accT.primary : t.text,

@@ -20,6 +20,17 @@ const cases = [
     { ok: false, error: '未通过', retryable: true, saved: false, testMarkdown: 'index.tsx:1:1' }, '"retryable":true'],
   ['miniapp_build', { files: { 'index.tsx': 'demo' } },
     { ok: false, retryable: false, saved: false, error: '用户取消' }, '"retryable":false'],
+  ['miniapp_preview_push', { previewSessionId: 'pv-1', files: { 'index.tsx': 'export default function App(){return null;}' } },
+    { ok: true, previewSessionId: 'pv-1', renderMs: 8, consoleLogs: [{ level: 'warn', message: 'check' }], layoutWarnings: [], uiOutline: '<VStack>', errors: [], previewActive: true }, '"previewActive":true'],
+];
+
+const offlineCases = [
+  ['miniapp_scaffold', { template: 'liquid-glass-tool', name: 'Demo' },
+    { ok: true, offline: true, template: 'liquid-glass-tool', entryFile: 'index.tsx', files: { 'index.tsx': 'demo' } }, '"template":"liquid-glass-tool"'],
+  ['miniapp_validate', { files: { 'index.tsx': 'import { Text } from "scripting"; export default function App() { return <Text>ok</Text>; }' } },
+    { ok: true, offline: true, errors: [], warnings: [], designWarnings: [], stats: { fileCount: 1 } }, '"fileCount":1'],
+  ['miniapp_package', { files: { 'index.tsx': 'export default function App(){return null;}' } },
+    { ok: true, offline: true, bytes: 180, fileCount: 1, sha256: 'a'.repeat(64), entryFile: 'index.tsx' }, '"fileCount":1'],
 ];
 
 function verify(content, expected) {
@@ -39,8 +50,9 @@ test('every miniapp tool renders canonical content without mutating its structur
   const registry = { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name); } };
   const bridge = mountMiniAppTools({ get: key => key === 'tools' ? registry : undefined });
   try {
-    assert.equal(tools.size, new Set(cases.map(([key]) => key)).size);
-    for (const [name, args, value, expected] of cases) {
+    const allCases = [...cases, ...offlineCases];
+    assert.equal(tools.size, new Set(allCases.map(([key]) => key)).size);
+    for (const [name, args, value, expected] of allCases) {
       const copy = structuredClone(value);
       verify(tools.get(name).output.render(args, value), expected);
       assert.deepEqual(value, copy);
@@ -87,7 +99,7 @@ test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp resu
   const warnings = [];
   let fixture, bridge, dispatches = 0;
   const hub = {
-    clients: new Map([['demo', { welcomed: true, channels: new Set(['host', 'miniapp:v2']) }]]),
+    clients: new Map([['demo', { welcomed: true, channels: new Set(['host', 'miniapp:v3', 'miniapp:v2']) }]]),
     publish(channel, type, data) {
       assert.equal(channel, 'host');
       assert.equal(type, 'miniapp.rpc');
@@ -117,9 +129,20 @@ test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp resu
       verify(final.content, expected);
     }
     assert.equal(dispatches, cases.length);
+    for (const [name, args] of offlineCases) {
+      const batch = await ctx.tools.execute({
+        calls: [{ type: 'tool-call', name, id: 'offline-' + name, arguments: JSON.stringify(args) }],
+        signal: new AbortController().signal,
+      });
+      assert.equal(batch.results.length, 1);
+      const final = batch.results[0].result;
+      assert.equal(final.isError, false);
+      assert.equal(final.value.ok, true);
+      verify(final.content, '"offline":true');
+    }
     assert.deepEqual(failures, []);
     assert.deepEqual(warnings, []);
-    assert.equal(bridge.registered, 6);
+    assert.equal(bridge.registered, 10);
   } finally {
     bridge.dispose();
     await ctx.fiber.dispose();

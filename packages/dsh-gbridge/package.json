@@ -29,6 +29,7 @@
     "!test/search_abort_and_ws_backpressure.test.mjs",
     "!test/gbridge-optimization-hardening.test.mjs",
     "!test/miniapp-validator-and-scaffold.test.mjs",
+    "!test/miniapp-v3-preview.test.mjs",
     "!test/gbridge.test.mjs",
     "!test/models-autocomplete.test.mjs",
     "!test/bootstrap-fast-start.test.mjs",

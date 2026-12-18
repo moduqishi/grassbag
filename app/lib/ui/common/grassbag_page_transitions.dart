@@ -1,0 +1,1143 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui show ImageFilter, lerpDouble;
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' show GlassAccessibilityData;
+
+import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_theme.dart';
+
+/// Unified Apple iPadOS 27 / iOS 27 adaptive page transition engine.
+///
+/// - **Pad / Tablet / Wide Screen** (`shortestSide >= 600` or `width >= 840`):
+///   Replaces abrupt Material zoom/fade or flat 100%-width sweeps with a smooth
+///   nonlinear Apple deceleration curve (`Cubic(0.28, 0.11, 0.22, 1.0)`, 360ms in /
+///   300ms out): the underlying page recedes gently in spatial depth (`scale 1.0 → 0.965`,
+///   subtle parallax & soft depth dim scrim) while the incoming page glides in over a
+///   refined optical micro-distance (`8.5%` width) with crisp fade, subtle elevation shadow,
+///   and interactive left-edge swipe-back gesture support.
+/// - **Phone / Compact Viewport**:
+///   Preserves snappy 120fps Cupertino interactive swipe-back transitions (`260ms / 220ms`).
+/// - **Reduce Motion**:
+///   Degrades cleanly to an accessible cross-fade without spatial sliding or scaling.
+class GrassBagPageTransitionsBuilder extends PageTransitionsBuilder {
+  const GrassBagPageTransitionsBuilder();
+
+  static const Duration kPadForwardDuration = Duration(milliseconds: 360);
+  static const Duration kPadReverseDuration = Duration(milliseconds: 300);
+  static const Duration kPhoneForwardDuration = Duration(milliseconds: 260);
+  static const Duration kPhoneReverseDuration = Duration(milliseconds: 220);
+
+  static const Curve kPadForwardCurve = Cubic(0.28, 0.11, 0.22, 1.0);
+  static const Curve kPadReverseCurve = Cubic(0.32, 0.0, 0.20, 1.0);
+
+  /// Target scale for the receding underlying page when a new route pushes on Pad.
+  static const double kPadSecondaryScale = 0.965;
+
+  /// Subtle leftward parallax fraction applied to the receding underlying page.
+  static const double kPadSecondaryParallaxDx = -0.024;
+
+  /// Optical micro-distance slide-in fraction for incoming pages on Pad.
+  static const double kPadIncomingSlideDx = 0.22;
+
+  /// Fast optical fade completion fraction eliminating muddy text ghosting mid-flight.
+  static const double kPadIncomingFadeCutoff = 0.28;
+
+  /// Weightless entrance starting scale for incoming pages on Pad.
+  static const double kPadIncomingStartScale = 0.988;
+
+  /// Starting scale for centered floating Liquid Glass form sheets on Pad.
+  static const double kPadSheetStartScale = 0.94;
+
+  /// Continuous superellipse corner radius for centered floating Pad sheets.
+  static const double kPadSheetCornerRadius = 28.0;
+
+  /// Returns whether [context] represents a Pad / Tablet / wide desktop viewport
+  /// that should use Apple iPadOS 27 spatial depth transitions.
+  static bool isPadViewport(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return isPadSize(size);
+  }
+
+  /// Pure geometry predicate matching iPads, Android tablets, and wide desktop windows.
+  static bool isPadSize(Size size) => size.shortestSide >= 600.0 || size.width >= 840.0;
+
+  /// Returns a [PageTransitionsTheme] wiring [GrassBagPageTransitionsBuilder] across
+  /// every platform so all `MaterialPageRoute`s automatically inherit Apple iPadOS 27 motion.
+  static PageTransitionsTheme theme() => const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: GrassBagPageTransitionsBuilder(),
+          TargetPlatform.iOS: GrassBagPageTransitionsBuilder(),
+          TargetPlatform.macOS: GrassBagPageTransitionsBuilder(),
+          TargetPlatform.linux: GrassBagPageTransitionsBuilder(),
+          TargetPlatform.windows: GrassBagPageTransitionsBuilder(),
+          TargetPlatform.fuchsia: GrassBagPageTransitionsBuilder(),
+        },
+      );
+
+  /// Evaluates the outgoing underlying page depth scale at raw secondary progress [t] (`0..1`).
+  static double evaluateSecondaryScale(double t, {bool reverse = false}) {
+    final clamped = t.clamp(0.0, 1.0);
+    final curved = (reverse ? kPadReverseCurve : kPadForwardCurve).transform(clamped);
+    return ui.lerpDouble(1.0, kPadSecondaryScale, curved) ?? 1.0;
+  }
+
+  /// Evaluates the incoming page optical opacity at raw primary progress [t] (`0..1`).
+  static double evaluateIncomingOpacity(double t, {bool reverse = false}) {
+    final clamped = t.clamp(0.0, 1.0);
+    final curved = (reverse ? kPadReverseCurve : kPadForwardCurve).transform(clamped);
+    return (curved / kPadIncomingFadeCutoff).clamp(0.0, 1.0);
+  }
+
+  /// Shared transition builder used by both [GrassBagPageTransitionsBuilder]
+  /// (for `MaterialPageRoute`) and [GrassBagAdaptivePageRoute].
+  static Widget buildAdaptiveTransition<T>({
+    required PageRoute<T> route,
+    required BuildContext context,
+    required Animation<double> animation,
+    required Animation<double> secondaryAnimation,
+    required Widget child,
+  }) {
+    final bounded = RepaintBoundary(child: child);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    final isPad = isPadViewport(context);
+
+    if (!isPad) {
+      if (reduceMotion) {
+        if (route.navigator?.userGestureInProgress == true) {
+          return const CupertinoPageTransitionsBuilder().buildTransitions(
+            route,
+            context,
+            animation,
+            secondaryAnimation,
+            bounded,
+          );
+        }
+        return FadeTransition(opacity: animation, child: bounded);
+      }
+      return const CupertinoPageTransitionsBuilder().buildTransitions(
+        route,
+        context,
+        animation,
+        secondaryAnimation,
+        bounded,
+      );
+    }
+
+    if (reduceMotion) {
+      if (route.navigator?.userGestureInProgress == true) {
+        return _PadInteractiveSwipeTransition(
+          animation: animation,
+          secondaryAnimation: secondaryAnimation,
+          child: bounded,
+        );
+      }
+      return FadeTransition(opacity: animation, child: bounded);
+    }
+
+    return _PadSpatialDepthTransition(
+      route: route,
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: bounded,
+    );
+  }
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    return buildAdaptiveTransition(
+      route: route,
+      context: context,
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: child,
+    );
+  }
+}
+
+/// Compositor-friendly Apple iPadOS 27 spatial depth page transition:
+/// - Outgoing page (`secondaryAnimation`): scales `1.0 → 0.965`, glides `-2.4%` left,
+///   and picks up a soft depth dim overlay (`DecorationPosition.foreground`, zero remount).
+/// - Incoming page (`animation`): glides in smoothly over a refined `8.5%` optical offset
+///   with crisp fade (`0→1` over first 62%), subtle `0.988→1.0` scale, and soft left elevation
+///   shadow — switching seamlessly to 1:1 finger tracking during interactive swipe-back!
+class _PadSpatialDepthTransition<T> extends StatelessWidget {
+  const _PadSpatialDepthTransition({
+    required this.route,
+    required this.animation,
+    required this.secondaryAnimation,
+    required this.child,
+  });
+
+  final PageRoute<T> route;
+  final Animation<double> animation;
+  final Animation<double> secondaryAnimation;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final textDirection = Directionality.of(context);
+    final rtlSign = textDirection == TextDirection.rtl ? -1.0 : 1.0;
+
+    return AnimatedBuilder(
+      animation: Listenable.merge([animation, secondaryAnimation]),
+      child: child,
+      builder: (context, cachedChild) {
+        final userGesture = route.navigator?.userGestureInProgress == true;
+        final rawPrimary = animation.value.clamp(0.0, 1.0);
+        final rawSecondary = secondaryAnimation.value.clamp(0.0, 1.0);
+
+        final primaryReversing = animation.status == AnimationStatus.reverse;
+        final secondaryReversing = secondaryAnimation.status == AnimationStatus.reverse;
+
+        final primaryCurve = primaryReversing
+            ? GrassBagPageTransitionsBuilder.kPadReverseCurve
+            : GrassBagPageTransitionsBuilder.kPadForwardCurve;
+        final secondaryCurve = secondaryReversing
+            ? GrassBagPageTransitionsBuilder.kPadReverseCurve
+            : GrassBagPageTransitionsBuilder.kPadForwardCurve;
+
+        final pIn = userGesture ? rawPrimary : primaryCurve.transform(rawPrimary);
+        final pOut = userGesture ? rawSecondary : secondaryCurve.transform(rawSecondary);
+
+        // Outgoing recession (this page is underneath a newly pushed route)
+        final outScale = ui.lerpDouble(
+          1.0,
+          GrassBagPageTransitionsBuilder.kPadSecondaryScale,
+          pOut,
+        )!;
+        final outDxFraction =
+            GrassBagPageTransitionsBuilder.kPadSecondaryParallaxDx * pOut * rtlSign;
+        final outScrimAlpha = (isDark ? 0.30 : 0.14) * pOut;
+
+        // Incoming entrance (this page is being pushed or interactively swiped back)
+        final inDxFraction = userGesture
+            ? (1.0 - pIn) * rtlSign
+            : GrassBagPageTransitionsBuilder.kPadIncomingSlideDx * (1.0 - pIn) * rtlSign;
+        final inScale = userGesture
+            ? 1.0
+            : ui.lerpDouble(
+                GrassBagPageTransitionsBuilder.kPadIncomingStartScale,
+                1.0,
+                pIn,
+              )!;
+        final inOpacity = userGesture
+            ? 1.0
+            : (pIn / GrassBagPageTransitionsBuilder.kPadIncomingFadeCutoff).clamp(0.0, 1.0);
+
+        // Soft left-edge elevation shadow & dynamic superellipse rounding visible only mid-flight.
+        final inFlight = !route.isFirst && pIn < 0.996 && pIn > 0.004;
+        final shadowStrength = (1.0 - pIn).clamp(0.0, 1.0) * (pIn > 0.01 ? 1.0 : 0.0);
+        final flightRadius = inFlight ? 22.0 * (1.0 - pIn) : 0.0;
+        final outRadius = pOut > 0.005 ? 18.0 * pOut : 0.0;
+
+        // Keep widget tree structure 100% stable across 0..1 so stateful pushed pages
+        // NEVER unmount/remount when crossing animation endpoints!
+        final effectiveRadius = flightRadius > 0.5
+            ? flightRadius
+            : (outRadius > 0.5 ? outRadius : 0.0);
+
+        final List<BoxShadow>? flightShadows = (shadowStrength > 0.004 && !route.isFirst)
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: (isDark ? 0.48 : 0.22) * shadowStrength,
+                  ),
+                  blurRadius: 42.0,
+                  spreadRadius: -4.0,
+                  offset: Offset(-14.0 * rtlSign, 0.0),
+                ),
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: (isDark ? 0.22 : 0.10) * shadowStrength,
+                  ),
+                  blurRadius: 14.0,
+                  offset: Offset(-4.0 * rtlSign, 0.0),
+                ),
+              ]
+            : null;
+
+        final BorderSide flightBorder = (shadowStrength > 0.004 && !route.isFirst)
+            ? BorderSide(
+                color: (isDark ? Colors.white : Colors.black)
+                    .withValues(alpha: (isDark ? 0.09 : 0.06) * shadowStrength),
+                width: 0.5,
+              )
+            : BorderSide.none;
+
+        final combinedScale = outScale * inScale;
+        final combinedDx = outDxFraction + inDxFraction;
+
+        return FractionalTranslation(
+          translation: Offset(combinedDx, 0.0),
+          transformHitTests: false,
+          child: Transform.scale(
+            scale: combinedScale,
+            alignment: Alignment.center,
+            child: Opacity(
+              opacity: inOpacity,
+              child: DecoratedBox(
+                decoration: ShapeDecoration(
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(effectiveRadius),
+                    side: flightBorder,
+                  ),
+                  shadows: flightShadows,
+                ),
+                child: ClipRSuperellipse(
+                  borderRadius: BorderRadius.circular(effectiveRadius),
+                  clipBehavior: effectiveRadius > 0.5 ? Clip.antiAlias : Clip.none,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      color: outScrimAlpha > 0.002
+                          ? Colors.black.withValues(alpha: outScrimAlpha)
+                          : Colors.transparent,
+                    ),
+                    child: cachedChild!,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Interactive finger-tracking swipe-back transition used under Reduce Motion when
+/// the user explicitly initiates an edge back gesture on Pad.
+class _PadInteractiveSwipeTransition extends StatelessWidget {
+  const _PadInteractiveSwipeTransition({
+    required this.animation,
+    required this.secondaryAnimation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Animation<double> secondaryAnimation;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final rtlSign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
+    return AnimatedBuilder(
+      animation: Listenable.merge([animation, secondaryAnimation]),
+      child: child,
+      builder: (context, cachedChild) {
+        final dx = (1.0 - animation.value.clamp(0.0, 1.0)) * rtlSign -
+            0.03 * secondaryAnimation.value.clamp(0.0, 1.0) * rtlSign;
+        return FractionalTranslation(
+          translation: Offset(dx, 0.0),
+          transformHitTests: false,
+          child: cachedChild,
+        );
+      },
+    );
+  }
+}
+
+/// Adaptive Apple iPadOS 27 / iOS 27 [PageRoute] with:
+/// - `360ms / 300ms` spatial depth transition on Pad / Tablet / Wide Screen
+/// - `260ms / 220ms` snappy Cupertino transition on Phone
+/// - Built-in interactive left-edge swipe-back gesture on both iPad & Phone!
+class GrassBagAdaptivePageRoute<T> extends PageRoute<T> {
+  GrassBagAdaptivePageRoute({
+    required this.builder,
+    super.settings,
+    this.maintainState = true,
+    super.fullscreenDialog = false,
+    this.allowInteractiveSwipeBack = true,
+  });
+
+  final WidgetBuilder builder;
+
+  @override
+  final bool maintainState;
+
+  final bool allowInteractiveSwipeBack;
+
+  bool get _isPadContext {
+    final ctx = navigator?.context;
+    if (ctx != null) {
+      return GrassBagPageTransitionsBuilder.isPadViewport(ctx);
+    }
+    final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+    if (view != null && view.devicePixelRatio > 0) {
+      final logicalSize = view.physicalSize / view.devicePixelRatio;
+      return GrassBagPageTransitionsBuilder.isPadSize(logicalSize);
+    }
+    return false;
+  }
+
+  @override
+  Duration get transitionDuration => _isPadContext
+      ? GrassBagPageTransitionsBuilder.kPadForwardDuration
+      : GrassBagPageTransitionsBuilder.kPhoneForwardDuration;
+
+  @override
+  Duration get reverseTransitionDuration => _isPadContext
+      ? GrassBagPageTransitionsBuilder.kPadReverseDuration
+      : GrassBagPageTransitionsBuilder.kPhoneReverseDuration;
+
+  @override
+  Color? get barrierColor => null;
+
+  @override
+  String? get barrierLabel => null;
+
+  bool get _canInteractivePop {
+    if (!allowInteractiveSwipeBack || fullscreenDialog) return false;
+    if (isFirst || willHandlePopInternally) return false;
+    if (popDisposition == RoutePopDisposition.doNotPop) return false;
+    if (animation?.status != AnimationStatus.completed) return false;
+    if (secondaryAnimation?.status != AnimationStatus.dismissed) return false;
+    if (navigator?.userGestureInProgress == true) return false;
+    return defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android;
+  }
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    final result = builder(context);
+    return Semantics(
+      scopesRoute: true,
+      explicitChildNodes: true,
+      child: result,
+    );
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final transitioned = GrassBagPageTransitionsBuilder.buildAdaptiveTransition(
+      route: this,
+      context: context,
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: child,
+    );
+    if (!allowInteractiveSwipeBack || fullscreenDialog) {
+      return transitioned;
+    }
+    return _AdaptiveEdgeBackGestureDetector<T>(
+      enabledCallback: () => _canInteractivePop,
+      onStartPopGesture: () => _AdaptiveBackGestureController<T>(
+        navigator: navigator!,
+        controller: controller!,
+      ),
+      child: transitioned,
+    );
+  }
+}
+
+class _AdaptiveBackGestureController<T> {
+  _AdaptiveBackGestureController({
+    required this.navigator,
+    required this.controller,
+  }) {
+    navigator.didStartUserGesture();
+  }
+
+  final NavigatorState navigator;
+  final AnimationController controller;
+
+  void dragUpdate(double delta) {
+    controller.value = (controller.value - delta).clamp(0.0, 1.0);
+  }
+
+  void dragEnd(double velocity) {
+    final bool shouldPop;
+    if (velocity.abs() >= 1.0) {
+      shouldPop = velocity > 0.0;
+    } else {
+      shouldPop = controller.value <= 0.5;
+    }
+
+    if (shouldPop) {
+      final remaining = controller.value.clamp(0.0, 1.0);
+      final durMs = (remaining * 260.0).clamp(90.0, 260.0).round();
+      // Release userGesture lock BEFORE pop() so TransitionRoute finalizes cleanly on dismiss!
+      navigator.didStopUserGesture();
+      navigator.pop();
+      if (controller.isAnimating) {
+        controller.animateBack(
+          0.0,
+          duration: Duration(milliseconds: durMs),
+          curve: GrassBagPageTransitionsBuilder.kPadReverseCurve,
+        );
+      }
+      return;
+    }
+
+    final remaining = (1.0 - controller.value).clamp(0.0, 1.0);
+    final durMs = (remaining * 240.0).clamp(90.0, 240.0).round();
+    controller
+        .animateTo(
+          1.0,
+          duration: Duration(milliseconds: durMs),
+          curve: GrassBagPageTransitionsBuilder.kPadForwardCurve,
+        )
+        .whenCompleteOrCancel(() {
+      if (navigator.userGestureInProgress) {
+        navigator.didStopUserGesture();
+      }
+    });
+  }
+}
+
+class _AdaptiveEdgeBackGestureDetector<T> extends StatefulWidget {
+  const _AdaptiveEdgeBackGestureDetector({
+    required this.enabledCallback,
+    required this.onStartPopGesture,
+    required this.child,
+  });
+
+  final ValueGetter<bool> enabledCallback;
+  final ValueGetter<_AdaptiveBackGestureController<T>> onStartPopGesture;
+  final Widget child;
+
+  @override
+  State<_AdaptiveEdgeBackGestureDetector<T>> createState() =>
+      _AdaptiveEdgeBackGestureDetectorState<T>();
+}
+
+class _AdaptiveEdgeBackGestureDetectorState<T>
+    extends State<_AdaptiveEdgeBackGestureDetector<T>> {
+  _AdaptiveBackGestureController<T>? _backGestureController;
+  late HorizontalDragGestureRecognizer _recognizer;
+
+  @override
+  void initState() {
+    super.initState();
+    _recognizer = HorizontalDragGestureRecognizer(debugOwner: this)
+      ..onStart = _handleDragStart
+      ..onUpdate = _handleDragUpdate
+      ..onEnd = _handleDragEnd
+      ..onCancel = _handleDragCancel;
+  }
+
+  @override
+  void dispose() {
+    _recognizer.dispose();
+    super.dispose();
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    if (!widget.enabledCallback()) return;
+    _recognizer.addPointer(event);
+  }
+
+  void _handleDragStart(DragStartDetails details) {
+    _backGestureController = widget.onStartPopGesture();
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details) {
+    final width = context.size?.width ?? 1.0;
+    if (width <= 0) return;
+    final dirSign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
+    _backGestureController?.dragUpdate((details.primaryDelta ?? 0.0) * dirSign / width);
+  }
+
+  void _handleDragEnd(DragEndDetails details) {
+    final width = context.size?.width ?? 1.0;
+    final dirSign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
+    final vx = (details.velocity.pixelsPerSecond.dx * dirSign) / math.max(width, 1.0);
+    _backGestureController?.dragEnd(vx);
+    _backGestureController = null;
+  }
+
+  void _handleDragCancel() {
+    _backGestureController?.dragEnd(0.0);
+    _backGestureController = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final dragEdgeWidth = math.max(
+      24.0,
+      isRtl
+          ? MediaQuery.paddingOf(context).right
+          : MediaQuery.paddingOf(context).left,
+    );
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        widget.child,
+        PositionedDirectional(
+          start: 0,
+          width: dragEdgeWidth,
+          top: 0,
+          bottom: 0,
+          child: Listener(
+            onPointerDown: _handlePointerDown,
+            behavior: HitTestBehavior.translucent,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Golden-ratio centered floating Apple iPadOS 27 Liquid Glass form sheet route for Pad,
+/// degrading gracefully to a rounded bottom-anchored sheet on Phone viewports.
+///
+/// Never stretches a modal form clumsily across an entire 11"/13" tablet display!
+class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
+  GrassBagPadSheetRoute({
+    required this.builder,
+    this.title,
+    this.leading,
+    this.trailing,
+    this.maxWidth = 600.0,
+    this.maxHeight = 760.0,
+    this.borderRadius = GrassBagPageTransitionsBuilder.kPadSheetCornerRadius,
+    this.dismissible = true,
+    this.barrierSemanticsLabel = '关闭浮层',
+    this.glassTier,
+    super.settings,
+  });
+
+  final WidgetBuilder builder;
+  final String? title;
+  final Widget? leading;
+  final Widget? trailing;
+  final double maxWidth;
+  final double maxHeight;
+  final double borderRadius;
+  final bool dismissible;
+  final String barrierSemanticsLabel;
+  final GrassBagGlassTier? glassTier;
+
+  @override
+  bool get barrierDismissible => dismissible;
+
+  @override
+  String? get barrierLabel => barrierSemanticsLabel;
+
+  @override
+  Color? get barrierColor => Colors.transparent;
+
+  @override
+  Duration get transitionDuration => GrassBagPageTransitionsBuilder.kPadForwardDuration;
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    return builder(context);
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final t = GrassBagTokens.of(context);
+    final size = MediaQuery.sizeOf(context);
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final isPad = GrassBagPageTransitionsBuilder.isPadSize(size);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final tier = glassTier ?? resolveAmbientGlassTier(context);
+    final reduceTransparency = GlassAccessibilityData.of(context).reduceTransparency ||
+        tier == GrassBagGlassTier.solid ||
+        highContrast;
+
+    final resolvedMaxW = math.min(maxWidth, math.max(320.0, size.width - 48.0));
+    final resolvedMaxH = math.min(
+      maxHeight,
+      math.max(320.0, size.height - viewPad.top - viewPad.bottom - 56.0),
+    );
+
+    final Widget sheetBody = title != null
+        ? _PadSheetChromeWrapper(
+            title: title!,
+            leading: leading,
+            trailing: trailing,
+            tier: tier,
+            child: child,
+          )
+        : child;
+
+    return AnimatedBuilder(
+      animation: animation,
+      child: RepaintBoundary(child: sheetBody),
+      builder: (context, cachedBody) {
+        final raw = animation.value.clamp(0.0, 1.0);
+        final isReversing = animation.status == AnimationStatus.reverse;
+        final curved = reduceMotion
+            ? raw
+            : (isReversing
+                    ? GrassBagPageTransitionsBuilder.kPadReverseCurve
+                    : GrassBagPageTransitionsBuilder.kPadForwardCurve)
+                .transform(raw);
+
+        final scrimAlpha = (t.isDark ? 0.44 : 0.24) * curved;
+        final blurSigma = (!reduceTransparency && curved > 0.02) ? 12.0 * curved : 0.0;
+
+        Widget backdrop = GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: dismissible ? () => Navigator.of(context).maybePop() : null,
+          child: ColoredBox(
+            color: (t.isDark ? const Color(0xFF050810) : const Color(0xFF0A1624))
+                .withValues(alpha: scrimAlpha),
+          ),
+        );
+        if (blurSigma > 0.2) {
+          backdrop = BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+            child: backdrop,
+          );
+        }
+
+        final surfaceFill = reduceTransparency
+            ? t.cardSolid
+            : (t.isDark
+                ? Color.lerp(const Color(0xFF10151F), t.cardSolid, 0.32)!
+                    .withValues(alpha: 0.84)
+                : Colors.white.withValues(alpha: 0.86));
+        final surfaceRim = highContrast
+            ? t.sepStrong
+            : (t.isDark
+                ? Colors.white.withValues(alpha: 0.095)
+                : const Color(0x180E1E32));
+
+        if (isPad) {
+          final sheetScale = reduceMotion
+              ? 1.0
+              : ui.lerpDouble(
+                  GrassBagPageTransitionsBuilder.kPadSheetStartScale,
+                  1.0,
+                  curved,
+                )!;
+          final liftY = reduceMotion ? 0.0 : 18.0 * (1.0 - curved);
+          final sheetOpacity = (curved / 0.58).clamp(0.0, 1.0);
+
+          Widget card = Container(
+            key: const ValueKey('grassbag-pad-sheet-surface'),
+            constraints: BoxConstraints(
+              maxWidth: resolvedMaxW,
+              maxHeight: resolvedMaxH,
+            ),
+            decoration: ShapeDecoration(
+              color: surfaceFill,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(borderRadius),
+                side: BorderSide(color: surfaceRim, width: highContrast ? 1.0 : 0.5),
+              ),
+              shadows: [
+                BoxShadow(
+                  color: t.isDark
+                      ? const Color(0x52040812)
+                      : const Color(0x220E2238),
+                  blurRadius: 40,
+                  spreadRadius: -6,
+                  offset: const Offset(0, 18),
+                ),
+              ],
+            ),
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(borderRadius),
+              child: Material(
+                type: MaterialType.transparency,
+                child: cachedBody!,
+              ),
+            ),
+          );
+
+          card = Opacity(
+            opacity: sheetOpacity,
+            child: Transform.translate(
+              offset: Offset(0, liftY),
+              child: Transform.scale(
+                scale: sheetScale,
+                alignment: Alignment.center,
+                child: card,
+              ),
+            ),
+          );
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fill(child: backdrop),
+              SafeArea(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                    child: card,
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+
+        // Phone fallback: smooth bottom-anchored rounded sheet
+        final slideY = reduceMotion ? 0.0 : (1.0 - curved);
+        Widget phoneSheet = Align(
+          alignment: Alignment.bottomCenter,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: size.width,
+              maxHeight: size.height * 0.92,
+            ),
+            child: DecoratedBox(
+              key: const ValueKey('grassbag-pad-sheet-surface'),
+              decoration: ShapeDecoration(
+                color: surfaceFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.vertical(
+                    top: Radius.circular(math.min(borderRadius, 26.0)),
+                  ),
+                  side: BorderSide(color: surfaceRim, width: 0.5),
+                ),
+              ),
+              child: ClipRSuperellipse(
+                borderRadius: BorderRadius.vertical(
+                  top: Radius.circular(math.min(borderRadius, 26.0)),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: cachedBody!,
+                ),
+              ),
+            ),
+          ),
+        );
+        if (!reduceMotion && slideY > 0.0005) {
+          phoneSheet = FractionalTranslation(
+            translation: Offset(0.0, slideY),
+            child: phoneSheet,
+          );
+        } else if (reduceMotion && curved < 0.999) {
+          phoneSheet = Opacity(opacity: curved, child: phoneSheet);
+        }
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(child: backdrop),
+            phoneSheet,
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _PadSheetChromeWrapper extends StatelessWidget {
+  const _PadSheetChromeWrapper({
+    required this.title,
+    this.leading,
+    this.trailing,
+    required this.tier,
+    required this.child,
+  });
+
+  final String title;
+  final Widget? leading;
+  final Widget? trailing;
+  final GrassBagGlassTier tier;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          child: SizedBox(
+            height: 42,
+            child: GrassBagGlassBarLayer(
+              tier: tier,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  if (leading != null)
+                    Align(alignment: Alignment.centerLeft, child: leading!),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 52),
+                    child: GrassBagGlass(
+                      tier: tier,
+                      useOwnLayer: false,
+                      borderRadius: 999,
+                      height: 38,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Center(
+                        widthFactor: 1.0,
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.25,
+                            color: t.text,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: trailing ??
+                        GrassBagGlassCircleButton(
+                          icon: CupertinoIcons.xmark,
+                          size: 38,
+                          iconSize: 16,
+                          tooltip: '关闭',
+                          tier: tier,
+                          useOwnLayer: false,
+                          onTap: () => Navigator.of(context).maybePop(),
+                        ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Flexible(child: child),
+      ],
+    );
+  }
+}
+
+/// Convenience helper presenting a golden-ratio floating Liquid Glass sheet on Pad
+/// (and a clean rounded bottom sheet on Phone).
+Future<T?> showGrassBagPadSheet<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+  String? title,
+  Widget? leading,
+  Widget? trailing,
+  double maxWidth = 600.0,
+  double maxHeight = 760.0,
+  double borderRadius = GrassBagPageTransitionsBuilder.kPadSheetCornerRadius,
+  bool dismissible = true,
+  GrassBagGlassTier? glassTier,
+}) {
+  return Navigator.of(context).push<T>(
+    GrassBagPadSheetRoute<T>(
+      builder: builder,
+      title: title,
+      leading: leading,
+      trailing: trailing,
+      maxWidth: maxWidth,
+      maxHeight: maxHeight,
+      borderRadius: borderRadius,
+      dismissible: dismissible,
+      glassTier: glassTier,
+    ),
+  );
+}
+
+/// Silky zero-flicker Pad Split-View detail content switcher (`240ms`, `Curves.easeOutCubic`,
+/// `12px` gentle optical glide + crisp fade).
+///
+/// - When `direction == 0` (switching sidebar categories): subtle vertical `12px` float-in.
+/// - When `direction != 0` (drilling into / out of nested detail): directional `±14px` glide.
+/// - Outgoing views are wrapped in [IgnorePointer] so rapid clicks never swallow input or flash.
+class GrassBagSplitDetailSwitcher extends StatefulWidget {
+  const GrassBagSplitDetailSwitcher({
+    super.key,
+    required this.child,
+    this.direction = 0,
+    this.duration = const Duration(milliseconds: 240),
+    this.reverseDuration = const Duration(milliseconds: 160),
+    this.alignment = Alignment.topCenter,
+    this.microGlidePx = 12.0,
+  });
+
+  final Widget child;
+  final int direction;
+  final Duration duration;
+  final Duration reverseDuration;
+  final AlignmentGeometry alignment;
+  final double microGlidePx;
+
+  @override
+  State<GrassBagSplitDetailSwitcher> createState() =>
+      _GrassBagSplitDetailSwitcherState();
+}
+
+class _GrassBagSplitDetailSwitcherState extends State<GrassBagSplitDetailSwitcher> {
+  late final ValueNotifier<int> _directionNotifier = ValueNotifier<int>(widget.direction);
+
+  @override
+  void didUpdateWidget(covariant GrassBagSplitDetailSwitcher oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.direction != widget.direction) {
+      _directionNotifier.value = widget.direction;
+    }
+  }
+
+  @override
+  void dispose() {
+    _directionNotifier.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    return AnimatedSwitcher(
+      duration: reduceMotion ? const Duration(milliseconds: 60) : widget.duration,
+      reverseDuration:
+          reduceMotion ? const Duration(milliseconds: 50) : widget.reverseDuration,
+      switchInCurve: Curves.linear,
+      switchOutCurve: Curves.linear,
+      layoutBuilder: (currentChild, previousChildren) => Stack(
+        alignment: widget.alignment,
+        fit: StackFit.passthrough,
+        clipBehavior: Clip.none,
+        children: [
+          for (final prev in previousChildren)
+            Positioned.fill(
+              child: IgnorePointer(child: prev),
+            ),
+          if (currentChild != null) currentChild,
+        ],
+      ),
+      transitionBuilder: (w, anim) => _SplitDetailGlideTransition(
+        animation: anim,
+        directionNotifier: _directionNotifier,
+        microGlidePx: widget.microGlidePx,
+        reduceMotion: reduceMotion,
+        child: w,
+      ),
+      child: widget.child,
+    );
+  }
+}
+
+class _SplitDetailGlideTransition extends StatefulWidget {
+  const _SplitDetailGlideTransition({
+    required this.animation,
+    required this.directionNotifier,
+    required this.microGlidePx,
+    required this.reduceMotion,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final ValueNotifier<int> directionNotifier;
+  final double microGlidePx;
+  final bool reduceMotion;
+  final Widget child;
+
+  @override
+  State<_SplitDetailGlideTransition> createState() =>
+      _SplitDetailGlideTransitionState();
+}
+
+class _SplitDetailGlideTransitionState extends State<_SplitDetailGlideTransition> {
+  late CurvedAnimation _glideCurve;
+  late CurvedAnimation _fadeCurve;
+
+  @override
+  void initState() {
+    super.initState();
+    _initCurves();
+  }
+
+  void _initCurves() {
+    _glideCurve = CurvedAnimation(
+      parent: widget.animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _fadeCurve = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.0, 0.85, curve: Curves.easeOutCubic),
+      reverseCurve: const Interval(0.15, 1.0, curve: Curves.easeInCubic),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _SplitDetailGlideTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _glideCurve.dispose();
+      _fadeCurve.dispose();
+      _initCurves();
+    }
+  }
+
+  @override
+  void dispose() {
+    _glideCurve.dispose();
+    _fadeCurve.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.reduceMotion) {
+      return FadeTransition(opacity: _fadeCurve, child: widget.child);
+    }
+    return AnimatedBuilder(
+      animation: Listenable.merge([_glideCurve, _fadeCurve]),
+      child: widget.child,
+      builder: (context, cachedChild) {
+        final v = _glideCurve.value.clamp(0.0, 1.0);
+        final op = _fadeCurve.value.clamp(0.0, 1.0);
+        final isExiting = widget.animation.status == AnimationStatus.reverse;
+        final dir = widget.directionNotifier.value;
+
+        final Offset delta;
+        if (dir == 0) {
+          final y = isExiting
+              ? -widget.microGlidePx * 0.45 * (1.0 - v)
+              : widget.microGlidePx * (1.0 - v);
+          delta = Offset(0.0, y);
+        } else {
+          final sign = dir >= 0 ? 1.0 : -1.0;
+          final x = isExiting
+              ? -sign * widget.microGlidePx * 0.65 * (1.0 - v)
+              : sign * (widget.microGlidePx + 2.0) * (1.0 - v);
+          delta = Offset(x, 0.0);
+        }
+
+        return Opacity(
+          opacity: op,
+          child: Transform.translate(
+            offset: delta,
+            child: cachedChild!,
+          ),
+        );
+      },
+    );
+  }
+}

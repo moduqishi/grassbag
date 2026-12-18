@@ -33,6 +33,7 @@ import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
 import '../common/android_runtime_action.dart';
+import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import '../detail/session_detail_page.dart';
@@ -384,7 +385,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _dismissKeyboardAndPopovers();
     if (openInStudioIde) {
       Navigator.of(context).push(
-        GrassBagPageRoute<void>(
+        GrassBagAdaptivePageRoute<void>(
           builder: (_) => MiniAppStudioIdePage(
             initialPackage: pkg,
             onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
@@ -394,7 +395,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => GbMiniAppHostRunner(
           package: pkg,
           fromChat: fromChat,
@@ -1161,7 +1162,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       unawaited(
         Navigator.of(context)
             .push(
-              GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+              GrassBagAdaptivePageRoute<void>(builder: (_) => const JobsPage()),
             )
             .whenComplete(() {
               _jobsRouteOpen = false;
@@ -2362,12 +2363,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   void _openTerminal() {
     _composerFocus.unfocus();
-    Navigator.of(context).push(GrassBagPageRoute<void>(builder: (_) => const TerminalPage()));
+    Navigator.of(context).push(GrassBagAdaptivePageRoute<void>(builder: (_) => const TerminalPage()));
   }
 
   void _openWebUi() {
     _composerFocus.unfocus();
-    Navigator.of(context).push(GrassBagPageRoute<void>(builder: (_) => const OfficialWebPage()));
+    Navigator.of(context).push(GrassBagAdaptivePageRoute<void>(builder: (_) => const OfficialWebPage()));
   }
 
   void _openSettings({
@@ -2376,7 +2377,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }) {
     _composerFocus.unfocus();
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => SettingsPage(
           initialSection: initialSection,
           initialHostDetailId: hostDetailId,
@@ -2405,7 +2406,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => SessionDetailContent(
           isTabletPane: false,
           initialTab: effectiveTab,
@@ -2414,7 +2415,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           onJumpToTurn: _jumpToTurnById,
           onOpenHostDetail: (id) {
             Navigator.of(context).pushReplacement(
-              GrassBagPageRoute<void>(
+              GrassBagAdaptivePageRoute<void>(
                 builder: (_) => SettingsPage(
                   initialSection: SettingsSection.hosts,
                   initialHostDetailId: id,
@@ -2431,7 +2432,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void _openAllFeatures() {
     _dismissKeyboardAndPopovers();
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (featCtx) => AllFeaturesPage(
           onOpenTerminal: () {
             Navigator.of(featCtx).pop();
@@ -2446,7 +2447,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openSettings(initialSection: SettingsSection.hosts);
           },
           onOpenPlugins: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const PluginsCenterPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const PluginsCenterPage()),
           ),
           onOpenPhoneControl: () {
             Navigator.of(featCtx).pop();
@@ -2457,10 +2458,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openWebUi();
           },
           onOpenSubagents: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SubagentsPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SubagentsPage()),
           ),
           onOpenSchedules: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SchedulesPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SchedulesPage()),
           ),
           onOpenJobs: () {
             if (_jobsRouteOpen) {
@@ -2472,7 +2473,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               unawaited(
                 Navigator.of(featCtx)
                     .pushReplacement(
-                      GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+                      GrassBagAdaptivePageRoute<void>(builder: (_) => const JobsPage()),
                     )
                     .whenComplete(() {
                       _jobsRouteOpen = false;
@@ -2484,7 +2485,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             }
           },
           onOpenSdui: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SduiExtensionsPage()),
           ),
         ),
       ),
@@ -4763,7 +4764,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   onTap: () async {
                                     if (isHtmlProxy && canWebLogin) {
                                       final cookie = await Navigator.of(context).push<String>(
-                                        GrassBagPageRoute<String>(
+                                        GrassBagAdaptivePageRoute<String>(
                                           builder: (_) => RemoteWebLoginPage(
                                             hostName: shellSlice.hostName,
                                             baseAddress: shellSlice.hostAddress,
@@ -5009,12 +5010,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       final curW = ref.read(appProvider).tabletSidebarWidth;
                       ctrl.setTabletSidebarWidth(curW + d.delta.dx);
                     },
-                    child: SizedBox(
-                      width: 5,
-                      child: Center(
-                        child: Container(width: 0.5, color: t.sep),
-                      ),
-                    ),
+                    child: const SizedBox(width: 6),
                   ),
                 ),
               Expanded(child: chatStage),
@@ -7947,7 +7943,7 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
       if (reduceMotion || (widget.snapClose && !widget.open)) {
         _ctrl.value = target;
       } else {
-        final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 280));
+        final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 320));
         _ctrl.animateWith(
           SpringSimulation(
             spring,
@@ -7991,7 +7987,11 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
                   maxWidth: widget.width,
                   child: IgnorePointer(
                     ignoring: !widget.open,
-                    child: content,
+                    child: Transform.scale(
+                      scale: 0.975 + 0.025 * v,
+                      alignment: widget.alignment,
+                      child: content,
+                    ),
                   ),
                 ),
               ),

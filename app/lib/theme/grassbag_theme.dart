@@ -2,6 +2,8 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
+import '../ui/common/grassbag_page_transitions.dart';
+
 /// 6 OKLCH-calibrated accent presets (Default = Ocean-Slate Blue `teal`).
 enum GrassBagAccent {
   teal('海湾蓝', Color(0xFF1F5F87), Color(0xFF56B0EE)),
@@ -902,13 +904,7 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
           ],
         ),
       ),
-      pageTransitionsTheme: const PageTransitionsTheme(
-        builders: {
-          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
-          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-          TargetPlatform.macOS: _MacDesktopPageTransitionsBuilder(),
-        },
-      ),
+      pageTransitionsTheme: GrassBagPageTransitionsBuilder.theme(),
       textTheme: baseTextTheme,
       extensions: [this],
     );
@@ -1221,30 +1217,4 @@ class _AtmosphericSilkPainter extends CustomPainter {
       old.bgBottom != bgBottom ||
       old.glowTopRight != glowTopRight ||
       old.glowBottomLeft != glowBottomLeft;
-}
-
-class _MacDesktopPageTransitionsBuilder extends PageTransitionsBuilder {
-  const _MacDesktopPageTransitionsBuilder();
-
-  @override
-  Widget buildTransitions<T>(
-    PageRoute<T> route,
-    BuildContext context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    return FadeTransition(
-      opacity: curved,
-      child: ScaleTransition(
-        scale: Tween<double>(begin: 0.988, end: 1.0).animate(curved),
-        child: child,
-      ),
-    );
-  }
 }

@@ -7279,7 +7279,7 @@ class _ChatCanvasArea extends ConsumerWidget {
             ),
           ),
           child: showLoading
-              ? _ChatLoadingSkeleton(
+              ? _ChatLoadingState(
                   key: const ValueKey('loading-chat-stage'),
                   topPad: listTopPad,
                   bottomPad: baseComposerBottom + composerHeightNotifier.value,
@@ -9806,9 +9806,15 @@ class _PendingInboxBannerPill extends ConsumerWidget {
   }
 }
 
-/// Calm 3-bubble pulsing glass skeleton while cold-loading a conversation's turn history.
-class _ChatLoadingSkeleton extends StatefulWidget {
-  const _ChatLoadingSkeleton({
+/// Frameless Apple-native open-canvas loading state while cold-loading a
+/// conversation's turn history (aligned with [GrassBagFeatureSkeletonList]).
+///
+/// Renders a centered [GrassBagActivityIndicator] (`radius: 13`) directly over
+/// the open atmospheric canvas with zero gray-bar skeleton chrome, zero card
+/// frame, zero independent [AnimationController], an accessible [Semantics]
+/// live region, and automatic `reduceMotion` pause.
+class _ChatLoadingState extends StatelessWidget {
+  const _ChatLoadingState({
     super.key,
     required this.topPad,
     required this.bottomPad,
@@ -9818,129 +9824,34 @@ class _ChatLoadingSkeleton extends StatefulWidget {
   final double bottomPad;
 
   @override
-  State<_ChatLoadingSkeleton> createState() => _ChatLoadingSkeletonState();
-}
-
-class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1250),
-  );
-  bool _running = false;
-
-  void _syncAnim() {
-    final shouldRun = WidgetsBinding.instance is WidgetsFlutterBinding &&
-        TickerMode.valuesOf(context).enabled &&
-        (ModalRoute.of(context)?.isCurrent ?? true) &&
-        !GrassBagMotion.reduceMotion(context);
-    if (shouldRun && !_running) {
-      _running = true;
-      _ctrl.repeat(reverse: true);
-    } else if (!shouldRun && _running) {
-      _running = false;
-      _ctrl.stop();
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncAnim();
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final staticFooter = Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        GrassBagActivityIndicator(radius: 7.5, color: t.primary),
-        const SizedBox(width: 8),
-        Text(
-          '正在加载对话历史…',
-          style: TextStyle(fontSize: 12.5, color: t.text3),
-        ),
-      ],
-    );
-    return Padding(
-      padding: EdgeInsets.fromLTRB(20, widget.topPad + 16, 20, widget.bottomPad + 16),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: _ctrl,
-              child: staticFooter,
-              builder: (_, footer) {
-                final v = _running ? Curves.easeInOutSine.transform(_ctrl.value) : 0.45;
-                final alpha = (t.isDark ? 0.06 : 0.05) + v * (t.isDark ? 0.07 : 0.06);
-                final fill = (t.isDark ? Colors.white : Colors.black).withValues(alpha: alpha);
-                Widget bar(double widthFactor, double height) => FractionallySizedBox(
-                      widthFactor: widthFactor,
-                      child: Container(
-                        height: height,
-                        decoration: ShapeDecoration(
-                          color: fill,
-                          shape: const StadiumBorder(),
-                        ),
-                      ),
-                    );
-                const bubbleTailRadius = BorderRadius.only(
-                  topLeft: Radius.circular(21),
-                  topRight: Radius.circular(21),
-                  bottomLeft: Radius.circular(21),
-                  bottomRight: Radius.circular(6),
-                );
-                return Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Container(
-                        width: 210,
-                        height: 40,
-                        decoration: ShapeDecoration(
-                          color: t.primary.withValues(alpha: (t.isDark ? 0.14 : 0.09) + v * 0.06),
-                          shape: const RoundedSuperellipseBorder(borderRadius: bubbleTailRadius),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    Align(alignment: Alignment.centerLeft, child: bar(0.78, 13)),
-                    const SizedBox(height: 9),
-                    Align(alignment: Alignment.centerLeft, child: bar(0.92, 13)),
-                    const SizedBox(height: 9),
-                    Align(alignment: Alignment.centerLeft, child: bar(0.56, 13)),
-                    const SizedBox(height: 22),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Container(
-                        width: 156,
-                        height: 36,
-                        decoration: ShapeDecoration(
-                          color: t.primary.withValues(alpha: (t.isDark ? 0.12 : 0.08) + v * 0.05),
-                          shape: const RoundedSuperellipseBorder(borderRadius: bubbleTailRadius),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    Align(alignment: Alignment.centerLeft, child: bar(0.84, 13)),
-                    const SizedBox(height: 9),
-                    Align(alignment: Alignment.centerLeft, child: bar(0.66, 13)),
-                    const SizedBox(height: 24),
-                    footer!,
-                  ],
-                );
-              },
-            ),
+    final spinnerColor = t.text2.withValues(alpha: t.isDark ? 0.86 : 0.72);
+    return Semantics(
+      label: '正在加载对话历史',
+      liveRegion: true,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(20, topPad + 16, 20, bottomPad + 16),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagActivityIndicator(
+                radius: 13.0,
+                color: spinnerColor,
+              ),
+              const SizedBox(height: 12),
+              ExcludeSemantics(
+                child: Text(
+                  '正在加载对话历史…',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: t.text3.withValues(alpha: t.isDark ? 0.82 : 0.88),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

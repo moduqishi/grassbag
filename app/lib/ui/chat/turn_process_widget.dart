@@ -16699,7 +16699,7 @@ class _StreamingBlockInkRevealState extends State<_StreamingBlockInkReveal>
   }
 }
 
-/// Stateful inline Markdown image card with smooth shimmer placeholder, 180ms fade-in,
+/// Stateful inline Markdown image card with calm frosted placeholder, 180ms fade-in,
 /// zero duplicate alt-text on error, one-tap retry with imageCache eviction, external open,
 /// and swipeable gallery lightbox launch.
 class _MarkdownImageCard extends ConsumerStatefulWidget {
@@ -16977,15 +16977,10 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                     width: 248,
                     height: 144,
                     alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          t.fill1,
-                          t.fill2,
-                          t.fill1,
-                        ],
+                    decoration: ShapeDecoration(
+                      color: t.fill1,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(14),
                       ),
                     ),
                     child: Column(

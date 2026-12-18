@@ -23,6 +23,7 @@
 #   --github-repo <o/r>      Override GitHub repository slug (default from ios-runtime-lock.json)
 #   --out <dir> | <dir>      Output directory (default: app/ios/LocalPackages/GrassBagIosContainer/Resources/runtime)
 set -euo pipefail
+umask 022
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export COPYFILE_DISABLE=1
 
@@ -434,6 +435,13 @@ EOF
       chmod 0755 "$OVERLAY_DIR/usr/local/bin/$base"
     fi
   done
+
+  # Normalize all overlay directory and file modes regardless of host/git checkout umask
+  # (e.g. GitHub Hosted ubuntu-24.04 non-root runner umask 0002 vs root umask 0022) so
+  # fakefsify.py records identical POSIX modes into meta.db across every build environment.
+  find "$OVERLAY_DIR" -type d -exec chmod 0755 {} +
+  find "$OVERLAY_DIR" -type f ! -perm -0100 -exec chmod 0644 {} +
+  find "$OVERLAY_DIR" -type f -perm -0100 -exec chmod 0755 {} +
 
   FAKEFS_STAGE="$WORK_DIR/alpine-fakefs"
   echo "[GrassBag iOS Runtime] Building iSH-ARM64 fakefs from Alpine ${ALPINE_VERSION} aarch64..."

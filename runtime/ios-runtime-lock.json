@@ -22,8 +22,8 @@
     },
     "engineInit": {
       "filename": "ios-engine-init.gbag",
-      "sha256": "fd8a885b4aae49c92d10705cb1b07fb9a1874335c169375ce18f61c1e1715f6a",
-      "bytes": 140191637
+      "sha256": "f02daa6e59a09bdd55650762f30dcb8c277f803a619592b191d8c4e57401e7a4",
+      "bytes": 140194336
     }
   }
 }

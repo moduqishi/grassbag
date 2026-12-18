@@ -138,6 +138,61 @@ print(json.dumps(items, ensure_ascii=False))`,
   }
 });
 
+test('build-ios-runtime-bundle.sh enforces umask 022 and normalizes overlay permissions before fakefsify', () => {
+  const script = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  assert.match(script, /^umask 022$/m, 'script must enforce umask 022 at startup');
+  assert.match(
+    script,
+    /find "\$OVERLAY_DIR" -type d -exec chmod 0755 \{\} \+/,
+    'overlay directories must be normalized to 0755 before fakefsify.py',
+  );
+  assert.match(
+    script,
+    /find "\$OVERLAY_DIR" -type f ! -perm -0100 -exec chmod 0644 \{\} \+/,
+    'non-executable overlay files must be normalized to 0644 before fakefsify.py',
+  );
+});
+
+test('create_reproducible_tar_gz is bit-for-bit identical under umask 0022 vs umask 0002 (group-writable non-root files)', () => {
+  const script = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  const fnSource = extractReproducibleTarGzFunction(script);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-ios-umask-repro-'));
+  try {
+    const out022 = path.join(root, 'u022.gbag');
+    const out002 = path.join(root, 'u002.gbag');
+
+    for (const [mask, out, sub] of [
+      ['0022', out022, 'stage-022'],
+      ['0002', out002, 'stage-002'],
+    ]) {
+      const stageDir = path.join(root, sub);
+      const cmd = `
+        umask ${mask}
+        mkdir -p "$1/etc/profile.d" "$1/usr/local/bin"
+        printf 'nameserver 8.8.8.8\\n' > "$1/etc/resolv.conf"
+        printf '#!/bin/sh\\necho ok\\n' > "$1/usr/local/bin/node"
+        chmod +x "$1/usr/local/bin/node"
+        ${fnSource}
+        create_reproducible_tar_gz "$1" "$2"
+      `;
+      const res = spawnSync('bash', ['-euo', 'pipefail', '-c', cmd, '_', stageDir, out], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+    }
+
+    const bytes022 = fs.readFileSync(out022);
+    const bytes002 = fs.readFileSync(out002);
+    assert.equal(bytes022.length, bytes002.length, 'umask 0022 vs 0002 byte sizes must match');
+    assert.equal(sha256Bytes(bytes022), sha256Bytes(bytes002), 'umask 0022 vs 0002 SHA-256 must match');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('build-ios-runtime-bundle.sh --thin filters retired ghfast.top and includes gh-proxy.org + direct GitHub fallback', () => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-ios-thin-'));
   try {

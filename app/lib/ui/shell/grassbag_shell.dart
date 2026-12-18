@@ -44,7 +44,6 @@ import '../features/jobs_page.dart';
 import '../features/mini_app_home_entry.dart';
 import '../features/mini_app_review.dart';
 import '../features/mini_app_studio_ide.dart';
-import '../features/mini_apps_page.dart';
 import '../features/plugins_center_page.dart';
 import '../features/schedules_page.dart';
 import '../features/sdui_extensions_page.dart';
@@ -2431,22 +2430,37 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
   }
 
-  void _openMiniApps() {
-    _dismissKeyboardAndPopovers();
-    Navigator.of(context).push(
-      GrassBagAdaptivePageRoute<void>(
-        builder: (_) => MiniAppsCenterPage(
-          onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
-        ),
-      ),
-    );
-  }
-
   void _openCommandPalette() {
     _dismissKeyboardAndPopovers();
     final ctrl = CommandPaletteControllerScope.maybeOf(context) ??
         CommandPaletteController.instance;
     ctrl.open();
+  }
+
+  LiquidGlassSettings? _topChromeGlassOverride(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+  ) {
+    final eff = resolveEffectiveGlassTier(context, tier);
+    if (eff == GrassBagGlassTier.solid ||
+        GrassBagGlassConfig.useKyantLiquidEngine) {
+      return null;
+    }
+    final base = GrassBagGlassConfig.navBarSettings(
+      t,
+      eff,
+      opticalStrength: resolveAmbientGlassOpticalStrength(context),
+    );
+    return base.copyWith(
+      bodyMode: GlassBodyMode.clear,
+      glassColor: t.isDark
+          ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!
+              .withValues(alpha: 0.36)
+          : Colors.white.withValues(alpha: 0.50),
+      blur: 0.0,
+      shadow: const [],
+    );
   }
 
   void _openAllFeatures() {
@@ -3294,7 +3308,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final canDualPane = metrics.canShowDualPanes;
     final preferredSidebarWidth = (canDualPane &&
             (shellSlice.tabletSidebarWidth - 280.0).abs() < 0.5)
-        ? 304.0
+        ? 292.0
         : shellSlice.tabletSidebarWidth;
     final effectiveSidebarWidth = metrics.resolveSidebarWidth(preferredSidebarWidth);
     final effectiveWorkbenchWidth = metrics.resolveWorkbenchWidth(
@@ -3311,8 +3325,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       });
     }
     final hideCenterTitle = isTab && shellSlice.tabletSidebarOpen && shellSlice.isEmptyChat;
-    final showTopLeftBtn = !isTab || !shellSlice.tabletSidebarOpen;
+    // On Tablet/Pad, the top-left `sidebar.left` button (+ New Chat when collapsed) is
+    // permanently anchored at screen top-left above the split Row so it NEVER jumps when
+    // toggling the sidebar; on Phone, `showTopLeftBtn` remains inside `chatStage`.
+    final showTopLeftBtn = !isTab;
     final showTopRightBtn = !isTab || !effectiveTabWorkbenchOpen;
+    final chatLeftSafePad = (isTab && shellSlice.tabletSidebarOpen) ? 0.0 : leftSafePad;
 
     final remoteUsable = shellSlice.hostOnline && (shellSlice.hostBridged || shellSlice.hostDirectMode);
     final isHostTransientConnecting = shellSlice.connectionPhase == ConnectionPhase.connecting ||
@@ -3667,33 +3685,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       );
                       return Positioned(
                     top: barMetrics.headerTopOffset,
-                    left: 12 + leftSafePad,
+                    left: 12 + chatLeftSafePad,
                     right: 12 + rightSafePad,
                     child: SizedBox(
                       height: 44,
                       child: GrassBagGlassBarLayer(
                         tier: shellSlice.glassTier,
-                        settingsOverride: () {
-                          final eff = resolveEffectiveGlassTier(context, shellSlice.glassTier);
-                          if (eff == GrassBagGlassTier.solid ||
-                              GrassBagGlassConfig.useKyantLiquidEngine) {
-                            return null;
-                          }
-                          final base = GrassBagGlassConfig.navBarSettings(
-                            t,
-                            eff,
-                            opticalStrength: resolveAmbientGlassOpticalStrength(context),
-                          );
-                          return base.copyWith(
-                            bodyMode: GlassBodyMode.clear,
-                            glassColor: t.isDark
-                                ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!
-                                    .withValues(alpha: 0.36)
-                                : Colors.white.withValues(alpha: 0.50),
-                            blur: 0.0,
-                            shadow: const [],
-                          );
-                        }(),
+                        settingsOverride: _topChromeGlassOverride(
+                          context,
+                          t,
+                          shellSlice.glassTier,
+                        ),
                         child: LayoutBuilder(
                           builder: (_, barBox) {
                             // Exact Apple iOS NavigationBar symmetric Stack geometry:
@@ -3705,17 +3707,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final showPhoneWorkbenchBtn = !isTab &&
                                 !shellSlice.isEmptyChat &&
                                 barBox.maxWidth >= 280.0;
-                            final showPadToolbarNewChat =
-                                isTab && shellSlice.tabletSidebarOpen && barBox.maxWidth >= 460.0;
-                            final showPadToolbarCmd = isTab && barBox.maxWidth >= 380.0;
-                            final leftChromeW = showTopLeftBtn
-                                ? ((isTab && !shellSlice.tabletSidebarOpen) ? 106.0 : 52.0)
-                                : 0.0;
+                            final leftChromeW = isTab
+                                ? (shellSlice.tabletSidebarOpen ? 0.0 : 106.0)
+                                : (showTopLeftBtn ? 52.0 : 0.0);
                             final rightChromeW = showTopRightBtn
                                 ? (isTab
-                                    ? (showPadToolbarNewChat
-                                        ? 152.0
-                                        : (showPadToolbarCmd ? 104.0 : 52.0))
+                                    ? 52.0
                                     : (showPhoneWorkbenchBtn ? 104.0 : 52.0))
                                 : 0.0;
                             final sideClearance = math.max(leftChromeW, rightChromeW);
@@ -4079,53 +4076,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        if (isTab) ...[
-                                          if (showPadToolbarNewChat) ...[
-                                            SizedBox(
-                                              width: 42,
-                                              height: 42,
-                                              child: _TopFloatingGlassLens(
-                                                tier: shellSlice.glassTier,
-                                                isCircle: true,
-                                                child: GrassBagGlassCircleButton(
-                                                  key: const ValueKey('pad-toolbar-new-chat'),
-                                                  icon: CupertinoIcons.square_pencil,
-                                                  iconSize: 18.5,
-                                                  size: 42,
-                                                  useOwnLayer: false,
-                                                  tooltip: '新对话 (⌘N)',
-                                                  tier: shellSlice.glassTier,
-                                                  onTap: () {
-                                                    _dismissKeyboardAndPopovers();
-                                                    _requestStartNewChat();
-                                                  },
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                          ],
-                                          if (showPadToolbarCmd) ...[
-                                            SizedBox(
-                                              width: 42,
-                                              height: 42,
-                                              child: _TopFloatingGlassLens(
-                                                tier: shellSlice.glassTier,
-                                                isCircle: true,
-                                                child: GrassBagGlassCircleButton(
-                                                  key: const ValueKey('pad-toolbar-cmd-palette'),
-                                                  icon: CupertinoIcons.command,
-                                                  iconSize: 17.5,
-                                                  size: 42,
-                                                  useOwnLayer: false,
-                                                  tooltip: '命令面板 (⌘K)',
-                                                  tier: shellSlice.glassTier,
-                                                  onTap: _openCommandPalette,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                          ],
-                                        ],
                                         if (showPhoneWorkbenchBtn) ...[
                                           SizedBox(
                                             width: 44,
@@ -5058,102 +5008,223 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
 
     final mainBody = isTab
-        ? Row(
+        ? Stack(
             children: [
-              // Smoothly animated docked Tablet/Desktop Left Sidebar (isolated in RepaintBoundary!)
-              _AnimatedTabletPane(
-                open: shellSlice.tabletSidebarOpen,
-                width: effectiveSidebarWidth,
-                alignment: Alignment.centerRight,
-                child: RepaintBoundary(
-                  child: SessionsSidebar(
-                    isTabletDocked: true,
-                    dockedWidth: effectiveSidebarWidth,
-                    backHandlerNotifier: _drawerBackHandler,
-                    workbenchOpen: effectiveTabWorkbenchOpen,
-                    onOpenWorkbench: () {
-                      final nextOpen = !effectiveTabWorkbenchOpen;
-                      if (nextOpen && !canDualPane && shellSlice.tabletSidebarOpen) {
-                        ctrl.setTabletSidebarOpen(false);
-                      }
-                      ctrl.setTabletWorkbenchOpen(nextOpen);
-                    },
-                    onOpenMiniApps: _openMiniApps,
-                    onOpenTerminal: _openTerminal,
-                    onOpenFeatures: _openAllFeatures,
-                    onOpenSettings: () => _openSettings(),
-                    onOpenHostsSettings: () =>
-                        _openSettings(initialSection: SettingsSection.hosts),
-                  ),
-                ),
-              ),
-              if (shellSlice.tabletSidebarOpen)
-                MouseRegion(
-                  cursor: SystemMouseCursors.resizeColumn,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onDoubleTap: () => ctrl.setTabletSidebarWidth(280.0),
-                    onHorizontalDragUpdate: (d) {
-                      final curW = ref.read(appProvider).tabletSidebarWidth;
-                      ctrl.setTabletSidebarWidth(curW + d.delta.dx);
-                    },
-                    child: const SizedBox(width: 6),
-                  ),
-                ),
-              Expanded(child: chatStage),
-              if (effectiveTabWorkbenchOpen)
-                MouseRegion(
-                  cursor: SystemMouseCursors.resizeColumn,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onHorizontalDragUpdate: (d) {
-                      final curW = ref.read(appProvider).tabletWorkbenchWidth;
-                      ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
-                    },
-                    child: SizedBox(
-                      width: 6,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Positioned(
-                            top: 0,
-                            bottom: 0,
-                            child: Container(width: 0.5, color: t.sep),
-                          ),
-                          Container(
-                            width: 3.0,
-                            height: 36,
-                            decoration: ShapeDecoration(
-                              color: t.text3.withValues(alpha: 0.26),
-                              shape: const StadiumBorder(),
-                            ),
-                          ),
-                        ],
+              Row(
+                children: [
+                  // Smoothly animated full-height flush Tablet/Desktop Left Sidebar
+                  _AnimatedTabletPane(
+                    open: shellSlice.tabletSidebarOpen,
+                    width: effectiveSidebarWidth,
+                    alignment: Alignment.centerRight,
+                    child: RepaintBoundary(
+                      child: SessionsSidebar(
+                        isTabletDocked: true,
+                        dockedWidth: effectiveSidebarWidth,
+                        reserveLeadingToggleSpace: true,
+                        backHandlerNotifier: _drawerBackHandler,
+                        onOpenTerminal: _openTerminal,
+                        onOpenFeatures: _openAllFeatures,
+                        onOpenSettings: () => _openSettings(),
+                        onOpenHostsSettings: () =>
+                            _openSettings(initialSection: SettingsSection.hosts),
                       ),
                     ),
                   ),
-                ),
-              // Smoothly animated docked Tablet Right Workbench (kept alive so file tree/diff scroll persists!)
-              _AnimatedTabletPane(
-                open: effectiveTabWorkbenchOpen,
-                snapClose: false,
-                width: effectiveWorkbenchWidth,
-                alignment: Alignment.centerLeft,
-                keepAlive: true,
-                child: RepaintBoundary(
-                  child: SessionDetailContent(
-                    isTabletPane: true,
-                    paneWidth: effectiveWorkbenchWidth,
-                    onClose: () => ctrl.setTabletWorkbenchOpen(false),
-                    onOpenTerminal: _openTerminal,
-                    onOpenWebUi: _openWebUi,
-                    onJumpToTurn: _jumpToTurnById,
-                    onOpenHostDetail: (id) => _openSettings(
-                      initialSection: SettingsSection.hosts,
-                      hostDetailId: id,
+                  if (shellSlice.tabletSidebarOpen)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeColumn,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onDoubleTap: () => ctrl.setTabletSidebarWidth(292.0),
+                        onHorizontalDragUpdate: (d) {
+                          final curW = ref.read(appProvider).tabletSidebarWidth;
+                          ctrl.setTabletSidebarWidth(curW + d.delta.dx);
+                        },
+                        child: const SizedBox(width: 4),
+                      ),
+                    ),
+                  Expanded(child: chatStage),
+                  if (effectiveTabWorkbenchOpen)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeColumn,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragUpdate: (d) {
+                          final curW = ref.read(appProvider).tabletWorkbenchWidth;
+                          ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
+                        },
+                        child: SizedBox(
+                          width: 6,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Positioned(
+                                top: 0,
+                                bottom: 0,
+                                child: Container(width: 0.5, color: t.sep),
+                              ),
+                              Container(
+                                width: 3.0,
+                                height: 36,
+                                decoration: ShapeDecoration(
+                                  color: t.text3.withValues(alpha: 0.26),
+                                  shape: const StadiumBorder(),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Smoothly animated docked Tablet Right Workbench (kept alive so file tree/diff scroll persists!)
+                  _AnimatedTabletPane(
+                    open: effectiveTabWorkbenchOpen,
+                    snapClose: false,
+                    width: effectiveWorkbenchWidth,
+                    alignment: Alignment.centerLeft,
+                    keepAlive: true,
+                    child: RepaintBoundary(
+                      child: SessionDetailContent(
+                        isTabletPane: true,
+                        paneWidth: effectiveWorkbenchWidth,
+                        onClose: () => ctrl.setTabletWorkbenchOpen(false),
+                        onOpenTerminal: _openTerminal,
+                        onOpenWebUi: _openWebUi,
+                        onJumpToTurn: _jumpToTurnById,
+                        onOpenHostDetail: (id) => _openSettings(
+                          initialSection: SettingsSection.hosts,
+                          hostDetailId: id,
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                ],
+              ),
+              // Apple iPadOS HIG Permanently Anchored Top-Left `sidebar.left` Toggle:
+              // stays locked to the exact same `(12 + leftSafePad, headerTopOffset)` coordinates
+              // whether the sidebar is expanded or collapsed, mirroring top-right `sidebar.right`
+              // 100% symmetrically in size (44x44), Liquid Glass material, stroke, and baseline!
+              ValueListenableBuilder<bool>(
+                valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
+                builder: (_, isMacFull, __) {
+                  final barMetrics = GbViewportMetrics.of(
+                    context,
+                    isMacFullScreenOverride: isMacFull,
+                  );
+                  return Positioned(
+                    top: barMetrics.headerTopOffset,
+                    left: 12 + leftSafePad,
+                    child: SizedBox(
+                      height: 44,
+                      child: GlassBackdropGroup(
+                        child: GrassBagGlassBarLayer(
+                          tier: shellSlice.glassTier,
+                          settingsOverride: _topChromeGlassOverride(
+                            context,
+                            t,
+                            shellSlice.glassTier,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    GrassBagGlassLongPressTrigger(
+                                      tier: shellSlice.glassTier,
+                                      isCircle: true,
+                                      onWillOpen: _closePopoversKeepKeyboard,
+                                      menuBuilder: _buildDrawerLongPressMenu,
+                                      liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                        icon: CupertinoIcons.sidebar_left,
+                                        iconSize: 20.0,
+                                        useOwnLayer: true,
+                                        tier: shellSlice.glassTier,
+                                        onTap: () {},
+                                      ),
+                                      child: _TopFloatingGlassLens(
+                                        tier: shellSlice.glassTier,
+                                        isCircle: true,
+                                        child: GrassBagGlassCircleButton(
+                                          key: const ValueKey('top-left-true'),
+                                          icon: CupertinoIcons.sidebar_left,
+                                          iconSize: 20.0,
+                                          useOwnLayer: false,
+                                          tooltip: shellSlice.tabletSidebarOpen
+                                              ? '收起侧边栏 (⌘\\)'
+                                              : '展开侧边栏 (⌘\\)',
+                                          tier: shellSlice.glassTier,
+                                          onTap: () {
+                                            _dismissKeyboardAndPopovers();
+                                            final nextOpen = !shellSlice.tabletSidebarOpen;
+                                            if (nextOpen &&
+                                                !canDualPane &&
+                                                shellSlice.tabletWorkbenchOpen) {
+                                              ctrl.setTabletWorkbenchOpen(false);
+                                            }
+                                            ctrl.setTabletSidebarOpen(nextOpen);
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                    if (!shellSlice.tabletSidebarOpen)
+                                      const Positioned(
+                                        top: -1,
+                                        right: -1,
+                                        child: IgnorePointer(
+                                          child: _DrawerButtonStatusBadge(),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              if (!shellSlice.tabletSidebarOpen) ...[
+                                const SizedBox(width: 10),
+                                SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: GrassBagGlassLongPressTrigger(
+                                    tier: shellSlice.glassTier,
+                                    isCircle: true,
+                                    onWillOpen: _closePopoversKeepKeyboard,
+                                    menuBuilder: _buildNewChatLongPressMenu,
+                                    liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                      icon: CupertinoIcons.square_pencil,
+                                      iconSize: 19.5,
+                                      useOwnLayer: true,
+                                      tier: shellSlice.glassTier,
+                                      onTap: () {},
+                                    ),
+                                    child: _TopFloatingGlassLens(
+                                      tier: shellSlice.glassTier,
+                                      isCircle: true,
+                                      child: GrassBagGlassCircleButton(
+                                        key: const ValueKey('top-left-tab-new-chat'),
+                                        icon: CupertinoIcons.square_pencil,
+                                        iconSize: 19.5,
+                                        useOwnLayer: false,
+                                        tooltip: '新对话 · 长按更多方式',
+                                        tier: shellSlice.glassTier,
+                                        onTap: () {
+                                          _dismissKeyboardAndPopovers();
+                                          _requestStartNewChat();
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
               ),
             ],
           )
@@ -8088,11 +8159,7 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
                   maxWidth: widget.width,
                   child: IgnorePointer(
                     ignoring: !widget.open,
-                    child: Transform.scale(
-                      scale: 0.975 + 0.025 * v,
-                      alignment: widget.alignment,
-                      child: content,
-                    ),
+                    child: content,
                   ),
                 ),
               ),
@@ -8440,10 +8507,10 @@ class _TopFloatingGlassLens extends StatelessWidget {
         shape: isCircle ? const CircleBorder() : const StadiumBorder(),
         shadows: [
           BoxShadow(
-            color: isDark ? const Color(0x28060B15) : const Color(0x120E2238),
-            blurRadius: 16,
+            color: isDark ? const Color(0x18060B15) : const Color(0x0C0E2238),
+            blurRadius: 12,
             spreadRadius: -3,
-            offset: const Offset(0, 5),
+            offset: const Offset(0, 3),
           ),
         ],
       ),

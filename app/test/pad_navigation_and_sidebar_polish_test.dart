@@ -168,111 +168,107 @@ Widget _buildPadWorkspaceCanvas({required bool isDark}) {
   return GrassBagGlassPage(
     child: Scaffold(
       backgroundColor: Colors.transparent,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(28, 22, 28, 28),
-          child: Row(
-            children: [
-              // Simulated floating docked workspace panel
-              Container(
-                width: 280,
-                decoration: ShapeDecoration(
-                  color: isDark
-                      ? const Color(0xBC10151F)
-                      : Colors.white.withValues(alpha: 0.74),
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(24),
-                    side: BorderSide(
-                      color: isDark
-                          ? Colors.white.withValues(alpha: 0.08)
-                          : const Color(0x160E1E32),
-                      width: 0.5,
-                    ),
-                  ),
+      body: Row(
+        children: [
+          // Full-height flush Apple iPadOS sidebar (0 outer border, 0 shadow, 0.5px hairline)
+          Container(
+            width: 292,
+            decoration: BoxDecoration(
+              color: isDark
+                  ? const Color(0xFF0E1624).withValues(alpha: 0.56)
+                  : Colors.white.withValues(alpha: 0.54),
+              border: Border(
+                right: BorderSide(
+                  color: GrassBagPageTransitionsBuilder.flushSidebarDividerColor(isDark),
+                  width: 0.5,
                 ),
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(16, 40, 16, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
-                    Row(
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xFF56B0EE).withValues(alpha: 0.22)
+                            : const Color(0xFF1F5F87).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        CupertinoIcons.sparkles,
+                        size: 15,
+                        color: isDark ? const Color(0xFF56B0EE) : const Color(0xFF1F5F87),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      'GrassBag',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: isDark ? Colors.white : const Color(0xFF0F1D29),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                for (final item in const [
+                  ('架构评审与性能优化', '刚刚 · 运行中', true),
+                  ('iPadOS 原生分栏规范', '12 分钟前', false),
+                  ('本地引擎升级排查', '昨天', false),
+                ]) ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: ShapeDecoration(
+                      color: item.$3
+                          ? (isDark
+                              ? const Color(0xFF56B0EE).withValues(alpha: 0.18)
+                              : Colors.white.withValues(alpha: 0.90))
+                          : Colors.transparent,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(13),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Container(
-                          width: 28,
-                          height: 28,
-                          decoration: BoxDecoration(
-                            color: isDark
-                                ? const Color(0xFF56B0EE).withValues(alpha: 0.22)
-                                : const Color(0xFF1F5F87).withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Icon(
-                            CupertinoIcons.sparkles,
-                            size: 15,
-                            color: isDark ? const Color(0xFF56B0EE) : const Color(0xFF1F5F87),
+                        Text(
+                          item.$1,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: item.$3 ? FontWeight.w600 : FontWeight.w400,
+                            color: isDark ? Colors.white : const Color(0xFF0F1D29),
                           ),
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(height: 2),
                         Text(
-                          'GrassBag',
+                          item.$2,
                           style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white : const Color(0xFF0F1D29),
+                            fontSize: 11.5,
+                            color: isDark
+                                ? const Color(0xFF8EA1B8)
+                                : const Color(0xFF5A6E82),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 18),
-                    for (final item in const [
-                      ('架构评审与性能优化', '刚刚 · 运行中', true),
-                      ('iPadOS 27 液态玻璃规范', '12 分钟前', false),
-                      ('本地引擎升级排查', '昨天', false),
-                    ]) ...[
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                        decoration: ShapeDecoration(
-                          color: item.$3
-                              ? (isDark
-                                  ? const Color(0xFF56B0EE).withValues(alpha: 0.18)
-                                  : Colors.white.withValues(alpha: 0.90))
-                              : Colors.transparent,
-                          shape: RoundedSuperellipseBorder(
-                            borderRadius: BorderRadius.circular(13),
-                          ),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.$1,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: item.$3 ? FontWeight.w600 : FontWeight.w400,
-                                color: isDark ? Colors.white : const Color(0xFF0F1D29),
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              item.$2,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: isDark
-                                    ? const Color(0xFF8EA1B8)
-                                    : const Color(0xFF5A6E82),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: 24),
-              Expanded(
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Expanded(
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(28, 22, 28, 28),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -317,7 +313,7 @@ Widget _buildPadWorkspaceCanvas({required bool isDark}) {
                               ),
                               const SizedBox(height: 10),
                               Text(
-                                '打开新页面时底层工作区柔和景深后退（scale 1.0 → 0.965），居中浮层自动约束黄金比例宽度与 28pt 连续超椭圆圆角。',
+                                '打开新页面时底层工作区柔和景深后退（scale 1.0 → 0.97），零脏阴影、居中浮层轻盈通透。',
                                 style: TextStyle(
                                   fontSize: 15,
                                   height: 1.55,
@@ -334,9 +330,9 @@ Widget _buildPadWorkspaceCanvas({required bool isDark}) {
                   ],
                 ),
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     ),
   );
@@ -507,7 +503,8 @@ void main() {
       expect(GrassBagPageTransitionsBuilder.isPadSize(const Size(390, 844)), isFalse);
       expect(GrassBagPageTransitionsBuilder.isPadSize(const Size(412, 915)), isFalse);
 
-      // Physics curve & depth recession bounds: 1.0 -> 0.965
+      // Physics curve & depth recession bounds: 1.0 -> 0.97 (zero muddy edge strip!)
+      expect(GrassBagPageTransitionsBuilder.kPadSecondaryScale, closeTo(0.97, 1e-6));
       expect(GrassBagPageTransitionsBuilder.evaluateSecondaryScale(0.0), closeTo(1.0, 1e-6));
       expect(
         GrassBagPageTransitionsBuilder.evaluateSecondaryScale(1.0),
@@ -522,17 +519,20 @@ void main() {
       expect(GrassBagPageTransitionsBuilder.evaluateIncomingOpacity(0.75), closeTo(1.0, 1e-6));
       expect(GrassBagPageTransitionsBuilder.evaluateIncomingOpacity(1.0), closeTo(1.0, 1e-6));
 
-      // Apple iPadOS HIG Concentric Corner Radii formula: R_inner = max(8.0, R_outer - inset)
-      expect(
-        GrassBagPageTransitionsBuilder.concentricRadius(
-          GrassBagPageTransitionsBuilder.kPadSidebarOuterRadius,
-          GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-        ),
-        closeTo(GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius, 1e-6),
-      );
+      // Flush sidebar native Apple corner radii (12–14pt capsule + 8pt HIG icon) & 0.5px divider
+      expect(GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius, inInclusiveRange(12.0, 14.0));
+      expect(GrassBagPageTransitionsBuilder.kPadSidebarIconRadius, closeTo(8.0, 1e-6));
       expect(GrassBagPageTransitionsBuilder.concentricRadius(26.0, 12.0), closeTo(14.0, 1e-6));
       expect(GrassBagPageTransitionsBuilder.concentricRadius(14.0, 6.0), closeTo(8.0, 1e-6));
       expect(GrassBagPageTransitionsBuilder.concentricRadius(12.0, 10.0), closeTo(8.0, 1e-6));
+      expect(
+        GrassBagPageTransitionsBuilder.flushSidebarDividerColor(true).a,
+        closeTo(0.08, 0.01),
+      );
+      expect(
+        GrassBagPageTransitionsBuilder.flushSidebarDividerColor(false).a,
+        closeTo(0.07, 0.01),
+      );
     });
 
     testWidgets(
@@ -571,6 +571,15 @@ void main() {
         expect(find.text('Home Pad'), findsOneWidget);
         expect(find.text('Detail Pad'), findsOneWidget);
         expect(tester.takeException(), isNull);
+
+        // Zero heavy dark left-edge shadow strip during mid-flight Push transition!
+        final midFlightBoxes = tester.widgetList<DecoratedBox>(find.byType(DecoratedBox));
+        for (final box in midFlightBoxes) {
+          final deco = box.decoration;
+          if (deco is ShapeDecoration && deco.shadows != null) {
+            expect(deco.shadows, isEmpty);
+          }
+        }
 
         await tester.pumpAndSettle();
         expect(find.text('Detail Pad'), findsOneWidget);
@@ -666,7 +675,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Form Sheet centered + close button
+        // 1. Form Sheet centered + close button + ZERO muddy dark-mode drop shadow
         showGrassBagPadSheet<void>(
           navKey.currentContext!,
           title: '连接主机',
@@ -683,6 +692,12 @@ void main() {
         expect(rect.width, lessThanOrEqualTo(580.5));
         expect(rect.left, greaterThan(200.0), reason: 'Form Sheet must be centered on Pad');
         expect((rect.center.dx - 597.0).abs(), lessThanOrEqualTo(2.0));
+
+        // Dark mode Pad sheet outer surface has ZERO drop shadows (pure 0.5px rim + clean barrier!)
+        final outerSheetDeco = tester
+            .widget<DecoratedBox>(find.byKey(const ValueKey('grassbag-pad-sheet-outer-deco')))
+            .decoration as ShapeDecoration;
+        expect(outerSheetDeco.shadows, isNull);
 
         // 2. Pull-down drag gesture on grabber dismisses cleanly!
         await tester.drag(find.byKey(const ValueKey('grassbag-pad-sheet-grabber')), const Offset(0, 180));
@@ -711,9 +726,9 @@ void main() {
     );
   });
 
-  group('Apple iPadOS 27 Floating Liquid Glass Sidebar & Split Settings', () {
+  group('Pad v4 Full-Height Flush Sidebar, Settings Back Button & Symmetric HIG Controls', () {
     testWidgets(
-      'Pad Settings renders floating inset glass sidebar with zero top clipping, zero plastic group boxes, smooth section switching, and collapse/expand',
+      'Pad Settings uses full-height flush sidebar (0 shadow, 0.5px divider), top-left Back button, and removes Done button',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1194, 834);
@@ -722,6 +737,7 @@ void main() {
         final container = _makeDisconnectedSettingsContainer(isDark: true);
         addTearDown(container.dispose);
 
+        final navKey = GlobalKey<NavigatorState>();
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -733,14 +749,22 @@ void main() {
                 platformBrightness: Brightness.dark,
               ),
               child: MaterialApp(
+                navigatorKey: navKey,
                 theme: _buildTheme(Brightness.dark),
-                home: GrassBagGlassTierScope(
-                  tier: GrassBagGlassTier.frosted,
-                  child: SettingsPage(
-                    initialSection: SettingsSection.general,
-                    onOpenWebUi: () {},
-                  ),
-                ),
+                home: const Scaffold(body: Center(child: Text('Chat Root'))),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        navKey.currentState!.push(
+          GrassBagAdaptivePageRoute<void>(
+            builder: (_) => GrassBagGlassTierScope(
+              tier: GrassBagGlassTier.frosted,
+              child: SettingsPage(
+                initialSection: SettingsSection.general,
+                onOpenWebUi: () {},
               ),
             ),
           ),
@@ -748,21 +772,31 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 1. Floating inset Liquid Glass sidebar has real inset margins & golden-ratio width (280–305pt)
-        final sidebarFinder = find.byKey(const ValueKey('settings-floating-glass-sidebar'));
+        // 1. Full-height flush sidebar: edge-to-edge top/left/bottom, 0 shadow, 0.5px right hairline!
+        final sidebarFinder = find.byKey(const ValueKey('settings-flush-sidebar'));
         expect(sidebarFinder, findsOneWidget);
         final sidebarRect = tester.getRect(sidebarFinder);
-        expect(sidebarRect.left, greaterThanOrEqualTo(13.5));
-        expect(sidebarRect.top, greaterThanOrEqualTo(23.5));
-        expect(sidebarRect.width, greaterThanOrEqualTo(280.0));
+        expect(sidebarRect.left, closeTo(0.0, 0.1));
+        expect(sidebarRect.top, closeTo(0.0, 0.1));
+        expect(sidebarRect.bottom, closeTo(834.0, 0.1));
+        expect(sidebarRect.width, inInclusiveRange(280.0, 310.0));
+        final sidebarDeco = tester.widget<DecoratedBox>(sidebarFinder).decoration as BoxDecoration;
+        expect(sidebarDeco.boxShadow, isNull);
+        expect(sidebarDeco.borderRadius, isNull);
+        expect((sidebarDeco.border! as Border).right.width, closeTo(0.5, 1e-6));
 
-        // 2. Top account row is NEVER clipped under the top edge or header
+        // 2. Top-left circular Liquid Glass Back button `<` present; weird "完成" & sidebar toggle GONE!
+        final backBtnFinder = find.byKey(const ValueKey('settings-pad-back-btn'));
+        expect(backBtnFinder, findsOneWidget);
+        expect(find.byKey(const ValueKey('settings-pad-done-btn')), findsNothing);
+        expect(find.text('完成'), findsNothing);
+        expect(find.byKey(const ValueKey('settings-sidebar-toggle-btn')), findsNothing);
+        expect(find.byKey(const ValueKey('settings-sidebar-expand-btn')), findsNothing);
+
+        // 3. Top account row is NEVER clipped under header, ZERO plastic outer group cards
         final accountFinder = find.byKey(const ValueKey('settings-hero-account-row'));
         expect(accountFinder, findsOneWidget);
-        final accountRect = tester.getRect(accountFinder);
-        expect(accountRect.top, greaterThan(sidebarRect.top + 80.0));
-
-        // 3. ZERO plastic outer group cards inside the floating split sidebar
+        expect(tester.getRect(accountFinder).top, greaterThan(sidebarRect.top + 80.0));
         expect(
           find.descendant(of: sidebarFinder, matching: find.byType(GrassBagGroupedSection)),
           findsNothing,
@@ -772,34 +806,20 @@ void main() {
           findsNothing,
         );
 
-        // 4. Apple HIG Large Title, bold accent selection, aligned Detail Toolbar & Done button!
-        expect(find.byKey(const ValueKey('settings-sidebar-large-title')), findsOneWidget);
-        expect(find.byKey(const ValueKey('settings-split-selected-rail')), findsOneWidget);
-        expect(find.byKey(const ValueKey('settings-detail-title-pill')), findsOneWidget);
-        expect(find.byKey(const ValueKey('settings-pad-done-btn')), findsOneWidget);
-        expect(find.byType(GrassBagSplitDetailSwitcher), findsOneWidget);
-
-        // 4b. Concentric Corner Radii verification: outer 26pt - inset 12pt == inner 14pt!
-        final outerSidebarDeco =
-            tester.widget<DecoratedBox>(sidebarFinder).decoration as ShapeDecoration;
-        final outerShape = outerSidebarDeco.shape as RoundedSuperellipseBorder;
-        expect(outerShape.borderRadius, BorderRadius.circular(26.0));
+        // 4. Unified native Apple inner corner radius (13pt) & ZERO BoxShadow on selected row
         final searchSurface = tester.widget<GrassBagFresnelGlassSurface>(
           find.byKey(const ValueKey('settings-sidebar-search-surface')),
         );
-        expect(searchSurface.isPill, isFalse);
-        expect(searchSurface.borderRadius, closeTo(14.0, 1e-6));
+        expect(searchSurface.borderRadius, closeTo(13.0, 1e-6));
         final selectedRail = tester.widget<AnimatedContainer>(
           find.byKey(const ValueKey('settings-split-selected-rail')),
         );
-        final selectedShape =
-            (selectedRail.decoration! as ShapeDecoration).shape as RoundedSuperellipseBorder;
-        expect(selectedShape.borderRadius, BorderRadius.circular(14.0));
-        final selectedRect = tester.getRect(
-          find.byKey(const ValueKey('settings-split-selected-rail')),
+        final selectedDeco = selectedRail.decoration! as ShapeDecoration;
+        expect(selectedDeco.shadows, isNull);
+        expect(
+          (selectedDeco.shape as RoundedSuperellipseBorder).borderRadius,
+          BorderRadius.circular(13.0),
         );
-        expect(selectedRect.left - sidebarRect.left, closeTo(12.0, 0.5));
-        expect(sidebarRect.right - selectedRect.right, closeTo(12.0, 0.5));
 
         // 5. Switch category in sidebar -> smooth detail switch & unified GrassBagNeutralGlassCard
         await tester.tap(find.descendant(of: sidebarFinder, matching: find.text('外观与主题')));
@@ -813,15 +833,7 @@ void main() {
         );
         expect(find.byType(GrassBagNeutralGlassCard), findsWidgets);
 
-        // 6. Collapse and re-expand floating sidebar smoothly
-        await tester.tap(find.byKey(const ValueKey('settings-sidebar-toggle-btn')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('settings-sidebar-expand-btn')), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('settings-sidebar-expand-btn')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('settings-sidebar-toggle-btn')), findsOneWidget);
-
-        // 7. Non-DSH kernel decoupling holds on Pad Split-View (zero DSH hardcoding!)
+        // 6. Non-DSH kernel decoupling holds on Pad Split-View (zero DSH hardcoding!)
         container.read(appProvider.notifier).state = container.read(appProvider).copyWith(
               kernel: const _TestAltKernelAdapter(),
             );
@@ -833,11 +845,17 @@ void main() {
           find.descendant(of: sidebarFinder, matching: find.textContaining('DSH')),
           findsNothing,
         );
+
+        // 7. Tapping top-left Back button pops Settings cleanly back to chat root!
+        await tester.tap(backBtnFinder);
+        await tester.pumpAndSettle();
+        expect(find.text('Chat Root'), findsOneWidget);
+        expect(sidebarFinder, findsNothing);
       },
     );
 
     testWidgets(
-      'Tablet docked SessionsSidebar floats with Apple HIG quick-switch nav while Phone drawer stays untouched',
+      'Tablet docked SessionsSidebar is full-height flush with ZERO 2x2 quick buttons while Phone drawer stays untouched',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1194, 834);
@@ -848,8 +866,6 @@ void main() {
         final ctrl = container.read(appProvider.notifier);
         ctrl.state = ctrl.state.copyWith(glassTier: GrassBagGlassTier.frosted);
 
-        var workbenchTapped = false;
-        var settingsTapped = false;
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -865,15 +881,15 @@ void main() {
                   tier: GrassBagGlassTier.frosted,
                   child: Scaffold(
                     body: SizedBox(
-                      width: 304,
+                      width: 292,
                       height: 834,
                       child: SessionsSidebar(
                         isTabletDocked: true,
-                        dockedWidth: 304,
-                        onOpenWorkbench: () => workbenchTapped = true,
+                        dockedWidth: 292,
+                        reserveLeadingToggleSpace: true,
                         onOpenTerminal: () {},
                         onOpenFeatures: () {},
-                        onOpenSettings: () => settingsTapped = true,
+                        onOpenSettings: () {},
                         onOpenHostsSettings: () {},
                       ),
                     ),
@@ -885,19 +901,31 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        final dockFinder = find.byKey(const ValueKey('sessions-floating-docked-sidebar'));
+
+        // Full-height flush (0 outer margin, 0 shadow, 0.5px right hairline)
+        final dockFinder = find.byKey(const ValueKey('sessions-flush-docked-sidebar'));
         expect(dockFinder, findsOneWidget);
-        expect(find.byKey(const ValueKey('pad-sidebar-quick-nav')), findsOneWidget);
+        final dockRect = tester.getRect(dockFinder);
+        expect(dockRect.left, closeTo(0.0, 0.1));
+        expect(dockRect.top, closeTo(0.0, 0.1));
+        expect(dockRect.bottom, closeTo(834.0, 0.1));
+        final dockDeco = tester.widget<DecoratedBox>(dockFinder).decoration as BoxDecoration;
+        expect(dockDeco.boxShadow, isNull);
+        expect(dockDeco.borderRadius, isNull);
+        expect((dockDeco.border! as Border).right.width, closeTo(0.5, 1e-6));
 
-        await tester.tap(find.byKey(const ValueKey('pad-sidebar-nav-workspace')));
-        await tester.pump();
-        expect(workbenchTapped, isTrue);
+        // ZERO 2x2 quick-nav grid buttons & ZERO misplaced right-corner sidebar toggle!
+        expect(find.byKey(const ValueKey('pad-sidebar-quick-nav')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-sidebar-nav-chat')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-sidebar-nav-workspace')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-sidebar-nav-miniapps')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-sidebar-nav-settings')), findsNothing);
+        expect(
+          find.descendant(of: dockFinder, matching: find.byIcon(CupertinoIcons.sidebar_left)),
+          findsNothing,
+        );
 
-        await tester.tap(find.byKey(const ValueKey('pad-sidebar-nav-settings')));
-        await tester.pump();
-        expect(settingsTapped, isTrue);
-
-        // Phone drawer (isTabletDocked: false) never injects Pad quick-nav tiles (zero phone regression!)
+        // Phone drawer (isTabletDocked: false) remains 100% untouched (zero regression!)
         tester.view.physicalSize = const Size(390, 844);
         await tester.pumpWidget(
           UncontrolledProviderScope(
@@ -932,12 +960,13 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('sessions-flush-docked-sidebar')), findsNothing);
         expect(find.byKey(const ValueKey('pad-sidebar-quick-nav')), findsNothing);
       },
     );
 
     testWidgets(
-      'Pad GrassBagShell exposes Apple iPadOS floating toolbar and toggles sidebar via Cmd+\\',
+      'Pad GrassBagShell anchors sidebar.left symmetrically with sidebar.right at 0.0px drift across expand/collapse & Cmd+\\',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1194, 834);
@@ -949,6 +978,7 @@ void main() {
         ctrl.state = ctrl.state.copyWith(
           glassTier: GrassBagGlassTier.solid,
           tabletSidebarOpen: true,
+          tabletWorkbenchOpen: false,
         );
 
         await tester.pumpWidget(
@@ -972,17 +1002,46 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.byKey(const ValueKey('pad-sidebar-quick-nav')), findsOneWidget);
-        expect(find.byKey(const ValueKey('pad-toolbar-cmd-palette')), findsOneWidget);
-        expect(find.byKey(const ValueKey('pad-toolbar-new-chat')), findsOneWidget);
 
-        // Toggle sidebar cleanly via Cmd+\ (meta + backslash)
+        // ZERO 2x2 quick-nav buttons & ZERO right-side toolbar clutter!
+        expect(find.byKey(const ValueKey('pad-sidebar-quick-nav')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-toolbar-cmd-palette')), findsNothing);
+        expect(find.byKey(const ValueKey('pad-toolbar-new-chat')), findsNothing);
+
+        // Left `sidebar.left` and right `sidebar.right` are 100% pixel-symmetrical!
+        final leftToggle = find.byKey(const ValueKey('top-left-true'));
+        final rightToggle = find.byKey(const ValueKey('top-right-true'));
+        expect(leftToggle, findsOneWidget);
+        expect(rightToggle, findsOneWidget);
+        final expandedLeftRect = tester.getRect(leftToggle);
+        final expandedRightRect = tester.getRect(rightToggle);
+        expect(expandedLeftRect.width, closeTo(44.0, 0.1));
+        expect(expandedLeftRect.height, closeTo(44.0, 0.1));
+        expect(expandedRightRect.width, closeTo(44.0, 0.1));
+        expect(expandedRightRect.height, closeTo(44.0, 0.1));
+        expect(expandedLeftRect.top, closeTo(expandedRightRect.top, 0.1));
+        expect(expandedLeftRect.left, closeTo(1194.0 - expandedRightRect.right, 0.1));
+
+        // Tap top-left `sidebar.left` to collapse -> button stays at EXACT SAME pixel (0.0px drift!)
+        await tester.tap(leftToggle);
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).tabletSidebarOpen, isFalse);
+        final collapsedLeftRect = tester.getRect(leftToggle);
+        expect(collapsedLeftRect.left, closeTo(expandedLeftRect.left, 0.1));
+        expect(collapsedLeftRect.top, closeTo(expandedLeftRect.top, 0.1));
+        expect(collapsedLeftRect.width, closeTo(expandedLeftRect.width, 0.1));
+        expect(collapsedLeftRect.height, closeTo(expandedLeftRect.height, 0.1));
+        expect(find.byKey(const ValueKey('top-left-tab-new-chat')), findsOneWidget);
+
+        // Toggle back open via Cmd+\ (meta + backslash) -> still 0.0px drift!
         await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
         await tester.sendKeyDownEvent(LogicalKeyboardKey.backslash);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.backslash);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
         await tester.pumpAndSettle();
-        expect(container.read(appProvider).tabletSidebarOpen, isFalse);
+        expect(container.read(appProvider).tabletSidebarOpen, isTrue);
+        final reopenedLeftRect = tester.getRect(leftToggle);
+        expect(reopenedLeftRect, expandedLeftRect);
       },
     );
   });
@@ -1077,13 +1136,13 @@ void main() {
             status: 'completed',
             userMessage: NormalizedUserMessage(
               id: 'u-1',
-              text: '请按照 Apple iPadOS 27 Human Interface Guidelines 审查当前平板工作台布局与导航体验。',
+              text: '请按照 Apple iPadOS 官方 HIG 规范，完成 Pad v4 全高贴边无边框分栏与对称控件深度适配。',
             ),
             assistantText:
-                '已完成 Apple iPadOS HIG 全面对标重构：\n\n'
-                '1. **悬浮液态玻璃侧边栏 (`304pt`)**：内置 Large Title 标题、搜索胶囊与高频四宫格快捷入口（对话 / 工作区 / 小程序 / 设置），支持 `⌘\\` 丝滑展开收起。\n'
-                '2. **顶部平衡悬浮工具栏**：居中当前会话胶囊，右侧聚合新建对话、命令面板 (`⌘K`) 与工作区面板开关，彻底告别放大的手机体验。\n'
-                '3. **原生 Page Sheet / Form Sheet 弹层**：支持顶部抓手下拉关闭、点空白遮罩关闭与 `Esc` 快捷关闭，并保持手机端 100% 零回归。',
+                '已完成 Pad v4 Apple iPadOS 原生深度适配：\n\n'
+                '1. **纯正全高贴边无边框分栏（Flush Edge-to-Edge）**：取消外框与外阴影，仅以 `0.5px` 极细垂直分割线干净分隔，移除四宫格大按钮，与手机版保持高度一致的熟悉心智。\n'
+                '2. **严格左右对称的固定锚定开关**：左上角 `sidebar.left` 永远固定在屏幕左上角同一坐标，与右上角 `sidebar.right` 保持 44×44 圆形液态玻璃像素级镜像对称。\n'
+                '3. **全链路去脏阴影 & 设置页标准返回**：设置页左上角配备标准圆形液态玻璃返回键 `<` 并移除怪异「完成」键；弹层与转场全面清零厚重发灰阴影。',
           ),
         ],
       );
@@ -1119,7 +1178,12 @@ void main() {
       ),
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, wsDarkKey, '$captureDir/workspace_dark_v3.png');
+    await _captureBoundaryPng(tester, wsDarkKey, '$captureDir/workspace_dark_v4.png');
+
+    // Also capture dark collapsed sidebar state to prove 0.0px button anchor & symmetry!
+    wsDarkContainer.read(appProvider.notifier).setTabletSidebarOpen(false);
+    await settleOpticalGlass();
+    await _captureBoundaryPng(tester, wsDarkKey, '$captureDir/workspace_dark_collapsed_v4.png');
 
     await clearScene();
     final wsLightContainer = makeWorkspaceContainer(isDark: false);
@@ -1151,10 +1215,15 @@ void main() {
       ),
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, wsLightKey, '$captureDir/workspace_light_v3.png');
+    await _captureBoundaryPng(tester, wsLightKey, '$captureDir/workspace_light_v4.png');
+
+    // Also capture collapsed sidebar state to prove 0.0px button anchor & symmetry!
+    wsLightContainer.read(appProvider.notifier).setTabletSidebarOpen(false);
+    await settleOpticalGlass();
+    await _captureBoundaryPng(tester, wsLightKey, '$captureDir/workspace_light_collapsed_v4.png');
 
     await clearScene();
-    // 1. AFTER Settings Split-View Dark (1194x834 @2x, PR #167 Liquid Glass + Apple HIG)
+    // 1. AFTER Settings Split-View Dark (1194x834 @2x, Full-height flush + top-left Back `<` + NO Done)
     final darkContainer = _makeDisconnectedSettingsContainer(
       isDark: true,
       tier: GrassBagGlassTier.liquid,
@@ -1190,9 +1259,9 @@ void main() {
       ),
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, darkKey, '$captureDir/settings_dark_v3.png');
+    await _captureBoundaryPng(tester, darkKey, '$captureDir/settings_dark_v4.png');
 
-    // 2. AFTER Settings Split-View Light (1194x834 @2x, PR #167 Liquid Glass + Apple HIG)
+    // 2. AFTER Settings Split-View Light (1194x834 @2x, Full-height flush + top-left Back `<` + NO Done)
     await clearScene();
     final lightContainer = _makeDisconnectedSettingsContainer(
       isDark: false,
@@ -1229,9 +1298,9 @@ void main() {
       ),
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, lightKey, '$captureDir/settings_light_v3.png');
+    await _captureBoundaryPng(tester, lightKey, '$captureDir/settings_light_v4.png');
 
-    // 3. AFTER Pad Page Push Transition Mid-Frame Dark (0.965 receding base + optical glide incoming)
+    // 3. AFTER Pad Page Push Transition Mid-Frame Dark (0.97 receding base + zero muddy left shadow strip!)
     await clearScene();
     final transNavKey = GlobalKey<NavigatorState>();
     final transKey = GlobalKey();
@@ -1280,9 +1349,9 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 95));
-    await _captureBoundaryPng(tester, transKey, '$captureDir/transition_after_dark_v3.png');
+    await _captureBoundaryPng(tester, transKey, '$captureDir/transition_after_dark_v4.png');
 
-    // 4. AFTER Pad Page Sheet (820pt wide + Done button + grabber) Light
+    // 4. AFTER Pad Page Sheet (820pt wide + clean whisper-light halo) Light
     await clearScene();
     final pageSheetNavKey = GlobalKey<NavigatorState>();
     final pageSheetKey = GlobalKey();
@@ -1317,14 +1386,13 @@ void main() {
       pageSheetNavKey.currentContext!,
       title: '连接主机与快速配置',
       sheetStyle: GrassBagPadSheetStyle.pageSheet,
-      doneLabel: '完成',
       glassTier: GrassBagGlassTier.liquid,
       builder: _buildPadSheetDemoBody,
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, pageSheetKey, '$captureDir/page_sheet_light_v3.png');
+    await _captureBoundaryPng(tester, pageSheetKey, '$captureDir/page_sheet_light_v4.png');
 
-    // 5. AFTER Pad Centered Floating Optical Liquid Glass Form Sheet Dark
+    // 5. AFTER Pad Centered Form Sheet Dark (0 drop shadow + crisp 0.5px optical rim)
     await clearScene();
     final sheetDarkNavKey = GlobalKey<NavigatorState>();
     final sheetDarkKey = GlobalKey();
@@ -1360,14 +1428,13 @@ void main() {
       title: '连接主机',
       sheetStyle: GrassBagPadSheetStyle.formSheet,
       maxWidth: 580,
-      doneLabel: '完成',
       glassTier: GrassBagGlassTier.liquid,
       builder: _buildPadSheetDemoBody,
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, sheetDarkKey, '$captureDir/form_sheet_dark_v3.png');
+    await _captureBoundaryPng(tester, sheetDarkKey, '$captureDir/form_sheet_dark_v4.png');
 
-    // 6. AFTER Pad Centered Floating Optical Liquid Glass Form Sheet Light
+    // 6. AFTER Pad Centered Form Sheet Light (whisper-light black@0.065 halo)
     await clearScene();
     final sheetLightNavKey = GlobalKey<NavigatorState>();
     final sheetLightKey = GlobalKey();
@@ -1403,12 +1470,11 @@ void main() {
       title: '连接主机',
       sheetStyle: GrassBagPadSheetStyle.formSheet,
       maxWidth: 580,
-      doneLabel: '完成',
       glassTier: GrassBagGlassTier.liquid,
       builder: _buildPadSheetDemoBody,
     );
     await settleOpticalGlass();
-    await _captureBoundaryPng(tester, sheetLightKey, '$captureDir/form_sheet_light_v3.png');
+    await _captureBoundaryPng(tester, sheetLightKey, '$captureDir/form_sheet_light_v4.png');
     await clearScene();
   });
 }

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -131,7 +130,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late SettingsSection _selected;
   String? _hostDetailId;
   int _paneDirection = 0;
-  bool _sidebarOpen = true;
   final ValueNotifier<String> _queryNotifier = ValueNotifier<String>('');
   final _searchCtrl = TextEditingController();
 
@@ -257,13 +255,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     Navigator.of(context).maybePop();
                   }
                 },
-                const SingleActivator(LogicalKeyboardKey.backslash, meta: true): () {
-                  setState(() => _sidebarOpen = !_sidebarOpen);
-                },
-                if (!GrassBagAppleNativeUi.isApplePlatform)
-                  const SingleActivator(LogicalKeyboardKey.backslash, control: true): () {
-                    setState(() => _sidebarOpen = !_sidebarOpen);
-                  },
               },
               child: Focus(
                 autofocus: true,
@@ -274,19 +265,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               Row(
                 children: [
-                  // Left Settings Navigation — authentic Apple iPadOS 27 Floating Inset
-                  // Liquid Glass Sidebar with Large Title (304–324pt panel) & smooth spring fold!
-                  _AnimatedSettingsSidebarSlot(
-                    open: _sidebarOpen,
+                  // Left Settings Navigation — authentic Full-Height Flush Apple iPadOS Split-View
+                  // Sidebar with top-left circular Liquid Glass Back button `<` + 0.5px hairline!
+                  SizedBox(
                     width: metrics.isMacOs
                         ? metrics.settingsNavWidth
-                        : (metrics.size.width * 0.285).clamp(304.0, 336.0),
-                    child: _SettingsFloatingGlassSidebar(
+                        : (metrics.size.width * 0.275).clamp(284.0, 308.0),
+                    child: _SettingsFlushSidebar(
                       tier: state.glassTier,
                       metrics: metrics,
                       searchCtrl: _searchCtrl,
                       queryNotifier: _queryNotifier,
-                      onCollapse: () => setState(() => _sidebarOpen = false),
+                      onBack: () => Navigator.of(context).maybePop(),
                       onQueryChanged: (q) => _queryNotifier.value = q,
                       child: ValueListenableBuilder<String>(
                         valueListenable: _queryNotifier,
@@ -304,7 +294,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ),
 
                   // Right Live Secondary Detail View — Apple Readable Content Guide (720pt)
-                  // with left-aligned iPadOS Detail Toolbar & Done button (centered on macOS)!
+                  // Clean category title bar (zero awkward "Done" button; real actions only when needed).
                   Expanded(
                     child: GrassBagScrollProgressHost(
                       builder: (context, rightScroll) {
@@ -374,60 +364,36 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               left: 28,
                               right: 28,
                               child: SizedBox(
-                                height: 46,
+                                height: 44,
                                 child: GrassBagGlassBarLayer(
                                   tier: state.glassTier,
                                   child: () {
                                     final hasBack =
                                         detailHost != null && _selected == SettingsSection.hosts;
-                                    final showSidebarExpand = !_sidebarOpen;
                                     final hasTrailing =
                                         _selected == SettingsSection.permissions;
 
                                     if (rightMetrics.isMacOs) {
-                                      final leadingCount =
-                                          (showSidebarExpand ? 1 : 0) + (hasBack ? 1 : 0);
-                                      final sideClearance = leadingCount >= 2
-                                          ? 98.0
-                                          : ((leadingCount == 1 || hasTrailing) ? 52.0 : 0.0);
+                                      final sideClearance = (hasBack || hasTrailing) ? 52.0 : 0.0;
                                       return Stack(
                                         alignment: Alignment.center,
                                         children: [
-                                          if (showSidebarExpand || hasBack)
+                                          if (hasBack)
                                             Align(
                                               alignment: Alignment.centerLeft,
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  if (showSidebarExpand)
-                                                    GrassBagGlassCircleButton(
-                                                      key: const ValueKey('settings-sidebar-expand-btn'),
-                                                      icon: CupertinoIcons.sidebar_left,
-                                                      tooltip: '展开侧边栏',
-                                                      size: 40,
-                                                      iconSize: 17,
-                                                      tier: state.glassTier,
-                                                      useOwnLayer: true,
-                                                      onTap: () =>
-                                                          setState(() => _sidebarOpen = true),
-                                                    ),
-                                                  if (showSidebarExpand && hasBack)
-                                                    const SizedBox(width: 8),
-                                                  if (hasBack)
-                                                    GrassBagGlassCircleButton(
-                                                      icon: CupertinoIcons.chevron_back,
-                                                      size: 40,
-                                                      iconSize: 18,
-                                                      tier: state.glassTier,
-                                                      useOwnLayer: true,
-                                                      onTap: () {
-                                                        setState(() {
-                                                          _paneDirection = -1;
-                                                          _hostDetailId = null;
-                                                        });
-                                                      },
-                                                    ),
-                                                ],
+                                              child: GrassBagGlassCircleButton(
+                                                icon: CupertinoIcons.chevron_back,
+                                                tooltip: '返回上一级',
+                                                size: 40,
+                                                iconSize: 18,
+                                                tier: state.glassTier,
+                                                useOwnLayer: true,
+                                                onTap: () {
+                                                  setState(() {
+                                                    _paneDirection = -1;
+                                                    _hostDetailId = null;
+                                                  });
+                                                },
                                               ),
                                             ),
                                           Padding(
@@ -438,9 +404,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                                 key: const ValueKey('settings-detail-title-pill'),
                                                 tier: state.glassTier,
                                                 useOwnLayer: true,
-                                                elevated: true,
+                                                elevated: false,
                                                 borderRadius: 999,
-                                                height: 42,
+                                                height: 40,
                                                 padding: const EdgeInsets.symmetric(horizontal: 20),
                                                 child: Row(
                                                   mainAxisSize: MainAxisSize.min,
@@ -487,33 +453,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       );
                                     }
 
-                                    // Apple iPadOS HIG Detail Toolbar: aligned gracefully to the
-                                    // exact 720pt Readable Content Guide (left title + right Done!)
+                                    // Clean Apple iPadOS Settings Detail Header aligned to the
+                                    // exact 720pt Readable Content Guide: category title + real
+                                    // functional actions only (zero awkward "完成" button!).
                                     return Center(
                                       child: ConstrainedBox(
                                         constraints: const BoxConstraints(maxWidth: 720),
                                         child: Row(
                                           children: [
-                                            if (showSidebarExpand) ...[
-                                              GrassBagGlassCircleButton(
-                                                key: const ValueKey('settings-sidebar-expand-btn'),
-                                                icon: CupertinoIcons.sidebar_left,
-                                                tooltip: '展开侧边栏 (⌘\\)',
-                                                size: 38,
-                                                iconSize: 16.5,
-                                                tier: state.glassTier,
-                                                useOwnLayer: true,
-                                                onTap: () =>
-                                                    setState(() => _sidebarOpen = true),
-                                              ),
-                                              const SizedBox(width: 10),
-                                            ],
                                             if (hasBack) ...[
                                               GrassBagGlassCircleButton(
                                                 icon: CupertinoIcons.chevron_back,
                                                 tooltip: '返回上一级',
-                                                size: 38,
-                                                iconSize: 17,
+                                                size: 40,
+                                                iconSize: 18,
                                                 tier: state.glassTier,
                                                 useOwnLayer: true,
                                                 onTap: () {
@@ -540,9 +493,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                                       maxLines: 1,
                                                       overflow: TextOverflow.ellipsis,
                                                       style: TextStyle(
-                                                        fontSize: 23,
+                                                        fontSize: 22,
                                                         fontWeight: FontWeight.w700,
-                                                        letterSpacing: -0.5,
+                                                        letterSpacing: -0.45,
                                                         color: t.text,
                                                       ),
                                                     ),
@@ -550,52 +503,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                                 ),
                                               ),
                                             ),
-                                            if (hasTrailing) ...[
+                                            if (hasTrailing)
                                               GrassBagGlassCircleButton(
                                                 icon: CupertinoIcons.refresh,
                                                 tooltip: '重新检测所有权限',
-                                                size: 38,
-                                                iconSize: 16.5,
+                                                size: 40,
+                                                iconSize: 17,
                                                 tier: state.glassTier,
                                                 useOwnLayer: true,
                                                 onTap: () => unawaited(
                                                   ref.read(appProvider.notifier).refreshPermissionsOnly(),
                                                 ),
                                               ),
-                                              const SizedBox(width: 10),
-                                            ],
-                                            Tooltip(
-                                              message: '完成 (Esc)',
-                                              child: MouseRegion(
-                                                cursor: SystemMouseCursors.click,
-                                                child: GrassBagSpringTap(
-                                                  key: const ValueKey('settings-pad-done-btn'),
-                                                  onTap: () => Navigator.of(context).maybePop(),
-                                                  borderRadius: 999,
-                                                  haptic: true,
-                                                  child: GrassBagGlass(
-                                                    tier: state.glassTier,
-                                                    useOwnLayer: true,
-                                                    elevated: true,
-                                                    borderRadius: 999,
-                                                    height: 36,
-                                                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                                                    child: Center(
-                                                      widthFactor: 1.0,
-                                                      child: Text(
-                                                        '完成',
-                                                        style: TextStyle(
-                                                          fontSize: 14,
-                                                          fontWeight: FontWeight.w600,
-                                                          letterSpacing: -0.15,
-                                                          color: t.primary,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
                                           ],
                                         ),
                                       ),
@@ -1197,11 +1116,17 @@ class _SettingsNavList extends ConsumerWidget {
         parent: AlwaysScrollableScrollPhysics(),
       ),
       padding: EdgeInsets.fromLTRB(
-        isSplit ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding : 16,
+        isSplit
+            ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding +
+                MediaQuery.viewPaddingOf(context).left
+            : 16,
         topInsetPadding,
         isSplit ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding : 16,
         isSplit
-            ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
+            ? math.max(
+                GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
+                MediaQuery.viewPaddingOf(context).bottom + 12.0,
+              )
             : 40 + MediaQuery.viewPaddingOf(context).bottom,
       ),
       children: [
@@ -1279,10 +1204,7 @@ class _SettingsNavList extends ConsumerWidget {
             if (isSplit) {
               final accountSelected = selected == SettingsSection.account;
               final (selStart, selEnd) = _padSelectedAccentColors(t);
-              final innerR = GrassBagPageTransitionsBuilder.concentricRadius(
-                GrassBagPageTransitionsBuilder.kPadSidebarOuterRadius,
-                GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-              );
+              const innerR = GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius;
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1329,15 +1251,6 @@ class _SettingsNavList extends ConsumerWidget {
                                     width: 0.5,
                                   ),
                           ),
-                          shadows: accountSelected
-                              ? [
-                                  BoxShadow(
-                                    color: selEnd.withValues(alpha: 0.34),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ]
-                              : null,
                         ),
                         child: Row(
                           children: [
@@ -3537,114 +3450,18 @@ class _SummaryKpiTile extends StatelessWidget {
 }
 
 /// Smooth spring-animated Pad/Desktop settings sidebar slot supporting instant
-/// collapse & expand with gentle spatial depth scale (`0.97 → 1.0`) and zero layout flash.
-class _AnimatedSettingsSidebarSlot extends StatefulWidget {
-  const _AnimatedSettingsSidebarSlot({
-    required this.open,
-    required this.width,
-    required this.child,
-  });
-
-  final bool open;
-  final double width;
-  final Widget child;
-
-  @override
-  State<_AnimatedSettingsSidebarSlot> createState() =>
-      _AnimatedSettingsSidebarSlotState();
-}
-
-class _AnimatedSettingsSidebarSlotState extends State<_AnimatedSettingsSidebarSlot>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = AnimationController(
-      vsync: this,
-      value: widget.open ? 1.0 : 0.0,
-      duration: const Duration(milliseconds: 300),
-      reverseDuration: const Duration(milliseconds: 240),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _AnimatedSettingsSidebarSlot oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.open != widget.open) {
-      final target = widget.open ? 1.0 : 0.0;
-      if (GrassBagMotion.reduceMotion(context)) {
-        _ctrl.value = target;
-      } else {
-        _ctrl.animateTo(
-          target,
-          curve: widget.open
-              ? GrassBagPageTransitionsBuilder.kPadForwardCurve
-              : GrassBagPageTransitionsBuilder.kPadReverseCurve,
-        );
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _ctrl,
-      child: RepaintBoundary(child: widget.child),
-      builder: (context, cachedChild) {
-        final v = _ctrl.value.clamp(0.0, 1.0);
-        final hidden = v <= 0.005;
-        final scale = 0.97 + 0.03 * v;
-        return SizedBox(
-          width: hidden ? 0.0 : widget.width * v,
-          child: Offstage(
-            offstage: hidden,
-            child: TickerMode(
-              enabled: !hidden,
-              child: ClipRect(
-                child: OverflowBox(
-                  alignment: Alignment.centerRight,
-                  minWidth: widget.width,
-                  maxWidth: widget.width,
-                  child: IgnorePointer(
-                    ignoring: !widget.open,
-                    child: Transform.scale(
-                      scale: scale,
-                      alignment: Alignment.centerLeft,
-                      child: Opacity(opacity: v, child: cachedChild),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// Authentic Apple iPadOS 27 Floating Inset Liquid Glass Sidebar panel for Settings.
-///
-/// Follows Apple iPadOS Settings HIG:
-/// - Clean **Large Title「设置」** (`26pt Bold`) + single sidebar-collapse button (zero `<` vs `[□]` fight);
-/// - Crisp Apple search capsule right below the Large Title;
-/// - Genuine optical Liquid Glass refraction (PR #167 / Kyant0 in Liquid tier, luminous
-///   `GrassBagFresnelGlassSurface` + `BackdropFilter` in Frosted tier) with `26pt` corners.
-class _SettingsFloatingGlassSidebar extends StatelessWidget {
-  const _SettingsFloatingGlassSidebar({
+/// Authentic Full-Height Flush Apple iPadOS Settings Split-View Sidebar:
+/// - Edge-to-edge full height (top, left, bottom flush to screen edges), subtle translucent
+///   surface tint, single `0.5px` right hairline divider, ZERO floating border & ZERO drop shadow!
+/// - Top-left standard circular Liquid Glass Back button `<` right beside `'设置'` title,
+///   aligned to the exact same `headerTopOffset` baseline as the right detail pane!
+class _SettingsFlushSidebar extends StatelessWidget {
+  const _SettingsFlushSidebar({
     required this.tier,
     required this.metrics,
     required this.searchCtrl,
     required this.queryNotifier,
-    required this.onCollapse,
+    required this.onBack,
     required this.onQueryChanged,
     required this.child,
   });
@@ -3653,7 +3470,7 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
   final GbViewportMetrics metrics;
   final TextEditingController searchCtrl;
   final ValueListenable<String> queryNotifier;
-  final VoidCallback onCollapse;
+  final VoidCallback onBack;
   final ValueChanged<String> onQueryChanged;
   final Widget child;
 
@@ -3664,200 +3481,152 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
     final reduceTransparency = GlassAccessibilityData.of(context).reduceTransparency ||
         tier == GrassBagGlassTier.solid ||
         highContrast;
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final macBarH = metrics.isMacOs ? metrics.macTitlebarHeight : 0.0;
+    final headerTopPad = math.max(0.0, metrics.headerTopOffset - macBarH);
 
-    final topInset = math.max(metrics.effectiveTopInset, 14.0);
-    final bottomInset = math.max(metrics.bottomSafeInset, 14.0);
-    final outerPadding = metrics.isMacOs
-        ? EdgeInsets.fromLTRB(12.0, math.max(metrics.effectiveTopInset, 12.0), 4.0,
-            math.max(metrics.bottomSafeInset, 12.0))
-        : EdgeInsets.fromLTRB(14.0, topInset, 12.0, bottomInset);
+    final Color flushBg = reduceTransparency
+        ? t.sidebarDocked
+        : (t.isDark
+            ? const Color(0xFF0E1624).withValues(alpha: 0.56)
+            : Colors.white.withValues(alpha: 0.54));
+    final dividerColor = GrassBagPageTransitionsBuilder.flushSidebarDividerColor(
+      t.isDark,
+      highContrast: highContrast,
+    );
 
-    final panelInner = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Authentic Apple iPadOS Settings Large Title Header (zero `<` vs `[□]` conflict!)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
-          child: SizedBox(
-            height: 40,
-            child: GrassBagGlassBarLayer(
-              tier: tier,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Expanded(
-                    child: Text(
-                      '设置',
-                      key: const ValueKey('settings-sidebar-large-title'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 26,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.6,
-                        height: 1.1,
-                        color: t.text,
+    return DecoratedBox(
+      key: const ValueKey('settings-flush-sidebar'),
+      decoration: BoxDecoration(
+        color: flushBg,
+        border: Border(
+          right: BorderSide(
+            color: dividerColor,
+            width: highContrast ? 1.0 : 0.5,
+          ),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (metrics.isMacOs && macBarH > 0) GbMacTitlebarStrip(height: macBarH),
+          // Standard Apple circular Liquid Glass Back button `<` + Settings title on the
+          // exact same `headerTopOffset` vertical baseline as the right detail pane!
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              12.0 + viewPad.left,
+              headerTopPad,
+              12.0,
+              10.0,
+            ),
+            child: SizedBox(
+              height: 44,
+              child: GrassBagGlassBarLayer(
+                tier: tier,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    GrassBagGlassCircleButton(
+                      key: const ValueKey('settings-pad-back-btn'),
+                      icon: CupertinoIcons.chevron_back,
+                      tooltip: '返回',
+                      size: 40,
+                      iconSize: 18.5,
+                      tier: tier,
+                      useOwnLayer: true,
+                      onTap: onBack,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '设置',
+                        key: const ValueKey('settings-sidebar-large-title'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.45,
+                          height: 1.1,
+                          color: t.text,
+                        ),
                       ),
                     ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          // Clean native Apple iPadOS sidebar search field (13pt radius)
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding + viewPad.left,
+              0,
+              GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
+              10,
+            ),
+            child: GrassBagFresnelGlassSurface(
+              key: const ValueKey('settings-sidebar-search-surface'),
+              isPill: false,
+              borderRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+              innerWell: true,
+              height: 36,
+              tintColor: t.isDark
+                  ? Colors.white.withValues(alpha: 0.085)
+                  : const Color(0x110E1E32),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Icon(
+                    CupertinoIcons.search,
+                    size: 14.5,
+                    color: t.text2.withValues(alpha: 0.8),
                   ),
-                  GrassBagGlassCircleButton(
-                    key: const ValueKey('settings-sidebar-toggle-btn'),
-                    icon: CupertinoIcons.sidebar_left,
-                    tooltip: '收起侧边栏 (⌘\\)',
-                    size: 36,
-                    iconSize: 15.5,
-                    tier: tier,
-                    useOwnLayer: true,
-                    onTap: onCollapse,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: CupertinoTextField(
+                      controller: searchCtrl,
+                      placeholder: '搜索设置',
+                      placeholderStyle: TextStyle(
+                        fontSize: 13.8,
+                        color: t.text3.withValues(alpha: 0.9),
+                      ),
+                      style: TextStyle(
+                        fontSize: 13.8,
+                        color: t.text,
+                      ),
+                      decoration: null,
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      onChanged: onQueryChanged,
+                    ),
+                  ),
+                  ValueListenableBuilder<String>(
+                    valueListenable: queryNotifier,
+                    builder: (_, query, __) {
+                      if (query.isEmpty) return const SizedBox.shrink();
+                      return GestureDetector(
+                        onTap: () {
+                          searchCtrl.clear();
+                          onQueryChanged('');
+                        },
+                        behavior: HitTestBehavior.opaque,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: Icon(
+                            CupertinoIcons.xmark_circle_fill,
+                            size: 15,
+                            color: t.text3.withValues(alpha: 0.85),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),
             ),
           ),
-        ),
-        // Concentric Apple iPadOS search field (`26 - 12 = 14pt` matching outer sidebar curve)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-            0,
-            GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-            10,
-          ),
-          child: GrassBagFresnelGlassSurface(
-            key: const ValueKey('settings-sidebar-search-surface'),
-            isPill: false,
-            borderRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
-            innerWell: true,
-            height: 38,
-            tintColor: t.isDark
-                ? Colors.white.withValues(alpha: 0.09)
-                : const Color(0x110E1E32),
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                Icon(
-                  CupertinoIcons.search,
-                  size: 14.5,
-                  color: t.text2.withValues(alpha: 0.8),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: CupertinoTextField(
-                    controller: searchCtrl,
-                    placeholder: '搜索设置',
-                    placeholderStyle: TextStyle(
-                      fontSize: 13.8,
-                      color: t.text3.withValues(alpha: 0.9),
-                    ),
-                    style: TextStyle(
-                      fontSize: 13.8,
-                      color: t.text,
-                    ),
-                    decoration: null,
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    onChanged: onQueryChanged,
-                  ),
-                ),
-                ValueListenableBuilder<String>(
-                  valueListenable: queryNotifier,
-                  builder: (_, query, __) {
-                    if (query.isEmpty) return const SizedBox.shrink();
-                    return GestureDetector(
-                      onTap: () {
-                        searchCtrl.clear();
-                        onQueryChanged('');
-                      },
-                      behavior: HitTestBehavior.opaque,
-                      child: Padding(
-                        padding: const EdgeInsets.only(left: 6),
-                        child: Icon(
-                          CupertinoIcons.xmark_circle_fill,
-                          size: 15,
-                          color: t.text3.withValues(alpha: 0.85),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-        Expanded(child: child),
-      ],
-    );
-
-    final Widget floatingSurface;
-    if (reduceTransparency) {
-      floatingSurface = DecoratedBox(
-        decoration: ShapeDecoration(
-          color: t.cardSolid,
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(26.0),
-            side: BorderSide(
-              color: highContrast ? t.sepStrong : t.sep,
-              width: highContrast ? 1.0 : 0.5,
-            ),
-          ),
-        ),
-        child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(26.0),
-          child: panelInner,
-        ),
-      );
-    } else if (tier == GrassBagGlassTier.liquid) {
-      floatingSurface = GrassBagGlass(
-        tier: tier,
-        borderRadius: 26.0,
-        useSheetSettings: true,
-        isDialog: false,
-        elevated: true,
-        interactiveGlow: false,
-        tintColor: t.isDark
-            ? const Color(0xFF172438).withValues(alpha: 0.46)
-            : Colors.white.withValues(alpha: 0.58),
-        clipBehavior: Clip.antiAlias,
-        child: panelInner,
-      );
-    } else {
-      floatingSurface = ClipRSuperellipse(
-        borderRadius: BorderRadius.circular(26.0),
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-          child: GrassBagFresnelGlassSurface(
-            borderRadius: 26.0,
-            elevated: true,
-            paintTopSheen: true,
-            tintColor: t.isDark
-                ? const Color(0xFF152032).withValues(alpha: 0.60)
-                : Colors.white.withValues(alpha: 0.68),
-            clipBehavior: Clip.antiAlias,
-            child: panelInner,
-          ),
-        ),
-      );
-    }
-
-    return Padding(
-      padding: outerPadding,
-      child: DecoratedBox(
-        key: const ValueKey('settings-floating-glass-sidebar'),
-        decoration: ShapeDecoration(
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(26.0),
-          ),
-          shadows: [
-            BoxShadow(
-              color: t.isDark
-                  ? const Color(0x3A040914)
-                  : const Color(0x160E2238),
-              blurRadius: 32,
-              spreadRadius: -4,
-              offset: const Offset(0, 12),
-            ),
-          ],
-        ),
-        child: floatingSurface,
+          Expanded(child: child),
+        ],
       ),
     );
   }
@@ -3941,15 +3710,9 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
     );
     final badgeColor = _higIconColor(t);
     final (selStart, selEnd) = _padSelectedAccentColors(t);
-    final rowRadius = GrassBagPageTransitionsBuilder.concentricRadius(
-      GrassBagPageTransitionsBuilder.kPadSidebarOuterRadius,
-      GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-    );
+    final rowRadius = GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius;
     const rowInnerPad = 7.5;
-    final badgeRadius = GrassBagPageTransitionsBuilder.concentricRadius(
-      rowRadius,
-      6.0,
-    );
+    const badgeRadius = GrassBagPageTransitionsBuilder.kPadSidebarIconRadius;
 
     final Color hoverBg = _hovering
         ? (t.isDark ? Colors.white.withValues(alpha: 0.08) : const Color(0x0E0E1E32))
@@ -3988,15 +3751,6 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
               shape: RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(rowRadius),
               ),
-              shadows: selected
-                  ? [
-                      BoxShadow(
-                        color: selEnd.withValues(alpha: t.isDark ? 0.38 : 0.26),
-                        blurRadius: 12,
-                        offset: const Offset(0, 3),
-                      ),
-                    ]
-                  : null,
             ),
             child: Row(
               children: [

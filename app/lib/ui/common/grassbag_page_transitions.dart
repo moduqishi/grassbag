@@ -36,7 +36,7 @@ class GrassBagPageTransitionsBuilder extends PageTransitionsBuilder {
   static const Curve kPadReverseCurve = Cubic(0.32, 0.0, 0.20, 1.0);
 
   /// Target scale for the receding underlying page when a new route pushes on Pad.
-  static const double kPadSecondaryScale = 0.965;
+  static const double kPadSecondaryScale = 0.97;
 
   /// Subtle leftward parallax fraction applied to the receding underlying page.
   static const double kPadSecondaryParallaxDx = -0.024;
@@ -56,15 +56,30 @@ class GrassBagPageTransitionsBuilder extends PageTransitionsBuilder {
   /// Continuous superellipse corner radius for centered floating Pad sheets.
   static const double kPadSheetCornerRadius = 28.0;
 
-  /// Apple iPadOS HIG Floating Sidebar outer continuous corner radius (`26pt`).
+  /// Apple iPadOS HIG Sidebar outer reference radius (kept for concentric radius math).
   static const double kPadSidebarOuterRadius = 26.0;
 
-  /// Uniform inset padding inside Floating Sidebars (`12pt` left / right / bottom).
+  /// Uniform inset padding inside Pad sidebars (`12pt`).
   static const double kPadSidebarInnerPadding = 12.0;
 
-  /// Exact concentric corner radius for items inside a `26pt` floating sidebar with
-  /// `12pt` inset padding: `concentricRadius(26.0, 12.0) == 14.0pt`.
-  static const double kPadSidebarInnerRadius = 14.0;
+  /// Apple iPadOS HIG native sidebar inner capsule corner radius (`13pt`, within 12–14pt).
+  static const double kPadSidebarInnerRadius = 13.0;
+
+  /// Apple iPadOS HIG rounded-square icon corner radius (`8pt`).
+  static const double kPadSidebarIconRadius = 8.0;
+
+  /// Delicate `0.5px` hairline vertical divider separating flush full-height sidebars
+  /// from the main canvas (`white @ 0.08` dark / `black @ 0.07` light).
+  static Color flushSidebarDividerColor(bool isDark, {bool highContrast = false}) {
+    if (highContrast) {
+      return isDark
+          ? Colors.white.withValues(alpha: 0.28)
+          : Colors.black.withValues(alpha: 0.24);
+    }
+    return isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.07);
+  }
 
   /// Apple iPadOS HIG Concentric Corner Radii formula:
   /// `R_inner = max(minRadius, R_outer - insetPadding)` so nested continuous
@@ -239,7 +254,7 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
         )!;
         final outDxFraction =
             GrassBagPageTransitionsBuilder.kPadSecondaryParallaxDx * pOut * rtlSign;
-        final outScrimAlpha = (isDark ? 0.30 : 0.14) * pOut;
+        final outScrimAlpha = (isDark ? 0.14 : 0.06) * pOut;
 
         // Incoming entrance (this page is being pushed or interactively swiped back)
         final inDxFraction = userGesture
@@ -256,11 +271,11 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
             ? 1.0
             : (pIn / GrassBagPageTransitionsBuilder.kPadIncomingFadeCutoff).clamp(0.0, 1.0);
 
-        // Soft left-edge elevation shadow & dynamic superellipse rounding visible only mid-flight.
+        // Clean zero-mud mid-flight optical edge rim & gentle corner rounding (zero dark shadow strip!).
         final inFlight = !route.isFirst && pIn < 0.996 && pIn > 0.004;
-        final shadowStrength = (1.0 - pIn).clamp(0.0, 1.0) * (pIn > 0.01 ? 1.0 : 0.0);
-        final flightRadius = inFlight ? 22.0 * (1.0 - pIn) : 0.0;
-        final outRadius = pOut > 0.005 ? 18.0 * pOut : 0.0;
+        final edgeStrength = (1.0 - pIn).clamp(0.0, 1.0) * (pIn > 0.01 ? 1.0 : 0.0);
+        final flightRadius = inFlight ? 16.0 * (1.0 - pIn) : 0.0;
+        final outRadius = pOut > 0.005 ? 14.0 * pOut : 0.0;
 
         // Keep widget tree structure 100% stable across 0..1 so stateful pushed pages
         // NEVER unmount/remount when crossing animation endpoints!
@@ -268,30 +283,10 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
             ? flightRadius
             : (outRadius > 0.5 ? outRadius : 0.0);
 
-        final List<BoxShadow>? flightShadows = (shadowStrength > 0.004 && !route.isFirst)
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: (isDark ? 0.48 : 0.22) * shadowStrength,
-                  ),
-                  blurRadius: 42.0,
-                  spreadRadius: -4.0,
-                  offset: Offset(-14.0 * rtlSign, 0.0),
-                ),
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: (isDark ? 0.22 : 0.10) * shadowStrength,
-                  ),
-                  blurRadius: 14.0,
-                  offset: Offset(-4.0 * rtlSign, 0.0),
-                ),
-              ]
-            : null;
-
-        final BorderSide flightBorder = (shadowStrength > 0.004 && !route.isFirst)
+        final BorderSide flightBorder = (edgeStrength > 0.004 && !route.isFirst)
             ? BorderSide(
                 color: (isDark ? Colors.white : Colors.black)
-                    .withValues(alpha: (isDark ? 0.09 : 0.06) * shadowStrength),
+                    .withValues(alpha: (isDark ? 0.07 : 0.05) * edgeStrength),
                 width: 0.5,
               )
             : BorderSide.none;
@@ -313,7 +308,6 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
                     borderRadius: BorderRadius.circular(effectiveRadius),
                     side: flightBorder,
                   ),
-                  shadows: flightShadows,
                 ),
                 child: ClipRSuperellipse(
                   borderRadius: BorderRadius.circular(effectiveRadius),
@@ -755,14 +749,14 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                     : GrassBagPageTransitionsBuilder.kPadForwardCurve)
                 .transform(raw);
 
-        final scrimAlpha = (t.isDark ? 0.34 : 0.16) * curved;
-        final blurSigma = (!reduceTransparency && curved > 0.02) ? 16.0 * curved : 0.0;
+        final scrimAlpha = (t.isDark ? 0.24 : 0.09) * curved;
+        final blurSigma = (!reduceTransparency && curved > 0.02) ? 10.0 * curved : 0.0;
 
         Widget backdrop = GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: dismissible ? () => Navigator.of(context).maybePop() : null,
           child: ColoredBox(
-            color: (t.isDark ? const Color(0xFF060A12) : const Color(0xFF102238))
+            color: (t.isDark ? const Color(0xFF05080F) : const Color(0xFF0E1B2B))
                 .withValues(alpha: scrimAlpha),
           ),
         );
@@ -776,8 +770,22 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
         final surfaceRim = highContrast
             ? t.sepStrong
             : (t.isDark
-                ? Colors.white.withValues(alpha: 0.11)
-                : Colors.white.withValues(alpha: 0.65));
+                ? Colors.white.withValues(alpha: 0.12)
+                : Colors.white.withValues(alpha: 0.72));
+
+        // Clean Apple iPadOS sheet depth:
+        // - Dark mode: 0 drop shadow (pure 0.5px optical rim + clean airy barrier).
+        // - Light mode: single whisper-light ambient halo (`black @ 0.065`), zero heavy grey stack!
+        final List<BoxShadow>? sheetShadows = t.isDark
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.065),
+                  blurRadius: 28,
+                  spreadRadius: -4,
+                  offset: const Offset(0, 10),
+                ),
+              ];
 
         if (isPad) {
           final sheetScale = reduceMotion
@@ -793,50 +801,17 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           final Widget glassSurface;
           if (reduceTransparency) {
             glassSurface = DecoratedBox(
+              key: const ValueKey('grassbag-pad-sheet-outer-deco'),
               decoration: ShapeDecoration(
                 color: t.cardSolid,
                 shape: RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(borderRadius),
                   side: BorderSide(color: surfaceRim, width: highContrast ? 1.0 : 0.5),
                 ),
+                shadows: sheetShadows,
               ),
               child: ClipRSuperellipse(
                 borderRadius: BorderRadius.circular(borderRadius),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: cachedBody!,
-                ),
-              ),
-            );
-          } else if (tier == GrassBagGlassTier.liquid) {
-            // Genuine PR #167 / Kyant0 optical Liquid Glass centered floating sheet
-            glassSurface = DecoratedBox(
-              decoration: ShapeDecoration(
-                shape: RoundedSuperellipseBorder(
-                  borderRadius: BorderRadius.circular(borderRadius),
-                ),
-                shadows: [
-                  BoxShadow(
-                    color: t.isDark
-                        ? const Color(0x48030710)
-                        : const Color(0x1C0E2238),
-                    blurRadius: 42,
-                    spreadRadius: -6,
-                    offset: const Offset(0, 18),
-                  ),
-                ],
-              ),
-              child: GrassBagGlass(
-                tier: tier,
-                borderRadius: borderRadius,
-                useSheetSettings: true,
-                isDialog: true,
-                elevated: true,
-                interactiveGlow: false,
-                tintColor: t.isDark
-                    ? const Color(0xFF141E30).withValues(alpha: 0.74)
-                    : Colors.white.withValues(alpha: 0.78),
-                clipBehavior: Clip.antiAlias,
                 child: Material(
                   type: MaterialType.transparency,
                   child: cachedBody!,
@@ -844,34 +819,34 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
               ),
             );
           } else {
-            // Luminous frosted translucent glass sheet with real backdrop blur + Fresnel rim
+            // Crisp translucent optical glass sheet with real BackdropFilter blur + 0.5px rim:
+            // ZERO heavy/stacked dark-mode shadows, whisper-light ambient halo in Light Mode!
+            final sheetBlur = tier == GrassBagGlassTier.liquid ? 30.0 : 24.0;
+            final sheetTint = t.isDark
+                ? const Color(0xFF141E30).withValues(
+                    alpha: tier == GrassBagGlassTier.liquid ? 0.80 : 0.78,
+                  )
+                : Colors.white.withValues(
+                    alpha: tier == GrassBagGlassTier.liquid ? 0.86 : 0.84,
+                  );
             glassSurface = DecoratedBox(
+              key: const ValueKey('grassbag-pad-sheet-outer-deco'),
               decoration: ShapeDecoration(
                 shape: RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.circular(borderRadius),
+                  side: BorderSide(color: surfaceRim, width: 0.5),
                 ),
-                shadows: [
-                  BoxShadow(
-                    color: t.isDark
-                        ? const Color(0x48030710)
-                        : const Color(0x1A0E2238),
-                    blurRadius: 38,
-                    spreadRadius: -6,
-                    offset: const Offset(0, 16),
-                  ),
-                ],
+                shadows: sheetShadows,
               ),
               child: ClipRSuperellipse(
                 borderRadius: BorderRadius.circular(borderRadius),
                 child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                  filter: ui.ImageFilter.blur(sigmaX: sheetBlur, sigmaY: sheetBlur),
                   child: GrassBagFresnelGlassSurface(
                     borderRadius: borderRadius,
-                    elevated: true,
-                    paintTopSheen: true,
-                    tintColor: t.isDark
-                        ? const Color(0xFF141E2F).withValues(alpha: 0.60)
-                        : Colors.white.withValues(alpha: 0.66),
+                    elevated: false,
+                    paintTopSheen: false,
+                    tintColor: sheetTint,
                     clipBehavior: Clip.antiAlias,
                     child: Material(
                       type: MaterialType.transparency,
@@ -1128,26 +1103,16 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                     Align(alignment: Alignment.centerLeft, child: leading!),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 68),
-                    child: GrassBagGlass(
-                      tier: tier,
-                      useOwnLayer: true,
-                      elevated: true,
-                      borderRadius: 999,
-                      height: 36,
-                      padding: const EdgeInsets.symmetric(horizontal: 18),
-                      child: Center(
-                        widthFactor: 1.0,
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: -0.25,
-                            color: t.text,
-                          ),
-                        ),
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.3,
+                        color: t.text,
                       ),
                     ),
                   ),
@@ -1171,18 +1136,11 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                                               .toColor()
                                           : t.primary;
                                       return Container(
-                                        height: 36,
+                                        height: 34,
                                         padding: const EdgeInsets.symmetric(horizontal: 16),
                                         decoration: ShapeDecoration(
                                           color: pillColor,
                                           shape: const StadiumBorder(),
-                                          shadows: [
-                                            BoxShadow(
-                                              color: pillColor.withValues(alpha: 0.28),
-                                              blurRadius: 10,
-                                              offset: const Offset(0, 3),
-                                            ),
-                                          ],
                                         ),
                                         child: Center(
                                           widthFactor: 1.0,

@@ -19,17 +19,15 @@ import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 
-/// Refined `dsh-Go × macOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: docked sidebar).
+/// Refined `dsh-Go × iPadOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: full-height flush sidebar).
 class SessionsSidebar extends ConsumerStatefulWidget {
   const SessionsSidebar({
     super.key,
     required this.isTabletDocked,
     this.dockedWidth = 280.0,
+    this.reserveLeadingToggleSpace = false,
     this.onCloseDrawer,
     this.backHandlerNotifier,
-    this.onOpenWorkbench,
-    this.onOpenMiniApps,
-    this.workbenchOpen = false,
     required this.onOpenTerminal,
     required this.onOpenFeatures,
     required this.onOpenSettings,
@@ -38,11 +36,9 @@ class SessionsSidebar extends ConsumerStatefulWidget {
 
   final bool isTabletDocked;
   final double dockedWidth;
+  final bool reserveLeadingToggleSpace;
   final VoidCallback? onCloseDrawer;
   final ValueNotifier<bool Function()?>? backHandlerNotifier;
-  final VoidCallback? onOpenWorkbench;
-  final VoidCallback? onOpenMiniApps;
-  final bool workbenchOpen;
   final VoidCallback onOpenTerminal;
   final VoidCallback onOpenFeatures;
   final VoidCallback onOpenSettings;
@@ -821,12 +817,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     }
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final dockMetrics = GbViewportMetrics.of(context);
     final viewPad = MediaQuery.viewPaddingOf(context);
     final topInset = viewPad.top;
     final botInset = viewPad.bottom;
-    final leftInset = widget.isTabletDocked ? 0.0 : viewPad.left;
+    final leftInset = viewPad.left;
     final topPad = 4.0;
     final botPad = 4.0;
+    final dockedMacBarH = GrassBagAppleNativeUi.isMacOs ? dockMetrics.macTitlebarHeight : 0.0;
+    final dockedHeaderTopPad = math.max(0.0, dockMetrics.headerTopOffset - dockedMacBarH);
 
     _ensureFlatItems(
       sessions: state.sessions,
@@ -889,31 +888,33 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
     final content = Column(
       children: [
-        if (GrassBagAppleNativeUi.isMacOs)
-          const GbMacTitlebarStrip(height: 28),
-        // Brand Header: Cute GrassBag Mascot directly beside wordmark (non-destructive tap:
-        // scrolls session list to top & dismisses search focus without wiping current chat!)
+        if (GrassBagAppleNativeUi.isMacOs && dockedMacBarH > 0)
+          GbMacTitlebarStrip(height: dockedMacBarH),
+        // Brand Header: aligned on the EXACT same 44pt vertical baseline (`headerTopOffset`)
+        // as the permanently anchored top-left `sidebar.left` button and top-right `sidebar.right`!
         Padding(
           padding: EdgeInsets.fromLTRB(
-            (widget.isTabletDocked ? 12 : 16) + leftInset,
-            GrassBagAppleNativeUi.isMacOs ? 8.0 : topPad + 10,
-            widget.isTabletDocked ? 10 : 12,
+            (widget.isTabletDocked
+                    ? (widget.reserveLeadingToggleSpace ? 66.0 : 14.0)
+                    : 16.0) +
+                leftInset,
+            widget.isTabletDocked
+                ? dockedHeaderTopPad
+                : (GrassBagAppleNativeUi.isMacOs ? 8.0 : topPad + 10),
+            widget.isTabletDocked ? 12.0 : 12.0,
             10,
           ),
           child: SizedBox(
-            height: widget.isTabletDocked ? 40 : 44,
+            height: 44,
             child: LayoutBuilder(
               builder: (context, headerBox) {
                 final isDocked = widget.isTabletDocked;
-                // Short phone drawers and docked iPad sidebars (where the top floating
-                // toolbar already provides a dedicated New Chat button) use the compact
-                // icon pill so the bold "GrassBag" Large Title never truncates.
                 final compactNewChat =
-                    (isDocked ? headerBox.maxWidth < 292 : headerBox.maxWidth < 248) ||
+                    (isDocked ? headerBox.maxWidth < 216 : headerBox.maxWidth < 248) ||
                         MediaQuery.textScalerOf(context).scale(12) > 16;
-                final iconBtnVisual = isDocked ? 30.0 : 36.0;
-                final iconBtnHitW = isDocked ? 32.0 : 44.0;
-                final iconBtnHitH = isDocked ? 36.0 : 44.0;
+                final iconBtnVisual = isDocked ? 32.0 : 36.0;
+                final iconBtnHitW = isDocked ? 34.0 : 44.0;
+                final iconBtnHitH = isDocked ? 40.0 : 44.0;
                 final actionGap = isDocked ? 6.0 : 10.0;
 
                 return Row(
@@ -941,7 +942,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         child: Row(
                           children: [
                             GrassBagMascot(
-                              size: isDocked ? (widget.dockedWidth >= 268.0 ? 25 : 23) : 27,
+                              size: isDocked ? (headerBox.maxWidth >= 188.0 ? 24 : 22) : 27,
                             ),
                             SizedBox(width: isDocked ? 7 : 8),
                             Flexible(
@@ -952,13 +953,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: isDocked
-                                      ? (widget.dockedWidth >= 268.0 ? 18.5 : 15.0)
+                                      ? (headerBox.maxWidth >= 188.0 ? 17.5 : 15.0)
                                       : 16.5,
-                                  fontWeight: isDocked && widget.dockedWidth >= 268.0
+                                  fontWeight: isDocked && headerBox.maxWidth >= 188.0
                                       ? FontWeight.w700
                                       : FontWeight.w600,
-                                  letterSpacing: isDocked && widget.dockedWidth >= 268.0
-                                      ? -0.45
+                                  letterSpacing: isDocked && headerBox.maxWidth >= 188.0
+                                      ? -0.4
                                       : -0.35,
                                   color: t.text,
                                 ),
@@ -1005,8 +1006,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             color: state.isTemporaryChat
                                 ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.14)
                                 : (t.isDark
-                                    ? Colors.white.withValues(alpha: 0.09)
-                                    : Colors.black.withValues(alpha: 0.055)),
+                                    ? Colors.white.withValues(alpha: 0.08)
+                                    : Colors.black.withValues(alpha: 0.05)),
                             shape: CircleBorder(
                               side: state.isTemporaryChat
                                   ? BorderSide(
@@ -1041,14 +1042,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         onTap: () => unawaited(_startNewChatFromDrawer()),
                         child: Container(
                           constraints: BoxConstraints(
-                            minHeight: isDocked ? 30 : 34,
+                            minHeight: isDocked ? 32 : 34,
                             minWidth: compactNewChat ? 32 : 0,
                           ),
                           padding: compactNewChat
-                              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 5)
+                              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
                               : EdgeInsets.symmetric(
-                                  horizontal: isDocked ? 8.5 : 12,
-                                  vertical: isDocked ? 5 : 6,
+                                  horizontal: isDocked ? 10 : 12,
+                                  vertical: isDocked ? 6 : 6,
                                 ),
                           decoration: ShapeDecoration(
                             color: t.primary,
@@ -1060,17 +1061,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             children: [
                               Icon(
                                 CupertinoIcons.square_pencil,
-                                size: isDocked ? 13.5 : 14.5,
+                                size: isDocked ? 14.0 : 14.5,
                                 color: t.onPrimary,
                               ),
                               if (!compactNewChat) ...[
-                                SizedBox(width: isDocked ? 3.5 : 5),
+                                SizedBox(width: isDocked ? 4 : 5),
                                 Text(
                                   '新对话',
                                   maxLines: 1,
                                   softWrap: false,
                                   style: TextStyle(
-                                    fontSize: isDocked ? 11.5 : 12,
+                                    fontSize: isDocked ? 12 : 12,
                                     fontWeight: FontWeight.w600,
                                     color: t.onPrimary,
                                   ),
@@ -1081,37 +1082,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         ),
                       ),
                     ),
-                    if (isDocked) ...[
-                      SizedBox(width: actionGap),
-                      Tooltip(
-                        message: '收起侧边栏',
-                        child: GrassBagSpringTap(
-                          onTap: () => ctrl.setTabletSidebarOpen(false),
-                          pressedScale: 0.90,
-                          isCircle: true,
-                          minHitWidth: iconBtnHitW,
-                          minHitHeight: iconBtnHitH,
-                          enablePointerGlow: false,
-                          haptic: true,
-                          child: Container(
-                            width: iconBtnVisual,
-                            height: iconBtnVisual,
-                            alignment: Alignment.center,
-                            decoration: ShapeDecoration(
-                              color: t.isDark
-                                  ? Colors.white.withValues(alpha: 0.09)
-                                  : Colors.black.withValues(alpha: 0.055),
-                              shape: CircleBorder(
-                                side: state.glassTier == GrassBagGlassTier.solid
-                                    ? BorderSide(color: t.sep, width: 0.65)
-                                    : BorderSide.none,
-                              ),
-                            ),
-                            child: Icon(CupertinoIcons.sidebar_left, size: 14.5, color: t.text2),
-                          ),
-                        ),
-                      ),
-                    ],
                   ],
                 );
               },
@@ -1119,13 +1089,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
-        // Unified Search Bar: concentric `14pt` superellipse on Pad Floating Sidebar
-        // (`26 - 12 = 14pt`), untouched Liquid Glass pill search bar on Phone!
+        // Unified Search Bar: clean 13pt Apple sidebar search capsule on Pad,
+        // untouched Liquid Glass pill search bar on Phone!
         Padding(
           padding: EdgeInsets.fromLTRB(
-            widget.isTabletDocked
-                ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
-                : 14,
+            (widget.isTabletDocked
+                    ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
+                    : 14.0) +
+                leftInset,
             2,
             widget.isTabletDocked
                 ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
@@ -1268,35 +1239,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             },
           ),
         ),
-
-        // Apple iPadOS HIG Quick-Switch Navigation Section (Pad Docked Sidebar only):
-        // 1-tap access to Chat, Workspace, Mini-Apps, and Settings without hunting corner menus!
-        if (widget.isTabletDocked &&
-            widget.dockedWidth >= 256.0 &&
-            state.searchQuery.trim().isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-            child: _PadSidebarQuickNav(
-              workbenchActive: widget.workbenchOpen,
-              onSelectChat: () {
-                if (widget.workbenchOpen && widget.onOpenWorkbench != null) {
-                  widget.onOpenWorkbench!();
-                }
-                if (_listScrollCtrl.hasClients && _listScrollCtrl.offset > 2.0) {
-                  unawaited(
-                    _listScrollCtrl.animateTo(
-                      0.0,
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                    ),
-                  );
-                }
-              },
-              onToggleWorkbench: widget.onOpenWorkbench,
-              onOpenMiniApps: widget.onOpenMiniApps ?? widget.onOpenFeatures,
-              onOpenSettings: widget.onOpenSettings,
-            ),
-          ),
 
         // Horizontal Editorial Filter Pills with workspace-scoped live counts & right-edge fade cue
         Builder(
@@ -2477,11 +2419,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
         Padding(
           padding: widget.isTabletDocked
-              ? const EdgeInsets.fromLTRB(
-                  GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
+              ? EdgeInsets.fromLTRB(
+                  GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding + leftInset,
                   6,
                   GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-                  GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
+                  math.max(botInset, GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding),
                 )
               : EdgeInsets.fromLTRB(10, 4, 10, botPad > 0 ? botPad + 4 : 10),
           child: LayoutBuilder(
@@ -2676,96 +2618,40 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     );
 
     if (widget.isTabletDocked) {
-      // Apple iPadOS 27 Floating Inset Optical Liquid Glass Sidebar for Tablet & Desktop:
-      // floats with clean inset margins, 26pt superellipse corners, and genuine optical
-      // Liquid Glass refraction instead of a flat opaque wall welded to the left edge.
+      // Authentic Full-Height Flush Apple iPadOS Sidebar (Notes / Mail / Files style):
+      // edge-to-edge on top, left & bottom, subtle translucent surface separation,
+      // single 0.5px delicate right hairline divider, ZERO floating frame & ZERO drop shadow!
       final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
       final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
       final reduceTransparency =
           GlassAccessibilityData.of(context).reduceTransparency ||
           effectiveTier == GrassBagGlassTier.solid ||
           highContrast;
-      final floatTop = GrassBagAppleNativeUi.isMacOs
-          ? 8.0
-          : math.max(topInset, 12.0);
-      final floatBottom = math.max(botInset, 12.0);
 
-      final Widget dockSurface;
-      if (reduceTransparency) {
-        dockSurface = DecoratedBox(
-          decoration: ShapeDecoration(
-            color: t.cardSolid,
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(26.0),
-              side: BorderSide(
-                color: highContrast ? t.sepStrong : t.sep,
+      final Color flushBg = reduceTransparency
+          ? t.sidebarDocked
+          : (t.isDark
+              ? const Color(0xFF0E1624).withValues(alpha: 0.56)
+              : Colors.white.withValues(alpha: 0.54));
+      final dividerColor = GrassBagPageTransitionsBuilder.flushSidebarDividerColor(
+        t.isDark,
+        highContrast: highContrast,
+      );
+
+      return SizedBox(
+        width: widget.dockedWidth,
+        child: DecoratedBox(
+          key: const ValueKey('sessions-flush-docked-sidebar'),
+          decoration: BoxDecoration(
+            color: flushBg,
+            border: Border(
+              right: BorderSide(
+                color: dividerColor,
                 width: highContrast ? 1.0 : 0.5,
               ),
             ),
           ),
-          child: ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(26.0),
-            child: RepaintBoundary(child: content),
-          ),
-        );
-      } else if (effectiveTier == GrassBagGlassTier.liquid) {
-        dockSurface = GrassBagGlass(
-          tier: state.glassTier,
-          borderRadius: 26.0,
-          useSheetSettings: true,
-          isDialog: false,
-          elevated: true,
-          interactiveGlow: false,
-          tintColor: t.isDark
-              ? const Color(0xFF172438).withValues(alpha: 0.44)
-              : Colors.white.withValues(alpha: 0.56),
-          clipBehavior: Clip.antiAlias,
           child: RepaintBoundary(child: content),
-        );
-      } else {
-        dockSurface = ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(26.0),
-          child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-            child: GrassBagFresnelGlassSurface(
-              borderRadius: 26.0,
-              elevated: true,
-              paintTopSheen: true,
-              tintColor: t.isDark
-                  ? const Color(0xFF152032).withValues(alpha: 0.58)
-                  : Colors.white.withValues(alpha: 0.66),
-              clipBehavior: Clip.antiAlias,
-              child: RepaintBoundary(child: content),
-            ),
-          ),
-        );
-      }
-
-      final floatLeft = widget.dockedWidth <= 252.0 ? 6.0 : 10.0;
-      final floatRight = widget.dockedWidth <= 252.0 ? 4.0 : 6.0;
-      return SizedBox(
-        width: widget.dockedWidth,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(floatLeft, floatTop, floatRight, floatBottom),
-          child: DecoratedBox(
-            key: const ValueKey('sessions-floating-docked-sidebar'),
-            decoration: ShapeDecoration(
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(26.0),
-              ),
-              shadows: [
-                BoxShadow(
-                  color: t.isDark
-                      ? const Color(0x38040914)
-                      : const Color(0x160E2238),
-                  blurRadius: 30,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 12),
-                ),
-              ],
-            ),
-            child: dockSurface,
-          ),
         ),
       );
     }
@@ -2837,228 +2723,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         botInset > 0 ? botInset + 6 : 10,
       ),
       child: drawerSurface,
-    );
-  }
-}
-
-/// Apple iPadOS HIG 4-destination quick-switch bar mounted in the docked Pad sidebar
-/// for effortless 1-tap navigation between Chat, Workspace, Mini-Apps, and Settings.
-class _PadSidebarQuickNav extends StatelessWidget {
-  const _PadSidebarQuickNav({
-    required this.workbenchActive,
-    required this.onSelectChat,
-    this.onToggleWorkbench,
-    required this.onOpenMiniApps,
-    required this.onOpenSettings,
-  });
-
-  final bool workbenchActive;
-  final VoidCallback onSelectChat;
-  final VoidCallback? onToggleWorkbench;
-  final VoidCallback onOpenMiniApps;
-  final VoidCallback onOpenSettings;
-
-  @override
-  Widget build(BuildContext context) {
-    final items = <({
-      Key key,
-      IconData icon,
-      Color color,
-      String label,
-      bool active,
-      VoidCallback onTap,
-    })>[
-      (
-        key: const ValueKey('pad-sidebar-nav-chat'),
-        icon: CupertinoIcons.chat_bubble_2_fill,
-        color: const Color(0xFF0A84FF),
-        label: '对话',
-        active: !workbenchActive,
-        onTap: onSelectChat,
-      ),
-      (
-        key: const ValueKey('pad-sidebar-nav-workspace'),
-        icon: CupertinoIcons.folder_fill,
-        color: const Color(0xFF00A8B5),
-        label: '工作区',
-        active: workbenchActive,
-        onTap: onToggleWorkbench ?? onSelectChat,
-      ),
-      (
-        key: const ValueKey('pad-sidebar-nav-miniapps'),
-        icon: CupertinoIcons.square_grid_2x2_fill,
-        color: const Color(0xFFAF52DE),
-        label: '小程序',
-        active: false,
-        onTap: onOpenMiniApps,
-      ),
-      (
-        key: const ValueKey('pad-sidebar-nav-settings'),
-        icon: CupertinoIcons.gear_solid,
-        color: const Color(0xFF5E5CE6),
-        label: '设置',
-        active: false,
-        onTap: onOpenSettings,
-      ),
-    ];
-
-    return Column(
-      key: const ValueKey('pad-sidebar-quick-nav'),
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            Expanded(child: _PadSidebarQuickNavTile(item: items[0])),
-            const SizedBox(width: 6),
-            Expanded(child: _PadSidebarQuickNavTile(item: items[1])),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            Expanded(child: _PadSidebarQuickNavTile(item: items[2])),
-            const SizedBox(width: 6),
-            Expanded(child: _PadSidebarQuickNavTile(item: items[3])),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-class _PadSidebarQuickNavTile extends StatefulWidget {
-  const _PadSidebarQuickNavTile({required this.item});
-
-  final ({
-    Key key,
-    IconData icon,
-    Color color,
-    String label,
-    bool active,
-    VoidCallback onTap,
-  }) item;
-
-  @override
-  State<_PadSidebarQuickNavTile> createState() => _PadSidebarQuickNavTileState();
-}
-
-class _PadSidebarQuickNavTileState extends State<_PadSidebarQuickNavTile> {
-  bool _hovering = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final item = widget.item;
-    final active = item.active;
-    final bg = active
-        ? null
-        : (_hovering
-            ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : Colors.white.withValues(alpha: 0.85))
-            : (t.isDark ? Colors.white.withValues(alpha: 0.055) : Colors.white.withValues(alpha: 0.58)));
-
-    final hsl = HSLColor.fromColor(t.primary);
-    final activeGradStart = t.isDark
-        ? hsl
-            .withLightness(math.min(hsl.lightness, 0.48))
-            .withSaturation(math.max(hsl.saturation, 0.78))
-            .toColor()
-        : t.primaryHi;
-    final activeGradEnd = t.isDark
-        ? hsl
-            .withLightness(math.min(hsl.lightness, 0.39))
-            .withSaturation(math.max(hsl.saturation, 0.82))
-            .toColor()
-        : t.primary;
-
-    final tileRadius = GrassBagPageTransitionsBuilder.concentricRadius(
-      GrassBagPageTransitionsBuilder.kPadSidebarOuterRadius,
-      GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
-    );
-    final badgeRadius = GrassBagPageTransitionsBuilder.concentricRadius(
-      tileRadius,
-      6.0,
-    );
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) {
-        if (mounted) setState(() => _hovering = false);
-      },
-      child: GrassBagSpringTap(
-        key: item.key,
-        onTap: item.onTap,
-        pressedScale: 0.96,
-        borderRadius: tileRadius,
-        enablePointerGlow: false,
-        haptic: true,
-        child: AnimatedContainer(
-          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
-          curve: Curves.easeOutCubic,
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 7.5),
-          decoration: ShapeDecoration(
-            gradient: active
-                ? LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [activeGradStart, activeGradEnd],
-                  )
-                : null,
-            color: bg,
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(tileRadius),
-              side: active
-                  ? BorderSide.none
-                  : BorderSide(
-                      color: t.isDark
-                          ? Colors.white.withValues(alpha: 0.08)
-                          : const Color(0x120E1E32),
-                      width: 0.5,
-                    ),
-            ),
-            shadows: active
-                ? [
-                    BoxShadow(
-                      color: activeGradEnd.withValues(alpha: 0.32),
-                      blurRadius: 10,
-                      offset: const Offset(0, 3),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 24,
-                height: 24,
-                alignment: Alignment.center,
-                decoration: ShapeDecoration(
-                  color: active ? Colors.white.withValues(alpha: 0.22) : item.color,
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(badgeRadius),
-                  ),
-                ),
-                child: Icon(item.icon, size: 13, color: Colors.white),
-              ),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.8,
-                    fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                    letterSpacing: -0.15,
-                    color: active ? Colors.white : t.text,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

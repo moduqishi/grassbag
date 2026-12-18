@@ -780,6 +780,82 @@ void main() {
 
     expect(uncaughtErrors, isEmpty);
   });
+
+  test('reconnectNow() during an in-flight connect rejected with 401/403 stays in needsAuth without reconnecting',
+      () async {
+    for (final statusCode in [HttpStatus.unauthorized, HttpStatus.forbidden]) {
+      var wsAttempts = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        if (req.uri.path.contains('/stream')) {
+          wsAttempts++;
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+        req.response.statusCode = statusCode;
+        await req.response.close();
+      });
+
+      final transport = GbridgeHttpTransport(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+          token: 'bad-token',
+        ),
+      );
+      final stream = GbridgeStreamClient(
+        transport,
+        autoReconnect: true,
+      );
+      addTearDown(() async {
+        await stream.dispose();
+        transport.close();
+      });
+
+      final firstConnect = stream.connect().then<void>((_) {}, onError: (_) {});
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      // Queues `_pendingImmediateReconnect = true` while handshake is in flight.
+      stream.reconnectNow();
+      await firstConnect;
+      final attemptsAtSettle = wsAttempts;
+
+      // Give queued microtasks and timers a chance to fire if the guard were broken.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(stream.phase, ConnectionPhase.needsAuth, reason: 'HTTP $statusCode must stay in needsAuth');
+      expect(wsAttempts, attemptsAtSettle, reason: 'HTTP $statusCode must not trigger a deferred reconnectNow()');
+    }
+  });
+
+  test('transport_web.dart clears _pendingImmediateReconnect on auth rejection and guards needsAuth in finally', () {
+    final candidate = File('lib/src/transport_web.dart');
+    final webFile = candidate.existsSync()
+        ? candidate
+        : File('packages/gbridge-client-dart/lib/src/transport_web.dart');
+    expect(webFile.existsSync(), isTrue, reason: 'transport_web.dart must be readable');
+    final source = webFile.readAsStringSync();
+
+    final authRejectedBlock = RegExp(
+      r'if\s*\(isAuthRejected\)\s*\{[^}]*_pendingImmediateReconnect\s*=\s*false;[^}]*_setPhase\(ConnectionPhase\.needsAuth\);[^}]*\}',
+      dotAll: true,
+    );
+    expect(authRejectedBlock.hasMatch(source), isTrue,
+        reason: 'transport_web.dart must clear _pendingImmediateReconnect when isAuthRejected');
+
+    final revokedBlock = RegExp(
+      r'if\s*\(isRevoked\)\s*\{[^}]*_pendingImmediateReconnect\s*=\s*false;[^}]*_setPhase\(ConnectionPhase\.needsAuth\);[^}]*\}',
+      dotAll: true,
+    );
+    expect(revokedBlock.hasMatch(source), isTrue,
+        reason: 'transport_web.dart must clear _pendingImmediateReconnect when isRevoked');
+
+    final finallyGuard = RegExp(
+      r'if\s*\(_activeConnects\s*==\s*0\s*&&\s*_pendingImmediateReconnect\)\s*\{[^}]*'
+      r'_phase\s*!=\s*ConnectionPhase\.needsAuth[^}]*scheduleMicrotask\(reconnectNow\);',
+      dotAll: true,
+    );
+    expect(finallyGuard.hasMatch(source), isTrue,
+        reason: 'transport_web.dart finally block must not schedule reconnectNow() when phase is needsAuth');
+  });
 }
 
 class _FakeTimer implements Timer {

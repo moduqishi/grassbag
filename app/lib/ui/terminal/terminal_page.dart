@@ -1483,7 +1483,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       return;
     }
     if (res['ok'] != true) {
+      final isIosLightweight = GrassBagNativeBridge.instance.isIosNative &&
+          ref.read(appProvider).nativeRuntimeStatus.executorMode == 'nodemobile-only';
       setState(() => tab.exited = true);
+      if (isIosLightweight) {
+        return;
+      }
       tab.terminal.write('\x1b[31m启动本机 Shell 失败：${res['error'] ?? '未知错误'}\x1b[0m\r\n');
       return;
     }
@@ -1989,7 +1994,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final media = MediaQuery.of(context);
     final envLabel = switch (activeTab.backend) {
       _TermBackend.remoteWs => '实时远程 PTY',
-      _TermBackend.androidLocal => 'Android 本机 Shell',
+      _TermBackend.androidLocal => GrassBagNativeBridge.instance.isIosNative
+          ? (ref.read(appProvider).nativeRuntimeStatus.executorMode == 'nodemobile-only'
+              ? '轻量模式（无本机 Shell）'
+              : 'iOS 本机 Shell')
+          : 'Android 本机 Shell',
       _TermBackend.simulated =>
         ref.read(appProvider).activeHost.isLocal ? '未连接本机引擎' : '等待连接远程主机',
     };
@@ -2256,12 +2265,19 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           glassTier: s.glassTier,
           activeHostName: s.activeHost.name,
           isLocalHost: s.activeHost.isLocal,
+          executorMode: s.nativeRuntimeStatus.executorMode,
+          hasPairedRemoteHosts: s.hosts.any((h) => !h.isLocal),
         ),
       ),
     );
     final glassTier = slice.glassTier;
     final t = GrassBagTokens.of(context);
     final tab = _tabs[_activeIndex];
+    final isIosLocal = !kIsWeb && GrassBagNativeBridge.instance.isIosNative;
+    final isIosLightweightLocal =
+        isIosLocal && slice.isLocalHost && slice.executorMode == 'nodemobile-only';
+    final showLightweightGuidance =
+        isIosLightweightLocal && tab.backend != _TermBackend.remoteWs;
     final botPad = MediaQuery.viewPaddingOf(context).bottom;
     final restingBottomMargin = botPad > 0 ? botPad + 8.0 : 14.0;
 
@@ -2351,9 +2367,10 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final headerActions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (tab.exited ||
-            tab.disconnected ||
-            tab.backend == _TermBackend.simulated) ...[
+        if (!showLightweightGuidance &&
+            (tab.exited ||
+                tab.disconnected ||
+                tab.backend == _TermBackend.simulated)) ...[
           GrassBagGlassCircleButton(
             icon: CupertinoIcons.refresh,
             iconSize: 17,
@@ -2379,23 +2396,25 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           ),
           const SizedBox(width: 8),
         ],
-        Builder(
-          builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
-            icon: CupertinoIcons.quote_bubble,
-            iconSize: 16,
-            tooltip: '引用终端输出到对话',
-            tier: glassTier,
-            useOwnLayer: false,
-            onTap: () {
-              final box = quoteBtnCtx.findRenderObject();
-              final rect = (box is RenderBox && box.hasSize && box.attached)
-                  ? (box.localToGlobal(Offset.zero) & box.size)
-                  : null;
-              _handleHeaderQuoteTap(rect);
-            },
+        if (!showLightweightGuidance) ...[
+          Builder(
+            builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
+              icon: CupertinoIcons.quote_bubble,
+              iconSize: 16,
+              tooltip: '引用终端输出到对话',
+              tier: glassTier,
+              useOwnLayer: false,
+              onTap: () {
+                final box = quoteBtnCtx.findRenderObject();
+                final rect = (box is RenderBox && box.hasSize && box.attached)
+                    ? (box.localToGlobal(Offset.zero) & box.size)
+                    : null;
+                _handleHeaderQuoteTap(rect);
+              },
+            ),
           ),
-        ),
-        const SizedBox(width: 8),
+          const SizedBox(width: 8),
+        ],
         Builder(
           builder: (btnCtx) => GrassBagGlassCircleButton(
             icon: CupertinoIcons.ellipsis,
@@ -2427,7 +2446,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
+                        showLightweightGuidance
+                            ? '轻量模式 · 未启用本机 iSH'
+                            : '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2),
@@ -2440,13 +2461,32 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             else
               GrassBagUnifiedHeader(
                 title: '终端',
-                subtitle: '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
+                subtitle: showLightweightGuidance
+                    ? '轻量模式 · 未启用本机 iSH'
+                    : '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
                 tier: glassTier,
                 floating: false,
-                minTrailingSlots: 3,
+                minTrailingSlots: showLightweightGuidance ? 1 : 3,
                 onBack: handleBackToChat,
                 trailing: headerActions,
               ),
+                if (showLightweightGuidance)
+                  Expanded(
+                    child: _IosLightweightTerminalGuidance(
+                      tier: glassTier,
+                      hasPairedRemoteHosts: slice.hasPairedRemoteHosts,
+                      bottomPadding: restingBottomMargin + 24.0,
+                      onConnectRemote: () {
+                        if (slice.hasPairedRemoteHosts) {
+                          showHostQuickSheet(context, ref);
+                        } else {
+                          showPairComputerSheet(context);
+                        }
+                      },
+                      onPairNew: () => showPairComputerSheet(context),
+                    ),
+                  )
+                else ...[
                 SizedBox(
                   height: 42,
                   child: ListView.separated(
@@ -3667,6 +3707,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                     }(),
                   ),
                 ),
+                ],
               ],
             ),
             if (!widget.embedded)
@@ -3688,6 +3729,140 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           body: bodyStack,
         ),
       ),
+    );
+  }
+}
+
+/// Non-error Liquid Glass empty-state guidance shown on iOS/iPadOS lightweight
+/// (`nodemobile-only`) builds where no local iSH shell is bundled.
+class _IosLightweightTerminalGuidance extends StatelessWidget {
+  const _IosLightweightTerminalGuidance({
+    required this.tier,
+    required this.hasPairedRemoteHosts,
+    required this.bottomPadding,
+    required this.onConnectRemote,
+    required this.onPairNew,
+  });
+
+  final GrassBagGlassTier tier;
+  final bool hasPairedRemoteHosts;
+  final double bottomPadding;
+  final VoidCallback onConnectRemote;
+  final VoidCallback onPairNew;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isWide = MediaQuery.sizeOf(context).width >= 600;
+    return LayoutBuilder(
+      builder: (context, viewport) {
+        final minHeight = math.max(0.0, viewport.maxHeight - bottomPadding - 24.0);
+        return SingleChildScrollView(
+          physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+          padding: EdgeInsets.fromLTRB(isWide ? 40 : 28, 24, isWide ? 40 : 28, bottomPadding),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 420,
+                minHeight: minHeight,
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  GrassBagFresnelGlassSurface(
+                    borderRadius: 20,
+                    innerWell: true,
+                    tintColor: t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                    width: 68,
+                    height: 68,
+                    alignment: Alignment.center,
+                    child: Icon(
+                      CupertinoIcons.chevron_left_slash_chevron_right,
+                      size: 28,
+                      color: t.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    tintColor: t.primarySoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4.5),
+                    child: Text(
+                      'NodeMobile 24 · 轻量模式',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.1,
+                        color: t.primary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    '本机未启用交互式终端',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.4,
+                      height: 1.25,
+                      color: t.text,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '当前 iOS / iPadOS 为轻量模式（未内置 iSH）。\n如需完整 Linux 终端与命令行工具，\n请连接已配对的 Mac 或 Linux 主机。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.52,
+                      color: t.text2,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 280),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        GrassBagPrimaryGlassButton(
+                          key: const ValueKey('term-lightweight-connect-remote-btn'),
+                          label: hasPairedRemoteHosts ? '切换远程主机' : '连接远程主机',
+                          icon: CupertinoIcons.desktopcomputer,
+                          tier: tier,
+                          onTap: onConnectRemote,
+                        ),
+                        if (hasPairedRemoteHosts) ...[
+                          const SizedBox(height: 10),
+                          GrassBagSecondaryGlassButton(
+                            key: const ValueKey('term-lightweight-pair-new-btn'),
+                            label: '配对新电脑',
+                            icon: CupertinoIcons.plus_circle,
+                            tier: tier,
+                            onTap: onPairNew,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '支持扫码配对或局域网直连 Mac / Linux 主机',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.4,
+                      color: t.text3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

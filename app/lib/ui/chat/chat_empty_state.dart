@@ -1364,9 +1364,13 @@ class _LocalRuntimeBanner extends StatelessWidget {
         final note = rt.cachedRuntimePendingVerification
             ? '校验失败可能重新下载'
             : (rt.isMeteredNetwork ? '按流量计费' : '支持断点续传');
-        final runtimeEnvLabel = GrassBagNativeBridge.instance.isIosNative
-            ? 'Alpine 3.21 · NodeMobile 24'
-            : 'Ubuntu 24.04 · Node 24';
+        final isIosLocal = GrassBagNativeBridge.instance.isIosNative;
+        final isIosLightweight = isIosLocal && rt.executorMode == 'nodemobile-only';
+        final runtimeEnvLabel = isIosLightweight
+            ? 'NodeMobile 24 · 轻量模式'
+            : (isIosLocal
+                ? 'Alpine 3.21 · NodeMobile 24'
+                : 'Ubuntu 24.04 · Node 24');
         subtitle = '${rt.runtimeDownloadSummary} · $note\n$runtimeEnvLabel · ${rt.bootstrapCoreLabel}';
       } else {
         title = '本机环境待部署';

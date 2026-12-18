@@ -358,7 +358,7 @@ void main() {
 
     expect(find.text('本机独立运行'), findsOneWidget);
     expect(find.text('连接远程电脑'), findsOneWidget);
-    expect(find.text('本机 DSH 环境'), findsOneWidget);
+    expect(find.text('本机运行环境'), findsOneWidget);
 
     // Advance to Step 2 (Readiness hub) -> must NOT render Android Accessibility / Overlay tiles
     await tester.tap(find.text('稍后配置'));

@@ -1480,7 +1480,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         SliverToBoxAdapter(
           child: GrassBagEmptyStateCard(
             icon: CupertinoIcons.bolt_circle,
-            title: '暂无动态 Cordis 模块',
+            title: '暂无动态模块',
             subtitle: '由智能体按需动态定义并加载的运行时扩展会实时展示在此，支持启停与移除。',
             tier: state.glassTier,
           ),

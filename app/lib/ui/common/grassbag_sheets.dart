@@ -4545,7 +4545,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                           ? '需先授权「${state.activeHost.name}」才能加载模型。'
                           : (state.connectionPhase == ConnectionPhase.connected
                               ? '请先登录 DeepSeek 或添加 API Key：'
-                              : '正在加载模型目录，请确认 DSH 已连接。'),
+                              : '正在加载模型目录，请确认主机已连接。'),
                       style: TextStyle(fontSize: 13, height: 1.45, color: t.text2),
                     ),
                     const SizedBox(height: 12),
@@ -5225,7 +5225,7 @@ void showHostQuickSheet(
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: Text(
-                  '可免插件直连局域网 DSH 桌面端或 dsh web',
+                  '可免插件直连局域网桌面端或主机服务',
                   style: TextStyle(fontSize: 11.5, color: t.text3),
                 ),
               ),

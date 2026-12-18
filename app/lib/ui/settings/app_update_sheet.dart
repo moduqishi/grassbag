@@ -507,14 +507,14 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                     const SizedBox(height: 2),
                     Text(
                       kIsWeb
-                          ? 'DeepSeek Harness (DSH) 液态玻璃网页端'
+                          ? 'GrassBag 网页端'
                           : (defaultTargetPlatform == TargetPlatform.android
-                              ? 'Android 原生 DeepSeek Harness (DSH) 液态玻璃客户端'
+                              ? 'GrassBag Android 客户端'
                               : (GrassBagAppleNativeUi.isMacOs
-                                  ? 'macOS 原生 DeepSeek Harness (DSH) 客户端'
+                                  ? 'GrassBag macOS 客户端'
                                   : (GrassBagAppleNativeUi.isIpad(context)
-                                      ? 'iPadOS 原生 DeepSeek Harness (DSH) 客户端'
-                                      : 'iOS 原生 DeepSeek Harness (DSH) 客户端'))),
+                                      ? 'GrassBag iPadOS 客户端'
+                                      : 'GrassBag iOS 客户端'))),
                       style: TextStyle(fontSize: 12, color: t.text3),
                     ),
                   ],

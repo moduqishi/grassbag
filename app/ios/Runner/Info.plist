@@ -104,7 +104,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描配对二维码或拍摄对话图片。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于发现并连接局域网内的 DeepSeek Harness 服务。</string>
+	<string>用于发现并连接局域网内的 GrassBag 主机服务。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>小程序经你授权后可使用位置信息提供本地服务。</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -25,7 +25,7 @@ import 'mini_app_ide_core.dart';
 ///   in-file Find & Replace, project-wide Search, Go to Line, Undo/Redo, Auto-Format & keyboard shortcuts
 /// - 3-stage headless automated verification dashboard (AST/imports + runtime render tree + AI Skills)
 /// - Live hot-reload Preview (`GbMiniAppHostRunner`) with Mobile/Full viewport toggle & live Console
-/// - Direct handoff into GrassBag's flagship DSH Main AI Chat (zero duplicate AI chat UI!)
+/// - Direct handoff into GrassBag's flagship Main AI Chat (zero duplicate AI chat UI!)
 class MiniAppStudioIdePage extends ConsumerStatefulWidget {
   const MiniAppStudioIdePage({
     super.key,
@@ -393,8 +393,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
   }
 
   /// Saves current source files and hands off the collaboration task directly
-  /// to GrassBag's flagship Main DSH AI Chat (no duplicate AI chat UI!).
-  Future<void> _handOffToMainDshChat({
+  /// to GrassBag's flagship Main AI Chat (no duplicate AI chat UI!).
+  Future<void> _handOffToMainChat({
     required String instruction,
     bool includeDiagnostics = true,
   }) async {
@@ -472,9 +472,11 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     return box.localToGlobal(Offset.zero) & box.size;
   }
 
-  Future<void> _showDshCollaborationMenu() async {
+  Future<void> _showMainChatCollaborationMenu() async {
     final t = GrassBagTokens.of(context);
-    final tier = ref.read(appProvider).glassTier;
+    final appState = ref.read(appProvider);
+    final tier = appState.glassTier;
+    final kernelShortName = appState.kernel.descriptor.effectiveShortName;
     final errCount = _project.diagnostics.length +
         (_lastTestReport != null && !_lastTestReport!.passed ? _lastTestReport!.failCount : 0);
 
@@ -482,7 +484,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
       context,
       tier: tier,
       targetRect: _rectFromKey(_aiMenuBtnKey),
-      headerTitle: 'DSH 主对话 AI 协作',
+      headerTitle: '$kernelShortName 主对话 AI 协作',
       headerSubtitle: '直接复用主界面对话、预设与原生 miniapp 工具',
       items: [
         GrassBagContextMenuItem(
@@ -491,7 +493,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           icon: CupertinoIcons.chat_bubble_2_fill,
           accentColor: t.primary,
           onTap: () => unawaited(
-            _handOffToMainDshChat(
+            _handOffToMainChat(
               instruction: '',
             ),
           ),
@@ -503,7 +505,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           accentColor: errCount > 0 ? t.err : null,
           badge: errCount > 0 ? '$errCount' : null,
           onTap: () => unawaited(
-            _handOffToMainDshChat(
+            _handOffToMainChat(
               instruction: '请排查并修复当前小程序的所有语法、运行时与自测报错，确保三阶段测试全部通过。',
             ),
           ),
@@ -513,7 +515,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           subtitle: '优化移动端排版、深浅色与 iOS 质感',
           icon: CupertinoIcons.wand_stars,
           onTap: () => unawaited(
-            _handOffToMainDshChat(
+            _handOffToMainChat(
               instruction: '请优化当前小程序的视觉层级、移动端触控体验与深浅色对比度，保持 Apple iOS HIG 与液态玻璃风格。',
             ),
           ),
@@ -524,7 +526,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             subtitle: '在 script.json 与 skills.ts 中声明可调用技能',
             icon: CupertinoIcons.bolt_fill,
             onTap: () => unawaited(
-              _handOffToMainDshChat(
+              _handOffToMainChat(
                 instruction: '请为当前小程序设计并注册 1~2 个高实用价值的 AI 技能（更新 script.json 与 skills.ts），并确保通过全部自动化测试。',
               ),
             ),
@@ -1155,7 +1157,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     await showGrassBagSheet<void>(
       context,
       title: '小程序 AI 技能 (Skills)',
-      subtitle: '注册后的技能可被 DSH 主对话 AI 与 /miniapp 命令直接调用',
+      subtitle: '注册后的技能可被主对话 AI 与 /miniapp 命令直接调用',
       icon: CupertinoIcons.bolt_fill,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -1174,7 +1176,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                     padding: const EdgeInsets.all(14),
                     children: [
                       Text(
-                        '当前小程序尚未注册 AI 技能。\n点击下方「让主对话注册技能」，DSH 主对话 AI 会自动在 script.json 与 skills.ts 中声明可调用的后台/前台技能！',
+                        '当前小程序尚未注册 AI 技能。\n点击下方「让主对话注册技能」，主对话 AI 会自动在 script.json 与 skills.ts 中声明可调用的后台/前台技能。',
                         style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                       ),
                     ],
@@ -1277,7 +1279,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                         onTap: () {
                           Navigator.of(sheetCtx).pop();
                           unawaited(
-                            _handOffToMainDshChat(
+                            _handOffToMainChat(
                               instruction:
                                   '请为当前小程序设计并注册实用的 AI 技能（script.json + skills.ts），并确保通过全部自动化测试。',
                             ),
@@ -1287,7 +1289,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                     ),
                     const SizedBox(width: 8),
                     GrassBagSecondaryGlassButton(
-                      label: '同步到 DSH',
+                      label: '同步到主对话',
                       icon: CupertinoIcons.arrow_2_circlepath,
                       height: 40,
                       tier: tier,
@@ -1300,7 +1302,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                         final ok = status.canInvoke;
                         appCtrl.showToast(
                           ok
-                              ? '已将 ${skills.length} 项小程序技能同步到 DSH 主对话'
+                              ? '已将 ${skills.length} 项小程序技能同步到主对话'
                               : status.invocationMessage,
                           tone: ok ? ToastTone.ok : ToastTone.info,
                         );
@@ -1463,13 +1465,13 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                   padding: const EdgeInsets.all(14),
                   children: [
                     Text(
-                      '本 Skill 完整定义了 GrassBag 原生小程序引擎（严格对齐官方 scriptingapp.github.io/zh/ 文档、全部 SwiftUI/Scripting 组件与 API、modifiers() 链式修饰器、GrassBag 扩展能力与原生 miniapp_* 工具闭环）。你在主对话使用任意 DSH 预设均可直接构建、调试与迭代小程序。',
+                      '本 Skill 完整定义了 GrassBag 原生小程序引擎（对齐官方 Scripting 组件与 API、modifiers() 链式修饰器与 miniapp_* 工具闭环）。在主对话使用任意预设均可构建、调试与迭代小程序。',
                       style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                     ),
                     if (_skillSynced && _skillSyncPath != null) ...[
                       const SizedBox(height: 8),
                       Text(
-                        '已同步到本机 DSH Skill 目录：$_skillSyncPath',
+                        '已同步到本机引擎 Skill 目录：$_skillSyncPath',
                         style: TextStyle(fontSize: 11.5, color: t.ok, fontWeight: FontWeight.w600),
                       ),
                     ],
@@ -1515,7 +1517,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: GrassBagPrimaryGlassButton(
-                        label: _skillSynced ? '重新同步到 DSH' : '一键安装到本机 DSH',
+                        label: _skillSynced ? '重新同步到本机引擎' : '一键安装到本机引擎',
                         icon: CupertinoIcons.arrow_down_doc_fill,
                         height: 40,
                         tier: tier,
@@ -1530,7 +1532,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                           setSheetState(() {});
                           if (res.ok) {
                             appCtrl.showToast(
-                              '已写入 ${res.path}，任意 DSH 预设均可使用 /skill:${GbMiniAppAiSkill.skillName}',
+                              '已写入 ${res.path}，任意预设均可使用 /skill:${GbMiniAppAiSkill.skillName}',
                               tone: ToastTone.ok,
                             );
                           } else {
@@ -1813,15 +1815,15 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
               },
             ),
             const SizedBox(width: 8),
-            GrassBagSquircleIcon(
+            _IdeFrostedBadge(
               icon: GrassBagUiAdapter.resolveIcon(
                 _project.package.icon,
                 fallback: CupertinoIcons.cube_box_fill,
               ),
-              color: t.primary,
+              accent: t.primary,
               size: 32,
+              radius: 10,
               iconSize: 16,
-              filled: true,
             ),
             const SizedBox(width: 8),
             Expanded(
@@ -1935,23 +1937,24 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                 padding: EdgeInsets.symmetric(horizontal: isWide ? 13 : 10),
                 tier: tier,
                 useOwnLayer: false,
-                tintColor: (hasErr ? t.err : t.primary).withValues(alpha: t.isDark ? 0.24 : 0.14),
-                onTap: () => unawaited(_showDshCollaborationMenu()),
+                tintColor: (hasErr ? t.err : t.primary).withValues(alpha: t.isDark ? 0.16 : 0.10),
+                onTap: () => unawaited(_showMainChatCollaborationMenu()),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
                       CupertinoIcons.sparkles,
                       size: 14,
-                      color: hasErr ? t.err : t.primary,
+                      color: hasErr ? t.err : (t.isDark ? t.primaryHi : t.primary),
                     ),
                     const SizedBox(width: 4),
                     Text(
                       isWide ? '主对话 AI' : 'AI',
                       style: TextStyle(
                         fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: hasErr ? t.err : t.primary,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.15,
+                        color: hasErr ? t.err : (t.isDark ? t.primaryHi : t.primary),
                       ),
                     ),
                   ],
@@ -2259,22 +2262,16 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     double? width,
     double? height,
   }) {
-    final shape = RoundedSuperellipseBorder(
-      borderRadius: BorderRadius.circular(18),
-      side: BorderSide(
-        color: t.isDark
-            ? Colors.white.withValues(alpha: 0.09)
-            : Colors.black.withValues(alpha: 0.06),
-        width: 0.7,
-      ),
-    );
-    return Container(
+    final fill = t.isDark
+        ? Color.lerp(t.cardSolid, Colors.white, 0.035)!.withValues(alpha: 0.72)
+        : Colors.white.withValues(alpha: 0.80);
+    return GrassBagFresnelGlassSurface(
       width: width,
       height: height,
-      decoration: ShapeDecoration(
-        color: t.card.withValues(alpha: t.isDark ? 0.76 : 0.88),
-        shape: shape,
-      ),
+      borderRadius: 18,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
       clipBehavior: Clip.antiAlias,
       child: child,
     );
@@ -2557,7 +2554,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           tone: GrassBagBannerTone.info,
           icon: CupertinoIcons.sparkles,
           title: '内置小程序 Skill',
-          message: '${GbMiniAppAiSkill.skillName} · 直接复用 DSH 主对话任意预设与 miniapp_* 工具',
+          message: '${GbMiniAppAiSkill.skillName} · 直接复用主对话预设与 miniapp_* 工具',
           action: Row(
             children: [
               Expanded(
@@ -2567,7 +2564,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                   height: 32,
                   tier: tier,
                   onTap: () => unawaited(
-                    _handOffToMainDshChat(
+                    _handOffToMainChat(
                       instruction: '',
                     ),
                   ),
@@ -2633,72 +2630,80 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           child: Row(
             children: [
               Expanded(
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                  itemCount: _project.openTabs.length,
-                  separatorBuilder: (_, __) => const SizedBox(width: 5),
-                  itemBuilder: (ctx, i) {
-                    final path = _project.openTabs[i];
-                    final isActive = path == activeFile;
-                    final dirty = _project.isFileDirty(path);
-                    final hasErr = _project.diagnosticsForFile(path).isNotEmpty;
-                    final label = path.split('/').last;
-                    return GrassBagSpringTap(
-                      borderRadius: 10,
-                      onTap: () => _project.selectFile(path),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: ShapeDecoration(
-                          color: isActive
-                              ? (t.isDark
-                                  ? Colors.white.withValues(alpha: 0.1)
-                                  : Colors.black.withValues(alpha: 0.06))
-                              : Colors.transparent,
-                          shape: RoundedSuperellipseBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            side: isActive
-                                ? BorderSide(color: t.sep, width: 0.7)
-                                : BorderSide.none,
+                child: _IdeEdgeFadeMask(
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(8, 5, 16, 5),
+                    itemCount: _project.openTabs.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 5),
+                    itemBuilder: (ctx, i) {
+                      final path = _project.openTabs[i];
+                      final isActive = path == activeFile;
+                      final dirty = _project.isFileDirty(path);
+                      final hasErr = _project.diagnosticsForFile(path).isNotEmpty;
+                      final label = path.split('/').last;
+                      return GrassBagSpringTap(
+                        borderRadius: 10,
+                        onTap: () => _project.selectFile(path),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: ShapeDecoration(
+                            color: isActive
+                                ? (t.isDark
+                                    ? Colors.white.withValues(alpha: 0.085)
+                                    : const Color(0x0E0E1E32))
+                                : Colors.transparent,
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              side: isActive
+                                  ? BorderSide(
+                                      color: t.isDark
+                                          ? Colors.white.withValues(alpha: 0.10)
+                                          : const Color(0x160E1E32),
+                                      width: 0.5,
+                                    )
+                                  : BorderSide.none,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _iconForFilePath(path),
+                                size: 13,
+                                color: hasErr ? t.err : (isActive ? t.primary : t.text3),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                label,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+                                  letterSpacing: -0.1,
+                                  color: hasErr ? t.err : (isActive ? t.text : t.text2),
+                                ),
+                              ),
+                              if (dirty) ...[
+                                const SizedBox(width: 5),
+                                Container(
+                                  width: 5.5,
+                                  height: 5.5,
+                                  decoration: BoxDecoration(color: t.warn, shape: BoxShape.circle),
+                                ),
+                              ],
+                              if (_project.openTabs.length > 1) ...[
+                                const SizedBox(width: 5),
+                                GestureDetector(
+                                  onTap: () => _project.closeTab(path),
+                                  child: Icon(CupertinoIcons.xmark, size: 11, color: t.text3),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _iconForFilePath(path),
-                              size: 13,
-                              color: hasErr ? t.err : (isActive ? t.primary : t.text3),
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              label,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
-                                color: hasErr ? t.err : (isActive ? t.text : t.text2),
-                              ),
-                            ),
-                            if (dirty) ...[
-                              const SizedBox(width: 5),
-                              Container(
-                                width: 5.5,
-                                height: 5.5,
-                                decoration: BoxDecoration(color: t.warn, shape: BoxShape.circle),
-                              ),
-                            ],
-                            if (_project.openTabs.length > 1) ...[
-                              const SizedBox(width: 5),
-                              GestureDetector(
-                                onTap: () => _project.closeTab(path),
-                                child: Icon(CupertinoIcons.xmark, size: 11, color: t.text3),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    );
-                  },
+                      );
+                    },
+                  ),
                 ),
               ),
               if (_project.isScripting)
@@ -2712,7 +2717,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             ],
           ),
         ),
-        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.7)),
 
         // Breadcrumb & Editor Micro-Toolbar
         Container(
@@ -2861,7 +2866,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           ),
         ],
 
-        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.7)),
 
         // Main Code Editor or Binary Asset Preview
         Expanded(
@@ -2869,8 +2874,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
               ? _buildBinaryAssetViewer(context, t, activeFile)
               : Container(
                   color: t.isDark
-                      ? const Color(0xFF0C1016).withValues(alpha: 0.85)
-                      : const Color(0xFFFAFBFD).withValues(alpha: 0.92),
+                      ? const Color(0xFF0C1119).withValues(alpha: 0.72)
+                      : const Color(0xFFF7F9FC).withValues(alpha: 0.80),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -2878,8 +2883,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                       Container(
                         width: 48,
                         color: t.isDark
-                            ? const Color(0xFF10151D).withValues(alpha: 0.9)
-                            : const Color(0xFFF1F4F8).withValues(alpha: 0.9),
+                            ? Colors.white.withValues(alpha: 0.024)
+                            : const Color(0x060E1E32),
                         child: ScrollConfiguration(
                           behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
                           child: ListView.builder(
@@ -2962,46 +2967,53 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
 
         // Quick Symbol Strip
         if (!isBinary) ...[
-          Divider(height: 1, thickness: 0.6, color: t.sep),
+          Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.7)),
           SizedBox(
             height: 38,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              itemCount: _quickSymbols.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 5),
-              itemBuilder: (_, i) {
-                final sym = _quickSymbols[i];
-                return GrassBagSpringTap(
-                  borderRadius: 9,
-                  onTap: () => _applyEditorTransform(
-                    (cur) => MiniAppIdeProjectController.insertSymbolPair(cur, sym.open, sym.close),
-                  ),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    alignment: Alignment.center,
-                    decoration: ShapeDecoration(
-                      color: t.isDark
-                          ? Colors.white.withValues(alpha: 0.06)
-                          : Colors.black.withValues(alpha: 0.045),
-                      shape: RoundedSuperellipseBorder(
-                        borderRadius: BorderRadius.circular(9),
-                        side: BorderSide(color: t.sep, width: 0.6),
+            child: _IdeEdgeFadeMask(
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(8, 5, 18, 5),
+                itemCount: _quickSymbols.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 5),
+                itemBuilder: (_, i) {
+                  final sym = _quickSymbols[i];
+                  return GrassBagSpringTap(
+                    borderRadius: 8.5,
+                    onTap: () => _applyEditorTransform(
+                      (cur) => MiniAppIdeProjectController.insertSymbolPair(cur, sym.open, sym.close),
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      alignment: Alignment.center,
+                      decoration: ShapeDecoration(
+                        color: t.isDark
+                            ? Colors.white.withValues(alpha: 0.055)
+                            : const Color(0x0B0E1E32),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: BorderRadius.circular(8.5),
+                          side: BorderSide(
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.085)
+                                : const Color(0x140E1E32),
+                            width: 0.5,
+                          ),
+                        ),
+                      ),
+                      child: Text(
+                        sym.label,
+                        style: TextStyle(
+                          fontFamily: 'SF Mono',
+                          fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: t.text2,
+                        ),
                       ),
                     ),
-                    child: Text(
-                      sym.label,
-                      style: TextStyle(
-                        fontFamily: 'SF Mono',
-                        fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: t.text,
-                      ),
-                    ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ],
@@ -3064,39 +3076,42 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           child: Row(
             children: [
               Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      GrassBagFilterChip(
-                        label: report == null
-                            ? '自动测试'
-                            : (report.passed ? '自测 ${report.score}分' : '自测($failCount错)'),
-                        icon: CupertinoIcons.checkmark_shield_fill,
-                        selected: _bottomTab == _BottomDrawerTab.tests,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                        fontSize: 11.5,
-                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.tests),
-                      ),
-                      const SizedBox(width: 6),
-                      GrassBagFilterChip(
-                        label: '诊断(${diags.length})',
-                        icon: CupertinoIcons.exclamationmark_triangle,
-                        selected: _bottomTab == _BottomDrawerTab.problems,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                        fontSize: 11.5,
-                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.problems),
-                      ),
-                      const SizedBox(width: 6),
-                      GrassBagFilterChip(
-                        label: '日志(${_consoleLogs.length})',
-                        icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                        selected: _bottomTab == _BottomDrawerTab.console,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                        fontSize: 11.5,
-                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.console),
-                      ),
-                    ],
+                child: _IdeEdgeFadeMask(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.only(right: 14),
+                    child: Row(
+                      children: [
+                        GrassBagFilterChip(
+                          label: report == null
+                              ? '自动测试'
+                              : (report.passed ? '自测 ${report.score}分' : '自测($failCount错)'),
+                          icon: CupertinoIcons.checkmark_shield_fill,
+                          selected: _bottomTab == _BottomDrawerTab.tests,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          fontSize: 11.5,
+                          onTap: () => setState(() => _bottomTab = _BottomDrawerTab.tests),
+                        ),
+                        const SizedBox(width: 6),
+                        GrassBagFilterChip(
+                          label: '诊断(${diags.length})',
+                          icon: CupertinoIcons.exclamationmark_triangle,
+                          selected: _bottomTab == _BottomDrawerTab.problems,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          fontSize: 11.5,
+                          onTap: () => setState(() => _bottomTab = _BottomDrawerTab.problems),
+                        ),
+                        const SizedBox(width: 6),
+                        GrassBagFilterChip(
+                          label: '日志(${_consoleLogs.length})',
+                          icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                          selected: _bottomTab == _BottomDrawerTab.console,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          fontSize: 11.5,
+                          onTap: () => setState(() => _bottomTab = _BottomDrawerTab.console),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -3124,7 +3139,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   fontSize: 11.5,
                   onTap: () => unawaited(
-                    _handOffToMainDshChat(
+                    _handOffToMainChat(
                       instruction: '请修复当前工程中的所有诊断与自测错误，确保三阶段测试全部通过。',
                     ),
                   ),
@@ -3241,29 +3256,37 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     if (report == null) {
       return Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              GrassBagSquircleIcon(
-                icon: CupertinoIcons.checkmark_shield_fill,
-                color: t.primary,
-                size: 44,
-                iconSize: 22,
-                filled: true,
-              ),
-              const SizedBox(height: 10),
-              Text(
-                '三阶段无头自动化测试',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: t.text),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '检验 AST 语法与模块导入 → 沙箱启动与首屏 UI 树 → 已注册 AI 技能与 runTests()',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12, color: t.text3),
+              _IdeFrostedBadge(
+                icon: CupertinoIcons.checkmark_shield,
+                accent: t.primary,
+                size: 56,
+                radius: 17,
+                iconSize: 25,
               ),
               const SizedBox(height: 12),
+              Text(
+                '三阶段无头自动化测试',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  color: t.text,
+                ),
+              ),
+              const SizedBox(height: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 280),
+                child: Text(
+                  '语法校验 · 沙箱首屏渲染 · 技能与 runTests()',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text3),
+                ),
+              ),
+              const SizedBox(height: 14),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -3368,7 +3391,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
   }
 
   // -------------------------------------------------------------------------
-  // Live Preview Pane (Clean Liquid Glass Action Bar -> Main DSH Chat Handoff)
+  // Live Preview Pane (Clean Liquid Glass Action Bar -> Main Chat Handoff)
   // -------------------------------------------------------------------------
 
   Widget _buildLivePreviewPane(BuildContext context, GrassBagTokens t) {
@@ -3379,25 +3402,34 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     if (extension || _project.hasErrors || (needsReview && !_allowPreview)) {
       return Center(
           child: Padding(
-              padding: const EdgeInsets.all(20),
+              padding: const EdgeInsets.all(24),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(CupertinoIcons.shield_lefthalf_fill, color: t.primary, size: 26),
-                  const SizedBox(height: 12),
-                  Text(
-                      extension
-                          ? '系统扩展只支持查看和编辑源码，不会在应用内执行。'
-                          : _project.hasErrors
-                              ? '请先修复诊断中的问题，预览未运行。'
-                              : '确认来源可信后再运行。预览会执行项目代码，可能申请权限。',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: t.text2, height: 1.5)),
+                  _IdeFrostedBadge(
+                    icon: CupertinoIcons.shield_lefthalf_fill,
+                    accent: _project.hasErrors ? t.warn : t.primary,
+                    size: 56,
+                    radius: 17,
+                    iconSize: 24,
+                  ),
+                  const SizedBox(height: 14),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 260),
+                    child: Text(
+                        extension
+                            ? '系统扩展只支持查看和编辑源码，不会在应用内执行。'
+                            : _project.hasErrors
+                                ? '请先修复诊断中的问题，预览未运行。'
+                                : '确认来源可信后再运行。预览会执行项目代码，可能申请权限。',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 13, color: t.text2, height: 1.48)),
+                  ),
                   if (!extension && !_project.hasErrors) ...[
                     const SizedBox(height: 16),
                     GrassBagPrimaryGlassButton(
                         label: '运行预览',
-                        height: 44,
+                        height: 40,
                         tier: ref.read(appProvider).glassTier,
                         onTap: () => setState(() => _allowPreview = true)),
                   ],
@@ -3458,73 +3490,76 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             },
           ),
         ),
-        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.7)),
         Padding(
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
           child: SizedBox(
             height: 32,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                GrassBagFilterChip(
-                  label: _isRunningTests
-                      ? '自测中…'
-                      : (report == null
-                          ? '运行自测'
-                          : (report.passed ? '自测 ${report.score}分' : '自测(${report.failCount}错)')),
-                  icon: CupertinoIcons.checkmark_shield_fill,
-                  selected: report?.passed == true,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  fontSize: 11.5,
-                  onTap: () => unawaited(_runFullSelfTest()),
-                ),
-                const SizedBox(width: 6),
-                GrassBagFilterChip(
-                  label: '主对话调优',
-                  icon: CupertinoIcons.sparkles,
-                  selected: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  fontSize: 11.5,
-                  onTap: () => unawaited(
-                    _handOffToMainDshChat(
-                      instruction: '',
-                    ),
+            child: _IdeEdgeFadeMask(
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.only(right: 18),
+                children: [
+                  GrassBagFilterChip(
+                    label: _isRunningTests
+                        ? '自测中…'
+                        : (report == null
+                            ? '运行自测'
+                            : (report.passed ? '自测 ${report.score}分' : '自测(${report.failCount}错)')),
+                    icon: CupertinoIcons.checkmark_shield_fill,
+                    selected: report?.passed == true,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    fontSize: 11.5,
+                    onTap: () => unawaited(_runFullSelfTest()),
                   ),
-                ),
-                if (_project.hasErrors || (report != null && !report.passed)) ...[
                   const SizedBox(width: 6),
                   GrassBagFilterChip(
-                    label: 'AI 修报错',
-                    icon: CupertinoIcons.wrench_fill,
+                    label: '主对话调优',
+                    icon: CupertinoIcons.sparkles,
                     selected: true,
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     fontSize: 11.5,
                     onTap: () => unawaited(
-                      _handOffToMainDshChat(
-                        instruction: '请排查并修复当前预览与自测中的所有错误。',
+                      _handOffToMainChat(
+                        instruction: '',
                       ),
                     ),
                   ),
+                  if (_project.hasErrors || (report != null && !report.passed)) ...[
+                    const SizedBox(width: 6),
+                    GrassBagFilterChip(
+                      label: 'AI 修报错',
+                      icon: CupertinoIcons.wrench_fill,
+                      selected: true,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      fontSize: 11.5,
+                      onTap: () => unawaited(
+                        _handOffToMainChat(
+                          instruction: '请排查并修复当前预览与自测中的所有错误。',
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 6),
+                  GrassBagFilterChip(
+                    label: skillsCount > 0 ? '技能($skillsCount)' : '技能管理',
+                    icon: CupertinoIcons.bolt_fill,
+                    selected: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    fontSize: 11.5,
+                    onTap: () => unawaited(_showAppSkillsManagerSheet()),
+                  ),
+                  const SizedBox(width: 6),
+                  GrassBagFilterChip(
+                    label: '热重载',
+                    icon: CupertinoIcons.refresh,
+                    selected: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    fontSize: 11.5,
+                    onTap: _reloadPreviewNow,
+                  ),
                 ],
-                const SizedBox(width: 6),
-                GrassBagFilterChip(
-                  label: skillsCount > 0 ? '技能($skillsCount)' : '技能管理',
-                  icon: CupertinoIcons.bolt_fill,
-                  selected: false,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  fontSize: 11.5,
-                  onTap: () => unawaited(_showAppSkillsManagerSheet()),
-                ),
-                const SizedBox(width: 6),
-                GrassBagFilterChip(
-                  label: '热重载',
-                  icon: CupertinoIcons.refresh,
-                  selected: false,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  fontSize: 11.5,
-                  onTap: _reloadPreviewNow,
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -3617,10 +3652,26 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             ),
             const SizedBox(width: 12),
           ],
-          Text(
-            label,
-            semanticsLabel: lang,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.text3),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+            decoration: ShapeDecoration(
+              color: t.isDark
+                  ? Colors.white.withValues(alpha: 0.055)
+                  : const Color(0x0A0E1E32),
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.085)
+                      : const Color(0x140E1E32),
+                  width: 0.5,
+                ),
+              ),
+            ),
+            child: Text(
+              label,
+              semanticsLabel: lang,
+              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.text2),
+            ),
           ),
         ],
       ),
@@ -3768,5 +3819,68 @@ class _IdeIconButton extends StatelessWidget {
       return Tooltip(message: tooltip!, child: btn);
     }
     return btn;
+  }
+}
+
+/// Restrained modern iOS 27 flat-translucent superellipse icon badge.
+class _IdeFrostedBadge extends StatelessWidget {
+  const _IdeFrostedBadge({
+    required this.icon,
+    required this.accent,
+    this.size = 36.0,
+    this.radius = 11.0,
+    this.iconSize = 18.0,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final double size;
+  final double radius;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
+    final bg = t.isDark
+        ? accent.withValues(alpha: 0.16)
+        : accent.withValues(alpha: 0.10);
+    final rim = t.isDark
+        ? accent.withValues(alpha: 0.24)
+        : accent.withValues(alpha: 0.16);
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: BorderSide(color: rim, width: 0.5),
+        ),
+      ),
+      child: Icon(icon, size: iconSize, color: fg),
+    );
+  }
+}
+
+/// Pure alpha [ShaderMask] fading horizontal scroll overflow at the trailing edge.
+class _IdeEdgeFadeMask extends StatelessWidget {
+  const _IdeEdgeFadeMask({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) => const LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [Colors.white, Colors.white, Colors.transparent],
+        stops: [0.0, 0.90, 1.0],
+      ).createShader(bounds),
+      child: child,
+    );
   }
 }

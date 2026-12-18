@@ -26,9 +26,16 @@ class MiniAppsCenterPage extends ConsumerStatefulWidget {
   const MiniAppsCenterPage({
     super.key,
     this.onOpenHostSettings,
+    @visibleForTesting this.showBuiltInExamples = true,
   });
 
   final VoidCallback? onOpenHostSettings;
+
+  /// Controls whether built-in showcase apps are included in the catalog grid.
+  /// Defaults to `true` in production; tests may set `false` to exercise the
+  /// frameless empty state deterministically.
+  @visibleForTesting
+  final bool showBuiltInExamples;
 
   @override
   ConsumerState<MiniAppsCenterPage> createState() => _MiniAppsCenterPageState();
@@ -408,25 +415,28 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 const SizedBox(height: 10),
                 SizedBox(
                   height: 32,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: starterIdeas.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 6),
-                    itemBuilder: (_, idx) {
-                      final ideaItem = starterIdeas[idx];
-                      return GrassBagFilterChip(
-                        label: ideaItem.label,
-                        icon: CupertinoIcons.sparkles,
-                        selected: ideaCtrl.text.trim() == ideaItem.prompt,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                        fontSize: 11.5,
-                        onTap: () {
-                          ideaCtrl.text = ideaItem.prompt;
-                          acceptanceCtrl.text = ideaItem.check;
-                          setSheetState(() {});
-                        },
-                      );
-                    },
+                  child: _MiniAppsEdgeFadeMask(
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.only(right: 12),
+                      itemCount: starterIdeas.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (_, idx) {
+                        final ideaItem = starterIdeas[idx];
+                        return GrassBagFilterChip(
+                          label: ideaItem.label,
+                          icon: CupertinoIcons.sparkles,
+                          selected: ideaCtrl.text.trim() == ideaItem.prompt,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          fontSize: 11.5,
+                          onTap: () {
+                            ideaCtrl.text = ideaItem.prompt;
+                            acceptanceCtrl.text = ideaItem.check;
+                            setSheetState(() {});
+                          },
+                        );
+                      },
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -519,19 +529,22 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     const SizedBox(height: 10),
                     SizedBox(
                       height: 34,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: presets.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 6),
-                        itemBuilder: (_, idx) {
-                          final p = presets[idx];
-                          return GrassBagFilterChip(
-                            label: p.name,
-                            selected: p.id == selectedPresetId,
-                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                            onTap: () => setSheetState(() => selectedPresetId = p.id),
-                          );
-                        },
+                      child: _MiniAppsEdgeFadeMask(
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.only(right: 12),
+                          itemCount: presets.length,
+                          separatorBuilder: (_, __) => const SizedBox(width: 6),
+                          itemBuilder: (_, idx) {
+                            final p = presets[idx];
+                            return GrassBagFilterChip(
+                              label: p.name,
+                              selected: p.id == selectedPresetId,
+                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                              onTap: () => setSheetState(() => selectedPresetId = p.id),
+                            );
+                          },
+                        ),
                       ),
                     ),
                   ],
@@ -690,14 +703,36 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (allSkills.isEmpty)
-                  GrassBagSheetSection(
-                    padding: const EdgeInsets.all(14),
-                    children: [
-                      Text(
-                        '暂无小程序技能。创建时开启「生成可供 AI 调用的技能」后再来启用。',
-                        style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
-                      ),
-                    ],
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _MiniAppsFrostedIconBadge(
+                          icon: CupertinoIcons.bolt,
+                          accent: t.primary,
+                          size: 48,
+                          radius: 15,
+                          iconSize: 21,
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          '暂无小程序技能',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.2,
+                            color: t.text,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '创建时开启「生成可供 AI 调用的技能」后再来启用',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text3),
+                        ),
+                      ],
+                    ),
                   )
                 else
                   GrassBagSheetSection(
@@ -819,7 +854,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                   children: [
                     Expanded(
                       child: GrassBagPrimaryGlassButton(
-                        label: '同步全部技能到 DSH 主对话',
+                        label: '同步全部技能到主对话',
                         icon: CupertinoIcons.arrow_2_circlepath,
                         height: 40,
                         tier: tier,
@@ -828,7 +863,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                           final ok = status.canInvoke;
                           appCtrl.showToast(
                             ok
-                                ? '已同步 ${GbMiniAppSkillRegistry.instance.enabledSkills.length} 项小程序技能到 DSH（调用时需在设备确认）'
+                                ? '已同步 ${GbMiniAppSkillRegistry.instance.enabledSkills.length} 项小程序技能到主对话（调用时需在设备确认）'
                                 : status.invocationMessage,
                             tone: ok ? ToastTone.ok : ToastTone.info,
                           );
@@ -863,7 +898,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               padding: const EdgeInsets.all(14),
               children: [
                 Text(
-                  '内置 Scripting 与 GrassBag 扩展组件规范。同步到本机 DSH 后，可在主对话使用 /skill:${GbMiniAppAiSkill.skillName} 构建和修改小程序。',
+                  '内置 Scripting 与 GrassBag 扩展组件规范。同步到本机引擎后，可在主对话使用 /skill:${GbMiniAppAiSkill.skillName} 构建和修改小程序。',
                   style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                 ),
               ],
@@ -889,7 +924,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: GrassBagPrimaryGlassButton(
-                    label: '一键同步到本机 DSH',
+                    label: '一键同步到本机引擎',
                     icon: CupertinoIcons.arrow_down_doc_fill,
                     height: 40,
                     tier: tier,
@@ -1140,7 +1175,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 size: 32,
                 iconSize: 15,
               ),
-              title: const Text('交给 DSH 主对话 AI 修改'),
+              title: const Text('交给主对话 AI 修改'),
               subtitle: const Text('携带当前小程序上下文返回主对话，用任意预设继续迭代'),
               onTap: () {
                 Navigator.of(sheetCtx).pop();
@@ -1317,6 +1352,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       icon: CupertinoIcons.tray_arrow_down_fill,
       height: height,
       tier: tier,
+      insideGlass: true,
       onTap: _showImportHubSheet,
     );
     return LayoutBuilder(builder: (_, bounds) {
@@ -1348,8 +1384,12 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       listenable: _registry,
       builder: (ctx, _) {
         final customApps = _applyFilter(_registry.customApps);
-        final builtInApps = _applyFilter(_registry.builtInApps);
-        final totalCount = _registry.customApps.length + _registry.builtInApps.length;
+        final builtInApps = widget.showBuiltInExamples
+            ? _applyFilter(_registry.builtInApps)
+            : const <GbMiniAppPackage>[];
+        final totalCount = _registry.customApps.length +
+            (widget.showBuiltInExamples ? _registry.builtInApps.length : 0);
+        final isEmptyCatalog = customApps.isEmpty && builtInApps.isEmpty;
 
         Widget buildAppGrid(List<GbMiniAppPackage> apps) {
           return LayoutBuilder(
@@ -1408,27 +1448,46 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              GrassBagCard(
+                              _MiniAppsNeutralGlassCard(
                                 borderRadius: 22,
-                                padding: const EdgeInsets.fromLTRB(14, 14, 14, 4),
+                                padding: const EdgeInsets.fromLTRB(14, 14, 14, 2),
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
                                     _studioActions(context, tier),
-                                    const SizedBox(height: 6),
+                                    const SizedBox(height: 10),
+                                    Divider(
+                                      height: 1,
+                                      thickness: 0.5,
+                                      color: t.isDark
+                                          ? Colors.white.withValues(alpha: 0.08)
+                                          : const Color(0x120E1E32),
+                                    ),
                                     TextButton(
                                       key: const ValueKey('studio-developer-tools'),
                                       onPressed: _showDeveloperTools,
                                       style: TextButton.styleFrom(
                                         foregroundColor: t.text2,
                                         minimumSize: const Size(48, 48),
-                                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                                        padding: const EdgeInsets.symmetric(horizontal: 4),
                                       ),
                                       child: Row(
                                         children: [
-                                          const Icon(CupertinoIcons.chevron_left_slash_chevron_right, size: 17),
+                                          Icon(
+                                            CupertinoIcons.chevron_left_slash_chevron_right,
+                                            size: 16,
+                                            color: t.text2,
+                                          ),
                                           const SizedBox(width: 9),
-                                          Text('开发工具', style: TextStyle(fontSize: 14, color: t.text)),
+                                          Text(
+                                            '开发工具',
+                                            style: TextStyle(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w500,
+                                              letterSpacing: -0.15,
+                                              color: t.text,
+                                            ),
+                                          ),
                                           if (MediaQuery.textScalerOf(ctx).scale(14) < 17)
                                             Expanded(
                                               child: Text(
@@ -1436,7 +1495,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                                 maxLines: 1,
                                                 textAlign: TextAlign.end,
                                                 overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(color: t.text2, fontWeight: FontWeight.w400, fontSize: 12.5),
+                                                style: TextStyle(
+                                                  color: t.text3,
+                                                  fontWeight: FontWeight.w400,
+                                                  fontSize: 12.5,
+                                                ),
                                               ),
                                             )
                                           else
@@ -1458,6 +1521,17 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                 onSelected: (i) => setState(() => _runtimeFilter = i),
                               ),
 
+                              if (isEmptyCatalog) ...[
+                                const SizedBox(height: 28),
+                                _MiniAppFramelessEmptyHero(
+                                  tier: tier,
+                                  title: _runtimeFilter == 0 ? '暂无小程序' : '当前分类暂无应用',
+                                  subtitle: '用 AI 描述想法，或导入 .scripting 安装包',
+                                  onCreate: _showAiBuilderSheet,
+                                  onImport: _showImportHubSheet,
+                                ),
+                              ],
+
                               if (customApps.isNotEmpty) ...[
                                 const SizedBox(height: 18),
                                 Padding(
@@ -1467,6 +1541,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.1,
                                       color: t.text3,
                                     ),
                                   ),
@@ -1483,6 +1558,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.1,
                                       color: t.text3,
                                     ),
                                   ),
@@ -1535,42 +1611,59 @@ class _MiniAppCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final permCount = GbMiniAppPermissionManager.detectPermissions(package).length;
+    final tagColor = package.isScripting
+        ? t.dusk
+        : (package.builtIn ? t.text2 : t.primary);
+    final pillHairline = t.isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : const Color(0x140E1E32);
 
     return GrassBagSpringTap(
-      pressedScale: 0.97,
+      pressedScale: 0.975,
       haptic: true,
       onTap: onLaunch,
-      child: GrassBagCard(
+      child: _MiniAppsNeutralGlassCard(
         borderRadius: 20,
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.fromLTRB(14, 12, 8, 14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
             Row(
               children: [
-                GrassBagSquircleIcon(
+                _MiniAppsFrostedIconBadge(
                   icon: GrassBagUiAdapter.resolveIcon(package.icon),
-                  color: color,
+                  accent: color,
                   size: 38,
+                  radius: 11.5,
                   iconSize: 18,
-                  filled: true,
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Wrap(
                     alignment: WrapAlignment.end,
                     crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 4,
+                    spacing: 5,
                     runSpacing: 4,
                     children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: ShapeDecoration(
                           color: package.isScripting
-                              ? t.dusk.withValues(alpha: 0.14)
-                              : (package.builtIn ? t.fill2 : t.primarySoft),
-                          shape: const StadiumBorder(),
+                              ? t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                              : (package.builtIn
+                                  ? (t.isDark
+                                      ? Colors.white.withValues(alpha: 0.065)
+                                      : const Color(0x0D0E1E32))
+                                  : t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10)),
+                          shape: StadiumBorder(
+                            side: BorderSide(
+                              color: package.isScripting
+                                  ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.16)
+                                  : pillHairline,
+                              width: 0.5,
+                            ),
+                          ),
                         ),
                         child: Text(
                           package.isScripting
@@ -1578,30 +1671,34 @@ class _MiniAppCard extends StatelessWidget {
                               : (package.builtIn ? '官方示例' : '自定义'),
                           style: TextStyle(
                             fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            color: package.isScripting
-                                ? t.dusk
-                                : (package.builtIn ? t.text3 : t.primary),
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.1,
+                            color: tagColor,
                           ),
                         ),
                       ),
                       if (permCount > 0)
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                           decoration: ShapeDecoration(
-                            color: t.fill2,
-                            shape: const StadiumBorder(),
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.06)
+                                : const Color(0x0B0E1E32),
+                            shape: StadiumBorder(
+                              side: BorderSide(color: pillHairline, width: 0.5),
+                            ),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(CupertinoIcons.lock_shield, size: 10, color: t.text3),
-                              const SizedBox(width: 2),
+                              const SizedBox(width: 3),
                               Text(
                                 '$permCount',
                                 style: TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.w600,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
                                   color: t.text3,
                                 ),
                               ),
@@ -1616,33 +1713,39 @@ class _MiniAppCard extends StatelessWidget {
                   onPressed: onMore,
                   constraints: const BoxConstraints.tightFor(width: 48, height: 48),
                   padding: EdgeInsets.zero,
-                  icon: Icon(CupertinoIcons.ellipsis_circle, size: 18, color: t.text3),
+                  icon: Icon(CupertinoIcons.ellipsis, size: 17, color: t.text3),
                 ),
               ],
             ),
-            const SizedBox(height: 11),
-            Text(
-              package.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 14.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
-                color: t.text,
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Text(
+                package.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.25,
+                  color: t.text,
+                ),
               ),
             ),
             const SizedBox(height: 4),
-            Text(
-              package.subtitle.isNotEmpty
-                  ? package.subtitle
-                  : (package.isScripting ? 'Scripting TSX 原生小程序' : '自定义声明式原生小程序'),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                height: 1.4,
-                color: t.text2,
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Text(
+                package.subtitle.isNotEmpty
+                    ? package.subtitle
+                    : (package.isScripting ? 'Scripting TSX 原生小程序' : '自定义声明式原生小程序'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.42,
+                  color: t.text2,
+                ),
               ),
             ),
           ],
@@ -1652,11 +1755,244 @@ class _MiniAppCard extends StatelessWidget {
   }
 }
 
+/// Pure, restrained modern Apple iOS 27 neutral translucent surface.
+/// Uses flat neutral frosted fill and a uniform 0.5px whisper hairline border
+/// with zero skeuomorphic top arcs, colored inner glows, or heavy drop shadows.
+class _MiniAppsNeutralGlassCard extends StatelessWidget {
+  const _MiniAppsNeutralGlassCard({
+    required this.child,
+    this.borderRadius = 20.0,
+    this.padding,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.04)!.withValues(alpha: 0.70)
+            : Colors.white.withValues(alpha: 0.78));
+
+    if (highContrast) {
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: t.sepStrong, width: 1.0),
+          ),
+        ),
+        child: padding != null ? Padding(padding: padding!, child: child) : child,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      padding: padding,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+/// Crisp, flat-translucent superellipse icon badge aligned with modern iOS 27
+/// restrained glass styling (subtle tinted translucency + uniform 0.5px hairline).
+class _MiniAppsFrostedIconBadge extends StatelessWidget {
+  const _MiniAppsFrostedIconBadge({
+    required this.icon,
+    required this.accent,
+    this.size = 38.0,
+    this.radius = 11.5,
+    this.iconSize = 18.0,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final double size;
+  final double radius;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
+    final bg = t.isDark
+        ? accent.withValues(alpha: 0.16)
+        : accent.withValues(alpha: 0.10);
+    final rim = t.isDark
+        ? accent.withValues(alpha: 0.24)
+        : accent.withValues(alpha: 0.16);
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: BorderSide(color: rim, width: 0.5),
+        ),
+      ),
+      child: Icon(icon, size: iconSize, color: fg),
+    );
+  }
+}
+
+/// Frameless Apple iOS 27 floating empty-state hero rendered directly on the
+/// atmospheric canvas with zero enclosing box: 70dp neutral frosted superellipse
+/// icon badge + crisp title + single-line subtitle + floating capsule actions.
+class _MiniAppFramelessEmptyHero extends StatelessWidget {
+  const _MiniAppFramelessEmptyHero({
+    required this.tier,
+    required this.title,
+    required this.subtitle,
+    required this.onCreate,
+    required this.onImport,
+  });
+
+  final GrassBagGlassTier tier;
+  final String title;
+  final String subtitle;
+  final VoidCallback onCreate;
+  final VoidCallback onImport;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final badgeFill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.075)
+            : Colors.white.withValues(alpha: 0.80));
+    final badgeBorder = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide(
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.11)
+                : const Color(0x180E1E32),
+            width: 0.5,
+          );
+    final iconColor = t.isDark ? Color.lerp(t.primary, Colors.white, 0.22)! : t.primary;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 34),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              key: const ValueKey('miniapps-empty-hero-badge'),
+              width: 70,
+              height: 70,
+              alignment: Alignment.center,
+              decoration: ShapeDecoration(
+                color: badgeFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(21),
+                  side: badgeBorder,
+                ),
+              ),
+              child: Icon(
+                CupertinoIcons.cube_box,
+                size: 30,
+                color: iconColor,
+              ),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 17.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.3,
+                color: t.text,
+              ),
+            ),
+            const SizedBox(height: 6),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 270),
+              child: Text(
+                subtitle,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.42,
+                  color: t.text3,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                GrassBagPrimaryGlassButton(
+                  label: 'AI 创建',
+                  icon: CupertinoIcons.sparkles,
+                  height: 40,
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
+                  tier: tier,
+                  onTap: onCreate,
+                ),
+                GrassBagSecondaryGlassButton(
+                  label: '导入安装包',
+                  icon: CupertinoIcons.tray_arrow_down,
+                  height: 40,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  tier: tier,
+                  onTap: onImport,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Pure alpha [ShaderMask] fading horizontal scroll overflow at the trailing edge.
+class _MiniAppsEdgeFadeMask extends StatelessWidget {
+  const _MiniAppsEdgeFadeMask({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) => const LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [Colors.white, Colors.white, Colors.transparent],
+        stops: [0.0, 0.90, 1.0],
+      ).createShader(bounds),
+      child: child,
+    );
+  }
+}
+
 /// Full-featured Multi-File Mini-App Studio IDE entry point.
 ///
 /// Delegates to [MiniAppStudioIdePage] with hierarchical file/folder explorer,
 /// multi-tab syntax-highlighted TS/TSX/JSON editor, Find & Replace, Diagnostics,
-/// automated self-test, live Preview, and seamless DSH Main Chat collaboration.
+/// automated self-test, live Preview, and seamless Main Chat collaboration.
 class MiniAppEditorPage extends StatelessWidget {
   const MiniAppEditorPage({
     super.key,

@@ -88,8 +88,8 @@ DSH_SPEC="${DSH_SPEC:-@deepseek-ai/dsh@${DSH_VERSION}}"
 ALPINE_VERSION="${ALPINE_VERSION:-$(read_lock_field alpineVersion)}"
 ALPINE_VERSION="${ALPINE_VERSION:-3.21.3}"
 ALPINE_SERIES="${ALPINE_VERSION%.*}"
-# Official Alpine Linux 3.21.3 aarch64 minirootfs SHA-256
-ALPINE_PINNED_3_21_3_SHA256="687be8ca172be5be3fd7fb8fb6fb0c8b0ed6ed63c9a4eb405e9c1ee0203a4b68"
+# Official Alpine Linux 3.21.3 aarch64 minirootfs SHA-256 (dl-cdn.alpinelinux.org)
+ALPINE_PINNED_3_21_3_SHA256="ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea"
 LOCK_ALPINE_SHA256="$(read_lock_field alpineSha256)"
 EXPECTED_ALPINE_SHA=""
 if [[ -n "$LOCK_ALPINE_SHA256" ]]; then
@@ -156,6 +156,79 @@ sha256_file() {
 
 file_bytes() {
   stat -f%z "$1" 2>/dev/null || stat -c%s "$1"
+}
+
+# Pure-Python stdlib deterministic .tar.gz builder (sorted POSIX paths, fixed mtime,
+# numeric uid/gid=0, deterministic hardlink deduplication, gzip mtime=0) so heavy
+# runtime payloads are 100% bit-for-bit reproducible across runs and CI runners.
+create_reproducible_tar_gz() {
+  local src_dir="$1"
+  local out_file="$2"
+  python3 -B - "$src_dir" "$out_file" <<'PY'
+import gzip
+import os
+from pathlib import Path
+import stat
+import sys
+import tarfile
+
+FIXED_MTIME = 1735689600  # 2025-01-01T00:00:00Z
+src_root = Path(sys.argv[1]).resolve()
+out_path = Path(sys.argv[2])
+
+entries: list[tuple[str, Path]] = []
+for root, dirs, files in os.walk(src_root, followlinks=False):
+    dirs.sort()
+    files.sort()
+    root_path = Path(root)
+    for name in dirs:
+        p = root_path / name
+        entries.append((p.relative_to(src_root).as_posix(), p))
+    for name in files:
+        p = root_path / name
+        entries.append((p.relative_to(src_root).as_posix(), p))
+entries.sort(key=lambda item: item[0])
+
+seen_inodes: dict[tuple[int, int], str] = {}
+with out_path.open("wb") as raw_out:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for rel, path in entries:
+                st = os.lstat(path)
+                ti = tarfile.TarInfo(name=rel)
+                ti.mtime = FIXED_MTIME
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                if stat.S_ISLNK(st.st_mode):
+                    ti.type = tarfile.SYMTYPE
+                    ti.mode = 0o777
+                    ti.size = 0
+                    ti.linkname = os.readlink(path)
+                    tf.addfile(ti)
+                elif stat.S_ISDIR(st.st_mode):
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    ti.size = 0
+                    tf.addfile(ti)
+                elif stat.S_ISREG(st.st_mode):
+                    inode_key = (st.st_dev, st.st_ino)
+                    if st.st_nlink > 1 and inode_key in seen_inodes:
+                        ti.type = tarfile.LNKTYPE
+                        ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                        ti.size = 0
+                        ti.linkname = seen_inodes[inode_key]
+                        tf.addfile(ti)
+                    else:
+                        if st.st_nlink > 1:
+                            seen_inodes[inode_key] = rel
+                        ti.type = tarfile.REGTYPE
+                        ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                        ti.size = st.st_size
+                        with path.open("rb") as fh:
+                            tf.addfile(ti, fh)
+PY
 }
 
 mkdir -p "$OUT_DIR" "$STAGING_DIR/dl"
@@ -367,7 +440,7 @@ EOF
   python3 -B "$ROOT_DIR/runtime/scripts/fakefsify.py" "$ALPINE_TAR" "$FAKEFS_STAGE" --overlay "$OVERLAY_DIR"
 
   BASE_TAR="$OUT_DIR/ios-alpine-arm64.gbag"
-  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$FAKEFS_STAGE" -czf "$BASE_TAR" .
+  create_reproducible_tar_gz "$FAKEFS_STAGE" "$BASE_TAR"
   BASE_SHA="$(sha256_file "$BASE_TAR")"
   BASE_BYTES="$(file_bytes "$BASE_TAR")"
   echo "[GrassBag iOS Runtime] ios-alpine-arm64.gbag: $((BASE_BYTES / 1024)) KiB ($BASE_BYTES bytes)"
@@ -433,7 +506,7 @@ EOF
 
   ENGINE_TAR="$OUT_DIR/ios-engine-init.gbag"
   echo "[GrassBag iOS Runtime] Compressing ios-engine-init.gbag..."
-  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$ENGINE_STAGE" -czf "$ENGINE_TAR" .
+  create_reproducible_tar_gz "$ENGINE_STAGE" "$ENGINE_TAR"
   ENGINE_SHA="$(sha256_file "$ENGINE_TAR")"
   ENGINE_BYTES="$(file_bytes "$ENGINE_TAR")"
   echo "[GrassBag iOS Runtime] ios-engine-init.gbag: $((ENGINE_BYTES / 1024 / 1024)) MiB ($ENGINE_BYTES bytes)"

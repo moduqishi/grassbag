@@ -1225,5 +1225,150 @@ void main() {
       expect(parsedHostNoPort, isNotNull);
       expect(parsedHostNoPort!.address, 'https://alice:secret@my.server.dev');
     });
+
+    test('ignores stale replay frames (eventSeq <= seqEnd) for finalized turns without reopening streaming or duplicating content',
+        () {
+      for (final finalStatus in ['completed', 'error', 'cancelled']) {
+        final reducer = TurnStreamReducer([
+          NormalizedTurn(
+            turnId: 'turn-1',
+            seqStart: 1,
+            seqEnd: 10,
+            status: finalStatus,
+            assistantText: '最终回答',
+            steps: const [
+              ReasoningStep(id: 'r-1', text: '原始思考', collapsedPreview: '原始思考'),
+              ToolStep(callId: 'c-1', name: 'bash', title: 'bash', status: 'ok', summary: 'done'),
+            ],
+          ),
+        ]);
+
+        // 1. Stale turn.start replay (eventSeq <= 10)
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'event',
+            seq: 101,
+            type: 'turn.start',
+            data: {'turnId': 'turn-1', 'eventSeq': 1},
+          )),
+          isFalse,
+        );
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'event',
+            seq: 102,
+            type: 'turn.start',
+            data: {'turnId': 'turn-1', 'eventSeq': 10},
+          )),
+          isFalse,
+        );
+
+        // 2. Stale turn.delta (turn/start) replay
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'event',
+            seq: 103,
+            type: 'turn.delta',
+            data: {
+              'turnId': 'turn-1',
+              'eventSeq': 2,
+              'chunk': {'type': 'turn/start', 'turn': 1},
+            },
+          )),
+          isFalse,
+        );
+
+        // 3. Stale text.delta replay
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'delta',
+            seq: 104,
+            type: 'text.delta',
+            data: {'turnId': 'turn-1', 'eventSeq': 8, 'delta': '最终回答'},
+          )),
+          isFalse,
+        );
+
+        // 4. Stale reasoning.delta replay
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'delta',
+            seq: 105,
+            type: 'reasoning.delta',
+            data: {'turnId': 'turn-1', 'eventSeq': 4, 'id': 'r-1', 'delta': '原始思考'},
+          )),
+          isFalse,
+        );
+
+        // 5. Stale tool.call replay
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'event',
+            seq: 106,
+            type: 'tool.call',
+            data: {
+              'turnId': 'turn-1',
+              'eventSeq': 6,
+              'callId': 'c-1',
+              'name': 'bash',
+              'title': 'bash',
+            },
+          )),
+          isFalse,
+        );
+
+        // 6. Stale turn.delta carrying text/reasoning/tool chunks
+        expect(
+          reducer.apply(const StreamFrame(
+            op: 'delta',
+            seq: 107,
+            type: 'turn.delta',
+            data: {
+              'turnId': 'turn-1',
+              'eventSeq': 9,
+              'chunks': [
+                {'type': 'reasoning-delta', 'id': 'r-1', 'delta': '重复思考'},
+                {'type': 'text-delta', 'delta': '重复正文'},
+                {'type': 'tool-call', 'callId': 'c-2', 'name': 'read_file'},
+              ],
+            },
+          )),
+          isFalse,
+        );
+
+        // Verify the finalized turn was NOT reopened and NOTHING was duplicated or mutated.
+        expect(reducer.turns, hasLength(1));
+        final turn = reducer.turns.single;
+        expect(turn.status, finalStatus);
+        expect(turn.isStreaming, isFalse);
+        expect(turn.seqEnd, 10);
+        expect(turn.assistantText, '最终回答');
+        expect(turn.steps, hasLength(2));
+        expect((turn.steps[0] as ReasoningStep).text, '原始思考');
+        expect((turn.steps[1] as ToolStep).status, 'ok');
+      }
+
+      // Positive control: genuinely newer eventSeq (> seqEnd) for a turn is NOT dropped.
+      final freshReducer = TurnStreamReducer(const [
+        NormalizedTurn(
+          turnId: 'turn-2',
+          seqStart: 1,
+          seqEnd: 10,
+          status: 'completed',
+          assistantText: 'part1',
+        ),
+      ]);
+      expect(
+        freshReducer.apply(const StreamFrame(
+          op: 'delta',
+          seq: 200,
+          type: 'text.delta',
+          data: {'turnId': 'turn-2', 'eventSeq': 12, 'delta': '+part2'},
+        )),
+        isTrue,
+      );
+      expect(freshReducer.turns.single.assistantText, 'part1+part2');
+      expect(freshReducer.turns.single.seqEnd, 12);
+    });
   });
 }

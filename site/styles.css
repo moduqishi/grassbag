@@ -120,7 +120,6 @@ img {
   width: 100% !important;
   height: 100% !important;
   display: block;
-  transition: opacity 0.28s var(--ease-out);
 }
 
 /* Fallback static renders hidden unless body has .no-webgl */
@@ -682,8 +681,8 @@ main {
   letter-spacing: -0.038em;
   color: var(--ink);
   opacity: 0;
-  transform: translateY(16px);
-  transition: opacity 0.45s var(--ease-out), transform 0.55s var(--ease-out);
+  transform: translateY(14px);
+  will-change: opacity, transform;
   pointer-events: none;
 }
 
@@ -757,7 +756,7 @@ main {
   opacity: 0;
   pointer-events: none;
   z-index: 12;
-  transition: opacity 0.18s ease, transform 0.28s var(--ease-spring);
+  will-change: opacity, transform;
 }
 
 .snap-pop.is-visible {
@@ -796,7 +795,7 @@ main {
 
 .clutter-stage {
   position: relative;
-  height: 175vh;
+  height: 235vh;
 }
 
 .clutter-pin {
@@ -820,7 +819,7 @@ main {
 }
 
 .clutter-title {
-  transition: opacity 0.45s var(--ease-out), transform 0.55s var(--ease-out);
+  will-change: opacity, transform;
 }
 
 #clutterTitleAfter {
@@ -1606,7 +1605,7 @@ main {
    ========================================================================== */
 .builder-stage {
   position: relative;
-  height: 195vh;
+  height: 255vh;
 }
 
 .builder-pin {
@@ -1726,6 +1725,8 @@ main {
 /* 3D Magnetic App Shell */
 .mag-app {
   position: relative;
+  display: grid;
+  grid-template-rows: auto 1fr;
   width: min(410px, calc(100% - 12px));
   margin-top: 66px;
   padding: clamp(18px, 2.4vh, 24px);
@@ -1773,6 +1774,8 @@ main {
 }
 
 .mag-mod-head {
+  grid-row: 1;
+  grid-column: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1819,14 +1822,33 @@ main {
 .mag-app[data-preset="pulse"] .mag-badge { color: var(--cobalt); }
 
 .mag-view {
+  grid-row: 2;
+  grid-column: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: clamp(10px, 1.6vh, 14px);
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  visibility: visible;
+  transition: opacity 0.32s var(--ease-out), transform 0.36s var(--ease-out), visibility 0s linear 0s;
+}
+
+.mag-view.is-inactive {
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.32s var(--ease-out), transform 0.36s var(--ease-out), visibility 0s linear 0.32s;
 }
 
 .mag-view[hidden] {
-  display: none !important;
+  display: flex !important;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
 }
 
 .mag-mod-dial {
@@ -2679,7 +2701,7 @@ main {
    ========================================================================== */
 .act-finale {
   position: relative;
-  height: 210vh;
+  height: 265vh;
 }
 
 .finale-pin {
@@ -2712,8 +2734,8 @@ main {
   letter-spacing: -0.04em;
   color: var(--ink);
   opacity: 0;
-  transform: translateY(16px);
-  transition: opacity 0.45s var(--ease-out), transform 0.55s var(--ease-out);
+  transform: translateY(14px);
+  will-change: opacity, transform;
   pointer-events: none;
 }
 
@@ -3444,7 +3466,11 @@ main {
   .btn,
   .relay-title,
   .clutter-title,
-  .finale-title {
+  .finale-title,
+  .mob-exp-card,
+  .mob-panel,
+  .mag-view,
+  .relay-badge {
     transition: none !important;
   }
 }
@@ -3461,15 +3487,39 @@ main {
   margin: 0 auto;
 }
 
+.mob-exp-copy {
+  display: grid;
+}
+
 .mob-exp-card {
+  grid-area: 1 / 1;
   padding: 28px 30px;
   border-radius: 26px;
   background: #ffffff;
   border: 1px solid var(--line);
   box-shadow: var(--shadow-md);
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.34s var(--ease-out), transform 0.40s var(--ease-out), visibility 0s linear 0.34s;
 }
 
-.mob-exp-card[hidden] { display: none !important; }
+.mob-exp-card.is-active {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  visibility: visible;
+  transition: opacity 0.34s var(--ease-out), transform 0.40s var(--ease-out), visibility 0s linear 0s;
+}
+
+.mob-exp-card[hidden] {
+  display: block !important;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
+}
 
 .mob-exp-num {
   display: inline-block;
@@ -3588,14 +3638,16 @@ main {
   border-radius: 35px;
   background: linear-gradient(180deg, #f3f6fa 0%, #eaf0f6 100%);
   padding: 14px 13px 10px;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 10px;
   overflow: hidden;
   border: 1px solid rgba(15, 17, 21, 0.08);
 }
 
 .mob-app-bar {
+  grid-row: 1;
+  grid-column: 1;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3612,13 +3664,34 @@ main {
 .mob-bar-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald-dot); }
 
 .mob-panel {
-  flex: 1;
+  grid-row: 2;
+  grid-column: 1;
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-height: 0;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.32s var(--ease-out), transform 0.38s var(--ease-out), visibility 0s linear 0.32s;
 }
-.mob-panel[hidden] { display: none !important; }
+
+.mob-panel.is-active {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  visibility: visible;
+  transition: opacity 0.32s var(--ease-out), transform 0.38s var(--ease-out), visibility 0s linear 0s;
+}
+
+.mob-panel[hidden] {
+  display: flex !important;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  visibility: hidden;
+}
 
 .mp-head { padding: 4px 2px 2px; }
 .mp-head h4 { margin: 6px 0 0; font-size: 16px; font-weight: 720; color: var(--ink); }
@@ -3824,6 +3897,8 @@ main {
 }
 
 .mob-home-bar {
+  grid-row: 3;
+  grid-column: 1;
   width: 106px;
   height: 4px;
   border-radius: 99px;

@@ -345,6 +345,16 @@
     pulse: { name: '脉搏', tag: '习惯打卡', badge: '今日 67%' },
   };
 
+  Object.entries(views).forEach(([k, el]) => {
+    if (!el) return;
+    el.hidden = false;
+    const active = k === 'focus';
+    el.classList.toggle('is-inactive', !active);
+    el.setAttribute('aria-hidden', String(!active));
+    if (active) el.removeAttribute('inert');
+    else el.setAttribute('inert', '');
+  });
+
   presetBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.dataset.preset || 'focus';
@@ -355,7 +365,13 @@
       if (tagEl) tagEl.textContent = m.tag;
       if (badgeEl) badgeEl.textContent = m.badge;
       Object.entries(views).forEach(([k, el]) => {
-        if (el) el.hidden = k !== key;
+        if (!el) return;
+        const active = k === key;
+        el.hidden = false;
+        el.classList.toggle('is-inactive', !active);
+        el.setAttribute('aria-hidden', String(!active));
+        if (active) el.removeAttribute('inert');
+        else el.setAttribute('inert', '');
       });
       if (window.__GB_TRIGGER_MAG__) window.__GB_TRIGGER_MAG__(key);
     });
@@ -454,8 +470,11 @@
     });
     copyCards.forEach((c) => {
       const show = c.dataset.copy === mode;
-      c.hidden = !show;
+      c.hidden = false;
       c.classList.toggle('is-active', show);
+      c.setAttribute('aria-hidden', String(!show));
+      if (show) c.removeAttribute('inert');
+      else c.setAttribute('inert', '');
     });
     if (shellEl) shellEl.dataset.mode = mode;
     if (barTitle) barTitle.textContent = m.bar;
@@ -463,10 +482,15 @@
       const el = document.getElementById(panel);
       if (!el) return;
       const show = panel === m.panel;
-      el.hidden = !show;
+      el.hidden = false;
       el.classList.toggle('is-active', show);
+      el.setAttribute('aria-hidden', String(!show));
+      if (show) el.removeAttribute('inert');
+      else el.setAttribute('inert', '');
     });
   }
+
+  activate('multi');
 
   tabs.forEach((tab) => {
     tab.addEventListener('click', () => activate(tab.dataset.mode));

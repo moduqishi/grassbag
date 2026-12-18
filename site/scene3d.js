@@ -663,6 +663,26 @@ export function createGrassBag3DStage(container) {
     metalness: 0.1,
   });
 
+  const deckWellFrameMat = new THREE.MeshStandardMaterial({ color: 0xb2b8c3, metalness: 0.55, roughness: 0.46 });
+  const laptopGrooveMat = grooveDarkMat.clone();
+  const laptopRimMat = titaniumRimMat.clone();
+  const laptopGlassMat = darkGlassMat.clone();
+  const speakerGrilleMat = new THREE.MeshBasicMaterial({ map: speakerGrilleTex, transparent: true });
+  const padBevelMat = new THREE.MeshStandardMaterial({ color: 0xaab0bc, metalness: 0.72, roughness: 0.28 });
+  const padMat = new THREE.MeshPhysicalMaterial({
+    color: 0xd0d5de, metalness: 0.44, roughness: 0.19,
+    clearcoat: 0.76, clearcoatRoughness: 0.11, envMapIntensity: 1.32,
+  });
+  const scoopOuterMat = new THREE.MeshStandardMaterial({ color: 0x8e95a3, metalness: 0.78, roughness: 0.36 });
+  const hingeSeamMat = new THREE.MeshBasicMaterial({ color: 0x0f1217, transparent: true, opacity: 0.72 });
+  const camOuterMat = new THREE.MeshBasicMaterial({ color: 0x0b0e14 });
+  const camLensMat = new THREE.MeshBasicMaterial({ color: 0x22385c });
+
+  const claspTitaniumMat = titaniumMat.clone();
+  const claspRimMat = titaniumRimMat.clone();
+  const claspGrooveMat = grooveDarkMat.clone();
+  const claspFaceMat = new THREE.MeshStandardMaterial({ color: 0x1e222a, metalness: 0.42, roughness: 0.44 });
+
   const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   const texLoader = new THREE.TextureLoader();
 
@@ -677,6 +697,72 @@ export function createGrassBag3DStage(container) {
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
     return tex;
+  }
+
+  function createCrossfadeScreenMaterial(initialTex, alphaMap, opacity = 1) {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTexA: { value: initialTex },
+        uTexB: { value: initialTex },
+        uAlphaMap: { value: alphaMap },
+        uMix: { value: 0.0 },
+        uOpacity: { value: opacity },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uTexA;
+        uniform sampler2D uTexB;
+        uniform sampler2D uAlphaMap;
+        uniform float uMix;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        void main() {
+          vec4 colA = texture2D(uTexA, vUv);
+          vec4 colB = texture2D(uTexB, vUv);
+          vec4 col = mix(colA, colB, clamp(uMix, 0.0, 1.0));
+          float mask = texture2D(uAlphaMap, vUv).r;
+          float a = mask * clamp(uOpacity, 0.0, 1.0);
+          if (a < 0.002) discard;
+          gl_FragColor = vec4(col.rgb, a);
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      toneMapped: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+  }
+
+  function applyMaterialListOpacity(items, alpha) {
+    const a = clamp(alpha, 0, 1);
+    const isSolid = a >= 0.995;
+    for (let i = 0; i < items.length; i += 1) {
+      const { mat, baseOpacity, alwaysTransparent } = items[i];
+      const target = baseOpacity * a;
+      if (alwaysTransparent) {
+        if (!mat.transparent) {
+          mat.transparent = true;
+          mat.needsUpdate = true;
+        }
+        mat.opacity = target;
+      } else {
+        const wantTrans = !isSolid;
+        if (mat.transparent !== wantTrans) {
+          mat.transparent = wantTrans;
+          mat.depthWrite = true;
+          mat.needsUpdate = true;
+        }
+        mat.opacity = isSolid ? baseOpacity : target;
+      }
+    }
   }
 
   const phoneTextures = {
@@ -695,23 +781,33 @@ export function createGrassBag3DStage(container) {
   const phoneAlphaMask = createSquircleAlphaMap(540, 1170, 82);
   const laptopAlphaMask = createSquircleAlphaMap(512, 320, 10);
 
-  let currentPhoneMode = 'hero-home';
-  let currentLaptopDetached = false;
+  let currentPhoneTexLabel = 'hero-home';
+  let currentPhoneTexMix = 0;
+  let currentLaptopTexLabel = 'connected';
+  let currentLaptopTexMix = 0;
 
-  function refreshPhoneTexture(mode) {
-    const target = phoneTextures[mode] ? mode : 'connected';
-    if (target === currentPhoneMode) return;
-    currentPhoneMode = target;
-    phoneScreenMat.map = phoneTextures[target];
-    phoneScreenMat.needsUpdate = true;
+  function setPhoneScreenBlend(keyA, keyB, mixT, opacity = 1) {
+    const tA = phoneTextures[keyA] ? keyA : 'connected';
+    const tB = phoneTextures[keyB] ? keyB : tA;
+    const m = clamp(mixT, 0, 1);
+    phoneScreenMat.uniforms.uTexA.value = phoneTextures[tA];
+    phoneScreenMat.uniforms.uTexB.value = phoneTextures[tB];
+    phoneScreenMat.uniforms.uMix.value = m;
+    phoneScreenMat.uniforms.uOpacity.value = clamp(opacity, 0, 1);
+    currentPhoneTexLabel = m >= 0.5 ? tB : tA;
+    currentPhoneTexMix = m;
   }
 
-  function refreshLaptopTexture(detached) {
-    const d = Boolean(detached);
-    if (d === currentLaptopDetached) return;
-    currentLaptopDetached = d;
-    laptopScreenMat.map = d ? laptopTextures.detached : laptopTextures.connected;
-    laptopScreenMat.needsUpdate = true;
+  function setLaptopScreenBlend(keyA, keyB, mixT, opacity = 1) {
+    const tA = laptopTextures[keyA] ? keyA : 'connected';
+    const tB = laptopTextures[keyB] ? keyB : tA;
+    const m = clamp(mixT, 0, 1);
+    laptopScreenMat.uniforms.uTexA.value = laptopTextures[tA];
+    laptopScreenMat.uniforms.uTexB.value = laptopTextures[tB];
+    laptopScreenMat.uniforms.uMix.value = m;
+    laptopScreenMat.uniforms.uOpacity.value = clamp(opacity, 0, 1);
+    currentLaptopTexLabel = m >= 0.5 ? tB : tA;
+    currentLaptopTexMix = m;
   }
 
   // =========================================================================
@@ -781,15 +877,7 @@ export function createGrassBag3DStage(container) {
 
   const screenW = pW - 0.072;
   const screenH = pH - 0.072;
-  const phoneScreenMat = new THREE.MeshBasicMaterial({
-    map: phoneTextures['hero-home'],
-    alphaMap: phoneAlphaMask,
-    transparent: true,
-    toneMapped: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
-  });
+  const phoneScreenMat = createCrossfadeScreenMaterial(phoneTextures['hero-home'], phoneAlphaMask, 1.0);
   const phoneScreen = new THREE.Mesh(new THREE.PlaneGeometry(screenW, screenH), phoneScreenMat);
   phoneScreen.position.z = 0.126; // 0.012 clear above frontGlass!
   phoneScreen.renderOrder = 10;
@@ -908,7 +996,7 @@ export function createGrassBag3DStage(container) {
 
   const deckWellFrame = new THREE.Mesh(
     new RoundedBoxGeometry(lW - 0.62, 0.015, 1.56, 4, 0.024),
-    new THREE.MeshStandardMaterial({ color: 0xb2b8c3, metalness: 0.55, roughness: 0.46 })
+    deckWellFrameMat
   );
   deckWellFrame.position.set(0, baseH / 2 - 0.0015, -0.34);
   laptopGroup.add(deckWellFrame);
@@ -916,7 +1004,7 @@ export function createGrassBag3DStage(container) {
   [-1, 1].forEach((side) => {
     const grille = new THREE.Mesh(
       new THREE.PlaneGeometry(0.18, 1.48),
-      new THREE.MeshBasicMaterial({ map: speakerGrilleTex, transparent: true })
+      speakerGrilleMat
     );
     grille.rotation.x = -Math.PI / 2;
     grille.position.set(side * (lW / 2 - 0.19), baseH / 2 + 0.0015, -0.34);
@@ -1008,9 +1096,10 @@ export function createGrassBag3DStage(container) {
 
   const keyBounds = { minX: -wellInnerW / 2, maxX: wellInnerW / 2, minZ: -1.0475, maxZ: 0.3725 };
   const keyLegendsTex = createKeyboardLegendsTexture(keyPositions, keyBounds);
+  const keyLegendsMat = new THREE.MeshBasicMaterial({ map: keyLegendsTex, transparent: true, depthWrite: false });
   const keyLegendsPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(keyBounds.maxX - keyBounds.minX, keyBounds.maxZ - keyBounds.minZ),
-    new THREE.MeshBasicMaterial({ map: keyLegendsTex, transparent: true, depthWrite: false })
+    keyLegendsMat
   );
   keyLegendsPlane.rotation.x = -Math.PI / 2;
   keyLegendsPlane.position.set(0, baseH / 2 + 0.0225, (keyBounds.minZ + keyBounds.maxZ) / 2);
@@ -1018,33 +1107,30 @@ export function createGrassBag3DStage(container) {
 
   const padBevel = new THREE.Mesh(
     new RoundedBoxGeometry(1.62, 0.008, 0.98, 4, 0.026),
-    new THREE.MeshStandardMaterial({ color: 0xaab0bc, metalness: 0.72, roughness: 0.28 })
+    padBevelMat
   );
   padBevel.position.set(0, baseH / 2 + 0.001, 0.92);
   laptopGroup.add(padBevel);
 
   const padMesh = new THREE.Mesh(
     new RoundedBoxGeometry(1.58, 0.009, 0.94, 4, 0.022),
-    new THREE.MeshPhysicalMaterial({
-      color: 0xd0d5de, metalness: 0.44, roughness: 0.19,
-      clearcoat: 0.76, clearcoatRoughness: 0.11, envMapIntensity: 1.32,
-    })
+    padMat
   );
   padMesh.position.set(0, baseH / 2 + 0.0025, 0.92);
   laptopGroup.add(padMesh);
 
   const scoopOuter = new THREE.Mesh(
     new RoundedBoxGeometry(0.86, 0.038, 0.070, 4, 0.018),
-    new THREE.MeshStandardMaterial({ color: 0x8e95a3, metalness: 0.78, roughness: 0.36 })
+    scoopOuterMat
   );
   scoopOuter.position.set(0, baseH / 2 - 0.016, lD / 2 - 0.006);
   laptopGroup.add(scoopOuter);
 
-  const scoopInner = new THREE.Mesh(new RoundedBoxGeometry(0.76, 0.020, 0.040, 3, 0.010), grooveDarkMat);
+  const scoopInner = new THREE.Mesh(new RoundedBoxGeometry(0.76, 0.020, 0.040, 3, 0.010), laptopGrooveMat);
   scoopInner.position.set(0, baseH / 2 - 0.010, lD / 2 + 0.012);
   laptopGroup.add(scoopInner);
 
-  const laptopPortMesh = new THREE.Mesh(new RoundedBoxGeometry(0.024, 0.056, 0.22, 3, 0.01), grooveDarkMat);
+  const laptopPortMesh = new THREE.Mesh(new RoundedBoxGeometry(0.024, 0.056, 0.22, 3, 0.01), laptopGrooveMat);
   laptopPortMesh.position.set(lW / 2 + 0.001, 0, 0.28);
   laptopGroup.add(laptopPortMesh);
   const laptopPortLocal = new THREE.Vector3(lW / 2 + 0.012, 0, 0.28);
@@ -1058,7 +1144,7 @@ export function createGrassBag3DStage(container) {
 
   const hingeSeam = new THREE.Mesh(
     new THREE.BoxGeometry(lW * 0.80, 0.010, 0.068),
-    new THREE.MeshBasicMaterial({ color: 0x0f1217, transparent: true, opacity: 0.72 })
+    hingeSeamMat
   );
   hingeSeam.position.set(0, baseH / 2 + 0.004, hingeZ + 0.058);
   laptopGroup.add(hingeSeam);
@@ -1088,22 +1174,19 @@ export function createGrassBag3DStage(container) {
     depth: 0.008, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 3, curveSegments: 36,
   });
   lidLipGeo.center();
-  const lidLip = new THREE.Mesh(lidLipGeo, titaniumRimMat);
+  const lidLip = new THREE.Mesh(lidLipGeo, laptopRimMat);
   lidLip.position.set(0, lidH / 2 - 0.015, lidD / 2 + 0.018);
   lidLip.renderOrder = 2;
   lidPivot.add(lidLip);
 
-  const lidGlass = new THREE.Mesh(new RoundedBoxGeometry(lW - 0.10, lidH - 0.08, 0.012, 4, 0.024), darkGlassMat);
+  const lidGlass = new THREE.Mesh(new RoundedBoxGeometry(lW - 0.10, lidH - 0.08, 0.012, 4, 0.024), laptopGlassMat);
   lidGlass.position.set(0, lidH / 2 - 0.015, lidD / 2 + 0.008);
   lidGlass.renderOrder = 1;
   lidPivot.add(lidGlass);
 
   const laptopScreenW = lW - 0.24;
   const laptopScreenH = lidH - 0.24;
-  const laptopScreenMat = new THREE.MeshBasicMaterial({
-    map: laptopTextures.connected, alphaMap: laptopAlphaMask, transparent: true, toneMapped: false,
-    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-  });
+  const laptopScreenMat = createCrossfadeScreenMaterial(laptopTextures.connected, laptopAlphaMask, 1.0);
   const laptopScreen = new THREE.Mesh(new THREE.PlaneGeometry(laptopScreenW, laptopScreenH), laptopScreenMat);
   laptopScreen.position.set(0, lidH / 2 - 0.025, lidD / 2 + 0.028);
   laptopScreen.renderOrder = 10;
@@ -1119,15 +1202,35 @@ export function createGrassBag3DStage(container) {
   laptopSheen.renderOrder = 12;
   lidPivot.add(laptopSheen);
 
-  const camOuter = new THREE.Mesh(new THREE.CircleGeometry(0.022, 24), new THREE.MeshBasicMaterial({ color: 0x0b0e14 }));
+  const camOuter = new THREE.Mesh(new THREE.CircleGeometry(0.022, 24), camOuterMat);
   camOuter.position.set(0, lidH - 0.088, lidD / 2 + 0.032);
   camOuter.renderOrder = 13;
   lidPivot.add(camOuter);
 
-  const camLens = new THREE.Mesh(new THREE.CircleGeometry(0.011, 20), new THREE.MeshBasicMaterial({ color: 0x22385c }));
+  const camLens = new THREE.Mesh(new THREE.CircleGeometry(0.011, 20), camLensMat);
   camLens.position.set(0, lidH - 0.088, lidD / 2 + 0.035);
   camLens.renderOrder = 14;
   lidPivot.add(camLens);
+
+  const laptopFadeMats = [
+    { mat: aluminumMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: rubberFootMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: deckWellFrameMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: speakerGrilleMat, baseOpacity: 1, alwaysTransparent: true },
+    { mat: keycapMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: keyLegendsMat, baseOpacity: 1, alwaysTransparent: true },
+    { mat: padBevelMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: padMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: scoopOuterMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: laptopGrooveMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: hingeMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: hingeSeamMat, baseOpacity: 0.72, alwaysTransparent: true },
+    { mat: laptopRimMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: laptopGlassMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: laptopSheenMat, baseOpacity: 0.24, alwaysTransparent: true },
+    { mat: camOuterMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: camLensMat, baseOpacity: 1, alwaysTransparent: false },
+  ];
 
   const laptopShadowAmbient = new THREE.Mesh(
     new THREE.PlaneGeometry(7.8, 5.2),
@@ -1157,7 +1260,7 @@ export function createGrassBag3DStage(container) {
     [-0.018, 0.014].forEach((ox) => {
       const ring = new THREE.Mesh(
         new THREE.TorusGeometry(lerp(rFront, rBack, 0.5) + 0.002, 0.004, 10, 24),
-        grooveDarkMat
+        claspGrooveMat
       );
       ring.rotation.y = Math.PI / 2;
       ring.position.x = ox;
@@ -1168,9 +1271,9 @@ export function createGrassBag3DStage(container) {
 
   function buildClaspHalf(side) {
     const g = new THREE.Group();
-    g.add(new THREE.Mesh(new RoundedBoxGeometry(0.28, 0.132, 0.232, 6, 0.036), titaniumRimMat));
+    g.add(new THREE.Mesh(new RoundedBoxGeometry(0.28, 0.132, 0.232, 6, 0.036), claspRimMat));
 
-    const collar = new THREE.Mesh(new RoundedBoxGeometry(0.062, 0.140, 0.240, 4, 0.018), titaniumMat);
+    const collar = new THREE.Mesh(new RoundedBoxGeometry(0.062, 0.140, 0.240, 4, 0.018), claspTitaniumMat);
     collar.position.x = side * -0.048;
     g.add(collar);
 
@@ -1181,7 +1284,7 @@ export function createGrassBag3DStage(container) {
 
     const facePlate = new THREE.Mesh(
       new RoundedBoxGeometry(0.018, 0.096, 0.178, 3, 0.010),
-      new THREE.MeshStandardMaterial({ color: 0x1e222a, metalness: 0.42, roughness: 0.44 })
+      claspFaceMat
     );
     facePlate.position.x = side * 0.140;
     g.add(facePlate);
@@ -1201,7 +1304,7 @@ export function createGrassBag3DStage(container) {
     });
 
     if (side === 1) {
-      const ledBezel = new THREE.Mesh(new RoundedBoxGeometry(0.080, 0.012, 0.030, 2, 0.006), grooveDarkMat);
+      const ledBezel = new THREE.Mesh(new RoundedBoxGeometry(0.080, 0.012, 0.030, 2, 0.006), claspGrooveMat);
       ledBezel.position.set(0.02, 0.066, 0);
       g.add(ledBezel);
       const led = new THREE.Mesh(new RoundedBoxGeometry(0.066, 0.014, 0.018, 3, 0.006), ledMat);
@@ -1232,6 +1335,19 @@ export function createGrassBag3DStage(container) {
   const pulseRingOuter = new THREE.Mesh(new THREE.RingGeometry(0.215, 0.221, 72), pulseRingOuterMat);
   bridgeGroup.add(pulseRingOuter);
 
+  const claspFadeMats = [
+    { mat: claspTitaniumMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: claspRimMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: claspGrooveMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: claspFaceMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: strainReliefMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: goldPinMat, baseOpacity: 1, alwaysTransparent: false },
+    { mat: ledMat, baseOpacity: 1, alwaysTransparent: false },
+  ];
+  const cableFadeMats = [
+    { mat: braidedCableMat, baseOpacity: 1, alwaysTransparent: false },
+  ];
+
   let leftCableMesh = null;
   let rightCableMesh = null;
   const cableRadius = 0.022;
@@ -1243,7 +1359,7 @@ export function createGrassBag3DStage(container) {
     const dist = pStart.distanceTo(activeEnd);
     const existing = side === 'left' ? leftCableMesh : rightCableMesh;
 
-    if (dist < 0.05) {
+    if (dist < 0.015) {
       if (existing) existing.visible = false;
       return;
     }
@@ -1310,14 +1426,26 @@ export function createGrassBag3DStage(container) {
   // =========================================================================
   const state = {
     mode: 'hero',
+    heroRelayMorph: 0,
+    relayEnterScrollPx: 0,
     relayProgress: 0,
+    relayExitScrollPx: 0,
+    relayExitProgress: 0,
+    finaleEnterProgress: 1,
+    finaleEnterScrollPx: 0,
     finaleProgress: 0,
+    finaleExitScrollPx: 0,
+    finaleExitProgress: 0,
     manualSnap: null,
     pointerX: 0,
     pointerY: 0,
     curPX: 0,
     curPY: 0,
     opacity: 1,
+    phoneOpacity: 1,
+    laptopOpacity: 0,
+    bridgeOpacity: 0,
+    cableOpacity: 0,
     time: 0,
     width: window.innerWidth,
     height: window.innerHeight,
@@ -1415,159 +1543,169 @@ export function createGrassBag3DStage(container) {
     const LAP_BOUND_W = 4.92;   // includes open lid bevel
     const LAP_BOUND_H = 3.45;   // base + angled open lid projected height
 
-    if (state.mode === 'hero') {
-      laptopGroup.visible = false;
-      laptopShadowAmbient.visible = false;
-      laptopShadowAO.visible = false;
-      bridgeGroup.visible = false;
-      phoneGroup.visible = true;
-      phoneShadowAmbient.visible = true;
-      phoneShadowAO.visible = true;
+    if (state.mode === 'hero' || state.mode === 'hero-relay' || state.mode === 'relay') {
+      const heroSr = state.safeRects.hero || defaultSafeRect(84, 34, isNarrow ? 20 : vw * 0.48);
+      const relaySr = state.safeRects.relay || defaultSafeRect(Math.min(vh * 0.36, 290), 42, Math.max(14, vw * 0.03));
+      const heroWorld = screenRectToWorld(heroSr, 0);
+      const relayWorld = screenRectToWorld(relaySr, 0);
 
-      refreshPhoneTexture('hero-home');
-
-      const sr = state.safeRects.hero || defaultSafeRect(84, 34, isNarrow ? 20 : vw * 0.48);
-      state.lastSolvedSafe = sr;
-      const world = screenRectToWorld(sr, 0);
-
-      // Fit phone cleanly inside safe DOM slot with generous shadow breathing margin
-      const maxScale = isNarrow ? 1.05 : (vw >= 2100 ? 1.78 : vw >= 1800 ? 1.62 : 1.50);
-      const pScale = clamp(
-        Math.min((world.w * 0.86) / PHONE_BOUND_W, (world.h * 0.86) / PHONE_BOUND_H),
+      // Pure Hero pose values
+      const heroMaxScale = isNarrow ? 1.05 : (vw >= 2100 ? 1.78 : vw >= 1800 ? 1.62 : 1.50);
+      const heroPScale = clamp(
+        Math.min((heroWorld.w * 0.86) / PHONE_BOUND_W, (heroWorld.h * 0.86) / PHONE_BOUND_H),
         0.42,
-        maxScale
+        heroMaxScale
       );
-      const breath = breathRaw * 0.022 * pScale;
+      const heroBreath = breathRaw * 0.022 * heroPScale;
+      const hPhX = heroWorld.x;
+      const hPhY = heroWorld.y + heroBreath + 0.06 * heroPScale;
+      const hPhZ = 0;
+      const hRotX = -0.11 + py * 0.036;
+      const hRotY = (isNarrow ? -0.22 : -0.34) + px * 0.065 + breathRot;
+      const hRotZ = isNarrow ? 0.025 : 0.038;
 
-      phoneGroup.position.set(world.x, world.y + breath + 0.06 * pScale, 0);
-      phoneGroup.rotation.set(
-        -0.11 + py * 0.036,
-        (isNarrow ? -0.22 : -0.34) + px * 0.065 + breathRot,
-        isNarrow ? 0.025 : 0.038
-      );
-      phoneGroup.scale.setScalar(pScale);
+      // Blend factor: 0 = pure Hero, 1 = pure Relay
+      const morphT = state.mode === 'hero' ? 0 : (state.mode === 'relay' ? 1 : clamp(state.heroRelayMorph));
+      const morphEase = smoothstep(0, 1, morphT);
 
-      setPhoneShadows(
-        world.x,
-        world.y - (PHONE_BOUND_H * 0.505) * pScale + 0.04 * pScale,
-        -0.06,
-        pScale * 1.02,
-        pScale * 0.82,
-        1.0 - breathRaw * 0.05
-      );
-      return;
-    }
-
-    if (state.mode === 'relay') {
-      const p = clamp(state.manualSnap !== null ? state.manualSnap : state.relayProgress);
+      // Relay progress (always 0 while morphing in from Hero)
+      const p = state.mode === 'relay'
+        ? clamp(state.manualSnap !== null ? state.manualSnap : state.relayProgress)
+        : 0;
       const lidOpenT = smoothstep(0.0, 0.24, p);
       const snapT = smoothstep(0.28, 0.42, p);
       const recoilWave =
         p > 0.28 && p < 0.56 ? Math.sin(((p - 0.28) / 0.28) * Math.PI) * Math.exp(-(p - 0.28) * 6.5) : 0;
       const handoffT = smoothstep(0.42, 0.72, p);
       const closeupT = smoothstep(0.68, 0.98, p);
-      const isDetached = p >= 0.30;
 
-      refreshPhoneTexture(isDetached ? 'detached' : 'connected');
-      refreshLaptopTexture(isDetached);
+      // Smooth upward world-unit shift when leaving Act 2 (rides with unpinning .relay-pin!)
+      const exitShiftY = state.mode === 'relay' && state.relayExitScrollPx > 0
+        ? state.relayExitScrollPx * (relayWorld.visH / Math.max(1, vh))
+        : 0;
+      // Keep entering laptop aligned below rising .relay-hud until Act 2 pins
+      const lapEnterShiftY = state.mode === 'hero-relay' && state.relayEnterScrollPx > 0
+        ? -state.relayEnterScrollPx * (relayWorld.visH / Math.max(1, vh))
+        : 0;
 
-      laptopGroup.visible = true;
-      laptopShadowAmbient.visible = true;
-      laptopShadowAO.visible = true;
-      phoneGroup.visible = true;
-      phoneShadowAmbient.visible = true;
-      phoneShadowAO.visible = true;
+      // Smooth GPU shader crossfade between screens (zero hard texture swaps!)
+      const texHeroToConnMix = smoothstep(0.20, 0.78, morphT);
+      const texConnToDetMix = smoothstep(0.20, 0.42, p);
+      if (morphT < 0.999) {
+        setPhoneScreenBlend('hero-home', 'connected', texHeroToConnMix, 1.0);
+      } else {
+        setPhoneScreenBlend('connected', 'detached', texConnToDetMix, 1.0);
+      }
+      setLaptopScreenBlend('connected', 'detached', texConnToDetMix, 1.0);
 
-      const sr = state.safeRects.relay || defaultSafeRect(Math.min(vh * 0.36, 290), 42, Math.max(14, vw * 0.03));
-      state.lastSolvedSafe = sr;
-      const world = screenRectToWorld(sr, 0);
-
-      // Compute exact pair scale so ENTIRE laptop + gap + phone fit safely at EVERY aspect ratio!
-      const pairGapLocal = isNarrow ? 1.05 : 1.72; // magnetic clasp bridge space
+      // Exact pair scale so ENTIRE laptop + gap + phone fit safely at EVERY aspect ratio
+      const pairGapLocal = isNarrow ? 1.05 : 1.72;
       const pairTotalW = LAP_BOUND_W + pairGapLocal + PHONE_BOUND_W;
       const pairMaxScale = vw >= 2100 ? 1.48 : vw >= 1800 ? 1.30 : 1.18;
       const pairScale = clamp(
-        Math.min((world.w * 0.93) / pairTotalW, (world.h * 0.88) / Math.max(LAP_BOUND_H, PHONE_BOUND_H)),
+        Math.min((relayWorld.w * 0.93) / pairTotalW, (relayWorld.h * 0.88) / Math.max(LAP_BOUND_H, PHONE_BOUND_H)),
         0.26,
         pairMaxScale
       );
 
-      // Anchor pair horizontally centered inside safe zone
-      const pairCenterX = world.x;
+      const pairCenterX = relayWorld.x;
       const pairLeftEdge = pairCenterX - (pairTotalW * pairScale) * 0.5;
       const lapConnX = pairLeftEdge + (LAP_BOUND_W * 0.5) * pairScale;
       const phConnX = pairLeftEdge + (LAP_BOUND_W + pairGapLocal + PHONE_BOUND_W * 0.5) * pairScale;
 
-      // Ground both devices harmoniously along a subtle shared tabletop baseline inside safe rect!
-      const baselineWorldY = world.y - world.h * 0.38;
-      const lapConnY = baselineWorldY + (baseH * 0.5 + 0.08) * pairScale + (world.h * 0.14);
-      // Slight vertical rise on laptop lid centers the visual mass of laptop + phone
-      const lapCenterYOffset = world.y - (LAP_BOUND_H * 0.5 - 0.18) * pairScale + 0.08 * pairScale;
+      const baselineWorldY = relayWorld.y - relayWorld.h * 0.38;
+      const lapCenterYOffset = relayWorld.y - (LAP_BOUND_H * 0.5 - 0.18) * pairScale + 0.08 * pairScale;
       const lapBaseY = Math.max(baselineWorldY + 0.06 * pairScale, lapCenterYOffset);
 
-      // Solo closeup phone fills 94% of safe band height (approx. 62-68% viewport height!)
       const soloMaxScale = vw >= 2100 ? 1.72 : vw >= 1800 ? 1.58 : 1.48;
-      const soloWorldH = (state.width >= 980 ? world.h * 0.95 : world.h * 0.90);
+      const soloWorldH = state.width >= 980 ? relayWorld.h * 0.95 : relayWorld.h * 0.90;
       const soloPhoneScale = clamp(
-        Math.min((world.w * 0.78) / PHONE_BOUND_W, soloWorldH / PHONE_BOUND_H),
+        Math.min((relayWorld.w * 0.78) / PHONE_BOUND_W, soloWorldH / PHONE_BOUND_H),
         0.42,
         soloMaxScale
       );
 
-      // Slide laptop completely off left edge of frustum on closeup so it never peeks awkwardly!
-      const lapOffscreenX = -(world.visW * 0.5) - (LAP_BOUND_W * 0.75) * pairScale;
-      const lapX = lerp(lapConnX, lapConnX - 0.55 * pairScale, handoffT)
+      // Laptop glides smoothly from offscreen left during Hero->Relay AND back off left on closeup
+      const lapOffscreenX = -(relayWorld.visW * 0.5) - (LAP_BOUND_W * 0.75) * pairScale;
+      const lapEnterPosT = smoothstep(0.08, 0.98, morphT);
+      const lapEnterOp = clamp((morphT - 0.16) / 0.80, 0, 1);
+      const lapCloseupFade = 1 - clamp((p - 0.62) / 0.36, 0, 1);
+      const lapOpacity = lapEnterOp * lapCloseupFade;
+
+      const lapTargetX = lerp(lapConnX, lapConnX - 0.55 * pairScale, handoffT)
         + lerp(0, lapOffscreenX - (lapConnX - 0.55 * pairScale), closeupT)
         - recoilWave * 0.14 * pairScale;
-      const lapY = lapBaseY - lerp(0, 0.05 * pairScale, handoffT);
+      const lapX = lerp(lapOffscreenX, lapTargetX, lapEnterPosT);
+      const lapY = lapBaseY - lerp(0, 0.05 * pairScale, handoffT) + exitShiftY + lapEnterShiftY;
       const lapZ = lerp(0, -0.6, closeupT);
       const lapScale = pairScale * lerp(1.0, 0.90, handoffT);
 
-      laptopGroup.position.set(lapX, lapY, lapZ);
-      laptopGroup.rotation.set(
-        lerp(0.18, 0.12, handoffT),
-        lerp(isNarrow ? 0.12 : 0.22, isNarrow ? 0.18 : 0.28, handoffT) - recoilWave * 0.045,
-        lerp(0, -0.015, recoilWave)
-      );
-      laptopGroup.scale.setScalar(lapScale);
-      lidPivot.rotation.x = lerp(0.18, -0.18, easeOutCubic(lidOpenT));
+      state.laptopOpacity = lapOpacity;
+      const showLaptop = lapOpacity > 0.004;
+      laptopGroup.visible = showLaptop;
+      laptopShadowAmbient.visible = showLaptop;
+      laptopShadowAO.visible = showLaptop;
+      if (showLaptop) {
+        laptopGroup.position.set(lapX, lapY, lapZ);
+        laptopGroup.rotation.set(
+          lerp(0.18, 0.12, handoffT),
+          lerp(isNarrow ? 0.12 : 0.22, isNarrow ? 0.18 : 0.28, handoffT) - recoilWave * 0.045,
+          lerp(0, -0.015, recoilWave)
+        );
+        laptopGroup.scale.setScalar(lapScale);
+        lidPivot.rotation.x = lerp(0.18, -0.18, easeOutCubic(lidOpenT));
+        applyMaterialListOpacity(laptopFadeMats, lapOpacity);
+        laptopScreenMat.uniforms.uOpacity.value = lapOpacity;
+        setLaptopShadows(
+          lapX,
+          lapY - (baseH * 0.5 + 0.025) * lapScale,
+          lapZ + 0.05,
+          lapScale * 0.96,
+          lapScale * 0.92,
+          lerp(1.0, 0.0, closeupT) * lapOpacity
+        );
+      }
 
-      setLaptopShadows(
-        lapX,
-        lapY - (baseH * 0.5 + 0.025) * lapScale,
-        lapZ + 0.05,
-        lapScale * 0.96,
-        lapScale * 0.92,
-        lerp(1.0, 0.0, closeupT)
-      );
-
-      // Phone stays aligned on table in connected state, then glides forward & dead-center for bold solo closeup
+      // Phone stays 100% continuous from Hero right-side -> Relay right-side -> Solo closeup -> Upward exit!
       const phPairY = lapBaseY + (PHONE_BOUND_H * 0.42) * pairScale;
-      const phClampedY = Math.min(world.y + (world.h * 0.5) - (PHONE_BOUND_H * 0.52) * pairScale, phPairY);
-      const phSoloY = world.y + 0.02 * soloPhoneScale;
-      const phX = lerp(phConnX, world.x, Math.max(handoffT * 0.55, closeupT)) + recoilWave * 0.14 * pairScale;
-      const phY = lerp(phClampedY, phSoloY, closeupT) + breathRaw * 0.012 * soloPhoneScale * (1 - closeupT * 0.7);
-      const phZ = lerp(0.12, 0.34, closeupT);
-      const phScale = lerp(pairScale * 1.06, soloPhoneScale, closeupT);
+      const phClampedY = Math.min(relayWorld.y + (relayWorld.h * 0.5) - (PHONE_BOUND_H * 0.52) * pairScale, phPairY);
+      const phSoloY = relayWorld.y + 0.02 * soloPhoneScale;
+      const rPhX = lerp(phConnX, relayWorld.x, Math.max(handoffT * 0.55, closeupT)) + recoilWave * 0.14 * pairScale;
+      const rPhY = lerp(phClampedY, phSoloY, closeupT) + breathRaw * 0.012 * soloPhoneScale * (1 - closeupT * 0.7);
+      const rPhZ = lerp(0.12, 0.34, closeupT);
+      const rPhScale = lerp(pairScale * 1.06, soloPhoneScale, closeupT);
+      const rRotX = lerp(-0.06, 0.0, closeupT) + py * 0.018 * (1 - closeupT * 0.6);
+      const rRotY = lerp(isNarrow ? -0.12 : -0.20, 0.0, closeupT) + px * 0.03 * (1 - closeupT * 0.6) + recoilWave * 0.06;
+      const rRotZ = lerp(0.018, 0.0, closeupT) - recoilWave * 0.03;
 
+      const phX = lerp(hPhX, rPhX, morphEase);
+      const phY = lerp(hPhY, rPhY, morphEase) + exitShiftY;
+      const phZ = lerp(hPhZ, rPhZ, morphEase);
+      const phScale = lerp(heroPScale, rPhScale, morphEase);
+
+      state.phoneOpacity = 1;
+      state.lastSolvedSafe = morphEase < 0.5 ? heroSr : relaySr;
+      phoneGroup.visible = true;
+      phoneShadowAmbient.visible = true;
+      phoneShadowAO.visible = true;
       phoneGroup.position.set(phX, phY, phZ);
       phoneGroup.rotation.set(
-        lerp(-0.06, 0.0, closeupT) + py * 0.018 * (1 - closeupT * 0.6),
-        lerp(isNarrow ? -0.12 : -0.20, 0.0, closeupT) + px * 0.03 * (1 - closeupT * 0.6) + recoilWave * 0.06,
-        lerp(0.018, 0.0, closeupT) - recoilWave * 0.03
+        lerp(hRotX, rRotX, morphEase),
+        lerp(hRotY, rRotY, morphEase),
+        lerp(hRotZ, rRotZ, morphEase)
       );
       phoneGroup.scale.setScalar(phScale);
 
       setPhoneShadows(
         phX,
-        phY - (PHONE_BOUND_H * 0.505) * phScale,
-        phZ - 0.04,
-        phScale * 0.96,
-        phScale * 0.72,
-        lerp(0.95, 0.92, closeupT)
+        phY - (PHONE_BOUND_H * 0.505) * phScale + lerp(0.04 * heroPScale, 0, morphEase),
+        phZ - lerp(0.06, 0.04, morphEase),
+        phScale * lerp(1.02, 0.96, morphEase),
+        phScale * lerp(0.82, 0.72, morphEase),
+        lerp(1.0 - breathRaw * 0.05, lerp(0.95, 0.92, closeupT), morphEase)
       );
 
-      // Update braided cables & dual-lobe clasp right between real projected 3D ports
+      // Update braided cables & dual-lobe clasp smoothly between real projected 3D ports
       laptopGroup.updateMatrixWorld(true);
       phoneGroup.updateMatrixWorld(true);
       tmpVecA.copy(laptopPortLocal).applyMatrix4(laptopGroup.matrixWorld);
@@ -1577,10 +1715,13 @@ export function createGrassBag3DStage(container) {
       tmpClasp.z += 0.12;
 
       const splitEase = easeOutBack(snapT, 1.35);
-      const fadeClasp = 1 - smoothstep(0.46, 0.68, p);
-      bridgeGroup.visible = fadeClasp > 0.01;
+      const bridgeEnterOp = clamp((morphT - 0.24) / 0.74, 0, 1);
+      const bridgeExitOp = 1 - clamp((p - 0.36) / 0.46, 0, 1);
+      const fadeClasp = bridgeEnterOp * bridgeExitOp;
+      state.bridgeOpacity = fadeClasp;
+      bridgeGroup.visible = fadeClasp > 0.003;
 
-      const claspScale = clamp(pairScale * 1.12, 0.42, 1.18) * fadeClasp;
+      const claspScale = clamp(pairScale * 1.12, 0.42, 1.18) * lerp(0.72, 1.0, fadeClasp);
       const splitGap = lerp(0.148 * claspScale, 0.46 * claspScale, splitEase);
       leftHalf.position.set(tmpClasp.x - splitGap, tmpClasp.y, tmpClasp.z);
       rightHalf.position.set(tmpClasp.x + splitGap, tmpClasp.y, tmpClasp.z);
@@ -1595,25 +1736,25 @@ export function createGrassBag3DStage(container) {
       phoneBoot.position.copy(tmpVecB);
       phoneBoot.scale.setScalar(claspScale * 0.90);
 
-      if (isDetached) {
-        ledMat.emissiveIntensity = 0;
-        ledMat.color.setHex(0x2a3531);
-      } else {
-        ledMat.emissiveIntensity = reducedMotion ? 1.8 : 1.45 + Math.sin(state.time * 3.4) * 0.45;
-        ledMat.color.setHex(0x10b981);
-      }
+      applyMaterialListOpacity(claspFadeMats, fadeClasp);
 
-      const ringT = clamp((p - 0.28) / 0.16, 0, 1);
+      const ledDetachMix = smoothstep(0.24, 0.38, p);
+      const baseLedGlow = reducedMotion ? 1.8 : 1.45 + Math.sin(state.time * 3.4) * 0.45;
+      ledMat.emissiveIntensity = baseLedGlow * (1 - ledDetachMix);
+      ledMat.color.setHex(0x2a3531).lerp(new THREE.Color(0x10b981), 1 - ledDetachMix);
+
+      const ringT = clamp((p - 0.26) / 0.20, 0, 1);
       pulseRing.position.copy(tmpClasp);
       pulseRingOuter.position.copy(tmpClasp);
-      if (ringT > 0 && ringT < 1) {
+      const ringAlpha = Math.sin(ringT * Math.PI) * fadeClasp;
+      if (ringT > 0 && ringT < 1 && ringAlpha > 0.003) {
         pulseRing.visible = true;
         pulseRingOuter.visible = true;
         const rScale = lerp(0.65, 2.05, easeOutCubic(ringT)) * claspScale;
         pulseRing.scale.setScalar(rScale);
         pulseRingOuter.scale.setScalar(rScale * 1.14);
-        pulseRingMat.opacity = Math.sin(ringT * Math.PI) * 0.36;
-        pulseRingOuterMat.opacity = Math.sin(ringT * Math.PI) * 0.18;
+        pulseRingMat.opacity = ringAlpha * 0.36;
+        pulseRingOuterMat.opacity = ringAlpha * 0.18;
       } else {
         pulseRing.visible = false;
         pulseRingOuter.visible = false;
@@ -1621,24 +1762,33 @@ export function createGrassBag3DStage(container) {
         pulseRingOuterMat.opacity = 0;
       }
 
-      const cableRetract = smoothstep(0.32, 0.52, p);
+      const cableRetract = smoothstep(0.30, 0.66, p);
+      const cableAlpha = fadeClasp * (1 - clamp((cableRetract - 0.14) / 0.80, 0, 1));
+      state.cableOpacity = cableAlpha;
+      applyMaterialListOpacity(cableFadeMats, cableAlpha);
+
       const cableKey = `${tmpVecA.x.toFixed(2)},${tmpVecB.x.toFixed(2)},${cableRetract.toFixed(3)},${splitGap.toFixed(3)},${claspScale.toFixed(2)}`;
-      if (cableKey !== lastCableKey && fadeClasp > 0.02) {
+      if (cableKey !== lastCableKey && cableAlpha > 0.004) {
         lastCableKey = cableKey;
         const leftTarget = leftHalf.position.clone().add(new THREE.Vector3(-0.18 * claspScale, 0, 0));
         const rightTarget = rightHalf.position.clone().add(new THREE.Vector3(0.18 * claspScale, 0, 0));
         updateCable('left', tmpVecA, leftTarget, cableRetract);
         updateCable('right', tmpVecB, rightTarget, cableRetract);
       }
-      if (leftCableMesh) leftCableMesh.visible = fadeClasp > 0.02 && cableRetract < 0.96;
-      if (rightCableMesh) rightCableMesh.visible = fadeClasp > 0.02 && cableRetract < 0.96;
+      if (leftCableMesh) leftCableMesh.visible = cableAlpha > 0.004 && cableRetract < 0.99;
+      if (rightCableMesh) rightCableMesh.visible = cableAlpha > 0.004 && cableRetract < 0.99;
       return;
     }
 
     if (state.mode === 'finale') {
       const f = clamp(state.finaleProgress);
+      const enterT = easeOutCubic(clamp(state.finaleEnterProgress));
       const riseT = easeOutCubic(smoothstep(0.0, 0.56, f));
 
+      state.laptopOpacity = 0;
+      state.bridgeOpacity = 0;
+      state.cableOpacity = 0;
+      state.phoneOpacity = 1;
       laptopGroup.visible = false;
       laptopShadowAmbient.visible = false;
       laptopShadowAO.visible = false;
@@ -1647,7 +1797,9 @@ export function createGrassBag3DStage(container) {
       phoneShadowAmbient.visible = true;
       phoneShadowAO.visible = true;
 
-      refreshPhoneTexture(f >= 0.72 ? 'home' : 'home-empty');
+      // Smooth GPU shader crossfade synced to the landing GrassBag logo!
+      const homeMix = smoothstep(0.56, 0.86, f);
+      setPhoneScreenBlend('home-empty', 'home', homeMix, 1.0);
 
       const sr = state.safeRects.finale || defaultSafeRect(Math.min(vh * 0.25, 200), 28, Math.max(16, vw * 0.04));
       state.lastSolvedSafe = sr;
@@ -1658,18 +1810,29 @@ export function createGrassBag3DStage(container) {
         0.42,
         1.28
       );
-      const curScale = lerp(fTargetScale * 0.86, fTargetScale, riseT);
+      const enterScaleMul = lerp(0.84, 0.86, enterT);
+      const curScale = lerp(fTargetScale * enterScaleMul, fTargetScale, riseT);
       const startY = world.y - world.h * 0.14;
       const endY = world.y + 0.02 * fTargetScale;
+      const basePosY = lerp(startY, endY, riseT);
+
+      // Lock phone to .finale-pin document flow BOTH entering (from below) and exiting (upward)!
+      // This guarantees 09:41 NEVER overlaps the rising .finale-hud heading!
+      const enterShiftY = state.finaleEnterScrollPx > 0
+        ? -state.finaleEnterScrollPx * (world.visH / Math.max(1, vh))
+        : 0;
+      const exitShiftY = state.finaleExitScrollPx > 0
+        ? state.finaleExitScrollPx * (world.visH / Math.max(1, vh))
+        : 0;
 
       phoneGroup.position.set(
         world.x,
-        lerp(startY, endY, riseT) + breathRaw * 0.012 * curScale,
-        lerp(-0.35, 0.0, riseT)
+        basePosY + breathRaw * 0.012 * curScale + enterShiftY + exitShiftY,
+        lerp(-0.48, -0.35, enterT) + lerp(0.0, 0.35, riseT)
       );
       phoneGroup.rotation.set(
-        lerp(0.14, 0.0, riseT) + py * 0.018,
-        lerp(-0.10, 0.0, riseT) + px * 0.028,
+        lerp(0.20, 0.14, enterT) - lerp(0.0, 0.14, riseT) + py * 0.018,
+        lerp(-0.14, -0.10, enterT) + lerp(0.0, 0.10, riseT) + px * 0.028,
         0
       );
       phoneGroup.scale.setScalar(curScale);
@@ -1680,11 +1843,15 @@ export function createGrassBag3DStage(container) {
         -0.04,
         curScale * 1.04,
         curScale * 0.78,
-        lerp(0.45, 0.96, riseT)
+        lerp(0.22, 0.45, enterT) + lerp(0.0, 0.51, riseT)
       );
       return;
     }
 
+    state.laptopOpacity = 0;
+    state.bridgeOpacity = 0;
+    state.cableOpacity = 0;
+    state.phoneOpacity = 0;
     laptopGroup.visible = false;
     laptopShadowAmbient.visible = false;
     laptopShadowAO.visible = false;
@@ -1698,7 +1865,7 @@ export function createGrassBag3DStage(container) {
     rafId = requestAnimationFrame(renderFrame);
     const dt = Math.min(0.05, (now - lastTs) / 1000);
     lastTs = now;
-    if (state.opacity <= 0.005 || state.mode === 'hidden') return;
+    if (state.opacity <= 0.002 || state.mode === 'hidden') return;
     applyStagePose(dt);
     renderer.render(scene, camera);
     state.dirty = false;
@@ -1749,12 +1916,32 @@ export function createGrassBag3DStage(container) {
         state.dirty = true;
       }
     },
+    setHeroRelayMorph(t, enterScrollPx = 0) {
+      state.heroRelayMorph = clamp(t);
+      state.relayEnterScrollPx = Math.max(0, enterScrollPx);
+      state.dirty = true;
+    },
     setRelayProgress(p) {
       state.relayProgress = clamp(p);
       state.dirty = true;
     },
+    setRelayExit(progress, scrollPx = 0) {
+      state.relayExitProgress = clamp(progress);
+      state.relayExitScrollPx = Math.max(0, scrollPx);
+      state.dirty = true;
+    },
+    setFinaleEnter(progress, enterScrollPx = 0) {
+      state.finaleEnterProgress = clamp(progress);
+      state.finaleEnterScrollPx = Math.max(0, enterScrollPx);
+      state.dirty = true;
+    },
     setFinaleProgress(p) {
       state.finaleProgress = clamp(p);
+      state.dirty = true;
+    },
+    setFinaleExit(progress, scrollPx = 0) {
+      state.finaleExitProgress = clamp(progress);
+      state.finaleExitScrollPx = Math.max(0, scrollPx);
       state.dirty = true;
     },
     setManualSnap(val) {
@@ -1764,7 +1951,7 @@ export function createGrassBag3DStage(container) {
     setOpacity(o) {
       state.opacity = clamp(o);
       renderer.domElement.style.opacity = String(state.opacity);
-      renderer.domElement.style.visibility = state.opacity <= 0.005 ? 'hidden' : 'visible';
+      renderer.domElement.style.visibility = state.opacity <= 0.002 ? 'hidden' : 'visible';
     },
     renderNow() {
       applyStagePose(0.016);
@@ -1815,12 +2002,24 @@ export function createGrassBag3DStage(container) {
       };
     },
     getBoundsReport() {
+      const cableVis = Boolean((leftCableMesh && leftCableMesh.visible) || (rightCableMesh && rightCableMesh.visible));
       return {
         mode: state.mode,
         viewport: { width: state.width, height: state.height },
         safeRect: state.lastSolvedSafe,
+        phoneVisible: phoneGroup.visible,
+        phoneOpacity: Number(state.phoneOpacity.toFixed(3)),
+        phoneTex: currentPhoneTexLabel,
+        phoneTexMix: Number(currentPhoneTexMix.toFixed(3)),
         phoneRect: phoneGroup.visible ? projectBox(phoneGroup, pW * 0.5 + 0.04, pH * 0.5 + 0.04, pD * 0.5 + 0.05) : null,
+        laptopVisible: laptopGroup.visible,
+        laptopOpacity: Number(state.laptopOpacity.toFixed(3)),
+        laptopTex: currentLaptopTexLabel,
         laptopRect: laptopGroup.visible ? projectBox(laptopGroup, lW * 0.5, lD * 0.55, 0.2) : null,
+        bridgeVisible: bridgeGroup.visible,
+        bridgeOpacity: Number(state.bridgeOpacity.toFixed(3)),
+        cableVisible: cableVis,
+        cableOpacity: Number(state.cableOpacity.toFixed(3)),
         claspPos: bridgeGroup.visible ? this.getClaspScreenPos() : null,
         homeIconPos: state.mode === 'finale' ? this.getPhoneHomeIconPos() : null,
       };

@@ -1,25 +1,31 @@
 import '../agent_kernel_port.dart';
 import '../kernel_models.dart';
 import 'dsh_auth_policy.dart';
+import 'dsh_bundle_policy.dart';
 import 'dsh_provider_codec.dart';
 import 'dsh_runtime_descriptor.dart';
 import 'dsh_schema_normalizer.dart';
+import 'dsh_settings_port.dart';
 
 /// Concrete [AgentKernelPort] adapter for DeepSeek Harness (`@deepseek-ai/dsh`).
 ///
 /// Concentrates every DSH/Cordis/Schemastery protocol rule, capability flag,
-/// auth policy, provider codec, and schema normalizer behind the kernel-agnostic
-/// port contract.
+/// auth policy, settings routing, bundle policy, provider codec, and schema
+/// normalizer behind the kernel-agnostic port contract.
 class DshKernelAdapter implements AgentKernelPort {
   const DshKernelAdapter({
     KernelRuntimeDescriptor descriptor = kDshRuntimeDescriptor,
     KernelCapabilities capabilities = kDshRuntimeCapabilities,
     KernelAuthPolicy authPolicy = DshAuthPolicy.instance,
+    KernelSettingsPort settingsPort = DshSettingsPort.instance,
+    KernelBundlePolicy bundlePolicy = DshBundlePolicy.instance,
     SchemaNormalizerPort schemaNormalizer = DshSchemaNormalizer.instance,
     ProviderCodecPort providerCodec = DshProviderCodec.instance,
   })  : _descriptor = descriptor,
         _capabilities = capabilities,
         _authPolicy = authPolicy,
+        _settingsPort = settingsPort,
+        _bundlePolicy = bundlePolicy,
         _schemaNormalizer = schemaNormalizer,
         _providerCodec = providerCodec;
 
@@ -32,6 +38,8 @@ class DshKernelAdapter implements AgentKernelPort {
   final KernelRuntimeDescriptor _descriptor;
   final KernelCapabilities _capabilities;
   final KernelAuthPolicy _authPolicy;
+  final KernelSettingsPort _settingsPort;
+  final KernelBundlePolicy _bundlePolicy;
   final SchemaNormalizerPort _schemaNormalizer;
   final ProviderCodecPort _providerCodec;
 
@@ -43,6 +51,12 @@ class DshKernelAdapter implements AgentKernelPort {
 
   @override
   KernelAuthPolicy get authPolicy => _authPolicy;
+
+  @override
+  KernelSettingsPort get settingsPort => _settingsPort;
+
+  @override
+  KernelBundlePolicy get bundlePolicy => _bundlePolicy;
 
   @override
   SchemaNormalizerPort get schemaNormalizer => _schemaNormalizer;
@@ -81,6 +95,8 @@ class DshKernelAdapter implements AgentKernelPort {
     required Map<String, dynamic> payload,
     String? sessionId,
     String? subagentLabel,
+    String? defaultModuleName,
+    String? defaultSummary,
   }) {
     if (classifyInteractionKind(wireKind) !=
         InteractionKind.runtimeModuleApproval) {
@@ -88,14 +104,64 @@ class DshKernelAdapter implements AgentKernelPort {
     }
     return RuntimeModuleApproval(
       interactionId: interactionId,
-      moduleName: (payload['pluginName'] ?? payload['name'] ?? 'dynamic-plugin')
+      moduleName: (payload['pluginName'] ??
+              payload['name'] ??
+              defaultModuleName ??
+              'dynamic-plugin')
           .toString(),
-      summary: (payload['summary'] ?? payload['reason'] ?? '请求加载动态 Cordis 模块')
+      summary: (payload['summary'] ??
+              payload['reason'] ??
+              defaultSummary ??
+              '请求加载动态 Cordis 模块')
           .toString(),
       codePreview: (payload['code'] ?? payload['source'] ?? '').toString(),
       sessionId: sessionId ?? payload['sessionId']?.toString(),
       subagentLabel: subagentLabel,
     );
+  }
+
+  @override
+  List<RuntimeDynamicModuleEntry> decodeDynamicModules(
+    Map<String, dynamic> rawResponse,
+  ) {
+    final rawCordis = rawResponse['inventory'] ??
+        rawResponse['plugins'] ??
+        rawResponse['items'] ??
+        rawResponse['entries'];
+    final mapped = <RuntimeDynamicModuleEntry>[];
+    if (rawCordis is List) {
+      for (final c in rawCordis) {
+        if (c is! Map) continue;
+        final pkgs = c['packages'];
+        final firstPkg = (pkgs is List && pkgs.isNotEmpty && pkgs.first is Map)
+            ? Map<String, dynamic>.from(pkgs.first as Map)
+            : null;
+        final id =
+            (c['pluginId'] ?? c['id'] ?? firstPkg?['id'] ?? c['name'] ?? '')
+                .toString();
+        if (id.isEmpty) continue;
+        final activeRun = c['activeRun'] ?? firstPkg?['activeRun'];
+        final latestRun = c['latestRun'] ?? firstPkg?['latestRun'];
+        final runStatus = (activeRun is Map ? activeRun['status'] : null)
+                ?.toString() ??
+            (latestRun is Map ? latestRun['status'] : null)?.toString() ??
+            c['status']?.toString() ??
+            ((activeRun != null || c['running'] == true)
+                ? 'running'
+                : 'stopped');
+        mapped.add(
+          RuntimeDynamicModuleEntry(
+            id: id,
+            name: (c['name'] ?? firstPkg?['name'] ?? id).toString(),
+            status: runStatus,
+            description:
+                (c['description'] ?? firstPkg?['description'] ?? '').toString(),
+            agentId: (c['agentId'] ?? firstPkg?['agentId'])?.toString() ?? '',
+          ),
+        );
+      }
+    }
+    return mapped;
   }
 
   @override

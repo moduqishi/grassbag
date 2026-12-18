@@ -4,12 +4,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/kernel/agent_kernel_port.dart';
 import 'package:grassbag/kernel/dsh/dsh_auth_policy.dart';
+import 'package:grassbag/kernel/dsh/dsh_bundle_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_catalog.dart' as kernel_catalog;
 import 'package:grassbag/kernel/dsh/dsh_kernel_adapter.dart';
 import 'package:grassbag/kernel/dsh/dsh_provider_codec.dart';
 import 'package:grassbag/kernel/dsh/dsh_runtime_descriptor.dart';
 import 'package:grassbag/kernel/dsh/dsh_schema_normalizer.dart';
+import 'package:grassbag/kernel/dsh/dsh_settings_port.dart';
 import 'package:grassbag/kernel/kernel_models.dart';
+import 'package:grassbag/services/diagnostics_report.dart';
 import 'package:grassbag/state/dsh_catalog.dart' as compat_catalog;
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/sdui/schemastery_form.dart';
@@ -33,6 +36,12 @@ class _MockAltKernelAdapter implements AgentKernelPort {
 
   @override
   KernelAuthPolicy get authPolicy => DshAuthPolicy.instance;
+
+  @override
+  KernelSettingsPort get settingsPort => DshSettingsPort.instance;
+
+  @override
+  KernelBundlePolicy get bundlePolicy => DshBundlePolicy.instance;
 
   @override
   SchemaNormalizerPort get schemaNormalizer => DshSchemaNormalizer.instance;
@@ -59,8 +68,16 @@ class _MockAltKernelAdapter implements AgentKernelPort {
     required Map<String, dynamic> payload,
     String? sessionId,
     String? subagentLabel,
+    String? defaultModuleName,
+    String? defaultSummary,
   }) =>
       null;
+
+  @override
+  List<RuntimeDynamicModuleEntry> decodeDynamicModules(
+    Map<String, dynamic> rawResponse,
+  ) =>
+      const [];
 
   @override
   String formatSavingLabel({
@@ -609,6 +626,247 @@ void main() {
       expect(guide.title, isNotEmpty);
       expect(guide.steps.join('\n'), contains('192.168.1.9:3080'));
     });
+
+    test('DiagnosticsRedactor delegates cookie redaction to injected KernelAuthPolicy', () {
+      const customPolicy = _CustomCookieAuthPolicy();
+      final scrubbed = DiagnosticsRedactor.redactText(
+        'Cookie: alt-kernel-auth=top_secret_alt_tok; theme=light',
+        authPolicy: customPolicy,
+      );
+      expect(scrubbed, isNot(contains('top_secret_alt_tok')));
+      expect(scrubbed, contains('alt-kernel-auth=[REDACTED_COOKIE]'));
+      expect(scrubbed, contains('theme=light'));
+    });
+  });
+
+  group('DshSettingsPort, DshBundlePolicy & Phase 2 kernel port contracts', () {
+    test('DshSettingsPort maps all SettingsDomain values bidirectionally and classifies namespaces', () {
+      const port = DshSettingsPort.instance;
+      for (final domain in SettingsDomain.values) {
+        final ns = port.namespaceFor(domain);
+        expect(ns, isNotEmpty);
+        expect(port.domainForNamespace(ns), domain);
+      }
+
+      expect(port.namespaceFor(SettingsDomain.defaultModel), 'agent-default-model');
+      expect(port.namespaceFor(SettingsDomain.presetRegistry), 'agent-preset-registry');
+      expect(port.namespaceFor(SettingsDomain.shellSandbox), 'bash-sandbox');
+      expect(port.namespaceFor(SettingsDomain.mcpManager), 'mcp-manager');
+      expect(port.namespaceFor(SettingsDomain.sessionTelemetry), 'session-log-deepseek');
+      expect(port.namespaceFor(SettingsDomain.multiProviderRegistry), 'llm-pi-ai');
+
+      expect(
+        port.dynamicOptionKey(SettingsDomain.presetRegistry, 'selectedDefault'),
+        'agent-preset-registry.selectedDefault',
+      );
+      expect(
+        port.dynamicOptionKey(SettingsDomain.permissions, 'defaultPreset'),
+        'permission.defaultPreset',
+      );
+
+      expect(
+        port.conversationSectionNamespaces,
+        ['ui-chat', 'ui-conversation', 'ui-theme', 'locale', 'ui-settings-account'],
+      );
+      expect(
+        port.agentRuntimeSectionNamespaces,
+        ['subagent', 'subagent-model-selection-settings', 'agent-loop', 'bash-sandbox'],
+      );
+
+      expect(port.isModelProviderNamespace('llm-pi-ai'), isTrue);
+      expect(port.isModelProviderNamespace('ui-theme'), isFalse);
+      expect(port.isWebExtensionNamespace('web-search-deepseek'), isTrue);
+      expect(port.isWebExtensionNamespace('web'), isFalse);
+
+      expect(port.requiresLiveDomainHydration('mcp-manager'), isTrue);
+      expect(port.requiresLiveDomainHydration('llm-deepseek'), isTrue);
+      expect(port.requiresLiveDomainHydration('agent-default-model'), isTrue);
+      expect(port.requiresLiveDomainHydration('agent-preset-registry'), isTrue);
+      expect(port.requiresLiveDomainHydration('permission'), isTrue);
+      expect(port.requiresLiveDomainHydration('ui-theme'), isFalse);
+
+      expect(port.classifyNamespaceCategory('llm-pi-ai'), SettingsNamespaceCategory.model);
+      expect(port.classifyNamespaceCategory('bash-sandbox'), SettingsNamespaceCategory.sandbox);
+      expect(port.classifyNamespaceCategory('mcp-manager'), SettingsNamespaceCategory.mcp);
+      expect(port.classifyNamespaceCategory('ui-theme'), SettingsNamespaceCategory.appearance);
+      expect(port.classifyNamespaceCategory('ui-chat'), SettingsNamespaceCategory.chat);
+      expect(port.classifyNamespaceCategory('custom-ext'), SettingsNamespaceCategory.general);
+      expect(port.formatMcpPluginDisabledHint(), contains('mcp-manager'));
+    });
+
+    test('DshBundlePolicy centralizes hidden core bundles and restricted built-in chat check', () {
+      const policy = DshBundlePolicy.instance;
+      expect(policy.hiddenCoreBundles.length, 8);
+      expect(policy.isHiddenCoreBundle('@deepseek-ai/dsh-base'), isTrue);
+      expect(policy.isHiddenCoreBundle('@deepseek-ai/dsh-web-app'), isTrue);
+      expect(policy.isHiddenCoreBundle('third-party-plugin'), isFalse);
+
+      expect(
+        policy.isRestrictedBuiltInChatPreset(
+          kernelVersion: '0.3.0-rc.3',
+          presetId: 'chat',
+          presetSource: 'builtin',
+          bundleName: '@deepseek-ai/dsh-web-app',
+          managedByApp: false,
+          enabled: true,
+          isBroken: false,
+        ),
+        isTrue,
+      );
+      expect(
+        policy.isRestrictedBuiltInChatPreset(
+          kernelVersion: '0.3.0-rc.3',
+          presetId: 'standard',
+          presetSource: 'builtin',
+          bundleName: '@deepseek-ai/dsh-web-app',
+          managedByApp: false,
+          enabled: true,
+          isBroken: false,
+        ),
+        isFalse,
+      );
+      expect(
+        policy.isRestrictedBuiltInChatPreset(
+          kernelVersion: '0.3.0-rc.4',
+          presetId: 'chat',
+          presetSource: 'builtin',
+          bundleName: '@deepseek-ai/dsh-web-app',
+          managedByApp: false,
+          enabled: true,
+          isBroken: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('DshKernelAdapter decodes dynamic runtime modules and approval fallback copy', () {
+      const adapter = DshKernelAdapter.instance;
+      final modules = adapter.decodeDynamicModules({
+        'inventory': [
+          {
+            'pluginId': 'mod-1',
+            'name': 'Live Monitor',
+            'description': '实时监控面板',
+            'activeRun': {'status': 'running'},
+            'agentId': 'agent-a',
+          },
+          {
+            'packages': [
+              {
+                'id': 'mod-2',
+                'name': 'Pkg Helper',
+                'latestRun': {'status': 'stopped'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(modules.length, 2);
+      expect(modules.first.id, 'mod-1');
+      expect(modules.first.status, 'running');
+      expect(modules.first.agentId, 'agent-a');
+      expect(modules[1].id, 'mod-2');
+      expect(modules[1].status, 'stopped');
+
+      final fallbackApproval = adapter.decodeRuntimeModuleApproval(
+        interactionId: 'int-11',
+        wireKind: 'cordis_run',
+        payload: const {},
+        defaultModuleName: '动态插件',
+        defaultSummary: '请求运行动态插件',
+      );
+      expect(fallbackApproval, isNotNull);
+      expect(fallbackApproval!.moduleName, '动态插件');
+      expect(fallbackApproval.summary, '请求运行动态插件');
+    });
+
+    test('DshProviderCodec Phase 2 helpers handle inspection, effort mapping, credential updates and removal', () {
+      const codec = DshProviderCodec.instance;
+      expect(codec.multiProviderNamespace, 'llm-pi-ai');
+      expect(codec.builtinOfficialNamespace, 'llm-deepseek');
+      expect(codec.builtinAccountNamespace, 'llm-deepseek-account');
+      expect(codec.builtinCommandCodeNamespace, 'llm-commandcode');
+      expect(codec.isMultiProviderNamespace('llm-pi-ai'), isTrue);
+      expect(codec.isBuiltinOfficialNamespace('llm-deepseek'), isTrue);
+      expect(codec.isManagedOrReadonlyNamespace('account'), isTrue);
+      expect(codec.isManagedOrReadonlyNamespace('plugin-managed'), isTrue);
+      expect(codec.isSupportedApiProtocol('openai-responses'), isTrue);
+      expect(codec.isSupportedApiProtocol('llm-pi-ai'), isFalse);
+
+      final piAiValue = <String, dynamic>{
+        'providers': {
+          'relay-a': {
+            'apiKeyEnv': 'RELAY_KEY',
+            'models': [
+              {'id': 'm-1', 'name': 'Model 1', 'reasoningEfforts': {'high': 'high'}},
+            ],
+          },
+          'openai': {
+            'apiKeyEnv': 'OPENAI_API_KEY',
+            'modelOverrides': {
+              'gpt-5': {'name': 'GPT-5 Override', 'reasoningEfforts': {'max': 'ultra'}},
+            },
+          },
+        },
+        'customProviders': {
+          'relay-b': {'apiKeyEnv': 'RELAY_KEY'},
+        },
+      };
+
+      expect(codec.extractMultiProviderEntries(piAiValue).keys, containsAll(['relay-a', 'openai']));
+      expect(codec.extractStoredModelRaw(piAiValue, 'openai', 'gpt-5')?['name'], 'GPT-5 Override');
+      expect(codec.hasStoredModelId(piAiValue, 'relay-a', 'm-1'), isTrue);
+      expect(codec.hasStoredModelId(piAiValue, 'relay-a', 'missing'), isFalse);
+      expect(
+        codec.isEnvRefReferencedInMultiProvider(piAiValue, 'RELAY_KEY', excludeProviderId: 'relay-a'),
+        isTrue,
+      );
+      expect(
+        codec.isEnvRefReferencedInMultiProvider(piAiValue, 'OPENAI_API_KEY', excludeProviderId: 'openai'),
+        isFalse,
+      );
+
+      final connDeepSeek = codec.extractDirectNamespaceConnection(
+        'llm-deepseek',
+        const {'baseURL': 'https://api.deepseek.com', 'apiKeyEnv': 'DEEPSEEK_API_KEY'},
+      );
+      expect(connDeepSeek.baseUrl, 'https://api.deepseek.com');
+      expect(connDeepSeek.envRef, 'DEEPSEEK_API_KEY');
+
+      final connCmdCode = codec.extractDirectNamespaceConnection(
+        'llm-commandcode',
+        const {'apiBase': 'https://cc.example', 'apiKeyEnv': 'CC_KEY'},
+      );
+      expect(connCmdCode.baseUrl, 'https://cc.example');
+
+      final mappedEfforts = codec.reasoningEffortsFromExternalNames(const ['none', 'mid', 'ultra']);
+      expect(mappedEfforts.keys.toList(), ['off', 'medium', 'max']);
+      expect(mappedEfforts['off'], 'none');
+      expect(mappedEfforts['max'], 'ultra');
+      expect(codec.serializeReasoningEffortMap({'off': '', 'low': ''}), {'off': null, 'low': 'low'});
+
+      final credPatch = codec.encodeProviderCredentialEndpointUpdate(
+        settingsNamespace: 'llm-pi-ai',
+        baseUrl: 'https://proxy.example/v1/',
+        envRef: 'PROXY_KEY',
+        providerId: 'relay-a',
+        currentNamespaceValue: piAiValue,
+      );
+      expect(credPatch.replaceNamespace, isTrue);
+      expect(
+        ((credPatch.replacementValue!['providers'] as Map)['relay-a'] as Map)['baseURL'],
+        'https://proxy.example/v1',
+      );
+
+      final delPatch = codec.encodeProviderRemoval(
+        providerId: 'relay-a',
+        currentNamespaceValue: piAiValue,
+      );
+      expect(delPatch.changed, isTrue);
+      expect(delPatch.removedCredentialEnvRef, 'RELAY_KEY');
+      expect((delPatch.replacementValue['providers'] as Map).containsKey('relay-a'), isFalse);
+      expect(codec.formatDeleteCustomProviderMessage(), contains('llm-pi-ai'));
+    });
   });
 
   group('SchemasteryForm kernel-agnostic IR rendering', () {
@@ -672,21 +930,27 @@ void main() {
     });
   });
 
-  group('Static architecture decoupling guard (R3-A1)', () {
-    /// Phase 1 guarded files: kernel-agnostic contracts and decoupled form UI.
+  group('Static architecture decoupling guard (R3-A1 + R3-A2)', () {
+    /// Phase 1 + Phase 2 guarded files: kernel-agnostic contracts, core state,
+    /// settings/model UI, inbox, and diagnostics redaction.
     ///
-    /// Phase 2 (R3-A2) & R3-B4 planned expansion checklist (DO NOT add until
-    /// their respective migration PRs land):
-    ///   - [ ] `lib/ui/sdui/schema_surface.dart` (replace `kDshFieldCatalog` / `kDshOptionLabels` with IR)
-    ///   - [ ] `lib/services/diagnostics_report.dart` (delegate cookie patterns to `KernelAuthPolicy` in R3-B4)
-    ///   - [ ] `lib/ui/web/official_web_page.dart` & `remote_web_login_page.dart` (use `KernelAuthPolicy.hasSessionCookie`)
-    ///   - [ ] `lib/ui/settings/model_config_view.dart` (delegate to `ProviderCodecPort` in R3-A2)
-    ///   - [ ] `lib/ui/settings/dsh_dynamic_sections.dart` (consume `AgentKernelPort` in R3-A2)
-    ///   - [ ] `lib/state/app_state.dart` (replace `cordis_run`, `llm-pi-ai`, `llm-deepseek` via `AgentKernelPort` in R3-A2)
+    /// Remaining Phase 3 follow-up files (deferred until PR #42/#43/#44 & bot:dot settle):
+    ///   - [ ] `lib/ui/features/plugins_center_page.dart`
+    ///   - [ ] `lib/ui/features/presets_manager_page.dart`
+    ///   - [ ] `lib/ui/chat/turn_process_widget.dart`
+    ///   - [ ] `lib/ui/sdui/schema_surface.dart`
+    ///   - [ ] `lib/ui/web/official_web_page.dart` & `remote_web_login_page.dart`
     const guardedFiles = [
       'lib/kernel/agent_kernel_port.dart',
       'lib/kernel/kernel_models.dart',
       'lib/ui/sdui/schemastery_form.dart',
+      'lib/state/app_state.dart',
+      'lib/ui/settings/model_config_view.dart',
+      'lib/ui/settings/dsh_settings_surface.dart',
+      'lib/ui/settings/dsh_dynamic_sections.dart',
+      'lib/ui/settings/dsh_settings_sheets.dart',
+      'lib/ui/common/pending_inbox_sheet.dart',
+      'lib/services/diagnostics_report.dart',
     ];
 
     const forbiddenProtocolLiterals = [
@@ -700,6 +964,18 @@ void main() {
       'cordis_run',
       'mcp-manager',
       'modelOverrides',
+      'agent-preset-registry',
+      'agent-default-model',
+      'bash-sandbox',
+      'ui-settings-account',
+      'ui-chat',
+      'ui-conversation',
+      'ui-theme',
+      'session-log-deepseek',
+      'subagent-model-selection-settings',
+      'agent-loop',
+      'customProviders',
+      'THINKING_LEVELS',
     ];
 
     String resolveAppFile(String relativePath) {
@@ -710,7 +986,7 @@ void main() {
       fail('Guarded source file not found: $relativePath');
     }
 
-    test('kernel contracts and schemastery_form contain zero hardcoded DSH/Cordis/Schemastery protocol literals', () {
+    test('all guarded files contain zero hardcoded DSH/Cordis/Schemastery protocol literals', () {
       for (final relPath in guardedFiles) {
         final content = resolveAppFile(relPath);
         for (final literal in forbiddenProtocolLiterals) {
@@ -725,16 +1001,22 @@ void main() {
       }
     });
 
-    test('kernel port contracts never import concrete DSH adapters', () {
+    test('kernel contracts and decoupled Phase 2 UI/service files never import concrete DSH adapters', () {
       for (final relPath in const [
         'lib/kernel/agent_kernel_port.dart',
         'lib/kernel/kernel_models.dart',
+        'lib/ui/settings/model_config_view.dart',
+        'lib/ui/settings/dsh_settings_surface.dart',
+        'lib/ui/settings/dsh_dynamic_sections.dart',
+        'lib/ui/settings/dsh_settings_sheets.dart',
+        'lib/ui/common/pending_inbox_sheet.dart',
+        'lib/services/diagnostics_report.dart',
       ]) {
         final content = resolveAppFile(relPath);
         expect(
-          content.contains('dsh/'),
+          content.contains('kernel/dsh/') || content.contains("dsh/"),
           isFalse,
-          reason: '$relPath must remain 100% kernel-agnostic and never import dsh/.',
+          reason: '$relPath must program strictly against AgentKernelPort and never import kernel/dsh/.',
         );
       }
     });
@@ -746,4 +1028,37 @@ void main() {
       expect(content.contains('_resolveSchemasteryRef'), isFalse);
     });
   });
+}
+
+class _CustomCookieAuthPolicy implements KernelAuthPolicy {
+  const _CustomCookieAuthPolicy();
+
+  @override
+  List<RegExp> get sensitiveCookiePatterns => [
+        RegExp(r'\b(alt-kernel-auth)=([^;\s]+)'),
+      ];
+
+  @override
+  List<String> get sessionCookiePrefixes => const ['alt-kernel-auth'];
+
+  @override
+  bool hasSessionCookie(String cookies) => cookies.contains('alt-kernel-auth=');
+
+  @override
+  bool isSensitiveCookieName(String cookieName) =>
+      cookieName.toLowerCase().startsWith('alt-kernel-auth');
+
+  @override
+  String redactSensitiveCookies(
+    String input, {
+    String replacement = '[REDACTED]',
+  }) =>
+      input.replaceAllMapped(
+        RegExp(r'\b(alt-kernel-auth)=([^;\s]+)'),
+        (m) => '${m.group(1)}=$replacement',
+      );
+
+  @override
+  KernelAuthGuidance buildAuthGuidance({String? hostAddress}) =>
+      const KernelAuthGuidance(title: 'Alt Login', summary: 'Sign in');
 }

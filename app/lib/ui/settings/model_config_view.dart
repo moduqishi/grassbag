@@ -40,46 +40,22 @@ class _ProviderPresetSpec {
   final bool isCustomTemplate;
 }
 
-const _kApiProtocols = <(String, String)>[
-  ('openai-completions', 'OpenAI 兼容'),
-  ('openai-responses', 'Responses'),
-  ('anthropic-messages', 'Anthropic'),
-];
-
-const _kAllowedApiProtocols = <String>{
-  'openai-completions',
-  'openai-responses',
-  'anthropic-messages',
-};
-
-/// Resolves a valid DSH `llm-pi-ai` wire protocol, ignoring non-protocol
-/// labels (such as `'llm-pi-ai'`) and inferring sensible defaults for built-ins.
+/// Resolves a valid upstream API wire protocol through [ProviderCodecPort],
+/// ignoring non-protocol storage labels and inferring sensible defaults.
 String resolveProviderApiProtocol({
   String? explicit,
   String providerId = '',
   String baseUrl = '',
-}) {
-  final clean = explicit?.trim() ?? '';
-  if (_kAllowedApiProtocols.contains(clean)) return clean;
-  final pid = providerId.trim().toLowerCase();
-  final url = baseUrl.trim().toLowerCase();
-  if (pid == 'anthropic' || pid.contains('claude') || url.contains('anthropic')) {
-    return 'anthropic-messages';
-  }
-  if (pid == 'openai' || (url.contains('api.openai.com') && pid.isEmpty)) {
-    return 'openai-responses';
-  }
-  return 'openai-completions';
-}
+  ProviderCodecPort? codec,
+}) =>
+    (codec ?? kDefaultAgentKernel.providerCodec).resolveApiProtocol(
+      explicit: explicit,
+      providerId: providerId,
+      baseUrl: baseUrl,
+    );
 
-String _protocolZhLabel(String? proto) => switch (proto) {
-      'openai-completions' => 'OpenAI 兼容',
-      'openai-responses' => 'OpenAI Responses',
-      'anthropic-messages' => 'Anthropic',
-      'llm-deepseek' => 'DeepSeek 官方',
-      'llm-deepseek-account' => 'DeepSeek 账号',
-      _ => (proto == null || proto.isEmpty || proto == 'llm-pi-ai') ? '标准渠道' : proto,
-    };
+String _protocolZhLabel(String? proto, ProviderCodecPort codec) =>
+    codec.protocolDisplayLabel(proto);
 
 String _formatCtxWindow(int? tokens) {
   if (tokens == null || tokens <= 0) return '';
@@ -155,12 +131,16 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
     }
   }
 
-  List<_ProviderPresetSpec> _quickPresets(GrassBagTokens t) => [
+  List<_ProviderPresetSpec> _quickPresets(
+    GrassBagTokens t,
+    ProviderCodecPort codec,
+  ) =>
+      [
         _ProviderPresetSpec(
           id: 'custom-openai',
           name: '自定义中转 / 兼容站',
           subtitle: '任意 OpenAI / Claude / Gemini 接口',
-          settingsNs: 'llm-pi-ai',
+          settingsNs: codec.multiProviderNamespace,
           apiProtocol: 'openai-completions',
           defaultBaseUrl: '',
           envRef: '',
@@ -172,56 +152,56 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
           id: 'deepseek-official',
           name: 'DeepSeek 官方',
           subtitle: 'api.deepseek.com',
-          settingsNs: 'llm-deepseek',
+          settingsNs: codec.builtinOfficialNamespace,
           apiProtocol: 'openai-completions',
           defaultBaseUrl: 'https://api.deepseek.com',
           envRef: 'DEEPSEEK_API_KEY',
           icon: CupertinoIcons.sparkles,
           color: const Color(0xFF3B82F6),
         ),
-        const _ProviderPresetSpec(
+        _ProviderPresetSpec(
           id: 'openai',
           name: 'OpenAI',
           subtitle: 'GPT / o3 / Codex',
-          settingsNs: 'llm-pi-ai',
+          settingsNs: codec.multiProviderNamespace,
           apiProtocol: 'openai-responses',
           defaultBaseUrl: 'https://api.openai.com/v1',
           envRef: 'OPENAI_API_KEY',
           icon: CupertinoIcons.bolt_fill,
-          color: Color(0xFF10A37F),
+          color: const Color(0xFF10A37F),
         ),
-        const _ProviderPresetSpec(
+        _ProviderPresetSpec(
           id: 'anthropic',
           name: 'Anthropic Claude',
           subtitle: 'Claude Sonnet / Opus',
-          settingsNs: 'llm-pi-ai',
+          settingsNs: codec.multiProviderNamespace,
           apiProtocol: 'anthropic-messages',
           defaultBaseUrl: 'https://api.anthropic.com',
           envRef: 'ANTHROPIC_API_KEY',
           icon: CupertinoIcons.flame_fill,
-          color: Color(0xFFD97757),
+          color: const Color(0xFFD97757),
         ),
-        const _ProviderPresetSpec(
+        _ProviderPresetSpec(
           id: 'google',
           name: 'Google Gemini',
           subtitle: 'Gemini 2.5 Pro / Flash',
-          settingsNs: 'llm-pi-ai',
+          settingsNs: codec.multiProviderNamespace,
           apiProtocol: 'openai-completions',
           defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
           envRef: 'GEMINI_API_KEY',
           icon: CupertinoIcons.sun_max_fill,
-          color: Color(0xFF4285F4),
+          color: const Color(0xFF4285F4),
         ),
-        const _ProviderPresetSpec(
+        _ProviderPresetSpec(
           id: 'openrouter',
           name: 'OpenRouter 聚合',
           subtitle: '单密钥聚合 100+ 模型',
-          settingsNs: 'llm-pi-ai',
+          settingsNs: codec.multiProviderNamespace,
           apiProtocol: 'openai-completions',
           defaultBaseUrl: 'https://openrouter.ai/api/v1',
           envRef: 'OPENROUTER_API_KEY',
           icon: CupertinoIcons.arrow_branch,
-          color: Color(0xFF8B5CF6),
+          color: const Color(0xFF8B5CF6),
         ),
       ];
 
@@ -275,9 +255,13 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
       }
     }
 
-    final piAiNs = state.effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-    final piAiProviders = piAiNs != null && piAiNs.value['providers'] is Map
-        ? Map<String, dynamic>.from(piAiNs.value['providers'] as Map)
+    final codec = state.kernel.providerCodec;
+    final settingsPort = state.kernel.settingsPort;
+    final piAiNs = state.effectiveDshNamespaces
+        .where((n) => codec.isMultiProviderNamespace(n.ns))
+        .firstOrNull;
+    final piAiProviders = piAiNs != null
+        ? codec.extractMultiProviderEntries(piAiNs.value)
         : const <String, dynamic>{};
 
     final configuredProviders = state.providerCredentials.where((p) => p.configured).toList(growable: false);
@@ -289,7 +273,9 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
             .toSet() ??
         const <String>{};
     final llmNamespaces = state.effectiveDshNamespaces
-        .where((ns) => ns.ns.startsWith('llm-') || manifestModelNs.contains(ns.ns))
+        .where((ns) =>
+            settingsPort.isModelProviderNamespace(ns.ns) ||
+            manifestModelNs.contains(ns.ns))
         .toList(growable: false);
     final isConnected = state.connectionPhase == ConnectionPhase.connected;
 
@@ -538,7 +524,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               onTap: () => showVisualProviderEditorSheet(
                                 context,
                                 providerId: '',
-                                settingsNs: 'llm-pi-ai',
+                                settingsNs: codec.multiProviderNamespace,
                                 initialDisplayName: '',
                                 initialBaseUrl: '',
                                 initialEnvRef: '',
@@ -657,7 +643,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
     required Map<String, dynamic> piAiProviders,
     required List<DshSettingsNamespace> llmNamespaces,
   }) {
-    final presets = _quickPresets(t);
+    final codec = state.kernel.providerCodec;
+    final presets = _quickPresets(t, codec);
     final pq = _providerSearch.trim().toLowerCase();
     final matchedConfigured = pq.isEmpty
         ? configured
@@ -726,8 +713,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   ),
                   subtitle: Text(
                     p.baseUrl.isNotEmpty
-                        ? '${_protocolZhLabel(p.description)} · ${p.baseUrl}'
-                        : '${_protocolZhLabel(p.description)} · ${p.envRef}',
+                        ? '${_protocolZhLabel(p.description, codec)} · ${p.baseUrl}'
+                        : '${_protocolZhLabel(p.description, codec)} · ${p.envRef}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -778,6 +765,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                             : p.description,
                         providerId: p.id,
                         baseUrl: p.baseUrl,
+                        codec: codec,
                       ),
                       isCustomNew: false,
                     );
@@ -814,7 +802,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                     showVisualProviderEditorSheet(
                       context,
                       providerId: '',
-                      settingsNs: 'llm-pi-ai',
+                      settingsNs: codec.multiProviderNamespace,
                       initialDisplayName: '',
                       initialBaseUrl: '',
                       initialEnvRef: '',
@@ -842,6 +830,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                         baseUrl: (existing?.baseUrl.isNotEmpty == true)
                             ? existing!.baseUrl
                             : spec.defaultBaseUrl,
+                        codec: codec,
                       ),
                       isCustomNew: false,
                     );
@@ -1032,7 +1021,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                                 onTap: () => showVisualProviderEditorSheet(
                                   context,
                                   providerId: '',
-                                  settingsNs: 'llm-pi-ai',
+                                  settingsNs: codec.multiProviderNamespace,
                                   initialDisplayName: _providerSearch.trim(),
                                   initialBaseUrl: '',
                                   initialEnvRef: '',
@@ -1097,6 +1086,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               final inferredProto = resolveProviderApiProtocol(
                                 providerId: p.id,
                                 baseUrl: p.baseUrl,
+                                codec: codec,
                               );
                               showVisualProviderEditorSheet(
                                 context,
@@ -1366,8 +1356,9 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                       final cred = credById[g.id];
                       final isRoutable =
                           routableIds.contains(g.id) || (cred?.configured ?? false);
+                      final codec = state.kernel.providerCodec;
                       final canEditParams = cred != null &&
-                          cred.settingsNs == 'llm-pi-ai' &&
+                          codec.isMultiProviderNamespace(cred.settingsNs) &&
                           !cred.isPluginManaged &&
                           !cred.isAccountManaged;
                       final ctxTag = _formatCtxWindow(m.contextWindow);
@@ -1490,13 +1481,14 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               showVisualProviderEditorSheet(
                                 context,
                                 providerId: g.id,
-                                settingsNs: targetCred?.settingsNs ?? 'llm-pi-ai',
+                                settingsNs: targetCred?.settingsNs ?? codec.multiProviderNamespace,
                                 initialDisplayName: targetCred?.name ?? g.name,
                                 initialBaseUrl: targetCred?.baseUrl ?? '',
                                 initialEnvRef: targetCred?.envRef ?? '',
                                 initialProtocol: resolveProviderApiProtocol(
                                   providerId: g.id,
                                   baseUrl: targetCred?.baseUrl ?? '',
+                                  codec: codec,
                                 ),
                                 isCustomNew: false,
                               );
@@ -1852,9 +1844,11 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     }
   }
 
+  ProviderCodecPort get _codec => ref.read(appProvider).kernel.providerCodec;
+
   void _maybeInferProtocolFromUrl(String url) {
     _markDirty();
-    if (_protocolManuallyPicked || widget.settingsNs != 'llm-pi-ai') return;
+    if (_protocolManuallyPicked || !_codec.isMultiProviderNamespace(widget.settingsNs)) return;
     final lower = url.trim().toLowerCase();
     String? inferred;
     if (lower.contains('anthropic')) {
@@ -1971,10 +1965,12 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                 }
                 copy['input'] = spec.supportsImage ? const ['text', 'image'] : const ['text'];
                 if (spec.reasoning || spec.reasoningEfforts.isNotEmpty) {
-                  copy['reasoningEfforts'] = _serializeEffortMap(_effortMapFromModelsDev(spec.reasoningEfforts));
+                  copy['reasoningEfforts'] = _codec.serializeReasoningEffortMap(
+                    _codec.reasoningEffortsFromExternalNames(spec.reasoningEfforts),
+                  );
                 }
               } else if (hadLegacyReasoning && copy['reasoningEfforts'] == null) {
-                copy['reasoningEfforts'] = _serializeEffortMap(const <String, String?>{
+                copy['reasoningEfforts'] = _codec.serializeReasoningEffortMap(const <String, String?>{
                   'off': null,
                   'low': 'low',
                   'medium': 'medium',
@@ -2037,7 +2033,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
               _selectedDiscoveredIds.addAll(fresh.take(5).map((m) => m['id'].toString()));
             }
           }
-        } else if (fresh.isNotEmpty && widget.settingsNs == 'llm-pi-ai') {
+        } else if (fresh.isNotEmpty && _codec.isMultiProviderNamespace(widget.settingsNs)) {
           _discoveredPool = fresh;
           _selectedDiscoveredIds.clear();
         }
@@ -2080,45 +2076,40 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     _baseUrlCtrl = TextEditingController(text: widget.initialBaseUrl);
     _apiKeyCtrl = TextEditingController();
     _envRefCtrl = TextEditingController(text: widget.initialEnvRef);
-    _protocol = resolveProviderApiProtocol(
+    final state = ref.read(appProvider);
+    final codec = state.kernel.providerCodec;
+    _protocol = codec.resolveApiProtocol(
       explicit: widget.initialProtocol,
       providerId: widget.providerId,
       baseUrl: widget.initialBaseUrl,
     );
 
-    final state = ref.read(appProvider);
-    if (widget.settingsNs == 'llm-deepseek') {
-      final dsNs = state.effectiveDshNamespaces.where((n) => n.ns == 'llm-deepseek').firstOrNull;
-      if (dsNs != null) {
-        if (_baseUrlCtrl.text.isEmpty && dsNs.value['baseURL'] is String) {
-          _baseUrlCtrl.text = dsNs.value['baseURL'].toString();
+    if (!codec.isMultiProviderNamespace(widget.settingsNs) &&
+        !codec.isManagedOrReadonlyNamespace(widget.settingsNs)) {
+      final directNs = state.effectiveDshNamespaces
+          .where((n) => n.ns == widget.settingsNs)
+          .firstOrNull;
+      if (directNs != null) {
+        final conn =
+            codec.extractDirectNamespaceConnection(directNs.ns, directNs.value);
+        if (_baseUrlCtrl.text.isEmpty && conn.baseUrl.isNotEmpty) {
+          _baseUrlCtrl.text = conn.baseUrl;
         }
-        if (_envRefCtrl.text.isEmpty && dsNs.value['apiKeyEnv'] is String) {
-          _envRefCtrl.text = dsNs.value['apiKeyEnv'].toString();
-        }
-      }
-    } else if (widget.settingsNs == 'llm-commandcode') {
-      final ccNs = state.effectiveDshNamespaces.where((n) => n.ns == 'llm-commandcode').firstOrNull;
-      if (ccNs != null) {
-        if (_baseUrlCtrl.text.isEmpty && ccNs.value['apiBase'] is String) {
-          _baseUrlCtrl.text = ccNs.value['apiBase'].toString();
-        }
-        if (_envRefCtrl.text.isEmpty && ccNs.value['apiKeyEnv'] is String) {
-          _envRefCtrl.text = ccNs.value['apiKeyEnv'].toString();
+        if (_envRefCtrl.text.isEmpty && conn.envRef.isNotEmpty) {
+          _envRefCtrl.text = conn.envRef;
         }
       }
     }
 
-    final piAiNs = state.effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-    final providersMap = piAiNs != null && piAiNs.value['providers'] is Map
-        ? Map<String, dynamic>.from(piAiNs.value['providers'] as Map)
-        : const <String, dynamic>{};
-    final existingCfg = widget.providerId.isNotEmpty && providersMap[widget.providerId] is Map
-        ? Map<String, dynamic>.from(providersMap[widget.providerId] as Map)
+    final piAiNs = state.effectiveDshNamespaces
+        .where((n) => codec.isMultiProviderNamespace(n.ns))
+        .firstOrNull;
+    final existingCfg = (piAiNs != null && widget.providerId.isNotEmpty)
+        ? codec.extractProviderEntry(piAiNs.value, widget.providerId)
         : null;
     if (existingCfg != null && existingCfg['api'] is String) {
       final savedApi = existingCfg['api'].toString().trim();
-      if (_kAllowedApiProtocols.contains(savedApi)) {
+      if (codec.isSupportedApiProtocol(savedApi)) {
         _protocol = savedApi;
       }
     }
@@ -2256,7 +2247,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     _newModelVision = spec.supportsImage;
     _newModelReasoning = spec.reasoning || spec.reasoningEfforts.isNotEmpty;
     if (_newModelReasoning) {
-      _newModelEffortMap = _effortMapFromModelsDev(spec.reasoningEfforts);
+      _newModelEffortMap = _codec.reasoningEffortsFromExternalNames(spec.reasoningEfforts);
     }
     _modelsDevMatched = spec;
     _errorMsg = null;
@@ -2309,7 +2300,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     final rawEfforts = m['reasoningEfforts'];
     final hasReasoning = m['reasoning'] == true ||
         (rawEfforts is Map && rawEfforts.isNotEmpty);
-    final parsedEffortMap = _parseEffortMapFromModelJson(rawEfforts);
+    final parsedEffortMap = _codec.normalizeReasoningEffortMap(rawEfforts);
     setState(() {
       _editingModelIndex = index;
       _showAddModel = true;
@@ -2408,7 +2399,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         setState(() => _errorMsg = err);
         return false;
       }
-      baseObj['reasoningEfforts'] = _serializeEffortMap(_newModelEffortMap);
+      baseObj['reasoningEfforts'] = _codec.serializeReasoningEffortMap(_newModelEffortMap);
     } else {
       baseObj['reasoningEfforts'] = false;
     }
@@ -2472,8 +2463,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     // Auto-commit user-selected (or custom-provider discovered) models on Save so users who
     // pulled models on a custom relay and clicked Save directly never hit an empty-models error,
     // while built-in providers remain untouched unless the user explicitly toggled discovered pills!
+    final isMultiProvider = _codec.isMultiProviderNamespace(widget.settingsNs);
     if (_selectedDiscoveredIds.isNotEmpty &&
-        widget.settingsNs == 'llm-pi-ai' &&
+        isMultiProvider &&
         (isCustomProvider || _userTouchedDiscoveredSelection)) {
       _commitSelectedDiscoveredModels(all: false);
     }
@@ -2481,7 +2473,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         _newModelIdCtrl.text.trim().isNotEmpty) {
       if (!_addCustomModel()) return;
     }
-    if (isCustomProvider && widget.settingsNs == 'llm-pi-ai' && _models.isEmpty) {
+    if (isCustomProvider && isMultiProvider && _models.isEmpty) {
       setState(() {
         _showAddModel = true;
         _errorMsg = '自定义中转站请至少添加或自动拉取 1 个模型后再保存';
@@ -2504,7 +2496,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             baseUrl: baseUrl,
             envRef: envRef,
             apiKeyValue: secret,
-            customModels: widget.settingsNs == 'llm-pi-ai' ? _models : null,
+            customModels: isMultiProvider ? _models : null,
             isCustomProvider: isCustomProvider,
           );
     } catch (e) {
@@ -2570,7 +2562,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final tier = state.glassTier;
-    final isPiAi = widget.settingsNs == 'llm-pi-ai';
+    final codec = state.kernel.providerCodec;
+    final isPiAi = codec.isMultiProviderNamespace(widget.settingsNs);
+    final isBuiltinOfficial = codec.isBuiltinOfficialNamespace(widget.settingsNs);
 
     final existingCred = state.providerCredentials
         .where((p) => p.id == widget.providerId)
@@ -2579,14 +2573,16 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         (existingCred?.configured ?? false) &&
         existingCred?.maskedKey != '免密钥端点';
     final liveGroup = state.modelGroups.where((g) => g.id == widget.providerId).firstOrNull;
-    final piAiNs = state.effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
+    final piAiNs = state.effectiveDshNamespaces
+        .where((n) => codec.isMultiProviderNamespace(n.ns))
+        .firstOrNull;
     final canDeleteCustom = !widget.isCustomNew &&
         isPiAi &&
         piAiNs != null &&
-        piAiNs.value['providers'] is Map &&
-        (piAiNs.value['providers'] as Map).containsKey(widget.providerId);
+        codec.extractMultiProviderEntries(piAiNs.value).containsKey(widget.providerId);
 
-    final protocolLabel = _kApiProtocols
+    final apiProtocols = codec.supportedApiProtocolOptions;
+    final protocolLabel = apiProtocols
             .where((p) => p.$1 == _protocol)
             .firstOrNull
             ?.$2 ??
@@ -2625,7 +2621,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         ],
 
         // DeepSeek official quick switch: offer 1-tap account sign-in before manual API Key entry
-        if (widget.settingsNs == 'llm-deepseek' && !widget.isCustomNew) ...[
+        if (isBuiltinOfficial && !widget.isCustomNew) ...[
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.info,
             icon: CupertinoIcons.sparkles,
@@ -2735,20 +2731,20 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             const SizedBox(height: 10),
           ],
 
-          // 2. API Protocol Selector (only for llm-pi-ai)
+          // 2. API Protocol Selector (only for multi-provider registry channels)
           if (isPiAi) ...[
             Text('接口协议', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.text2)),
             const SizedBox(height: 6),
             GrassBagSegmentedControl(
-              labels: [for (final proto in _kApiProtocols) proto.$2],
-              selectedIndex: _kApiProtocols
+              labels: [for (final proto in apiProtocols) proto.$2],
+              selectedIndex: apiProtocols
                   .indexWhere((p) => p.$1 == _protocol)
-                  .clamp(0, _kApiProtocols.length - 1),
+                  .clamp(0, apiProtocols.length - 1),
               tier: tier,
               height: 36,
               onSelected: (idx) {
                 setState(() {
-                  _protocol = _kApiProtocols[idx].$1;
+                  _protocol = apiProtocols[idx].$1;
                   _protocolManuallyPicked = true;
                 });
                 _markDirty();
@@ -3763,7 +3759,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ),
           const SizedBox(height: 10),
         ],
-        if (widget.settingsNs == 'llm-pi-ai' || widget.settingsNs == 'llm-deepseek')
+        if (isPiAi || isBuiltinOfficial)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
             child: GrassBagFresnelGlassSurface(
@@ -3855,7 +3851,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                           : '移除渠道「${widget.initialDisplayName}」？',
                       message: isBuiltin
                           ? '将清除此内置渠道的自定义接口地址与模型覆盖，恢复 DSH 默认配置。'
-                          : '将从 DSH llm-pi-ai 配置中移除该自定义渠道、模型列表及凭据。',
+                          : codec.formatDeleteCustomProviderMessage(),
                       confirmLabel: isBuiltin ? '重置' : '移除',
                       isDestructive: true,
                     );
@@ -3887,7 +3883,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
 }
 
 /// Dedicated sheet to edit a single model's parameters (`name`, `contextWindow`, `maxTokens`,
-/// `reasoning`, `supportsImage`) and persist directly into DSH `llm-pi-ai`.
+/// `reasoning`, `supportsImage`) and persist through [ProviderCodecPort].
 void showModelParamsEditorSheet(
   BuildContext context, {
   required String providerId,
@@ -3959,31 +3955,25 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
     _ctxCtrl = TextEditingController(text: '${e.contextWindow ?? 128000}');
     _maxTokCtrl = TextEditingController(text: '${e.maxTokens ?? 16384}');
     _reasoning = e.supportsReasoning;
-    // Load stored DSH `llm-pi-ai` wire spelling map (from `models` OR `modelOverrides`) if available!
-    final piAiNs = ref.read(appProvider).effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-    final rawProviders = piAiNs?.value['providers'];
-    final provCfg = rawProviders is Map ? rawProviders[widget.providerId] : null;
-    final rawModels = provCfg is Map ? provCfg['models'] : null;
-    final rawOverrides = provCfg is Map ? provCfg['modelOverrides'] : null;
-    Map<dynamic, dynamic>? storedModel;
-    if (rawModels is List) {
-      for (final item in rawModels) {
-        if (item is Map && item['id']?.toString() == e.id) {
-          storedModel = item;
-          break;
-        }
-      }
-    }
-    if (storedModel == null && rawOverrides is Map && rawOverrides[e.id] is Map) {
-      storedModel = rawOverrides[e.id] as Map<dynamic, dynamic>;
-    }
+    // Load stored wire spelling map through ProviderCodecPort if available!
+    final st = ref.read(appProvider);
+    final codec = st.kernel.providerCodec;
+    final piAiNs = st.effectiveDshNamespaces
+        .where((n) => codec.isMultiProviderNamespace(n.ns))
+        .firstOrNull;
+    final storedModel = piAiNs != null
+        ? codec.extractStoredModelRaw(piAiNs.value, widget.providerId, e.id)
+        : null;
     if (storedModel != null && storedModel['reasoningEfforts'] is Map) {
-      _effortMap = _parseEffortMapFromModelJson(storedModel['reasoningEfforts']);
+      _effortMap = codec.normalizeReasoningEffortMap(storedModel['reasoningEfforts']);
     } else if (e.efforts.isNotEmpty) {
+      final canonicalIds = {
+        for (final l in codec.canonicalReasoningLevels) l.$1,
+      };
       final map = <String, String?>{};
       for (final ef in e.efforts) {
         final k = ef.id.toLowerCase();
-        if (_kDshThinkingLevels.any((l) => l.$1 == k)) {
+        if (canonicalIds.contains(k)) {
           map[k] = k == 'off' ? null : k;
         }
       }
@@ -4074,7 +4064,11 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
     _vision = spec.supportsImage;
     _reasoning = spec.reasoning || spec.reasoningEfforts.isNotEmpty;
     if (_reasoning) {
-      _effortMap = _effortMapFromModelsDev(spec.reasoningEfforts);
+      _effortMap = ref
+          .read(appProvider)
+          .kernel
+          .providerCodec
+          .reasoningEffortsFromExternalNames(spec.reasoningEfforts);
     }
     _modelsDevMatched = spec;
     _err = null;
@@ -4108,17 +4102,16 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
         return;
       }
     }
+    final codec = ref.read(appProvider).kernel.providerCodec;
     if (id != widget.entry.id) {
       final st = ref.read(appProvider);
       final group = st.modelGroups.where((g) => g.id == widget.providerId).firstOrNull;
       final dupInCatalog = group?.models.any((m) => m.id == id) == true;
-      final piAiNs = st.effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-      final providersMap = piAiNs != null && piAiNs.value['providers'] is Map
-          ? piAiNs.value['providers'] as Map
-          : const {};
-      final provCfg = providersMap[widget.providerId] is Map ? providersMap[widget.providerId] as Map : null;
-      final rawModels = provCfg?['models'] is List ? provCfg!['models'] as List : const [];
-      final dupInConfig = rawModels.any((m) => m is Map && m['id']?.toString().trim() == id);
+      final piAiNs = st.effectiveDshNamespaces
+          .where((n) => codec.isMultiProviderNamespace(n.ns))
+          .firstOrNull;
+      final dupInConfig = piAiNs != null &&
+          codec.hasStoredModelId(piAiNs.value, widget.providerId, id);
       if (dupInCatalog || dupInConfig) {
         setState(() => _err = '模型 ID「$id」已存在于当前渠道中，请勿重复命名');
         return;
@@ -4126,7 +4119,7 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
     }
     final normalizedEffortMap = _reasoning
         ? <String, String?>{
-            for (final e in _orderedEffortMap(_effortMap).entries)
+            for (final e in codec.orderReasoningEffortMap(_effortMap).entries)
               e.key: e.key == 'off'
                   ? (e.value?.trim().isNotEmpty == true ? e.value!.trim() : null)
                   : (e.value?.trim().isNotEmpty == true ? e.value!.trim() : e.key),
@@ -4386,86 +4379,8 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
 }
 
 // ---------------------------------------------------------------------------
-// DSH Canonical 7-Level Thinking Efforts + Custom Wire Spelling Editor
+// Canonical Reasoning Efforts + Custom Wire Spelling Editor (via ProviderCodecPort)
 // ---------------------------------------------------------------------------
-
-/// Canonical DSH `dsh-llm-pi-ai` `THINKING_LEVELS` in exact escalation order.
-const List<(String, String)> _kDshThinkingLevels = [
-  ('off', '关闭'),
-  ('minimal', '极轻'),
-  ('low', '轻度'),
-  ('medium', '均衡'),
-  ('high', '深度'),
-  ('xhigh', '超高'),
-  ('max', '极限'),
-];
-
-Map<String, String?> _parseEffortMapFromModelJson(dynamic raw) {
-  final out = <String, String?>{};
-  if (raw is Map) {
-    for (final entry in raw.entries) {
-      final k = entry.key.toString().trim().toLowerCase();
-      if (_kDshThinkingLevels.any((l) => l.$1 == k)) {
-        final v = entry.value?.toString().trim();
-        out[k] = k == 'off' ? (v == null || v.isEmpty ? null : v) : (v == null || v.isEmpty ? k : v);
-      }
-    }
-  }
-  if (out.isEmpty) {
-    return <String, String?>{'off': null, 'low': 'low', 'medium': 'medium', 'high': 'high'};
-  }
-  return out;
-}
-
-Map<String, String?> _effortMapFromModelsDev(List<String> rawEfforts) {
-  if (rawEfforts.isEmpty) {
-    return <String, String?>{'off': null, 'low': 'low', 'medium': 'medium', 'high': 'high'};
-  }
-  final out = <String, String?>{'off': null};
-  for (final raw in rawEfforts) {
-    final norm = raw.trim().toLowerCase();
-    if (norm.isEmpty) continue;
-    final mappedKey = switch (norm) {
-      'none' || 'off' => 'off',
-      'minimal' => 'minimal',
-      'low' => 'low',
-      'medium' || 'mid' => 'medium',
-      'high' => 'high',
-      'xhigh' || 'very_high' || 'very-high' => 'xhigh',
-      'max' || 'ultra' => 'max',
-      _ => null,
-    };
-    if (mappedKey != null) {
-      out[mappedKey] = mappedKey == 'off' ? (norm == 'off' ? null : norm) : raw.trim();
-    }
-  }
-  if (!out.keys.any((k) => k != 'off')) {
-    out['low'] = 'low';
-    out['medium'] = 'medium';
-    out['high'] = 'high';
-  }
-  return _orderedEffortMap(out);
-}
-
-Map<String, String?> _orderedEffortMap(Map<String, String?> src) {
-  final ordered = <String, String?>{};
-  for (final lvl in _kDshThinkingLevels) {
-    if (src.containsKey(lvl.$1)) {
-      ordered[lvl.$1] = src[lvl.$1];
-    }
-  }
-  return ordered;
-}
-
-Map<String, dynamic> _serializeEffortMap(Map<String, String?> src) {
-  final ordered = _orderedEffortMap(src);
-  return <String, dynamic>{
-    for (final entry in ordered.entries)
-      entry.key: entry.key == 'off'
-          ? (entry.value?.trim().isNotEmpty == true ? entry.value!.trim() : null)
-          : (entry.value?.trim().isNotEmpty == true ? entry.value!.trim() : entry.key),
-  };
-}
 
 String? _validateEffortMap(Map<String, String?> src) {
   final activeKeys = src.keys.where((k) => k != 'off').toList(growable: false);
@@ -4547,7 +4462,12 @@ class _ReasoningEffortsEditorState extends State<_ReasoningEffortsEditor> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ordered = _orderedEffortMap(widget.efforts);
+    final codec = ProviderScope.containerOf(context, listen: false)
+        .read(appProvider)
+        .kernel
+        .providerCodec;
+    final canonicalLevels = codec.canonicalReasoningLevels;
+    final ordered = codec.orderReasoningEffortMap(widget.efforts);
     final hasCustomWire = ordered.entries.any(
       (e) => e.key == 'off' ? (e.value?.isNotEmpty == true) : (e.value != null && e.value != e.key),
     );
@@ -4599,7 +4519,7 @@ class _ReasoningEffortsEditorState extends State<_ReasoningEffortsEditor> {
           spacing: 6,
           runSpacing: 6,
           children: [
-            for (final lvl in _kDshThinkingLevels)
+            for (final lvl in canonicalLevels)
               _FilterPill(
                 label: '${lvl.$2} (${lvl.$1})',
                 active: ordered.containsKey(lvl.$1),
@@ -4617,7 +4537,7 @@ class _ReasoningEffortsEditorState extends State<_ReasoningEffortsEditor> {
                   } else {
                     next[lvl.$1] = lvl.$1 == 'off' ? null : lvl.$1;
                   }
-                  widget.onChanged(_orderedEffortMap(next));
+                  widget.onChanged(codec.orderReasoningEffortMap(next));
                 },
               ),
           ],

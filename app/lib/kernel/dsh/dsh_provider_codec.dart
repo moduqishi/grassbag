@@ -24,6 +24,12 @@ class DshProviderCodec implements ProviderCodecPort {
     'anthropic-messages',
   ];
 
+  static const List<(String, String)> kSupportedApiProtocolOptions = [
+    ('openai-completions', 'OpenAI 兼容'),
+    ('openai-responses', 'Responses'),
+    ('anthropic-messages', 'Anthropic'),
+  ];
+
   static const Set<String> _kAllowedApiProtocols = {
     'openai-completions',
     'openai-responses',
@@ -46,11 +52,31 @@ class DshProviderCodec implements ProviderCodecPort {
   };
 
   @override
+  String get multiProviderNamespace => nsPiAi;
+
+  @override
+  String get builtinOfficialNamespace => nsDeepSeek;
+
+  @override
+  String get builtinAccountNamespace => nsDeepSeekAccount;
+
+  @override
+  String get builtinCommandCodeNamespace => nsCommandCode;
+
+  @override
   List<String> get supportedApiProtocols => kSupportedApiProtocols;
+
+  @override
+  List<(String, String)> get supportedApiProtocolOptions =>
+      kSupportedApiProtocolOptions;
 
   @override
   List<(String, String)> get canonicalReasoningLevels =>
       kCanonicalThinkingLevels;
+
+  @override
+  bool isSupportedApiProtocol(String protocol) =>
+      _kAllowedApiProtocols.contains(protocol.trim());
 
   @override
   String resolveApiProtocol({
@@ -95,6 +121,7 @@ class DshProviderCodec implements ProviderCodecPort {
   }
 
   /// Classifies a DSH settings namespace into a kernel-agnostic [ProviderStorageKind].
+  @override
   ProviderStorageKind classifyStorageNamespace(String ns) {
     final clean = ns.trim();
     if (clean == nsDeepSeek || clean == nsCommandCode) {
@@ -108,7 +135,177 @@ class DshProviderCodec implements ProviderCodecPort {
     return ProviderStorageKind.customNamespace;
   }
 
+  @override
+  bool isMultiProviderNamespace(String namespaceId) =>
+      namespaceId.trim() == nsPiAi;
+
+  @override
+  bool isBuiltinOfficialNamespace(String namespaceId) =>
+      namespaceId.trim() == nsDeepSeek;
+
+  @override
+  bool isManagedOrReadonlyNamespace(String namespaceId) {
+    final clean = namespaceId.trim();
+    return clean.isEmpty ||
+        clean == nsAccountManaged ||
+        clean == nsPluginManaged;
+  }
+
+  @override
+  Map<String, dynamic> extractMultiProviderEntries(
+    Map<String, dynamic> multiProviderNamespaceValue,
+  ) {
+    final raw = multiProviderNamespaceValue['providers'];
+    return raw is Map
+        ? Map<String, dynamic>.from(raw)
+        : const <String, dynamic>{};
+  }
+
+  @override
+  Map<String, dynamic>? extractProviderEntry(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+  ) {
+    final cleanId = providerId.trim();
+    if (cleanId.isEmpty) return null;
+    final pMap = multiProviderNamespaceValue['providers'];
+    if (pMap is Map && pMap[cleanId] is Map) {
+      return Map<String, dynamic>.from(pMap[cleanId] as Map);
+    }
+    final cRaw = multiProviderNamespaceValue['customProviders'];
+    if (cRaw is Map && cRaw[cleanId] is Map) {
+      return Map<String, dynamic>.from(cRaw[cleanId] as Map);
+    }
+    if (cRaw is List) {
+      for (final item in cRaw) {
+        if (item is Map &&
+            (item['id'] ?? item['provider'] ?? item['name'])
+                    ?.toString()
+                    .trim() ==
+                cleanId) {
+          return Map<String, dynamic>.from(item);
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
+  Map<String, dynamic>? extractStoredModelRaw(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+    String modelId,
+  ) {
+    final cleanModelId = modelId.trim();
+    if (cleanModelId.isEmpty) return null;
+    final provCfg =
+        extractProviderEntry(multiProviderNamespaceValue, providerId);
+    if (provCfg == null) return null;
+    final rawModels = provCfg['models'];
+    if (rawModels is List) {
+      for (final item in rawModels) {
+        if (item is Map && item['id']?.toString() == cleanModelId) {
+          return Map<String, dynamic>.from(item);
+        }
+      }
+    }
+    final rawOverrides = provCfg['modelOverrides'];
+    if (rawOverrides is Map && rawOverrides[cleanModelId] is Map) {
+      return Map<String, dynamic>.from(rawOverrides[cleanModelId] as Map);
+    }
+    return null;
+  }
+
+  @override
+  bool hasStoredModelId(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+    String modelId,
+  ) {
+    final cleanModelId = modelId.trim();
+    if (cleanModelId.isEmpty) return false;
+    final provCfg =
+        extractProviderEntry(multiProviderNamespaceValue, providerId);
+    if (provCfg == null) return false;
+    final rawModels = provCfg['models'];
+    if (rawModels is List) {
+      return rawModels.any(
+        (m) => m is Map && m['id']?.toString().trim() == cleanModelId,
+      );
+    }
+    return false;
+  }
+
+  @override
+  bool isEnvRefReferencedInMultiProvider(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String envRef, {
+    String? excludeProviderId,
+  }) {
+    final cleanEnv = envRef.trim();
+    if (cleanEnv.isEmpty) return false;
+    final skipId = excludeProviderId?.trim();
+    final rawProviders = multiProviderNamespaceValue['providers'];
+    if (rawProviders is Map) {
+      for (final entry in rawProviders.entries) {
+        if (skipId != null && entry.key.toString() == skipId) continue;
+        final v = entry.value;
+        if (v is Map && v['apiKeyEnv']?.toString().trim() == cleanEnv) {
+          return true;
+        }
+      }
+    }
+    final rawCustom = multiProviderNamespaceValue['customProviders'];
+    if (rawCustom is Map) {
+      for (final entry in rawCustom.entries) {
+        if (skipId != null && entry.key.toString() == skipId) continue;
+        final v = entry.value;
+        if (v is Map && v['apiKeyEnv']?.toString().trim() == cleanEnv) {
+          return true;
+        }
+      }
+    } else if (rawCustom is List) {
+      for (final item in rawCustom) {
+        if (item is! Map) continue;
+        final pid =
+            (item['id'] ?? item['provider'] ?? item['name'])?.toString().trim();
+        if (skipId != null && pid == skipId) continue;
+        if (item['apiKeyEnv']?.toString().trim() == cleanEnv) return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  ({String baseUrl, String envRef}) extractDirectNamespaceConnection(
+    String namespaceId,
+    Map<String, dynamic> namespaceValue,
+  ) {
+    final cleanNs = namespaceId.trim();
+    if (cleanNs == nsDeepSeek) {
+      return (
+        baseUrl: namespaceValue['baseURL']?.toString() ?? '',
+        envRef: namespaceValue['apiKeyEnv']?.toString() ?? '',
+      );
+    }
+    if (cleanNs == nsCommandCode) {
+      return (
+        baseUrl: namespaceValue['apiBase']?.toString() ?? '',
+        envRef: namespaceValue['apiKeyEnv']?.toString() ?? '',
+      );
+    }
+    final urlKey = namespaceValue.containsKey('apiBase') &&
+            !namespaceValue.containsKey('baseURL')
+        ? 'apiBase'
+        : 'baseURL';
+    return (
+      baseUrl: namespaceValue[urlKey]?.toString() ?? '',
+      envRef: namespaceValue['apiKeyEnv']?.toString() ?? '',
+    );
+  }
+
   /// Normalizes a reasoning effort map into canonical DSH escalation order.
+  @override
   Map<String, String?> normalizeReasoningEffortMap(dynamic raw) {
     final parsed = <String, String?>{};
     if (raw is Map) {
@@ -130,6 +327,65 @@ class DshProviderCodec implements ProviderCodecPort {
       };
     }
     return _orderEffortMap(parsed);
+  }
+
+  @override
+  Map<String, String?> orderReasoningEffortMap(Map<String, String?> src) =>
+      _orderEffortMap(src);
+
+  @override
+  Map<String, dynamic> serializeReasoningEffortMap(Map<String, String?> src) {
+    final ordered = _orderEffortMap(src);
+    return <String, dynamic>{
+      for (final entry in ordered.entries)
+        entry.key: entry.key == 'off'
+            ? (entry.value?.trim().isNotEmpty == true
+                ? entry.value!.trim()
+                : null)
+            : (entry.value?.trim().isNotEmpty == true
+                ? entry.value!.trim()
+                : entry.key),
+    };
+  }
+
+  @override
+  Map<String, String?> reasoningEffortsFromExternalNames(
+    List<String> rawEfforts,
+  ) {
+    if (rawEfforts.isEmpty) {
+      return <String, String?>{
+        'off': null,
+        'low': 'low',
+        'medium': 'medium',
+        'high': 'high',
+      };
+    }
+    final out = <String, String?>{'off': null};
+    for (final raw in rawEfforts) {
+      final norm = raw.trim().toLowerCase();
+      if (norm.isEmpty) continue;
+      final mappedKey = switch (norm) {
+        'none' || 'off' => 'off',
+        'minimal' => 'minimal',
+        'low' => 'low',
+        'medium' || 'mid' => 'medium',
+        'high' => 'high',
+        'xhigh' || 'very_high' || 'very-high' => 'xhigh',
+        'max' || 'ultra' => 'max',
+        _ => null,
+      };
+      if (mappedKey != null) {
+        out[mappedKey] = mappedKey == 'off'
+            ? (norm == 'off' ? null : norm)
+            : raw.trim();
+      }
+    }
+    if (!out.keys.any((k) => k != 'off')) {
+      out['low'] = 'low';
+      out['medium'] = 'medium';
+      out['high'] = 'high';
+    }
+    return _orderEffortMap(out);
   }
 
   @override
@@ -245,6 +501,7 @@ class DshProviderCodec implements ProviderCodecPort {
     Map<String, dynamic> credentials = const {},
     Set<String> routableProviders = const {},
     Map<String, int> modelCountsByProvider = const {},
+    Map<String, String> providerDisplayNames = const {},
     bool accountSignedIn = false,
   }) {
     final credMap = _normalizeCredentialsMap(credentials);
@@ -433,6 +690,7 @@ class DshProviderCodec implements ProviderCodecPort {
       final displayName = isAccount
           ? 'DeepSeek 账号登录'
           : _firstNonEmpty([
+              providerDisplayNames[pid],
               meta?['displayName']?.toString(),
               meta?['name']?.toString(),
               pid,
@@ -475,6 +733,7 @@ class DshProviderCodec implements ProviderCodecPort {
     required ProviderProfile profile,
     required Map<String, dynamic> currentNamespaceValue,
     bool includeModels = false,
+    List<Map<String, dynamic>>? rawModels,
   }) {
     final cleanId = profile.id.trim();
     final cleanEnv = profile.credentialEnvRef.trim();
@@ -572,7 +831,16 @@ class DshProviderCodec implements ProviderCodecPort {
       if (cleanEnv.isNotEmpty) {
         existingEntry['apiKeyEnv'] = cleanEnv;
       }
-      if (includeModels) {
+      if (rawModels != null) {
+        if (rawModels.isNotEmpty) {
+          existingEntry['models'] = [
+            for (final m in rawModels) _deepCopyMap(m),
+          ];
+          existingEntry.remove('modelOverrides');
+        } else {
+          existingEntry.remove('models');
+        }
+      } else if (includeModels) {
         if (profile.models.isNotEmpty) {
           existingEntry['models'] = [
             for (final m in profile.models) encodeModelProfile(m),
@@ -625,12 +893,63 @@ class DshProviderCodec implements ProviderCodecPort {
   }
 
   @override
+  ProviderSavePatch encodeProviderCredentialEndpointUpdate({
+    required String settingsNamespace,
+    required String baseUrl,
+    required String envRef,
+    String? providerId,
+    required Map<String, dynamic> currentNamespaceValue,
+  }) {
+    final targetNs = settingsNamespace.trim();
+    final cleanUrl = normalizeBaseUrl(baseUrl);
+    final cleanEnv = envRef.trim();
+    if (cleanUrl.isEmpty) {
+      return ProviderSavePatch(targetNamespace: targetNs);
+    }
+    if (targetNs == nsDeepSeek) {
+      return ProviderSavePatch(
+        targetNamespace: nsDeepSeek,
+        mutationOps: [
+          FormMutationOp(
+            kind: FormMutationOpKind.set,
+            path: const ['baseURL'],
+            value: cleanUrl,
+          ),
+        ],
+      );
+    }
+    final cleanProvId = providerId?.trim() ?? '';
+    if (targetNs == nsPiAi && cleanProvId.isNotEmpty) {
+      final rootCopy = _deepCopyMap(currentNamespaceValue);
+      final providersMap = rootCopy['providers'] is Map
+          ? Map<String, dynamic>.from(rootCopy['providers'] as Map)
+          : <String, dynamic>{};
+      final entry = providersMap[cleanProvId] is Map
+          ? Map<String, dynamic>.from(providersMap[cleanProvId] as Map)
+          : <String, dynamic>{};
+      entry['baseURL'] = cleanUrl;
+      if (cleanEnv.isNotEmpty) {
+        entry['apiKeyEnv'] = cleanEnv;
+      }
+      providersMap[cleanProvId] = entry;
+      rootCopy['providers'] = providersMap;
+      return ProviderSavePatch(
+        targetNamespace: nsPiAi,
+        replaceNamespace: true,
+        replacementValue: rootCopy,
+      );
+    }
+    return ProviderSavePatch(targetNamespace: targetNs);
+  }
+
+  @override
   ProviderSavePatch encodeModelMutation({
     required String providerId,
     required ProviderModelProfile model,
     String? previousModelId,
     required bool isBuiltinProvider,
     required Map<String, dynamic> currentNamespaceValue,
+    List<String>? fallbackReasoningEfforts,
   }) {
     final cleanProv = providerId.trim();
     final cleanId = model.id.trim();
@@ -701,8 +1020,33 @@ class DshProviderCodec implements ProviderCodecPort {
       ...existingBase,
       ...model.extra,
     };
+    var effectiveEfforts = model.reasoningEfforts;
+    if (model.reasoningEnabled && effectiveEfforts.isEmpty) {
+      final existingRawEfforts = existingBase['reasoningEfforts'];
+      final existingMap = existingRawEfforts is Map
+          ? Map<String, dynamic>.from(existingRawEfforts)
+          : const <String, dynamic>{};
+      final effortsList = (fallbackReasoningEfforts != null &&
+              fallbackReasoningEfforts.isNotEmpty)
+          ? fallbackReasoningEfforts
+          : (existingMap.isNotEmpty
+              ? existingMap.keys
+                  .map((e) => e.toString())
+                  .toList(growable: false)
+              : const ['off', 'low', 'medium', 'high']);
+      effectiveEfforts = <String, String?>{
+        for (final e in effortsList)
+          e: existingMap.containsKey(e)
+              ? existingMap[e]?.toString()
+              : (e == 'off' ? null : e),
+      };
+    }
     final encodedModel = encodeModelProfile(
-      model.copyWith(id: cleanId, extra: mergedExtra),
+      model.copyWith(
+        id: cleanId,
+        reasoningEfforts: effectiveEfforts,
+        extra: mergedExtra,
+      ),
       asOverride: useModelOverrides,
     );
 
@@ -799,6 +1143,77 @@ class DshProviderCodec implements ProviderCodecPort {
       usedPerModelOverrides: usedOverrides,
     );
   }
+
+  @override
+  ProviderDeletePatch encodeProviderRemoval({
+    required String providerId,
+    required Map<String, dynamic> currentNamespaceValue,
+  }) {
+    final cleanId = providerId.trim();
+    if (cleanId.isEmpty) {
+      return ProviderDeletePatch(
+        targetNamespace: nsPiAi,
+        replacementValue: _deepCopyMap(currentNamespaceValue),
+        changed: false,
+      );
+    }
+    final mergedRoot = _deepCopyMap(currentNamespaceValue);
+    var changed = false;
+    var removedEnv = '';
+
+    final rawProviders = mergedRoot['providers'];
+    if (rawProviders is Map && rawProviders.containsKey(cleanId)) {
+      final removedEntry = rawProviders[cleanId] is Map
+          ? Map<String, dynamic>.from(rawProviders[cleanId] as Map)
+          : const <String, dynamic>{};
+      removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
+      final providersMap = Map<String, dynamic>.from(rawProviders)
+        ..remove(cleanId);
+      mergedRoot['providers'] = providersMap;
+      changed = true;
+    }
+
+    final rawCustom = mergedRoot['customProviders'];
+    if (rawCustom is Map && rawCustom.containsKey(cleanId)) {
+      final removedEntry = rawCustom[cleanId] is Map
+          ? Map<String, dynamic>.from(rawCustom[cleanId] as Map)
+          : const <String, dynamic>{};
+      removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
+      final customMap = Map<String, dynamic>.from(rawCustom)..remove(cleanId);
+      mergedRoot['customProviders'] = customMap;
+      changed = true;
+    } else if (rawCustom is List) {
+      final nextList = <dynamic>[];
+      for (final item in rawCustom) {
+        final itemId = item is Map
+            ? (item['id'] ?? item['provider'] ?? item['name'])
+                ?.toString()
+                .trim()
+            : null;
+        if (itemId == cleanId) {
+          removedEnv =
+              (item as Map)['apiKeyEnv']?.toString().trim() ?? removedEnv;
+          changed = true;
+        } else {
+          nextList.add(item);
+        }
+      }
+      if (changed) {
+        mergedRoot['customProviders'] = nextList;
+      }
+    }
+
+    return ProviderDeletePatch(
+      targetNamespace: nsPiAi,
+      replacementValue: mergedRoot,
+      changed: changed,
+      removedCredentialEnvRef: removedEnv,
+    );
+  }
+
+  @override
+  String formatDeleteCustomProviderMessage() =>
+      '将从 DSH llm-pi-ai 配置中移除该自定义渠道、模型列表及凭据。';
 
   // -------------------------------------------------------------------------
   // Internal helpers

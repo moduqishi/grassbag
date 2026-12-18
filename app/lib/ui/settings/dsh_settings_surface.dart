@@ -8,7 +8,9 @@ String _effectiveDefaultPermissionId(
       .where((t) => t.isDefault && t.id != 'auto')
       .firstOrNull;
   if (flagged != null) return flagged.id;
-  final nsDefault = namespaces['permission']?.value['defaultPreset'];
+  final permNsKey =
+      state.kernel.settingsPort.namespaceFor(SettingsDomain.permissions);
+  final nsDefault = namespaces[permNsKey]?.value['defaultPreset'];
   if (nsDefault is String && nsDefault.trim().isNotEmpty && nsDefault.trim() != 'auto') {
     return nsDefault.trim();
   }
@@ -114,6 +116,7 @@ class DshSettingsViewport extends ConsumerWidget {
         )));
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
+    final settingsPort = state.kernel.settingsPort;
     final namespaces = {for (final n in state.effectiveDshNamespaces) n.ns: n};
     final entries = <GbElementNode>[];
     GbElementNode group(String id, String title, List<GbElementNode> children,
@@ -165,12 +168,7 @@ class DshSettingsViewport extends ConsumerWidget {
           .firstOrNull;
       final ids = manifest?.namespaces.isNotEmpty == true
           ? manifest!.namespaces
-          : const [
-              'subagent',
-              'subagent-model-selection-settings',
-              'agent-loop',
-              'bash-sandbox'
-            ];
+          : settingsPort.agentRuntimeSectionNamespaces;
       final rows = [
         for (final id in ids)
           if (namespaces.containsKey(id)) namespace(namespaces[id]!)
@@ -193,16 +191,13 @@ class DshSettingsViewport extends ConsumerWidget {
         entries.add(retry('未连接 ${state.activeHost.name} · 重试',
             '权限、预设与引擎参数由 DSH 统一管理，连接后自动同步。'));
       }
-      final log = namespaces['session-log-deepseek'];
-      final registry = namespaces['agent-preset-registry'];
+      final sessionLogNsKey =
+          settingsPort.namespaceFor(SettingsDomain.sessionTelemetry);
+      final log = namespaces[sessionLogNsKey];
+      final registry = namespaces[
+          settingsPort.namespaceFor(SettingsDomain.presetRegistry)];
       final conversation = [
-        for (final id in const [
-          'ui-chat',
-          'ui-conversation',
-          'ui-theme',
-          'locale',
-          'ui-settings-account'
-        ])
+        for (final id in settingsPort.conversationSectionNamespaces)
           if (namespaces.containsKey(id)) namespace(namespaces[id]!),
       ];
       final defaultPermId = _effectiveDefaultPermissionId(state, namespaces);
@@ -292,7 +287,7 @@ class DshSettingsViewport extends ConsumerWidget {
                 log.value['enabled'] == true,
                 log.writable && state.isDshConnected
                     ? (v) => ctrl.patchDshNamespace(
-                        'session-log-deepseek', {'enabled': v})
+                        sessionLogNsKey, {'enabled': v})
                     : null),
         ]),
       ]);

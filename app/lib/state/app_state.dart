@@ -11,6 +11,9 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:xterm/xterm.dart';
 
 import '../data/grassbag_storage.dart';
+import '../kernel/agent_kernel_port.dart';
+import '../kernel/dsh/dsh_kernel_adapter.dart';
+import '../kernel/kernel_models.dart';
 import '../services/app_update_service.dart';
 import '../services/dsh_registry_update.dart';
 import '../services/models_dev_service.dart';
@@ -37,6 +40,8 @@ import 'phone_turn_ownership.dart';
 import 'queue_receipts.dart';
 
 export 'package:gbridge_client/gbridge_client.dart' show ConnectionPhase;
+export '../kernel/agent_kernel_port.dart';
+export '../kernel/kernel_models.dart';
 export '../services/app_update_service.dart'
     show
         AppReleaseCheckResult,
@@ -49,6 +54,13 @@ export 'chat_outbox.dart' show PendingOutboxItem;
 export 'domain_models.dart';
 export 'dsh_catalog.dart';
 export 'queue_receipts.dart' show QueueReceipt;
+
+/// Default active [AgentKernelPort] adapter binding for the App.
+///
+/// UI views, shared services, and state logic program strictly against the
+/// [AgentKernelPort] contract (via `state.kernel` or [kDefaultAgentKernel])
+/// without hardcoding concrete kernel protocol details.
+const AgentKernelPort kDefaultAgentKernel = DshKernelAdapter.instance;
 
 enum ToastTone { ok, warn, error, info }
 
@@ -856,17 +868,10 @@ class ChatSessionItem {
       );
 }
 
-/// Official DSH host-infrastructure bundles hidden from Desktop DSH's Plugins manager list.
-const Set<String> kHiddenCorePluginBundles = {
-  '@deepseek-ai/dsh-base',
-  '@deepseek-ai/dsh-web-app',
-  '@deepseek-ai/dsh-headless',
-  '@deepseek-ai/dsh-sdk-app',
-  '@deepseek-ai/dsh-acp-app',
-  '@deepseek-ai/dsh-sdk-minimal',
-  '@deepseek-ai/dsh-experimental-terminal-bundle',
-  '@deepseek-ai/dsh-experimental-tool-worktree',
-};
+/// Core host-infrastructure bundles hidden from the user-facing Plugins list
+/// (delegated to the active [KernelBundlePolicy]).
+Set<String> get kHiddenCorePluginBundles =>
+    kDefaultAgentKernel.bundlePolicy.hiddenCoreBundles;
 
 @immutable
 class PluginItem {
@@ -1289,6 +1294,7 @@ class GrassBagAppState {
     this.activePendingInteractionIndex = 0,
     this.activeQuestion,
     this.activeCordisRequest,
+    this.kernel = kDefaultAgentKernel,
     this.pendingAttachments = const [],
     this.slashCommands = kDefaultSlashCommands,
     this.workspaceFiles = const [],
@@ -1511,6 +1517,7 @@ class GrassBagAppState {
   final int activePendingInteractionIndex;
   final ActiveUserQuestion? activeQuestion;
   final ActiveCordisRunRequest? activeCordisRequest;
+  final AgentKernelPort kernel;
   final List<ComposerAttachment> pendingAttachments;
   final List<SlashCommandItem> slashCommands;
   final List<WorkspaceFileNode> workspaceFiles;
@@ -1676,22 +1683,28 @@ class GrassBagAppState {
 
   /// Active sending behavior while the assistant is streaming (`'steer'` or `'queue'`).
   String get busyEnterMode {
-    final convNs = dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
+    final convNsKey =
+        kernel.settingsPort.namespaceFor(SettingsDomain.conversation);
+    final convNs = dshNamespaces.where((n) => n.ns == convNsKey).firstOrNull;
     final raw = convNs?.value['busyEnter']?.toString().trim().toLowerCase();
     return raw == 'steer' ? 'steer' : 'queue';
   }
 
-  /// Conversation body font size (12..20, default 14) synced with `ui-theme.fontSize`.
+  /// Conversation body font size (12..20, default 14) synced with theme settings.
   int get chatFontSize {
-    final themeNs = effectiveDshNamespaces.where((n) => n.ns == 'ui-theme').firstOrNull;
+    final themeNsKey = kernel.settingsPort.namespaceFor(SettingsDomain.theme);
+    final themeNs =
+        effectiveDshNamespaces.where((n) => n.ns == themeNsKey).firstOrNull;
     final raw = themeNs?.value['fontSize'];
     final parsed = raw is num ? raw.round() : int.tryParse(raw?.toString() ?? '');
     return (parsed ?? 14).clamp(12, 20);
   }
 
-  /// Code block & diff font size (10..16, default 12) synced with `ui-theme.codeFontSize`.
+  /// Code block & diff font size (10..16, default 12) synced with theme settings.
   int get codeFontSize {
-    final themeNs = effectiveDshNamespaces.where((n) => n.ns == 'ui-theme').firstOrNull;
+    final themeNsKey = kernel.settingsPort.namespaceFor(SettingsDomain.theme);
+    final themeNs =
+        effectiveDshNamespaces.where((n) => n.ns == themeNsKey).firstOrNull;
     final raw = themeNs?.value['codeFontSize'];
     final parsed = raw is num ? raw.round() : int.tryParse(raw?.toString() ?? '');
     return (parsed ?? 12).clamp(10, 16);
@@ -2372,6 +2385,7 @@ class GrassBagAppState {
     bool clearActiveQuestion = false,
     ActiveCordisRunRequest? activeCordisRequest,
     bool clearActiveCordisRequest = false,
+    AgentKernelPort? kernel,
     List<ComposerAttachment>? pendingAttachments,
     List<SlashCommandItem>? slashCommands,
     List<WorkspaceFileNode>? workspaceFiles,
@@ -2643,6 +2657,7 @@ class GrassBagAppState {
       activeCordisRequest: clearActiveCordisRequest
           ? null
           : (activeCordisRequest ?? this.activeCordisRequest),
+      kernel: kernel ?? this.kernel,
       pendingAttachments: pendingAttachments ?? this.pendingAttachments,
       slashCommands: slashCommands ?? this.slashCommands,
       workspaceFiles: workspaceFiles ?? this.workspaceFiles,
@@ -8867,15 +8882,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // its scoped registry excludes Mini-App tools even if the host bridge
       // advertises them globally. Unknown or customized presets stay unchanged.
       final caps = state.liveCapabilities;
+      final bundlePolicy = state.kernel.bundlePolicy;
+      final sanitizedVersion =
+          caps == null ? '' : (ManagedHost.sanitizeDshVersion(caps.dshVersion) ?? '');
       bool isKnownRestrictedChat(String id) =>
-          caps != null && caps.bootId.isNotEmpty &&
+          caps != null &&
+          caps.bootId.isNotEmpty &&
           state.connectionPhase == ConnectionPhase.connected &&
-          ManagedHost.sanitizeDshVersion(caps.dshVersion) == '0.3.0-rc.3' &&
-          id == 'chat' &&
           state.presets.any((preset) =>
-              preset.id == id && preset.source == 'builtin' &&
-              preset.bundleName == '@deepseek-ai/dsh-web-app' &&
-              !preset.managedByGrassbag && preset.enabled && !preset.isBroken);
+              preset.id == id &&
+              bundlePolicy.isRestrictedBuiltInChatPreset(
+                kernelVersion: sanitizedVersion,
+                presetId: preset.id,
+                presetSource: preset.source,
+                bundleName: preset.bundleName,
+                managedByApp: preset.managedByGrassbag,
+                enabled: preset.enabled,
+                isBroken: preset.isBroken,
+              ));
       if (isKnownRestrictedChat(state.activePresetId) ||
           isKnownRestrictedChat(presetId?.trim() ?? '')) {
         showToast('内置聊天模式不提供小程序工具。请使用标准模式的普通对话后再发起协作。',
@@ -13656,7 +13680,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       Object? defaultPatchErr;
       if (alsoSetDefault && !lockedSession) {
         defaultPatchErr = await patchDshNamespace(
-          'agent-preset-registry',
+          state.kernel.settingsPort.namespaceFor(SettingsDomain.presetRegistry),
           {'selectedDefault': presetId},
           silent: true,
           clientOverride: client,
@@ -13708,7 +13732,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     final err = await patchDshNamespace(
-      'agent-preset-registry',
+      state.kernel.settingsPort.namespaceFor(SettingsDomain.presetRegistry),
       {'selectedDefault': presetId},
       silent: true,
       clientOverride: client,
@@ -15275,8 +15299,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String modelId,
     required String effortId,
   }) {
+    final defaultModelNs =
+        state.kernel.settingsPort.namespaceFor(SettingsDomain.defaultModel);
     final currentList = List<DshSettingsNamespace>.of(state.dshNamespaces);
-    final idx = currentList.indexWhere((e) => e.ns == 'agent-default-model');
+    final idx = currentList.indexWhere((e) => e.ns == defaultModelNs);
     if (idx < 0) return;
     final nextVal = Map<String, dynamic>.from(currentList[idx].value);
     if (provider.isNotEmpty) nextVal['provider'] = provider;
@@ -15313,7 +15339,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         {'op': 'unset', 'path': ['reasoningEffort']},
     ];
     await mutateDshNamespace(
-      'agent-default-model',
+      state.kernel.settingsPort.namespaceFor(SettingsDomain.defaultModel),
       ops,
       silent: true,
       skipHydrate: true,
@@ -15453,10 +15479,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       final sid = state.activeSessionId;
       final isTempModelScope = state.isTemporaryChat || isEphemeralSessionId(sid);
+      final defaultModelNs =
+          state.kernel.settingsPort.namespaceFor(SettingsDomain.defaultModel);
       if (sid != null && !sid.startsWith('pending-session-')) {
-        // DSH `session/selectModel` atomically updates both the live session and
-        // `agentDefaultModel.saveSelection(...)` on the server. Do NOT fire a redundant
-        // `settings/mutate` on `agent-default-model` immediately after, which would
+        // Kernel `session/selectModel` atomically updates both the live session and
+        // default-model selection on the server. Do NOT fire a redundant
+        // `settings/mutate` on the default-model namespace immediately after, which would
         // collide with the bumped revision (`SettingsConflictError`)!
         await client.selectModel(sid, selectionPayload);
         if (!_isStillLive(client) || myGen != _modelSelectionGen) return false;
@@ -15465,10 +15493,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           modelId: nextModelId,
           effortId: nextEffortId,
         );
-        // Refresh cached namespace revision quietly after DSH's async saveSelection settles.
+        // Refresh cached namespace revision quietly after the server's async save settles.
         Future<void>.delayed(const Duration(milliseconds: 350), () {
           if (mounted && identical(_liveClient, client) && myGen == _modelSelectionGen) {
-            unawaited(_fetchFreshNamespaceRevision(client, 'agent-default-model', forceFresh: true));
+            unawaited(_fetchFreshNamespaceRevision(client, defaultModelNs, forceFresh: true));
           }
         });
       } else if (!isTempModelScope) {
@@ -15481,7 +15509,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             {'op': 'unset', 'path': ['reasoningEffort']},
         ];
         final err = await mutateDshNamespace(
-          'agent-default-model',
+          defaultModelNs,
           ops,
           silent: true,
           skipHydrate: true,
@@ -16586,39 +16614,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return mappedPlugins;
   }
 
-  List<DynamicCordisEntry> _parseDynamicCordisResp(Map<String, dynamic> cordisResp) {
-    final rawCordis = cordisResp['inventory'] ??
-        cordisResp['plugins'] ??
-        cordisResp['items'] ??
-        cordisResp['entries'];
-    final mapped = <DynamicCordisEntry>[];
-    if (rawCordis is List) {
-      for (final c in rawCordis) {
-        if (c is! Map) continue;
-        final pkgs = c['packages'];
-        final firstPkg = (pkgs is List && pkgs.isNotEmpty && pkgs.first is Map)
-            ? Map<String, dynamic>.from(pkgs.first as Map)
-            : null;
-        final id = (c['pluginId'] ?? c['id'] ?? firstPkg?['id'] ?? c['name'] ?? '').toString();
-        if (id.isEmpty) continue;
-        final activeRun = c['activeRun'] ?? firstPkg?['activeRun'];
-        final latestRun = c['latestRun'] ?? firstPkg?['latestRun'];
-        final runStatus = (activeRun is Map ? activeRun['status'] : null)?.toString() ??
-            (latestRun is Map ? latestRun['status'] : null)?.toString() ??
-            c['status']?.toString() ??
-            ((activeRun != null || c['running'] == true) ? 'running' : 'stopped');
-        mapped.add(
-          DynamicCordisEntry(
-            id: id,
-            name: (c['name'] ?? firstPkg?['name'] ?? id).toString(),
-            status: runStatus,
-            description: (c['description'] ?? firstPkg?['description'] ?? '').toString(),
-            agentId: (c['agentId'] ?? firstPkg?['agentId'])?.toString() ?? '',
-          ),
-        );
-      }
-    }
-    return mapped;
+  List<DynamicCordisEntry> _parseDynamicModulesResp(Map<String, dynamic> rawResp) {
+    final decoded = state.kernel.decodeDynamicModules(rawResp);
+    return [
+      for (final entry in decoded)
+        DynamicCordisEntry(
+          id: entry.id,
+          name: entry.name,
+          status: entry.status,
+          description: entry.description,
+          agentId: entry.agentId,
+        ),
+    ];
   }
 
   Future<void> _refreshInstalledPluginsOnly({bool alsoRefreshPresets = false}) async {
@@ -16671,7 +16678,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       final resp = await client.listDynamicCordis();
       if (!mounted || !identical(_liveClient, client)) return;
-      state = state.copyWith(dynamicCordis: _parseDynamicCordisResp(resp));
+      state = state.copyWith(dynamicCordis: _parseDynamicModulesResp(resp));
     } catch (_) {}
   }
 
@@ -17662,16 +17669,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final hasLockedActiveSession = state.activeSessionId != null &&
           !state.activeSessionId!.startsWith('pending-session-') &&
           state.turns.isNotEmpty;
+      final settingsPort = state.kernel.settingsPort;
+      final presetRegistryNs =
+          settingsPort.namespaceFor(SettingsDomain.presetRegistry);
+      final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
       var nextPreset = state.activePresetId;
       var nextPerm = state.activePermissionId;
       if (!state.isTemporaryChat && presetGen == _presetSelectionGen &&
-          ns == 'agent-preset-registry' && nextVal['selectedDefault'] is String &&
+          ns == presetRegistryNs && nextVal['selectedDefault'] is String &&
           !hasLockedActiveSession) {
         nextPreset = nextVal['selectedDefault'].toString();
       }
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == 'permission' && nextVal['defaultPreset'] is String) {
+          ns == permNs && nextVal['defaultPreset'] is String) {
         nextPerm = nextVal['defaultPreset'].toString();
       }
       state = state.copyWith(
@@ -17681,15 +17692,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == 'permission' && nextVal['defaultPreset'] is String) {
+          ns == permNs && nextVal['defaultPreset'] is String) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
-      if (!skipHydrate &&
-          (ns == 'mcp-manager' ||
-              ns.startsWith('llm-') ||
-              ns == 'agent-default-model' ||
-              ns == 'agent-preset-registry' ||
-              ns == 'permission')) {
+      if (!skipHydrate && settingsPort.requiresLiveDomainHydration(ns)) {
         unawaited(_hydrateLiveDomains(client));
       }
       if (!silent) {
@@ -17858,16 +17864,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final hasLockedActiveSession = state.activeSessionId != null &&
           !state.activeSessionId!.startsWith('pending-session-') &&
           state.turns.isNotEmpty;
+      final settingsPort = state.kernel.settingsPort;
+      final presetRegistryNs =
+          settingsPort.namespaceFor(SettingsDomain.presetRegistry);
+      final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
       var nextPreset = state.activePresetId;
       var nextPerm = state.activePermissionId;
       if (!state.isTemporaryChat && presetGen == _presetSelectionGen &&
-          ns == 'agent-preset-registry' && nextVal['selectedDefault'] is String &&
+          ns == presetRegistryNs && nextVal['selectedDefault'] is String &&
           !hasLockedActiveSession) {
         nextPreset = nextVal['selectedDefault'].toString();
       }
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == 'permission' && nextVal['defaultPreset'] is String) {
+          ns == permNs && nextVal['defaultPreset'] is String) {
         nextPerm = nextVal['defaultPreset'].toString();
       }
       state = state.copyWith(
@@ -17877,15 +17887,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (!state.isTemporaryChat && state.activeSessionId == null &&
           permissionGen == _permissionSelectionGen &&
-          ns == 'permission' && nextVal['defaultPreset'] is String) {
+          ns == permNs && nextVal['defaultPreset'] is String) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
-      if (!skipHydrate &&
-          (ns == 'mcp-manager' ||
-              ns.startsWith('llm-') ||
-              ns == 'agent-default-model' ||
-              ns == 'agent-preset-registry' ||
-              ns == 'permission')) {
+      if (!skipHydrate && settingsPort.requiresLiveDomainHydration(ns)) {
         unawaited(_hydrateLiveDomains(client));
       }
       if (!silent) {
@@ -17909,9 +17914,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return s;
   }
 
-  /// Atomically save a provider's connection settings (`llm-pi-ai` / `llm-deepseek`),
-  /// its custom model list (for `llm-pi-ai`), and its API key (`/credentials`), then
-  /// immediately refresh the live DSH model catalog so changes appear everywhere at once.
+  /// Atomically save a provider's connection settings, custom model list, and API key
+  /// (`/credentials`) through [ProviderCodecPort], then immediately refresh the live
+  /// model catalog so changes appear everywhere at once.
   Future<String?> saveProviderConfig({
     required String providerId,
     required String settingsNs,
@@ -17929,10 +17934,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
+    final codec = state.kernel.providerCodec;
     final cleanId = providerId.trim();
     final cleanEnv = envRef.trim();
     final cleanSecret = apiKeyValue.trim();
-    final cleanUrl = _normalizeProviderBaseUrl(baseUrl);
+    final cleanUrl = codec.normalizeBaseUrl(baseUrl);
     final cleanName = displayName.trim().isEmpty ? cleanId : displayName.trim();
     final hadNoValidModel = state.activeModelEntry == null || !state.hasAvailableModels;
 
@@ -17945,7 +17951,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
-    // 1. Store secret directly in DSH encrypted credential vault (DSH is single source of truth!)
+    // 1. Store secret directly in kernel encrypted credential vault.
     if (cleanSecret.isNotEmpty && cleanEnv.isNotEmpty) {
       try {
         await client.setCredential({'ref': cleanEnv, 'value': cleanSecret});
@@ -17958,73 +17964,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
-    // 2. Patch provider settings in the right DSH namespace while preserving any advanced fields
-    if (settingsNs == 'llm-deepseek') {
-      final ops = <Map<String, dynamic>>[
-        if (cleanUrl.isNotEmpty)
-          {'op': 'set', 'path': ['baseURL'], 'value': cleanUrl}
-        else
-          {'op': 'unset', 'path': ['baseURL']},
-        if (cleanEnv.isNotEmpty) {'op': 'set', 'path': ['apiKeyEnv'], 'value': cleanEnv},
-      ];
-      final err = await mutateDshNamespace('llm-deepseek', ops, silent: true, skipHydrate: true, clientOverride: client);
-      if (err != null) return err;
-      if (!_isStillLive(client)) return _disconnectedSaveError;
-    } else if (settingsNs == 'llm-commandcode') {
-      final ops = <Map<String, dynamic>>[
-        if (cleanUrl.isNotEmpty)
-          {'op': 'set', 'path': ['apiBase'], 'value': cleanUrl}
-        else
-          {'op': 'unset', 'path': ['apiBase']},
-        if (cleanEnv.isNotEmpty) {'op': 'set', 'path': ['apiKeyEnv'], 'value': cleanEnv},
-      ];
-      final err = await mutateDshNamespace('llm-commandcode', ops, silent: true, skipHydrate: true, clientOverride: client);
-      if (err != null) return err;
-      if (!_isStillLive(client)) return _disconnectedSaveError;
-    } else if (settingsNs == 'llm-pi-ai' && cleanId.isNotEmpty) {
-      final queueKey = '${state.activeHostId}:llm-pi-ai';
+    // 2. Encode and apply provider settings via ProviderCodecPort while preserving advanced fields.
+    final profile = ProviderProfile(
+      id: cleanId,
+      displayName: cleanName,
+      storageNamespace: settingsNs,
+      apiProtocol: apiProtocol,
+      baseUrl: cleanUrl,
+      credentialEnvRef: cleanEnv,
+    );
+    if (codec.isMultiProviderNamespace(settingsNs) && cleanId.isNotEmpty) {
+      final multiNs = codec.multiProviderNamespace;
+      final queueKey = '${state.activeHostId}:$multiNs';
       Map<String, dynamic> applyProviderDelta(Map<String, dynamic> baseSection) {
-        final rootCopy = Map<String, dynamic>.from(baseSection);
-        final rawProviders = rootCopy['providers'];
-        final providersMap = rawProviders is Map
-            ? Map<String, dynamic>.from(rawProviders)
-            : <String, dynamic>{};
-        final existingEntry = providersMap[cleanId] is Map
-            ? Map<String, dynamic>.from(providersMap[cleanId] as Map)
-            : <String, dynamic>{};
-
-        existingEntry['displayName'] = cleanName;
-        if (apiProtocol.trim().isNotEmpty) {
-          existingEntry['api'] = apiProtocol.trim();
-        }
-        if (cleanUrl.isNotEmpty) {
-          existingEntry['baseURL'] = cleanUrl;
-        } else {
-          existingEntry.remove('baseURL');
-        }
-        if (cleanEnv.isNotEmpty) {
-          existingEntry['apiKeyEnv'] = cleanEnv;
-        }
-        if (customModels != null) {
-          if (customModels.isNotEmpty) {
-            existingEntry['models'] = customModels;
-          } else {
-            existingEntry.remove('models');
-          }
-        }
-        providersMap[cleanId] = existingEntry;
-        rootCopy['providers'] = providersMap;
-        return rootCopy;
+        final patch = codec.encodeProviderSave(
+          profile: profile,
+          currentNamespaceValue: baseSection,
+          rawModels: customModels,
+        );
+        return patch.replacementValue ?? baseSection;
       }
 
       final err = await _serializeNamespaceWrite<String?>(queueKey, () async {
         if (!_isStillLive(client)) return _disconnectedSaveError;
-        final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
+        final ns = state.dshNamespaces.where((n) => n.ns == multiNs).firstOrNull;
         final rootCopy = applyProviderDelta(ns?.value ?? const <String, dynamic>{});
 
         return _patchDshNamespaceLocked(
           client,
-          'llm-pi-ai',
+          multiNs,
           rootCopy,
           replace: true,
           silent: true,
@@ -18034,23 +18002,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       });
       if (err != null) return err;
       if (!_isStillLive(client)) return _disconnectedSaveError;
-    } else if (settingsNs.trim().isNotEmpty && settingsNs != 'account' && settingsNs != 'plugin-managed') {
+    } else if (!codec.isManagedOrReadonlyNamespace(settingsNs)) {
       final targetNsName = settingsNs.trim();
       final targetNs = state.dshNamespaces.where((n) => n.ns == targetNsName).firstOrNull;
       final existingVal = targetNs?.value ?? const <String, dynamic>{};
-      final urlKey = existingVal.containsKey('apiBase') && !existingVal.containsKey('baseURL')
-          ? 'apiBase'
-          : 'baseURL';
-      final ops = <Map<String, dynamic>>[
-        if (cleanUrl.isNotEmpty)
-          {'op': 'set', 'path': [urlKey], 'value': cleanUrl}
-        else if (existingVal.containsKey(urlKey))
-          {'op': 'unset', 'path': [urlKey]},
-        if (cleanEnv.isNotEmpty) {'op': 'set', 'path': ['apiKeyEnv'], 'value': cleanEnv},
-      ];
+      final patch = codec.encodeProviderSave(
+        profile: profile,
+        currentNamespaceValue: existingVal,
+      );
+      if (!patch.isValid) {
+        final msg = patch.validationError ?? '渠道配置校验失败';
+        showToast(msg, tone: ToastTone.warn);
+        return msg;
+      }
+      final ops = [for (final op in patch.mutationOps) op.toWireMap()];
       if (ops.isNotEmpty) {
         final err = await mutateDshNamespace(
-          targetNsName,
+          patch.targetNamespace,
           ops,
           silent: true,
           skipHydrate: true,
@@ -18097,7 +18065,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   /// Create or update a single model's parameter definition (`name`, `contextWindow`,
-  /// `maxTokens`, `reasoning`, `input`) directly inside DSH `llm-pi-ai.providers[providerId].models`.
+  /// `maxTokens`, `reasoning`, `input`) through [ProviderCodecPort].
   Future<String?> saveModelParams({
     required String providerId,
     required String modelId,
@@ -18140,197 +18108,54 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final wasActiveModel = state.activeModelProvider == cleanProv && state.activeModelId == matchId;
     final resolvedDisplayName = displayName.trim().isEmpty ? cleanId : displayName.trim();
 
+    final codec = state.kernel.providerCodec;
+    final multiNs = codec.multiProviderNamespace;
     final isBuiltinProvider = state.providerCredentials.any((p) => p.id == cleanProv && p.isBuiltin);
-    final queueKey = '${state.activeHostId}:llm-pi-ai';
+    final modelProfile = ProviderModelProfile(
+      id: cleanId,
+      displayName: resolvedDisplayName,
+      contextWindow: contextWindow,
+      maxTokens: maxTokens,
+      reasoningEnabled: reasoning,
+      reasoningEfforts: reasoningEffortMap ?? const <String, String?>{},
+      supportsImage: supportsImage,
+    );
+    final queueKey = '${state.activeHostId}:$multiNs';
     final err = await _serializeNamespaceWrite<String?>(queueKey, () async {
       if (!_isStillLive(client)) return _disconnectedSaveError;
-      final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
+      final ns = state.dshNamespaces.where((n) => n.ns == multiNs).firstOrNull;
       final initialRoot = ns?.value ?? const <String, dynamic>{};
 
-      // Locate whether `cleanProv` lives in `providers`, `customProviders` (Map), or `customProviders` (List)
-      Map<String, dynamic> extractRouteEntry(Map<String, dynamic> root) {
-        final pMap = root['providers'];
-        if (pMap is Map && pMap[cleanProv] is Map) {
-          return Map<String, dynamic>.from(pMap[cleanProv] as Map);
-        }
-        final cRaw = root['customProviders'];
-        if (cRaw is Map && cRaw[cleanProv] is Map) {
-          return Map<String, dynamic>.from(cRaw[cleanProv] as Map);
-        }
-        if (cRaw is List) {
-          for (final item in cRaw) {
-            if (item is Map &&
-                (item['id'] ?? item['provider'] ?? item['name'])?.toString().trim() == cleanProv) {
-              return Map<String, dynamic>.from(item);
-            }
-          }
-        }
-        return <String, dynamic>{};
+      final initialPatch = codec.encodeModelMutation(
+        providerId: cleanProv,
+        model: modelProfile,
+        previousModelId: matchId,
+        isBuiltinProvider: isBuiltinProvider,
+        currentNamespaceValue: initialRoot,
+        fallbackReasoningEfforts: reasoningEfforts,
+      );
+      if (!initialPatch.isValid) {
+        final msg = initialPatch.validationError ?? '模型参数校验失败';
+        showToast(msg, tone: ToastTone.warn);
+        return msg;
       }
-
-      final entry = extractRouteEntry(initialRoot);
-      final rawModels = entry['models'];
-      final rawOverrides = entry['modelOverrides'];
-      final hasExplicitModels = rawModels is List && rawModels.isNotEmpty;
-      final hasOverrides = rawOverrides is Map && rawOverrides.isNotEmpty;
-      // Built-in `llm-pi-ai` providers without an explicit `models` array MUST use `modelOverrides`
-      // so editing a single model's contextWindow/reasoning NEVER wipes 30+ sibling built-in models
-      // or triggers DSH's `PiAiCatalogError` (`models` and `modelOverrides` cannot coexist)!
-      final useModelOverrides = !hasExplicitModels &&
-          (hasOverrides || (isBuiltinProvider && matchId == cleanId));
-
-      final modelsList = <Map<String, dynamic>>[
-        if (rawModels is List)
-          for (final m in rawModels)
-            if (m is Map) Map<String, dynamic>.from(m),
-      ];
-
-      if (!useModelOverrides) {
-        final existingIdx = modelsList.indexWhere((m) => m['id']?.toString() == matchId);
-        final duplicateIdx = modelsList.indexWhere((m) => m['id']?.toString() == cleanId);
-        if (duplicateIdx >= 0 && duplicateIdx != existingIdx) {
-          const dupMsg = '该渠道下已存在同名的模型 ID，请修改后再保存';
-          showToast(dupMsg, tone: ToastTone.warn);
-          return dupMsg;
-        }
-      }
-
-      final existingIdx = modelsList.indexWhere((m) => m['id']?.toString() == matchId);
-      final updatedModel = useModelOverrides
-          ? (rawOverrides is Map && rawOverrides[matchId] is Map
-              ? Map<String, dynamic>.from(rawOverrides[matchId] as Map)
-              : <String, dynamic>{})
-          : (existingIdx >= 0
-              ? Map<String, dynamic>.from(modelsList[existingIdx])
-              : <String, dynamic>{});
-      if (!useModelOverrides) {
-        updatedModel['id'] = cleanId;
-      } else {
-        updatedModel.remove('id');
-      }
-      updatedModel['name'] = resolvedDisplayName;
-      if (contextWindow != null && contextWindow > 0) {
-        updatedModel['contextWindow'] = contextWindow;
-      } else {
-        updatedModel.remove('contextWindow');
-      }
-      if (maxTokens != null && maxTokens > 0) {
-        updatedModel['maxTokens'] = maxTokens;
-      } else {
-        updatedModel.remove('maxTokens');
-      }
-      // Conform strictly to DSH `llm-pi-ai` modelProfile schema:
-      // `reasoningEfforts` is either `false` (disable reasoning) or a Map<Effort, string|null>
-      // (never a List, and never omit to disable since omission inherits catalog defaults).
-      updatedModel.remove('reasoning');
-      if (reasoning) {
-        final existingRaw = updatedModel['reasoningEfforts'];
-        final existingMap = existingRaw is Map
-            ? Map<String, dynamic>.from(existingRaw)
-            : const <String, dynamic>{};
-        if (reasoningEffortMap != null && reasoningEffortMap.isNotEmpty) {
-          final cleaned = <String, dynamic>{};
-          for (final kv in reasoningEffortMap.entries) {
-            final k = kv.key.trim().toLowerCase();
-            if (k.isEmpty) continue;
-            final rawVal = kv.value?.trim();
-            if (k == 'off') {
-              cleaned['off'] = (rawVal == null || rawVal.isEmpty) ? null : rawVal;
-            } else {
-              cleaned[k] = (rawVal == null || rawVal.isEmpty) ? k : rawVal;
-            }
-          }
-          updatedModel['reasoningEfforts'] = cleaned.isNotEmpty
-              ? cleaned
-              : const <String, dynamic>{'off': null, 'low': 'low', 'medium': 'medium', 'high': 'high'};
-        } else {
-          final efforts = (reasoningEfforts != null && reasoningEfforts.isNotEmpty)
-              ? reasoningEfforts
-              : (existingMap.isNotEmpty
-                  ? existingMap.keys.map((e) => e.toString()).toList(growable: false)
-                  : const ['off', 'low', 'medium', 'high']);
-          updatedModel['reasoningEfforts'] = <String, dynamic>{
-            for (final e in efforts)
-              e: existingMap.containsKey(e)
-                  ? existingMap[e]
-                  : (e == 'off' ? null : e),
-          };
-        }
-      } else {
-        updatedModel['reasoningEfforts'] = false;
-      }
-      updatedModel['input'] = supportsImage ? const ['text', 'image'] : const ['text'];
 
       Map<String, dynamic> applyModelMutation(Map<String, dynamic> baseRoot) {
-        final mergedRoot = Map<String, dynamic>.from(baseRoot);
-        Map<String, dynamic> mutateRouteObj(Map<String, dynamic> routeObj) {
-          final nextEntry = Map<String, dynamic>.from(routeObj);
-          if (useModelOverrides) {
-            final ovMap = nextEntry['modelOverrides'] is Map
-                ? Map<String, dynamic>.from(nextEntry['modelOverrides'] as Map)
-                : <String, dynamic>{};
-            if (matchId != cleanId) ovMap.remove(matchId);
-            ovMap[cleanId] = Map<String, dynamic>.from(updatedModel);
-            nextEntry['modelOverrides'] = ovMap;
-            nextEntry.remove('models');
-          } else {
-            final freshModels = <Map<String, dynamic>>[
-              if (nextEntry['models'] is List)
-                for (final m in nextEntry['models'] as List)
-                  if (m is Map) Map<String, dynamic>.from(m),
-            ];
-            final idx = freshModels.indexWhere((m) => m['id']?.toString() == matchId);
-            if (idx >= 0) {
-              freshModels[idx] = Map<String, dynamic>.from(updatedModel);
-            } else {
-              freshModels.add(Map<String, dynamic>.from(updatedModel));
-            }
-            nextEntry['models'] = freshModels;
-            nextEntry.remove('modelOverrides');
-          }
-          return nextEntry;
-        }
-
-        final cRaw = mergedRoot['customProviders'];
-        if (cRaw is Map && cRaw.containsKey(cleanProv)) {
-          final cMap = Map<String, dynamic>.from(cRaw);
-          cMap[cleanProv] = mutateRouteObj(
-            cMap[cleanProv] is Map ? Map<String, dynamic>.from(cMap[cleanProv] as Map) : const {},
-          );
-          mergedRoot['customProviders'] = cMap;
-          return mergedRoot;
-        }
-        if (cRaw is List) {
-          final idx = cRaw.indexWhere(
-            (x) =>
-                x is Map &&
-                (x['id'] ?? x['provider'] ?? x['name'])?.toString().trim() == cleanProv,
-          );
-          if (idx >= 0) {
-            final nextList = List<dynamic>.of(cRaw);
-            nextList[idx] = mutateRouteObj(Map<String, dynamic>.from(cRaw[idx] as Map));
-            mergedRoot['customProviders'] = nextList;
-            return mergedRoot;
-          }
-        }
-        final freshProviders = mergedRoot['providers'] is Map
-            ? Map<String, dynamic>.from(mergedRoot['providers'] as Map)
-            : <String, dynamic>{};
-        freshProviders[cleanProv] = mutateRouteObj(
-          freshProviders[cleanProv] is Map
-              ? Map<String, dynamic>.from(freshProviders[cleanProv] as Map)
-              : const {},
+        final patch = codec.encodeModelMutation(
+          providerId: cleanProv,
+          model: modelProfile,
+          previousModelId: matchId,
+          isBuiltinProvider: isBuiltinProvider,
+          currentNamespaceValue: baseRoot,
+          fallbackReasoningEfforts: reasoningEfforts,
         );
-        mergedRoot['providers'] = freshProviders;
-        return mergedRoot;
+        return patch.replacementValue ?? baseRoot;
       }
-
-      final rootCopy = applyModelMutation(initialRoot);
 
       return _patchDshNamespaceLocked(
         client,
-        'llm-pi-ai',
-        rootCopy,
+        initialPatch.targetNamespace,
+        initialPatch.replacementValue ?? initialRoot,
         replace: true,
         silent: true,
         skipHydrate: true,
@@ -18375,55 +18200,39 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final cleanId = providerId.trim();
     if (cleanId.isEmpty) return null;
+    final codec = state.kernel.providerCodec;
+    final multiNs = codec.multiProviderNamespace;
     var removedEnv = '';
-    final queueKey = '${state.activeHostId}:llm-pi-ai';
+    final queueKey = '${state.activeHostId}:$multiNs';
     final err = await _serializeNamespaceWrite<String?>(queueKey, () async {
       if (!_isStillLive(client)) return _disconnectedSaveError;
-      final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
+      final ns = state.dshNamespaces.where((n) => n.ns == multiNs).firstOrNull;
       if (ns == null) return null;
+
+      final initialPatch = codec.encodeProviderRemoval(
+        providerId: cleanId,
+        currentNamespaceValue: ns.value,
+      );
+      if (initialPatch.removedCredentialEnvRef.isNotEmpty) {
+        removedEnv = initialPatch.removedCredentialEnvRef;
+      }
+      if (!initialPatch.changed) return null;
+
       Map<String, dynamic> applyDelete(Map<String, dynamic> baseSection) {
-        final mergedRoot = Map<String, dynamic>.from(baseSection);
-        final rawProviders = mergedRoot['providers'];
-        if (rawProviders is Map && rawProviders.containsKey(cleanId)) {
-          final removedEntry = rawProviders[cleanId] is Map
-              ? Map<String, dynamic>.from(rawProviders[cleanId] as Map)
-              : const <String, dynamic>{};
-          removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
-          final providersMap = Map<String, dynamic>.from(rawProviders)..remove(cleanId);
-          mergedRoot['providers'] = providersMap;
+        final patch = codec.encodeProviderRemoval(
+          providerId: cleanId,
+          currentNamespaceValue: baseSection,
+        );
+        if (patch.removedCredentialEnvRef.isNotEmpty) {
+          removedEnv = patch.removedCredentialEnvRef;
         }
-        final rawCustom = mergedRoot['customProviders'];
-        if (rawCustom is Map && rawCustom.containsKey(cleanId)) {
-          final removedEntry = rawCustom[cleanId] is Map
-              ? Map<String, dynamic>.from(rawCustom[cleanId] as Map)
-              : const <String, dynamic>{};
-          removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
-          final customMap = Map<String, dynamic>.from(rawCustom)..remove(cleanId);
-          mergedRoot['customProviders'] = customMap;
-        } else if (rawCustom is List) {
-          final nextList = <dynamic>[];
-          for (final item in rawCustom) {
-            final itemId = item is Map
-                ? (item['id'] ?? item['provider'] ?? item['name'])?.toString().trim()
-                : null;
-            if (itemId == cleanId) {
-              removedEnv = (item as Map)['apiKeyEnv']?.toString().trim() ?? removedEnv;
-            } else {
-              nextList.add(item);
-            }
-          }
-          mergedRoot['customProviders'] = nextList;
-        }
-        return mergedRoot;
+        return patch.replacementValue;
       }
 
-      final beforeRoot = ns.value;
-      final afterRoot = applyDelete(beforeRoot);
-      if (identical(beforeRoot, afterRoot)) return null;
       return _patchDshNamespaceLocked(
         client,
-        'llm-pi-ai',
-        afterRoot,
+        initialPatch.targetNamespace,
+        initialPatch.replacementValue,
         replace: true,
         silent: true,
         skipHydrate: true,
@@ -18433,19 +18242,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (err != null) return err;
     if (!_isStillLive(client)) return _disconnectedSaveError;
     if (isCustom && removedEnv.isNotEmpty) {
-      final piNs = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-      final remainingProviders = piNs?.value['providers'];
-      var envStillReferenced = false;
-      if (remainingProviders is Map) {
-        for (final entry in remainingProviders.entries) {
-          if (entry.key.toString() == cleanId) continue;
-          final v = entry.value;
-          if (v is Map && v['apiKeyEnv']?.toString().trim() == removedEnv) {
-            envStillReferenced = true;
-            break;
-          }
-        }
-      }
+      final piNs = state.dshNamespaces.where((n) => n.ns == multiNs).firstOrNull;
+      var envStillReferenced = piNs != null &&
+          codec.isEnvRefReferencedInMultiProvider(
+            piNs.value,
+            removedEnv,
+            excludeProviderId: cleanId,
+          );
       if (!envStillReferenced) {
         envStillReferenced = state.providerCredentials.any(
           (c) => c.envRef.trim() == removedEnv && c.id != cleanId,
@@ -18457,6 +18260,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final clearedActive = state.activeModelProvider == cleanId;
+    final defaultModelNs =
+        state.kernel.settingsPort.namespaceFor(SettingsDomain.defaultModel);
     ModelCatalogEntry? fallbackModel;
     if (clearedActive) {
       final fallbackGroup = state.modelGroups
@@ -18467,7 +18272,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final m = fallbackGroup.models.first;
         fallbackModel = m;
         await mutateDshNamespace(
-          'agent-default-model',
+          defaultModelNs,
           [
             {'op': 'set', 'path': ['provider'], 'value': fallbackGroup.id},
             {'op': 'set', 'path': ['model'], 'value': m.id},
@@ -18483,7 +18288,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       } else {
         await mutateDshNamespace(
-          'agent-default-model',
+          defaultModelNs,
           [
             {'op': 'unset', 'path': ['provider']},
             {'op': 'unset', 'path': ['model']},
@@ -18722,36 +18527,41 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return;
       }
     }
-    final cleanUrl = _normalizeProviderBaseUrl(baseUrl ?? '');
-    if (cleanUrl.isNotEmpty) {
-      if (settingsNs == 'llm-deepseek') {
-        final err = await patchDshNamespace('llm-deepseek', {'baseURL': cleanUrl}, silent: true, clientOverride: client);
-        if (err != null || !_isStillLive(client)) return;
-      } else if (settingsNs == 'llm-pi-ai' && providerId != null && providerId.trim().isNotEmpty) {
-        final cleanProvId = providerId.trim();
+    final codec = state.kernel.providerCodec;
+    final cleanUrl = codec.normalizeBaseUrl(baseUrl ?? '');
+    if (cleanUrl.isNotEmpty && settingsNs != null && settingsNs.trim().isNotEmpty) {
+      final targetNsName = settingsNs.trim();
+      final existingNs =
+          state.dshNamespaces.where((n) => n.ns == targetNsName).firstOrNull;
+      final patch = codec.encodeProviderCredentialEndpointUpdate(
+        settingsNamespace: targetNsName,
+        baseUrl: cleanUrl,
+        envRef: envRef,
+        providerId: providerId,
+        currentNamespaceValue: existingNs?.value ?? const <String, dynamic>{},
+      );
+      if (patch.replaceNamespace && patch.replacementValue != null) {
         Map<String, dynamic> applyCredDelta(Map<String, dynamic> baseSection) {
-          final rootCopy = Map<String, dynamic>.from(baseSection);
-          final providersMap = rootCopy['providers'] is Map
-              ? Map<String, dynamic>.from(rootCopy['providers'] as Map)
-              : <String, dynamic>{};
-          final entry = providersMap[cleanProvId] is Map
-              ? Map<String, dynamic>.from(providersMap[cleanProvId] as Map)
-              : <String, dynamic>{};
-          entry['baseURL'] = cleanUrl;
-          entry['apiKeyEnv'] = envRef;
-          providersMap[cleanProvId] = entry;
-          rootCopy['providers'] = providersMap;
-          return rootCopy;
+          final p = codec.encodeProviderCredentialEndpointUpdate(
+            settingsNamespace: targetNsName,
+            baseUrl: cleanUrl,
+            envRef: envRef,
+            providerId: providerId,
+            currentNamespaceValue: baseSection,
+          );
+          return p.replacementValue ?? baseSection;
         }
 
-        final queueKey = '${state.activeHostId}:llm-pi-ai';
+        final queueKey = '${state.activeHostId}:${patch.targetNamespace}';
         final err = await _serializeNamespaceWrite<String?>(queueKey, () async {
           if (!_isStillLive(client)) return null;
-          final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
+          final ns = state.dshNamespaces
+              .where((n) => n.ns == patch.targetNamespace)
+              .firstOrNull;
           final rootCopy = applyCredDelta(ns?.value ?? const <String, dynamic>{});
           return _patchDshNamespaceLocked(
             client,
-            'llm-pi-ai',
+            patch.targetNamespace,
             rootCopy,
             replace: true,
             silent: true,
@@ -18759,6 +18569,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             mergeOnConflict: applyCredDelta,
           );
         });
+        if (err != null || !_isStillLive(client)) return;
+      } else if (patch.mutationOps.isNotEmpty) {
+        final err = await mutateDshNamespace(
+          patch.targetNamespace,
+          [for (final op in patch.mutationOps) op.toWireMap()],
+          silent: true,
+          skipHydrate: true,
+          clientOverride: client,
+        );
         if (err != null || !_isStillLive(client)) return;
       }
     }
@@ -19832,8 +19651,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> setBusyEnterMode(String mode) async {
     final nextMode = mode == 'steer' ? 'steer' : 'queue';
+    final convNsKey =
+        state.kernel.settingsPort.namespaceFor(SettingsDomain.conversation);
     final currentList = List<DshSettingsNamespace>.of(state.dshNamespaces);
-    final idx = currentList.indexWhere((n) => n.ns == 'ui-conversation');
+    final idx = currentList.indexWhere((n) => n.ns == convNsKey);
     if (idx >= 0) {
       final existing = currentList[idx];
       if (existing.value['busyEnter']?.toString().trim().toLowerCase() == nextMode) {
@@ -19845,7 +19666,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } else {
       currentList.add(
         DshSettingsNamespace(
-          ns: 'ui-conversation',
+          ns: convNsKey,
           title: '对话交互',
           subtitle: '配置回复中发送消息的默认行为',
           group: '对话',
@@ -19858,7 +19679,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(dshNamespaces: currentList);
     if (_liveClient != null) {
       await patchDshNamespace(
-        'ui-conversation',
+        convNsKey,
         {'busyEnter': nextMode},
         silent: true,
         skipHydrate: true,
@@ -19873,20 +19694,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (codeFontSize != null) 'codeFontSize': codeFontSize.clamp(10, 16),
     };
     if (patch.isEmpty) return;
+    final themeNsKey =
+        state.kernel.settingsPort.namespaceFor(SettingsDomain.theme);
     final currentList = List<DshSettingsNamespace>.of(state.dshNamespaces);
-    final idx = currentList.indexWhere((n) => n.ns == 'ui-theme');
+    final idx = currentList.indexWhere((n) => n.ns == themeNsKey);
     if (idx >= 0) {
       final existing = currentList[idx];
       currentList[idx] = existing.copyWith(
         value: {...existing.value, ...patch},
       );
     } else {
-      final seed = state.effectiveDshNamespaces.where((n) => n.ns == 'ui-theme').firstOrNull;
+      final seed = state.effectiveDshNamespaces.where((n) => n.ns == themeNsKey).firstOrNull;
       currentList.add(
         seed != null
             ? seed.copyWith(value: {...seed.value, ...patch})
             : DshSettingsNamespace(
-                ns: 'ui-theme',
+                ns: themeNsKey,
                 title: '字体与界面主题',
                 subtitle: '主题模式、正文/代码/终端字号与字体族',
                 group: '对话与界面',
@@ -19899,7 +19722,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(dshNamespaces: currentList);
     if (_liveClient != null) {
       await patchDshNamespace(
-        'ui-theme',
+        themeNsKey,
         patch,
         silent: true,
         skipHydrate: true,
@@ -21542,9 +21365,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     if (state.isStreaming && mode == 'auto') {
-      final convNs = state.dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
-      final busyEnter = convNs?.value['busyEnter']?.toString().trim().toLowerCase();
-      final effectiveBusyMode = (busyEnter == 'queue' || busyEnter == 'steer') ? busyEnter! : 'queue';
+      final effectiveBusyMode = state.busyEnterMode;
       return enqueueMessage(
         trimmed,
         mode: effectiveBusyMode,
@@ -23589,7 +23410,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final sid = _interactionSid(item);
     return sid != null && sid.isNotEmpty
         ? sessionInCurrentChat(sid)
-        : item.kind == 'cordis_run' || state.activeSessionId == null;
+        : state.kernel.classifyInteractionKind(item.kind) ==
+                InteractionKind.runtimeModuleApproval ||
+            state.activeSessionId == null;
   }
 
   void cyclePendingInteraction(int delta) {
@@ -23644,21 +23467,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _preferredInteractionId = focused.id;
       final itemSid = focused.sessionId ?? focused.payload['sessionId']?.toString();
       final subLabel = _subagentLabelForSession(itemSid);
-      if (focused.kind == 'user_questions') {
+      final focusedKind = state.kernel.classifyInteractionKind(focused.kind);
+      if (focusedKind == InteractionKind.userQuestions) {
         final parsedQ = _parseUserQuestionInteraction(focused);
         question = subLabel != null ? parsedQ.copyWith(subagentLabel: subLabel) : parsedQ;
-      } else if (focused.kind == 'cordis_run') {
-        cordisReq = ActiveCordisRunRequest(
+      } else if (focusedKind == InteractionKind.runtimeModuleApproval) {
+        final decoded = state.kernel.decodeRuntimeModuleApproval(
           interactionId: focused.id,
-          pluginName:
-              (focused.payload['pluginName'] ?? focused.payload['name'] ?? 'dynamic-plugin')
-                  .toString(),
-          summary: (focused.payload['summary'] ?? focused.payload['reason'] ?? '请求加载动态 Cordis 模块')
-              .toString(),
-          codePreview: (focused.payload['code'] ?? focused.payload['source'] ?? '').toString(),
+          wireKind: focused.kind,
+          payload: focused.payload,
           sessionId: itemSid,
           subagentLabel: subLabel,
         );
+        if (decoded != null) {
+          cordisReq = ActiveCordisRunRequest(
+            interactionId: decoded.interactionId,
+            pluginName: decoded.moduleName,
+            summary: decoded.summary,
+            codePreview: decoded.codePreview,
+            sessionId: decoded.sessionId,
+            subagentLabel: decoded.subagentLabel,
+          );
+        }
       } else {
         approvalId = focused.id;
         approvalCmd = _formatApprovalPrompt(focused.payload);
@@ -24092,7 +23922,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> installMacDshCliCore() async {
     final native = GrassBagNativeBridge.instance;
     if (!native.isMacOsNative) return;
-    showToast('正在安装 @deepseek-ai/dsh 命令行核心（首次约需 20–60 秒）…', tone: ToastTone.info);
+    showToast(
+      '正在安装 ${state.kernel.descriptor.versionSpec} 命令行核心（首次约需 20–60 秒）…',
+      tone: ToastTone.info,
+    );
     final res = await native.installMacDshCliCore();
     await refreshMacDshCatalog();
     if (!mounted) return;
@@ -24383,7 +24216,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ? '本机 DSH 核心已就绪，点击「启动核心」直接拉起'
               : (canInstallCli
                   ? '本机尚未安装可用的 DSH 核心，可在「本机环境」一键安装 DSH 命令行核心'
-                  : '未检测到本机 DSH Desktop 或 DSH CLI，请安装 DeepSeek Harness.app 或 Node.js + @deepseek-ai/dsh'));
+                  : '未检测到本机 DSH Desktop 或 DSH CLI，请安装 DeepSeek Harness.app 或 Node.js + ${state.kernel.descriptor.versionSpec}'));
       state = state.copyWith(
         connectionPhase: ConnectionPhase.disconnected,
         loadingSessions: false,
@@ -27534,12 +27367,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final parsedNamespaces = parseDshSettingsNamespaces(desc);
         if (parsedNamespaces.isNotEmpty) {
           next = next.copyWith(dshNamespaces: parsedNamespaces);
+          final settingsPort = next.kernel.settingsPort;
+          final presetRegistryNs =
+              settingsPort.namespaceFor(SettingsDomain.presetRegistry);
+          final permNs = settingsPort.namespaceFor(SettingsDomain.permissions);
           for (final ns in parsedNamespaces) {
-            if (ns.ns == 'agent-preset-registry' &&
+            if (ns.ns == presetRegistryNs &&
                 ns.value['selectedDefault'] is String &&
                 applyPreset) {
               next = next.copyWith(activePresetId: ns.value['selectedDefault'].toString());
-            } else if (ns.ns == 'permission' &&
+            } else if (ns.ns == permNs &&
                 ns.value['defaultPreset'] is String &&
                 applyPermission) {
               next = next.copyWith(activePermissionId: ns.value['defaultPreset'].toString());
@@ -27681,7 +27518,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final mcpResp = extResults[5] as Map<String, dynamic>;
       final schedulesResp = extResults[6] as Map<String, dynamic>;
       final jobsResp = extResults[7] as Map<String, dynamic>;
-      final cordisResp = extResults[8] as Map<String, dynamic>;
+      final dynamicModulesResp = extResults[8] as Map<String, dynamic>;
       final speechResp = extResults[9] as Map<String, dynamic>;
       final pluginEntriesResp = extResults[10] as Map<String, dynamic>;
 
@@ -27700,242 +27537,67 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         next = next.copyWith(plugins: mappedPlugins);
       }
 
-      // 8. REAL Providers & Credentials (merging DSH `configurable` + user custom `llm-pi-ai.providers`)
+      // 8. REAL Providers & Credentials decoded through ProviderCodecPort.
       final rawCreds = credsResp['credentials'];
-      final credMap = <String, dynamic>{};
-      if (rawCreds is Map) {
-        final entries = rawCreds['entries'] ?? rawCreds['credentials'] ?? rawCreds['items'];
-        if (entries is List) {
-          for (final item in entries.whereType<Map>()) {
-            final k = (item['ref'] ?? item['name'] ?? item['key'])?.toString();
-            if (k != null && k.isNotEmpty) credMap[k] = Map<String, dynamic>.from(item);
-          }
-        } else {
-          for (final e in rawCreds.entries) {
-            if (e.key != 'v') credMap[e.key.toString()] = e.value;
-          }
-        }
-      } else if (rawCreds is List) {
-        for (final item in rawCreds.whereType<Map>()) {
-          final k = (item['ref'] ?? item['name'] ?? item['key'])?.toString();
-          if (k != null && k.isNotEmpty) credMap[k] = Map<String, dynamic>.from(item);
-        }
-      }
-      final piAiNs = next.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-      final piAiProviders = piAiNs != null && piAiNs.value['providers'] is Map
-          ? Map<String, dynamic>.from(piAiNs.value['providers'] as Map)
-          : const <String, dynamic>{};
-      final deepSeekNs = next.dshNamespaces.where((n) => n.ns == 'llm-deepseek').firstOrNull;
-      final deepSeekBaseUrl = deepSeekNs?.value['baseURL']?.toString() ?? '';
-      final commandCodeNs = next.dshNamespaces.where((n) => n.ns == 'llm-commandcode').firstOrNull;
-      final commandCodeBaseUrl = commandCodeNs?.value['apiBase']?.toString() ?? '';
-      final commandCodeEnv = commandCodeNs?.value['apiKeyEnv']?.toString().trim() ?? '';
-
-      final rawConfigProviders = providersResp['configurable'];
-      final mappedCreds = <ProviderCredentialItem>[];
-      final seenProviderIds = <String>{};
-      if (rawConfigProviders is List && rawConfigProviders.isNotEmpty) {
-        for (final p in rawConfigProviders) {
-          if (p is! Map) continue;
-          final pid = p['provider']?.toString() ?? p['id']?.toString() ?? '';
-          if (pid.isEmpty || !seenProviderIds.add(pid)) continue;
-          final ns = p['settingsNs']?.toString() ?? 'llm-pi-ai';
-          final piCfg = piAiProviders[pid] is Map
-              ? Map<String, dynamic>.from(piAiProviders[pid] as Map)
-              : null;
-          final nativeAuth = p['nativeAuth'];
-          String envRef = piCfg?['apiKeyEnv']?.toString().trim() ?? '';
-          if (envRef.isEmpty) {
-            if (nativeAuth is Map && nativeAuth['env'] is List && (nativeAuth['env'] as List).isNotEmpty) {
-              envRef = (nativeAuth['env'] as List).first.toString();
-            } else if (pid == 'deepseek-official') {
-              envRef = 'DEEPSEEK_API_KEY';
-            } else if (pid == 'commandcode') {
-              envRef = commandCodeEnv.isNotEmpty ? commandCodeEnv : 'COMMANDCODE_API_KEY';
-            } else if (pid == 'openai') {
-              envRef = 'OPENAI_API_KEY';
-            } else if (pid == 'anthropic') {
-              envRef = 'ANTHROPIC_API_KEY';
-            } else {
-              envRef = '${pid.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]+'), '_')}_API_KEY';
-            }
-          }
-          final cinfo = credMap[envRef];
-          final credPresent = cinfo is Map &&
-              (cinfo['present'] == true || cinfo['configured'] == true || cinfo['set'] == true);
-          final present = credPresent ||
-              next.routableProviders.contains(pid) ||
-              (piCfg?['apiKey']?.toString().trim().isNotEmpty == true);
-          final modelCount = next.modelGroups
-              .where((g) => g.id == pid)
-              .fold<int>(0, (acc, g) => acc + g.models.length);
-          final resolvedBaseUrl = (piCfg?['baseURL']?.toString().trim().isNotEmpty == true)
-              ? piCfg!['baseURL'].toString().trim()
-              : (pid == 'deepseek-official' && deepSeekBaseUrl.isNotEmpty
-                  ? deepSeekBaseUrl
-                  : (pid == 'commandcode' && commandCodeBaseUrl.isNotEmpty
-                      ? commandCodeBaseUrl
-                      : (p['baseURL']?.toString() ?? p['defaultBaseURL']?.toString() ?? '')));
-          final resolvedName = (piCfg?['displayName']?.toString().trim().isNotEmpty == true)
-              ? piCfg!['displayName'].toString().trim()
-              : (p['displayName']?.toString() ?? pid);
-          mappedCreds.add(
-            ProviderCredentialItem(
-              id: pid,
-              name: resolvedName,
-              settingsNs: ns,
-              envRef: envRef,
-              baseUrl: resolvedBaseUrl,
-              configured: present,
-              maskedKey: present
-                  ? (cinfo is Map && (cinfo['masked'] ?? cinfo['preview']) != null
-                      ? (cinfo['masked'] ?? cinfo['preview']).toString()
-                      : '已就绪')
-                  : '',
-              modelsCount: modelCount,
-              description: piCfg?['api']?.toString() ?? ns,
-              isBuiltin: true,
-            ),
-          );
-        }
-      }
-      // Also include any user-defined custom providers declared in `llm-pi-ai.providers` & `llm-pi-ai.customProviders`
-      void appendCustomPiAiRoute(String pid, Map<String, dynamic> cfg) {
-        if (pid.isEmpty || !seenProviderIds.add(pid)) return;
-        final envRef = cfg['apiKeyEnv']?.toString().trim().isNotEmpty == true
-            ? cfg['apiKeyEnv'].toString().trim()
-            : '${pid.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]+'), '_')}_API_KEY';
-        final cinfo = credMap[envRef];
-        final credPresent = cinfo is Map &&
-            (cinfo['present'] == true || cinfo['configured'] == true || cinfo['set'] == true);
-        final declaredModels = cfg['models'] is List ? (cfg['models'] as List).length : 0;
-        final hasLocalRoute = (cfg['baseURL']?.toString().trim().isNotEmpty == true) &&
-            declaredModels > 0;
-        final isConfigured = credPresent ||
-            next.routableProviders.contains(pid) ||
-            (cfg['apiKey']?.toString().trim().isNotEmpty == true) ||
-            hasLocalRoute;
-        final modelCount = next.modelGroups
-            .where((g) => g.id == pid)
-            .fold<int>(0, (acc, g) => acc + g.models.length);
-        final rawDisp = (cfg['displayName'] ?? cfg['name'])?.toString().trim() ?? '';
-        mappedCreds.add(
-          ProviderCredentialItem(
-            id: pid,
-            name: rawDisp.isNotEmpty ? rawDisp : pid,
-            settingsNs: 'llm-pi-ai',
-            envRef: envRef,
-            baseUrl: cfg['baseURL']?.toString() ?? '',
-            configured: isConfigured,
-            maskedKey: isConfigured
-                ? (cinfo is Map && (cinfo['masked'] ?? cinfo['preview']) != null
-                    ? (cinfo['masked'] ?? cinfo['preview']).toString()
-                    : (hasLocalRoute && !credPresent ? '免密钥端点' : '已配置'))
-                : '',
-            modelsCount: modelCount > 0 ? modelCount : declaredModels,
-            description: cfg['api']?.toString() ?? 'openai-completions',
-          ),
-        );
-      }
-
-      for (final entry in piAiProviders.entries) {
-        final cfg = entry.value is Map
-            ? Map<String, dynamic>.from(entry.value as Map)
-            : const <String, dynamic>{};
-        appendCustomPiAiRoute(entry.key, cfg);
-      }
-      final rawCustomProviders = piAiNs?.value['customProviders'];
-      if (rawCustomProviders is Map) {
-        for (final entry in rawCustomProviders.entries) {
-          final cfg = entry.value is Map
-              ? Map<String, dynamic>.from(entry.value as Map)
-              : const <String, dynamic>{};
-          appendCustomPiAiRoute(entry.key.toString(), cfg);
-        }
-      } else if (rawCustomProviders is List) {
-        for (final item in rawCustomProviders) {
-          if (item is! Map) continue;
-          final cfg = Map<String, dynamic>.from(item);
-          final pid = (cfg['id'] ?? cfg['provider'] ?? cfg['name'] ?? '').toString().trim();
-          appendCustomPiAiRoute(pid, cfg);
-        }
-      }
-
-      // Also surface active plugin-managed & account-managed providers (e.g. `deepseek-account`,
-      // `zcode-start-plan`, `zcode-start-plan-acct-...`, `dsh-cline-pass`) present in
-      // `providersResp['providers']` or `next.modelGroups` so desktop channels are never invisible!
-      String? resolvePluginNsForProvider(String pid) {
-        final lower = pid.toLowerCase();
-        final collapsedPid = lower
-            .replaceFirst(RegExp(r'-acct-.*$'), '')
-            .replaceFirst(RegExp(r'^dsh-'), '')
-            .replaceAll(RegExp(r'[-_./]+'), '');
-        for (final ns in next.dshNamespaces) {
-          if (ns.ns == 'llm-pi-ai' || ns.ns == 'llm-deepseek' || ns.ns == 'llm-commandcode') {
-            continue;
-          }
-          final n = ns.ns.toLowerCase();
-          final collapsedNs = n.replaceFirst(RegExp(r'^llm-'), '').replaceAll(RegExp(r'[-_./]+'), '');
-          if (n == lower ||
-              n == 'llm-$lower' ||
-              (collapsedPid.length >= 5 && collapsedNs == collapsedPid)) {
-            return ns.ns;
-          }
-        }
-        return null;
-      }
-
-      final rawRuntimeProviders = providersResp['providers'];
-      final runtimeProviderMeta = <String, Map<String, dynamic>>{};
-      if (rawRuntimeProviders is List) {
-        for (final p in rawRuntimeProviders) {
-          if (p is! Map) continue;
-          final pid = (p['provider'] ?? p['id'] ?? '').toString().trim();
-          if (pid.isNotEmpty) runtimeProviderMeta[pid] = Map<String, dynamic>.from(p);
-        }
-      }
-      final extraGroupIds = <String>{
-        ...runtimeProviderMeta.keys,
-        for (final g in next.modelGroups)
-          if (g.id.isNotEmpty) g.id,
+      final credsPayload = rawCreds is Map
+          ? Map<String, dynamic>.from(rawCreds)
+          : (rawCreds is List
+              ? <String, dynamic>{'entries': rawCreds}
+              : const <String, dynamic>{});
+      final settingsByNs = <String, Map<String, dynamic>>{
+        for (final ns in next.dshNamespaces) ns.ns: ns.value,
       };
-      for (final pid in extraGroupIds) {
-        if (pid.isEmpty || seenProviderIds.contains(pid)) continue;
-        final group = next.modelGroups.where((g) => g.id == pid).firstOrNull;
-        final meta = runtimeProviderMeta[pid];
-        final isRoutable = next.routableProviders.contains(pid) || (group?.routable == true);
-        final modelCount = group?.models.length ?? 0;
-        final isAccount = pid == 'deepseek-account';
-        // Only surface unconfigured third-party runtime entries when they actually expose models or are routable
-        if (!isRoutable && modelCount == 0 && !isAccount) continue;
-        seenProviderIds.add(pid);
-        final matchedNs = isAccount ? 'account' : (resolvePluginNsForProvider(pid) ?? 'plugin-managed');
-        final displayName = isAccount
-            ? 'DeepSeek 账号登录'
-            : ((group != null && group.name.trim().isNotEmpty && group.name != pid)
-                ? group.name.trim()
-                : ((meta?['displayName'] ?? meta?['name'])?.toString().trim().isNotEmpty == true
-                    ? (meta!['displayName'] ?? meta['name']).toString().trim()
-                    : pid));
-        mappedCreds.add(
-          ProviderCredentialItem(
-            id: pid,
-            name: displayName,
-            settingsNs: matchedNs,
-            envRef: isAccount ? 'DeepSeek OAuth' : '插件托管渠道',
-            baseUrl: meta?['baseURL']?.toString() ?? '',
-            configured: isAccount ? (next.isAccountSignedIn || isRoutable) : isRoutable,
-            maskedKey: isAccount
-                ? (next.isAccountSignedIn ? '已登录' : '')
-                : (isRoutable ? '插件已授权' : ''),
-            modelsCount: modelCount,
-            description: isAccount ? 'llm-deepseek-account' : '插件扩展渠道',
-            isBuiltin: isAccount,
-            isPluginManaged: !isAccount,
-            isAccountManaged: isAccount,
-          ),
-        );
+      final configurableList = <Map<String, dynamic>>[
+        if (providersResp['configurable'] is List)
+          for (final p in providersResp['configurable'] as List)
+            if (p is Map) Map<String, dynamic>.from(p),
+      ];
+      final runtimeList = <Map<String, dynamic>>[
+        if (providersResp['providers'] is List)
+          for (final p in providersResp['providers'] as List)
+            if (p is Map) Map<String, dynamic>.from(p),
+      ];
+      final routableSet = <String>{
+        ...next.routableProviders,
+        for (final g in next.modelGroups)
+          if (g.routable && g.id.isNotEmpty) g.id,
+      };
+      final modelCounts = <String, int>{};
+      final displayNames = <String, String>{};
+      for (final g in next.modelGroups) {
+        if (g.id.isEmpty) continue;
+        modelCounts[g.id] = (modelCounts[g.id] ?? 0) + g.models.length;
+        if (g.name.trim().isNotEmpty && g.name != g.id) {
+          displayNames[g.id] = g.name.trim();
+        }
       }
+      final decodedProfiles = next.kernel.providerCodec.decodeProviders(
+        settingsByNamespace: settingsByNs,
+        configurableProviders: configurableList,
+        runtimeProviders: runtimeList,
+        credentials: credsPayload,
+        routableProviders: routableSet,
+        modelCountsByProvider: modelCounts,
+        providerDisplayNames: displayNames,
+        accountSignedIn: next.isAccountSignedIn,
+      );
+      final mappedCreds = <ProviderCredentialItem>[
+        for (final p in decodedProfiles)
+          ProviderCredentialItem(
+            id: p.id,
+            name: p.displayName,
+            settingsNs: p.storageNamespace,
+            envRef: p.credentialEnvRef,
+            baseUrl: p.baseUrl,
+            configured: p.configured,
+            maskedKey: p.maskedCredential,
+            modelsCount: p.modelsCount,
+            description: p.description,
+            isBuiltin: p.isBuiltin,
+            isPluginManaged: p.isPluginManaged,
+            isAccountManaged: p.isAccountManaged,
+          ),
+      ];
       if ((!providersFailed && !credsFailed) ||
           (next.providerCredentials.isEmpty && mappedCreds.isNotEmpty)) {
         next = next.copyWith(providerCredentials: mappedCreds);
@@ -27967,7 +27629,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         next = next.copyWith(mcpServers: mappedMcp);
       }
 
-      // 11. REAL Schedules, Jobs & Dynamic Cordis (preserve prior lists on transient errors!)
+      // 11. REAL Schedules, Jobs & Dynamic Modules (preserve prior lists on transient errors!)
       if (!schedulesFailed) {
         final rawSched = schedulesResp['schedules'];
         final mappedSched = <ScheduleTaskRecord>[];
@@ -27981,7 +27643,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       next = next.copyWith(
         jobs: jobsFailed ? next.jobs : _parseJobsResponse(jobsResp),
-        dynamicCordis: cordisFailed ? next.dynamicCordis : _parseDynamicCordisResp(cordisResp),
+        dynamicCordis:
+            cordisFailed ? next.dynamicCordis : _parseDynamicModulesResp(dynamicModulesResp),
       );
 
       state = next;
@@ -29615,7 +29278,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _interactionMutationSeq++;
       return true;
     }
-    if (item.kind != 'user_questions' && item.kind != 'cordis_run') {
+    final itemKind = state.kernel.classifyInteractionKind(item.kind);
+    if (itemKind != InteractionKind.userQuestions &&
+        itemKind != InteractionKind.runtimeModuleApproval) {
       final itemSid = item.sessionId ?? item.payload['sessionId']?.toString();
       if (itemSid != null && itemSid.isNotEmpty && _liveClient != null) {
         final scopeKey = '${state.activeHostId}::$itemSid';
@@ -30746,10 +30411,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(
       hosts: [for (final h in state.hosts) h.isLocal ? h.copyWith(updatingDsh: false) : h],
     );
+    final pkgSpec = state.kernel.descriptor.versionSpec;
     showToast(
-      '当前为宿主机直连模式，请在宿主机终端执行 npm i -g @deepseek-ai/dsh@${local.dshLatest}',
+      '当前为宿主机直连模式，请在宿主机终端执行 npm i -g $pkgSpec@${local.dshLatest}',
       tone: ToastTone.info,
-      detail: '宿主机运行在 ${local.containerVersion}，请在终端运行：\nnpm install -g @deepseek-ai/dsh@${local.dshLatest}',
+      detail: '宿主机运行在 ${local.containerVersion}，请在终端运行：\nnpm install -g $pkgSpec@${local.dshLatest}',
     );
   }
 

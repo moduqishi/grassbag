@@ -66,13 +66,98 @@ abstract interface class SchemaNormalizerPort {
   num? parseFiniteNumber(String raw, {required bool isInteger});
 }
 
+/// Kernel-agnostic semantic settings namespace routing & classification contract.
+abstract interface class KernelSettingsPort {
+  /// Resolves the concrete kernel namespace identifier for a semantic [domain].
+  String namespaceFor(SettingsDomain domain);
+
+  /// Reverse-maps a concrete kernel [namespaceId] to its semantic [SettingsDomain],
+  /// or `null` when it is an extension/third-party namespace.
+  SettingsDomain? domainForNamespace(String namespaceId);
+
+  /// Builds a dynamic schema option key (`<namespace>.<fieldKey>`) for [domain].
+  String dynamicOptionKey(SettingsDomain domain, String fieldKey);
+
+  /// Ordered semantic namespaces shown in the Conversation & Display group.
+  List<String> get conversationSectionNamespaces;
+
+  /// Ordered fallback namespaces shown in the Agent Runtime & Sandbox section.
+  List<String> get agentRuntimeSectionNamespaces;
+
+  /// Returns true when [namespaceId] belongs to a model provider settings module.
+  bool isModelProviderNamespace(String namespaceId);
+
+  /// Returns true when [namespaceId] is an extension module under web search/fetch.
+  bool isWebExtensionNamespace(String namespaceId);
+
+  /// Returns true when mutating [namespaceId] requires re-hydrating live domains.
+  bool requiresLiveDomainHydration(String namespaceId);
+
+  /// Classifies [namespaceId] into a semantic UI category for icons/badges.
+  SettingsNamespaceCategory classifyNamespaceCategory(String namespaceId);
+
+  /// Localized empty-state hint shown when the MCP manager plugin is not active.
+  String formatMcpPluginDisabledHint();
+}
+
+/// Kernel-agnostic bundle visibility & built-in preset compatibility policy.
+abstract interface class KernelBundlePolicy {
+  /// Core host-infrastructure bundle IDs hidden from the user-facing plugins list.
+  Set<String> get hiddenCoreBundles;
+
+  /// Returns true when [bundleId] is an internal host-infrastructure bundle.
+  bool isHiddenCoreBundle(String bundleId);
+
+  /// Returns true when a built-in chat preset is known to lack Mini-App tools
+  /// on the given kernel runtime version.
+  bool isRestrictedBuiltInChatPreset({
+    required String kernelVersion,
+    required String presetId,
+    required String presetSource,
+    required String? bundleName,
+    required bool managedByApp,
+    required bool enabled,
+    required bool isBroken,
+  });
+}
+
 /// Kernel-agnostic bidirectional codec for model provider & model parameter config.
 abstract interface class ProviderCodecPort {
+  /// Concrete namespace identifier storing multi-provider & custom relay entries.
+  String get multiProviderNamespace;
+
+  /// Concrete namespace identifier storing the primary official provider config.
+  String get builtinOfficialNamespace;
+
+  /// Concrete namespace identifier storing the official account-managed provider.
+  String get builtinAccountNamespace;
+
+  /// Concrete namespace identifier storing secondary built-in subscription provider.
+  String get builtinCommandCodeNamespace;
+
   /// Supported upstream API wire protocol identifiers.
   List<String> get supportedApiProtocols;
 
+  /// Supported API wire protocol selector options `(wireId, displayLabel)`.
+  List<(String, String)> get supportedApiProtocolOptions;
+
   /// Canonical thinking/reasoning effort tiers `(id, displayLabel)` in ascending order.
   List<(String, String)> get canonicalReasoningLevels;
+
+  /// Returns true when [protocol] is a supported upstream wire protocol.
+  bool isSupportedApiProtocol(String protocol);
+
+  /// Classifies a settings namespace into a kernel-agnostic [ProviderStorageKind].
+  ProviderStorageKind classifyStorageNamespace(String namespaceId);
+
+  /// Returns true when [namespaceId] is the multi-provider registry namespace.
+  bool isMultiProviderNamespace(String namespaceId);
+
+  /// Returns true when [namespaceId] is the primary built-in official namespace.
+  bool isBuiltinOfficialNamespace(String namespaceId);
+
+  /// Returns true when [namespaceId] represents an account- or plugin-managed channel.
+  bool isManagedOrReadonlyNamespace(String namespaceId);
 
   /// Resolves a valid API wire protocol identifier from explicit or inferred hints.
   String resolveApiProtocol({
@@ -87,6 +172,56 @@ abstract interface class ProviderCodecPort {
   /// Normalizes an upstream base URL (trimming trailing slashes, preserving scheme).
   String normalizeBaseUrl(String rawUrl);
 
+  /// Extracts the provider-entry map from the multi-provider registry namespace value.
+  Map<String, dynamic> extractMultiProviderEntries(
+    Map<String, dynamic> multiProviderNamespaceValue,
+  );
+
+  /// Extracts a single provider's raw config entry from the multi-provider registry.
+  Map<String, dynamic>? extractProviderEntry(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+  );
+
+  /// Extracts a single stored model's raw config (from explicit list or per-model overrides).
+  Map<String, dynamic>? extractStoredModelRaw(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+    String modelId,
+  );
+
+  /// Returns true when [modelId] already exists in the multi-provider config for [providerId].
+  bool hasStoredModelId(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String providerId,
+    String modelId,
+  );
+
+  /// Returns true when [envRef] is still referenced by another provider entry.
+  bool isEnvRefReferencedInMultiProvider(
+    Map<String, dynamic> multiProviderNamespaceValue,
+    String envRef, {
+    String? excludeProviderId,
+  });
+
+  /// Extracts `(baseUrl, envRef)` from a direct single-provider settings namespace.
+  ({String baseUrl, String envRef}) extractDirectNamespaceConnection(
+    String namespaceId,
+    Map<String, dynamic> namespaceValue,
+  );
+
+  /// Normalizes a raw reasoning effort map into canonical escalation order.
+  Map<String, String?> normalizeReasoningEffortMap(dynamic raw);
+
+  /// Orders an effort map into canonical escalation order without filling defaults.
+  Map<String, String?> orderReasoningEffortMap(Map<String, String?> src);
+
+  /// Serializes an effort map into clean kernel wire JSON representation.
+  Map<String, dynamic> serializeReasoningEffortMap(Map<String, String?> src);
+
+  /// Maps external catalog effort names (e.g. from models.dev) into canonical tiers.
+  Map<String, String?> reasoningEffortsFromExternalNames(List<String> rawEfforts);
+
   /// Decodes kernel settings/provider/credential payloads into [ProviderProfile] list.
   List<ProviderProfile> decodeProviders({
     required Map<String, Map<String, dynamic>> settingsByNamespace,
@@ -95,6 +230,7 @@ abstract interface class ProviderCodecPort {
     Map<String, dynamic> credentials = const {},
     Set<String> routableProviders = const {},
     Map<String, int> modelCountsByProvider = const {},
+    Map<String, String> providerDisplayNames = const {},
     bool accountSignedIn = false,
   });
 
@@ -115,6 +251,16 @@ abstract interface class ProviderCodecPort {
     required ProviderProfile profile,
     required Map<String, dynamic> currentNamespaceValue,
     bool includeModels = false,
+    List<Map<String, dynamic>>? rawModels,
+  });
+
+  /// Builds a storage mutation plan for updating only endpoint/credential links.
+  ProviderSavePatch encodeProviderCredentialEndpointUpdate({
+    required String settingsNamespace,
+    required String baseUrl,
+    required String envRef,
+    String? providerId,
+    required Map<String, dynamic> currentNamespaceValue,
   });
 
   /// Builds a storage mutation plan for creating/updating a single model entry
@@ -125,6 +271,7 @@ abstract interface class ProviderCodecPort {
     String? previousModelId,
     required bool isBuiltinProvider,
     required Map<String, dynamic> currentNamespaceValue,
+    List<String>? fallbackReasoningEfforts,
   });
 
   /// Builds a storage mutation plan for removing a single model entry/override.
@@ -133,6 +280,15 @@ abstract interface class ProviderCodecPort {
     required String modelId,
     required Map<String, dynamic> currentNamespaceValue,
   });
+
+  /// Builds a storage mutation plan for removing a custom/overridden provider entry.
+  ProviderDeletePatch encodeProviderRemoval({
+    required String providerId,
+    required Map<String, dynamic> currentNamespaceValue,
+  });
+
+  /// Localized confirmation message when deleting a custom multi-provider entry.
+  String formatDeleteCustomProviderMessage();
 }
 
 /// Top-level Agent Kernel adapter contract.
@@ -149,6 +305,12 @@ abstract interface class AgentKernelPort {
 
   /// Authentication cookie detection, redaction, and remote login guidance.
   KernelAuthPolicy get authPolicy;
+
+  /// Semantic settings namespace routing and classification policy.
+  KernelSettingsPort get settingsPort;
+
+  /// Core bundle visibility and built-in preset compatibility policy.
+  KernelBundlePolicy get bundlePolicy;
 
   /// Dynamic settings schema normalizer and mutation diff engine.
   SchemaNormalizerPort get schemaNormalizer;
@@ -169,7 +331,14 @@ abstract interface class AgentKernelPort {
     required Map<String, dynamic> payload,
     String? sessionId,
     String? subagentLabel,
+    String? defaultModuleName,
+    String? defaultSummary,
   });
+
+  /// Decodes a runtime dynamic-module inventory response payload.
+  List<RuntimeDynamicModuleEntry> decodeDynamicModules(
+    Map<String, dynamic> rawResponse,
+  );
 
   /// Localized submit button label for dynamic settings forms.
   String formatSavingLabel({

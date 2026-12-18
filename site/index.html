@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F7F6F3">
+  <title>GrassBag — 跨端原生 AI 开发与个人工作台</title>
+  <meta name="description" content="在手机与平板上运行免 Root Linux 容器、多代理协同写代码、用对话生成原生小程序并接管任意应用。支持 macOS、iOS / iPadOS、Android 与 Web。">
+  <link rel="icon" type="image/svg+xml" href="./assets/grassbag-app-icon.svg">
+  <link rel="icon" type="image/png" sizes="256x256" href="./assets/app-icon-256.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('grassbag-site-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="GrassBag 首页">
+        <img class="brand-icon" src="./assets/grassbag-app-icon.svg" alt="GrassBag" width="24" height="24">
+        <span class="brand-name">GrassBag</span>
+      </a>
+
+      <nav class="site-nav" aria-label="主导航">
+        <a href="#workbench">工作台</a>
+        <a href="#miniapps">小程序</a>
+        <a href="#control">操控与虚拟屏</a>
+        <a href="#download">下载</a>
+      </nav>
+
+      <div class="header-actions">
+        <button
+          class="icon-btn"
+          id="themeToggle"
+          type="button"
+          aria-label="切换深浅色主题"
+          title="切换深浅色主题"
+        >
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a class="nav-text-link" href="./app/">在线体验</a>
+        <a class="btn btn-primary btn-sm" href="#download">下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. Hero & Curated Editorial Art Stage -->
+    <section class="hero-section" id="workbench">
+      <div class="container">
+        <div class="hero-copy reveal is-visible">
+          <h1 class="hero-title">把完整开发环境，<br>放进每一块屏幕。</h1>
+          <p class="hero-subtitle">
+            在手机与平板上运行免 Root Linux 容器、多代理协同写代码、用对话生成原生小程序并接管任意应用。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" id="heroDownloadBtn" href="#download">
+              <span id="heroDownloadLabel">下载 macOS 版</span>
+              <span class="btn-arrow" aria-hidden="true">↓</span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="./app/">
+              <span>在浏览器中体验</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+          <p class="hero-meta">
+            <span id="heroVersionText">v2.2.4</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>免费开源</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>支持 macOS、iOS / iPadOS、Android 与 Web</span>
+          </p>
+        </div>
+
+        <div class="art-stage hero-stage reveal is-visible" id="heroStage">
+          <div class="art-stage-bar">
+            <span class="stage-caption" id="heroStageCaption">全高贴边双栏工作台 · 平板与桌面端原生界面</span>
+            <div class="segment-pill" role="tablist" aria-label="切换工作台画面">
+              <button
+                class="segment-btn is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-hero-view="workspace"
+              >工作台</button>
+              <button
+                class="segment-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-hero-view="settings"
+              >外观材质</button>
+            </div>
+          </div>
+
+          <div class="hero-frame-viewport" id="heroParallaxFrame">
+            <div class="hero-screen-stack">
+              <img
+                class="hero-screen is-active"
+                id="heroImgWorkspace"
+                src="./assets/real/real-pad-workspace-light.webp"
+                data-light="./assets/real/real-pad-workspace-light.webp"
+                data-dark="./assets/real/real-pad-workspace-dark.webp"
+                alt="GrassBag 全高贴边双栏工作台界面实拍"
+                width="1440"
+                height="1006"
+                decoding="async"
+                fetchpriority="high"
+              >
+              <img
+                class="hero-screen"
+                id="heroImgSettings"
+                src="./assets/real/real-pad-settings-light.webp"
+                data-light="./assets/real/real-pad-settings-light.webp"
+                data-dark="./assets/real/real-pad-settings-dark.webp"
+                alt="GrassBag 外观与主题光学材质实时调节界面实拍"
+                width="1440"
+                height="1006"
+                decoding="async"
+              >
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Asymmetric 12-Col Editorial Narrative: Miniapps & Real Optical Materials -->
+    <section class="section section-bordered" id="miniapps">
+      <div class="container">
+        <div class="editorial-split">
+          <div class="editorial-left reveal">
+            <p class="section-kicker">01 · 小程序引擎</p>
+            <h2 class="section-title">说一句话，<br>生成原生小程序。</h2>
+            <p class="section-lead">
+              告别网页套壳与塑料感界面。在对话中描述你想要的工具，GrassBag 将声明式组件交由本地图形管线实时渲染，呈现细腻的曲边折射与克制排版。
+            </p>
+
+            <div class="feature-list" role="tablist" aria-label="小程序能力展示" aria-orientation="vertical">
+              <button
+                class="feature-item is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-miniapp-tab="glass"
+              >
+                <span class="feature-item-title">真实液态玻璃组件</span>
+                <span class="feature-item-desc">由 Impeller Vulkan 管线实时计算的硬件曲边折射，胶囊、音频卡片与悬浮操作栏在任意背景上保持通透清晰。</span>
+              </button>
+
+              <button
+                class="feature-item"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-miniapp-tab="presets"
+              >
+                <span class="feature-item-title">三套原生材质预设</span>
+                <span class="feature-item-desc">内置「液态玻璃」「杂志暖纸」「极简平面」三种视觉体系，并支持单组件样式参数覆写，按场景自由切换。</span>
+              </button>
+
+              <button
+                class="feature-item"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-miniapp-tab="workflow"
+              >
+                <span class="feature-item-title">AI 对话三步生成</span>
+                <span class="feature-item-desc">提出想法、实时预览微调、保存为独立应用。同一套代码自动适配浅色与深色界面，随时离线打开使用。</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="editorial-right reveal">
+            <div class="art-stage miniapp-stage">
+              <div class="miniapp-canvas" id="miniappCanvas">
+                <!-- Panel 1: Single crisp real OnePlus glass render (theme-reactive) -->
+                <div class="miniapp-panel is-active" data-miniapp-panel="glass">
+                  <div class="device-shot device-shot-single">
+                    <img
+                      class="real-screen-img"
+                      id="miniappGlassImg"
+                      src="./assets/real/real-miniapp-light.webp"
+                      data-light="./assets/real/real-miniapp-light.webp"
+                      data-dark="./assets/real/real-miniapp-dark.webp"
+                      alt="一加 Ace 3 Pro 真机 Impeller Vulkan 原生液态玻璃小程序界面"
+                      width="900"
+                      height="1980"
+                      decoding="sync"
+                    >
+                  </div>
+                </div>
+
+                <!-- Panel 2: Three presets & real refraction close-up -->
+                <div class="miniapp-panel" data-miniapp-panel="presets">
+                  <div class="device-shot device-shot-single">
+                    <img
+                      class="real-screen-img"
+                      src="./assets/real/real-miniapp-presets-glass.webp"
+                      alt="液态玻璃、杂志暖纸、极简平面三套材质预设与硬件曲边折射特写"
+                      width="900"
+                      height="1980"
+                      decoding="sync"
+                    >
+                  </div>
+                </div>
+
+                <!-- Panel 3: Dual Light/Dark synchronized real renders -->
+                <div class="miniapp-panel" data-miniapp-panel="workflow">
+                  <div class="device-shot-pair">
+                    <div class="device-shot">
+                      <img
+                        class="real-screen-img"
+                        src="./assets/real/real-miniapp-light.webp"
+                        alt="浅色模式下原生小程序实机画面"
+                        width="900"
+                        height="1980"
+                        decoding="sync"
+                      >
+                    </div>
+                    <div class="device-shot device-shot-offset">
+                      <img
+                        class="real-screen-img"
+                        src="./assets/real/real-miniapp-dark.webp"
+                        alt="深色模式下原生小程序实机画面"
+                        width="900"
+                        height="1980"
+                        decoding="sync"
+                      >
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="stage-footnote">
+                <span id="miniappCaption">实拍自一加 Ace 3 Pro · Impeller Vulkan 硬件曲边折射渲染</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Interactive Theater: Cross-App Control & Background Virtual Display -->
+    <section class="section section-bordered" id="control">
+      <div class="container">
+        <div class="section-header-row reveal">
+          <div class="section-header-main">
+            <p class="section-kicker">02 · 跨应用操控与后台虚拟屏</p>
+            <h2 class="section-title">让 AI 替你操作手机，<br>随时轻声插话或一键接管。</h2>
+          </div>
+          <p class="section-header-aside">
+            任务可在独立虚拟屏画中画中静默执行，不打断当前使用；遇到验证码或关键确认自动暂停，操作完成后一键交还继续。
+          </p>
+        </div>
+
+        <div class="underline-tabs reveal" role="tablist" aria-label="操控与虚拟屏真实场景">
+          <button class="u-tab is-active" type="button" role="tab" aria-selected="true" data-control-tab="pip">虚拟屏画中画</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="virtual-takeover">虚拟屏直接触控接管</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="takeover">人工接管与步骤时间线</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="keyboard">贴键盘零遮挡补充输入</button>
+        </div>
+
+        <div class="theater-frame reveal">
+          <div class="theater-visual art-stage">
+            <div class="theater-shot-stack">
+              <div class="theater-panel is-active" data-control-panel="pip">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    id="controlPipImg"
+                    src="./assets/real/real-virtual-pip-light.webp"
+                    data-light="./assets/real/real-virtual-pip-light.webp"
+                    data-dark="./assets/real/real-virtual-pip-dark.webp"
+                    alt="一加真机后台虚拟屏 34dp 同心圆角硬件模糊画中画实拍"
+                    width="900"
+                    height="1880"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="virtual-takeover">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    id="controlVirtualTakeoverImg"
+                    src="./assets/real/real-virtual-takeover-light.webp"
+                    data-light="./assets/real/real-virtual-takeover-light.webp"
+                    data-dark="./assets/real/real-virtual-takeover-dark.webp"
+                    alt="一加真机放大直触虚拟屏滑块验证码接管界面实拍"
+                    width="900"
+                    height="1880"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="takeover">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    src="./assets/real/real-control-takeover.webp"
+                    alt="一加真机跨应用人工接管与步骤时间线硬件模糊面板实拍"
+                    width="608"
+                    height="1248"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="keyboard">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    src="./assets/real/real-control-keyboard.webp"
+                    alt="一加真机贴键盘 50dp 硬件模糊补充输入条实拍"
+                    width="608"
+                    height="1248"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="theater-editorial">
+            <div class="theater-meta-top">
+              <span class="theater-index" id="controlIndex">01 / 04</span>
+              <div class="theater-arrows">
+                <button class="arrow-btn" id="controlPrev" type="button" aria-label="上一张实机画面">←</button>
+                <button class="arrow-btn" id="controlNext" type="button" aria-label="下一张实机画面">→</button>
+              </div>
+            </div>
+
+            <div class="theater-copy">
+              <h3 class="theater-title" id="controlTitle">后台独立虚拟屏，不挡前台屏幕</h3>
+              <p class="theater-body" id="controlDesc1">
+                AI 在系统级虚拟显示层中执行目标应用操作，并以同心圆角硬件模糊画中画悬浮在屏幕一角，全程不抢占前台应用焦点。
+              </p>
+              <p class="theater-body" id="controlDesc2">
+                你可以照常处理消息、浏览资料或切换设置，实时观察任务进度，需要时轻点即可展开查看或随时暂停。
+              </p>
+            </div>
+
+            <dl class="theater-specs">
+              <div class="spec-row">
+                <dt id="controlSpec1Key">运行隔离</dt>
+                <dd id="controlSpec1Val">独立虚拟显示层，前台交互零打断</dd>
+              </div>
+              <div class="spec-row">
+                <dt id="controlSpec2Key">界面形态</dt>
+                <dd id="controlSpec2Val">34dp 同心圆角画中画 · 实时硬件模糊</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Swiss Typographic Architecture Grid -->
+    <section class="section section-bordered" id="architecture">
+      <div class="container">
+        <div class="section-header-compact reveal">
+          <p class="section-kicker">03 · 工程基座</p>
+          <h2 class="section-title">面向真实开发场景的底层架构。</h2>
+        </div>
+
+        <div class="swiss-grid reveal">
+          <article class="swiss-cell">
+            <span class="swiss-num">01</span>
+            <h3 class="swiss-title">免 Root 本机容器</h3>
+            <p class="swiss-desc">
+              Android 内置完整 Ubuntu 容器，iOS / iPadOS 提供双层离线沙盒。没有电脑随行，也能就地运行 Git、Node 与完整构建工具链。
+            </p>
+          </article>
+
+          <article class="swiss-cell">
+            <span class="swiss-num">02</span>
+            <h3 class="swiss-title">局域网与公网直连</h3>
+            <p class="swiss-desc">
+              扫码即可配对 Mac 与 Linux 主机，会话历史、代码工作区与交互式终端在桌面端和移动端之间无缝续传。
+            </p>
+          </article>
+
+          <article class="swiss-cell">
+            <span class="swiss-num">03</span>
+            <h3 class="swiss-title">独立内核适配层</h3>
+            <p class="swiss-desc">
+              界面与通用状态不与特定底层内核硬编码耦合，所有协议调用均收敛于独立适配边界，为长期演进与扩展保持开放。
+            </p>
+          </article>
+
+          <article class="swiss-cell">
+            <span class="swiss-num">04</span>
+            <h3 class="swiss-title">全平台免费开源</h3>
+            <p class="swiss-desc">
+              所有平台安装包均由公开 CI 流水线自动构建并附带 SHA-256 校验清单，代码、依赖与权限边界完全透明可审计。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Minimal Commercial Download Matrix & Web Entry -->
+    <section class="section section-bordered" id="download">
+      <div class="container">
+        <div class="download-head reveal">
+          <div>
+            <p class="section-kicker">04 · 获取 GrassBag</p>
+            <h2 class="section-title">下载与在线体验</h2>
+          </div>
+          <div class="download-head-meta">
+            <span class="release-version-label" id="releaseVersionLabel">当前版本 v2.2.4</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a class="inline-link" id="checksumsLink" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA-256 校验</a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a class="inline-link" id="allReleasesLink" href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener noreferrer">全部版本 ↗</a>
+          </div>
+        </div>
+
+        <div class="download-matrix reveal" id="downloadMatrix">
+          <!-- macOS -->
+          <article class="download-col" data-platform-card="macos">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">macOS</h3>
+                <span class="current-device-tag" data-current-tag="macos" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="macos">macOS 12+ · 原生桌面端</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="macos">ARM64 (M 系列芯片)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="macos">grassbag-v2.2.4+215-macos-arm64.zip</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="macos">16.4 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="macos"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-macos-arm64.zip"
+              >下载 macOS 版 (.zip)</a>
+            </div>
+          </article>
+
+          <!-- iOS / iPadOS -->
+          <article class="download-col" data-platform-card="ios">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">iOS / iPadOS</h3>
+                <span class="current-device-tag" data-current-tag="ios" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="ios">iOS / iPadOS 15+ 远程 · 17+ 本机容器（需自签）</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="ios">arm64 (未签名 IPA)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="ios">grassbag-v2.2.4+215-ios-ipados-unsigned.ipa</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="ios">171.2 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="ios"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-ios-ipados-unsigned.ipa"
+              >下载 iOS / iPadOS 版 (.ipa)</a>
+            </div>
+          </article>
+
+          <!-- Android -->
+          <article class="download-col" data-platform-card="android">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">Android</h3>
+                <span class="current-device-tag" data-current-tag="android" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="android">Android 8.0+ · 内置本机 Ubuntu 容器</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="android">ARM64 (arm64-v8a)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="android">grassbag-v2.2.4+215-arm64-v8a.apk</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="android">44.9 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="android"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-arm64-v8a.apk"
+              >下载 Android 版 (.apk)</a>
+            </div>
+          </article>
+        </div>
+
+        <!-- Companion CLI bar -->
+        <div class="cli-strip reveal">
+          <div class="cli-left">
+            <span class="cli-label">桌面端桥接插件（Mac / Linux）</span>
+            <code class="cli-command" id="gbridgeCmd">npm i -g dsh-gbridge</code>
+          </div>
+          <div class="cli-right">
+            <button class="btn-ghost-sm" id="copyCliBtn" type="button">复制命令</button>
+            <a
+              class="inline-link"
+              id="gbridgePkgLink"
+              href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/dsh-gbridge.tgz"
+            >离线包 (<span id="gbridgeSize">434 KB</span>)</a>
+          </div>
+        </div>
+
+        <!-- Restrained Full-Width Web App Banner -->
+        <div class="web-entry-bar reveal">
+          <div class="web-entry-copy">
+            <h3 class="web-entry-title">不想安装？直接在浏览器中打开 GrassBag Web</h3>
+            <p class="web-entry-desc">
+              零外部依赖加载，打开即可体验完整对话工作台与远程主机连接。
+            </p>
+          </div>
+          <a class="btn btn-primary btn-lg" href="./app/">
+            <span>启动在线体验</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="brand-icon" src="./assets/grassbag-app-icon.svg" alt="" width="20" height="20" aria-hidden="true">
+        <span>GrassBag</span>
+        <span class="footer-muted">· 开源跨端 AI 工作台</span>
+      </div>
+      <div class="footer-links">
+        <a href="./app/">在线体验</a>
+        <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a id="footerReleaseLink" href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener noreferrer">发布记录</a>
+        <a href="https://github.com/moduqishi/grassbag/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

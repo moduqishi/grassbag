@@ -382,8 +382,10 @@ final class GbDeclarativeSurface {
           'value': value,
           'unit': string(node['unit'])
         }, handlers: {
-          GbInput.change: (v) =>
-              change(!slider && v is num && v == v.round() ? v.round() : v)
+          GbInput.change: (v) {
+            if (v is num && !v.isFinite) return;
+            change(!slider && v is num && v == v.roundToDouble() ? v.round() : v);
+          }
         });
       case 'search_bar':
       case 'text_field':
@@ -447,8 +449,14 @@ final class GbDeclarativeSurface {
           'value': selected,
           'pickerStyle': style
         }, handlers: {
-          GbInput.change: (i) =>
-              change(byIndex ? i : values[i as int], index: i as int)
+          GbInput.change: (v) {
+            if (v is num && v.isFinite && v >= 0) {
+              final idx = v.toInt();
+              if (idx >= 0 && idx < values.length) {
+                change(byIndex ? idx : values[idx], index: idx);
+              }
+            }
+          }
         });
       default:
         _reject();

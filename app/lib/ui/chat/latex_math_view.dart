@@ -8,8 +8,17 @@ import '../../theme/grassbag_theme.dart';
 
 final Map<String, _MathNode> _latexAstLru = <String, _MathNode>{};
 const int _kMaxLatexAstLru = 256;
+const int _kMaxLatexInputLength = 8192;
+const int _kMaxLatexFallbackTextLength = 512;
+const int _kMaxParseRecursionDepth = 64;
+const int _kMaxAstNodes = 1024;
+const int _kMaxRenderDepth = 32;
+const int _kMaxRenderRecursionDepth = 64;
+const int _kMaxMatrixRows = 32;
+const int _kMaxMatrixCols = 24;
 
 void clearLatexAstCacheForTest() => _latexAstLru.clear();
+int get latexAstCacheSizeForTest => _latexAstLru.length;
 
 /// Pure-Flutter, zero-dependency 2D LaTeX mathematical typesetter for GrassBag.
 ///
@@ -39,6 +48,8 @@ class GrassBagLatexMath extends StatelessWidget {
   final String? selectableCopyText;
   final VoidCallback? onCopied;
 
+  static final RegExp _kCjkRe = RegExp(r'[\u4E00-\u9FFF]');
+
   /// Returns `true` when [rawLatex] is a single-line expression without 2D stacked fractions,
   /// matrices, radicals, tall `\left...\right` delimiters, or vertically stacked limits —
   /// allowing inline `WidgetSpan` to align directly to `TextBaseline.alphabetic`!
@@ -47,23 +58,32 @@ class GrassBagLatexMath extends StatelessWidget {
     return !_containsTall2dNode(ast);
   }
 
-  static bool _containsTall2dNode(_MathNode node) {
+  static bool _containsTall2dNode(_MathNode node, {int depth = 0}) {
+    if (depth >= _kMaxRenderRecursionDepth) return false;
+    final nextDepth = depth + 1;
     return switch (node) {
       _MathFraction() || _MathMatrix() || _MathSubstack() || _MathSqrt() || _MathDelimited() => true,
       _MathScripts(:final base, :final sup, :final sub, :final forceStackLimits) =>
         forceStackLimits == true ||
-            (sup != null && _containsTall2dNode(sup)) ||
-            (sub != null && _containsTall2dNode(sub)) ||
-            _containsTall2dNode(base),
+            (sup != null && _containsTall2dNode(sup, depth: nextDepth)) ||
+            (sub != null && _containsTall2dNode(sub, depth: nextDepth)) ||
+            _containsTall2dNode(base, depth: nextDepth),
       _MathAccent(:final base, :final kind) =>
-        kind == 'overbrace' || kind == 'underbrace' || kind == 'boxed' || _containsTall2dNode(base),
-      _MathColored(:final child) => _containsTall2dNode(child),
-      _MathRow(:final children) => children.any(_containsTall2dNode),
+        kind == 'overbrace' ||
+            kind == 'underbrace' ||
+            kind == 'boxed' ||
+            _containsTall2dNode(base, depth: nextDepth),
+      _MathColored(:final child) => _containsTall2dNode(child, depth: nextDepth),
+      _MathRow(:final children) => children.any((c) => _containsTall2dNode(c, depth: nextDepth)),
       _ => false,
     };
   }
 
   static _MathNode _parseCached(String raw) {
+    if (raw.length > _kMaxLatexInputLength) {
+      final preview = raw.substring(0, math.min(raw.length, _kMaxLatexFallbackTextLength)).trim();
+      return _MathToken(preview.isEmpty ? '…' : '$preview…');
+    }
     final trimmed = raw.trim();
     final hit = _latexAstLru.remove(trimmed);
     if (hit != null) {
@@ -180,6 +200,7 @@ class _MathRenderContext {
     required this.color,
     required this.displayStyle,
     required this.depth,
+    this.recursionDepth = 0,
   });
 
   final GrassBagTokens tokens;
@@ -187,6 +208,7 @@ class _MathRenderContext {
   final Color color;
   final bool displayStyle;
   final int depth;
+  final int recursionDepth;
 
   _MathRenderContext smaller({double factor = 0.74, bool? display}) => _MathRenderContext(
         tokens: tokens,
@@ -194,6 +216,7 @@ class _MathRenderContext {
         color: color,
         displayStyle: display ?? false,
         depth: depth + 1,
+        recursionDepth: recursionDepth + 1,
       );
 
   _MathRenderContext withColor(Color nextColor) => _MathRenderContext(
@@ -202,6 +225,16 @@ class _MathRenderContext {
         color: nextColor,
         displayStyle: displayStyle,
         depth: depth,
+        recursionDepth: recursionDepth + 1,
+      );
+
+  _MathRenderContext descend() => _MathRenderContext(
+        tokens: tokens,
+        fontSize: fontSize,
+        color: color,
+        displayStyle: displayStyle,
+        depth: depth,
+        recursionDepth: recursionDepth + 1,
       );
 }
 
@@ -612,14 +645,32 @@ const Map<String, String> _kBlackboardBold = <String, String>{
   '1': '𝟙',
 };
 
-class _LatexParser {
-  _LatexParser(this.src);
+class _ParseBudget {
+  int count = 0;
 
-  static const int _maxParseRecursionDepth = 32;
+  bool get exhausted => count >= _kMaxAstNodes;
+
+  bool tryConsume() {
+    if (count >= _kMaxAstNodes) return false;
+    count++;
+    return true;
+  }
+}
+
+class _LatexParser {
+  _LatexParser(
+    this.src, {
+    int initialDepth = 0,
+    _ParseBudget? budget,
+  })  : _parseDepth = initialDepth,
+        _budget = budget ?? _ParseBudget();
+
+  static const int _maxParseRecursionDepth = _kMaxParseRecursionDepth;
 
   final String src;
   int pos = 0;
-  int _parseDepth = 0;
+  int _parseDepth;
+  final _ParseBudget _budget;
 
   bool get eof => pos >= src.length;
 
@@ -639,6 +690,147 @@ class _LatexParser {
     }
   }
 
+  void _skipOneAtom() {
+    skipSpaces();
+    if (eof) return;
+    final ch = peek();
+    if (ch == '{') {
+      _parseRawBracedString();
+      return;
+    }
+    if (ch == '[') {
+      _skipBracketGroup();
+      return;
+    }
+    if (ch == '\\') {
+      pos++;
+      if (eof) return;
+      if (_isLetter(peek())) {
+        while (!eof && _isLetter(peek())) {
+          pos++;
+        }
+      } else {
+        pos++;
+      }
+      return;
+    }
+    pos++;
+  }
+
+  void _skipBracketGroup() {
+    if (eof || peek() != '[') return;
+    pos++; // '['
+    _skipToBracketEnd();
+    if (!eof && peek() == ']') pos++;
+  }
+
+  void _skipToBracketEnd() {
+    var bracketDepth = 0;
+    var braceDepth = 0;
+    while (!eof) {
+      final ch = peek();
+      if (ch == '\\' && pos + 1 < src.length) {
+        pos += 2;
+        continue;
+      }
+      if (ch == '{') {
+        braceDepth++;
+      } else if (ch == '}' && braceDepth > 0) {
+        braceDepth--;
+      } else if (braceDepth == 0) {
+        if (ch == '[') {
+          bracketDepth++;
+        } else if (ch == ']') {
+          if (bracketDepth == 0) return;
+          bracketDepth--;
+        }
+      }
+      pos++;
+    }
+  }
+
+  void _skipToSequenceEnd({
+    required bool stopOnBrace,
+    bool stopOnRight = false,
+    bool stopOnMiddle = false,
+    bool stopOnMatrixSep = false,
+    bool stopOnEndEnv = false,
+  }) {
+    var braceDepth = 0;
+    while (!eof) {
+      final c = peek();
+      if (braceDepth == 0) {
+        if (stopOnBrace && c == '}') break;
+        if (stopOnMatrixSep && (c == '&' || (c == '\\' && peek(1) == '\\'))) break;
+        if (stopOnEndEnv && src.startsWith(r'\end', pos) && !_isLetter(peek(4))) break;
+        if (stopOnRight && src.startsWith(r'\right', pos) && !_isLetter(peek(6))) break;
+        if (stopOnMiddle && src.startsWith(r'\middle', pos) && !_isLetter(peek(7))) break;
+      }
+      if (c == '\\' && pos + 1 < src.length) {
+        pos += 2;
+        continue;
+      }
+      if (c == '{') {
+        braceDepth++;
+      } else if (c == '}' && braceDepth > 0) {
+        braceDepth--;
+      }
+      pos++;
+    }
+  }
+
+  /// Skips remaining tokens in an environment at nesting level 0 until:
+  /// - [stopOnRowEnd] == true: right before `\\` or `\end{envName}` (or EOF)
+  /// - [stopOnRowEnd] == false: consumes `\end{envName}` (or reaches EOF)
+  void _skipMatrixRest(String envName, {required bool stopOnRowEnd}) {
+    final endTag = '\\end{$envName}';
+    var envDepth = 0;
+    var braceDepth = 0;
+    while (!eof) {
+      if (envDepth == 0 && braceDepth == 0) {
+        if (src.startsWith(endTag, pos)) {
+          if (!stopOnRowEnd) {
+            pos += endTag.length;
+          }
+          return;
+        }
+        if (stopOnRowEnd && peek() == '\\' && peek(1) == '\\') {
+          return;
+        }
+      }
+      final ch = peek();
+      if (ch == '\\') {
+        if (src.startsWith(r'\begin', pos) && !_isLetter(peek(6))) {
+          pos += 6;
+          _parseRawBracedString();
+          envDepth++;
+          continue;
+        }
+        if (src.startsWith(r'\end', pos) && !_isLetter(peek(4))) {
+          if (envDepth == 0) {
+            if (!stopOnRowEnd) {
+              pos += 4;
+              _parseRawBracedString();
+            }
+            return;
+          }
+          pos += 4;
+          _parseRawBracedString();
+          envDepth--;
+          continue;
+        }
+        pos += (pos + 1 < src.length) ? 2 : 1;
+        continue;
+      }
+      if (ch == '{') {
+        braceDepth++;
+      } else if (ch == '}' && braceDepth > 0) {
+        braceDepth--;
+      }
+      pos++;
+    }
+  }
+
   _MathNode parseFull() => _collapse(_parseSequence(stopOnBrace: false));
 
   _MathNode _collapse(List<_MathNode> nodes) {
@@ -654,13 +846,15 @@ class _LatexParser {
     bool stopOnMatrixSep = false,
     bool stopOnEndEnv = false,
   }) {
-    if (_parseDepth >= _maxParseRecursionDepth) {
-      // Advance safely to avoid infinite recursion on adversarial nested expressions.
-      while (!eof) {
-        final c = peek();
-        if (stopOnBrace && c == '}') break;
-        pos++;
-      }
+    if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+      _budget.tryConsume();
+      _skipToSequenceEnd(
+        stopOnBrace: stopOnBrace,
+        stopOnRight: stopOnRight,
+        stopOnMiddle: stopOnMiddle,
+        stopOnMatrixSep: stopOnMatrixSep,
+        stopOnEndEnv: stopOnEndEnv,
+      );
       return const <_MathNode>[_MathToken('…')];
     }
     _parseDepth++;
@@ -669,6 +863,17 @@ class _LatexParser {
       while (!eof) {
         skipSpaces();
         if (eof) break;
+        if (_budget.exhausted) {
+          _skipToSequenceEnd(
+            stopOnBrace: stopOnBrace,
+            stopOnRight: stopOnRight,
+            stopOnMiddle: stopOnMiddle,
+            stopOnMatrixSep: stopOnMatrixSep,
+            stopOnEndEnv: stopOnEndEnv,
+          );
+          items.add(const _MathToken('…'));
+          break;
+        }
         final ch = peek();
         if (stopOnBrace && ch == '}') {
           break;
@@ -686,6 +891,7 @@ class _LatexParser {
           break;
         }
         if (src.startsWith(r'\color', pos) && !_isLetter(peek(6))) {
+          _budget.tryConsume();
           pos += 6;
           final colorSpec = _parseRawBracedString().trim();
           final rest = _collapse(
@@ -705,6 +911,7 @@ class _LatexParser {
           break;
         }
         if (src.startsWith(r'\over', pos) && !_isLetter(peek(5))) {
+          _budget.tryConsume();
           pos += 5;
           final numNode = _collapse(List<_MathNode>.of(items));
           items.clear();
@@ -721,6 +928,7 @@ class _LatexParser {
           break;
         }
         if (src.startsWith(r'\choose', pos) && !_isLetter(peek(7))) {
+          _budget.tryConsume();
           pos += 7;
           final numNode = _collapse(List<_MathNode>.of(items));
           items.clear();
@@ -745,11 +953,15 @@ class _LatexParser {
           break;
         }
 
+        final prevPos = pos;
         final atom = _parseAtomWithScripts();
         if (atom != null) {
           items.add(atom);
         } else {
           break;
+        }
+        if (pos == prevPos) {
+          pos++;
         }
       }
       return items;
@@ -762,13 +974,14 @@ class _LatexParser {
     var base = _parsePrimaryAtom();
     if (base == null) return null;
 
-    _MathNode? sup;
-    _MathNode? sub;
+    List<_MathNode>? supItems;
+    List<_MathNode>? subItems;
     var primes = '';
     bool? explicitLimits;
 
     while (!eof) {
       skipSpaces();
+      if (_budget.exhausted) break;
       if (src.startsWith(r'\limits', pos) && !_isLetter(peek(7))) {
         pos += 7;
         explicitLimits = true;
@@ -788,13 +1001,13 @@ class _LatexParser {
       if (ch == '^') {
         pos++;
         final nextSup = _parseScriptArg();
-        sup = sup == null ? nextSup : _MathRow([sup, nextSup]);
+        (supItems ??= <_MathNode>[]).add(nextSup);
         continue;
       }
       if (ch == '_') {
         pos++;
         final nextSub = _parseScriptArg();
-        sub = sub == null ? nextSub : _MathRow([sub, nextSub]);
+        (subItems ??= <_MathNode>[]).add(nextSub);
         continue;
       }
       break;
@@ -802,8 +1015,15 @@ class _LatexParser {
 
     if (primes.isNotEmpty) {
       final primeTok = _MathToken(primes);
-      sup = sup == null ? primeTok : _MathRow([primeTok, sup]);
+      if (supItems == null) {
+        supItems = <_MathNode>[primeTok];
+      } else {
+        supItems.insert(0, primeTok);
+      }
     }
+
+    final sup = supItems == null ? null : _collapse(supItems);
+    final sub = subItems == null ? null : _collapse(subItems);
 
     if (sup == null && sub == null) return base;
     final isBraceLimit =
@@ -821,6 +1041,11 @@ class _LatexParser {
   _MathNode _parseScriptArg() {
     skipSpaces();
     if (eof) return const _MathToken('');
+    if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+      _budget.tryConsume();
+      _skipOneAtom();
+      return const _MathToken('…');
+    }
     if (peek() == '{') {
       return _parseBracedGroup();
     }
@@ -830,6 +1055,11 @@ class _LatexParser {
   _MathNode _parseBracedGroup() {
     skipSpaces();
     if (eof) return const _MathToken('');
+    if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+      _budget.tryConsume();
+      _skipOneAtom();
+      return const _MathToken('…');
+    }
     if (peek() != '{') {
       return _parsePrimaryAtom() ?? const _MathToken('');
     }
@@ -874,16 +1104,33 @@ class _LatexParser {
   _MathNode? _parseOptionalBracketGroup() {
     skipSpaces();
     if (eof || peek() != '[') return null;
-    pos++; // '['
-    final items = <_MathNode>[];
-    while (!eof && peek() != ']') {
-      final atom = _parseAtomWithScripts();
-      if (atom == null) break;
-      items.add(atom);
-      skipSpaces();
+    if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+      _budget.tryConsume();
+      _skipBracketGroup();
+      return const _MathToken('…');
     }
-    if (!eof && peek() == ']') pos++;
-    return _collapse(items);
+    _parseDepth++;
+    try {
+      pos++; // '['
+      final items = <_MathNode>[];
+      while (!eof && peek() != ']') {
+        if (_budget.exhausted) {
+          _skipToBracketEnd();
+          items.add(const _MathToken('…'));
+          break;
+        }
+        final prevPos = pos;
+        final atom = _parseAtomWithScripts();
+        if (atom == null) break;
+        items.add(atom);
+        if (pos == prevPos) pos++;
+        skipSpaces();
+      }
+      if (!eof && peek() == ']') pos++;
+      return _collapse(items);
+    } finally {
+      _parseDepth--;
+    }
   }
 
   static bool _isLetter(String c) {
@@ -901,49 +1148,72 @@ class _LatexParser {
   _MathNode? _parsePrimaryAtom() {
     skipSpaces();
     if (eof) return null;
-    final ch = peek();
-    if (ch == '}') {
-      pos++;
-      return const _MathToken('');
+    if (_parseDepth >= _maxParseRecursionDepth || !_budget.tryConsume()) {
+      _skipOneAtom();
+      return const _MathToken('…');
     }
-    if (ch == '{') {
-      return _parseBracedGroup();
-    }
-    if (ch == '~') {
-      pos++;
-      return const _MathSpace(0.32);
-    }
-    if (ch == '&') {
-      pos++;
-      return const _MathSpace(0.5);
-    }
-    if (ch == '\\') {
-      return _parseCommand();
-    }
-
-    // Group contiguous digits/decimals into a single upright number token
-    if (_isDigit(ch)) {
-      final start = pos;
-      while (!eof && (_isDigit(peek()) || (peek() == '.' && _isDigit(peek(1))))) {
+    _parseDepth++;
+    try {
+      final ch = peek();
+      if (ch == '}') {
         pos++;
+        return const _MathToken('');
       }
-      return _MathToken(src.substring(start, pos));
-    }
+      if (ch == '{') {
+        return _parseBracedGroup();
+      }
+      if (ch == '~') {
+        pos++;
+        return const _MathSpace(0.32);
+      }
+      if (ch == '&') {
+        pos++;
+        return const _MathSpace(0.5);
+      }
+      if (ch == '\\') {
+        return _parseCommand();
+      }
 
-    pos++;
-    if (_isLetter(ch)) {
-      return _MathToken(ch, fontStyle: _MathFontStyle.italic);
+      // Group contiguous digits/decimals into a single upright number token
+      if (_isDigit(ch)) {
+        final start = pos;
+        while (!eof && (_isDigit(peek()) || (peek() == '.' && _isDigit(peek(1))))) {
+          pos++;
+        }
+        return _MathToken(src.substring(start, pos));
+      }
+
+      pos++;
+      if (_isLetter(ch)) {
+        return _MathToken(ch, fontStyle: _MathFontStyle.italic);
+      }
+      if (ch == '-') {
+        return const _MathToken('−', isBinaryOrRel: true);
+      }
+      return _MathToken(
+        ch,
+        isBinaryOrRel: _kRelationOrBinarySymbols.contains(ch),
+      );
+    } finally {
+      _parseDepth--;
     }
-    if (ch == '-') {
-      return const _MathToken('−', isBinaryOrRel: true);
-    }
-    return _MathToken(
-      ch,
-      isBinaryOrRel: _kRelationOrBinarySymbols.contains(ch),
-    );
   }
 
   _MathNode _parseCommand() {
+    if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+      _budget.tryConsume();
+      _skipOneAtom();
+      return const _MathToken('…');
+    }
+    _parseDepth++;
+    try {
+      return _parseCommandBody();
+    } finally {
+      _parseDepth--;
+    }
+  }
+
+  _MathNode _parseCommandBody() {
     pos++; // skip '\'
     if (eof) return const _MathToken('');
     final first = peek();
@@ -1042,6 +1312,10 @@ class _LatexParser {
       final segments = <_MathNode>[];
       final middles = <String>[];
       while (!eof) {
+        if (_budget.exhausted) {
+          segments.add(const _MathToken('…'));
+          break;
+        }
         final seg = _parseSequence(stopOnBrace: false, stopOnRight: true, stopOnMiddle: true);
         segments.add(_collapse(seg));
         skipSpaces();
@@ -1146,7 +1420,14 @@ class _LatexParser {
       if (!raw.contains('\\') && !raw.contains('{')) {
         return _MathToken(raw, fontStyle: _MathFontStyle.bold);
       }
-      return _applyFontStyle(_LatexParser(raw).parseFull(), _MathFontStyle.bold);
+      if (_parseDepth >= _maxParseRecursionDepth || _budget.exhausted) {
+        _budget.tryConsume();
+        return const _MathToken('…', fontStyle: _MathFontStyle.bold);
+      }
+      return _applyFontStyle(
+        _LatexParser(raw, initialDepth: _parseDepth, budget: _budget).parseFull(),
+        _MathFontStyle.bold,
+      );
     }
     if (cmd == 'mathit') {
       return _applyFontStyle(_parseBracedGroup(), _MathFontStyle.italic);
@@ -1228,6 +1509,13 @@ class _LatexParser {
     pos++; // '{'
     final rows = <_MathNode>[];
     while (!eof) {
+      if (_budget.exhausted) {
+        _skipToSequenceEnd(stopOnBrace: true);
+        if (!eof && peek() == '}') pos++;
+        rows.add(const _MathToken('…'));
+        break;
+      }
+      final prevPos = pos;
       final seg = _parseSequence(stopOnBrace: true, stopOnMatrixSep: true);
       if (seg.isNotEmpty) rows.add(_collapse(seg));
       skipSpaces();
@@ -1247,6 +1535,9 @@ class _LatexParser {
       if (peek() == '&') {
         pos++;
         continue;
+      }
+      if (pos == prevPos) {
+        pos++;
       }
       break;
     }
@@ -1291,16 +1582,38 @@ class _LatexParser {
 
     while (!eof) {
       skipSpaces();
+      if (eof) break;
       if (src.startsWith(endTag, pos)) {
         pos += endTag.length;
         break;
       }
-      final cellNodes = _parseSequence(
-        stopOnBrace: false,
-        stopOnMatrixSep: true,
-        stopOnEndEnv: true,
-      );
-      currentRow.add(_collapse(cellNodes));
+      if (_budget.exhausted) {
+        if (currentRow.isNotEmpty) {
+          rows.add(currentRow);
+          currentRow = <_MathNode>[];
+        }
+        rows.add(const <_MathNode>[_MathToken('…')]);
+        _skipMatrixRest(envName, stopOnRowEnd: false);
+        break;
+      }
+      if (rows.length >= _kMaxMatrixRows) {
+        // Record one overflow sentinel row so _buildMatrix displays row-truncation ellipsis.
+        rows.add(const <_MathNode>[_MathToken('…')]);
+        _skipMatrixRest(envName, stopOnRowEnd: false);
+        break;
+      }
+      if (currentRow.length >= _kMaxMatrixCols) {
+        // Record one overflow sentinel cell so _buildMatrix displays col-truncation ellipsis.
+        currentRow.add(const _MathToken('…'));
+        _skipMatrixRest(envName, stopOnRowEnd: true);
+      } else {
+        final cellNodes = _parseSequence(
+          stopOnBrace: false,
+          stopOnMatrixSep: true,
+          stopOnEndEnv: true,
+        );
+        currentRow.add(_collapse(cellNodes));
+      }
       skipSpaces();
       if (eof) break;
       if (src.startsWith(endTag, pos)) {
@@ -1357,7 +1670,14 @@ class _LatexParser {
     );
   }
 
-  static _MathNode _applyFontStyle(_MathNode node, _MathFontStyle style) {
+  static _MathNode _applyFontStyle(
+    _MathNode node,
+    _MathFontStyle style, {
+    int depth = 0,
+  }) {
+    if (depth >= _kMaxRenderRecursionDepth) {
+      return const _MathToken('…');
+    }
     if (node is _MathToken) {
       return _MathToken(
         node.text,
@@ -1368,14 +1688,16 @@ class _LatexParser {
       );
     }
     if (node is _MathRow) {
-      return _MathRow([for (final c in node.children) _applyFontStyle(c, style)]);
+      return _MathRow([
+        for (final c in node.children) _applyFontStyle(c, style, depth: depth + 1),
+      ]);
     }
     return node;
   }
 }
 
 Widget _buildNode(_MathNode node, _MathRenderContext ctx) {
-  if (ctx.depth > 32) {
+  if (ctx.depth > _kMaxRenderDepth || ctx.recursionDepth > _kMaxRenderRecursionDepth) {
     return Text('…', style: TextStyle(fontSize: ctx.fontSize, color: ctx.color));
   }
   return switch (node) {
@@ -1397,12 +1719,13 @@ Widget _buildNode(_MathNode node, _MathRenderContext ctx) {
 
 Widget _buildRow(List<_MathNode> children, _MathRenderContext ctx) {
   if (children.isEmpty) return const SizedBox.shrink();
-  if (children.length == 1) return _buildNode(children.first, ctx);
+  final childCtx = ctx.descend();
+  if (children.length == 1) return _buildNode(children.first, childCtx);
   final widgets = <Widget>[];
   for (var i = 0; i < children.length; i++) {
     final child = children[i];
     if (child is _MathSpace && child.em <= 0) continue;
-    widgets.add(_buildNode(child, ctx));
+    widgets.add(_buildNode(child, childCtx));
   }
   if (widgets.isEmpty) return const SizedBox.shrink();
   if (widgets.length == 1) return widgets.first;
@@ -1494,7 +1817,7 @@ Widget _buildToken(_MathToken tok, _MathRenderContext ctx) {
   };
 
   final hasCjkUpright = tok.fontStyle == _MathFontStyle.uprightText &&
-      RegExp(r'[\u4E00-\u9FFF]').hasMatch(tok.text);
+      GrassBagLatexMath._kCjkRe.hasMatch(tok.text);
   final hPad = (tok.isBinaryOrRel && ctx.depth == 0)
       ? ctx.fontSize * 0.16
       : (tok.isBinaryOrRel
@@ -1616,7 +1939,7 @@ Widget _buildSqrt(_MathSqrt node, _MathRenderContext ctx) {
 }
 
 Widget _buildScripts(_MathScripts node, _MathRenderContext ctx) {
-  final baseW = _buildNode(node.base, ctx);
+  final baseW = _buildNode(node.base, ctx.descend());
   final scriptCtx = ctx.smaller(factor: 0.68, display: false);
   final supW = node.sup != null ? _buildNode(node.sup!, scriptCtx) : null;
   final subW = node.sub != null ? _buildNode(node.sub!, scriptCtx) : null;
@@ -1701,10 +2024,11 @@ Widget _buildDelimited(
   _MathDelimited node,
   _MathRenderContext ctx,
 ) {
+  final segCtx = ctx.descend();
   if (node.middleDelims.isEmpty) {
     final singleW = node.segments.isEmpty
         ? const SizedBox.shrink()
-        : _buildNode(node.segments.first, ctx);
+        : _buildNode(node.segments.first, segCtx);
     return _wrapWithStretchyDelimiters(singleW, node.left, node.right, ctx);
   }
   final delimWidth = math.max(6.5, ctx.fontSize * 0.42);
@@ -1729,7 +2053,7 @@ Widget _buildDelimited(
     children.add(
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 2.0, vertical: 1.0),
-        child: Center(child: _buildNode(node.segments[i], ctx)),
+        child: Center(child: _buildNode(node.segments[i], segCtx)),
       ),
     );
     if (i < node.middleDelims.length) {
@@ -1823,7 +2147,7 @@ Color? _resolveLatexColor(String spec, bool isDark) {
 
 Widget _buildColored(_MathColored node, _MathRenderContext ctx) {
   final resolved = _resolveLatexColor(node.colorSpec, ctx.tokens.isDark);
-  return _buildNode(node.child, resolved != null ? ctx.withColor(resolved) : ctx);
+  return _buildNode(node.child, resolved != null ? ctx.withColor(resolved) : ctx.descend());
 }
 
 Widget _wrapWithStretchyDelimiters(
@@ -1877,7 +2201,7 @@ Widget _wrapWithStretchyDelimiters(
 }
 
 Widget _buildAccent(_MathAccent acc, _MathRenderContext ctx) {
-  final baseW = _buildNode(acc.base, ctx);
+  final baseW = _buildNode(acc.base, ctx.descend());
   final lineThickness = math.max(1.0, ctx.fontSize * 0.068);
 
   switch (acc.kind) {
@@ -1990,17 +2314,23 @@ Widget _buildAccent(_MathAccent acc, _MathRenderContext ctx) {
 }
 
 Widget _buildMatrix(_MathMatrix mat, _MathRenderContext ctx) {
-  var maxCols = 0;
+  var rawMaxCols = 0;
   for (final r in mat.rows) {
-    if (r.length > maxCols) maxCols = r.length;
+    if (r.length > rawMaxCols) rawMaxCols = r.length;
   }
-  if (maxCols == 0) return const SizedBox.shrink();
+  if (rawMaxCols == 0) return const SizedBox.shrink();
+
+  final rowsTruncated = mat.rows.length > _kMaxMatrixRows;
+  final colsTruncated = rawMaxCols > _kMaxMatrixCols;
+  final visibleRowCount = rowsTruncated ? _kMaxMatrixRows : mat.rows.length;
+  final visibleColCount = colsTruncated ? _kMaxMatrixCols : rawMaxCols;
 
   final cellCtx = ctx.smaller(factor: 0.92, display: false);
   final tableRows = <TableRow>[];
-  for (final r in mat.rows) {
+  for (var rIdx = 0; rIdx < visibleRowCount; rIdx++) {
+    final r = mat.rows[rIdx];
     final cells = <Widget>[];
-    for (var c = 0; c < maxCols; c++) {
+    for (var c = 0; c < visibleColCount; c++) {
       final cellNode = c < r.length ? r[c] : const _MathToken('');
       final align = mat.isCases
           ? Alignment.centerLeft
@@ -2023,7 +2353,48 @@ Widget _buildMatrix(_MathMatrix mat, _MathRenderContext ctx) {
         ),
       );
     }
+    if (colsTruncated) {
+      cells.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6.0, vertical: 2.5),
+          child: Align(
+            alignment: Alignment.center,
+            widthFactor: 1.0,
+            child: _buildNode(const _MathToken('⋯'), cellCtx),
+          ),
+        ),
+      );
+    }
     tableRows.add(TableRow(children: cells));
+  }
+
+  if (rowsTruncated) {
+    final ellipsisRow = <Widget>[];
+    for (var c = 0; c < visibleColCount; c++) {
+      ellipsisRow.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6.0, vertical: 2.5),
+          child: Align(
+            alignment: Alignment.center,
+            widthFactor: 1.0,
+            child: c == 0 ? _buildNode(const _MathToken('⋮'), cellCtx) : const SizedBox.shrink(),
+          ),
+        ),
+      );
+    }
+    if (colsTruncated) {
+      ellipsisRow.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6.0, vertical: 2.5),
+          child: Align(
+            alignment: Alignment.center,
+            widthFactor: 1.0,
+            child: _buildNode(const _MathToken('⋱'), cellCtx),
+          ),
+        ),
+      );
+    }
+    tableRows.add(TableRow(children: ellipsisRow));
   }
 
   final grid = Table(

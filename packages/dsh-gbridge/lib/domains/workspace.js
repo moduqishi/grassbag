@@ -10,7 +10,7 @@ import { Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, readRawBody, securityHeaders, sendBinary, sendJson } from '../http-util.js';
 import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
-import { logSuppressed } from '../diagnostics.js';
+import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 
 let archiveInspectorModulePromise = null;
 function loadArchiveInspector() {
@@ -2101,8 +2101,27 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     });
   }
 
+  const MAX_PREVIEW_RESPONSE_BYTES = 24 * 1024 * 1024;
+
+  const parseValidControlPort = (raw) => {
+    if (raw === undefined || raw === null) return 0;
+    const str = String(raw).trim();
+    if (!/^\d+$/.test(str)) return 0;
+    const n = Number(str);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0;
+  };
+
+  const getInternalControlPorts = () => {
+    const ports = new Set();
+    for (const envKey of ['IOS_NATIVE_RPC_PORT', 'GRASSBAG_IOS_SUPERVISOR_PORT']) {
+      const p = parseValidControlPort(process.env[envKey]);
+      if (p > 0) ports.add(p);
+    }
+    return ports;
+  };
+
   router.get('/ports', async (_req, res, { lanPort }) => {
-    const excluded = new Set([5037]);
+    const excluded = new Set([5037, ...getInternalControlPorts()]);
     if (Number.isInteger(Number(lanPort)) && Number(lanPort) > 0) {
       excluded.add(Number(lanPort));
     }
@@ -2120,8 +2139,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(400, 'gbridge/invalid_preview_port', 'preview port must be an unprivileged user port (1024-65535)');
     }
     const ownWebPort = Number((typeof ctx?.get === 'function' ? ctx.get('webServer') : ctx?.webServer)?.port ?? 0);
-    if ((Number.isInteger(Number(lanPort)) && port === Number(lanPort)) || (ownWebPort > 0 && port === ownWebPort)) {
-      throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge server port');
+    const internalControlPorts = getInternalControlPorts();
+    if (
+      (Number.isInteger(Number(lanPort)) && port === Number(lanPort)) ||
+      (ownWebPort > 0 && port === ownWebPort) ||
+      internalControlPorts.has(port)
+    ) {
+      throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge or internal control port');
     }
     const rawUrlStr = String(req.url || '');
     const qIdx = rawUrlStr.indexOf('?');
@@ -2161,6 +2185,26 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
 
     const proxyToHost = (hostname) => new Promise((resolveProxy, rejectProxy) => {
+      let settled = false;
+      let activeUpstreamRes = null;
+      const cleanup = () => {
+        res.removeListener('close', onClientClose);
+      };
+      const succeedProxy = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveProxy();
+      };
+      const failProxy = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+        try { upstreamReq.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+        rejectProxy(err);
+      };
+
       const upstreamReq = httpRequest(
         {
           hostname,
@@ -2171,18 +2215,32 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           timeout: 12_000,
         },
         (upstreamRes) => {
+          activeUpstreamRes = upstreamRes;
+          if (settled) {
+            try { upstreamRes.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+            return;
+          }
           const chunks = [];
           let total = 0;
+          const declaredLen = Number(upstreamRes.headers['content-length']);
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_PREVIEW_RESPONSE_BYTES) {
+            failProxy(new GbridgeError(413, 'gbridge/preview_response_too_large', 'upstream preview response exceeds 24MB'));
+            return;
+          }
           upstreamRes.on('data', (c) => {
-            total += c.length;
-            if (total <= 24 * 1024 * 1024) {
-              chunks.push(c);
-            } else {
-              upstreamReq.destroy(new GbridgeError(413, 'gbridge/preview_response_too_large', 'upstream preview response exceeds 24MB'));
+            if (settled) return;
+            if (total + c.length > MAX_PREVIEW_RESPONSE_BYTES) {
+              failProxy(new GbridgeError(413, 'gbridge/preview_response_too_large', 'upstream preview response exceeds 24MB'));
+              return;
             }
+            total += c.length;
+            chunks.push(c);
           });
-          upstreamRes.on('error', rejectProxy);
+          upstreamRes.on('error', (err) => {
+            failProxy(err);
+          });
           upstreamRes.on('end', () => {
+            if (settled) return;
             const payload = Buffer.concat(chunks, total);
             const outHeaders = securityHeaders({
               'content-type': upstreamRes.headers['content-type'] || 'application/octet-stream',
@@ -2195,24 +2253,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
               res.writeHead(upstreamRes.statusCode || 200, outHeaders);
               res.end(payload);
             }
-            resolveProxy();
+            succeedProxy();
           });
         },
       );
       const onClientClose = () => {
         if (!res.writableEnded) {
-          upstreamReq.destroy();
+          try { activeUpstreamRes?.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+          try { upstreamReq.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+          succeedProxy();
         }
       };
       res.once('close', onClientClose);
-      upstreamReq.once('close', () => {
-        res.removeListener('close', onClientClose);
-      });
+      upstreamReq.once('close', cleanup);
       upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new GbridgeError(504, 'gbridge/preview_timeout', `local server ${hostname}:${port} timed out`));
+        failProxy(new GbridgeError(504, 'gbridge/preview_timeout', `local server ${hostname}:${port} timed out`));
       });
       upstreamReq.on('error', (err) => {
-        rejectProxy(err);
+        failProxy(err);
       });
       if (bodyBuf && bodyBuf.length > 0) {
         upstreamReq.write(bodyBuf);

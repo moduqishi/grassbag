@@ -14,6 +14,7 @@ import {
   decodeDnsName,
   encodeDnsName,
   parseMdnsQueryQuestions,
+  startMdnsAdvertiser,
 } from '../lib/mdns.js';
 
 function createMockCtx() {
@@ -254,4 +255,86 @@ test('mDNS DNS-SD responder packet encodes non-standard dynamic port, PTR/SRV/TX
   assert.equal(questions.length, 1);
   assert.equal(questions[0].name, GRASSBAG_SERVICE_TYPE);
   assert.equal(questions[0].type, DNS_TYPE_PTR);
+});
+
+test('mDNS dispose waits for async goodbye send callback before closing socket once and falls back after 150ms', async () => {
+  const createFakeSocket = ({ autoInvokeSendCb = false } = {}) => {
+    const sent = [];
+    const pendingSendCbs = [];
+    let closeCount = 0;
+    const sock = {
+      on() {},
+      setMulticastTTL() {},
+      setMulticastLoopback() {},
+      addMembership() {},
+      unref() {},
+      bind(_port, cb) {
+        cb();
+      },
+      send(buf, _offset, _len, port, addr, cb) {
+        sent.push({ buf: Buffer.from(buf), port, addr });
+        if (typeof cb === 'function') {
+          if (autoInvokeSendCb) {
+            setTimeout(() => cb(null), 15);
+          } else {
+            pendingSendCbs.push(cb);
+          }
+        }
+      },
+      close() {
+        closeCount += 1;
+        if (closeCount > 1) {
+          throw new Error('ERR_SOCKET_DGRAM_NOT_RUNNING: double close');
+        }
+      },
+      get closeCount() {
+        return closeCount;
+      },
+      sent,
+      pendingSendCbs,
+    };
+    return sock;
+  };
+
+  // 1. Normal async goodbye send callback closes socket after send completes, not synchronously.
+  const sock1 = createFakeSocket();
+  const adv1 = startMdnsAdvertiser({
+    hostName: 'TestMac',
+    port: 3081,
+    getIpv4List: () => ['192.168.1.50'],
+    logger: { debug() {}, warn() {} },
+    createSocket: () => sock1,
+  });
+  const sentBeforeDispose = sock1.sent.length;
+  adv1.dispose();
+  assert.equal(sock1.sent.length, sentBeforeDispose + 1, 'goodbye packet must be sent on dispose');
+  assert.equal(sock1.closeCount, 0, 'socket must NOT be closed synchronously before goodbye send completes');
+
+  // Calling dispose again is a no-op; invoking the send callback closes the socket exactly once.
+  adv1.dispose();
+  assert.equal(sock1.closeCount, 0);
+  const byeCb = sock1.pendingSendCbs.at(-1);
+  assert.equal(typeof byeCb, 'function');
+  byeCb(null);
+  assert.equal(sock1.closeCount, 1);
+  // Late duplicate callback does not double-close.
+  byeCb(null);
+  assert.equal(sock1.closeCount, 1);
+
+  // 2. If goodbye send callback never fires, 150ms fallback timer closes socket once.
+  const sock2 = createFakeSocket();
+  const adv2 = startMdnsAdvertiser({
+    hostName: 'TestMac',
+    port: 3082,
+    getIpv4List: () => ['192.168.1.50'],
+    logger: { debug() {}, warn() {} },
+    createSocket: () => sock2,
+  });
+  adv2.dispose();
+  assert.equal(sock2.closeCount, 0);
+  await new Promise((r) => setTimeout(r, 210));
+  assert.equal(sock2.closeCount, 1, 'fallback timer must close socket after 150ms');
+  // Late send callback after fallback timer must not throw or double-close.
+  sock2.pendingSendCbs.at(-1)?.(null);
+  assert.equal(sock2.closeCount, 1);
 });

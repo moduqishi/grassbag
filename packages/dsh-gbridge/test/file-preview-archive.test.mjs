@@ -346,3 +346,103 @@ test('workspace endpoints handle UTF-16 BOM text, >2MB streamed pagination, arch
   assert.equal(attRes.headers['content-type'], 'application/zip');
   assert.equal(Buffer.compare(attRes.body, archiveBytes), 0);
 });
+
+function buildPaxRecord(key, value) {
+  const body = Buffer.from(` ${key}=${value}\n`, 'utf8');
+  let len = body.length + 1;
+  while (String(len).length + body.length !== len) {
+    len = String(len).length + body.length;
+  }
+  return Buffer.concat([Buffer.from(String(len), 'ascii'), body]);
+}
+
+function buildTarHeader({ name, size, typeFlag = '0' }) {
+  const hdr = Buffer.alloc(512, 0);
+  Buffer.from(name, 'utf8').copy(hdr, 0, 0, 100);
+  Buffer.from(typeFlag === '5' ? '0000755\0' : '0000644\0', 'ascii').copy(hdr, 100);
+  Buffer.from('0000000\0', 'ascii').copy(hdr, 108);
+  Buffer.from('0000000\0', 'ascii').copy(hdr, 116);
+  Buffer.from(`${size.toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 124);
+  Buffer.from(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 136);
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = typeFlag.charCodeAt(0);
+  Buffer.from('ustar\0', 'ascii').copy(hdr, 257);
+  Buffer.from('00', 'ascii').copy(hdr, 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(hdr, 148);
+  return hdr;
+}
+
+function padTarData(buf) {
+  const rem = buf.length % 512;
+  return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)]);
+}
+
+test('archive-inspector parses UTF-8 PAX headers (Chinese paths + size override) and skips effPadded blocks cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-tar-pax-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const firstPayload = Buffer.from('A'.repeat(700) + '\n中文内容结束\n', 'utf8'); // > 512 bytes (2 blocks)
+  const secondPayload = Buffer.from('第二份文件：验证 effPadded 块跳过无错位\n', 'utf8');
+  const thirdPayload = Buffer.from('negative-pax-size-fallback-ok', 'utf8');
+
+  // Entry 1: PAX header has UTF-8 Chinese path BEFORE size=firstPayload.length,
+  // while the ustar header sets rawSize = 0 (forces effSize + effPadded skipping!).
+  const pax1 = Buffer.concat([
+    buildPaxRecord('path', '文档/中文目录/长文件名说明.md'),
+    buildPaxRecord('size', String(firstPayload.length)),
+  ]);
+  // Entry 2: follows Entry 1 directly; only reachable if Entry 1 skipped effPadded (1024 bytes), not rawSize (0).
+  const pax2 = buildPaxRecord('path', '文档/后续文件-正常解析.txt');
+  // Entry 3: invalid negative PAX size must be ignored in favor of valid ustar rawSize.
+  const pax3 = Buffer.concat([
+    buildPaxRecord('path', '文档/非法大小回退.txt'),
+    buildPaxRecord('size', '-999'),
+  ]);
+
+  const tarBuf = Buffer.concat([
+    buildTarHeader({ name: 'PaxHeader/1', size: pax1.length, typeFlag: 'x' }),
+    padTarData(pax1),
+    buildTarHeader({ name: 'placeholder1', size: 0, typeFlag: '0' }),
+    padTarData(firstPayload),
+
+    buildTarHeader({ name: 'PaxHeader/2', size: pax2.length, typeFlag: 'x' }),
+    padTarData(pax2),
+    buildTarHeader({ name: 'placeholder2', size: secondPayload.length, typeFlag: '0' }),
+    padTarData(secondPayload),
+
+    buildTarHeader({ name: 'PaxHeader/3', size: pax3.length, typeFlag: 'x' }),
+    padTarData(pax3),
+    buildTarHeader({ name: 'placeholder3', size: thirdPayload.length, typeFlag: '0' }),
+    padTarData(thirdPayload),
+
+    Buffer.alloc(1024, 0),
+  ]);
+
+  const tarPath = join(dir, 'pax-utf8-size.tar');
+  const tgzPath = join(dir, 'pax-utf8-size.tar.gz');
+  writeFileSync(tarPath, tarBuf);
+  writeFileSync(tgzPath, gzipSync(tarBuf));
+
+  for (const archivePath of [tarPath, tgzPath]) {
+    const listing = await listArchiveFile(archivePath);
+    assert.deepEqual(
+      listing.entries.map((e) => ({ path: e.path, size: e.size })),
+      [
+        { path: '文档/中文目录/长文件名说明.md', size: firstPayload.length },
+        { path: '文档/后续文件-正常解析.txt', size: secondPayload.length },
+        { path: '文档/非法大小回退.txt', size: thirdPayload.length },
+      ],
+    );
+
+    const extracted1 = await readArchiveEntry(archivePath, '文档/中文目录/长文件名说明.md');
+    assert.equal(Buffer.compare(extracted1.bytes, firstPayload), 0);
+
+    const extracted2 = await readArchiveEntry(archivePath, '文档/后续文件-正常解析.txt');
+    assert.equal(Buffer.compare(extracted2.bytes, secondPayload), 0);
+
+    const extracted3 = await readArchiveEntry(archivePath, '文档/非法大小回退.txt');
+    assert.equal(Buffer.compare(extracted3.bytes, thirdPayload), 0);
+  }
+});

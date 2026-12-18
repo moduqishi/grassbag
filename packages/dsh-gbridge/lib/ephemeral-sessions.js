@@ -223,6 +223,57 @@ function deleteMatchedDigestsFromText(text, remaining) {
   }
 }
 
+function resolveCanonicalPath(p) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  let cur = resolve(p.trim());
+  const tail = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolve(p.trim());
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function canonicalizeAncestorPath(p) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  const abs = resolve(p.trim());
+  try {
+    if (lstatSync(abs).isSymbolicLink()) {
+      const parent = dirname(abs);
+      return parent === abs ? abs : join(resolveCanonicalPath(parent), basename(abs));
+    }
+  } catch {
+    // Path does not exist yet; canonicalize existing ancestors below.
+  }
+  return resolveCanonicalPath(abs);
+}
+
+function matchesDshHome(markerHome, expectedHome, expectedRealHome = '') {
+  if (typeof markerHome !== 'string' || !markerHome) return false;
+  if (markerHome === expectedHome) return true;
+  const targetRealHome = expectedRealHome || canonicalizeAncestorPath(expectedHome);
+  if (!targetRealHome) return false;
+  try {
+    const markerStat = lstatSync(markerHome);
+    if (!markerStat.isDirectory()) return false;
+    const markerReal = realpathSync(markerHome);
+    if (existsSync(expectedHome)) {
+      const expectedStat = lstatSync(expectedHome);
+      if (!expectedStat.isDirectory()) return false;
+      return markerReal === realpathSync(expectedHome);
+    }
+    return markerReal === targetRealHome;
+  } catch {
+    return false;
+  }
+}
+
 // Cleanup must never rely on the display-path cache. A directory with the
 // same name can belong to someone else by the time a delayed close runs.
 function directoryIdentity(path) {
@@ -276,7 +327,7 @@ function markerChecksum(meta) {
   return createHash('sha256').update(JSON.stringify(contents)).digest('hex');
 }
 
-function readOwnerMarker(path, home, roots, live = null) {
+function readOwnerMarker(path, home, roots, live = null, realHome = '') {
   try {
     if (!safeStorageRoots(home) || !lstatSync(path).isFile()) return null;
     directoryIdentity(dirname(path));
@@ -284,42 +335,66 @@ function readOwnerMarker(path, home, roots, live = null) {
     if (!meta || ![1, 2].includes(meta.v) || !Number.isInteger(meta.pid) || meta.pid <= 0 ||
         typeof meta.bootId !== 'string' || !meta.bootId || !Number.isFinite(meta.createdAtMs) ||
         typeof meta.token !== 'string' || !/^ephem-[A-Za-z0-9_-]+$/.test(meta.token) ||
-        basename(path) !== meta.token + '.json' || meta.dshHome !== home ||
-        !roots.some(root => join(root, meta.token) === meta.workDir) ||
+        basename(path) !== meta.token + '.json' ||
+        typeof meta.workDir !== 'string' || !meta.workDir ||
         (meta.sessionId !== null && !isSafeSessionIdSegment(meta.sessionId)) ||
         ![meta.childSessionIds ?? [], meta.createdDigests ?? [], meta.borrowedDigests ?? []].every(Array.isArray) ||
         !(meta.childSessionIds ?? []).every(isSafeSessionIdSegment) ||
         ![...(meta.createdDigests ?? []), ...(meta.borrowedDigests ?? [])].every(hex =>
           typeof hex === 'string' && HEX_64_RE.test(hex))) return null;
     if (!verifiedAttachmentBuckets(home, meta.createdDigests ?? [])) return null;
-    const identity = scratchIdentity(meta.workDir);
+
     if (meta.v === 2) {
+      if (!matchesDshHome(meta.dshHome, home, realHome) ||
+          !roots.some(root => join(root, meta.token) === meta.workDir)) return null;
+      const identity = scratchIdentity(meta.workDir);
       if (meta.identity !== identity || markerChecksum(meta) !== meta.checksum) return null;
-    } else {
-      // Legacy markers did not record inode identity. Require a matching
-      // transcript for the exact SID in a scratch-specific slug as well.
-      if (live || !meta.sessionId) return null;
-      const sessions = join(home, 'sessions');
-      const matching = readdirSync(sessions, {withFileTypes:true}).some(entry =>
-        entry.isDirectory() && (entry.name.endsWith('-' + meta.token) ||
-          entry.name.endsWith('-' + meta.token + '--')) &&
-        lstatSync(join(sessions, entry.name, meta.sessionId), {throwIfNoEntry:false})?.isDirectory());
-      if (!matching) return null;
+      if (live && (live.identity !== identity || live.workDir !== meta.workDir ||
+          live.token !== meta.token || live.sessionId !== meta.sessionId ||
+          live.createdAtMs !== meta.createdAtMs || meta.pid !== process.pid ||
+          live.bootId !== meta.bootId)) return null;
+      return meta;
     }
-    if (live && (live.identity !== identity || live.workDir !== meta.workDir ||
-        live.token !== meta.token || live.sessionId !== meta.sessionId ||
-        live.createdAtMs !== meta.createdAtMs || meta.pid !== process.pid ||
-        live.bootId !== meta.bootId)) return null;
-    return meta;
+
+    // Legacy v1 markers did not record inode identity and may store a logical
+    // path under an OS-managed ancestor symlink (e.g. macOS /var -> /private/var).
+    // Strictly verify neither workDir nor its direct parent scratch root is a
+    // symlink before canonicalizing and comparing against allowed roots & realDshHome.
+    if (live || !meta.sessionId) return null;
+    if (!matchesDshHome(meta.dshHome, home, realHome)) return null;
+    if (resolve(meta.workDir) !== meta.workDir || basename(meta.workDir) !== meta.token) return null;
+    const workParent = dirname(meta.workDir);
+    if (!lstatSync(workParent).isDirectory() || !lstatSync(meta.workDir).isDirectory()) return null;
+    const realWorkDir = realpathSync(meta.workDir);
+    const realWorkParent = realpathSync(workParent);
+    if (dirname(realWorkDir) !== realWorkParent || basename(realWorkDir) !== meta.token) return null;
+    const canonicalRoots = roots
+      .map((root) => {
+        try {
+          return lstatSync(root).isDirectory() ? realpathSync(root) : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    if (!canonicalRoots.some(realRoot => join(realRoot, meta.token) === realWorkDir)) return null;
+    scratchIdentity(realWorkDir);
+    const sessions = join(home, 'sessions');
+    const matching = readdirSync(sessions, { withFileTypes: true }).some(entry =>
+      entry.isDirectory() && (entry.name.endsWith('-' + meta.token) ||
+        entry.name.endsWith('-' + meta.token + '--')) &&
+      lstatSync(join(sessions, entry.name, meta.sessionId), { throwIfNoEntry: false })?.isDirectory());
+    if (!matching) return null;
+    return { ...meta, workDir: realWorkDir };
   } catch {
     return null;
   }
 }
 
-function verifiedOwner(record, home, roots, dirs) {
+function verifiedOwner(record, home, roots, dirs, realHome = '') {
   if (!record?.token || !record.identity) return false;
   const paths = dirs.map(dir => join(dir, record.token + '.json')).filter(existsSync);
-  return paths.length === 1 && Boolean(readOwnerMarker(paths[0], home, roots, record));
+  return paths.length === 1 && Boolean(readOwnerMarker(paths[0], home, roots, record, realHome));
 }
 
 function isContainedScratchDirInRoots(dirPath, roots) {
@@ -643,6 +718,7 @@ export class EphemeralSessionManager {
   } = {}) {
     this.bootId = bootId || randomUUID();
     this.dshHome = resolve(dshHome || process.env.DSH_HOME || join(homedir(), '.dsh'));
+    this.realDshHome = canonicalizeAncestorPath(this.dshHome) || this.dshHome;
     this._explicitRootProvided = Boolean(ephemeralRootDir || process.env.GBRIDGE_EPHEMERAL_ROOT);
     const primaryRawRoot = ephemeralRootDir || process.env.GBRIDGE_EPHEMERAL_ROOT || join(tmpdir(), 'grassbag-ephemeral');
     this.fallbackEphemeralRootDir = resolve(join(this.dshHome, '.grassbag-ephemeral'));
@@ -650,7 +726,7 @@ export class EphemeralSessionManager {
     this.ephemeralRootDir = chosenRoot.ephemeralRootDir;
     this.realEphemeralRootDir = chosenRoot.realEphemeralRootDir;
     this.registryDir = join(this.realEphemeralRootDir || this.ephemeralRootDir, '.registry');
-    this.realFallbackRootDir = safeRealpathLocal(this.fallbackEphemeralRootDir) || this.fallbackEphemeralRootDir;
+    this.realFallbackRootDir = canonicalizeAncestorPath(this.fallbackEphemeralRootDir) || join(this.realDshHome, '.grassbag-ephemeral');
     this.orphanTtlMs = Number.isFinite(Number(orphanTtlMs)) && Number(orphanTtlMs) >= 0
       ? Number(orphanTtlMs)
       : DEFAULT_ORPHAN_TTL_MS;
@@ -928,7 +1004,7 @@ export class EphemeralSessionManager {
         shredStashedSession(item, stashed.filter((other) => other !== item && other.expiresAt > Date.now()));
         continue;
       }
-      if (!verifiedOwner(item, this.dshHome, item.scratchRoots, item.registryDirs)) continue;
+      if (!verifiedOwner(item, this.dshHome, item.scratchRoots, item.registryDirs, this.realDshHome)) continue;
       const rec = {
         sessionId: String(item.sessionId),
         workDir: item.workDir,
@@ -1001,7 +1077,8 @@ export class EphemeralSessionManager {
     for (const cand of candidates) {
       try {
         mkdirSync(cand, { recursive: true, mode: 0o700 });
-        const realCand = safeRealpathLocal(cand) || cand;
+        if (!lstatSync(cand).isDirectory()) continue;
+        const realCand = realpathSync(cand);
         mkdirSync(join(realCand, '.registry'), { recursive: true, mode: 0o700 });
         return { ephemeralRootDir: cand, realEphemeralRootDir: realCand };
       } catch (err) {
@@ -1093,7 +1170,7 @@ export class EphemeralSessionManager {
   }
 
   _ownsCleanup(record) {
-    return verifiedOwner(record, this.dshHome, this._candidateScratchRoots(), this._candidateRegistryDirs());
+    return verifiedOwner(record, this.dshHome, this._candidateScratchRoots(), this._candidateRegistryDirs(), this.realDshHome);
   }
 
   _markerPayload(meta) {
@@ -1252,7 +1329,7 @@ export class EphemeralSessionManager {
         markers.add(name.slice(0,-5));
         const full = join(regDir, name);
         const copied = this._candidateRegistryDirs().some(dir => dir !== regDir && existsSync(join(dir, name)));
-        const meta = copied ? null : readOwnerMarker(full, this.dshHome, this._candidateScratchRoots());
+        const meta = copied ? null : readOwnerMarker(full, this.dshHome, this._candidateScratchRoots(), null, this.realDshHome);
         if (!meta) {
           // A foreign, corrupt or legacy-unverified marker is not permission
           // to remove anything. Retain it for repair without logging contents.
@@ -1303,18 +1380,28 @@ export class EphemeralSessionManager {
   allocateScratchDir({ preferFallbackRoot = false } = {}) {
     const token = `ephem-${randomUUID()}`;
     const primaryRoot = this.realEphemeralRootDir || this.ephemeralRootDir;
+    const fallbackRoot = this.realFallbackRootDir || this.fallbackEphemeralRootDir;
     const rootsToTry = preferFallbackRoot
-      ? [this.fallbackEphemeralRootDir, primaryRoot]
-      : [primaryRoot, this.fallbackEphemeralRootDir];
+      ? [fallbackRoot, primaryRoot]
+      : [primaryRoot, fallbackRoot];
     let rawDir = '';
     let lastErr = null;
     for (const candidateRoot of rootsToTry) {
       if (!candidateRoot) continue;
       try {
+        const isFallback = candidateRoot === fallbackRoot || candidateRoot === this.fallbackEphemeralRootDir;
+        if (isFallback) {
+          const existingHome = lstatSync(this.dshHome, { throwIfNoEntry: false });
+          if (existingHome && !existingHome.isDirectory()) continue;
+          const existingFb = lstatSync(this.fallbackEphemeralRootDir, { throwIfNoEntry: false });
+          if (existingFb && !existingFb.isDirectory()) continue;
+        }
         mkdirSync(candidateRoot, { recursive: true, mode: 0o700 });
+        if (!lstatSync(candidateRoot).isDirectory()) continue;
         const realRoot = realpathSync(candidateRoot);
-        if (realRoot !== candidateRoot || !lstatSync(candidateRoot).isDirectory()) continue;
-        if (candidateRoot === this.fallbackEphemeralRootDir) {
+        if (!lstatSync(realRoot).isDirectory()) continue;
+        if (isFallback) {
+          if (!lstatSync(this.dshHome).isDirectory()) continue;
           this.realFallbackRootDir = realRoot;
         }
         const candidateDir = join(realRoot, token);

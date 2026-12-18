@@ -422,10 +422,13 @@ jobs:
             app/ios/LocalPackages/GrassBagIosContainer/Vendor
           key: grassbag-ios-vendors-v1-${{ hashFiles('runtime/scripts/build-ios-vendors.sh', 'runtime/scripts/fakefsify.py') }}
 
-      - name: Build iOS container vendors & lean runtime overlays
+      # 阶段一离线应急止血（Refs #180）：ios-runtime-arm64-r1 已封禁且未发布，先改用 --full --fetch
+      # 将 Alpine 3.21.3 + DSH 0.3.0-rc.2 直接随 IPA 内置，让 iPad/iPhone 离线一键部署立即可用；
+      # 待阶段二 ios-runtime-arm64-r2 通过 ios-runtime-validate.yml 审计并发布后，再切回 --thin 精简包。
+      - name: Build iOS container vendors & bundled offline runtime payloads
         run: |
           bash runtime/scripts/build-ios-vendors.sh
-          bash runtime/scripts/build-ios-runtime-bundle.sh --thin --github-repo "${{ github.repository }}"
+          bash runtime/scripts/build-ios-runtime-bundle.sh --full --fetch --github-repo "${{ github.repository }}"
 
       - name: Build Universal iOS & iPadOS Release app (UIKit + Metal, unsigned)
         working-directory: ${{ env.FLUTTER_WORKDIR }}
@@ -448,6 +451,10 @@ jobs:
           ios_app="${FLUTTER_WORKDIR}/build/ios/iphoneos/Runner.app"
           test -d "${macos_app}"
           test -d "${ios_app}"
+          ios_rt_dir="${ios_app}/GrassBagIosRuntime.bundle/runtime"
+          test -s "${ios_rt_dir}/runtime-manifest.json"
+          test -s "${ios_rt_dir}/ios-alpine-arm64.gbag"
+          test -s "${ios_rt_dir}/ios-engine-init.gbag"
 
           mkdir -p "${RUNNER_TEMP}/apple-dist" "${RUNNER_TEMP}/ipa-stage/Payload"
           macos_name="grassbag-v${{ needs.prepare_release.outputs.version }}-macos-arm64.zip"
@@ -484,7 +491,9 @@ jobs:
       - name: Clean Apple build intermediates
         if: always()
         run: |
-          rm -rf "${FLUTTER_WORKDIR}/build" "${RUNNER_TEMP}/ipa-stage" || true
+          rm -rf "${FLUTTER_WORKDIR}/build" "${RUNNER_TEMP}/ipa-stage" \
+            "${FLUTTER_WORKDIR}/ios/LocalPackages/GrassBagIosContainer/Resources/runtime/"*.gbag \
+            "${FLUTTER_WORKDIR}/ios/LocalPackages/GrassBagIosContainer/Resources/runtime/runtime-manifest.json" || true
 
   publish_release:
     needs:

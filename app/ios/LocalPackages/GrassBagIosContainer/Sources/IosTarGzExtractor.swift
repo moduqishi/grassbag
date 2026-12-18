@@ -23,6 +23,429 @@ public enum IosArchiveError: LocalizedError {
   }
 }
 
+public enum IosDownloadError: LocalizedError, Equatable {
+  case releaseAssetNotFound(releaseTag: String, artifactName: String, hosts: [String])
+  case httpStatus(code: Int, host: String)
+  case networkUnreachable(host: String, reason: String)
+  case insufficientDiskSpace(requiredMB: Int64, availableMB: Int64)
+  case invalidMirrorUrl(String)
+  case invalidResponse(host: String, reason: String)
+  case noAvailableSource(filename: String)
+  case allMirrorsFailed(label: String, releaseTag: String, allNotFound: Bool, summary: String)
+  case cancelled
+
+  public var isNotFound: Bool {
+    switch self {
+    case .releaseAssetNotFound:
+      return true
+    case let .httpStatus(code, _):
+      return code == 404
+    case let .allMirrorsFailed(_, _, allNotFound, _):
+      return allNotFound
+    default:
+      return false
+    }
+  }
+
+  public var isDiskSpaceError: Bool {
+    if case .insufficientDiskSpace = self { return true }
+    return false
+  }
+
+  public var errorDescription: String? {
+    switch self {
+    case let .releaseAssetNotFound(releaseTag, _, _):
+      let tagSuffix = releaseTag.isEmpty ? "" : "（版本 \(releaseTag)）"
+      return "远端运行包未就绪或资产不存在（HTTP 404）\(tagSuffix)。请切换可用下载源，或稍后等待发布完成。"
+    case let .httpStatus(code, host):
+      let target = host.isEmpty ? "下载源" : "下载源 \(host)"
+      switch code {
+      case 404:
+        return "\(target) 返回 HTTP 404（远端资产不存在）"
+      case 403, 429:
+        return "\(target) 拒绝访问或触发限流（HTTP \(code)）"
+      case 416:
+        return "\(target) 拒绝断点续传偏移（HTTP 416）"
+      case 500...599:
+        return "\(target) 服务暂不可用（HTTP \(code)）"
+      default:
+        return "\(target) 返回异常状态（HTTP \(code)）"
+      }
+    case let .networkUnreachable(host, reason):
+      let target = host.isEmpty ? "下载源" : "下载源 \(host)"
+      return "\(target) 网络或 TLS 不可达（\(reason)）"
+    case let .insufficientDiskSpace(requiredMB, availableMB):
+      if requiredMB > 0 {
+        return "本地磁盘空间不足（需要约 \(requiredMB) MB，当前可用 \(availableMB) MB），请清理空间后重试。"
+      }
+      return "本地磁盘空间不足，请清理设备存储空间后重试。"
+    case let .invalidMirrorUrl(msg):
+      return msg
+    case let .invalidResponse(host, reason):
+      let target = host.isEmpty ? "下载源" : "下载源 \(host)"
+      return "\(target) 响应异常（\(reason)）"
+    case let .noAvailableSource(filename):
+      return "无可用的安全下载源（\(filename)），请检查下载源配置。"
+    case let .allMirrorsFailed(label, releaseTag, allNotFound, summary):
+      if allNotFound {
+        let tagSuffix = releaseTag.isEmpty ? "" : "（版本 \(releaseTag)）"
+        return "远端运行包未就绪或资产不存在（全部下载源均返回 HTTP 404）\(tagSuffix)。请切换下载源或稍后重试。"
+      }
+      return "下载 \(label) 失败：\(summary)。可尝试切换下载源或检查网络后重试。"
+    case .cancelled:
+      return "已取消下载"
+    }
+  }
+}
+
+public enum IosRuntimeDownloadPolicy {
+  public static let defaultMirrorPrefixes: [String] = [
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+  ]
+
+  public static let retiredMirrorHosts: Set<String> = [
+    "ghfast.top",
+  ]
+
+  public static let maxRedirectHops: Int = 8
+  public static let maxArchiveBytes: Int64 = 512 * 1024 * 1024
+
+  public static func isLoopbackHost(_ rawHost: String) -> Bool {
+    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+    return host == "127.0.0.1" || host == "localhost" || host == "::1"
+  }
+
+  public static func isPrivateLanHost(_ rawHost: String) -> Bool {
+    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+    if host.isEmpty { return false }
+    if host.hasSuffix(".local") && !host.hasPrefix(".") && !host.contains("..") {
+      return true
+    }
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    var octets: [Int] = []
+    octets.reserveCapacity(4)
+    for p in parts {
+      guard !p.isEmpty, let v = Int(p), v >= 0, v <= 255, String(v) == String(p) else {
+        return false
+      }
+      octets.append(v)
+    }
+    if octets[0] == 10 { return true }
+    if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
+    if octets[0] == 192 && octets[1] == 168 { return true }
+    return false
+  }
+
+  public static func isAllowedCustomMirrorURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased(),
+          let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !host.isEmpty,
+          url.user == nil,
+          url.password == nil else {
+      return false
+    }
+    if scheme == "https" {
+      return true
+    }
+    if scheme == "http" {
+      return isLoopbackHost(host) || isPrivateLanHost(host)
+    }
+    return false
+  }
+
+  public static func validateAndNormalizeCustomMirrorUrl(_ raw: String) -> Result<String, IosDownloadError> {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty {
+      return .success("")
+    }
+    if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil || trimmed.contains("\0") {
+      return .failure(.invalidMirrorUrl("镜像地址不能包含空格或非法字符，请检查后重试"))
+    }
+    let normalized = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let comps = URLComponents(string: normalized),
+          let scheme = comps.scheme?.lowercased(),
+          let host = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !host.isEmpty else {
+      return .failure(.invalidMirrorUrl("镜像地址格式无效，请填写完整的 https:// 或局域网/本机 http:// 地址"))
+    }
+    if comps.user != nil || comps.password != nil {
+      return .failure(.invalidMirrorUrl("镜像地址不支持内嵌账号密码，请移除后重试"))
+    }
+    if comps.query != nil || comps.fragment != nil {
+      return .failure(.invalidMirrorUrl("镜像地址请填写基础路径，不要包含查询参数或锚点"))
+    }
+    if scheme == "https" {
+      return .success(normalized)
+    }
+    if scheme == "http" {
+      if isLoopbackHost(host) || isPrivateLanHost(host) {
+        return .success(normalized)
+      }
+      return .failure(.invalidMirrorUrl("公网镜像必须使用 https:// 加密协议（http:// 仅允许本机回环或局域网私网地址）"))
+    }
+    return .failure(.invalidMirrorUrl("镜像地址必须以 https:// 开头（本机或局域网调试源允许 http://）"))
+  }
+
+  public static func looksLikeGitHubProxy(_ urlString: String) -> Bool {
+    let lower = urlString.lowercased()
+    return lower.contains("gh-proxy")
+      || lower.contains("ghproxy")
+      || lower.contains("ghfast")
+      || lower.contains("ghp.")
+  }
+
+  public static func candidateUrlsForArtifact(
+    item: [String: Any],
+    manifest: [String: Any],
+    customMirrorUrl: String
+  ) -> [URL] {
+    let filename = (item["filename"] as? String) ?? ""
+    guard !filename.isEmpty else { return [] }
+    let repo = ((manifest["githubRepo"] as? String) ?? "moduqishi/grassbag")
+      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let tag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let directUrl = "https://github.com/\(repo)/releases/download/\(tag)/\(filename)"
+
+    var rawUrls: [String] = []
+    if case let .success(cleanCustom) = validateAndNormalizeCustomMirrorUrl(customMirrorUrl),
+       !cleanCustom.isEmpty {
+      if looksLikeGitHubProxy(cleanCustom) {
+        rawUrls.append("\(cleanCustom)/\(directUrl)")
+        rawUrls.append("\(cleanCustom)/\(filename)")
+      } else if cleanCustom.contains("/releases/download/") {
+        rawUrls.append("\(cleanCustom)/\(filename)")
+      } else {
+        rawUrls.append("\(cleanCustom)/\(filename)")
+        rawUrls.append("\(cleanCustom)/\(directUrl)")
+      }
+    }
+
+    if let urls = item["urls"] as? [String], !urls.isEmpty {
+      for u in urls {
+        if let parsed = URL(string: u),
+           let host = parsed.host?.lowercased(),
+           retiredMirrorHosts.contains(host) {
+          continue
+        }
+        rawUrls.append(u)
+      }
+    }
+    for prefix in defaultMirrorPrefixes {
+      let cleanPrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      rawUrls.append("\(cleanPrefix)/\(directUrl)")
+    }
+    rawUrls.append(directUrl)
+
+    var out: [URL] = []
+    var seen = Set<String>()
+    for s in rawUrls {
+      guard seen.insert(s).inserted,
+            let u = URL(string: s),
+            isAllowedCustomMirrorURL(u) else { continue }
+      out.append(u)
+    }
+    return out
+  }
+
+  public static func isSafeRedirect(from currentURL: URL, to nextURL: URL) -> Bool {
+    guard let nextScheme = nextURL.scheme?.lowercased(),
+          let nextHost = nextURL.host,
+          !nextHost.isEmpty else {
+      return false
+    }
+    if nextScheme != "https" && nextScheme != "http" {
+      return false
+    }
+    let curScheme = currentURL.scheme?.lowercased() ?? ""
+    if curScheme == "https" && nextScheme != "https" {
+      return false
+    }
+    if nextScheme == "http" && !(isLoopbackHost(nextHost) || isPrivateLanHost(nextHost)) {
+      return false
+    }
+    return true
+  }
+
+  public static func isHtmlContentType(_ contentType: String?) -> Bool {
+    guard let ct = contentType?.lowercased() else { return false }
+    return ct.contains("text/html") || ct.contains("application/xhtml+xml")
+  }
+
+  public static func expectsGzipMagic(for filename: String) -> Bool {
+    let lower = filename.lowercased()
+    return lower.hasSuffix(".gbag") || lower.hasSuffix(".gz") || lower.hasSuffix(".tgz")
+  }
+
+  public static func hasValidGzipMagic(_ bytes: [UInt8]) -> Bool {
+    bytes.count >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B
+  }
+
+  public static func validateContentRange(
+    _ header: String?,
+    expectedOffset: Int64,
+    expectedTotal: Int64
+  ) -> Bool {
+    guard expectedOffset > 0, let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return false
+    }
+    let expectedPrefix = "bytes \(expectedOffset)-"
+    guard raw.lowercased().hasPrefix(expectedPrefix) else { return false }
+    if let slashIdx = raw.lastIndex(of: "/") {
+      let totalPart = String(raw[raw.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if totalPart != "*", let declaredTotal = Int64(totalPart), expectedTotal > 0, declaredTotal != expectedTotal {
+        return false
+      }
+    }
+    return true
+  }
+
+  public static func shortSourceLabel(for url: URL) -> String {
+    let host = (url.host ?? "").lowercased()
+    if host.contains("gh-proxy.com") { return "国内镜像 1" }
+    if host.contains("gh-proxy.org") { return "国内镜像 2" }
+    if host == "github.com" { return "GitHub 官方源" }
+    return host.isEmpty ? "在线源" : host
+  }
+
+  public static func classifyHttpStatus(
+    _ statusCode: Int,
+    host: String,
+    releaseTag: String,
+    artifactName: String
+  ) -> IosDownloadError {
+    if statusCode == 404 {
+      return .releaseAssetNotFound(releaseTag: releaseTag, artifactName: artifactName, hosts: host.isEmpty ? [] : [host])
+    }
+    return .httpStatus(code: statusCode, host: host)
+  }
+
+  public static func classifyTransportError(_ error: Error, host: String) -> IosDownloadError {
+    if let dlErr = error as? IosDownloadError {
+      return dlErr
+    }
+    let ns = error as NSError
+    if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError {
+      return .insufficientDiskSpace(requiredMB: 0, availableMB: 0)
+    }
+    if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) {
+      return .insufficientDiskSpace(requiredMB: 0, availableMB: 0)
+    }
+    if ns.domain == NSURLErrorDomain {
+      switch ns.code {
+      case NSURLErrorCancelled:
+        return .cancelled
+      case NSURLErrorTimedOut:
+        return .networkUnreachable(host: host, reason: "连接或读取超时")
+      case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed:
+        return .networkUnreachable(host: host, reason: "当前设备无网络连接")
+      case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+        return .networkUnreachable(host: host, reason: "域名解析失败")
+      case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost:
+        return .networkUnreachable(host: host, reason: "连接中断或被拒绝")
+      case NSURLErrorSecureConnectionFailed,
+           NSURLErrorServerCertificateHasBadDate,
+           NSURLErrorServerCertificateUntrusted,
+           NSURLErrorServerCertificateHasUnknownRoot,
+           NSURLErrorServerCertificateNotYetValid,
+           NSURLErrorClientCertificateRejected,
+           NSURLErrorClientCertificateRequired:
+        return .networkUnreachable(host: host, reason: "TLS/SSL 握手失败")
+      default:
+        return .networkUnreachable(host: host, reason: "网络错误 \(ns.code)")
+      }
+    }
+    return .networkUnreachable(host: host, reason: error.localizedDescription)
+  }
+
+  public static func summarizeMirrorFailures(
+    _ failures: [(host: String, error: Error)],
+    label: String,
+    releaseTag: String
+  ) -> IosDownloadError {
+    if let diskErr = failures.compactMap({ $0.error as? IosDownloadError }).first(where: { $0.isDiskSpaceError }) {
+      return diskErr
+    }
+    guard !failures.isEmpty else {
+      return .allMirrorsFailed(label: label, releaseTag: releaseTag, allNotFound: false, summary: "未尝试任何可用下载源")
+    }
+    let allNotFound = failures.allSatisfy { item in
+      if let dlErr = item.error as? IosDownloadError {
+        return dlErr.isNotFound
+      }
+      return false
+    }
+    if allNotFound {
+      return .allMirrorsFailed(
+        label: label,
+        releaseTag: releaseTag,
+        allNotFound: true,
+        summary: "全部下载源均返回 HTTP 404"
+      )
+    }
+    var parts: [String] = []
+    for (host, err) in failures.prefix(3) {
+      let tag = host.isEmpty ? "下载源" : host
+      if let dlErr = err as? IosDownloadError {
+        switch dlErr {
+        case .releaseAssetNotFound:
+          parts.append("\(tag): HTTP 404")
+        case let .httpStatus(code, _):
+          parts.append("\(tag): HTTP \(code)")
+        case let .networkUnreachable(_, reason):
+          parts.append("\(tag): \(reason)")
+        case let .invalidResponse(_, reason):
+          parts.append("\(tag): \(reason)")
+        default:
+          parts.append("\(tag): \(dlErr.localizedDescription)")
+        }
+      } else if let archErr = err as? IosArchiveError {
+        parts.append("\(tag): \(archErr.localizedDescription)")
+      } else {
+        parts.append("\(tag): \(err.localizedDescription)")
+      }
+    }
+    return .allMirrorsFailed(
+      label: label,
+      releaseTag: releaseTag,
+      allNotFound: false,
+      summary: parts.joined(separator: "；")
+    )
+  }
+
+  public static func buildSetMirrorResult(
+    ok: Bool,
+    normalizedUrl: String,
+    error: String?,
+    status: [String: Any]
+  ) -> [String: Any] {
+    var payload: [String: Any] = [
+      "ok": ok,
+      "customRuntimeMirrorUrl": normalizedUrl,
+      "url": normalizedUrl,
+      "status": status,
+    ]
+    if let error, !error.isEmpty {
+      payload["error"] = error
+    }
+    return payload
+  }
+
+  public static func buildCancelBootstrapResult(
+    wasActive: Bool,
+    kind: String = "bootstrap"
+  ) -> [String: Any] {
+    return [
+      "ok": true,
+      "cancelling": wasActive,
+      "kind": kind,
+      "cancelled": wasActive,
+    ]
+  }
+}
+
 public enum IosTarGzExtractor {
   private static let maxUncompressedBytes: Int64 = 1200 * 1024 * 1024
   private static let maxMetadataPayloadBytes: Int64 = 1024 * 1024

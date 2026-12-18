@@ -453,7 +453,7 @@ EOF
         dshVersion: process.argv[8],
         dshSpec: process.argv[9],
         ...(process.argv[14] ? { engineInstallPolicy: process.argv[14] } : {}),
-        mirrorPrefixes: ['https://gh-proxy.com/', 'https://ghfast.top/'],
+        mirrorPrefixes: ['https://gh-proxy.com/', 'https://gh-proxy.org/'],
         artifacts: {
           baseRootfs: {
             filename: 'ios-alpine-arm64.gbag',
@@ -485,14 +485,34 @@ node -e "
     baseSha, baseBytes, engineSha, engineBytes, engineInstallPolicy, payloadsOnly,
   ] = process.argv.slice(1);
 
-  let mirrorPrefixes = ['https://gh-proxy.com/', 'https://ghfast.top/'];
+  const DEFAULT_MIRROR_PREFIXES = ['https://gh-proxy.com/', 'https://gh-proxy.org/'];
+  const RETIRED_MIRROR_HOSTS = new Set(['ghfast.top']);
+  const isHealthyMirrorPrefix = (raw) => {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('https://')) return false;
+    try {
+      const host = new URL(trimmed).hostname.toLowerCase();
+      return host.length > 0 && !RETIRED_MIRROR_HOSTS.has(host);
+    } catch {
+      return false;
+    }
+  };
+
+  let mirrorPrefixes = [];
   if (fs.existsSync(lockFile)) {
     try {
       const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-      if (Array.isArray(lock.mirrorPrefixes) && lock.mirrorPrefixes.length > 0) {
-        mirrorPrefixes = lock.mirrorPrefixes.filter((s) => typeof s === 'string' && s.trim().length > 0);
+      if (Array.isArray(lock.mirrorPrefixes)) {
+        mirrorPrefixes = lock.mirrorPrefixes.filter(isHealthyMirrorPrefix);
       }
     } catch {}
+  }
+  for (const fallback of DEFAULT_MIRROR_PREFIXES) {
+    const cleanFallback = fallback.replace(/\/+$/, '');
+    if (!mirrorPrefixes.some((p) => p.replace(/\/+$/, '') === cleanFallback)) {
+      mirrorPrefixes.push(fallback);
+    }
   }
 
   const directBase = 'https://github.com/' + githubRepo + '/releases/download/' + runtimeTag;
@@ -500,6 +520,7 @@ node -e "
     ...mirrorPrefixes.map((p) => p.replace(/\/+$/, '') + '/' + directBase + '/' + filename),
     directBase + '/' + filename,
   ];
+  console.log('[GrassBag iOS Runtime] Resolved mirrors: ' + mirrorPrefixes.join(', ') + ' (+ direct github.com)');
 
   const manifest = {
     schemaVersion: 4,

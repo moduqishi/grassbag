@@ -959,6 +959,68 @@ void main() {
       },
     );
 
+    testWidgets(
+      'GrassBagWebBackdropController.captureNow uses isolated SceneBuilder without mutating live ancestor engineLayers',
+      (tester) async {
+        final probeKey = GlobalKey();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: lightTokens.toMaterialTheme(),
+            home: Scaffold(
+              body: GrassBagWebBackdropScope(
+                child: RepaintBoundary(
+                  key: probeKey,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const ColoredBox(color: Color(0xFF102030)),
+                      Center(
+                        child: GrassBagWebLiquidGlass(
+                          style: GrassBagWebGlassStyle.chrome(
+                            lightTokens,
+                            GrassBagGlassTier.liquid,
+                          ),
+                          child: const SizedBox(
+                            width: 120,
+                            height: 44,
+                            child: ColoredBox(color: Color(0xFFFF0000)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final controller = GrassBagWebBackdropRegistry.current!;
+        final boundary =
+            probeKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        final liveLayer = boundary.debugLayer! as OffsetLayer;
+        final initialEngineLayer = liveLayer.engineLayer;
+        expect(initialEngineLayer, isNotNull);
+        final beforeCount = controller.captureCount;
+
+        // Trigger a synchronous capture directly (matching postFrameCallback timing).
+        final captured = controller.captureNow();
+        expect(captured, isTrue);
+        expect(controller.captureCount, beforeCount + 1);
+        expect(controller.snapshot, isNotNull);
+        expect(controller.snapshot!.isValid, isTrue);
+
+        // Must NOT replace/dispose the live ancestor EngineLayer, otherwise
+        // Flutter Web's async ViewRasterizer drops sibling PictureLayers.
+        expect(identical(liveLayer.engineLayer, initialEngineLayer), isTrue);
+
+        // Clean up the widget tree and deferred snapshot.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      },
+    );
+
     test('app/web/gb_sw.js routes unhashed app bundles and shaders to NETWORK_FIRST', () {
       final swFile = File('web/gb_sw.js').existsSync()
           ? File('web/gb_sw.js')

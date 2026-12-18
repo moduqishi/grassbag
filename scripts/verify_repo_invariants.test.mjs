@@ -180,6 +180,38 @@ function createValidRepoFixture() {
 
   writeFixtureFile(
     dir,
+    'app/macos/Scripts/embed_dsh_gbridge.sh',
+    [
+      '#!/bin/sh',
+      'set -eu',
+      'SRC_DIR="${SRCROOT}/../../packages/dsh-gbridge"',
+      'DST_DIR="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/Resources/dsh-gbridge"',
+      'if [ ! -f "${SRC_DIR}/lib/index.js" ]; then',
+      '  if [ "${CONFIGURATION:-}" = "Release" ] || [ "${CI:-}" = "true" ]; then',
+      '    exit 1',
+      '  fi',
+      '  exit 0',
+      'fi',
+      'mkdir -p "${DST_DIR}"',
+      'rm -rf "${DST_DIR}/lib" "${DST_DIR}/locale" "${DST_DIR}/presets" "${DST_DIR}/scripts" "${DST_DIR}/skills"',
+      'cp -f "${SRC_DIR}/package.json" "${DST_DIR}/package.json"',
+      'cp -f "${SRC_DIR}/cordis.patch.yml" "${DST_DIR}/cordis.patch.yml"',
+      '[ -f "${SRC_DIR}/icon.svg" ] && cp -f "${SRC_DIR}/icon.svg" "${DST_DIR}/icon.svg"',
+      'for sub in lib locale presets scripts skills; do',
+      '  if [ -d "${SRC_DIR}/${sub}" ]; then',
+      '    cp -R "${SRC_DIR}/${sub}" "${DST_DIR}/${sub}"',
+      '  fi',
+      'done',
+      'find "${DST_DIR}" -type f -name "*.test.mjs" -delete 2>/dev/null || true',
+      'if [ ! -f "${DST_DIR}/skills/grassbag-miniapp-builder/SKILL.md" ]; then',
+      '  exit 1',
+      'fi',
+      '',
+    ].join('\n'),
+  );
+
+  writeFixtureFile(
+    dir,
     'scripts/pack_gbridge_plugin.mjs',
     [
       'export const REQUIRED_TARBALL_ENTRIES = [',
@@ -458,6 +490,19 @@ test('checkGbridgeAssetSync catches missing core assets in Android/iOS bundle sc
       'utf8',
     );
 
+    // macOS 脚本遗漏 skills、移除 *.test.mjs 排除、移除 SKILL.md 校验且缺少 Release/CI 非零退出
+    const macosPath = path.join(dir, 'app/macos/Scripts/embed_dsh_gbridge.sh');
+    fs.writeFileSync(
+      macosPath,
+      fs
+        .readFileSync(macosPath, 'utf8')
+        .replace('for sub in lib locale presets scripts skills; do', 'for sub in lib locale presets scripts; do')
+        .replace('find "${DST_DIR}" -type f -name "*.test.mjs" -delete 2>/dev/null || true\n', '')
+        .replace('if [ ! -f "${DST_DIR}/skills/grassbag-miniapp-builder/SKILL.md" ]; then\n  exit 1\nfi\n', '')
+        .replace('  if [ "${CONFIGURATION:-}" = "Release" ] || [ "${CI:-}" = "true" ]; then\n    exit 1\n  fi\n', ''),
+      'utf8',
+    );
+
     // pack_gbridge_plugin.mjs 遗漏 skills 并包含一个不存在的文件
     const packPath = path.join(dir, 'scripts/pack_gbridge_plugin.mjs');
     fs.writeFileSync(
@@ -496,6 +541,30 @@ test('checkGbridgeAssetSync catches missing core assets in Android/iOS bundle sc
     );
     assert.ok(
       violations.some(
+        (v) => v.file === 'app/macos/Scripts/embed_dsh_gbridge.sh' && /"skills"/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/macos/Scripts/embed_dsh_gbridge.sh' && /\*\.test\.mjs/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/macos/Scripts/embed_dsh_gbridge.sh' &&
+          /SKILL\.md/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/macos/Scripts/embed_dsh_gbridge.sh' &&
+          /Release\/CI/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
         (v) => v.file === 'scripts/pack_gbridge_plugin.mjs' && /"skills"/.test(v.message),
       ),
     );
@@ -514,7 +583,7 @@ test('checkGbridgeAssetSync flags newly added runtime directory under packages/d
   try {
     writeFixtureFile(dir, 'packages/dsh-gbridge/templates/default.json', '{}\n');
     const violations = checkGbridgeAssetSync(dir);
-    assert.equal(violations.length, 3);
+    assert.equal(violations.length, 4);
     assert.ok(violations.every((v) => /"templates"/.test(v.message)));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -2819,6 +2819,20 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return json
   }
 
+  private func terminateTimedOutProcess(_ proc: Process, outputPipe: Pipe, graceSec: TimeInterval = 1.5) {
+    try? outputPipe.fileHandleForReading.close()
+    let pid = proc.processIdentifier
+    if proc.isRunning {
+      proc.terminate()
+    }
+    guard pid > 0 else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + graceSec) {
+      if proc.isRunning {
+        _ = Darwin.kill(pid, SIGKILL)
+      }
+    }
+  }
+
   private func runCommandSync(executable: String, arguments: [String], timeoutSec: TimeInterval = 0.75) -> String? {
     guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
     let proc = Process()
@@ -2829,20 +2843,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     proc.standardError = FileHandle.nullDevice
     do {
       try proc.run()
+      try? pipe.fileHandleForWriting.close()
     } catch {
+      try? pipe.fileHandleForWriting.close()
+      try? pipe.fileHandleForReading.close()
       return nil
     }
     let sem = DispatchSemaphore(value: 0)
     var data = Data()
     DispatchQueue.global(qos: .utility).async {
-      data = pipe.fileHandleForReading.readDataToEndOfFile()
+      data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
       proc.waitUntilExit()
       sem.signal()
     }
     if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
-      if proc.isRunning { proc.terminate() }
+      terminateTimedOutProcess(proc, outputPipe: pipe, graceSec: 1.5)
       return nil
     }
+    try? pipe.fileHandleForReading.close()
     return String(data: data, encoding: .utf8)
   }
 
@@ -4640,10 +4658,27 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       let pipe = Pipe()
       proc.standardOutput = pipe
       proc.standardError = pipe
+      let installTimeoutSec: TimeInterval = 240
       do {
         try proc.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
+        try? pipe.fileHandleForWriting.close()
+        let sem = DispatchSemaphore(value: 0)
+        var data = Data()
+        DispatchQueue.global(qos: .utility).async {
+          data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+          proc.waitUntilExit()
+          sem.signal()
+        }
+        if sem.wait(timeout: .now() + installTimeoutSec) == .timedOut {
+          self.terminateTimedOutProcess(proc, outputPipe: pipe, graceSec: 1.5)
+          let timeoutMsg = "安装 DSH 命令行核心超时（超过 \(Int(installTimeoutSec)) 秒），已终止安装进程，请检查网络连接或 npm 镜像源后重试"
+          self.appendManagedLog("[grassbag] \(timeoutMsg)")
+          DispatchQueue.main.async {
+            result(["ok": false, "error": timeoutMsg])
+          }
+          return
+        }
+        try? pipe.fileHandleForReading.close()
         let outText = String(data: data, encoding: .utf8) ?? ""
         for line in outText.components(separatedBy: .newlines).suffix(20) {
           self.appendManagedLog(line)
@@ -4665,6 +4700,8 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           }
         }
       } catch {
+        try? pipe.fileHandleForWriting.close()
+        try? pipe.fileHandleForReading.close()
         DispatchQueue.main.async {
           result(["ok": false, "error": error.localizedDescription])
         }

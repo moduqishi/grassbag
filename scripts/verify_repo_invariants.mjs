@@ -5,7 +5,7 @@
  * 零外部依赖、纯静态离线校验以下 5 类已发生过回归的高危仓库不变量：
  *   1. GitHub Actions 工作流完整性（SHA 锁定格式、禁用失效 SHA、YAML 基本结构合法）
  *   2. 运行时锁文件元数据完整性（runtime/runtime-lock.json & runtime/ios-runtime-lock.json）
- *   3. Android / iOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除守卫
+ *   3. Android / iOS / macOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除守卫
  *   4. AndroidManifest.xml 安全基线守卫（定时闹钟与开机广播接收器隔离）
  *   5. 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 直接耦合 DSH/Cordis）
  *
@@ -794,7 +794,7 @@ export function checkRuntimeLocks(rootDir = ROOT_DIR) {
 }
 
 /**
- * 3. Android / iOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步守卫
+ * 3. Android / iOS / macOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步守卫
  */
 function stripShellComments(source) {
   return source
@@ -839,6 +839,55 @@ function collectShellStagedGbridgeAssets(scriptSource) {
   return assets;
 }
 
+function collectMacOsStagedGbridgeAssets(scriptSource) {
+  const code = stripShellComments(scriptSource);
+  const assets = new Set();
+
+  // 收集指向 packages/dsh-gbridge 的源目录变量（如 SRC_DIR="${SRCROOT}/../../packages/dsh-gbridge"）
+  const srcDirVars = new Set();
+  const assignRe = /\b([A-Za-z_][A-Za-z0-9_]*)=["']?[^;\n]*packages\/dsh-gbridge["']?/g;
+  let match;
+  while ((match = assignRe.exec(code)) !== null) {
+    srcDirVars.add(match[1]);
+  }
+
+  const prefixAlternatives = ['packages/dsh-gbridge'];
+  for (const varName of srcDirVars) {
+    prefixAlternatives.push(`\\$\\{${varName}\\}`, `\\$${varName}`);
+  }
+  const srcPrefixPattern = `(?:${prefixAlternatives.join('|')})`;
+
+  // 仅识别真实复制语句（cp / rsync / tar）中的直接资产路径，避免将 [ ! -f "${SRC_DIR}/lib/index.js" ] 误判为已拷贝 lib
+  const copyDirectRe = new RegExp(
+    `\\b(?:cp|rsync|tar)\\b[^\\n]*${srcPrefixPattern}\\/([A-Za-z0-9._-]+)`,
+    'g',
+  );
+  while ((match = copyDirectRe.exec(code)) !== null) {
+    if (!match[1].startsWith('$')) {
+      assets.add(match[1]);
+    }
+  }
+
+  // 循环遍历复制：for <var> in a b c; do ... cp ... ${SRC_DIR}/${<var>} ... done
+  const forLoopRe = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);\s*do([\s\S]*?)\bdone\b/g;
+  while ((match = forLoopRe.exec(code)) !== null) {
+    const varName = match[1];
+    const itemsRaw = match[2];
+    const body = match[3];
+    const refRe = new RegExp(
+      `\\b(?:cp|rsync|tar)\\b[^\\n]*${srcPrefixPattern}\\/(?:\\$${varName}|\\$\\{${varName}\\})`,
+    );
+    if (refRe.test(body)) {
+      for (const token of itemsRaw.trim().split(/\s+/)) {
+        const cleaned = token.replace(/^['"]|['"]$/g, '');
+        if (cleaned) assets.add(cleaned);
+      }
+    }
+  }
+
+  return assets;
+}
+
 function parseRequiredTarballEntries(packSource) {
   const declMatch = packSource.match(/REQUIRED_TARBALL_ENTRIES\s*=\s*\[([\s\S]*?)\]/);
   if (!declMatch) return null;
@@ -865,6 +914,7 @@ export function checkGbridgeAssetSync(rootDir = ROOT_DIR) {
   const gbridgeDir = path.join(rootDir, 'packages', 'dsh-gbridge');
   const androidScriptPath = path.join(rootDir, 'runtime', 'scripts', 'build-runtime-bundle.sh');
   const iosScriptPath = path.join(rootDir, 'runtime', 'scripts', 'build-ios-runtime-bundle.sh');
+  const macosScriptPath = path.join(rootDir, 'app', 'macos', 'Scripts', 'embed_dsh_gbridge.sh');
   const packScriptPath = path.join(rootDir, 'scripts', 'pack_gbridge_plugin.mjs');
 
   if (!fs.existsSync(gbridgeDir) || !fs.statSync(gbridgeDir).isDirectory()) {
@@ -994,7 +1044,78 @@ export function checkGbridgeAssetSync(rootDir = ROOT_DIR) {
     }
   }
 
-  // 3c. 校验 scripts/pack_gbridge_plugin.mjs
+  // 3c. 校验 macOS 打包脚本（资产同步 + *.test.mjs 排除 + SKILL.md 校验 + Release/CI 非零退出）
+  if (!fs.existsSync(macosScriptPath)) {
+    violations.push({
+      rule: 'gbridge-assets',
+      file: 'app/macos/Scripts/embed_dsh_gbridge.sh',
+      line: 1,
+      message: '缺少 macOS 运行时嵌入脚本 app/macos/Scripts/embed_dsh_gbridge.sh',
+      fix: '恢复 app/macos/Scripts/embed_dsh_gbridge.sh。',
+    });
+  } else {
+    const macosSrc = fs.readFileSync(macosScriptPath, 'utf8');
+    const macosCode = stripShellComments(macosSrc);
+    const staged = collectMacOsStagedGbridgeAssets(macosSrc);
+    const dstLine = Math.max(
+      1,
+      lineNumberAtOffset(macosSrc, Math.max(0, macosSrc.indexOf('DST_DIR'))),
+    );
+    for (const asset of existingCoreAssets) {
+      if (!staged.has(asset.name)) {
+        violations.push({
+          rule: 'gbridge-assets',
+          file: 'app/macos/Scripts/embed_dsh_gbridge.sh',
+          line: dstLine,
+          message: `macOS 打包脚本未显式纳入 packages/dsh-gbridge 核心资产 "${asset.name}"`,
+          fix: `在 app/macos/Scripts/embed_dsh_gbridge.sh 的清理与复制逻辑中显式加入 "${asset.name}"。`,
+        });
+      }
+    }
+
+    const hasExcludeTests =
+      /\bfind\b[^\n]*-name\s+['"]?\*\.test\.mjs['"]?[^\n]*-delete/.test(macosCode) ||
+      /\b(?:tar|rsync)\b[^\n]*--exclude(?:=|\s+)['"]?\*\.test\.mjs['"]?/.test(macosCode);
+    if (!hasExcludeTests) {
+      violations.push({
+        rule: 'gbridge-assets',
+        file: 'app/macos/Scripts/embed_dsh_gbridge.sh',
+        line: dstLine,
+        message: 'macOS 打包脚本未显式排除 *.test.mjs 测试文件',
+        fix: '在 app/macos/Scripts/embed_dsh_gbridge.sh 中添加 `find "${DST_DIR}" -type f -name "*.test.mjs" -delete`（或等效排除规则）。',
+      });
+    }
+
+    if (!/skills\/grassbag-miniapp-builder\/SKILL\.md/.test(macosCode)) {
+      violations.push({
+        rule: 'gbridge-assets',
+        file: 'app/macos/Scripts/embed_dsh_gbridge.sh',
+        line: dstLine,
+        message: 'macOS 打包脚本未校验 skills/grassbag-miniapp-builder/SKILL.md 存在性',
+        fix: '在 app/macos/Scripts/embed_dsh_gbridge.sh 拷贝完成后校验 `${DST_DIR}/skills/grassbag-miniapp-builder/SKILL.md` 存在并在缺失时 `exit 1`。',
+      });
+    }
+
+    const hasReleaseCiFailFast =
+      /\bCONFIGURATION\b/.test(macosCode) &&
+      /\bCI\b/.test(macosCode) &&
+      /\bexit\s+1\b/.test(macosCode);
+    if (!hasReleaseCiFailFast) {
+      const libCheckLine = Math.max(
+        1,
+        lineNumberAtOffset(macosSrc, Math.max(0, macosSrc.indexOf('lib/index.js'))),
+      );
+      violations.push({
+        rule: 'gbridge-assets',
+        file: 'app/macos/Scripts/embed_dsh_gbridge.sh',
+        line: libCheckLine,
+        message: 'macOS 打包脚本在 Release/CI 场景缺少 lib/index.js 时未显式非零退出',
+        fix: '在缺少 `${SRC_DIR}/lib/index.js` 时判断 `CONFIGURATION == "Release"` 或 `CI == "true"` 并以 `exit 1` 失败退出。',
+      });
+    }
+  }
+
+  // 3d. 校验 scripts/pack_gbridge_plugin.mjs
   if (!fs.existsSync(packScriptPath)) {
     violations.push({
       rule: 'gbridge-assets',
@@ -1533,7 +1654,7 @@ function main() {
         '[verify_repo_invariants] 所有仓库不变量校验通过：',
         '  ✓ GitHub Actions 工作流完整性（SHA 锁定格式、禁用失效 SHA、YAML 基本结构）',
         '  ✓ 运行时锁文件元数据完整性（runtime-lock.json / ios-runtime-lock.json）',
-        '  ✓ Android/iOS 打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除',
+        '  ✓ Android/iOS/macOS 打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除',
         '  ✓ AndroidManifest.xml 安全基线（GrassBagScheduleAlarmReceiver / GrassBagBootReceiver）',
         '  ✓ 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 硬耦合 DSH/Cordis）',
       ].join('\n') + '\n',

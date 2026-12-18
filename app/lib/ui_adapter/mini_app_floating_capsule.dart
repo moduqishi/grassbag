@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/grassbag_glass.dart';
@@ -210,6 +210,22 @@ class GbMiniAppObstacleScanner {
 
     void visit(RenderObject node) {
       if (visited >= _maxVisitedNodes) return;
+      if (node is RenderOffstage && node.offstage) return;
+      if (node is RenderIndexedStack) {
+        final targetIndex = node.index;
+        if (targetIndex == null) return;
+        var childIdx = 0;
+        RenderBox? child = node.firstChild;
+        while (child != null) {
+          if (childIdx == targetIndex) {
+            visit(child);
+            break;
+          }
+          childIdx++;
+          child = node.childAfter(child);
+        }
+        return;
+      }
       visited++;
 
       if (node is RenderMetaData && node.metaData is GbMiniAppAvoidanceTarget) {
@@ -292,6 +308,7 @@ class MiniAppFloatingCapsule extends StatelessWidget {
     this.hasError = false,
     this.dockedInNavBar = false,
     this.tier = GrassBagGlassTier.liquid,
+    this.contentOpacity = 1.0,
   });
 
   final VoidCallback onOpenMenu;
@@ -302,6 +319,7 @@ class MiniAppFloatingCapsule extends StatelessWidget {
   final bool hasError;
   final bool dockedInNavBar;
   final GrassBagGlassTier tier;
+  final double contentOpacity;
 
   @override
   Widget build(BuildContext context) {
@@ -312,16 +330,21 @@ class MiniAppFloatingCapsule extends StatelessWidget {
 
     final bool themeRequestsNonGlass = miniTheme != null &&
         (miniTheme.reduceTransparency ||
-            miniTheme.surfaceStyle == MiniAppSurfaceStyle.solid ||
-            miniTheme.surfaceStyle == MiniAppSurfaceStyle.outlined);
+            miniTheme.floatingGlassTier == GrassBagGlassTier.solid);
     final bool useSolidFallback =
         highContrast || tier == GrassBagGlassTier.solid || themeRequestsNonGlass;
     final bool isOutlined =
         !highContrast && miniTheme?.surfaceStyle == MiniAppSurfaceStyle.outlined;
+    final GrassBagGlassTier effectiveTier = useSolidFallback
+        ? GrassBagGlassTier.solid
+        : (tier == GrassBagGlassTier.frosted ||
+                miniTheme?.floatingGlassTier == GrassBagGlassTier.frosted
+            ? GrassBagGlassTier.frosted
+            : GrassBagGlassTier.liquid);
 
     final Color surfaceSolid = miniTheme?.colors.surfaceSolid ?? t.cardSolid;
     final Color iconColor = (miniTheme?.colors.text ?? t.text).withValues(
-      alpha: highContrast ? 1.0 : (isDark ? 0.90 : 0.84),
+      alpha: highContrast ? 1.0 : (isDark ? 0.92 : 0.86),
     );
     final Color errorDotColor = miniTheme?.colors.error ?? t.err;
     final Color borderColor = highContrast
@@ -329,24 +352,9 @@ class MiniAppFloatingCapsule extends StatelessWidget {
         : (isOutlined
             ? (miniTheme?.colors.borderStrong ?? t.sepStrong)
             : (isDark
-                ? Colors.white.withValues(alpha: useSolidFallback ? 0.12 : 0.11)
-                : const Color(0xFF0E1E32).withValues(alpha: useSolidFallback ? 0.11 : 0.08)));
+                ? Colors.white.withValues(alpha: useSolidFallback ? 0.12 : 0.18)
+                : const Color(0xFF0E1E32).withValues(alpha: useSolidFallback ? 0.11 : 0.12)));
     final double borderWidth = highContrast ? 1.0 : (isOutlined ? 0.8 : 0.5);
-
-    // Pure Apple neutral crystal glass tint (never muddied by accent-dyed surfaces).
-    final Color? glassTint = useSolidFallback
-        ? null
-        : (isDark
-            ? const Color(0xFF232834).withValues(
-                alpha: dockedInNavBar ? 0.52 : 0.56,
-              )
-            : Colors.white.withValues(alpha: dockedInNavBar ? 0.62 : 0.66));
-
-    final double blurSigma = useSolidFallback
-        ? 0.0
-        : (miniTheme != null && miniTheme.glassBlur > 0
-            ? miniTheme.glassBlur.clamp(14.0, 22.0)
-            : 18.0);
 
     Widget wrapSurface({
       required Widget child,
@@ -369,27 +377,22 @@ class MiniAppFloatingCapsule extends StatelessWidget {
         );
       }
 
-      return ClipRSuperellipse(
+      return GrassBagGlass(
         key: containerKey,
-        borderRadius: BorderRadius.circular(radius),
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-          child: GrassBagFresnelGlassSurface(
-            borderRadius: radius,
-            isCircle: isCircle,
-            isPill: isPill,
-            elevated: false,
-            paintTopSheen: false,
-            tintColor: glassTint,
-            child: DecoratedBox(
-              decoration: ShapeDecoration(
-                shape: isCircle
-                    ? CircleBorder(side: BorderSide(color: borderColor, width: borderWidth))
-                    : StadiumBorder(side: BorderSide(color: borderColor, width: borderWidth)),
-              ),
-              child: child,
-            ),
-          ),
+        tier: effectiveTier,
+        borderRadius: isPill ? 999.0 : radius,
+        isOval: isCircle,
+        elevated: false,
+        clearGlass: false,
+        interactiveGlow: true,
+        clipBehavior: Clip.antiAlias,
+        child: AnimatedOpacity(
+          duration: (miniTheme?.reduceMotion ?? false)
+              ? Duration.zero
+              : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          opacity: contentOpacity.clamp(0.35, 1.0),
+          child: child,
         ),
       );
     }
@@ -1006,14 +1009,31 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
                 child: adaptedContent,
               );
 
+        void setScrollingState(bool scrolling, {bool resetIdle = false}) {
+          if (SchedulerBinding.instance.schedulerPhase ==
+              SchedulerPhase.persistentCallbacks) {
+            SchedulerBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              if (_isScrolling != scrolling) {
+                setState(() => _isScrolling = scrolling);
+              }
+              if (resetIdle) _resetIdleDimTimer();
+            });
+            return;
+          }
+          if (_isScrolling != scrolling) {
+            setState(() => _isScrolling = scrolling);
+          }
+          if (resetIdle) _resetIdleDimTimer();
+        }
+
         return NotificationListener<ScrollNotification>(
           onNotification: (n) {
             if (widget.dockedInNavBar) return false;
             if (n is ScrollStartNotification && !_isScrolling) {
-              setState(() => _isScrolling = true);
+              setScrollingState(true);
             } else if (n is ScrollEndNotification && _isScrolling) {
-              setState(() => _isScrolling = false);
-              _resetIdleDimTimer();
+              setScrollingState(false, resetIdle: true);
             }
             return false;
           },
@@ -1045,20 +1065,18 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
                       setState(() => _isHovering = false);
                       _resetIdleDimTimer();
                     },
-                    child: AnimatedOpacity(
-                      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 240),
-                      curve: Curves.easeOutCubic,
-                      opacity: targetOpacity,
-                      child: MiniAppFloatingCapsule(
-                        onOpenMenu: widget.onOpenMenu,
-                        onBackOrClose: widget.onBackOrClose,
-                        onForceClose: widget.onForceClose,
-                        onInteraction: _resetIdleDimTimer,
-                        canNavigateBack: widget.canNavigateBack,
-                        hasError: widget.hasError,
-                        dockedInNavBar: widget.dockedInNavBar,
-                        tier: widget.tier,
-                      ),
+                    // Pass idle dimming to inner glyph opacity instead of wrapping
+                    // the hardware BackdropFilter in an offscreen OpacityLayer subpass.
+                    child: MiniAppFloatingCapsule(
+                      onOpenMenu: widget.onOpenMenu,
+                      onBackOrClose: widget.onBackOrClose,
+                      onForceClose: widget.onForceClose,
+                      onInteraction: _resetIdleDimTimer,
+                      canNavigateBack: widget.canNavigateBack,
+                      hasError: widget.hasError,
+                      dockedInNavBar: widget.dockedInNavBar,
+                      tier: widget.tier,
+                      contentOpacity: targetOpacity,
                     ),
                   ),
                 ),

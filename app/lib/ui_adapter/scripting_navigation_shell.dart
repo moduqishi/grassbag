@@ -4,10 +4,10 @@ import 'dart:ui' as ui;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/grassbag_glass.dart';
-import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import 'mini_app_floating_capsule.dart';
 import 'mini_app_theme.dart';
@@ -77,16 +77,50 @@ MiniAppThemeData resolveMiniAppShellTheme(
   );
 }
 
-/// Returns `true` when floating navigation chrome may render real
-/// [BackdropFilter] translucency under the resolved theme & accessibility state.
+/// Returns `true` when floating navigation chrome may render real hardware
+/// Liquid Glass translucency under the resolved theme & accessibility state.
+///
+/// When [floatingChrome] is `true` (default for Dock TabBar, top navigation
+/// capsules, FloatingActionBar, interactive sheets, toasts, and floating
+/// controls), real optical Liquid Glass stays active across `editorial`,
+/// `minimalFlat`, and `solidNative` content presets while still honoring
+/// mandatory accessibility & thermal guardrails (`highContrast`,
+/// `reduceTransparency`, `tier == GrassBagGlassTier.solid`).
 bool miniAppShellUsesBackdropGlass(
   MiniAppThemeData theme, {
   GrassBagGlassTier? tier,
+  bool floatingChrome = true,
 }) {
   if (tier == GrassBagGlassTier.solid) return false;
-  if (theme.glassTier == GrassBagGlassTier.solid) return false;
   if (theme.highContrast || theme.reduceTransparency) return false;
+  if (floatingChrome) {
+    return theme.floatingGlassTier != GrassBagGlassTier.solid;
+  }
+  if (theme.glassTier == GrassBagGlassTier.solid) return false;
   return theme.surface.useBackdropBlur && theme.surface.glassBlur > 0.0;
+}
+
+/// Resolves the effective [GrassBagGlassTier] for Mini-App floating chrome,
+/// combining explicit [tier], [MiniAppThemeData.floatingGlassTier], and
+/// mandatory accessibility/thermal guardrails.
+GrassBagGlassTier resolveMiniAppFloatingGlassTier(
+  MiniAppThemeData theme, {
+  GrassBagGlassTier? tier,
+  bool floatingChrome = true,
+}) {
+  if (!miniAppShellUsesBackdropGlass(
+    theme,
+    tier: tier,
+    floatingChrome: floatingChrome,
+  )) {
+    return GrassBagGlassTier.solid;
+  }
+  if (tier == GrassBagGlassTier.frosted ||
+      theme.floatingGlassTier == GrassBagGlassTier.frosted ||
+      (!floatingChrome && theme.surfaceStyle == MiniAppSurfaceStyle.frosted)) {
+    return GrassBagGlassTier.frosted;
+  }
+  return GrassBagGlassTier.liquid;
 }
 
 /// Computes a clean, neutral translucent floating glass fill tint for nav
@@ -114,18 +148,13 @@ Color miniAppShellGlassTint(
   return Colors.white.withValues(alpha: alpha);
 }
 
-/// Apple iOS 26/27 optical crystal Liquid Glass floating surface.
+/// Apple iOS 26/27 optical crystal Liquid Glass floating surface powered by
+/// GrassBag's authentic hardware [GrassBagGlass] optical engine
+/// (Android Impeller Vulkan `KyantLiquidGlass` curved SDF refraction,
+/// Web `GrassBagWebLiquidGlass`, and iOS/macOS paraxial `LiquidGlassLayer`).
 ///
-/// Renders pure optical frosted translucency with:
-/// - `ClipRSuperellipse` / `ClipOval` continuous geometry
-/// - Real [BackdropFilter] Gaussian refraction when permitted by theme & a11y
-/// - Smooth vertical crystalline optical gradient + uniform `0.5–0.6px` optical
-///   hairline rim + feather-light neutral floating shadow
-/// - **Zero** 45° diagonal specular slash, **zero** skeuomorphic top sheen arc,
-///   and **zero** muddy colored drop shadows
-/// - Graceful degradation to crisp solid/outlined surfaces under `editorial`,
-///   `minimalFlat`, `solidNative`, `highContrast`, `reduceTransparency`, and
-///   `GrassBagGlassTier.solid`.
+/// Gracefully degrades to crisp solid/outlined surfaces under `highContrast`,
+/// `reduceTransparency`, and `GrassBagGlassTier.solid`.
 class ScriptingIos27GlassSurface extends StatelessWidget {
   const ScriptingIos27GlassSurface({
     super.key,
@@ -143,6 +172,11 @@ class ScriptingIos27GlassSurface extends StatelessWidget {
     this.tintColor,
     this.elevatedShadow = true,
     this.useBackdropFilter = true,
+    this.clearGlass = true,
+    this.useSheetSettings = false,
+    this.isDialog = false,
+    this.interactiveGlow = false,
+    this.floatingChrome = true,
     this.padding,
     this.width,
     this.height,
@@ -163,6 +197,11 @@ class ScriptingIos27GlassSurface extends StatelessWidget {
   final Color? tintColor;
   final bool elevatedShadow;
   final bool useBackdropFilter;
+  final bool clearGlass;
+  final bool useSheetSettings;
+  final bool isDialog;
+  final bool interactiveGlow;
+  final bool floatingChrome;
   final EdgeInsetsGeometry? padding;
   final double? width;
   final double? height;
@@ -171,7 +210,13 @@ class ScriptingIos27GlassSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final resolvedTheme = theme ?? resolveMiniAppShellTheme(context, tier: tier);
-    final usesGlass = miniAppShellUsesBackdropGlass(resolvedTheme, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      resolvedTheme,
+      tier: tier,
+      floatingChrome: floatingChrome,
+    );
+    final usesGlass =
+        effectiveTier != GrassBagGlassTier.solid && useBackdropFilter;
     final effectiveRadius = borderRadius ??
         BorderRadius.circular(isPill ? 999.0 : resolvedTheme.radii.lg);
 
@@ -237,118 +282,35 @@ class ScriptingIos27GlassSurface extends StatelessWidget {
       );
     }
 
-    final isDark = resolvedTheme.isDark;
-    final sigma = blurSigma.clamp(12.0, 30.0);
+    final scalarRadius = isPill
+        ? 999.0
+        : math.max(
+            math.max(effectiveRadius.topLeft.x, effectiveRadius.topRight.x),
+            math.max(effectiveRadius.bottomLeft.x, effectiveRadius.bottomRight.x),
+          );
 
-    // Uniform crystalline optical rim (zero 45° diagonal plastic slash).
-    final outerHairline = BorderSide(
-      color: isDark
-          ? Colors.white.withValues(alpha: 0.20)
-          : Colors.white.withValues(alpha: 0.86),
-      width: 0.65,
-    );
-    final outerShadows = elevatedShadow
-        ? [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.085),
-              blurRadius: isDark ? 24 : 20,
-              offset: Offset(0, isDark ? 9 : 7),
-            ),
-            if (!isDark)
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.035),
-                blurRadius: 4,
-                offset: const Offset(0, 1),
-              ),
-          ]
-        : null;
-
-    final Gradient? opticalGradient;
-    final Color? flatColor;
-    if (tintColor != null) {
-      opticalGradient = null;
-      flatColor = tintColor;
-    } else if (isDark) {
-      final topBase = Color.lerp(
-        resolvedTheme.colors.surfaceSolid,
-        Colors.white,
-        0.13,
-      )!;
-      final botBase = Color.lerp(
-        resolvedTheme.colors.surfaceSolid,
-        Colors.white,
-        0.04,
-      )!;
-      opticalGradient = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          topBase.withValues(alpha: darkTopAlpha),
-          botBase.withValues(alpha: darkBottomAlpha),
-        ],
-      );
-      flatColor = null;
-    } else {
-      opticalGradient = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Colors.white.withValues(alpha: lightTopAlpha),
-          Colors.white.withValues(alpha: lightBottomAlpha),
-        ],
-      );
-      flatColor = null;
-    }
-
-    Widget core = DecoratedBox(
-      decoration: ShapeDecoration(
-        color: flatColor,
-        gradient: opticalGradient,
-        shape: buildShape(outerHairline),
-      ),
-      child: paddedChild,
-    );
-
-    // Add an ultra-subtle outer definition stroke in light mode so bright white
-    // optical glass stays crisply separated even against pale light canvases.
-    if (!isDark) {
-      core = DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: ShapeDecoration(
-          shape: buildShape(
-            BorderSide(
-              color: resolvedTheme.colors.border.withValues(alpha: 0.55),
-              width: 0.5,
-            ),
-          ),
-        ),
-        child: core,
-      );
-    }
-
-    final clippedGlass = clipShape(
-      useBackdropFilter
-          ? BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-              child: core,
-            )
-          : core,
-    );
-
-    if (outerShadows == null) return clippedGlass;
-
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        shape: buildShape(BorderSide.none),
-        shadows: outerShadows,
-      ),
-      child: clippedGlass,
+    return GrassBagGlass(
+      tier: effectiveTier,
+      borderRadius: scalarRadius,
+      isOval: isCircle,
+      elevated: elevatedShadow && !clearGlass,
+      useSheetSettings: useSheetSettings,
+      clearGlass: clearGlass && !useSheetSettings && !isDialog,
+      isDialog: isDialog,
+      interactiveGlow: interactiveGlow,
+      width: width,
+      height: height,
+      padding: padding,
+      alignment: alignment,
+      tintColor: tintColor,
+      clipBehavior: Clip.antiAlias,
+      child: child,
     );
   }
 }
 
 /// Independent Apple iOS 27 floating circular Liquid Glass action button
-/// (`38×38pt`, real `BackdropFilter`, uniform `0.6px` optical rim, spring tap).
+/// powered directly by GrassBag's authentic [GrassBagGlassCircleButton].
 class ScriptingIos27GlassCircleButton extends StatelessWidget {
   const ScriptingIos27GlassCircleButton({
     super.key,
@@ -374,51 +336,50 @@ class ScriptingIos27GlassCircleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final resolvedTheme = theme ?? resolveMiniAppShellTheme(context, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      resolvedTheme,
+      tier: tier,
+    );
     final fg = iconColor ?? resolvedTheme.colors.text;
 
-    Widget visual = ScriptingIos27GlassSurface(
-      theme: resolvedTheme,
-      tier: tier,
-      isCircle: true,
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      blurSigma: 22.0,
-      lightTopAlpha: 0.74,
-      lightBottomAlpha: 0.56,
-      darkTopAlpha: 0.62,
-      darkBottomAlpha: 0.48,
-      child: Icon(icon, size: iconSize, color: fg),
-    );
-
-    if (tooltip != null && tooltip!.trim().isNotEmpty) {
-      visual = Tooltip(message: tooltip!.trim(), child: visual);
-    }
-
     if (onTap == null) {
-      return Opacity(opacity: 0.48, child: visual);
+      Widget disabledVisual = ScriptingIos27GlassSurface(
+        theme: resolvedTheme,
+        tier: effectiveTier,
+        isCircle: true,
+        width: size,
+        height: size,
+        alignment: Alignment.center,
+        clearGlass: true,
+        child: Icon(icon, size: iconSize, color: fg),
+      );
+      if (tooltip != null && tooltip!.trim().isNotEmpty) {
+        disabledVisual = Tooltip(message: tooltip!.trim(), child: disabledVisual);
+      }
+      return Opacity(opacity: 0.48, child: disabledVisual);
     }
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      child: GrassBagSpringTap(
-        haptic: true,
-        pressedScale: 0.92,
-        isCircle: true,
+      child: GrassBagGlassCircleButton(
+        icon: icon,
+        tier: effectiveTier,
         onTap: onTap!,
-        child: visual,
+        tooltip: tooltip?.trim().isNotEmpty == true ? tooltip!.trim() : null,
+        iconColor: fg,
+        size: size,
+        iconSize: iconSize,
+        clearGlass: true,
       ),
     );
   }
 }
 
-/// Apple iOS 27 smooth sliding-droplet Segmented Control aligned with
-/// [MiniAppThemeData] and [GrassBagIos27Style].
-///
-/// Features a recessed translucent stadium track and a bright luminous droplet
-/// thumb that glides across segments with crisp `0.5px` optical edge lighting
-/// (degrading cleanly to instant solid switches under `reduceMotion`,
-/// `minimalFlat`, `editorial`, `solidNative`, and `highContrast`).
+/// Apple iOS 27 optical Liquid Glass Segmented Control powered directly by
+/// GrassBag's authentic [GrassBagSegmentedControl] (`KyantLiquidSegmentedControl`
+/// on Android Impeller Vulkan, `GrassBagWebLiquidSegmentedControl` on Web, and
+/// `GlassSegmentedControl` on iOS/macOS) with damped spring physics and live
+/// magnifying water-droplet refraction.
 class ScriptingIos27SegmentedControl extends StatelessWidget {
   const ScriptingIos27SegmentedControl({
     super.key,
@@ -438,147 +399,22 @@ class ScriptingIos27SegmentedControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (labels.isEmpty) return const SizedBox.shrink();
-    final style = GrassBagIos27Style.of(context);
     final theme = resolveMiniAppShellTheme(context, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(theme, tier: tier);
     final safeIdx = selectedIndex.clamp(0, labels.length - 1);
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
-    final controlRad = style.controlRadius();
-    final isCapsule = controlRad >= 900.0;
-    final trackRadius = isCapsule ? 999.0 : (controlRad + 2.0);
-    final thumbRadius = isCapsule ? 999.0 : controlRad;
 
-    final trackBg = usesGlass
-        ? (style.isDark
-            ? Colors.white.withValues(alpha: 0.085)
-            : Colors.black.withValues(alpha: 0.055))
-        : style.surfaceSecondary;
-    final trackBorder = BorderSide(
-      color: style.highContrast
-          ? style.borderStrong
-          : style.border.withValues(alpha: style.isDark ? 0.85 : 0.70),
-      width: style.borderWidth,
-    );
-
-    final thumbGradient = usesGlass
-        ? LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: style.isDark
-                ? [
-                    Colors.white.withValues(alpha: 0.23),
-                    Colors.white.withValues(alpha: 0.14),
-                  ]
-                : [
-                    Colors.white.withValues(alpha: 0.96),
-                    Colors.white.withValues(alpha: 0.86),
-                  ],
-          )
-        : null;
-    final thumbColor = usesGlass ? null : style.surfaceSolid;
-    final thumbBorder = BorderSide(
-      color: style.highContrast
-          ? style.primary
-          : (style.isDark
-              ? Colors.white.withValues(alpha: 0.24)
-              : Colors.white.withValues(alpha: 0.92)),
-      width: style.highContrast ? 1.0 : 0.6,
-    );
-    final thumbShadows = style.highContrast
-        ? null
-        : [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: style.isDark ? 0.24 : 0.08),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ];
-
-    final animDuration = style.reduceMotion
-        ? Duration.zero
-        : const Duration(milliseconds: 220);
-
-    return Container(
-      key: const ValueKey('scripting-ios27-segmented-control'),
-      height: height.clamp(34.0, 44.0),
-      padding: const EdgeInsets.all(3.0),
-      decoration: ShapeDecoration(
-        color: trackBg,
-        shape: isCapsule
-            ? StadiumBorder(side: trackBorder)
-            : RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(trackRadius),
-                side: trackBorder,
-              ),
-      ),
-      child: LayoutBuilder(
-        builder: (ctx, box) {
-          final segWidth = box.maxWidth / labels.length;
-          return Stack(
-            children: [
-              AnimatedPositioned(
-                duration: animDuration,
-                curve: Curves.easeOutCubic,
-                left: segWidth * safeIdx,
-                top: 0,
-                bottom: 0,
-                width: segWidth,
-                child: DecoratedBox(
-                  decoration: ShapeDecoration(
-                    color: thumbColor,
-                    gradient: thumbGradient,
-                    shape: isCapsule
-                        ? StadiumBorder(side: thumbBorder)
-                        : RoundedSuperellipseBorder(
-                            borderRadius: BorderRadius.circular(thumbRadius),
-                            side: thumbBorder,
-                          ),
-                    shadows: thumbShadows,
-                  ),
-                ),
-              ),
-              Row(
-                children: [
-                  for (var i = 0; i < labels.length; i++)
-                    Expanded(
-                      child: Semantics(
-                        button: true,
-                        selected: i == safeIdx,
-                        label: labels[i],
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GrassBagSpringTap(
-                            pressedScale: 0.97,
-                            haptic: true,
-                            onTap: () => onSelected(i),
-                            child: Center(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 6),
-                                child: Text(
-                                  labels[i],
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: style.textStyle(
-                                    fontSize: 13.0,
-                                    fontWeight: i == safeIdx
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    letterSpacing: -0.15,
-                                    color: i == safeIdx
-                                        ? style.text
-                                        : style.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          );
-        },
+    return GbMiniAppAvoidanceRegion(
+      weight: 3.2,
+      label: 'segmented_control',
+      child: KeyedSubtree(
+        key: const ValueKey('scripting-ios27-segmented-control'),
+        child: GrassBagSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: onSelected,
+          tier: effectiveTier,
+          height: height.clamp(34.0, 44.0),
+        ),
       ),
     );
   }
@@ -691,12 +527,27 @@ class _ScriptingCollapsibleNavBarState
     final nextOffset = math.max(0.0, notification.metrics.pixels);
     final prevProgress = _collapseForOffset(_scrollOffset);
     final nextProgress = _collapseForOffset(nextOffset);
-    if ((nextProgress - prevProgress).abs() < 0.004 &&
-        (nextOffset - _scrollOffset).abs() < 1.0) {
+    final progressChanged = (nextProgress - prevProgress).abs() >= 0.004;
+    if (!progressChanged && (nextOffset - _scrollOffset).abs() < 1.0) {
+      return false;
+    }
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final curPrev = _collapseForOffset(_scrollOffset);
+        final curNext = _collapseForOffset(nextOffset);
+        final curChanged = (curNext - curPrev).abs() >= 0.004;
+        if (!curChanged && (nextOffset - _scrollOffset).abs() < 1.0) return;
+        setState(() => _scrollOffset = nextOffset);
+        if (curChanged) {
+          widget.onScrollCollapseChanged?.call(curNext);
+        }
+      });
       return false;
     }
     setState(() => _scrollOffset = nextOffset);
-    if ((nextProgress - prevProgress).abs() >= 0.004) {
+    if (progressChanged) {
       widget.onScrollCollapseChanged?.call(nextProgress);
     }
     return false;
@@ -872,7 +723,6 @@ class _ScriptingCollapsibleNavBarState
   }) {
     final scale = theme.typography.scale;
     final fontFamily = theme.typography.fontFamilyName;
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: widget.tier);
 
     final inlineOpacity = isInlineMode
         ? 1.0
@@ -940,7 +790,7 @@ class _ScriptingCollapsibleNavBarState
           child: widget.principal!,
         );
       }
-      if (!hasTitle) return const SizedBox.shrink();
+      if (!hasTitle || inlineOpacity <= 0.02) return const SizedBox.shrink();
 
       final titleText = Text(
         title,
@@ -960,13 +810,8 @@ class _ScriptingCollapsibleNavBarState
               tier: widget.tier,
               isPill: true,
               height: 38.0,
-              blurSigma: usesGlass
-                  ? (theme.surface.glassBlur * chromeStrength).clamp(16.0, 26.0)
-                  : 0.0,
-              lightTopAlpha: 0.72,
-              lightBottomAlpha: 0.54,
-              darkTopAlpha: 0.62,
-              darkBottomAlpha: 0.48,
+              clearGlass: false,
+              interactiveGlow: true,
               padding: const EdgeInsets.symmetric(horizontal: 18.0),
               alignment: Alignment.center,
               child: titleText,
@@ -1041,19 +886,22 @@ class _ScriptingCollapsibleNavBarState
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           Expanded(
-                            child: GbMiniAppAvoidanceRegion(
-                              weight: 3.0,
-                              label: 'nav_title',
-                              child: Text(
-                                title,
-                                key: largeOpacity > 0.5
-                                    ? const ValueKey(
-                                        'scripting-collapsible-nav-large-title',
-                                      )
-                                    : null,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: largeTitleStyle,
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: GbMiniAppAvoidanceRegion(
+                                weight: 3.0,
+                                label: 'nav_title',
+                                child: Text(
+                                  title,
+                                  key: largeOpacity > 0.5
+                                      ? const ValueKey(
+                                          'scripting-collapsible-nav-large-title',
+                                        )
+                                      : null,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: largeTitleStyle,
+                                ),
                               ),
                             ),
                           ),
@@ -1190,50 +1038,45 @@ class _ScriptingNestedNavHostState extends State<ScriptingNestedNavHost> {
     MiniAppThemeData theme,
     String previousTitle,
   ) {
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      theme,
+      tier: widget.tier,
+    );
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      child: GrassBagSpringTap(
+      child: GrassBagGlassPillButton(
         key: const ValueKey('scripting-nav-breadcrumb-back'),
-        haptic: true,
-        pressedScale: 0.94,
+        tier: effectiveTier,
+        height: 38.0,
+        borderRadius: 999.0,
+        clearGlass: false,
+        padding: const EdgeInsets.only(left: 10.0, right: 14.0),
         onTap: widget.onPop,
-        child: ScriptingIos27GlassSurface(
-          theme: theme,
-          tier: widget.tier,
-          isPill: true,
-          height: 36.0,
-          blurSigma: 22.0,
-          lightTopAlpha: 0.74,
-          lightBottomAlpha: 0.56,
-          darkTopAlpha: 0.62,
-          darkBottomAlpha: 0.48,
-          padding: const EdgeInsets.only(left: 8.0, right: 12.0),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                CupertinoIcons.chevron_back,
-                size: 17,
-                color: theme.colors.primary,
-              ),
-              const SizedBox(width: 2),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 96),
-                child: Text(
-                  previousTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14.5 * theme.typography.scale,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.2,
-                    fontFamily: theme.typography.fontFamilyName,
-                    color: theme.colors.primary,
-                  ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              CupertinoIcons.chevron_back,
+              size: 17,
+              color: theme.colors.primary,
+            ),
+            const SizedBox(width: 2),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 96),
+              child: Text(
+                previousTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14.5 * theme.typography.scale,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                  fontFamily: theme.typography.fontFamilyName,
+                  color: theme.colors.primary,
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -1256,9 +1099,23 @@ class _ScriptingNestedNavHostState extends State<ScriptingNestedNavHost> {
         leading: [backBtn],
         tier: widget.tier,
         bounded: bounded,
-        extendBodyBehindBar: false,
+        extendBodyBehindBar: bounded,
         reserveHostCapsuleSlot: widget.reserveHostCapsuleSlot,
-        child: Builder(builder: entry.builder),
+        bodyBuilder: bounded
+            ? (scrollCtx, topReserved) => SingleChildScrollView(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  padding: EdgeInsets.only(
+                    top: topReserved + 4.0,
+                    bottom: 28.0 + MediaQuery.paddingOf(scrollCtx).bottom,
+                  ),
+                  child: Builder(builder: entry.builder),
+                )
+            : null,
+        child: bounded ? null : Builder(builder: entry.builder),
       ),
     );
   }
@@ -1422,19 +1279,22 @@ class ScriptingTabBarItem {
   final String? semanticsLabel;
 }
 
-/// Independent App-grade Apple iOS 26/27 floating Liquid Glass capsule TabBar
-/// with [IndexedStack] subtree & scroll-position preservation.
+/// Independent App-grade Apple iOS 26/27 floating optical Liquid Glass Dock
+/// TabBar powered by GrassBag's authentic hardware Liquid Glass engine
+/// (`KyantInteractiveGlassSurface` / `KyantLiquidGlass` on Android Impeller
+/// Vulkan, `GrassBagWebInteractiveGlassSurface` on Web, and `GrassBagGlass` /
+/// `LiquidGlassLayer` on iOS/macOS) with [IndexedStack] subtree preservation.
 ///
-/// - Default `tabBarStyle: 'floating'`: `10pt` above bottom safe area, `16pt`
-///   horizontal inset, `999pt` continuous superellipse optical crystal capsule
-///   with real `BackdropFilter(sigmaX: 26, sigmaY: 26)`, uniform `0.65px`
-///   optical rim, light floating elevation, and luminous **Active Droplet Lens**
-///   (pure bright frosted-white droplet in Light mode; radiant specular crystal
-///   droplet in Dark mode — zero muddy gray/brown tint, zero 45° diagonal slash).
-/// - Always preserves tab subtrees and scroll offsets via [IndexedStack].
-/// - Gracefully adapts to `docked`, `hidden`, `editorial`, `minimalFlat`,
-///   `solidNative`, `highContrast`, and `reduceMotion`.
-class ScriptingFloatingGlassTabBar extends StatelessWidget {
+/// - Outer Dock capsule: crystal-clear real curved-bevel SDF refraction,
+///   Rec.709 vibrancy, 45° opposite-corner specular rim, and touch-following
+///   optical glow floating directly over full-bleed scrollable tab content.
+/// - Active tab droplet: driven by [KyantDampedDragController] with damped
+///   spring glide, horizontal drag-to-scrub across tabs, velocity-coupled jelly
+///   squash-and-stretch, resting nested zero-blur crystal lens, and lifted
+///   7-band chromatic magnifying droplet refracting icons & labels live!
+/// - Gracefully adapts to `docked`, `hidden`, `highContrast`,
+///   `reduceTransparency`, `reduceMotion`, and `GrassBagGlassTier.solid`.
+class ScriptingFloatingGlassTabBar extends StatefulWidget {
   const ScriptingFloatingGlassTabBar({
     super.key,
     required this.items,
@@ -1458,8 +1318,62 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
   final GrassBagGlassTier tier;
 
   /// Vertical clearance reserved at the bottom of scrollable tab panes in
-  /// `floating` mode so the final item can scroll cleanly above the capsule.
-  static const double kFloatingClearance = 84.0;
+  /// `floating` mode so the final item can scroll cleanly above the Dock.
+  static const double kFloatingClearance = 88.0;
+
+  @override
+  State<ScriptingFloatingGlassTabBar> createState() =>
+      _ScriptingFloatingGlassTabBarState();
+}
+
+class _ScriptingFloatingGlassTabBarState
+    extends State<ScriptingFloatingGlassTabBar>
+    with TickerProviderStateMixin {
+  late final KyantDampedDragController _dragCtrl;
+  bool _dragging = false;
+  int? _lastHapticIdx;
+
+  int get _maxIdx => math.max(0, widget.items.length - 1);
+
+  @override
+  void initState() {
+    super.initState();
+    final safeIdx = widget.items.isEmpty
+        ? 0
+        : widget.selectedIndex.clamp(0, _maxIdx);
+    _dragCtrl = KyantDampedDragController(
+      vsync: this,
+      initialValue: safeIdx.toDouble(),
+      minValue: 0.0,
+      maxValue: _maxIdx.toDouble(),
+      initialScale: 1.0,
+      pressedScale: 1.09,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant ScriptingFloatingGlassTabBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.items.isEmpty) return;
+    final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    if (oldWidget.items.length != widget.items.length) {
+      _dragCtrl.updateRange(
+        0.0,
+        _maxIdx.toDouble(),
+        safeIdx.toDouble(),
+        reduceMotion: reduce,
+      );
+    } else if (!_dragging && oldWidget.selectedIndex != widget.selectedIndex) {
+      _dragCtrl.animateToValue(safeIdx.toDouble(), reduceMotion: reduce);
+    }
+  }
+
+  @override
+  void dispose() {
+    _dragCtrl.dispose();
+    super.dispose();
+  }
 
   bool _hasBadge(String? raw) {
     if (raw == null) return false;
@@ -1467,32 +1381,87 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
     return trimmed.isNotEmpty && trimmed != '0' && trimmed != 'false';
   }
 
+  KyantLiquidGlassStyle _dockOuterKyantStyle(
+    MiniAppThemeData theme,
+    double opticalStrength,
+    bool reduceDispersion,
+  ) {
+    final s = opticalStrength.clamp(0.0, 1.0);
+    final isDark = theme.isDark;
+    // Calibrated Apple iOS 26/27 Regular+Refraction Hybrid Liquid Glass Dock:
+    // - 16-tap hardware Vulkan diffusion keeps scrolling text behind the Dock
+    //   silky and 100% legible (zero rainbow text-spaghetti!).
+    // - Curved SDF bevel refraction + luminous rim bends underlying cards,
+    //   progress bars, and ocean/emerald color fields visibly around the glass.
+    final chromatic = reduceDispersion
+        ? 0.0
+        : (0.05 + 0.06 * s).clamp(0.0, 0.12);
+    final surface = isDark
+        ? Color.lerp(Colors.black, theme.colors.surfaceSolid, 0.55)!
+            .withValues(alpha: 0.48)
+        : Colors.white.withValues(alpha: 0.56);
+    return KyantLiquidGlassStyle(
+      regularSamples: reduceDispersion ? 8 : 16,
+      diffusion: 0.45,
+      blurRadius: 1.6,
+      refractionHeight: 10.5 + 4.0 * s,
+      refractionAmount: 18.0 + 10.0 * s,
+      depthEffect: true,
+      chromaticAberration: chromatic,
+      brightness: !isDark ? 0.025 : 0.0,
+      contrast: 1.02,
+      saturation: isDark ? 1.32 : 1.38,
+      surfaceColor: surface,
+      highlightKind: KyantHighlightKind.defaultSpecular,
+      highlightAlpha: isDark ? 0.58 : 0.86,
+      highlightAngleDeg: 45.0,
+      highlightFalloff: 1.16,
+      highlightWidth: 0.94,
+      highlightBlur: 0.28,
+      ambientEdgeDarken: isDark ? 0.08 : 0.14,
+      specularSheen: isDark ? 0.46 : 0.58,
+      shadows: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.095),
+          blurRadius: 22.0,
+          offset: const Offset(0, 7.0),
+        ),
+        if (!isDark)
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.04),
+            blurRadius: 4.0,
+            offset: const Offset(0, 1.5),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (items.isEmpty) return const SizedBox.shrink();
+    if (widget.items.isEmpty) return const SizedBox.shrink();
 
-    final theme = resolveMiniAppShellTheme(context, tier: tier);
-    final activeIdx = selectedIndex.clamp(0, items.length - 1);
-    final accent = accentColor ??
+    final theme = resolveMiniAppShellTheme(context, tier: widget.tier);
+    final activeIdx = widget.selectedIndex.clamp(0, widget.items.length - 1);
+    final accent = widget.accentColor ??
         (theme.isDark ? theme.colors.primaryHi : theme.colors.primary);
     final mq = MediaQuery.of(context);
     final bottomSafe = mq.padding.bottom;
 
-    if (style == ScriptingTabBarStyle.hidden) {
+    if (widget.style == ScriptingTabBarStyle.hidden) {
       return IndexedStack(
         index: activeIdx,
-        children: children,
+        children: widget.children,
       );
     }
 
-    if (style == ScriptingTabBarStyle.docked) {
+    if (widget.style == ScriptingTabBarStyle.docked) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Expanded(
             child: IndexedStack(
               index: activeIdx,
-              children: children,
+              children: widget.children,
             ),
           ),
           _buildDockedBar(context, theme, accent, activeIdx, bottomSafe),
@@ -1500,11 +1469,13 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
       );
     }
 
-    // Floating optical Liquid Glass capsule over full-bleed IndexedStack so
-    // scrolling cards visibly refract right behind the capsule.
+    // Full-bleed iOS 26/27 Dock layout: tab content extends right behind the
+    // floating optical Liquid Glass Dock so cards, charts, and colors refract
+    // vividly through the curved glass bevel while bottom clearance ensures the
+    // final scroll item can clear the Dock cleanly.
     final paneMediaQuery = mq.copyWith(
       padding: mq.padding.copyWith(
-        bottom: bottomSafe + kFloatingClearance,
+        bottom: bottomSafe + ScriptingFloatingGlassTabBar.kFloatingClearance,
       ),
     );
 
@@ -1516,21 +1487,21 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
             data: paneMediaQuery,
             child: IndexedStack(
               index: activeIdx,
-              children: children,
+              children: widget.children,
             ),
           ),
         ),
         Positioned(
-          left: 16.0,
-          right: 16.0,
+          left: 18.0,
+          right: 18.0,
           bottom: bottomSafe + 10.0,
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 500.0),
+              constraints: const BoxConstraints(maxWidth: 460.0),
               child: GbMiniAppAvoidanceRegion(
                 weight: 4.0,
                 label: 'tab_bar',
-                child: _buildFloatingCapsule(context, theme, accent, activeIdx),
+                child: _buildFloatingDock(context, theme, accent, activeIdx),
               ),
             ),
           ),
@@ -1539,34 +1510,73 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
     );
   }
 
-  Widget _buildFloatingCapsule(
+  Widget _buildFloatingDock(
     BuildContext context,
     MiniAppThemeData theme,
     Color accent,
     int activeIdx,
   ) {
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
-    final sigma = usesGlass ? theme.surface.glassBlur.clamp(20.0, 28.0) : 0.0;
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      theme,
+      tier: widget.tier,
+    );
+    final usesGlass = effectiveTier != GrassBagGlassTier.solid;
+    final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+    final reduceDispersion = GrassBagGlassConfig.shouldReduceKyantDispersion;
+    final rowContent = _buildInteractiveDockRow(
+      context: context,
+      theme: theme,
+      accent: accent,
+      activeIdx: activeIdx,
+      effectiveTier: effectiveTier,
+      opticalStrength: opticalStrength,
+      reduceDispersion: reduceDispersion,
+      floating: true,
+    );
+
+    if (!usesGlass) {
+      return KeyedSubtree(
+        key: const ValueKey('scripting-floating-tab-bar'),
+        child: ScriptingIos27GlassSurface(
+          theme: theme,
+          tier: GrassBagGlassTier.solid,
+          isPill: true,
+          height: 64.0,
+          padding: const EdgeInsets.all(4.5),
+          child: rowContent,
+        ),
+      );
+    }
+
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      return KeyedSubtree(
+        key: const ValueKey('scripting-floating-tab-bar'),
+        child: KyantInteractiveGlassSurface(
+          style: _dockOuterKyantStyle(theme, opticalStrength, reduceDispersion),
+          isCapsule: true,
+          interactiveGlow: true,
+          height: 64.0,
+          padding: const EdgeInsets.all(4.5),
+          clipBehavior: Clip.none,
+          markAsGlassAncestor: false,
+          child: rowContent,
+        ),
+      );
+    }
 
     return KeyedSubtree(
       key: const ValueKey('scripting-floating-tab-bar'),
-      child: ScriptingIos27GlassSurface(
-        theme: theme,
-        tier: tier,
-        isPill: true,
-        blurSigma: sigma > 0 ? sigma : 24.0,
-        lightTopAlpha: 0.64,
-        lightBottomAlpha: 0.46,
-        darkTopAlpha: 0.54,
-        darkBottomAlpha: 0.42,
-        padding: const EdgeInsets.symmetric(horizontal: 5.0, vertical: 5.0),
-        child: _buildTabItemsRow(
-          context: context,
-          theme: theme,
-          accent: accent,
-          activeIdx: activeIdx,
-          floating: true,
-        ),
+      child: GrassBagGlass(
+        tier: effectiveTier,
+        borderRadius: 999.0,
+        clearGlass: true,
+        elevated: false,
+        interactiveGlow: true,
+        height: 64.0,
+        padding: const EdgeInsets.all(4.5),
+        clipBehavior: Clip.none,
+        child: rowContent,
       ),
     );
   }
@@ -1578,16 +1588,30 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
     int activeIdx,
     double bottomSafe,
   ) {
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
-    final pad = EdgeInsets.fromLTRB(8.0, 6.0, 8.0, math.max(8.0, bottomSafe + 4.0));
+    final effectiveTier = resolveMiniAppFloatingGlassTier(
+      theme,
+      tier: widget.tier,
+    );
+    final usesGlass = effectiveTier != GrassBagGlassTier.solid;
+    final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+    final reduceDispersion = GrassBagGlassConfig.shouldReduceKyantDispersion;
+    final pad = EdgeInsets.fromLTRB(
+      8.0,
+      6.0,
+      8.0,
+      math.max(8.0, bottomSafe + 4.0),
+    );
     final inner = Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 640.0),
-        child: _buildTabItemsRow(
+        child: _buildInteractiveDockRow(
           context: context,
           theme: theme,
           accent: accent,
           activeIdx: activeIdx,
+          effectiveTier: effectiveTier,
+          opticalStrength: opticalStrength,
+          reduceDispersion: reduceDispersion,
           floating: false,
         ),
       ),
@@ -1612,27 +1636,15 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
         child: inner,
       );
     } else {
-      final sigma = theme.surface.glassBlur.clamp(18.0, 26.0);
-      final tint = miniAppShellGlassTint(
-        theme,
-        lightAlphaScale: 0.84,
-        darkAlphaScale: 0.80,
-        minAlpha: 0.56,
-        maxAlpha: 0.84,
-      );
-      bar = ClipRect(
+      bar = GrassBagGlass(
         key: const ValueKey('scripting-docked-tab-bar'),
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-          child: Container(
-            padding: pad,
-            decoration: BoxDecoration(
-              color: tint,
-              border: Border(top: borderSide),
-            ),
-            child: inner,
-          ),
-        ),
+        tier: effectiveTier,
+        borderRadius: 0.0,
+        clearGlass: false,
+        elevated: false,
+        padding: pad,
+        clipBehavior: Clip.antiAlias,
+        child: inner,
       );
     }
 
@@ -1643,204 +1655,339 @@ class ScriptingFloatingGlassTabBar extends StatelessWidget {
     );
   }
 
-  Widget _buildTabItemsRow({
+  Widget _buildInteractiveDockRow({
     required BuildContext context,
     required MiniAppThemeData theme,
     required Color accent,
     required int activeIdx,
+    required GrassBagGlassTier effectiveTier,
+    required double opticalStrength,
+    required bool reduceDispersion,
     required bool floating,
   }) {
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
+    final t = GrassBagTokens.of(context);
+    final usesGlass = effectiveTier != GrassBagGlassTier.solid;
+    final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
+    final isKyant = GrassBagGlassConfig.useKyantLiquidEngine && isLiquid;
+    final isWebOptical =
+        GrassBagGlassConfig.useWebOpticalLiquidEngine && isLiquid;
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final count = widget.items.length;
     final inactiveColor = usesGlass
-        ? theme.colors.text.withValues(alpha: theme.isDark ? 0.72 : 0.66)
+        ? theme.colors.text.withValues(alpha: theme.isDark ? 0.80 : 0.72)
         : theme.colors.textSecondary;
     final badgeFg = MiniAppThemeColorUtils.accessibleOnColor(theme.colors.error);
-    final animDuration = theme.reduceMotion
-        ? Duration.zero
-        : const Duration(milliseconds: 220);
 
-    // Apple iOS 26/27 Active Droplet Lens:
-    // - Light Liquid Glass: luminous high-clarity frosted white water-droplet
-    //   pill (zero muddy gray/brown tint!), making the crisp accent icon POP.
-    // - Dark Liquid Glass: radiant specular crystal lens brightening the active
-    //   segment cleanly against deep frosted obsidian glass.
-    // - Non-glass / High Contrast presets: restrained tonal or crisp-bordered pill.
-    ShapeDecoration buildActiveLensDecoration() {
+    Widget buildStaticRestingLens(double restingAlpha) {
       if (floating && usesGlass && !theme.highContrast) {
-        final gradient = theme.isDark
-            ? LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.white.withValues(alpha: 0.24),
-                  Colors.white.withValues(alpha: 0.13),
-                ],
-              )
-            : LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.white.withValues(alpha: 0.96),
-                  Colors.white.withValues(alpha: 0.82),
-                ],
-              );
+        final fill = theme.isDark
+            ? Colors.white.withValues(alpha: 0.16 * restingAlpha)
+            : Colors.white.withValues(alpha: 0.70 * restingAlpha);
         final rim = BorderSide(
           color: theme.isDark
-              ? Colors.white.withValues(alpha: 0.30)
-              : Colors.white,
+              ? Colors.white.withValues(alpha: 0.28 * restingAlpha)
+              : Colors.white.withValues(alpha: 0.96 * restingAlpha),
           width: 0.65,
         );
-        final lensShadows = [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: theme.isDark ? 0.22 : 0.08),
-            blurRadius: 10,
-            offset: const Offset(0, 2.5),
+        return DecoratedBox(
+          decoration: ShapeDecoration(
+            color: fill,
+            shape: StadiumBorder(side: rim),
+            shadows: [
+              BoxShadow(
+                color: Colors.black.withValues(
+                  alpha: (theme.isDark ? 0.20 : 0.075) * restingAlpha,
+                ),
+                blurRadius: 10,
+                offset: const Offset(0, 2),
+              ),
+            ],
           ),
-        ];
-        return ShapeDecoration(
-          gradient: gradient,
-          shape: StadiumBorder(side: rim),
-          shadows: lensShadows,
         );
       }
-
       final solidPillFill = theme.highContrast
-          ? accent.withValues(alpha: theme.isDark ? 0.30 : 0.20)
-          : accent.withValues(alpha: theme.isDark ? 0.20 : 0.12);
+          ? accent.withValues(alpha: (theme.isDark ? 0.30 : 0.20) * restingAlpha)
+          : accent.withValues(alpha: (theme.isDark ? 0.20 : 0.12) * restingAlpha);
       final solidPillBorder = theme.highContrast
           ? BorderSide(color: accent, width: 1.0)
           : BorderSide(
               color: accent.withValues(alpha: theme.isDark ? 0.26 : 0.16),
               width: 0.5,
             );
-      return ShapeDecoration(
-        color: solidPillFill,
-        shape: floating
-            ? StadiumBorder(side: solidPillBorder)
-            : RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(14.0),
-                side: solidPillBorder,
-              ),
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: solidPillFill,
+          shape: floating
+              ? StadiumBorder(side: solidPillBorder)
+              : RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(14.0),
+                  side: solidPillBorder,
+                ),
+        ),
       );
     }
 
-    final activeLensDeco = buildActiveLensDecoration();
-
-    return LayoutBuilder(
-      builder: (ctx, box) {
-        final itemWidth = box.maxWidth / items.length;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: Stack(
-                children: [
-                  AnimatedPositioned(
-                    duration: animDuration,
-                    curve: Curves.easeOutCubic,
-                    left: itemWidth * activeIdx,
-                    top: 0,
-                    bottom: 0,
-                    width: itemWidth,
-                    child: DecoratedBox(decoration: activeLensDeco),
-                  ),
-                ],
-              ),
-            ),
-            Row(
-              children: [
-                for (var i = 0; i < items.length; i++)
-                  Expanded(
-                    child: Semantics(
-                      selected: i == activeIdx,
-                      button: true,
-                      label: items[i].semanticsLabel ?? items[i].label,
-                      child: MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GrassBagSpringTap(
-                          key: ValueKey('scripting-tab-item-$i'),
-                          pressedScale: 0.96,
-                          haptic: true,
-                          onTap: () => onSelected(i),
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(
-                              vertical: floating ? 6.5 : 4.5,
-                              horizontal: 6.0,
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    Icon(
-                                      items[i].icon,
-                                      size: floating ? 21.5 : 22.0,
-                                      color: i == activeIdx ? accent : inactiveColor,
+    final tabsRow = Row(
+      children: [
+        for (var i = 0; i < count; i++)
+          Expanded(
+            child: Semantics(
+              selected: i == activeIdx,
+              button: true,
+              label: widget.items[i].semanticsLabel ?? widget.items[i].label,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GrassBagSpringTap(
+                  key: ValueKey('scripting-tab-item-$i'),
+                  pressedScale: 0.95,
+                  haptic: true,
+                  onTap: () {
+                    final reduce = theme.reduceMotion ||
+                        MediaQuery.disableAnimationsOf(context);
+                    _dragCtrl.animateToValue(i.toDouble(), reduceMotion: reduce);
+                    widget.onSelected(i);
+                  },
+                  child: Center(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        vertical: floating ? 4.5 : 4.0,
+                        horizontal: 4.0,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Icon(
+                                widget.items[i].icon,
+                                size: floating ? 21.5 : 22.0,
+                                color: i == activeIdx ? accent : inactiveColor,
+                              ),
+                              if (_hasBadge(widget.items[i].badge))
+                                Positioned(
+                                  right: -11,
+                                  top: -3,
+                                  child: Container(
+                                    height: 15.5,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4.5,
                                     ),
-                                    if (_hasBadge(items[i].badge))
-                                      Positioned(
-                                        right: -11,
-                                        top: -3,
-                                        child: Container(
-                                          height: 15.5,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 4.5,
-                                          ),
-                                          constraints: const BoxConstraints(minWidth: 15.5),
-                                          decoration: ShapeDecoration(
-                                            color: theme.colors.error,
-                                            shape: StadiumBorder(
-                                              side: BorderSide(
-                                                color: theme.isDark
-                                                    ? theme.colors.surfaceSolid
-                                                        .withValues(alpha: 0.85)
-                                                    : Colors.white.withValues(alpha: 0.92),
-                                                width: 1.0,
-                                              ),
-                                            ),
-                                          ),
-                                          alignment: Alignment.center,
-                                          child: Text(
-                                            items[i].badge!.trim(),
-                                            style: TextStyle(
-                                              fontSize: 9.0,
-                                              fontWeight: FontWeight.w700,
-                                              height: 1.0,
-                                              fontFeatures: const [
-                                                FontFeature.tabularFigures(),
-                                              ],
-                                              color: badgeFg,
-                                            ),
-                                          ),
+                                    constraints:
+                                        const BoxConstraints(minWidth: 15.5),
+                                    decoration: ShapeDecoration(
+                                      color: theme.colors.error,
+                                      shape: StadiumBorder(
+                                        side: BorderSide(
+                                          color: theme.isDark
+                                              ? theme.colors.surfaceSolid
+                                                  .withValues(alpha: 0.85)
+                                              : Colors.white
+                                                  .withValues(alpha: 0.92),
+                                          width: 1.0,
                                         ),
                                       ),
-                                  ],
-                                ),
-                                const SizedBox(height: 3.0),
-                                Text(
-                                  items[i].label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 10.5 * theme.typography.scale,
-                                    fontWeight: i == activeIdx
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
-                                    letterSpacing: -0.1,
-                                    fontFamily: theme.typography.fontFamilyName,
-                                    color: i == activeIdx ? accent : inactiveColor,
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      widget.items[i].badge!.trim(),
+                                      style: TextStyle(
+                                        fontSize: 9.0,
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.0,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                        color: badgeFg,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 2.5),
+                          Text(
+                            widget.items[i].label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5 * theme.typography.scale,
+                              fontWeight: i == activeIdx
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              letterSpacing: -0.1,
+                              fontFamily: theme.typography.fontFamilyName,
+                              color: i == activeIdx ? accent : inactiveColor,
                             ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
-              ],
+                ),
+              ),
             ),
-          ],
+          ),
+      ],
+    );
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final totalW = box.maxWidth.isFinite ? box.maxWidth : 320.0;
+        final itemWidth = totalW / count;
+        final pillHeight = box.maxHeight.isFinite && box.maxHeight > 0
+            ? box.maxHeight
+            : (floating ? 55.0 : 48.0);
+
+        double indexFromLocalDx(double dx) {
+          final raw = (dx / itemWidth) - 0.5;
+          final clamped = raw.clamp(0.0, _maxIdx.toDouble());
+          return isRtl ? (_maxIdx - clamped) : clamped;
+        }
+
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (details) {
+            if (count <= 1) return;
+            _dragging = true;
+            _lastHapticIdx = activeIdx;
+            final reduce =
+                theme.reduceMotion || MediaQuery.disableAnimationsOf(ctx);
+            _dragCtrl.press(reduceMotion: reduce);
+            final nextVal = indexFromLocalDx(details.localPosition.dx);
+            _dragCtrl.updateValue(nextVal, reduceMotion: reduce);
+          },
+          onHorizontalDragUpdate: (details) {
+            if (!_dragging) return;
+            final reduce =
+                theme.reduceMotion || MediaQuery.disableAnimationsOf(ctx);
+            final nextVal = indexFromLocalDx(details.localPosition.dx);
+            final rounded = nextVal.round().clamp(0, count - 1);
+            if (_lastHapticIdx != rounded) {
+              _lastHapticIdx = rounded;
+              HapticFeedback.selectionClick();
+            }
+            _dragCtrl.updateValue(nextVal, reduceMotion: reduce);
+          },
+          onHorizontalDragEnd: (details) {
+            if (!_dragging) return;
+            _dragging = false;
+            _lastHapticIdx = null;
+            final reduce =
+                theme.reduceMotion || MediaQuery.disableAnimationsOf(ctx);
+            final rawVx = details.primaryVelocity ?? 0.0;
+            final vxSeg =
+                itemWidth > 0 ? ((isRtl ? -rawVx : rawVx) / itemWidth) : 0.0;
+            final projected =
+                (_dragCtrl.targetValue + vxSeg * 0.06).round().clamp(0, count - 1);
+            _dragCtrl.settleTo(
+              projected.toDouble(),
+              normalizedVelocity: vxSeg.clamp(-8.0, 8.0),
+              reduceMotion: reduce,
+            );
+            if (projected != activeIdx) {
+              widget.onSelected(projected);
+            }
+          },
+          onHorizontalDragCancel: () {
+            if (!_dragging) return;
+            _dragging = false;
+            _lastHapticIdx = null;
+            final reduce =
+                theme.reduceMotion || MediaQuery.disableAnimationsOf(ctx);
+            _dragCtrl.settleTo(activeIdx.toDouble(), reduceMotion: reduce);
+          },
+          child: ListenableBuilder(
+            listenable: _dragCtrl,
+            child: tabsRow,
+            builder: (context, rowChild) {
+              final cur = _dragCtrl.value.clamp(-0.08, _maxIdx + 0.08);
+              final visualCur = isRtl ? (_maxIdx - cur) : cur;
+              final press = _dragCtrl.pressProgress;
+              final velMag = (_dragCtrl.velocity.abs() / 6.0).clamp(0.0, 1.0);
+              final sx = (_dragCtrl.scaleX /
+                      (1.0 - (velMag * 0.16).clamp(0.0, 0.14)))
+                  .clamp(0.95, 1.22);
+              final sy = (_dragCtrl.scaleY *
+                      (1.0 - (velMag * 0.10).clamp(0.0, 0.10)))
+                  .clamp(0.90, 1.16);
+              final restingAlpha = (1.0 - press * 0.85).clamp(0.0, 1.0);
+
+              // Calm luminous iOS 26/27 resting droplet behind tab labels (zero
+              // double-refraction over the outer Liquid Glass Dock!), while
+              // Layer 3 below lifts into a real Kyant magnifying lens on press/drag.
+              final Widget restingDroplet = buildStaticRestingLens(restingAlpha);
+
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (restingAlpha > 0.01)
+                    Positioned(
+                      left: itemWidth * visualCur,
+                      top: 0,
+                      bottom: 0,
+                      width: itemWidth,
+                      child: IgnorePointer(
+                        child: Transform(
+                          alignment: Alignment.center,
+                          transform: Matrix4.identity()
+                            ..scaleByDouble(sx, sy, 1.0, 1.0),
+                          child: restingDroplet,
+                        ),
+                      ),
+                    ),
+                  rowChild!,
+                  if (floating && press > 0.005 && (isKyant || isWebOptical))
+                    Positioned(
+                      left: itemWidth * visualCur - 4.0 * press,
+                      top: -3.0 * press,
+                      width: itemWidth + 8.0 * press,
+                      height: pillHeight + 6.0 * press,
+                      child: IgnorePointer(
+                        child: Transform(
+                          alignment: Alignment.center,
+                          transform: Matrix4.identity()
+                            ..scaleByDouble(sx, sy, 1.0, 1.0),
+                          child: isKyant
+                              ? KyantLiquidGlass(
+                                  style: KyantLiquidGlassStyle.liftedLens(
+                                    t,
+                                    pressProgress: press,
+                                    baseRefractionHeight: 11.0,
+                                    baseRefractionAmount: 20.0,
+                                    opticalStrength: opticalStrength,
+                                    reduceDispersion: reduceDispersion,
+                                    meltWhiteSurface: false,
+                                    highlightKind:
+                                        KyantHighlightKind.defaultSpecular,
+                                  ),
+                                  isCapsule: true,
+                                  markAsGlassAncestor: false,
+                                  child: const SizedBox.expand(),
+                                )
+                              : GrassBagWebLiquidGlass(
+                                  style: GrassBagWebGlassStyle.liftedLens(
+                                    t,
+                                    pressProgress: press,
+                                    baseRefractionHeight: 11.0,
+                                    baseRefractionAmount: 20.0,
+                                    opticalStrength: opticalStrength,
+                                    reduceDispersion: reduceDispersion,
+                                    meltWhiteSurface: false,
+                                    highlightKind:
+                                        KyantHighlightKind.defaultSpecular,
+                                  ),
+                                  isCapsule: true,
+                                  markAsGlassAncestor: false,
+                                  child: const SizedBox.expand(),
+                                ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
         );
       },
     );
@@ -2360,16 +2507,12 @@ class _ScriptingInteractiveSheetState extends State<ScriptingInteractiveSheet> {
       );
     }
 
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: widget.tier);
     return ScriptingIos27GlassSurface(
       theme: theme,
       tier: widget.tier,
       borderRadius: topRadius,
-      blurSigma: usesGlass ? theme.surface.glassBlur.clamp(22.0, 30.0) : 0.0,
-      lightTopAlpha: 0.80,
-      lightBottomAlpha: 0.72,
-      darkTopAlpha: 0.72,
-      darkBottomAlpha: 0.64,
+      clearGlass: false,
+      useSheetSettings: true,
       elevatedShadow: true,
       child: content,
     );

@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
-import 'package:grassbag/theme/grassbag_ios27_primitives.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/features/mini_apps_page.dart';
@@ -264,8 +263,8 @@ void main() {
       await _settleFrames(tester, count: 8);
       expect(tester.takeException(), isNull);
 
-      // Verify editorial components: horizontal edge fade pills, ReorderableList, FloatingActionBar
-      expect(find.byType(GrassBagEdgeFadeMask), findsWidgets);
+      // Verify editorial components: Liquid Glass filter pills, ReorderableList, FloatingActionBar
+      expect(find.byType(GrassBagGlassPillButton), findsWidgets);
       expect(find.byType(ScriptingReorderableList), findsOneWidget);
       expect(find.byType(ScriptingFloatingActionBar), findsOneWidget);
       expect(find.textContaining('设计中的设计'), findsOneWidget);
@@ -360,6 +359,9 @@ void main() {
       expect(find.textContaining('75%'), findsWidgets);
 
       // Tap 撤销 -> reverts back to 50%
+      // Scroll back to top so ToastBanner clears the floating nav bar, then undo check-in
+      await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, 320));
+      await _settleFrames(tester, count: 4);
       await tester.tap(find.text('撤销'));
       await _settleFrames(tester, count: 10);
       expect(find.textContaining('50%'), findsWidgets);
@@ -509,5 +511,192 @@ void main() {
         isTrue,
       );
     });
+  });
+
+  group('Real Hardware Liquid Glass Engine Integration (M3-D v2)', () {
+    testWidgets(
+      '澄息 mounts real KyantLiquidGlass/GrassBagGlass across Dock, SegmentedControl, AudioPlayerBar, Stepper, Switch, Slider, Capsule, and Sheet',
+      (tester) async {
+        _configureMobileViewport(tester);
+        GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = true;
+        addTearDown(() => GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = null);
+
+        final ctrl = GrassBagController();
+        ctrl.setGlassTier(GrassBagGlassTier.liquid);
+        final container = ProviderContainer(
+          overrides: [appProvider.overrideWith((_) => ctrl)],
+        );
+        addTearDown(container.dispose);
+
+        final pkg = findFlagshipMiniAppById('calm-breath')!;
+        await tester.pumpWidget(
+          _wrapMiniAppHost(
+            GbMiniAppHostRunner(package: pkg),
+            brightness: Brightness.dark,
+            tier: GrassBagGlassTier.liquid,
+            container: container,
+          ),
+        );
+        await _settleFrames(tester, count: 8);
+        expect(tester.takeException(), isNull);
+
+        // 1. Floating iOS 26/27 Liquid Glass Dock mounts real KyantInteractiveGlassSurface + KyantLiquidGlass droplet
+        final dockFinder = find.byKey(const ValueKey('scripting-floating-tab-bar'));
+        expect(dockFinder, findsOneWidget);
+        expect(
+          find.descendant(of: dockFinder, matching: find.byType(KyantInteractiveGlassSurface)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: dockFinder, matching: find.byType(KyantLiquidGlass)),
+          findsOneWidget,
+        );
+
+        // 2. Top-right floating capsule mounts real GrassBagGlass -> KyantLiquidGlass
+        final capsuleFinder = find.byKey(const ValueKey('mini_app_top_right_capsule'));
+        expect(capsuleFinder, findsOneWidget);
+        expect(
+          find.descendant(of: find.byType(MiniAppFloatingCapsule), matching: find.byType(GrassBagGlass)),
+          findsOneWidget,
+        );
+
+        // 3. AudioPlayerBar, Slider, and Toggle mount real GrassBagGlass / GrassBagGlassSlider / GrassBagGlassSwitch
+        final audioFinder = find.byType(ScriptingAudioPlayerBar);
+        expect(audioFinder, findsOneWidget);
+        expect(
+          find.descendant(of: audioFinder, matching: find.byType(GrassBagGlass)),
+          findsOneWidget,
+        );
+        expect(find.byType(GrassBagGlassSlider), findsWidgets);
+        expect(find.byType(GrassBagGlassSwitch), findsWidgets);
+
+        // 4. Switch to 呼吸 tab -> SegmentedControl mounts real GrassBagSegmentedControl / KyantLiquidSegmentedControl, Stepper mounts GrassBagGlass
+        await tester.tap(find.text('呼吸'));
+        await _settleFrames(tester, count: 6);
+        final segFinder = find.byType(ScriptingIos27SegmentedControl);
+        expect(segFinder, findsOneWidget);
+        expect(
+          find.descendant(of: segFinder, matching: find.byType(GrassBagSegmentedControl)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: segFinder, matching: find.byType(KyantLiquidSegmentedControl)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: find.byType(GbAppleHigStepper), matching: find.byType(GrassBagGlass)),
+          findsOneWidget,
+        );
+
+        // 5. Open breath Sheet -> InteractiveSheet mounts real GrassBagGlass
+        await tester.ensureVisible(find.text('开始呼吸引导'));
+        await tester.tap(find.text('开始呼吸引导'));
+        await _settleFrames(tester, count: 6);
+        final sheetFinder = find.byKey(const ValueKey('scripting-interactive-sheet-surface'));
+        expect(sheetFinder, findsOneWidget);
+        expect(
+          find.descendant(of: sheetFinder, matching: find.byType(GrassBagGlass)),
+          findsWidgets,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      '拾页 (editorial) and 脉搏 (minimalFlat) preserve content surfaces while mounting real Liquid Glass on Dock, FloatingActionBar, Capsules, Chips, and Back Pill',
+      (tester) async {
+        _configureMobileViewport(tester);
+        GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = true;
+        addTearDown(() => GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = null);
+
+        final ctrl = GrassBagController();
+        ctrl.setGlassTier(GrassBagGlassTier.liquid);
+        final container = ProviderContainer(
+          overrides: [appProvider.overrideWith((_) => ctrl)],
+        );
+        addTearDown(container.dispose);
+
+        // 1. 拾页 (editorial): real Liquid Glass FloatingActionBar, Chips, Capsule, and pushed Back Pill / Title Capsule
+        final pagePick = findFlagshipMiniAppById('page-pick')!;
+        await tester.pumpWidget(
+          _wrapMiniAppHost(
+            GbMiniAppHostRunner(package: pagePick),
+            brightness: Brightness.light,
+            tier: GrassBagGlassTier.liquid,
+            container: container,
+          ),
+        );
+        await _settleFrames(tester, count: 8);
+        expect(tester.takeException(), isNull);
+
+        expect(
+          find.descendant(
+            of: find.byType(ScriptingFloatingActionBar),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(MiniAppFloatingCapsule),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(GrassBagGlassPillButton), findsWidgets);
+
+        // Push reading detail page -> verify real Liquid Glass breadcrumb back pill & inline title capsule
+        await tester.tap(find.textContaining('留白并非空无一物').first);
+        await _settleFrames(tester, count: 8);
+        expect(
+          find.byKey(const ValueKey('scripting-nav-breadcrumb-back')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('scripting-collapsible-nav-title-capsule')),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+
+        // 2. 脉搏 (minimalFlat): real Liquid Glass Dock + FloatingActionBar + Capsule
+        final pulse = findFlagshipMiniAppById('pulse-habits')!;
+        await tester.pumpWidget(
+          _wrapMiniAppHost(
+            GbMiniAppHostRunner(
+              key: const ValueKey('pulse-liquid-verify'),
+              package: pulse,
+            ),
+            brightness: Brightness.light,
+            tier: GrassBagGlassTier.liquid,
+            container: container,
+          ),
+        );
+        await _settleFrames(tester, count: 8);
+        expect(tester.takeException(), isNull);
+
+        final pulseDock = find.byKey(const ValueKey('scripting-floating-tab-bar'));
+        expect(pulseDock, findsOneWidget);
+        expect(
+          find.descendant(of: pulseDock, matching: find.byType(KyantInteractiveGlassSurface)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(ScriptingFloatingActionBar),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(MiniAppFloatingCapsule),
+            matching: find.byType(GrassBagGlass),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

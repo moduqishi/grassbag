@@ -673,7 +673,7 @@ class ScriptingFloatingActionBar extends StatelessWidget {
 
     if (rowChildren.isEmpty) return const SizedBox.shrink();
 
-    final isCapsule = style.controlRadius() >= 900.0;
+    final isCapsule = usesGlass || style.controlRadius() >= 900.0;
     final resolvedRadius = isCapsule ? 999.0 : style.scaleRadius(16.0);
 
     Widget bar = _ScriptingRealLiquidGlassSurface(
@@ -683,7 +683,7 @@ class ScriptingFloatingActionBar extends StatelessWidget {
       isPill: isCapsule,
       borderRadius: resolvedRadius,
       elevated: false,
-      clearGlass: true,
+      clearGlass: false,
       interactiveGlow: true,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
       child: Row(
@@ -1526,6 +1526,7 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
       borderRadius: radiusValue,
       elevated: false,
       clearGlass: false,
+      interactiveGlow: true,
       useBackdropFilter: useBackdropFilter,
       padding: const EdgeInsets.fromLTRB(15, 14, 15, 12),
       child: content,
@@ -1775,7 +1776,9 @@ class ScriptingToastBanner extends StatelessWidget {
     final hasSubtitle = subtitle != null && subtitle!.trim().isNotEmpty;
     final hasAction =
         actionLabel != null && actionLabel!.trim().isNotEmpty && onAction != null;
-    final isCapsule = !hasSubtitle && style.controlRadius() >= 900.0;
+    final isCapsule = !hasSubtitle &&
+        (miniAppShellUsesBackdropGlass(theme, tier: tier) ||
+            style.controlRadius() >= 900.0);
     final radiusValue = isCapsule ? 999.0 : style.scaleRadius(18.0);
 
     Widget banner = Semantics(
@@ -1788,7 +1791,7 @@ class ScriptingToastBanner extends StatelessWidget {
         isPill: isCapsule,
         borderRadius: radiusValue,
         elevated: false,
-        clearGlass: true,
+        clearGlass: false,
         padding: EdgeInsets.symmetric(
           horizontal: 14,
           vertical: hasSubtitle ? 10 : 9,
@@ -2190,13 +2193,11 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
+    final effectiveTier = resolveMiniAppFloatingGlassTier(theme, tier: tier);
+    final usesGlass = effectiveTier != GrassBagGlassTier.solid;
     final resolvedRadius = isPill ? 999.0 : borderRadius;
 
     if (usesGlass && useBackdropFilter) {
-      final effectiveTier = theme.surfaceStyle == MiniAppSurfaceStyle.frosted
-          ? GrassBagGlassTier.frosted
-          : tier;
       return GrassBagGlass(
         tier: effectiveTier,
         borderRadius: resolvedRadius,

@@ -887,6 +887,7 @@ MiniAppThemeData refineMiniAppShellTheme(
     reduceTransparency: resolved.reduceTransparency,
     reduceMotion: resolved.reduceMotion,
     glassTier: resolved.glassTier,
+    floatingGlassTier: resolved.floatingGlassTier,
     allowUserOverride: resolved.allowUserOverride,
     radiusScale: resolved.radiusScale,
     typographyScale: resolved.typographyScale,
@@ -2257,7 +2258,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           hostTheme,
           miniTokens,
         );
-        final effectiveGlassTier = resolvedTheme.glassTier;
+        final effectiveGlassTier = resolvedTheme.floatingGlassTier;
 
         Widget wrapMiniAppTheme(Widget child) => MiniAppThemeScope(
               theme: resolvedTheme,
@@ -2713,7 +2714,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       hostTheme,
       miniTokens,
     );
-    final effectiveGlassTier = resolvedTheme.glassTier;
+    final effectiveGlassTier = resolvedTheme.floatingGlassTier;
     final hostMap = _buildHostContext(appState);
 
     return MiniAppThemeScope(

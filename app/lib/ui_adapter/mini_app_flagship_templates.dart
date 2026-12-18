@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show Color;
 
 import 'mini_app_theme.dart';
 import 'ui_protocol.dart';
@@ -236,6 +237,8 @@ const String _calmBreathIndexTsx = r'''import {
   Badge,
   Stepper,
   SegmentedControl,
+  Toggle,
+  Slider,
   Gauge,
   Chart,
   MediaCard,
@@ -281,6 +284,9 @@ export default function App() {
   const [trackIndex, setTrackIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(210);
+  const [spatialDepth, setSpatialDepth] = useState<number>(68);
+  const [sleepFadeOut, setSleepFadeOut] = useState<boolean>(true);
+  const [breathHaptics, setBreathHaptics] = useState<boolean>(true);
   const [toastMsg, setToastMsg] = useState<string>("");
   const [toastTone, setToastTone] = useState<string>("info");
 
@@ -494,6 +500,26 @@ export default function App() {
                 );
               })}
             </Section>
+
+            <Section header="空间声场与助眠">
+              <Slider
+                label="空间环绕深度"
+                unit="%"
+                min={0}
+                max={100}
+                value={spatialDepth}
+                onChanged={(v) => setSpatialDepth(Math.round(Number(v) || 0))}
+              />
+              <Toggle
+                title="睡前渐弱淡出"
+                subtitle="倒计时结束前 2 分钟自动柔和降噪"
+                value={sleepFadeOut}
+                onChanged={(v) => {
+                  setSleepFadeOut(Boolean(v));
+                  HapticFeedback.selection();
+                }}
+              />
+            </Section>
           </VStack>
         </NavigationStack>
       </Tab>
@@ -550,6 +576,20 @@ export default function App() {
               systemImage="moon.stars"
               action={openBreathGuide}
             />
+
+            <Section header="引导体验设定">
+              <Toggle
+                title="节拍轻触反馈"
+                subtitle="每次吸气、屏息与呼气切换时轻振提示"
+                value={breathHaptics}
+                onChanged={(v) => {
+                  setBreathHaptics(Boolean(v));
+                  HapticFeedback.selection();
+                }}
+              />
+              <LabeledContent label="推荐搭配声景" value={currentTrack.title} />
+              <LabeledContent label="单轮呼吸耗时" value={String(Math.round(totalBreathSec / Math.max(1, rounds))) + " 秒"} />
+            </Section>
           </VStack>
         </NavigationStack>
       </Tab>
@@ -818,6 +858,7 @@ const String _pagePickIndexTsx = r'''import {
   Button,
   Badge,
   TextField,
+  Chip,
   Chips,
   ReorderableList,
   FloatingActionBar,
@@ -1003,30 +1044,15 @@ export default function App() {
           {PAGE_PICK_CATEGORIES.map((cat) => {
             const active = category === cat;
             return (
-              <VStack
+              <Chip
                 key={cat}
-                padding={{ horizontal: 14, vertical: 7 }}
-                onTapGesture={() => {
+                label={cat}
+                selected={active}
+                onTap={() => {
                   setCategory(cat);
                   HapticFeedback.selection();
                 }}
-                style={{
-                  borderRadius: 999,
-                  backgroundColor: active ? theme.colors.accent : theme.colors.surfaceSolid,
-                  borderWidth: active ? 0 : 0.5,
-                  borderColor: theme.colors.border,
-                }}
-              >
-                <Text
-                  font="caption"
-                  style={{
-                    color: active ? theme.colors.onAccent : theme.colors.text,
-                    fontWeight: active ? "600" : "500",
-                  }}
-                >
-                  {cat}
-                </Text>
-              </VStack>
+              />
             );
           })}
         </ScrollView>
@@ -1274,6 +1300,7 @@ const String _pulseHabitsIndexTsx = r'''import {
   Button,
   Badge,
   TextField,
+  Chip,
   Chips,
   ProgressView,
   Chart,
@@ -1555,6 +1582,18 @@ export default function App() {
                 setAddSheetOpen(true);
               }}
             />
+
+            <Section header="连胜能量条">
+              {habits.map((habit) => (
+                <VStack key={"today-bar-" + habit.id} spacing={5}>
+                  <LabeledContent
+                    label={habit.title}
+                    value={String(habit.streak) + " 天连胜"}
+                  />
+                  <ProgressView value={Math.min(1, habit.streak / 21)} />
+                </VStack>
+              ))}
+            </Section>
           </VStack>
         </NavigationStack>
       </Tab>
@@ -1598,30 +1637,15 @@ export default function App() {
               {PULSE_HABIT_TAGS.map((tag) => {
                 const active = selectedTag === tag;
                 return (
-                  <VStack
+                  <Chip
                     key={tag}
-                    padding={{ horizontal: 14, vertical: 7 }}
-                    onTapGesture={() => {
+                    label={tag}
+                    selected={active}
+                    onTap={() => {
                       setSelectedTag(tag);
                       HapticFeedback.selection();
                     }}
-                    style={{
-                      borderRadius: 999,
-                      backgroundColor: active ? theme.colors.accent : theme.colors.surfaceSolid,
-                      borderWidth: active ? 0 : 0.5,
-                      borderColor: theme.colors.border,
-                    }}
-                  >
-                    <Text
-                      font="caption"
-                      style={{
-                        color: active ? theme.colors.onAccent : theme.colors.text,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {tag}
-                    </Text>
-                  </VStack>
+                  />
                 );
               })}
             </ScrollView>
@@ -1744,9 +1768,24 @@ final List<GbMiniAppPackage> kFlagshipMiniApps = <GbMiniAppPackage>[
       colorScheme: MiniAppColorSchemePreference.system,
       accentColor: '#0A84FF',
       glassBlur: 20.0,
-      glassOpacity: 0.76,
+      glassOpacity: 0.72,
       radiusScale: 1.0,
       allowUserOverride: true,
+      background: MiniAppBackgroundConfig(
+        type: MiniAppBackgroundType.ambientGradient,
+        dark: MiniAppBackgroundTone(
+          top: Color(0xFF14243B),
+          bottom: Color(0xFF0E1728),
+          glow: Color(0x664DA6E8),
+          glowSecondary: Color(0x525F74E6),
+        ),
+        light: MiniAppBackgroundTone(
+          top: Color(0xFFEAF3FC),
+          bottom: Color(0xFFE3EEF9),
+          glow: Color(0x887ABCF2),
+          glowSecondary: Color(0x709BB5F4),
+        ),
+      ),
     ),
     files: <String, String>{
       'script.json': _encodeScriptJson(const <String, dynamic>{

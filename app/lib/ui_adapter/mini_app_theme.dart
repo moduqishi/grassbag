@@ -1643,6 +1643,7 @@ class MiniAppThemeData {
     required this.reduceTransparency,
     required this.reduceMotion,
     required this.glassTier,
+    GrassBagGlassTier? floatingGlassTier,
     required this.allowUserOverride,
     required this.radiusScale,
     required this.typographyScale,
@@ -1651,7 +1652,7 @@ class MiniAppThemeData {
     required this.spacing,
     required this.typography,
     required this.surface,
-  });
+  }) : floatingGlassTier = floatingGlassTier ?? glassTier;
 
   final MiniAppThemePreset preset;
   final Brightness brightness;
@@ -1668,6 +1669,15 @@ class MiniAppThemeData {
   final bool reduceTransparency;
   final bool reduceMotion;
   final GrassBagGlassTier glassTier;
+
+  /// Real optical glass tier for Layer-2 floating chrome (Dock TabBar, top
+  /// navigation capsules, FloatingActionBar, sheets, toasts, and glass controls).
+  ///
+  /// Preserves real hardware Liquid Glass across `editorial`, `minimalFlat`, and
+  /// `solidNative` content presets while still honoring mandatory accessibility
+  /// and thermal solid-tier guardrails (`highContrast`, `reduceTransparency`,
+  /// `hostGlassTier == solid`).
+  final GrassBagGlassTier floatingGlassTier;
   final bool allowUserOverride;
   final double radiusScale;
   final double typographyScale;
@@ -1697,6 +1707,7 @@ class MiniAppThemeData {
         'reduceTransparency': reduceTransparency,
         'highContrast': highContrast,
         'glassTier': glassTier.name,
+        'floatingGlassTier': floatingGlassTier.name,
         'allowUserOverride': allowUserOverride,
         'borderWidth': surface.borderWidth,
         'paintTopSheen': surface.paintTopSheen,
@@ -1769,6 +1780,7 @@ class MiniAppThemeData {
           reduceTransparency == other.reduceTransparency &&
           reduceMotion == other.reduceMotion &&
           glassTier == other.glassTier &&
+          floatingGlassTier == other.floatingGlassTier &&
           allowUserOverride == other.allowUserOverride &&
           radiusScale == other.radiusScale &&
           typographyScale == other.typographyScale &&
@@ -1790,6 +1802,7 @@ class MiniAppThemeData {
         reduceTransparency,
         reduceMotion,
         glassTier,
+        floatingGlassTier,
         allowUserOverride,
         radiusScale,
         typographyScale,
@@ -1909,6 +1922,8 @@ abstract final class MiniAppThemeResolver {
                 hostGlassTier == GrassBagGlassTier.frosted
             ? GrassBagGlassTier.frosted
             : GrassBagGlassTier.liquid);
+    final GrassBagGlassTier effectiveFloatingGlassTier =
+        forceSolid ? GrassBagGlassTier.solid : hostGlassTier;
 
     // Resolve accent color (userOverride -> runtime/config accentColor -> legacyAccent -> preset default).
     final Color? userAccent = activeUser.accentColor != null
@@ -2195,6 +2210,7 @@ abstract final class MiniAppThemeResolver {
       reduceTransparency: effectiveReduceTransparency,
       reduceMotion: reduceMotion,
       glassTier: effectiveGlassTier,
+      floatingGlassTier: effectiveFloatingGlassTier,
       allowUserOverride: allowOverride,
       radiusScale: clampedRadiusScale,
       typographyScale: clampedTypographyScale,

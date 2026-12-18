@@ -1634,7 +1634,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
           children: [
             Expanded(
               child: Text(
-                _advancedYaml ? '完整 Cordis Patch YAML' : '人设系统提示词 (Persona Prefix)',
+                _advancedYaml ? '完整配置 Patch YAML' : '人设系统提示词 (Persona Prefix)',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),

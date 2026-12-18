@@ -102,7 +102,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于发现并连接局域网内的 DeepSeek Harness 服务。</string>
+	<string>用于发现并连接局域网内的 GrassBag 主机服务。</string>
 	<key>NSLocationUsageDescription</key>
 	<string>小程序经你授权后可使用位置信息提供本地服务。</string>
 	<key>NSMainNibFile</key>

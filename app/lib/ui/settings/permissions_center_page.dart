@@ -1396,7 +1396,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                             : '等待配对中 · 点击查看步骤')
                         : (adb.hasSavedKeypair
                             ? '已保存密钥 · 开启无线调试自动重连'
-                            : 'Android 11+ 免电脑，通知栏直输配对码')),
+                            : 'Android 11+ 免电脑，通知栏输配对码')),
               ),
               trailing: _PermBadge(
                 label: adb.adbConnected
@@ -1433,7 +1433,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                     ? '自动开启无障碍、悬浮窗、电池白名单、存储与通知'
                     : (canOfflineSelfHealA11y
                         ? '已持本机授权 · 可直接修复无障碍'
-                        : '完成上方 Shizuku 或无线调试授权后可用'),
+                        : '需先完成 Shizuku 或无线调试授权'),
               ),
               trailing: _PermBadge(
                 label: adb.grantAllBusy

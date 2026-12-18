@@ -726,8 +726,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               color: t.primary,
               title: '本机运行环境',
               desc: _isIosDevice
-                  ? '本地运行 Alpine 与 DSH，无需电脑。'
-                  : '本地运行 Ubuntu 与 DSH，离线可用。',
+                  ? '本地运行轻量引擎，无需电脑。'
+                  : '本地运行容器引擎，离线可用。',
             ),
             (
               icon: CupertinoIcons.desktopcomputer,
@@ -750,8 +750,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             (
               icon: CupertinoIcons.desktopcomputer,
               color: t.primary,
-              title: '直连 DeepSeek Harness',
-              desc: '填入 `dsh web` 地址即可接入，无需插件。',
+              title: '直连电脑与服务器',
+              desc: '局域网自动发现，或填入主机地址即可连接。',
             ),
             (
               icon: CupertinoIcons.sparkles,
@@ -767,123 +767,126 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             ),
           ];
 
-    return SingleChildScrollView(
-      physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: isWide ? 560 : double.infinity),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const SizedBox(height: 10),
-              // Hero Kinetic Mascot (GrassBagAnimatedLogo paints its own radial bloom — no double halo!)
-              Center(
-                child: GrassBagAnimatedLogo(
-                  size: 114,
-                  duration: const Duration(milliseconds: 1120),
-                  autoPlay: !widget.isFirstLaunch,
-                  ambientFloat: false,
-                ),
+    return LayoutBuilder(
+      builder: (context, viewport) {
+        final minContentHeight = math.max(0.0, viewport.maxHeight - 24.0);
+        return SingleChildScrollView(
+          physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: isWide ? 560 : double.infinity,
+                minHeight: minContentHeight,
               ),
-              const SizedBox(height: 14),
-              // Eyebrow glass capsule
-              Center(
-                child: GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  tintColor: t.primarySoft,
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
-                  child: Text(
-                    'DEEPSEEK HARNESS',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1.0,
-                      color: t.primary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '欢迎使用 GrassBag',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 29,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.7,
-                  height: 1.16,
-                  color: t.text,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _isMobileContainerDevice
-                    ? '连主机、配模型，即可开始对话。'
-                    : '连主机、验模型，即可开始对话。',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.48,
-                  color: t.text2,
-                ),
-              ),
-              const SizedBox(height: 24),
-              // 3 Staggered Frosted Value Cards
-              for (int i = 0; i < features.length; i++) ...[
-                _StaggeredEntrance(
-                  controller: _welcomeEntranceCtrl,
-                  start: 0.16 + i * 0.16,
-                  end: (0.64 + i * 0.16).clamp(0.0, 1.0),
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: i == features.length - 1 ? 0 : 10),
-                    child: GrassBagCard(
-                      borderRadius: 22,
-                      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
-                      child: Row(
-                        children: [
-                          GrassBagSquircleIcon(
-                            icon: features[i].icon,
-                            color: features[i].color,
-                            size: 42,
-                            iconSize: 20,
-                          ),
-                          const SizedBox(width: 13),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  features[i].title,
-                                  style: TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: t.text,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  features[i].desc,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    height: 1.42,
-                                    color: t.text2,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 6),
+                  // Apple-grade Squircle GrassBag Brand App Icon with subtle radial halo & glass rim
+                  const Center(child: _OnboardingHeroAppIcon()),
+                  const SizedBox(height: 16),
+                  // Eyebrow glass capsule
+                  Center(
+                    child: GrassBagFresnelGlassSurface(
+                      isPill: true,
+                      innerWell: true,
+                      tintColor: t.primarySoft,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4.5),
+                      child: Text(
+                        'AI WORKSPACE',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.15,
+                          color: t.primary,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ],
+                  const SizedBox(height: 10),
+                  Text(
+                    '欢迎使用 GrassBag',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.65,
+                      height: 1.18,
+                      color: t.text,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _isMobileContainerDevice
+                        ? '连主机、配模型，即可开始对话。'
+                        : '连主机、验模型，即可开始对话。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.45,
+                      color: t.text2,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  // 3 Staggered Frosted Value Cards
+                  for (int i = 0; i < features.length; i++) ...[
+                    _StaggeredEntrance(
+                      controller: _welcomeEntranceCtrl,
+                      start: 0.16 + i * 0.16,
+                      end: (0.64 + i * 0.16).clamp(0.0, 1.0),
+                      child: Padding(
+                        padding: EdgeInsets.only(bottom: i == features.length - 1 ? 0 : 11),
+                        child: GrassBagCard(
+                          borderRadius: 20,
+                          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13.5),
+                          child: Row(
+                            children: [
+                              GrassBagSquircleIcon(
+                                icon: features[i].icon,
+                                color: features[i].color,
+                                size: 42,
+                                iconSize: 20,
+                              ),
+                              const SizedBox(width: 13),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      features[i].title,
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.text,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      features[i].desc,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        height: 1.42,
+                                        color: t.text2,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 28),
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -1086,8 +1089,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                       children: [
                                         Text(
                                           _isMobileContainerDevice
-                                              ? '本机 DSH 环境'
-                                              : '本地 DeepSeek Harness',
+                                              ? '本机运行环境'
+                                              : '本机引擎',
                                           style: TextStyle(
                                             fontSize: 15,
                                             fontWeight: FontWeight.w600,
@@ -1120,7 +1123,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                             ? (cached
                                                 ? '已缓存，校验失败将重新下载。'
                                                 : '支持断点续传与完整性校验。')
-                                            : '首次使用将解压内置 Linux 与 DSH，无需下载。')
+                                            : '首次使用将解压内置运行环境，无需下载。')
                                     : '可连接本机 dsh web，或在右侧接入远程主机。',
                                   style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                                 ),
@@ -1266,7 +1269,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   GrassBagStatusBanner(
                                     tone: GrassBagBannerTone.ok,
                                     icon: CupertinoIcons.checkmark_circle_fill,
-                                    title: '已连接本机 DeepSeek Harness',
+                                    title: '已连接本机引擎',
                                     message: '${activeHost.address} · ${activeHost.latency}',
                                     padding: const EdgeInsets.all(11),
                                     borderRadius: 14,
@@ -1496,8 +1499,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       subtitle: envReady
                           ? (activeHost.isLocal
                               ? (_isMobileContainerDevice
-                                  ? '本机 DSH 引擎已连接'
-                                  : '本机 DSH (${activeHost.address})')
+                                  ? '本机引擎已连接'
+                                  : '本机引擎 (${activeHost.address})')
                               : '${activeHost.address} · ${activeHost.latency}')
                           : (_isMobileContainerDevice
                               ? '返回上一步部署本机环境或连接远程电脑'
@@ -1755,7 +1758,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               0 => GrassBagPrimaryGlassButton(
                   label: '开始配置',
                   icon: CupertinoIcons.arrow_right_circle_fill,
-                  height: 48,
+                  height: 50,
                   tier: tier,
                   onTap: () => _goToPage(1),
                 ),
@@ -1768,14 +1771,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               ? '继续使用本机'
                               : '继续使用远程主机 · ${activeHost.name}',
                       icon: CupertinoIcons.arrow_right_circle_fill,
-                      height: 48,
+                      height: 50,
                       tier: tier,
                       onTap: () => _goToPage(2),
                     )
                   : GrassBagSecondaryGlassButton(
                       label: '稍后配置',
                       icon: CupertinoIcons.arrow_right_circle,
-                      height: 48,
+                      height: 50,
                       tier: tier,
                       accentForeground: true,
                       onTap: () => _goToPage(2),
@@ -1784,7 +1787,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                   ? GrassBagPrimaryGlassButton(
                       label: _finishing ? '正在进入…' : '开始使用',
                       icon: CupertinoIcons.sparkles,
-                      height: 48,
+                      height: 50,
                       tier: tier,
                       enabled: !_finishing,
                       onTap: _finishing ? null : _finishOnboarding,
@@ -1794,7 +1797,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           ? '正在进入…'
                           : (envReady ? '稍后配置模型' : '先进入首页'),
                       icon: CupertinoIcons.arrow_right_circle,
-                      height: 48,
+                      height: 50,
                       tier: tier,
                       accentForeground: true,
                       enabled: !_finishing,
@@ -1803,6 +1806,140 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             },
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// High-craft Apple-style squircle brand app icon for the Welcome hero:
+/// soft radial ambient glow + layered porcelain/obsidian squircle tile + crisp
+/// top specular glass sheen + immediately visible vector GrassBag emblem.
+class _OnboardingHeroAppIcon extends StatelessWidget {
+  const _OnboardingHeroAppIcon();
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isDark = t.isDark;
+    const double iconBox = 96;
+    const double cornerRadius = 26;
+
+    final tileGradient = LinearGradient(
+      begin: const Alignment(-0.75, -0.9),
+      end: const Alignment(0.75, 0.9),
+      colors: isDark
+          ? [
+              Color.lerp(t.cardSolid, t.primary, 0.24)!,
+              Color.lerp(t.bgSolid, Colors.black, 0.12)!,
+            ]
+          : [
+              const Color(0xFFFFFFFF),
+              Color.lerp(const Color(0xFFF3F8FD), t.primary, 0.08)!,
+            ],
+    );
+
+    final rimColor = isDark
+        ? Colors.white.withValues(alpha: 0.22)
+        : Colors.white.withValues(alpha: 0.96);
+
+    return SizedBox(
+      width: 148,
+      height: 116,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          // Soft restrained radial ambient glow behind the squircle
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      t.primaryHi.withValues(alpha: isDark ? 0.30 : 0.22),
+                      t.primary.withValues(alpha: isDark ? 0.11 : 0.08),
+                      t.primary.withValues(alpha: 0.0),
+                    ],
+                    stops: const [0.0, 0.54, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // Smooth Gaussian elevation shadow (clean soft diffusion with zero hard lip)
+          Container(
+            width: iconBox,
+            height: iconBox,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(cornerRadius),
+              boxShadow: [
+                BoxShadow(
+                  color: t.primary.withValues(alpha: isDark ? 0.26 : 0.18),
+                  blurRadius: 28,
+                  spreadRadius: -4,
+                  offset: const Offset(0, 10),
+                ),
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.08),
+                  blurRadius: 14,
+                  spreadRadius: -2,
+                  offset: const Offset(0, 5),
+                ),
+              ],
+            ),
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(cornerRadius),
+              child: DecoratedBox(
+                decoration: BoxDecoration(gradient: tileGradient),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    // Subtle top-left glass specular sheen inside the squircle
+                    Positioned(
+                      top: -28,
+                      left: -18,
+                      right: -18,
+                      height: 64,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: RadialGradient(
+                              center: const Alignment(-0.2, -0.3),
+                              radius: 0.95,
+                              colors: [
+                                Colors.white.withValues(alpha: isDark ? 0.18 : 0.76),
+                                Colors.white.withValues(alpha: 0.0),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    // Crisp vector GrassBag emblem rendered immediately (never blank at frame 0)
+                    const GrassBagAnimatedLogo(
+                      size: 78,
+                      autoPlay: false,
+                      ambientFloat: false,
+                    ),
+                    // Fine outer glass highlight rim
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: ShapeDecoration(
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(cornerRadius),
+                              side: BorderSide(color: rimColor, width: 1.15),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

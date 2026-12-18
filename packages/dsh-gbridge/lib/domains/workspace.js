@@ -803,7 +803,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       ? body.title.trim()
       : (typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined);
     const created = await gateway.call('workspace/create', {
-      ...body,
       ...(reqPath ? { path: reqPath } : {}),
       ...(reqTitle ? { title: reqTitle } : {}),
     }, { peer });
@@ -1027,7 +1026,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.post('/fs/mkdir', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    const basePath = expandHomePath(String(body.path || homedir()));
+    if (body.path !== undefined && body.path !== null && typeof body.path !== 'string') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'path must be a string');
+    }
+    const basePath = expandHomePath(body.path || homedir());
     const { realTarget: safeBasePath } = await assertAllowedBrowsePath(basePath, peer);
     const childName = typeof body.name === 'string' ? body.name.trim() : '';
     if (childName && (childName.includes('/') || childName.includes('\\') || childName === '..' || childName === '.')) {
@@ -1039,7 +1041,6 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (gateway.has('directoryPicker/createDirectory')) {
       try {
         const result = await gateway.call('directoryPicker/createDirectory', {
-          ...body,
           path: safeBasePath,
           ...(childName ? { name: childName } : {}),
         }, { peer });
@@ -1638,16 +1639,50 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.post('/workspaces/:id/files/office-preview', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req);
-    const { sid } = await resolveWorkspaceScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    if (body.path !== undefined && body.path !== null && typeof body.path !== 'string') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'path must be a string');
+    }
+    if (body.filePath !== undefined && body.filePath !== null && typeof body.filePath !== 'string') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'filePath must be a string');
+    }
+    const reqSessionId = typeof body.sessionId === 'string' && body.sessionId.trim()
+      ? body.sessionId.trim()
+      : searchParams.get('sessionId');
+    const { sid, dirPath } = await resolveWorkspaceScope(params.id, reqSessionId, peer);
+    const reqPath = (typeof body.path === 'string' && body.path.trim())
+      ? body.path.trim()
+      : (searchParams.get('path')?.trim() || '');
+    const reqFilePath = typeof body.filePath === 'string' && body.filePath.trim()
+      ? body.filePath.trim()
+      : '';
+    for (const candidatePath of [reqPath, reqFilePath]) {
+      if (!candidatePath) continue;
+      if (dirPath) {
+        assertContainedWorkspacePath(dirPath, candidatePath);
+      } else if (candidatePath.split(/[\\/]/).includes('..')) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
+      }
+    }
     const ep = gateway.has('officeKit/render') ? 'officeKit/render' : 'officeToPdf/render';
     const rawPriority = body.priority;
     const priority = rawPriority === 'background' ? 'background' : 'foreground';
-    const result = await gateway.call(ep, {
+    const renderPayload = {
+      ...(reqPath ? { path: reqPath } : {}),
+      ...(reqFilePath ? { filePath: reqFilePath } : {}),
+      ...(typeof body.format === 'string' && body.format.trim() ? { format: body.format.trim() } : {}),
+      ...(typeof body.force === 'boolean' ? { force: body.force } : {}),
+      ...(typeof body.refresh === 'boolean' ? { refresh: body.refresh } : {}),
+      ...(typeof body.page === 'number' && Number.isFinite(body.page) ? { page: body.page } : {}),
+      ...(typeof body.dpi === 'number' && Number.isFinite(body.dpi) ? { dpi: body.dpi } : {}),
+      ...(typeof body.scale === 'number' && Number.isFinite(body.scale) ? { scale: body.scale } : {}),
+      ...((typeof body.sheet === 'string' && body.sheet.trim()) || (typeof body.sheet === 'number' && Number.isFinite(body.sheet))
+        ? { sheet: typeof body.sheet === 'string' ? body.sheet.trim() : body.sheet }
+        : {}),
       workspaceFileScopeId: sid || params.id,
       workspaceId: params.id,
-      ...body,
       priority,
-    }, { peer });
+    };
+    const result = await gateway.call(ep, renderPayload, { peer });
     const pdfBytes = (Buffer.isBuffer(result) || result instanceof Uint8Array)
       ? result
       : ((Buffer.isBuffer(result?.data) || result?.data instanceof Uint8Array) ? result.data : null);

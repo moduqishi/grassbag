@@ -61,10 +61,14 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
           defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.macOS);
 
-  static String _localizeWebError(String description, int errorCode) {
+  static String _localizeWebError(
+    String description,
+    int errorCode, {
+    String kernelName = '主控端',
+  }) {
     final upper = description.toUpperCase();
     if (upper.contains('ERR_CONNECTION_REFUSED')) {
-      return '目标主机拒绝连接，请确认远程 DSH 服务正在运行。';
+      return '目标主机拒绝连接，请确认远程 $kernelName 服务正在运行。';
     }
     if (upper.contains('ERR_NAME_NOT_RESOLVED')) {
       return '无法解析主机域名，请检查网络连接或主机地址。';
@@ -135,10 +139,15 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
               },
               onWebResourceError: (err) {
                 if (err.isForMainFrame == false || !mounted) return;
+                final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
                 setState(() {
                   _hasLoadError = true;
                   _progress.value = 1.0;
-                  _statusText = _localizeWebError(err.description, err.errorCode);
+                  _statusText = _localizeWebError(
+                    err.description,
+                    err.errorCode,
+                    kernelName: kernelName,
+                  );
                 });
               },
               onSslAuthError: (request) async {
@@ -205,12 +214,13 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       }
       return;
     }
+    final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
     if (_verifying) {
       if (!silent) {
         _pendingManualVerify = true;
         setState(() {
           _manualVerifying = true;
-          _statusText = '正在验证登录凭证与远程 DSH 连通性…';
+          _statusText = '正在验证登录凭证与远程 $kernelName 连通性…';
         });
       }
       return;
@@ -219,7 +229,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
     if (!silent && mounted) {
       setState(() {
         _manualVerifying = true;
-        _statusText = '正在验证登录凭证与远程 DSH 连通性…';
+        _statusText = '正在验证登录凭证与远程 $kernelName 连通性…';
       });
     }
     try {

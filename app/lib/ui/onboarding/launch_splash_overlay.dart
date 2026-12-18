@@ -1126,6 +1126,8 @@ class _GrassBagSplashLayer extends ConsumerWidget {
           hasRemoteHosts: s.hosts.any((h) => !h.isLocal),
           progressPct: s.runtimeProgressPct,
           loadingSessions: s.loadingSessions,
+          kernelShortName: s.kernel.descriptor.effectiveShortName,
+          kernelDesktopName: s.kernel.descriptor.effectiveDesktopAppDisplayName,
           hydrated: !s.hydratingDomains &&
               !s.loadingSessions &&
               (s.initialDomainsHydrated ||
@@ -1141,7 +1143,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
     final bool isStaticTagline =
         !slice.onboardingDone && !slice.initialized && !slice.hasRemoteHosts;
     if (isStaticTagline) {
-      statusText = '把 DeepSeek Harness 装进口袋';
+      statusText = '把 ${slice.kernelDesktopName} 装进口袋';
       statusReady = false;
     } else if (slice.phase == ConnectionPhase.connected && slice.hydrated) {
       statusText = slice.isLocal ? '本机核心与模型已就绪' : '已连接到 ${slice.hostName}';
@@ -1156,7 +1158,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
       statusText = '正在建立本机核心通道…';
       statusReady = false;
     } else if (slice.isLocal && (slice.engineState == 'starting' || slice.phase == ConnectionPhase.connecting)) {
-      statusText = '正在启动 Ubuntu 容器与 DSH 核心…';
+      statusText = '正在启动 Ubuntu 容器与 ${slice.kernelShortName} 核心…';
       statusReady = false;
     } else if (slice.phase == ConnectionPhase.connecting) {
       statusText = '正在连接 ${slice.hostName}…';
@@ -1359,7 +1361,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                               ),
                             )
                           : Text(
-                              'DeepSeek Harness Mobile',
+                              '${slice.kernelDesktopName} Mobile',
                               key: const ValueKey('splash_brand_mark'),
                               style: TextStyle(
                                 fontSize: 11.5,

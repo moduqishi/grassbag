@@ -56,11 +56,11 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
   static const String desktopShortGuideUrl = kOfficialDesktopPairingGuideUrl;
 
   /// Shared Desktop GUI 1-tap AI prompt used across pairing help, Auth Sheet, and Host Detail.
-  static const String desktopGuiPrompt = '''请帮我安装并启用 GrassBag 官方连接助手插件（零端口冲突、无需另开第二套 dsh web 服务，安装后会在桌面端左侧出现「手机连接」二维码面板）：
-1. 请直接使用当前 DeepSeek Harness 的插件管理能力（或本机 dsh CLI）安装官方加速包：
+  static const String desktopGuiPrompt = '''请帮我安装并启用 GrassBag 官方连接助手插件（零端口冲突、无需另开第二套 Web 服务，安装后会在桌面端左侧出现「手机连接」二维码面板）：
+1. 请直接使用当前桌面主控端的插件管理能力（或本机命令行工具）安装官方加速包：
    $kOfficialGbridgeAcceleratedUrl
    （若主加速源下载失败，可自动改用备用源 $kOfficialGbridgeDirectUrl ）
-2. 插件启用后会自动复用当前运行的 DSH 实例（桌面端自动在 3081+ 零冲突端口开启局域网桥接，dsh web 直接复用原端口），无需额外启动新的 dsh web 进程；
+2. 插件启用后会自动复用当前运行的主控端实例（桌面端自动在 3081+ 零冲突端口开启局域网桥接，Web 模式直接复用原端口），无需额外启动新的 Web 服务进程；
 3. 安装完成后，请在左侧栏点开「手机连接」显示配对二维码，或把配对链接发给我即可用手机 GrassBag 扫码连接。''';
 
   /// Called when the user confirms opening the newly connected host (or immediately when
@@ -547,20 +547,27 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     ref.read(appProvider.notifier).showToast(toastMsg, tone: ToastTone.ok);
   }
 
-  (String label, String cmd) get _currentCliCommand => switch (_cliOsTab) {
-        0 => (
-            'macOS 终端（自动绑定当前网卡 IP）',
-            r'dsh web --host $(ipconfig getifaddr $(route -n get default 2>/dev/null | awk "/interface:/{print \$2}" | head -n1) 2>/dev/null || ipconfig getifaddr en0) --no-open',
-          ),
-        1 => (
-            'Windows PowerShell（自动绑定当前网卡 IP）',
-            r'$ip=(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1 | Get-NetIPAddress -AddressFamily IPv4).IPAddress; dsh web --host $ip --no-open',
-          ),
-        _ => (
-            'Linux 终端（自动绑定当前网卡 IP）',
-            r'dsh web --host $(ip -4 route get 1.1.1.1 | awk "{for(i=1;i<=NF;i++) if(\$i==\"src\") {print \$(i+1); exit}}") --no-open',
-          ),
-      };
+  (String label, String cmd) _currentCliCommand(KernelRuntimeDescriptor kernelDesc) {
+    final cliWeb = kernelDesc.cliWebCommand;
+    return switch (_cliOsTab) {
+      0 => (
+          'macOS 终端（自动绑定当前网卡 IP）',
+          '$cliWeb '
+              r'--host $(ipconfig getifaddr $(route -n get default 2>/dev/null | awk "/interface:/{print \$2}" | head -n1) 2>/dev/null || ipconfig getifaddr en0) --no-open',
+        ),
+      1 => (
+          'Windows PowerShell（自动绑定当前网卡 IP）',
+          r'$ip=(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1 | Get-NetIPAddress -AddressFamily IPv4).IPAddress; '
+              '$cliWeb '
+              r'--host $ip --no-open',
+        ),
+      _ => (
+          'Linux 终端（自动绑定当前网卡 IP）',
+          '$cliWeb '
+              r'--host $(ip -4 route get 1.1.1.1 | awk "{for(i=1;i<=NF;i++) if(\$i==\"src\") {print \$(i+1); exit}}") --no-open',
+        ),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -571,6 +578,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           glassTier: s.glassTier,
           scanningLan: s.scanningLan,
           discoveredLanHosts: s.discoveredLanHosts,
+          kernelDesc: s.kernel.descriptor,
         ),
       ),
     );
@@ -1078,7 +1086,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 ? const SizedBox.shrink()
                 : Padding(
                     padding: const EdgeInsets.only(top: 10),
-                    child: _buildPreparationGuide(t, slice.glassTier),
+                    child: _buildPreparationGuide(t, slice.glassTier, slice.kernelDesc),
                   ),
           ),
         ],
@@ -1093,7 +1101,12 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     );
   }
 
-  Widget _buildPreparationGuide(GrassBagTokens t, GrassBagGlassTier tier) {
+  Widget _buildPreparationGuide(
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+    KernelRuntimeDescriptor kernelDesc,
+  ) {
+    final cliCmd = _currentCliCommand(kernelDesc);
     return GrassBagSheetSection(
       borderRadius: 16,
       padding: const EdgeInsets.all(12),
@@ -1111,7 +1124,10 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             ),
             const SizedBox(height: 8),
             GrassBagSegmentedControl(
-              labels: const ['我用 DSH Desktop', '我已运行 dsh web'],
+              labels: [
+                '我用 ${kernelDesc.desktopCoreLabel}',
+                '我已运行 ${kernelDesc.cliWebCommand}',
+              ],
               selectedIndex: _guideTab,
               tier: tier,
               height: 34,
@@ -1127,9 +1143,9 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (_guideTab == 0) ...[
-                      const _CompactStepRow(
+                      _CompactStepRow(
                         step: '1',
-                        text: '已安装助手：在 DSH Desktop 左侧点开「手机连接」并扫码。',
+                        text: '已安装助手：在 ${kernelDesc.desktopCoreLabel} 左侧点开「手机连接」并扫码。',
                       ),
                       const SizedBox(height: 8),
                       const _CompactStepRow(
@@ -1286,8 +1302,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                                     ),
                                     const SizedBox(height: 8),
                                     _CommandCopyRow(
-                                      label: _currentCliCommand.$1,
-                                      command: _currentCliCommand.$2,
+                                      label: cliCmd.$1,
+                                      command: cliCmd.$2,
                                       onCopy: (cmd) => _copyText(cmd, '已复制启动命令到剪贴板'),
                                     ),
                                   ],

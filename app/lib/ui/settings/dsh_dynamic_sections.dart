@@ -22,11 +22,13 @@ part 'dsh_settings_surface.dart';
 class _DshOfflineBannerCard extends StatelessWidget {
   const _DshOfflineBannerCard({
     required this.hostName,
+    required this.kernelName,
     required this.tier,
     required this.onRetry,
   });
 
   final String hostName;
+  final String kernelName;
   final GrassBagGlassTier tier;
   final VoidCallback onRetry;
 
@@ -49,12 +51,12 @@ class _DshOfflineBannerCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '未连接到 $hostName 的 DSH 核心',
+                  '未连接到 $hostName 的 $kernelName 核心',
                   style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '所有权限、角色预设与引擎参数均由 DSH 统一读取与保存，连接后自动同步。',
+                  '所有权限、角色预设与引擎参数均由 $kernelName 统一读取与保存，连接后自动同步。',
                   style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
                 ),
               ],
@@ -99,12 +101,15 @@ class DshGeneralSettingsView extends ConsumerWidget {
           codeBlockWrap: s.codeBlockWrap,
           busyEnterMode: s.busyEnterMode,
           glassTier: s.glassTier,
+          kernel: s.kernel,
         ),
       ),
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final kernelDesc = state.kernel.descriptor;
+    final kernelName = kernelDesc.effectiveShortName;
     final settingsPort = state.kernel.settingsPort;
     final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
@@ -128,6 +133,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
         if (!state.isDshConnected) ...[
           _DshOfflineBannerCard(
             hostName: state.activeHost.name,
+            kernelName: kernelName,
             tier: state.glassTier,
             onRetry: () => ctrl.probeAndRefreshHost(state.activeHostId),
           ),
@@ -358,7 +364,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   iconSize: 14.5,
                 ),
                 title: const Text('使用官方 API 时上传 Session Log'),
-                subtitle: const Text('帮助改进 DeepSeek 模型与产品体验'),
+                subtitle: Text('帮助改进 ${kernelDesc.effectiveAccountDisplayName} 模型与产品体验'),
                 trailing: GrassBagGlassSwitch(
                   value: sessionLogEnabled,
                   tier: state.glassTier,
@@ -416,12 +422,14 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
           dshNamespaces: s.dshNamespaces,
           dshDynamicOptions: s.dshDynamicOptions,
           glassTier: s.glassTier,
+          kernel: s.kernel,
         ),
       ),
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final kernelName = state.kernel.descriptor.effectiveShortName;
     final settingsPort = state.kernel.settingsPort;
     final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
@@ -444,10 +452,10 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
     if (webNs == null && extraWebNs.isEmpty) {
       return GrassBagEmptyStateCard(
         icon: CupertinoIcons.globe,
-        title: state.isDshConnected ? '当前主机未加载联网搜索模块' : '尚未连接到 DSH 核心',
+        title: state.isDshConnected ? '当前主机未加载联网搜索模块' : '尚未连接到 $kernelName 核心',
         subtitle: state.isDshConnected
             ? '前往插件中心启用联网搜索插件后即可在此配置搜索引擎。'
-            : '所有联网搜索与抓取配置均直接读取自运行中的 DSH 主机。',
+            : '所有联网搜索与抓取配置均直接读取自运行中的 $kernelName 主机。',
         actionLabel: state.isDshConnected ? '打开插件中心' : '重试连接',
         actionIcon: state.isDshConnected
             ? CupertinoIcons.square_stack_3d_up
@@ -553,12 +561,14 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
           dshNamespaces: s.dshNamespaces,
           dshDynamicOptions: s.dshDynamicOptions,
           glassTier: s.glassTier,
+          kernel: s.kernel,
         ),
       ),
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final kernelName = state.kernel.descriptor.effectiveShortName;
     final settingsPort = state.kernel.settingsPort;
     final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
@@ -570,10 +580,10 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
     if (items.isEmpty) {
       return GrassBagEmptyStateCard(
         icon: CupertinoIcons.person_2_fill,
-        title: state.isDshConnected ? '暂无可配置的智能体与终端参数' : '尚未连接到 DSH 核心',
+        title: state.isDshConnected ? '暂无可配置的智能体与终端参数' : '尚未连接到 $kernelName 核心',
         subtitle: state.isDshConnected
-            ? '当前 DSH 实例未暴露子智能体或沙箱配置命名空间。'
-            : '连接运行中的 DSH 主机后将自动读取子智能体、并发循环与沙箱参数。',
+            ? '当前 $kernelName 实例未暴露子智能体或沙箱配置命名空间。'
+            : '连接运行中的 $kernelName 主机后将自动读取子智能体、并发循环与沙箱参数。',
         actionLabel: state.isDshConnected ? null : '重试连接',
         actionIcon: CupertinoIcons.refresh,
         onAction: state.isDshConnected ? null : () => ctrl.probeAndRefreshHost(state.activeHostId),
@@ -806,12 +816,14 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
           dshNamespaces: s.dshNamespaces,
           mcpServers: s.mcpServers,
           glassTier: s.glassTier,
+          kernel: s.kernel,
         ),
       ),
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final kernelName = state.kernel.descriptor.effectiveShortName;
     final settingsPort = state.kernel.settingsPort;
     final normalizer = state.kernel.schemaNormalizer;
     final mcpNsKey = settingsPort.namespaceFor(SettingsDomain.mcpManager);
@@ -820,8 +832,8 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
     if (!state.isDshConnected && mcpNs == null && state.mcpServers.isEmpty) {
       return GrassBagEmptyStateCard(
         icon: CupertinoIcons.antenna_radiowaves_left_right,
-        title: '尚未连接到 DSH 核心',
-        subtitle: 'MCP 工具服务列表与服务器配置均由连接的 DSH 主机统一管理。',
+        title: '尚未连接到 $kernelName 核心',
+        subtitle: 'MCP 工具服务列表与服务器配置均由连接的 $kernelName 主机统一管理。',
         actionLabel: '重试连接',
         actionIcon: CupertinoIcons.refresh,
         onAction: () => ctrl.probeAndRefreshHost(state.activeHostId),
@@ -995,12 +1007,14 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           glassTier: s.glassTier,
           isDshConnected: s.isDshConnected,
           activeHostName: s.activeHost.name,
+          kernel: s.kernel,
         ),
       ),
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final kernelName = state.kernel.descriptor.effectiveShortName;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
     final extraNs = [
       for (final id in widget.thirdPartyNamespaces)
@@ -1013,6 +1027,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
         if (!state.isDshConnected) ...[
           _DshOfflineBannerCard(
             hostName: state.activeHost.name,
+            kernelName: kernelName,
             tier: state.glassTier,
             onRetry: () => ctrl.probeAndRefreshHost(state.activeHostId),
           ),
@@ -1054,7 +1069,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           GrassBagEmptyStateCard(
             icon: CupertinoIcons.square_stack_3d_up,
             title: '暂未安装第三方插件包',
-            subtitle: '你可以前往插件市场搜索并一键热安装 DSH 扩展包。',
+            subtitle: '你可以前往插件市场搜索并一键热安装 $kernelName 扩展包。',
             actionLabel: '浏览插件市场',
             actionIcon: CupertinoIcons.search,
             tier: state.glassTier,
@@ -1170,9 +1185,10 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
 /// Power-user searchable sheet showing ALL raw DSH namespaces (accessible from Diagnostics).
 void showAllRawNamespacesSheet(BuildContext context, WidgetRef ref) {
   var query = '';
+  final rawTitle = ref.read(appProvider).kernel.descriptor.rawSettingsSectionTitle;
   showGrassBagSheet<void>(
     context,
-    title: '全部 DSH 原始配置',
+    title: rawTitle,
     subtitle: '支持可视化编辑与 JSON 源码切换',
     bodyBuilder: (sheetCtx) {
       return StatefulBuilder(

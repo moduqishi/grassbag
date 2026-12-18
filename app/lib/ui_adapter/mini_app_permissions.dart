@@ -135,7 +135,7 @@ enum GbMiniAppPermission {
   ),
   workspace(
     id: 'workspace',
-    label: 'DSH 工作区文件与 Diff',
+    label: '工作区文件与 Diff',
     description: '浏览当前工作区目录、读取源码片段与查看 Git 变更',
     icon: CupertinoIcons.doc_text_search,
     risk: GbPermissionRisk.medium,
@@ -143,7 +143,7 @@ enum GbMiniAppPermission {
   ),
   hostRpc(
     id: 'host_rpc',
-    label: 'DSH 主机遥测与控制',
+    label: '主机遥测与控制',
     description: '读取已连接主机状态、服务能力与调用授权 SDUI 动作',
     icon: CupertinoIcons.desktopcomputer,
     risk: GbPermissionRisk.medium,
@@ -152,7 +152,7 @@ enum GbMiniAppPermission {
   automation(
     id: 'automation',
     label: '定时任务与自动化',
-    description: '查看或触发 DSH 定时调度任务（Cron / Schedules）',
+    description: '查看或触发主机定时调度任务（Cron / Schedules）',
     icon: CupertinoIcons.clock_fill,
     risk: GbPermissionRisk.medium,
     isGrassBagExclusive: true,

@@ -336,7 +336,7 @@ const kDefaultMarketPlugins = <PluginMarketEntry>[
     displayName: '联网检索增强',
     version: '1.3.2',
     desc: '自动抓取实时网页与技术文档，附带可点击来源引用',
-    author: 'DSH Official',
+    author: '官方插件',
     installed: true,
   ),
   PluginMarketEntry(
@@ -344,7 +344,7 @@ const kDefaultMarketPlugins = <PluginMarketEntry>[
     displayName: 'Office 转 PDF 高清预览',
     version: '0.9.4',
     desc: '在主机端将 docx/xlsx/pptx 无损渲染为移动端可预览 PDF',
-    author: 'DSH Official',
+    author: '官方插件',
     installed: false,
   ),
   PluginMarketEntry(
@@ -352,7 +352,7 @@ const kDefaultMarketPlugins = <PluginMarketEntry>[
     displayName: 'Git Worktree 并行隔离',
     version: '0.6.1',
     desc: '为每个子代理自动分配独立 worktree 分支，改动互不污染',
-    author: 'DSH Labs',
+    author: '官方实验',
     installed: false,
   ),
 ];
@@ -467,7 +467,7 @@ const kDefaultSduiSurfaces = <SduiSurfaceMeta>[
   SduiSurfaceMeta(
     id: 'host-diagnostics',
     title: '主机运行诊断',
-    subtitle: 'DSH 能力域、连接通道与运行时探针',
+    subtitle: '服务核心能力域、连接通道与运行时探针',
     icon: 'pulse',
     placement: 'settings',
     order: 10,
@@ -504,7 +504,7 @@ SduiView buildFallbackSduiView(
     return const SduiView(
       viewId: 'exp-stats',
       title: '用量与效能统计',
-      subtitle: '由已连接的 DSH 核心实时统计',
+      subtitle: '由已连接的服务核心实时统计',
       root: {
         'type': 'column',
         'gap': 12,
@@ -512,7 +512,7 @@ SduiView buildFallbackSduiView(
           {
             'type': 'alert',
             'tone': 'info',
-            'message': '未连接 DSH，连接主机后刷新即可查看统计。',
+            'message': '尚未连接主控端，连接主机后刷新即可查看统计。',
           },
           {
             'type': 'actions',
@@ -537,7 +537,7 @@ SduiView buildFallbackSduiView(
           {
             'type': 'alert',
             'tone': 'info',
-            'message': '连接 DSH 后可查看与管理 Git Worktree 沙箱。',
+            'message': '连接主控端后可查看与管理 Git Worktree 沙箱。',
           },
           {
             'type': 'actions',
@@ -562,7 +562,7 @@ SduiView buildFallbackSduiView(
           'type': 'row',
           'gap': 10,
           'children': [
-            {'type': 'metric', 'label': 'DSH 版本', 'value': dshVersion},
+            {'type': 'metric', 'label': '核心版本', 'value': dshVersion},
             {'type': 'metric', 'label': '已发现 RPC', 'value': '$endpointsCount'},
             {'type': 'metric', 'label': '活跃会话', 'value': '$sessionsCount'},
           ],

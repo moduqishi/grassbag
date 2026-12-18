@@ -113,9 +113,12 @@ class DshSettingsViewport extends ConsumerWidget {
           s.enterToSend,
           s.codeBlockWrap,
           s.busyEnterMode,
+          s.kernel,
         )));
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
+    final kernelDesc = state.kernel.descriptor;
+    final kernelName = kernelDesc.effectiveShortName;
     final settingsPort = state.kernel.settingsPort;
     final namespaces = {for (final n in state.effectiveDshNamespaces) n.ns: n};
     final entries = <GbElementNode>[];
@@ -184,12 +187,12 @@ class DshSettingsViewport extends ConsumerWidget {
               'subtitle': '当前主机未提供相关配置项。'
             }));
       } else {
-        entries.add(retry('未连接 DSH · 重试', '连接后可配置智能体与沙箱参数。'));
+        entries.add(retry('未连接 $kernelName · 重试', '连接后可配置智能体与沙箱参数。'));
       }
     } else {
       if (!state.isDshConnected) {
         entries.add(retry('未连接 ${state.activeHost.name} · 重试',
-            '权限、预设与引擎参数由 DSH 统一管理，连接后自动同步。'));
+            '权限、预设与引擎参数由 $kernelName 统一管理，连接后自动同步。'));
       }
       final sessionLogNsKey =
           settingsPort.namespaceFor(SettingsDomain.sessionTelemetry);
@@ -283,7 +286,7 @@ class DshSettingsViewport extends ConsumerWidget {
             toggle(
                 'log',
                 '使用官方 API 时上传 Session Log',
-                '帮助改进 DeepSeek 模型与产品体验',
+                '帮助改进 ${kernelDesc.effectiveAccountDisplayName} 模型与产品体验',
                 log.value['enabled'] == true,
                 log.writable && state.isDshConnected
                     ? (v) => ctrl.patchDshNamespace(

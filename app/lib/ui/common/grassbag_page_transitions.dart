@@ -206,7 +206,7 @@ class GrassBagPageTransitionsBuilder extends PageTransitionsBuilder {
 /// - Incoming page (`animation`): glides in smoothly over a refined `8.5%` optical offset
 ///   with crisp fade (`0→1` over first 62%), subtle `0.988→1.0` scale, and soft left elevation
 ///   shadow — switching seamlessly to 1:1 finger tracking during interactive swipe-back!
-class _PadSpatialDepthTransition<T> extends StatelessWidget {
+class _PadSpatialDepthTransition<T> extends StatefulWidget {
   const _PadSpatialDepthTransition({
     required this.route,
     required this.animation,
@@ -220,15 +220,68 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
   final Widget child;
 
   @override
+  State<_PadSpatialDepthTransition<T>> createState() =>
+      _PadSpatialDepthTransitionState<T>();
+}
+
+class _PadSpatialDepthTransitionState<T> extends State<_PadSpatialDepthTransition<T>> {
+  static final Animatable<double> _incomingFadeTween = CurveTween(
+    curve: const Interval(0.0, GrassBagPageTransitionsBuilder.kPadIncomingFadeCutoff),
+  );
+
+  late Listenable _mergedListenable;
+  late CurvedAnimation _primaryCurvedAnimation;
+  late Animation<double> _fadeAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _mergedListenable = Listenable.merge([widget.animation, widget.secondaryAnimation]);
+    _initFadeAnimation();
+  }
+
+  void _initFadeAnimation() {
+    _primaryCurvedAnimation = CurvedAnimation(
+      parent: widget.animation,
+      curve: GrassBagPageTransitionsBuilder.kPadForwardCurve,
+      reverseCurve: GrassBagPageTransitionsBuilder.kPadReverseCurve,
+    );
+    _fadeAnimation = _primaryCurvedAnimation.drive(_incomingFadeTween);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PadSpatialDepthTransition<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final primaryChanged = oldWidget.animation != widget.animation;
+    final secondaryChanged = oldWidget.secondaryAnimation != widget.secondaryAnimation;
+    if (primaryChanged || secondaryChanged) {
+      _mergedListenable = Listenable.merge([widget.animation, widget.secondaryAnimation]);
+    }
+    if (primaryChanged) {
+      _primaryCurvedAnimation.dispose();
+      _initFadeAnimation();
+    }
+  }
+
+  @override
+  void dispose() {
+    _primaryCurvedAnimation.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final textDirection = Directionality.of(context);
     final rtlSign = textDirection == TextDirection.rtl ? -1.0 : 1.0;
 
     return AnimatedBuilder(
-      animation: Listenable.merge([animation, secondaryAnimation]),
-      child: child,
+      animation: _mergedListenable,
+      child: widget.child,
       builder: (context, cachedChild) {
+        final route = widget.route;
+        final animation = widget.animation;
+        final secondaryAnimation = widget.secondaryAnimation;
         final userGesture = route.navigator?.userGestureInProgress == true;
         final rawPrimary = animation.value.clamp(0.0, 1.0);
         final rawSecondary = secondaryAnimation.value.clamp(0.0, 1.0);
@@ -267,9 +320,6 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
                 1.0,
                 pIn,
               )!;
-        final inOpacity = userGesture
-            ? 1.0
-            : (pIn / GrassBagPageTransitionsBuilder.kPadIncomingFadeCutoff).clamp(0.0, 1.0);
 
         // Clean zero-mud mid-flight optical edge rim & gentle corner rounding (zero dark shadow strip!).
         final inFlight = !route.isFirst && pIn < 0.996 && pIn > 0.004;
@@ -300,8 +350,8 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
           child: Transform.scale(
             scale: combinedScale,
             alignment: Alignment.center,
-            child: Opacity(
-              opacity: inOpacity,
+            child: FadeTransition(
+              opacity: userGesture ? kAlwaysCompleteAnimation : _fadeAnimation,
               child: DecoratedBox(
                 decoration: ShapeDecoration(
                   shape: RoundedSuperellipseBorder(
@@ -333,7 +383,7 @@ class _PadSpatialDepthTransition<T> extends StatelessWidget {
 
 /// Interactive finger-tracking swipe-back transition used under Reduce Motion when
 /// the user explicitly initiates an edge back gesture on Pad.
-class _PadInteractiveSwipeTransition extends StatelessWidget {
+class _PadInteractiveSwipeTransition extends StatefulWidget {
   const _PadInteractiveSwipeTransition({
     required this.animation,
     required this.secondaryAnimation,
@@ -345,14 +395,37 @@ class _PadInteractiveSwipeTransition extends StatelessWidget {
   final Widget child;
 
   @override
+  State<_PadInteractiveSwipeTransition> createState() =>
+      _PadInteractiveSwipeTransitionState();
+}
+
+class _PadInteractiveSwipeTransitionState extends State<_PadInteractiveSwipeTransition> {
+  late Listenable _mergedListenable;
+
+  @override
+  void initState() {
+    super.initState();
+    _mergedListenable = Listenable.merge([widget.animation, widget.secondaryAnimation]);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PadInteractiveSwipeTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation ||
+        oldWidget.secondaryAnimation != widget.secondaryAnimation) {
+      _mergedListenable = Listenable.merge([widget.animation, widget.secondaryAnimation]);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final rtlSign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
     return AnimatedBuilder(
-      animation: Listenable.merge([animation, secondaryAnimation]),
-      child: child,
+      animation: _mergedListenable,
+      child: widget.child,
       builder: (context, cachedChild) {
-        final dx = (1.0 - animation.value.clamp(0.0, 1.0)) * rtlSign -
-            0.03 * secondaryAnimation.value.clamp(0.0, 1.0) * rtlSign;
+        final dx = (1.0 - widget.animation.value.clamp(0.0, 1.0)) * rtlSign -
+            0.03 * widget.secondaryAnimation.value.clamp(0.0, 1.0) * rtlSign;
         return FractionalTranslation(
           translation: Offset(dx, 0.0),
           transformHitTests: false,

@@ -181,6 +181,7 @@ class AppReleaseInfo {
     this.gbridgeDownloadUrl,
     this.gbridgeVersion,
     this.gbridgeSha256,
+    this.metadataSourceUri,
   });
 
   final String tagName;
@@ -199,6 +200,7 @@ class AppReleaseInfo {
   final String? gbridgeDownloadUrl;
   final String? gbridgeVersion;
   final String? gbridgeSha256;
+  final Uri? metadataSourceUri;
 
   String get versionKey =>
       (buildNumber != null && buildNumber! > 0) ? '$versionName+$buildNumber' : versionName;
@@ -233,7 +235,10 @@ class AppReleaseInfo {
         lower.startsWith('dsh-gbridge/');
   }
 
-  static AppReleaseInfo? fromGitHubReleaseJson(Map<String, dynamic> json) {
+  static AppReleaseInfo? fromGitHubReleaseJson(
+    Map<String, dynamic> json, {
+    Uri? metadataSourceUri,
+  }) {
     final tag = json['tag_name']?.toString().trim() ?? '';
     if (tag.isEmpty || _isStandaloneAssetTag(tag)) return null;
 
@@ -361,6 +366,7 @@ class AppReleaseInfo {
       gbridgeDownloadUrl: gbridgeDownloadUrl,
       gbridgeVersion: gbridgeVersion,
       gbridgeSha256: gbridgeSha256,
+      metadataSourceUri: metadataSourceUri,
     );
   }
 
@@ -495,13 +501,44 @@ bool _looksLikeGitHubProxyPrefix(String rawUrl) {
   return uri.scheme == 'https';
 }
 
+bool _isGitHubHost(String host) {
+  final lower = host.toLowerCase();
+  return lower == 'github.com' ||
+      lower == 'api.github.com' ||
+      lower.endsWith('.github.com') ||
+      lower.endsWith('.githubusercontent.com');
+}
+
 bool _isGitHubUrl(String rawUrl) {
   final uri = Uri.tryParse(rawUrl.trim());
   final host = uri?.host.toLowerCase() ?? '';
-  return host == 'github.com' ||
-      host == 'api.github.com' ||
-      host.endsWith('.github.com') ||
-      host.endsWith('.githubusercontent.com');
+  return _isGitHubHost(host);
+}
+
+bool _isOfficialGitHubHttpsUri(Uri uri) {
+  return uri.scheme.toLowerCase() == 'https' && _isGitHubHost(uri.host);
+}
+
+/// Normalizes a URI to its independent operator authority so subdomains of the same
+/// mirror (e.g. `cdn.gh-proxy.org` and `hk.gh-proxy.org`) are not counted as distinct
+/// independent trust anchors during cross-source checksum verification.
+String _checksumSourceAuthority(Uri uri) {
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty) return '';
+  if (_isGitHubHost(host)) return 'github.com';
+  final isIpv4 = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$').hasMatch(host);
+  if (isIpv4 || host.contains(':') || !host.contains('.')) {
+    return uri.hasPort ? '$host:${uri.port}' : host;
+  }
+  final labels = host.split('.').where((s) => s.isNotEmpty).toList(growable: false);
+  if (labels.length <= 2) return host;
+  const secondLevelSuffixes = {'co', 'com', 'net', 'org', 'gov', 'edu'};
+  if (labels.length >= 3 &&
+      labels.last.length == 2 &&
+      secondLevelSuffixes.contains(labels[labels.length - 2])) {
+    return labels.sublist(labels.length - 3).join('.');
+  }
+  return labels.sublist(labels.length - 2).join('.');
 }
 
 String _prefixWithMirror(String mirrorPrefix, String targetUrl) {
@@ -647,12 +684,12 @@ List<Uri> buildAppUpdateTrustedChecksumCandidateUris(
 
   addUrl(cleanTarget);
   if (_isGitHubUrl(cleanTarget)) {
+    for (final prefix in kAppUpdateDownloadMirrorPrefixes) {
+      addUrl(_prefixWithMirror(prefix, cleanTarget));
+    }
     final custom = customMirrorUrl?.trim() ?? '';
     if (custom.isNotEmpty && _looksLikeGitHubProxyPrefix(custom)) {
       addUrl(_prefixWithMirror(custom, cleanTarget));
-    }
-    for (final prefix in kAppUpdateDownloadMirrorPrefixes) {
-      addUrl(_prefixWithMirror(prefix, cleanTarget));
     }
   }
   return out;
@@ -695,8 +732,14 @@ class AppUpdateService {
 
   AppUpdateMirrorProber get _effectiveProber => _customProber ?? probeAppUpdateMirror;
 
-  Future<({AppUpdateHttpResponse? response, Object? error, bool sawNotFound, bool sawRateLimit})>
-      _fetchFirstValidJson(
+  Future<
+      ({
+        AppUpdateHttpResponse? response,
+        Uri? sourceUri,
+        Object? error,
+        bool sawNotFound,
+        bool sawRateLimit,
+      })> _fetchFirstValidJson(
     String rawApiUrl, {
     required Duration timeout,
     String? customMirrorUrl,
@@ -708,6 +751,7 @@ class AppUpdateService {
     );
     Object? lastError;
     AppUpdateHttpResponse? lastResponse;
+    Uri? lastSourceUri;
     var officialNotFound = false;
     var allNotFound = candidates.isNotEmpty;
     var sawRateLimit = false;
@@ -731,6 +775,7 @@ class AppUpdateService {
               if (isValidRelease) {
                 return (
                   response: resp,
+                  sourceUri: candidate,
                   error: null,
                   sawNotFound: false,
                   sawRateLimit: false,
@@ -743,11 +788,13 @@ class AppUpdateService {
           continue;
         }
         lastResponse = resp;
+        lastSourceUri = candidate;
         if (resp.statusCode == 404) {
           if (isDirectFallback) {
             officialNotFound = true;
             return (
               response: resp,
+              sourceUri: candidate,
               error: null,
               sawNotFound: true,
               sawRateLimit: false,
@@ -761,6 +808,7 @@ class AppUpdateService {
           if (isDirectFallback) {
             return (
               response: resp,
+              sourceUri: candidate,
               error: null,
               sawNotFound: false,
               sawRateLimit: true,
@@ -776,6 +824,7 @@ class AppUpdateService {
 
     return (
       response: lastResponse,
+      sourceUri: lastSourceUri,
       error: lastError,
       sawNotFound: officialNotFound || allNotFound,
       sawRateLimit: sawRateLimit,
@@ -906,7 +955,11 @@ class AppUpdateService {
       try {
         final decoded = jsonDecode(resp.body);
         if (decoded is Map<String, dynamic>) {
-          final info = _publishedAppRelease(decoded, requireApk: requireAndroidApk);
+          final info = _publishedAppRelease(
+            decoded,
+            requireApk: requireAndroidApk,
+            metadataSourceUri: latestAttempt.sourceUri,
+          );
           if (info != null) {
             return AppReleaseCheckResult(release: info);
           }
@@ -925,7 +978,11 @@ class AppUpdateService {
             if (listDecoded is List) {
               AppReleaseInfo? newest;
               for (final item in listDecoded.whereType<Map<String, dynamic>>()) {
-                final candidate = _publishedAppRelease(item, requireApk: true);
+                final candidate = _publishedAppRelease(
+                  item,
+                  requireApk: true,
+                  metadataSourceUri: listAttempt.sourceUri,
+                );
                 if (candidate == null) continue;
                 if (newest == null || isRemoteReleaseNewer(
                   currentVersion: newest.versionName,
@@ -973,15 +1030,25 @@ class AppUpdateService {
   AppReleaseInfo? _publishedAppRelease(
     Map<String, dynamic> json, {
     required bool requireApk,
+    Uri? metadataSourceUri,
   }) {
     if (json['draft'] == true || json['prerelease'] == true) return null;
-    final info = AppReleaseInfo.fromGitHubReleaseJson(json);
+    final info = AppReleaseInfo.fromGitHubReleaseJson(
+      json,
+      metadataSourceUri: metadataSourceUri,
+    );
     if (info == null || (requireApk && info.apkDownloadUrl == null)) return null;
     return info;
   }
 
   /// Fetches and verifies the trusted SHA-256 digest for [release]'s APK from `SHA256SUMS.txt`
-  /// (prioritizing direct GitHub first) and cross-checks against any digest embedded in release notes.
+  /// with cross-origin trust anchoring:
+  /// 1. Direct HTTPS official GitHub (`github.com` / `githubusercontent.com`) is trusted as the primary anchor.
+  /// 2. When direct GitHub is unreachable, a single untrusted/same-origin mirror (custom mirror,
+  ///    metadata mirror, or non-GitHub APK host) can NEVER self-sign its own APK checksum.
+  ///    Non-official checksums require corroboration from either an independent `release.apkSha256`
+  ///    or at least two distinct mirror authorities (including at least one independent of the
+  ///    custom mirror / metadata / non-GitHub APK host).
   Future<String?> resolveExpectedApkSha256(
     AppReleaseInfo release, {
     Duration timeout = const Duration(seconds: 12),
@@ -995,11 +1062,38 @@ class AppUpdateService {
       return validBodyDigest;
     }
 
+    final untrustedSameOrigins = <String>{};
+    final customUri = customMirrorUrl != null && customMirrorUrl.trim().isNotEmpty
+        ? Uri.tryParse(customMirrorUrl.trim())
+        : null;
+    if (customUri != null && customUri.host.isNotEmpty && !_isOfficialGitHubHttpsUri(customUri)) {
+      final auth = _checksumSourceAuthority(customUri);
+      if (auth.isNotEmpty) untrustedSameOrigins.add(auth);
+    }
+
+    final metadataUri = release.metadataSourceUri;
+    final metadataIsNonOfficial = metadataUri != null && !_isOfficialGitHubHttpsUri(metadataUri);
+    final metadataAuthority =
+        metadataIsNonOfficial ? _checksumSourceAuthority(metadataUri) : null;
+    if (metadataAuthority != null && metadataAuthority.isNotEmpty) {
+      untrustedSameOrigins.add(metadataAuthority);
+    }
+
+    final apkUri = release.apkDownloadUrl != null && release.apkDownloadUrl!.trim().isNotEmpty
+        ? Uri.tryParse(release.apkDownloadUrl!.trim())
+        : null;
+    if (apkUri != null && apkUri.host.isNotEmpty && !_isOfficialGitHubHttpsUri(apkUri)) {
+      final auth = _checksumSourceAuthority(apkUri);
+      if (auth.isNotEmpty) untrustedSameOrigins.add(auth);
+    }
+
     final candidates = buildAppUpdateTrustedChecksumCandidateUris(
       sumsUrl,
       customMirrorUrl: customMirrorUrl,
     );
+    final observedByAuthority = <String, String>{};
     Object? lastError;
+
     for (final candidate in candidates) {
       try {
         final resp = await _fetcher(candidate, timeout: timeout);
@@ -1015,7 +1109,44 @@ class AppUpdateService {
         if (validBodyDigest != null && validBodyDigest != parsed) {
           throw const FormatException('发布校验清单与版本说明中的 APK SHA-256 不一致，已中止更新');
         }
-        return parsed;
+        if (_isOfficialGitHubHttpsUri(candidate)) {
+          return parsed;
+        }
+
+        final authority = _checksumSourceAuthority(candidate);
+        for (final entry in observedByAuthority.entries) {
+          if (entry.value != parsed) {
+            throw const FormatException('多个校验源返回的 APK SHA-256 不一致，疑似镜像篡改，已中止更新');
+          }
+        }
+        if (authority.isNotEmpty) {
+          observedByAuthority[authority] = parsed;
+        }
+
+        final isIndependentAnchor =
+            authority.isNotEmpty && !untrustedSameOrigins.contains(authority);
+
+        // If release notes carried a SHA-256 from official/caller-supplied metadata, OR from a
+        // different mirror authority than this checksum source, corroboration succeeds.
+        if (validBodyDigest != null &&
+            (!metadataIsNonOfficial ||
+                (authority.isNotEmpty && authority != metadataAuthority))) {
+          return parsed;
+        }
+
+        // Without official direct GitHub or an independent release-note digest, require
+        // cross-source consensus across at least 2 distinct authorities with at least 1
+        // authority independent of the custom/metadata/APK origin.
+        final matchingAuthorities = observedByAuthority.entries
+            .where((e) => e.value == parsed)
+            .map((e) => e.key)
+            .toSet();
+        final hasIndependentMatch = isIndependentAnchor ||
+            matchingAuthorities.any((auth) => !untrustedSameOrigins.contains(auth));
+        if (matchingAuthorities.length >= 2 && hasIndependentMatch) {
+          return parsed;
+        }
+        lastError = const FormatException('单一非官方镜像校验源无法自证可信，需要官方直连或跨源交叉校验');
       } catch (e) {
         if (e is FormatException && e.message.contains('不一致')) {
           rethrow;
@@ -1023,7 +1154,7 @@ class AppUpdateService {
         lastError = e;
       }
     }
-    if (validBodyDigest != null) {
+    if (validBodyDigest != null && !metadataIsNonOfficial) {
       return validBodyDigest;
     }
     throw Exception('无法获取可信 APK SHA-256 校验清单：${_friendlyNetworkError(lastError ?? '网络异常')}');

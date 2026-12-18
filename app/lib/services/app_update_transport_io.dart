@@ -11,25 +11,87 @@ class AppUpdateHttpResponse {
   final String body;
 }
 
+const int kAppUpdateMaxRedirects = 8;
+
+/// Resolves an HTTP redirect `Location` relative to [currentUri] and blocks
+/// insecure protocol downgrades (`https` -> non-`https`) and non-HTTP(S) targets.
+Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
+  final loc = rawLocation.trim();
+  if (loc.isEmpty) {
+    throw HttpException('更新请求重定向缺少 Location 响应头', uri: currentUri);
+  }
+  final Uri nextUri;
+  try {
+    nextUri = currentUri.resolve(loc);
+  } on FormatException {
+    throw HttpException('更新请求重定向目标地址格式非法', uri: currentUri);
+  }
+  final currentScheme = currentUri.scheme.toLowerCase();
+  final nextScheme = nextUri.scheme.toLowerCase();
+  if (currentScheme == 'https' && nextScheme != 'https') {
+    throw HttpException('拒绝不安全的 HTTPS 降级重定向', uri: nextUri);
+  }
+  if (nextScheme != 'http' && nextScheme != 'https') {
+    throw HttpException('拒绝不支持的重定向协议（$nextScheme）', uri: nextUri);
+  }
+  if (nextUri.host.isEmpty) {
+    throw HttpException('更新请求重定向目标缺少主机名', uri: nextUri);
+  }
+  return nextUri;
+}
+
 Future<AppUpdateHttpResponse> fetchAppUpdateJson(
   Uri uri, {
   Duration timeout = const Duration(seconds: 12),
   int maxBytes = 2 * 1024 * 1024,
 }) async {
   final client = HttpClient()..connectionTimeout = timeout;
-  try {
-    final req = await client.getUrl(uri).timeout(timeout);
-    final isGitHubTarget = uri.toString().toLowerCase().contains('github.com');
-    if (isGitHubTarget) {
-      req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
-      req.headers.set('X-GitHub-Api-Version', '2022-11-28');
-    } else {
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+  final deadline = DateTime.now().add(timeout);
+  Duration remainingBudget() {
+    final rem = deadline.difference(DateTime.now());
+    if (rem <= Duration.zero) {
+      throw TimeoutException('HTTP request timed out', timeout);
     }
-    req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');
-    req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-    req.headers.set('Pragma', 'no-cache');
-    final resp = await req.close().timeout(timeout);
+    return rem;
+  }
+
+  try {
+    var currentUri = uri;
+    HttpClientResponse? resp;
+    for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
+      final req = await client.getUrl(currentUri).timeout(remainingBudget());
+      req.followRedirects = false;
+      final isGitHubTarget = currentUri.toString().toLowerCase().contains('github.com');
+      if (isGitHubTarget) {
+        req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+        req.headers.set('X-GitHub-Api-Version', '2022-11-28');
+      } else {
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      }
+      req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');
+      req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      req.headers.set('Pragma', 'no-cache');
+      final candidateResp = await req.close().timeout(remainingBudget());
+      final sc = candidateResp.statusCode;
+      if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
+        final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
+        unawaited(candidateResp.drain<void>().catchError((_) {}));
+        if (hop == kAppUpdateMaxRedirects) {
+          throw HttpException(
+            '更新元数据重定向次数超过 $kAppUpdateMaxRedirects 跳安全上限（HTTP $sc）',
+            uri: currentUri,
+          );
+        }
+        currentUri = resolveSafeAppUpdateRedirectUri(currentUri, loc);
+        continue;
+      }
+      resp = candidateResp;
+      break;
+    }
+    if (resp == null) {
+      throw HttpException('更新元数据重定向次数过多', uri: uri);
+    }
+    final bodyBudget = remainingBudget();
     final builder = BytesBuilder(copy: false);
     final done = Completer<Uint8List>();
     late StreamSubscription<List<int>> sub;
@@ -39,7 +101,10 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
           unawaited(sub.cancel());
           if (!done.isCompleted) {
             done.completeError(
-              HttpException('更新元数据响应体超过 ${(maxBytes / (1024 * 1024)).toStringAsFixed(0)} MB 安全上限', uri: uri),
+              HttpException(
+                '更新元数据响应体超过 ${(maxBytes / (1024 * 1024)).toStringAsFixed(0)} MB 安全上限',
+                uri: currentUri,
+              ),
             );
           }
           return;
@@ -55,7 +120,7 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
       cancelOnError: true,
     );
     final rawBytes = await done.future.timeout(
-      timeout,
+      bodyBudget,
       onTimeout: () {
         unawaited(sub.cancel());
         throw TimeoutException('HTTP response timed out', timeout);

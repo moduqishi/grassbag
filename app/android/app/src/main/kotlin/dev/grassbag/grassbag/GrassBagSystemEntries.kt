@@ -31,15 +31,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Boot, Package-Replaced, and Native Scheduled-Task Alarm Receiver:
+ * Boot and Package-Replaced Receiver:
  *  1. Automatically heals `GrassBagAccessibilityService` on phone reboot or APK update whenever
  *     `WRITE_SECURE_SETTINGS` / Shizuku / Wireless ADB keypair is available.
- *  2. Restores persisted container scheduled wakeup alarms across reboots and wakes the local
- *     Ubuntu + DSH engine when a scheduled automation trigger fires.
+ *  2. Restores persisted container scheduled wakeup alarms across reboots and app upgrades.
  */
 class GrassBagBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+            return
+        }
         val appCtx = context.applicationContext
         runCatching { SafetyGate.init(appCtx) }
         runCatching { AdbPrivilegeController.init(appCtx) }
@@ -47,32 +49,48 @@ class GrassBagBootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread({
             try {
-                when (action) {
-                    Intent.ACTION_BOOT_COMPLETED,
-                    Intent.ACTION_LOCKED_BOOT_COMPLETED,
-                    Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                        if (AdbPrivilegeController.isAccessibilityAutoHealArmed() ||
-                            GrassBagAccessibilityService.isSettingEnabled(appCtx)
-                        ) {
-                            AdbPrivilegeController.ensureAccessibilityEnabledAndBoundSync(
-                                timeoutMs = 2_800L,
-                                trigger = action.substringAfterLast('.')
-                            )
-                        }
-                        NativeScheduleAlarmBridge.restorePersistedAlarms(appCtx)
-                    }
-                    NativeScheduleAlarmBridge.ACTION_NATIVE_SCHEDULE_ALARM -> {
-                        val scheduleId = intent.getStringExtra("scheduleId").orEmpty()
-                        val label = intent.getStringExtra("label")?.ifBlank { "定时自动化任务" } ?: "定时自动化任务"
-                        NativeScheduleAlarmBridge.onAlarmFired(appCtx, scheduleId, label)
-                    }
+                if (AdbPrivilegeController.isAccessibilityAutoHealArmed() ||
+                    GrassBagAccessibilityService.isSettingEnabled(appCtx)
+                ) {
+                    AdbPrivilegeController.ensureAccessibilityEnabledAndBoundSync(
+                        timeoutMs = 2_800L,
+                        trigger = action.substringAfterLast('.')
+                    )
                 }
+                NativeScheduleAlarmBridge.restorePersistedAlarms(appCtx)
             } catch (t: Throwable) {
                 Log.w("GrassBagBootReceiver", "Receiver warning: ${t.message}")
             } finally {
                 runCatching { pending?.finish() }
             }
         }, "gb-boot-receiver").start()
+    }
+}
+
+/**
+ * Non-exported Native Scheduled-Task Alarm Receiver:
+ *  Wakes the local Ubuntu + DSH engine when an internal `AlarmManager` scheduled wakeup fires.
+ */
+class GrassBagScheduleAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != NativeScheduleAlarmBridge.ACTION_NATIVE_SCHEDULE_ALARM) return
+        val appCtx = context.applicationContext
+        runCatching { SafetyGate.init(appCtx) }
+        runCatching { AdbPrivilegeController.init(appCtx) }
+
+        val scheduleId = intent.getStringExtra("scheduleId").orEmpty()
+        val label = intent.getStringExtra("label")?.ifBlank { "定时自动化任务" } ?: "定时自动化任务"
+
+        val pending = goAsync()
+        Thread({
+            try {
+                NativeScheduleAlarmBridge.onAlarmFired(appCtx, scheduleId, label)
+            } catch (t: Throwable) {
+                Log.w("GrassBagScheduleAlarm", "Receiver warning: ${t.message}")
+            } finally {
+                runCatching { pending?.finish() }
+            }
+        }, "gb-schedule-alarm-receiver").start()
     }
 }
 
@@ -107,6 +125,8 @@ object NativeScheduleAlarmBridge {
         val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         val pi = buildPendingIntent(appCtx, cleanId, "")
         runCatching { am.cancel(pi) }
+        runCatching { pi.cancel() }
+        cancelLegacyPendingIntent(appCtx, cleanId)
         return true
     }
 
@@ -132,6 +152,9 @@ object NativeScheduleAlarmBridge {
             val at = obj.optLong("triggerAtMs", 0L)
             val label = obj.optString("label", "定时任务")
             if (id.isEmpty() || at <= now) {
+                if (id.isNotEmpty()) {
+                    cancelLegacyPendingIntent(appCtx, id)
+                }
                 expired.add(k)
             } else {
                 scheduleAlarmInternal(appCtx, id, at, label)
@@ -164,23 +187,40 @@ object NativeScheduleAlarmBridge {
         }
     }
 
+    private fun requestCodeFor(id: String): Int = (id.hashCode() and 0x3FFFFFFF) + 9100
+
     private fun buildPendingIntent(context: Context, id: String, label: String): PendingIntent {
-        val intent = Intent(context, GrassBagBootReceiver::class.java).apply {
+        val intent = Intent(context, GrassBagScheduleAlarmReceiver::class.java).apply {
             action = ACTION_NATIVE_SCHEDULE_ALARM
             putExtra("scheduleId", id)
             putExtra("label", label)
         }
-        val reqCode = (id.hashCode() and 0x3FFFFFFF) + 9100
         return PendingIntent.getBroadcast(
             context,
-            reqCode,
+            requestCodeFor(id),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
+    private fun cancelLegacyPendingIntent(context: Context, id: String) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val legacyIntent = Intent(context, GrassBagBootReceiver::class.java).apply {
+            action = ACTION_NATIVE_SCHEDULE_ALARM
+        }
+        val legacyPi = PendingIntent.getBroadcast(
+            context,
+            requestCodeFor(id),
+            legacyIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        runCatching { am.cancel(legacyPi) }
+        runCatching { legacyPi.cancel() }
+    }
+
     private fun scheduleAlarmInternal(context: Context, id: String, triggerAtMs: Long, label: String): Boolean {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        cancelLegacyPendingIntent(context, id)
         val pi = buildPendingIntent(context, id, label)
         return runCatching {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
@@ -507,11 +547,17 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
     private fun workspaceBaseDir(): File =
         File(homeBaseDir(), "workspace").apply { mkdirs() }
 
+    private fun isWithinDir(dir: File, candidate: File): Boolean {
+        val dirPath = dir.canonicalPath.trimEnd(File.separatorChar)
+        val candPath = candidate.canonicalPath
+        return candPath == dirPath || candPath.startsWith(dirPath + File.separator)
+    }
+
     private fun fileForDocId(docId: String): File {
         val home = homeBaseDir().canonicalFile
         val rel = docId.removePrefix("home:").trimStart('/')
         val target = if (rel.isEmpty()) home else File(home, rel).canonicalFile
-        if (!target.path.startsWith(home.path)) {
+        if (!isWithinDir(home, target)) {
             throw SecurityException("Path escapes GrassBag home root")
         }
         return target
@@ -616,7 +662,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         return runCatching {
             val parent = fileForDocId(parentDocumentId)
             val child = fileForDocId(documentId)
-            child.path.startsWith(parent.path)
+            isWithinDir(parent, child)
         }.getOrDefault(false)
     }
 

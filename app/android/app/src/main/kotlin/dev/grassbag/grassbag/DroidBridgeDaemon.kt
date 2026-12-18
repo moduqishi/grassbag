@@ -57,15 +57,18 @@ class DroidBridgeDaemon(
     private fun resolveContainerHomeFile(rawPath: String): File? {
         val clean = rawPath.trim()
         if (clean.isEmpty()) return null
-        val homeDir = File(context.filesDir, "volumes/home").canonicalFile
-        val candidate = when {
-            clean == "/root" || clean == "~" -> homeDir
-            clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
-            clean.startsWith("~/") -> File(homeDir, clean.removePrefix("~/"))
-            clean.startsWith("/") -> File(clean)
-            else -> File(File(homeDir, "workspace"), clean)
-        }.canonicalFile
-        return if (candidate.path.startsWith(homeDir.path) && candidate.isFile) candidate else null
+        return runCatching {
+            val homeDir = File(context.filesDir, "volumes/home").canonicalFile
+            val homePrefix = homeDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+            val candidate = when {
+                clean == "/root" || clean == "~" -> homeDir
+                clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
+                clean.startsWith("~/") -> File(homeDir, clean.removePrefix("~/"))
+                clean.startsWith("/") -> File(clean)
+                else -> File(File(homeDir, "workspace"), clean)
+            }.canonicalFile
+            if (candidate.canonicalPath.startsWith(homePrefix) && candidate.isFile) candidate else null
+        }.getOrNull()
     }
 
     private fun guessMimeType(file: File): String {

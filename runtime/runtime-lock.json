@@ -9,7 +9,7 @@
   "dshSpec": "@deepseek-ai/dsh@0.3.0-rc.2",
   "mirrorPrefixes": [
     "https://gh-proxy.com/",
-    "https://ghfast.top/"
+    "https://gh-proxy.org/"
   ],
   "artifacts": {
     "baseRootfs": {

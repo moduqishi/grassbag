@@ -677,10 +677,10 @@ void main() {
       expect(await officialSvc.resolveExpectedApkSha256(release), realSha);
       expect(seenOfficial, ['github.com']);
 
-      // 2) Direct GitHub blocked, but 2 distinct authorities (gh-proxy.com + ghfast.top) agree -> accepted
+      // 2) Direct GitHub blocked, but 2 distinct authorities (gh-proxy.com + gh-proxy.org) agree -> accepted
       final crossOriginSvc = AppUpdateService(
         fetcher: (uri, {timeout = const Duration(seconds: 12)}) async {
-          if (uri.host == 'gh-proxy.com' || uri.host == 'ghfast.top') {
+          if (uri.host == 'gh-proxy.com' || uri.host == 'gh-proxy.org') {
             return const AppUpdateHttpResponse(statusCode: 200, body: '$realSha  $apkName\n');
           }
           throw const SocketException('blocked');
@@ -708,7 +708,7 @@ void main() {
           if (uri.host == 'gh-proxy.com') {
             return const AppUpdateHttpResponse(statusCode: 200, body: '$realSha  $apkName\n');
           }
-          if (uri.host == 'ghfast.top') {
+          if (uri.host == 'gh-proxy.org') {
             return const AppUpdateHttpResponse(statusCode: 200, body: '$tamperedSha  $apkName\n');
           }
           throw const SocketException('blocked');

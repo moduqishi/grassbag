@@ -13,6 +13,7 @@ const RUNTIME_CONTROLLER_PATH = path.join(
   ROOT_DIR,
   'app/ios/LocalPackages/GrassBagIosContainer/Sources/IosRuntimeController.swift',
 );
+const RELEASE_WORKFLOW_PATH = path.join(ROOT_DIR, '.github/workflows/android-release.yml');
 
 function hasPlutil() {
   if (process.platform !== 'darwin') return false;
@@ -227,5 +228,40 @@ test('GrassBagIosBridge forwards expectedSha256 on runtime.upgradeAb', () => {
   assert.match(
     controller,
     /public func performAbUpgrade\(\s*version:\s*String,\s*remoteUrl:\s*String\?,\s*expectedSha256:\s*String\?\s*=\s*nil,/,
+  );
+});
+
+test('android-release.yml package_apple asserts embedded NodeMobile binary and no eager link from Runner', () => {
+  const workflow = fs.readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
+  const stepMatch = workflow.match(
+    /id:\s*package_apple\n\s*run:\s*\|\n([\s\S]*?)(?:\n\s*-\s*name:|\n\s*$)/,
+  );
+  assert.ok(stepMatch, 'package_apple step must exist in android-release.yml');
+  const stepBody = stepMatch[1];
+
+  assert.match(
+    stepBody,
+    /ios_app="\$\{FLUTTER_WORKDIR\}\/build\/ios\/iphoneos\/Runner\.app"/,
+    'package_apple must define ios_app pointing to Runner.app',
+  );
+  assert.match(
+    stepBody,
+    /test -f "\$\{ios_app\}\/Frameworks\/NodeMobile\.framework\/NodeMobile"/,
+    'package_apple must assert NodeMobile.framework/NodeMobile is embedded',
+  );
+  assert.match(
+    stepBody,
+    /otool -L "\$\{ios_app\}\/Runner"/,
+    'package_apple must inspect Runner dynamic library dependencies via otool -L',
+  );
+  assert.match(
+    stepBody,
+    /grep -q "NodeMobile\.framework"/,
+    'package_apple must reject eager NodeMobile.framework linkage in Runner',
+  );
+  assert.match(
+    stepBody,
+    /ERROR:.*NodeMobile\.framework.*>&2/,
+    'package_apple must print a clear error message to stderr when NodeMobile checks fail',
   );
 });

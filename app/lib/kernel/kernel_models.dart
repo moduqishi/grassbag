@@ -1,0 +1,810 @@
+import 'package:flutter/foundation.dart';
+
+/// Declares the capability matrix supported by the currently active Agent kernel.
+///
+/// The App uses this matrix to enable deep optimizations for full-featured
+/// kernels while gracefully degrading when connecting to simpler or alternative
+/// Agent runtimes.
+@immutable
+class KernelCapabilities {
+  const KernelCapabilities({
+    this.workspaceSearch = false,
+    this.streamingFollow = false,
+    this.turnQueueSteer = false,
+    this.subagentStreams = false,
+    this.dynamicModules = false,
+    this.schemaSettings = false,
+    this.localContainer = false,
+    this.mcpServers = false,
+    this.scheduledTasks = false,
+    this.sessionGoals = false,
+    this.encryptedCredentialVault = false,
+    this.sduiExtensions = false,
+  });
+
+  /// Minimal baseline capability profile for generic/unknown kernels.
+  const KernelCapabilities.minimal()
+      : workspaceSearch = false,
+        streamingFollow = true,
+        turnQueueSteer = false,
+        subagentStreams = false,
+        dynamicModules = false,
+        schemaSettings = false,
+        localContainer = false,
+        mcpServers = false,
+        scheduledTasks = false,
+        sessionGoals = false,
+        encryptedCredentialVault = false,
+        sduiExtensions = false;
+
+  /// Full capability profile for kernels implementing the complete feature set.
+  const KernelCapabilities.full()
+      : workspaceSearch = true,
+        streamingFollow = true,
+        turnQueueSteer = true,
+        subagentStreams = true,
+        dynamicModules = true,
+        schemaSettings = true,
+        localContainer = true,
+        mcpServers = true,
+        scheduledTasks = true,
+        sessionGoals = true,
+        encryptedCredentialVault = true,
+        sduiExtensions = true;
+
+  final bool workspaceSearch;
+  final bool streamingFollow;
+  final bool turnQueueSteer;
+  final bool subagentStreams;
+  final bool dynamicModules;
+  final bool schemaSettings;
+  final bool localContainer;
+  final bool mcpServers;
+  final bool scheduledTasks;
+  final bool sessionGoals;
+  final bool encryptedCredentialVault;
+  final bool sduiExtensions;
+
+  KernelCapabilities copyWith({
+    bool? workspaceSearch,
+    bool? streamingFollow,
+    bool? turnQueueSteer,
+    bool? subagentStreams,
+    bool? dynamicModules,
+    bool? schemaSettings,
+    bool? localContainer,
+    bool? mcpServers,
+    bool? scheduledTasks,
+    bool? sessionGoals,
+    bool? encryptedCredentialVault,
+    bool? sduiExtensions,
+  }) {
+    return KernelCapabilities(
+      workspaceSearch: workspaceSearch ?? this.workspaceSearch,
+      streamingFollow: streamingFollow ?? this.streamingFollow,
+      turnQueueSteer: turnQueueSteer ?? this.turnQueueSteer,
+      subagentStreams: subagentStreams ?? this.subagentStreams,
+      dynamicModules: dynamicModules ?? this.dynamicModules,
+      schemaSettings: schemaSettings ?? this.schemaSettings,
+      localContainer: localContainer ?? this.localContainer,
+      mcpServers: mcpServers ?? this.mcpServers,
+      scheduledTasks: scheduledTasks ?? this.scheduledTasks,
+      sessionGoals: sessionGoals ?? this.sessionGoals,
+      encryptedCredentialVault:
+          encryptedCredentialVault ?? this.encryptedCredentialVault,
+      sduiExtensions: sduiExtensions ?? this.sduiExtensions,
+    );
+  }
+
+  Map<String, bool> toMap() => {
+        'workspaceSearch': workspaceSearch,
+        'streamingFollow': streamingFollow,
+        'turnQueueSteer': turnQueueSteer,
+        'subagentStreams': subagentStreams,
+        'dynamicModules': dynamicModules,
+        'schemaSettings': schemaSettings,
+        'localContainer': localContainer,
+        'mcpServers': mcpServers,
+        'scheduledTasks': scheduledTasks,
+        'sessionGoals': sessionGoals,
+        'encryptedCredentialVault': encryptedCredentialVault,
+        'sduiExtensions': sduiExtensions,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KernelCapabilities &&
+          runtimeType == other.runtimeType &&
+          workspaceSearch == other.workspaceSearch &&
+          streamingFollow == other.streamingFollow &&
+          turnQueueSteer == other.turnQueueSteer &&
+          subagentStreams == other.subagentStreams &&
+          dynamicModules == other.dynamicModules &&
+          schemaSettings == other.schemaSettings &&
+          localContainer == other.localContainer &&
+          mcpServers == other.mcpServers &&
+          scheduledTasks == other.scheduledTasks &&
+          sessionGoals == other.sessionGoals &&
+          encryptedCredentialVault == other.encryptedCredentialVault &&
+          sduiExtensions == other.sduiExtensions;
+
+  @override
+  int get hashCode => Object.hash(
+        workspaceSearch,
+        streamingFollow,
+        turnQueueSteer,
+        subagentStreams,
+        dynamicModules,
+        schemaSettings,
+        localContainer,
+        mcpServers,
+        scheduledTasks,
+        sessionGoals,
+        encryptedCredentialVault,
+        sduiExtensions,
+      );
+}
+
+/// Static identity & operational metadata for an Agent kernel runtime.
+@immutable
+class KernelRuntimeDescriptor {
+  const KernelRuntimeDescriptor({
+    required this.kernelId,
+    required this.displayName,
+    required this.configPathHint,
+    required this.installGuide,
+    this.shortName = '',
+    this.versionSpec = '',
+    this.defaultPort = 3080,
+    this.supportsLocalContainer = false,
+  });
+
+  final String kernelId;
+  final String displayName;
+  final String shortName;
+  final String versionSpec;
+  final String configPathHint;
+  final String installGuide;
+  final int defaultPort;
+  final bool supportsLocalContainer;
+
+  String get effectiveShortName =>
+      shortName.trim().isNotEmpty ? shortName.trim() : displayName;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KernelRuntimeDescriptor &&
+          runtimeType == other.runtimeType &&
+          kernelId == other.kernelId &&
+          displayName == other.displayName &&
+          shortName == other.shortName &&
+          versionSpec == other.versionSpec &&
+          configPathHint == other.configPathHint &&
+          installGuide == other.installGuide &&
+          defaultPort == other.defaultPort &&
+          supportsLocalContainer == other.supportsLocalContainer;
+
+  @override
+  int get hashCode => Object.hash(
+        kernelId,
+        displayName,
+        shortName,
+        versionSpec,
+        configPathHint,
+        installGuide,
+        defaultPort,
+        supportsLocalContainer,
+      );
+}
+
+/// User-facing guidance for authenticating with a remote kernel host.
+@immutable
+class KernelAuthGuidance {
+  const KernelAuthGuidance({
+    required this.title,
+    required this.summary,
+    this.steps = const [],
+    this.manualHint = '',
+  });
+
+  final String title;
+  final String summary;
+  final List<String> steps;
+  final String manualHint;
+}
+
+/// Kernel-agnostic classification of interactive approval/prompt requests.
+enum InteractionKind {
+  toolApproval,
+  userQuestions,
+  runtimeModuleApproval,
+  unknown,
+}
+
+/// Kernel-agnostic model for runtime dynamic module execution approval prompts.
+@immutable
+class RuntimeModuleApproval {
+  const RuntimeModuleApproval({
+    required this.interactionId,
+    required this.moduleName,
+    required this.summary,
+    this.codePreview = '',
+    this.sessionId,
+    this.subagentLabel,
+  });
+
+  final String interactionId;
+  final String moduleName;
+  final String summary;
+  final String codePreview;
+  final String? sessionId;
+  final String? subagentLabel;
+
+  RuntimeModuleApproval copyWith({
+    String? moduleName,
+    String? summary,
+    String? codePreview,
+    String? sessionId,
+    String? subagentLabel,
+  }) {
+    return RuntimeModuleApproval(
+      interactionId: interactionId,
+      moduleName: moduleName ?? this.moduleName,
+      summary: summary ?? this.summary,
+      codePreview: codePreview ?? this.codePreview,
+      sessionId: sessionId ?? this.sessionId,
+      subagentLabel: subagentLabel ?? this.subagentLabel,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RuntimeModuleApproval &&
+          runtimeType == other.runtimeType &&
+          interactionId == other.interactionId &&
+          moduleName == other.moduleName &&
+          summary == other.summary &&
+          codePreview == other.codePreview &&
+          sessionId == other.sessionId &&
+          subagentLabel == other.subagentLabel;
+
+  @override
+  int get hashCode => Object.hash(
+        interactionId,
+        moduleName,
+        summary,
+        codePreview,
+        sessionId,
+        subagentLabel,
+      );
+}
+
+/// Dynamic option injected from live kernel APIs into a structured settings form.
+@immutable
+class SchemaDynamicOption {
+  const SchemaDynamicOption({
+    required this.value,
+    required this.label,
+    this.description = '',
+  });
+
+  final String value;
+  final String label;
+  final String description;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SchemaDynamicOption &&
+          runtimeType == other.runtimeType &&
+          value == other.value &&
+          label == other.label &&
+          description == other.description;
+
+  @override
+  int get hashCode => Object.hash(value, label, description);
+}
+
+/// Kernel-agnostic field type in the dynamic form intermediate representation.
+enum FormFieldKind {
+  object,
+  dict,
+  array,
+  oneOf,
+  constant,
+  boolean,
+  integer,
+  number,
+  string,
+  any,
+}
+
+/// Semantic input role for text-like form fields.
+enum FormFieldRole {
+  standard,
+  secret,
+  credentialRef,
+  textarea,
+}
+
+/// Kernel-agnostic recursive intermediate representation (IR) for dynamic forms.
+///
+/// Kernel adapters translate their native wire schema graphs into [FormFieldSpec]
+/// so UI form renderers never parse kernel-specific schema formats directly.
+@immutable
+class FormFieldSpec {
+  const FormFieldSpec({
+    this.key = '',
+    required this.kind,
+    this.title = '',
+    this.description,
+    this.defaultValue,
+    this.hasDefault = false,
+    this.constValue,
+    this.required = false,
+    this.hidden = false,
+    this.readOnly = false,
+    this.nullable = false,
+    this.allowCustom = false,
+    this.isSecret = false,
+    this.format,
+    this.role = FormFieldRole.standard,
+    this.enumValues = const [],
+    this.optionLabels = const {},
+    this.altConsts = const [],
+    this.minimum,
+    this.maximum,
+    this.step,
+    this.properties = const [],
+    this.itemSpec,
+    this.valueSpec,
+    this.variants = const [],
+    this.extraAttributes = const {},
+  });
+
+  final String key;
+  final FormFieldKind kind;
+  final String title;
+  final String? description;
+  final Object? defaultValue;
+  final bool hasDefault;
+  final Object? constValue;
+  final bool required;
+  final bool hidden;
+  final bool readOnly;
+  final bool nullable;
+  final bool allowCustom;
+  final bool isSecret;
+  final String? format;
+  final FormFieldRole role;
+  final List<Object?> enumValues;
+  final Map<String, String> optionLabels;
+  final List<Object?> altConsts;
+  final num? minimum;
+  final num? maximum;
+  final double? step;
+  final List<FormFieldSpec> properties;
+  final FormFieldSpec? itemSpec;
+  final FormFieldSpec? valueSpec;
+  final List<FormFieldSpec> variants;
+  final Map<String, dynamic> extraAttributes;
+
+  String get effectiveTitle => title.isNotEmpty ? title : key;
+
+  bool get hasStructuredProperties =>
+      properties.isNotEmpty || (kind == FormFieldKind.oneOf && variants.isNotEmpty);
+
+  bool get isNumeric =>
+      kind == FormFieldKind.integer || kind == FormFieldKind.number;
+
+  bool get isPasswordFormat => format == 'password';
+
+  FormFieldSpec? propertyByKey(String name) {
+    for (final prop in properties) {
+      if (prop.key == name) return prop;
+    }
+    return null;
+  }
+
+  String labelForOption(Object? rawOption) {
+    final s = '$rawOption';
+    return optionLabels[s] ?? s;
+  }
+
+  /// Generates a schema-compliant default value directly from this IR node.
+  dynamic buildDefaultValue() {
+    if (hasDefault && defaultValue != null) {
+      return _deepCopyFormValue(defaultValue);
+    }
+    switch (kind) {
+      case FormFieldKind.boolean:
+        return false;
+      case FormFieldKind.integer:
+      case FormFieldKind.number:
+        return minimum ?? 0;
+      case FormFieldKind.array:
+        return <dynamic>[];
+      case FormFieldKind.dict:
+        return <String, dynamic>{};
+      case FormFieldKind.constant:
+        return constValue;
+      case FormFieldKind.oneOf:
+        if (variants.isNotEmpty) {
+          return variants.first.buildDefaultValue();
+        }
+        return <String, dynamic>{};
+      case FormFieldKind.object:
+        final out = <String, dynamic>{};
+        for (final child in properties) {
+          if (child.kind == FormFieldKind.constant) {
+            out[child.key] = child.constValue;
+          } else if (child.hasDefault && child.defaultValue != null) {
+            out[child.key] = _deepCopyFormValue(child.defaultValue);
+          } else if (child.required) {
+            out[child.key] = child.buildDefaultValue();
+          }
+        }
+        return out;
+      case FormFieldKind.string:
+      case FormFieldKind.any:
+        if (enumValues.isNotEmpty) return enumValues.first;
+        return '';
+    }
+  }
+
+  /// Projects this IR node into a standard JSON-Schema-like map without any
+  /// kernel-specific wire protocol envelope.
+  Map<String, dynamic> toNormalizedSchemaMap() {
+    final out = <String, dynamic>{
+      ...extraAttributes,
+      'type': _kindWireName(kind),
+    };
+    if (title.isNotEmpty) out['title'] = title;
+    if (description != null && description!.isNotEmpty) {
+      out['description'] = description;
+    }
+    if (hasDefault) out['default'] = _deepCopyFormValue(defaultValue);
+    if (required) out['required'] = true;
+    if (hidden) out['hidden'] = true;
+    if (readOnly) out['readOnly'] = true;
+    if (nullable) out['nullable'] = true;
+    if (allowCustom) out['allowCustom'] = true;
+    if (format != null && format!.isNotEmpty) out['format'] = format;
+    if (role != FormFieldRole.standard) {
+      out['secret'] = role == FormFieldRole.secret || isSecret;
+      out['role'] = _roleWireName(role);
+    } else if (isSecret) {
+      out['secret'] = true;
+    }
+    if (kind == FormFieldKind.constant) {
+      out['constValue'] = constValue;
+    }
+    if (enumValues.isNotEmpty) {
+      out['enum'] = List<dynamic>.from(enumValues);
+    }
+    if (altConsts.isNotEmpty) {
+      out['altConsts'] = List<dynamic>.from(altConsts);
+    }
+    if (minimum != null) out['minimum'] = minimum;
+    if (maximum != null) out['maximum'] = maximum;
+    if (step != null) out['step'] = step;
+    if (kind == FormFieldKind.object) {
+      out['properties'] = <String, dynamic>{
+        for (final prop in properties) prop.key: prop.toNormalizedSchemaMap(),
+      };
+    } else if (kind == FormFieldKind.array) {
+      out['items'] = (itemSpec ?? const FormFieldSpec(kind: FormFieldKind.string))
+          .toNormalizedSchemaMap();
+    } else if (kind == FormFieldKind.dict) {
+      out['additionalProperties'] =
+          (valueSpec ?? const FormFieldSpec(kind: FormFieldKind.any))
+              .toNormalizedSchemaMap();
+    } else if (kind == FormFieldKind.oneOf) {
+      out['variants'] = [
+        for (final v in variants) v.toNormalizedSchemaMap(),
+      ];
+    }
+    return out;
+  }
+
+  /// Partitions top-level object properties into grouped visual sections:
+  /// loose root fields first (if any), followed by each nested object section.
+  List<FormSectionSpec> toSections() {
+    if (kind != FormFieldKind.object) return const [];
+    final sections = <FormSectionSpec>[];
+    final looseFields = <FormFieldSpec>[];
+
+    for (final prop in properties) {
+      if (prop.hidden) continue;
+      if (prop.kind == FormFieldKind.object && prop.properties.isNotEmpty) {
+        final visibleChildren = [
+          for (final child in prop.properties)
+            if (!child.hidden) child,
+        ];
+        if (visibleChildren.isNotEmpty) {
+          sections.add(
+            FormSectionSpec(
+              id: prop.key,
+              title: prop.effectiveTitle,
+              description: prop.description,
+              pathPrefix: [prop.key],
+              fields: visibleChildren,
+            ),
+          );
+        }
+      } else {
+        looseFields.add(prop);
+      }
+    }
+
+    if (looseFields.isNotEmpty) {
+      sections.insert(
+        0,
+        FormSectionSpec(
+          id: '__root__',
+          fields: looseFields,
+        ),
+      );
+    }
+    return sections;
+  }
+
+  static String _kindWireName(FormFieldKind kind) => switch (kind) {
+        FormFieldKind.object => 'object',
+        FormFieldKind.dict => 'dict',
+        FormFieldKind.array => 'array',
+        FormFieldKind.oneOf => 'oneOf',
+        FormFieldKind.constant => 'const',
+        FormFieldKind.boolean => 'boolean',
+        FormFieldKind.integer => 'integer',
+        FormFieldKind.number => 'number',
+        FormFieldKind.string => 'string',
+        FormFieldKind.any => 'any',
+      };
+
+  static String _roleWireName(FormFieldRole role) => switch (role) {
+        FormFieldRole.standard => 'standard',
+        FormFieldRole.secret => 'secret',
+        FormFieldRole.credentialRef => 'credential-ref',
+        FormFieldRole.textarea => 'textarea',
+      };
+}
+
+/// Visual grouping of normalized [FormFieldSpec] fields for a form page/sheet.
+@immutable
+class FormSectionSpec {
+  const FormSectionSpec({
+    required this.id,
+    required this.fields,
+    this.title,
+    this.description,
+    this.pathPrefix = const [],
+  });
+
+  final String id;
+  final String? title;
+  final String? description;
+  final List<String> pathPrefix;
+  final List<FormFieldSpec> fields;
+}
+
+/// Minimal settings patch operation type produced by diffing form snapshots.
+enum FormMutationOpKind {
+  set,
+  unset,
+}
+
+/// Kernel-agnostic settings mutation operation (`set` or `unset` at [path]).
+@immutable
+class FormMutationOp {
+  const FormMutationOp({
+    required this.kind,
+    required this.path,
+    this.value,
+  });
+
+  final FormMutationOpKind kind;
+  final List<String> path;
+  final dynamic value;
+
+  Map<String, dynamic> toWireMap() => switch (kind) {
+        FormMutationOpKind.set => {
+            'op': 'set',
+            'path': List<String>.from(path),
+            'value': _deepCopyFormValue(value),
+          },
+        FormMutationOpKind.unset => {
+            'op': 'unset',
+            'path': List<String>.from(path),
+          },
+      };
+}
+
+/// Storage category for a normalized model provider profile.
+enum ProviderStorageKind {
+  builtinOfficial,
+  multiProviderRegistry,
+  accountManaged,
+  pluginManaged,
+  customNamespace,
+}
+
+/// Kernel-agnostic model definition belonging to a [ProviderProfile].
+@immutable
+class ProviderModelProfile {
+  const ProviderModelProfile({
+    required this.id,
+    this.displayName = '',
+    this.contextWindow,
+    this.maxTokens,
+    this.reasoningEnabled = false,
+    this.reasoningEfforts = const {},
+    this.supportsImage = false,
+    this.extra = const {},
+  });
+
+  final String id;
+  final String displayName;
+  final int? contextWindow;
+  final int? maxTokens;
+  final bool reasoningEnabled;
+
+  /// Canonical effort tier -> upstream wire token (`null` disables effort for `off`).
+  final Map<String, String?> reasoningEfforts;
+  final bool supportsImage;
+
+  /// Preserved upstream fields not modeled explicitly, ensuring lossless round-trip.
+  final Map<String, dynamic> extra;
+
+  String get effectiveDisplayName =>
+      displayName.trim().isNotEmpty ? displayName.trim() : id;
+
+  ProviderModelProfile copyWith({
+    String? id,
+    String? displayName,
+    int? contextWindow,
+    bool clearContextWindow = false,
+    int? maxTokens,
+    bool clearMaxTokens = false,
+    bool? reasoningEnabled,
+    Map<String, String?>? reasoningEfforts,
+    bool? supportsImage,
+    Map<String, dynamic>? extra,
+  }) {
+    return ProviderModelProfile(
+      id: id ?? this.id,
+      displayName: displayName ?? this.displayName,
+      contextWindow:
+          clearContextWindow ? null : (contextWindow ?? this.contextWindow),
+      maxTokens: clearMaxTokens ? null : (maxTokens ?? this.maxTokens),
+      reasoningEnabled: reasoningEnabled ?? this.reasoningEnabled,
+      reasoningEfforts: reasoningEfforts ?? this.reasoningEfforts,
+      supportsImage: supportsImage ?? this.supportsImage,
+      extra: extra ?? this.extra,
+    );
+  }
+}
+
+/// Kernel-agnostic model provider configuration profile.
+///
+/// Isolates UI and general state from kernel-specific namespace names,
+/// nested provider maps, and model override conventions.
+@immutable
+class ProviderProfile {
+  const ProviderProfile({
+    required this.id,
+    required this.displayName,
+    required this.storageNamespace,
+    this.storageKind = ProviderStorageKind.multiProviderRegistry,
+    this.apiProtocol = '',
+    this.baseUrl = '',
+    this.credentialEnvRef = '',
+    this.configured = false,
+    this.maskedCredential = '',
+    this.modelsCount = 0,
+    this.models = const [],
+    this.perModelOverrides = const {},
+    this.isBuiltin = false,
+    this.isPluginManaged = false,
+    this.isAccountManaged = false,
+    this.description = '',
+    this.extra = const {},
+  });
+
+  final String id;
+  final String displayName;
+  final String storageNamespace;
+  final ProviderStorageKind storageKind;
+  final String apiProtocol;
+  final String baseUrl;
+  final String credentialEnvRef;
+  final bool configured;
+  final String maskedCredential;
+  final int modelsCount;
+  final List<ProviderModelProfile> models;
+  final Map<String, ProviderModelProfile> perModelOverrides;
+  final bool isBuiltin;
+  final bool isPluginManaged;
+  final bool isAccountManaged;
+  final String description;
+  final Map<String, dynamic> extra;
+
+  ProviderProfile copyWith({
+    String? displayName,
+    String? storageNamespace,
+    ProviderStorageKind? storageKind,
+    String? apiProtocol,
+    String? baseUrl,
+    String? credentialEnvRef,
+    bool? configured,
+    String? maskedCredential,
+    int? modelsCount,
+    List<ProviderModelProfile>? models,
+    Map<String, ProviderModelProfile>? perModelOverrides,
+    bool? isBuiltin,
+    bool? isPluginManaged,
+    bool? isAccountManaged,
+    String? description,
+    Map<String, dynamic>? extra,
+  }) {
+    return ProviderProfile(
+      id: id,
+      displayName: displayName ?? this.displayName,
+      storageNamespace: storageNamespace ?? this.storageNamespace,
+      storageKind: storageKind ?? this.storageKind,
+      apiProtocol: apiProtocol ?? this.apiProtocol,
+      baseUrl: baseUrl ?? this.baseUrl,
+      credentialEnvRef: credentialEnvRef ?? this.credentialEnvRef,
+      configured: configured ?? this.configured,
+      maskedCredential: maskedCredential ?? this.maskedCredential,
+      modelsCount: modelsCount ?? this.modelsCount,
+      models: models ?? this.models,
+      perModelOverrides: perModelOverrides ?? this.perModelOverrides,
+      isBuiltin: isBuiltin ?? this.isBuiltin,
+      isPluginManaged: isPluginManaged ?? this.isPluginManaged,
+      isAccountManaged: isAccountManaged ?? this.isAccountManaged,
+      description: description ?? this.description,
+      extra: extra ?? this.extra,
+    );
+  }
+}
+
+/// Encoded settings mutation plan produced by [ProviderCodecPort].
+@immutable
+class ProviderSavePatch {
+  const ProviderSavePatch({
+    required this.targetNamespace,
+    this.replaceNamespace = false,
+    this.replacementValue,
+    this.mutationOps = const [],
+    this.usedPerModelOverrides = false,
+    this.validationError,
+  });
+
+  final String targetNamespace;
+  final bool replaceNamespace;
+  final Map<String, dynamic>? replacementValue;
+  final List<FormMutationOp> mutationOps;
+  final bool usedPerModelOverrides;
+  final String? validationError;
+
+  bool get isValid => validationError == null;
+
+  bool get hasChanges =>
+      (replaceNamespace && replacementValue != null) || mutationOps.isNotEmpty;
+}
+
+dynamic _deepCopyFormValue(dynamic src) {
+  if (src is Map) {
+    return <String, dynamic>{
+      for (final e in src.entries) e.key.toString(): _deepCopyFormValue(e.value),
+    };
+  }
+  if (src is List) {
+    return [for (final item in src) _deepCopyFormValue(item)];
+  }
+  return src;
+}

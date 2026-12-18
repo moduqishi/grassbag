@@ -1599,6 +1599,18 @@ class GrassBagNativeBridge {
     return (await _safeInvoke<bool>('safety.previewOverlay', {'mode': mode})) == true;
   }
 
+  Future<bool> ackSupplementInstruction({
+    required bool accepted,
+    String? feedback,
+  }) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.ackSupplementInstruction', {
+          'accepted': accepted,
+          if (feedback != null && feedback.trim().isNotEmpty) 'feedback': feedback.trim(),
+        })) ==
+        true;
+  }
+
   Future<void> syncThemeMode(
     bool isDark, {
     int? accentPrimary,

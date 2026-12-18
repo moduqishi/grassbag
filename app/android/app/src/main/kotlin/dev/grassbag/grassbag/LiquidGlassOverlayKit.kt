@@ -112,6 +112,7 @@ internal object LiquidGlassOverlayKit {
         HANDOFF_MAIN,
         TAKEOVER_TOUCH,
         KEYBOARD,
+        SEND,
         CLOSE,
         CHECK,
         RESIZE,
@@ -147,56 +148,56 @@ internal object LiquidGlassOverlayKit {
         val inkSecondary = (if (isDark) "#B2C2CF" else "#495E6D").toColorInt()
         val inkTertiary = (if (isDark) "#7C90A0" else "#748999").toColorInt()
 
-        // Calibrated self-contained translucent Liquid Glass alpha: delivers a crisp frosted glass
-        // look with WCAG AAA legibility over pure white or pure black apps without using window-level
-        // `FLAG_BLUR_BEHIND` (which blurs the entire screen outside the overlay bounds on Android 12+).
+        // Calibrated self-contained translucent iOS 27 Liquid Glass alpha: airy deep-ocean / pearl
+        // frosted glass with crisp WCAG AAA legibility over white or black apps, never using
+        // window-level `FLAG_BLUR_BEHIND` (which blurs the full screen on Android 12+ OEMs).
         val alphaTop = when {
-            isDark && intensity == 0 -> 242
-            isDark && intensity == 1 -> 228
-            isDark -> 216
-            intensity == 0 -> 246
-            intensity == 1 -> 236
-            else -> 224
+            isDark && intensity == 0 -> 226
+            isDark && intensity == 1 -> 208
+            isDark -> 196
+            intensity == 0 -> 236
+            intensity == 1 -> 222
+            else -> 210
         }
-        val alphaBottom = (alphaTop + 8).coerceAtMost(250)
+        val alphaBottom = (alphaTop + 8).coerceAtMost(242)
 
-        val baseTop = (if (isDark) "#182530" else "#FFFFFF").toColorInt()
-        val baseBottom = (if (isDark) "#0F1820" else "#EEF4F8").toColorInt()
+        val baseTop = (if (isDark) "#131D29" else "#FBFDFF").toColorInt()
+        val baseBottom = (if (isDark) "#0B121B" else "#EEF4FA").toColorInt()
 
         val surfaceFillTop = ColorUtils.setAlphaComponent(baseTop, alphaTop)
         val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
 
         val innerPillFill = if (isDark) {
-            Color.argb(46, 255, 255, 255)
+            Color.argb(30, 255, 255, 255)
         } else {
-            Color.argb(24, 13, 38, 56)
+            Color.argb(18, 13, 38, 56)
         }
         val innerPillStroke = if (isDark) {
-            Color.argb(68, 255, 255, 255)
+            Color.argb(46, 255, 255, 255)
         } else {
-            Color.argb(36, 15, 29, 38)
+            Color.argb(26, 15, 29, 38)
         }
 
-        // 135° paraxial directional bevel tokens (matching GrassBagTokens.rimLight / rimShade)
+        // Restrained uniform iOS 27 hairline border tokens (zero harsh 45° diagonal plastic glare)
         val rimHighlight = if (isDark) {
-            Color.argb(122, 232, 246, 255)
+            Color.argb(66, 240, 248, 255)
         } else {
-            Color.argb(238, 255, 255, 255)
+            Color.argb(215, 255, 255, 255)
         }
         val rimMid = if (isDark) {
-            Color.argb(42, 180, 212, 232)
+            Color.argb(40, 220, 236, 250)
         } else {
-            Color.argb(115, 210, 226, 236)
+            Color.argb(32, 14, 30, 50)
         }
         val rimShade = if (isDark) {
-            Color.argb(110, 4, 10, 16)
+            Color.argb(28, 210, 228, 245)
         } else {
-            Color.argb(52, 15, 36, 52)
+            Color.argb(40, 14, 30, 50)
         }
         val hairlineDivider = if (isDark) {
-            Color.argb(34, 230, 244, 255)
+            Color.argb(30, 230, 244, 255)
         } else {
-            Color.argb(26, 15, 32, 46)
+            Color.argb(22, 15, 32, 46)
         }
 
         return GlassPalette(
@@ -291,25 +292,15 @@ internal object LiquidGlassOverlayKit {
             float v = clamp(fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
             half4 body = mix(uTopColor, uBottomColor, half(v));
 
-            // 135-degree paraxial directional light (top-left to bottom-right)
-            float2 uv = (fragCoord - halfSize) / max(min(uSize.x, uSize.y), 1.0);
-            float paraxial = clamp((-uv.x * 0.7071) + (-uv.y * 0.7071), -1.0, 1.0);
+            // Restrained ambient status mist near left indicator (zero diagonal reflection slash)
+            float2 auraOrigin = float2(min(uSize.x * 0.14, 26.0), uSize.y * 0.5);
+            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 140.0), 42.0);
+            float auraFalloff = exp(-auraDist * 2.4) * uAuraStrength;
+            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.14)));
 
-            // Physical dome curvature near rim (14dp bevel zone)
-            float bevelBand = smoothstep(-18.0, -1.0, d);
-            float topSpecular = pow(max(paraxial, 0.0), 1.65) * bevelBand;
-            float bottomDepth = pow(max(-paraxial, 0.0), 1.45) * bevelBand;
-
-            // Subtle ambient status aura near left/top-left medallion zone
-            float2 auraOrigin = float2(min(uSize.x * 0.18, 34.0), uSize.y * 0.5);
-            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 180.0), 48.0);
-            float auraFalloff = exp(-auraDist * 2.1) * uAuraStrength;
-            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.24)));
-
-            // Top inner frost sheen
-            float topSheen = (1.0 - smoothstep(0.0, 0.42, v)) * (uIsDark > 0.5 ? 0.055 : 0.14);
-            body.rgb += half(topSheen + topSpecular * (uIsDark > 0.5 ? 0.16 : 0.28));
-            body.rgb *= half(1.0 - bottomDepth * (uIsDark > 0.5 ? 0.18 : 0.06));
+            // Ultra-subtle even vertical frosted depth (no 45°/135° diagonal glare)
+            float topMist = (1.0 - smoothstep(0.0, 0.36, v)) * (uIsDark > 0.5 ? 0.032 : 0.065);
+            body.rgb += half(topMist);
 
             return half4(body.rgb * half(edgeCoverage), body.a * half(edgeCoverage));
         }
@@ -456,20 +447,16 @@ internal object LiquidGlassOverlayKit {
             val auraTint = ColorUtils.blendARGB(
                 palette.rimHighlight,
                 auraColor,
-                if (palette.isDark) 0.24f else 0.14f
+                if (palette.isDark) 0.14f else 0.08f
             )
+            // Uniform vertical soft hairline rim (no diagonal plastic reflection slash)
             rimShader = LinearGradient(
-                0f, 0f, w, h,
+                0f, 0f, 0f, h,
                 intArrayOf(auraTint, palette.rimMid, palette.rimShade),
-                floatArrayOf(0f, 0.52f, 1f),
+                floatArrayOf(0f, 0.48f, 1f),
                 Shader.TileMode.CLAMP
             )
-            innerSheenShader = LinearGradient(
-                0f, 0f, 0f, h * 0.55f,
-                ColorUtils.setAlphaComponent(Color.WHITE, if (palette.isDark) 34 else 110),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
+            innerSheenShader = null
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -524,30 +511,15 @@ internal object LiquidGlassOverlayKit {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 2f || h <= 2f) return
-            val strokeW = dpF(context, 1.15f)
+            val strokeW = dpF(context, 0.75f)
             val inset = strokeW * 0.5f
             val r = (min(cornerRadiusPx, min(w, h) / 2f) - inset).coerceAtLeast(0f)
             rimRect.set(inset, inset, w - inset, h - inset)
 
-            // 135° directional paraxial specular bevel (top-left bright specular -> mid neutral -> bottom-right shade)
+            // Restrained 0.75dp uniform soft frosted hairline border (zero diagonal specular glare)
             rimPaint.strokeWidth = strokeW
             rimPaint.shader = rimShader
             canvas.drawRoundRect(rimRect, r, r, rimPaint)
-
-            // Subtle inner top specular hairline for optical depth
-            val innerInset = strokeW + dpF(context, 0.6f)
-            val innerR = (r - dpF(context, 0.6f)).coerceAtLeast(0f)
-            innerSheenPaint.strokeWidth = dpF(context, 0.7f)
-            innerSheenPaint.shader = innerSheenShader
-            canvas.drawRoundRect(
-                innerInset,
-                innerInset,
-                w - innerInset,
-                h - innerInset,
-                innerR,
-                innerR,
-                innerSheenPaint
-            )
 
             // Progressive 1-second hold-to-stop Brick-Rose ring
             if (holdStopProgress > 0.01f) {
@@ -716,7 +688,7 @@ internal object LiquidGlassOverlayKit {
             discPaint.color = fillColor
             canvas.drawCircle(cx, cy, radius, discPaint)
 
-            strokePaint.strokeWidth = dpF(context, 1f)
+            strokePaint.strokeWidth = dpF(context, 0.75f)
             strokePaint.color = strokeColor
             canvas.drawCircle(cx, cy, radius - strokePaint.strokeWidth * 0.5f, strokePaint)
 
@@ -1059,6 +1031,18 @@ internal object LiquidGlassOverlayKit {
                 canvas.drawCircle(cx - s * 0.38f, cy - s * 0.12f, dot, paint)
                 canvas.drawCircle(cx, cy - s * 0.12f, dot, paint)
                 canvas.drawCircle(cx + s * 0.38f, cy - s * 0.12f, dot, paint)
+            }
+            Glyph.SEND -> {
+                // Crisp upward send arrow (iOS Messages / Apple Intelligence style)
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx, cy + s * 0.68f)
+                    lineTo(cx, cy - s * 0.62f)
+                    moveTo(cx - s * 0.52f, cy - s * 0.10f)
+                    lineTo(cx, cy - s * 0.64f)
+                    lineTo(cx + s * 0.52f, cy - s * 0.10f)
+                }
+                canvas.drawPath(path, paint)
             }
             Glyph.CLOSE -> {
                 paint.style = Paint.Style.STROKE

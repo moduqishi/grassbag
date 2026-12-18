@@ -333,6 +333,33 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private val supplementInputStateListener: (Boolean) -> Unit = { active ->
+        if (!detached) {
+            sendEvent(
+                "onSupplementInputStateChanged",
+                mapOf(
+                    "active" to active,
+                    "timestampMs" to System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private val supplementInstructionListener: (PhoneOverlayController.Companion.SupplementInstructionEvent) -> Unit = { evt ->
+        if (!detached) {
+            sendEvent(
+                "onSupplementInstruction",
+                buildMap {
+                    put("text", evt.text)
+                    put("timestampMs", evt.timestampMs)
+                    if (!evt.sessionId.isNullOrBlank()) {
+                        put("sessionId", evt.sessionId)
+                    }
+                }
+            )
+        }
+    }
+
     @Volatile
     private var lastEmittedA11yConnected: Boolean? = null
 
@@ -355,6 +382,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
+        SafetyGate.addSupplementInputStateListener(supplementInputStateListener)
+        PhoneOverlayController.addSupplementInstructionListener(supplementInstructionListener)
         registerPowerThermalMonitors()
         registerWindowDragAndDropListener()
         bgPool.execute {
@@ -435,6 +464,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
+        SafetyGate.removeSupplementInputStateListener(supplementInputStateListener)
+        PhoneOverlayController.removeSupplementInstructionListener(supplementInstructionListener)
         closeAllPdfDocs()
         unregisterNetworkChangeCallback()
         methodChannel?.setMethodCallHandler(null)
@@ -1209,6 +1240,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     PhoneOverlayController.getInstance(activity.applicationContext).showPreviewDemo(mode = mode)
                     replySafe(result) { it.success(true) }
                 }
+            }
+            "safety.ackSupplementInstruction" -> {
+                val feedback = call.argument<String>("feedback")?.trim().orEmpty()
+                if (feedback.isNotEmpty()) {
+                    PhoneOverlayController.peekInstance()?.showSupplementFeedback(feedback)
+                }
+                replySafe(result) { it.success(true) }
             }
             "app.syncThemeMode" -> {
                 val isDark = call.argument<Boolean>("isDark") ?: false

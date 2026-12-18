@@ -1389,6 +1389,7 @@ class GrassBagAppState {
     this.virtualDisplayAppLabel = '',
     this.phoneLiveActive = false,
     this.phoneLivePaused = false,
+    this.phoneSupplementInputActive = false,
     this.phoneHandoffReason = '',
     this.phoneLiveAction = '',
     this.phoneLiveApp = '',
@@ -1649,6 +1650,7 @@ class GrassBagAppState {
   final String virtualDisplayAppLabel;
   final bool phoneLiveActive;
   final bool phoneLivePaused;
+  final bool phoneSupplementInputActive;
   final String phoneHandoffReason;
   final String phoneLiveAction;
   final String phoneLiveApp;
@@ -2495,6 +2497,7 @@ class GrassBagAppState {
     String? virtualDisplayAppLabel,
     bool? phoneLiveActive,
     bool? phoneLivePaused,
+    bool? phoneSupplementInputActive,
     String? phoneHandoffReason,
     String? phoneLiveAction,
     String? phoneLiveApp,
@@ -2770,6 +2773,8 @@ class GrassBagAppState {
       virtualDisplayAppLabel: virtualDisplayAppLabel ?? this.virtualDisplayAppLabel,
       phoneLiveActive: phoneLiveActive ?? this.phoneLiveActive,
       phoneLivePaused: phoneLivePaused ?? this.phoneLivePaused,
+      phoneSupplementInputActive:
+          phoneSupplementInputActive ?? this.phoneSupplementInputActive,
       phoneHandoffReason: phoneHandoffReason ?? this.phoneHandoffReason,
       phoneLiveAction: phoneLiveAction ?? this.phoneLiveAction,
       phoneLiveApp: phoneLiveApp ?? this.phoneLiveApp,
@@ -6830,6 +6835,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             phoneLivePaused: isPaused,
             phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
           );
+        } else if (evt.type == 'onSupplementInputStateChanged') {
+          final inputActive = evt.data['active'] == true;
+          state = state.copyWith(phoneSupplementInputActive: inputActive);
+        } else if (evt.type == 'onSupplementInstruction') {
+          final text = evt.data['text']?.toString() ?? '';
+          final ts = (evt.data['timestampMs'] as num?)?.toInt();
+          final sid = evt.data['sessionId']?.toString().trim();
+          unawaited(
+            handlePhoneSupplementInstruction(
+              text: text,
+              timestampMs: ts,
+              sessionId: (sid != null && sid.isNotEmpty) ? sid : null,
+            ),
+          );
         } else if (evt.type == 'virtual_display_state') {
           state = state.copyWith(
             phoneVirtualDisplayEnabled: evt.data['enabled'] is bool
@@ -6849,6 +6868,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           state = state.copyWith(
             phoneLiveActive: false,
             phoneLivePaused: false,
+            phoneSupplementInputActive: false,
             phoneHandoffReason: '',
             phoneLiveAction: '',
             phoneLiveApp: '',
@@ -6870,6 +6890,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             emergencyStopped: true,
             phoneLiveActive: false,
             phoneLivePaused: false,
+            phoneSupplementInputActive: false,
             phoneHandoffReason: '',
           );
           _cancelSpecificLocalSessions(targetSids, announce: false);
@@ -30675,6 +30696,118 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (GrassBagNativeBridge.instance.isAndroidNative) {
       _syncNativeThemePalette();
       await GrassBagNativeBridge.instance.previewPhoneOverlay(mode: mode);
+    }
+  }
+
+  int _lastSupplementDispatchedAtMs = -1;
+  String _lastSupplementDispatchedText = '';
+
+  static String? sanitizeSupplementInstruction(String raw, {int maxLength = 500}) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return null;
+    if (cleaned.length > maxLength) {
+      return cleaned.substring(0, maxLength).trimRight();
+    }
+    return cleaned;
+  }
+
+  /// Handles supplemental instructions entered from the Android floating capsule keyboard dock
+  /// (or in-app phone-control bar) and steers the live phone-control AI session immediately.
+  Future<bool> handlePhoneSupplementInstruction({
+    required String text,
+    int? timestampMs,
+    String? sessionId,
+  }) async {
+    final cleanText = sanitizeSupplementInstruction(text);
+    if (cleanText == null) {
+      return false;
+    }
+    final nowMs = timestampMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (_lastSupplementDispatchedAtMs >= 0 &&
+        nowMs - _lastSupplementDispatchedAtMs >= 0 &&
+        nowMs - _lastSupplementDispatchedAtMs < 300 &&
+        (cleanText == _lastSupplementDispatchedText ||
+            nowMs - _lastSupplementDispatchedAtMs < 300)) {
+      return false;
+    }
+    _lastSupplementDispatchedAtMs = nowMs;
+    _lastSupplementDispatchedText = cleanText;
+
+    final candidateSid = (sessionId != null && sessionId.trim().isNotEmpty)
+        ? sessionId.trim()
+        : (_activePhoneSessionId != null && _activePhoneSessionId!.trim().isNotEmpty)
+            ? _activePhoneSessionId!.trim()
+            : ((state.phoneLiveActive || state.isStreaming)
+                ? state.activeSessionId?.trim()
+                : null);
+
+    final hasLiveSession = candidateSid != null && candidateSid.isNotEmpty;
+    final hasActiveConnection =
+        _liveClient != null || state.connectionPhase == ConnectionPhase.connected;
+
+    if (!hasLiveSession || !hasActiveConnection) {
+      if (mounted) {
+        state = state.copyWith(phoneSupplementInputActive: false);
+        showToast('当前暂无进行中的任务', tone: ToastTone.info);
+      }
+      unawaited(
+        GrassBagNativeBridge.instance.ackSupplementInstruction(
+          accepted: false,
+          feedback: '当前暂无进行中的任务',
+        ),
+      );
+      return false;
+    }
+
+    try {
+      if (candidateSid != state.activeSessionId && _liveClient != null) {
+        await _liveClient!.sendMessage(
+          candidateSid,
+          text: cleanText,
+          mode: 'steer',
+        );
+      } else {
+        final ok = await sendPrompt(
+          cleanText,
+          mode: 'steer',
+          includePendingAttachments: false,
+        );
+        if (!ok) {
+          unawaited(
+            GrassBagNativeBridge.instance.ackSupplementInstruction(
+              accepted: false,
+              feedback: '当前暂无进行中的任务',
+            ),
+          );
+          return false;
+        }
+      }
+      if (mounted) {
+        state = state.copyWith(phoneSupplementInputActive: false);
+        showToast('已向正在操控手机的助手补充要求', tone: ToastTone.ok);
+      }
+      unawaited(
+        GrassBagNativeBridge.instance.ackSupplementInstruction(
+          accepted: true,
+          feedback: '✓ 已补充给 AI',
+        ),
+      );
+      return true;
+    } catch (_) {
+      if (mounted) {
+        state = state.copyWith(phoneSupplementInputActive: false);
+        showToast('补充要求发送失败，请稍后重试', tone: ToastTone.warn);
+      }
+      unawaited(
+        GrassBagNativeBridge.instance.ackSupplementInstruction(
+          accepted: false,
+          feedback: '发送失败，请重试',
+        ),
+      );
+      return false;
     }
   }
 

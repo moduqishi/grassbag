@@ -1298,7 +1298,9 @@ class GrassBagAccessibilityService : AccessibilityService() {
             cy1,
             displayId,
             virtualFrame,
-            canWriteMain
+            canWriteMain,
+            endX = cx2,
+            endY = cy2
         ).put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
     }
 
@@ -1360,12 +1362,19 @@ class GrassBagAccessibilityService : AccessibilityService() {
         startY: Float,
         displayId: Int = Display.DEFAULT_DISPLAY,
         virtualFrame: VirtualDisplayController.FrameTicket? = null,
-        canWriteMain: (() -> Boolean)? = null
+        canWriteMain: (() -> Boolean)? = null,
+        endX: Float? = null,
+        endY: Float? = null
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
         val mainScreen = displayId == Display.DEFAULT_DISPLAY
+        var dodgedHud = false
         if (mainScreen) {
             overlay.setInjectingGesture(true)
+            dodgedHud = overlay.beginGestureAvoidance(startX, startY, endX, endY)
+            if (dodgedHud) {
+                runCatching { Thread.sleep(24L) }
+            }
         }
         try {
             val latch = CountDownLatch(1)
@@ -1411,6 +1420,9 @@ class GrassBagAccessibilityService : AccessibilityService() {
             return res
         } finally {
             if (mainScreen) {
+                if (dodgedHud) {
+                    overlay.endGestureAvoidance()
+                }
                 overlay.setInjectingGesture(false)
             }
         }

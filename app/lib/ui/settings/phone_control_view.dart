@@ -1,30 +1,39 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart' show SelectableText;
+import 'package:flutter/material.dart' show Colors, SelectableText;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/official_web_page.dart';
 import 'permissions_center_page.dart';
 import 'settings_page.dart';
 
-/// Flagship Apple iOS 26/27 Liquid Glass Phone Control Center:
-/// - Live status & readiness hero card with 1-tap safe demo & interactive overlay previews
-/// - Automated completion auto-return, Edge Aurora glow, and live touch/swipe gesture FX switches
+/// Flagship Apple iOS 27 Liquid Glass Phone Control Center:
+/// - Unified `GrassBagNeutralGlassCard` + `GrassBagFrostedIconBadge` + `GrassBagIos27ActionButton`
+///   primitives with zero nested glass wells, zero heavy solid blocks, and zero diagonal glare
+/// - Live status & readiness hero card with miniature rounded-corner organic Edge Aurora &
+///   top-safe-zone slim capsule preview, plus inline live supplement instruction dispatch
+/// - Automated completion auto-return, organic Edge Aurora glow, and live touch/swipe FX switches
 /// - SafetyGate policy control, hard-protected app rules sheet, and 1-tap Emergency Stop
-/// - Human-readable Chinese audit timeline
+/// - Human-readable Chinese audit timeline with frameless `GrassBagFramelessEmptyState`
 class PhoneControlView extends ConsumerStatefulWidget {
   const PhoneControlView({
     super.key,
     this.onOpenModelSettings,
+    this.isAndroidOverride,
   });
 
   final VoidCallback? onOpenModelSettings;
+
+  /// Optional platform override for deterministic cross-platform widget testing.
+  final bool? isAndroidOverride;
 
   @override
   ConsumerState<PhoneControlView> createState() => _PhoneControlViewState();
@@ -32,6 +41,8 @@ class PhoneControlView extends ConsumerStatefulWidget {
 
 class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
   bool _showAllAudit = false;
+  final TextEditingController _supplementCtrl = TextEditingController();
+  bool _submittingSupplement = false;
 
   @override
   void initState() {
@@ -41,6 +52,28 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
         unawaited(ref.read(appProvider.notifier).refreshPermissionsOnly());
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _supplementCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitInlineSupplement(GrassBagController ctrl) async {
+    final text = _supplementCtrl.text.trim();
+    if (text.isEmpty || _submittingSupplement) return;
+    setState(() => _submittingSupplement = true);
+    try {
+      final ok = await ctrl.handlePhoneSupplementInstruction(text: text);
+      if (ok && mounted) {
+        _supplementCtrl.clear();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submittingSupplement = false);
+      }
+    }
   }
 
   void _showProtectedRulesSheet(BuildContext context, GrassBagGlassTier tier) {
@@ -85,10 +118,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        GrassBagSquircleIcon(
+                        GrassBagFrostedIconBadge(
                           icon: r.$1,
-                          color: t.primary,
-                          size: 30,
+                          accent: t.primary,
+                          size: 32,
                           iconSize: 15,
                         ),
                         const SizedBox(width: 11),
@@ -118,10 +151,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
               ],
             ),
             const SizedBox(height: 14),
-            GrassBagPrimaryGlassButton(
+            GrassBagIos27ActionButton(
               label: '知道了',
-              tier: tier,
-              insideGlass: true,
+              variant: GrassBagIos27ButtonStyle.primary,
+              expanded: true,
               onTap: () => Navigator.of(ctx).pop(),
             ),
           ],
@@ -137,7 +170,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
         (s) => (
           glassTier: s.glassTier,
           isLocalHost: s.activeHost.isLocal,
-          isDshConnected: s.isDshConnected,
+          isConnected: s.connectionPhase == ConnectionPhase.connected,
           connectionPhase: s.connectionPhase,
           localEngineState: s.nativeRuntimeStatus.engineState,
           localInitialized: s.nativeRuntimeStatus.initialized,
@@ -154,6 +187,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           virtualDisplayAppLabel: s.virtualDisplayAppLabel,
           phoneLiveActive: s.phoneLiveActive,
           phoneLivePaused: s.phoneLivePaused,
+          phoneSupplementInputActive: s.phoneSupplementInputActive,
           phoneLiveAction: s.phoneLiveAction,
           phoneLiveApp: s.phoneLiveApp,
           phoneLiveSteps: s.phoneLiveSteps,
@@ -165,94 +199,86 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final native = GrassBagNativeBridge.instance;
-    final isAndroid = native.isAndroidNative;
+    final isAndroid = widget.isAndroidOverride ?? native.isAndroidNative;
     final perms = slice.perms;
     final needsRetoggle = perms.accessibilityNeedsRetoggle;
     final isReady = isAndroid && perms.accessibilityEnabled && !slice.emergencyStopped;
-    final canRunDemo = isReady && slice.isLocalHost && slice.isDshConnected && slice.hasModels;
+    final canRunDemo = isReady && slice.isLocalHost && slice.isConnected && slice.hasModels;
     const policies = ['ask', 'allow_turn', 'always'];
     final polIdx = policies.indexOf(slice.safetyPolicy).clamp(0, 2);
 
     if (!isAndroid) {
-      return GrassBagCard(
-        borderRadius: 24,
-        padding: const EdgeInsets.all(20),
-        child: Row(
-          children: [
-            GrassBagSquircleIcon(
-              icon: CupertinoIcons.device_phone_portrait,
-              color: t.primary,
-              size: 42,
-              iconSize: 20,
-              filled: true,
-            ),
-            const SizedBox(width: 13),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '仅 Android 设备支持本机屏幕操控',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '在 Android 客户端开启无障碍服务后，可通过自然语言跨应用操控手机并自动返回 GrassBag。',
-                    style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text3),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+      return GrassBagFramelessEmptyState(
+        icon: CupertinoIcons.device_phone_portrait,
+        accentColor: t.primary,
+        title: '仅 Android 设备支持本机屏幕操控',
+        subtitle: '在 Android 客户端开启无障碍服务后，可通过自然语言跨应用操控手机，并由顶部纤薄液态玻璃胶囊随时补充要求。',
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
       );
     }
 
     final heroColor = slice.emergencyStopped
         ? t.err
         : (slice.phoneLiveActive
-            ? (slice.phoneLivePaused ? t.warn : t.primary)
+            ? (slice.phoneSupplementInputActive || slice.phoneLivePaused ? t.warn : t.primary)
             : (needsRetoggle ? t.err : (perms.accessibilityEnabled ? t.ok : t.warn)));
 
     final heroTitle = slice.emergencyStopped
         ? '手机操控已急停锁定'
         : (slice.phoneLiveActive
-            ? (slice.phoneLivePaused
-                ? '手机操控已暂停（第 ${slice.phoneLiveSteps} 步）'
-                : '正在操控手机 · 第 ${slice.phoneLiveSteps} 步')
+            ? (slice.phoneSupplementInputActive
+                ? '正在等待补充要求'
+                : (slice.phoneLivePaused
+                    ? '手机操控已暂停 · 第 ${slice.phoneLiveSteps} 步'
+                    : '正在操控手机 · 第 ${slice.phoneLiveSteps} 步'))
             : (needsRetoggle
                 ? '无障碍服务未绑定'
                 : (perms.accessibilityEnabled ? '手机操控已就绪' : '需要开启无障碍权限')));
 
     final heroSub = slice.emergencyStopped
-        ? '已中止所有屏幕操作，点击下方恢复'
+        ? '已中止所有屏幕操作，解除锁定后可继续使用'
         : (slice.phoneLiveActive
             ? [
                 if (slice.phoneLiveApp.isNotEmpty) slice.phoneLiveApp,
-                if (slice.phoneLiveAction.isNotEmpty) slice.phoneLiveAction,
+                if (slice.phoneSupplementInputActive)
+                  '键盘输入期间已自动挂起触控，发送后无缝继续'
+                else if (slice.phoneLiveAction.isNotEmpty)
+                  slice.phoneLiveAction,
               ].join(' · ')
             : (needsRetoggle
-                ? '开关已开但未绑定，请先关闭再重开'
+                ? '系统开关已开启但尚未绑定，请先关闭再重开'
                 : (perms.accessibilityEnabled
-                    ? '可通过自然语言跨应用操控手机'
-                    : '开启无障碍服务后可用自然语言操作手机')));
+                    ? '顶部纤薄液态玻璃胶囊与贴圆角屏幕流光均已就绪'
+                    : '开启无障碍服务后即可用自然语言安全跨应用操控手机')));
+
+    final statusLabel = slice.emergencyStopped
+        ? '已锁定'
+        : (slice.phoneLiveActive
+            ? (slice.phoneSupplementInputActive
+                ? '补充输入中'
+                : (slice.phoneLivePaused ? '暂停中' : '运行中'))
+            : (perms.accessibilityEnabled
+                ? '就绪'
+                : (needsRetoggle ? '需重开' : '待开启')));
 
     final visibleAudit = _showAllAudit ? slice.safetyAudit : slice.safetyAudit.take(5).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. Flagship Live Hero Card
-        GrassBagCard(
+        // 1. Flagship Apple iOS 27 Hero Card with Organic Glow & Slim Capsule Preview
+        GrassBagNeutralGlassCard(
           borderRadius: 24,
           padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  GrassBagSquircleIcon(
+                  GrassBagFrostedIconBadge(
                     icon: slice.emergencyStopped
                         ? CupertinoIcons.exclamationmark_octagon_fill
                         : (slice.phoneLiveActive
@@ -260,10 +286,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                             : (perms.accessibilityEnabled
                                 ? CupertinoIcons.sparkles
                                 : CupertinoIcons.hand_raised_fill)),
-                    color: heroColor,
+                    accent: heroColor,
                     size: 46,
                     iconSize: 22,
-                    filled: true,
                   ),
                   const SizedBox(width: 13),
                   Expanded(
@@ -277,75 +302,96 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                                 heroTitle,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 15.5,
+                                style: style.textStyle(
+                                  fontSize: 16,
                                   fontWeight: FontWeight.w700,
-                                  letterSpacing: -0.2,
-                                  color: t.text,
+                                  letterSpacing: -0.25,
+                                  color: style.text,
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 6),
-                            _StatusChip(
-                              label: slice.emergencyStopped
-                                  ? '已锁定'
-                                  : (slice.phoneLiveActive
-                                      ? (slice.phoneLivePaused ? '暂停中' : '运行中')
-                                      : (perms.accessibilityEnabled
-                                          ? '就绪'
-                                          : (needsRetoggle ? '需重开' : '待开启'))),
-                              fg: heroColor,
-                              bg: heroColor.withValues(alpha: t.isDark ? 0.22 : 0.12),
+                            const SizedBox(width: 8),
+                            _InlineStatusPill(
+                              label: statusLabel,
+                              color: heroColor,
+                              pulsing: slice.phoneLiveActive && !slice.phoneLivePaused,
                             ),
                           ],
                         ),
                         const SizedBox(height: 3),
                         Text(
                           heroSub.isEmpty ? '通过安全护栏与无障碍通道操控设备' : heroSub,
-                          style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: style.textStyle(
+                            fontSize: 12.2,
+                            height: 1.38,
+                            color: style.textMuted,
+                          ),
                         ),
                       ],
                     ),
                   ),
                 ],
               ),
+
               const SizedBox(height: 14),
-              if (slice.phoneLiveActive)
+
+              // Live Visual Preview of Top Slim Liquid Glass Capsule + Organic Screen Edge Aurora
+              _OverlayLivePreviewStrip(
+                glowEnabled: slice.phoneShowEdgeAurora,
+                isListening: slice.phoneSupplementInputActive,
+                isStopped: slice.emergencyStopped,
+                activeAction: slice.phoneLiveActive && slice.phoneLiveAction.isNotEmpty
+                    ? slice.phoneLiveAction
+                    : '顶部安全区纤薄胶囊 · 自动避让点击与截屏',
+                onPreviewTap: () => unawaited(ctrl.previewPhoneOverlay(mode: 'interactive')),
+              ),
+
+              const SizedBox(height: 14),
+
+              // Live Action Controls (including inline real-time supplement instruction bar!)
+              if (slice.phoneLiveActive) ...[
+                _InlineSupplementBar(
+                  controller: _supplementCtrl,
+                  submitting: _submittingSupplement,
+                  onSubmit: () => unawaited(_submitInlineSupplement(ctrl)),
+                ),
+                const SizedBox(height: 10),
                 Row(
                   children: [
                     Expanded(
-                      child: GrassBagSecondaryGlassButton(
+                      child: GrassBagIos27ActionButton(
                         label: slice.phoneLivePaused ? '继续操控' : '暂停操控',
                         icon: slice.phoneLivePaused
                             ? CupertinoIcons.play_fill
                             : CupertinoIcons.pause_fill,
                         height: 38,
-                        tier: slice.glassTier,
-                        insideGlass: true,
+                        variant: GrassBagIos27ButtonStyle.secondary,
+                        expanded: true,
                         onTap: () => unawaited(ctrl.setPhonePaused(!slice.phoneLivePaused)),
                       ),
                     ),
                     const SizedBox(width: 9),
                     Expanded(
-                      child: GrassBagSecondaryGlassButton(
+                      child: GrassBagIos27ActionButton(
                         label: '紧急急停',
                         icon: CupertinoIcons.stop_fill,
                         height: 38,
-                        tier: slice.glassTier,
-                        insideGlass: true,
-                        destructive: true,
+                        variant: GrassBagIos27ButtonStyle.destructive,
+                        expanded: true,
                         onTap: ctrl.triggerEmergencyStop,
                       ),
                     ),
                   ],
-                )
-              else if (slice.emergencyStopped)
-                GrassBagPrimaryGlassButton(
+                ),
+              ] else if (slice.emergencyStopped)
+                GrassBagIos27ActionButton(
                   label: '解除急停锁',
                   icon: CupertinoIcons.play_circle_fill,
                   height: 40,
-                  tier: slice.glassTier,
-                  insideGlass: true,
+                  variant: GrassBagIos27ButtonStyle.primary,
+                  expanded: true,
                   onTap: ctrl.resetEmergencyStop,
                 )
               else if (!perms.accessibilityEnabled)
@@ -356,17 +402,17 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                         perms.adbPrivilegeReady ||
                         slice.adb.writeSecureSettingsGranted ||
                         perms.writeSecureSettingsGranted) ...[
-                      GrassBagPrimaryGlassButton(
+                      GrassBagIos27ActionButton(
                         label: slice.adb.grantAllBusy
                             ? '正在通过 ${slice.adb.activeChannelShortLabel} 一键开启…'
                             : ((slice.adb.privilegeReady || perms.adbPrivilegeReady)
-                                ? '一键开启无障碍与全部权限（通过 ${slice.adb.activeChannelShortLabel}）'
+                                ? '一键开启无障碍与全部权限（${slice.adb.activeChannelShortLabel}）'
                                 : '一键开启无障碍服务（免连 ADB）'),
                         icon: CupertinoIcons.bolt_fill,
                         height: 40,
-                        tier: slice.glassTier,
-                        insideGlass: true,
-                        enabled: !slice.adb.grantAllBusy,
+                        variant: GrassBagIos27ButtonStyle.primary,
+                        loading: slice.adb.grantAllBusy,
+                        expanded: true,
                         onTap: ctrl.grantAllSystemPermissionsOneTap,
                       ),
                       const SizedBox(height: 8),
@@ -374,37 +420,33 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     Row(
                       children: [
                         Expanded(
-                          child: (slice.adb.privilegeReady ||
-                                  perms.adbPrivilegeReady ||
-                                  slice.adb.writeSecureSettingsGranted ||
-                                  perms.writeSecureSettingsGranted)
-                              ? GrassBagSecondaryGlassButton(
-                                  label: needsRetoggle ? '手动重开无障碍' : '手动去系统设置',
-                                  icon: CupertinoIcons.hand_draw_fill,
-                                  height: 36,
-                                  tier: slice.glassTier,
-                                  insideGlass: true,
-                                  onTap: () => native.openPermissionSettings('accessibility'),
-                                )
-                              : GrassBagPrimaryGlassButton(
-                                  label: needsRetoggle ? '重开无障碍开关' : '去开启无障碍',
-                                  icon: CupertinoIcons.hand_draw_fill,
-                                  height: 38,
-                                  tier: slice.glassTier,
-                                  insideGlass: true,
-                                  onTap: () => native.openPermissionSettings('accessibility'),
-                                ),
+                          child: GrassBagIos27ActionButton(
+                            label: (slice.adb.privilegeReady ||
+                                    perms.adbPrivilegeReady ||
+                                    slice.adb.writeSecureSettingsGranted ||
+                                    perms.writeSecureSettingsGranted)
+                                ? (needsRetoggle ? '手动重开无障碍' : '去系统设置')
+                                : (needsRetoggle ? '重开无障碍开关' : '去开启无障碍'),
+                            icon: CupertinoIcons.hand_draw_fill,
+                            height: 38,
+                            variant: (slice.adb.privilegeReady ||
+                                    perms.adbPrivilegeReady ||
+                                    slice.adb.writeSecureSettingsGranted ||
+                                    perms.writeSecureSettingsGranted)
+                                ? GrassBagIos27ButtonStyle.secondary
+                                : GrassBagIos27ButtonStyle.primary,
+                            expanded: true,
+                            onTap: () => native.openPermissionSettings('accessibility'),
+                          ),
                         ),
                         const SizedBox(width: 9),
-                        GrassBagSecondaryGlassButton(
+                        GrassBagIos27ActionButton(
                           label: (slice.adb.shizukuRunning && !slice.adb.shizukuUnhealthy)
                               ? 'Shizuku 一键开'
-                              : (slice.adb.wirelessPairingSupported ? 'ADB 免设置开启' : '权限管理'),
-                          height: (slice.adb.privilegeReady || perms.adbPrivilegeReady) ? 36 : 38,
-                          padding: const EdgeInsets.symmetric(horizontal: 13),
-                          tier: slice.glassTier,
-                          insideGlass: true,
-                          accentForeground: !(slice.adb.privilegeReady || perms.adbPrivilegeReady),
+                              : (slice.adb.wirelessPairingSupported ? 'ADB 开启' : '权限管理'),
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          variant: GrassBagIos27ButtonStyle.secondary,
                           onTap: () {
                             if (slice.adb.shizukuRunning &&
                                 !slice.adb.shizukuAuthorized &&
@@ -412,7 +454,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                               unawaited(ctrl.authorizeViaShizuku());
                             } else {
                               Navigator.of(context).push(
-                                GrassBagPageRoute<void>(builder: (_) => const PermissionsCenterPage()),
+                                GrassBagPageRoute<void>(
+                                  builder: (_) => const PermissionsCenterPage(),
+                                ),
                               );
                             }
                           },
@@ -428,17 +472,17 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     Builder(
                       builder: (_) {
                         final localConnecting = slice.isLocalHost &&
-                            !slice.isDshConnected &&
+                            !slice.isConnected &&
                             slice.localInitialized &&
                             slice.localEngineState != 'error' &&
                             (slice.connectionPhase == ConnectionPhase.connecting ||
                                 slice.connectionPhase == ConnectionPhase.bootstrapping);
                         final localNeedsStart =
-                            slice.isLocalHost && !slice.isDshConnected && !localConnecting;
+                            slice.isLocalHost && !slice.isConnected && !localConnecting;
                         return Row(
                           children: [
                             Expanded(
-                              child: GrassBagPrimaryGlassButton(
+                              child: GrassBagIos27ActionButton(
                                 label: canRunDemo
                                     ? '实操试一试'
                                     : (!slice.isLocalHost
@@ -456,12 +500,13 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                                             ? CupertinoIcons.power
                                             : CupertinoIcons.slider_horizontal_3)),
                                 height: 38,
-                                tier: slice.glassTier,
-                                insideGlass: true,
+                                variant: GrassBagIos27ButtonStyle.primary,
+                                expanded: true,
+                                loading: localConnecting,
                                 enabled: canRunDemo ||
                                     !slice.isLocalHost ||
                                     localNeedsStart ||
-                                    slice.isDshConnected,
+                                    slice.isConnected,
                                 onTap: canRunDemo
                                     ? () {
                                         ctrl.startNewChat();
@@ -487,7 +532,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                                                     ),
                                                   ),
                                                 )
-                                            : (slice.isDshConnected
+                                            : (slice.isConnected
                                                 ? () {
                                                     if (widget.onOpenModelSettings != null) {
                                                       widget.onOpenModelSettings!();
@@ -513,13 +558,12 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                             ),
                             const SizedBox(width: 9),
                             Expanded(
-                              child: GrassBagSecondaryGlassButton(
-                                label: '预览胶囊浮窗',
+                              child: GrassBagIos27ActionButton(
+                                label: '预览悬浮胶囊',
                                 icon: CupertinoIcons.sparkles,
                                 height: 38,
-                                tier: slice.glassTier,
-                                insideGlass: true,
-                                accentForeground: true,
+                                variant: GrassBagIos27ButtonStyle.secondary,
+                                expanded: true,
                                 onTap: () => unawaited(ctrl.previewPhoneOverlay(mode: 'interactive')),
                               ),
                             ),
@@ -532,12 +576,12 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                       Text(
                         !slice.isLocalHost
                             ? '切回「本机引擎」即可使用自然语言操控。'
-                            : (!slice.isDshConnected
+                            : (!slice.isConnected
                                 ? (slice.localInitialized
                                     ? '本机引擎未连接，点击上方按钮可启动或查看状态。'
                                     : '部署并启动本机运行环境后即可使用自然语言操控。')
                                 : '配置可用模型后即可发起自然语言操控。'),
-                        style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
+                        style: style.textStyle(fontSize: 11.5, height: 1.35, color: style.textMuted),
                       ),
                     ],
                   ],
@@ -546,76 +590,102 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           ),
         ),
 
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
 
-        // 1.5. Isolated Virtual Display & Floating Monitor Window
-        GrassBagGroupedSection(
+        // 2. Capsule, Edge Aurora & Motion Preferences
+        _PhoneSectionCard(
+          header: '悬浮胶囊与屏幕流光',
+          footer: '胶囊默认停靠顶部安全区，随时可呼出键盘补充要求；截屏与点击期间自动避让零遮挡。',
+          children: [
+            _PhoneSettingRow(
+              icon: CupertinoIcons.rays,
+              accent: t.isDark ? const Color(0xFF64B5F6) : const Color(0xFF2B7CD3),
+              title: '贴圆角屏幕流光',
+              subtitle: '按设备物理圆角羽化有机极光，运行/输入/完成态平滑切换',
+              trailing: GrassBagGlassSwitch(
+                value: slice.phoneShowEdgeAurora,
+                tier: slice.glassTier,
+                onChanged: (v) => ctrl.setPhoneSetting(showEdgeAurora: v),
+              ),
+            ),
+            _PhoneSettingRow(
+              icon: CupertinoIcons.hand_point_right_fill,
+              accent: t.isDark ? const Color(0xFF5EEAD4) : const Color(0xFF0E9F8B),
+              title: '触控轨迹反馈',
+              subtitle: '柔和展示点击波纹、滑动轨迹与文本输入微提示',
+              trailing: GrassBagGlassSwitch(
+                value: slice.phoneShowGestureFx,
+                tier: slice.glassTier,
+                onChanged: (v) => ctrl.setPhoneSetting(showGestureFx: v),
+              ),
+            ),
+            _PhoneSettingRow(
+              icon: CupertinoIcons.arrow_uturn_left_circle_fill,
+              accent: t.primary,
+              title: '完成后自动返回',
+              subtitle: '手机操控任务结束后自动切回 GrassBag 对话页',
+              trailing: GrassBagGlassSwitch(
+                value: slice.phoneAutoReturn,
+                tier: slice.glassTier,
+                onChanged: (v) => ctrl.setPhoneSetting(autoReturn: v),
+              ),
+            ),
+            _PhoneSettingRow(
+              icon: CupertinoIcons.wand_stars,
+              accent: t.dusk,
+              title: '演示胶囊与流光动效',
+              subtitle: '体验顶部液态玻璃胶囊、键盘补充输入条与边缘流光',
+              showChevron: true,
+              onTap: () {
+                if (!perms.accessibilityEnabled && !perms.overlayGranted) {
+                  ctrl.showToast('请先开启无障碍服务或悬浮窗权限以演示动效', tone: ToastTone.warn);
+                  return;
+                }
+                unawaited(ctrl.previewPhoneOverlay(mode: 'gestures'));
+              },
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 16),
+
+        // 3. Isolated Virtual Display
+        _PhoneSectionCard(
           header: '后台虚拟屏',
           footer: slice.adb.privilegeReady || perms.adbPrivilegeReady
-              ? '已启用焦点隔离：应用在独立虚拟屏运行，支持浮窗监看、缩放与触控接管。'
-              : '需开启 Shizuku 或无线调试配对以启用系统级焦点隔离。',
-          dividerIndent: 56,
+              ? '已启用焦点隔离：应用在独立虚拟屏运行，支持浮窗监看与随时接管。'
+              : '开启 Shizuku 或无线调试配对后可启用系统级焦点隔离。',
           children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.rectangle_on_rectangle_angled,
-                color: slice.virtualDisplayActive
-                    ? t.ok
-                    : (t.isDark ? const Color(0xFF64D2FF) : const Color(0xFF0A84FF)),
-                size: 32,
-                iconSize: 16,
-                filled: slice.phoneVirtualDisplayEnabled || slice.virtualDisplayActive,
-              ),
-              title: Row(
-                children: [
-                  const Flexible(
-                    child: Text(
-                      '虚拟屏后台操控',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (slice.virtualDisplayActive) ...[
-                    const SizedBox(width: 6),
-                    _StatusChip(
-                      label: slice.virtualDisplayId > 0
-                          ? '运行中 #${slice.virtualDisplayId}'
-                          : '运行中',
-                      fg: t.ok,
-                      bg: t.okSoft,
-                    ),
-                  ],
-                ],
-              ),
-              subtitle: Text(
-                slice.virtualDisplayActive
-                    ? (slice.virtualDisplayAppLabel.isNotEmpty
-                        ? '正在运行「${slice.virtualDisplayAppLabel}」'
-                        : '虚拟屏运行中，不占用主屏')
-                    : '在独立虚拟屏执行任务，不打断主屏使用',
-              ),
+            _PhoneSettingRow(
+              icon: CupertinoIcons.rectangle_on_rectangle_angled,
+              accent: slice.virtualDisplayActive
+                  ? t.ok
+                  : (t.isDark ? const Color(0xFF64D2FF) : const Color(0xFF0A84FF)),
+              title: '虚拟屏后台操控',
+              badgeLabel: slice.virtualDisplayActive
+                  ? (slice.virtualDisplayId > 0 ? '运行中 #${slice.virtualDisplayId}' : '运行中')
+                  : null,
+              badgeColor: t.ok,
+              subtitle: slice.virtualDisplayActive
+                  ? (slice.virtualDisplayAppLabel.isNotEmpty
+                      ? '正在运行「${slice.virtualDisplayAppLabel}」'
+                      : '虚拟屏运行中，不占用主屏')
+                  : '在独立虚拟屏执行任务，不打断当前主屏使用',
               trailing: GrassBagGlassSwitch(
                 value: slice.phoneVirtualDisplayEnabled,
                 tier: slice.glassTier,
-                onChanged: (v) {
-                  ctrl.setPhoneSetting(virtualDisplayEnabled: v);
-                },
+                onChanged: (v) => ctrl.setPhoneSetting(virtualDisplayEnabled: v),
               ),
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: slice.virtualDisplayActive
-                    ? CupertinoIcons.xmark_circle_fill
-                    : CupertinoIcons.play_rectangle_fill,
-                color: slice.virtualDisplayActive ? t.err : t.primary,
-                size: 32,
-                iconSize: 16,
-              ),
-              title: Text(slice.virtualDisplayActive ? '关闭监看浮窗' : '打开监看浮窗'),
-              subtitle: Text(
-                slice.virtualDisplayActive
-                    ? '停止虚拟屏并释放资源'
-                    : '查看后台虚拟屏画面并支持点击接管',
-              ),
+            _PhoneSettingRow(
+              icon: slice.virtualDisplayActive
+                  ? CupertinoIcons.xmark_circle_fill
+                  : CupertinoIcons.play_rectangle_fill,
+              accent: slice.virtualDisplayActive ? t.err : t.primary,
+              title: slice.virtualDisplayActive ? '关闭监看浮窗' : '打开监看浮窗',
+              subtitle: slice.virtualDisplayActive
+                  ? '停止虚拟屏并释放资源'
+                  : '查看后台虚拟屏画面并支持点击接管',
               showChevron: true,
               onTap: () {
                 if (slice.virtualDisplayActive) {
@@ -632,96 +702,20 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           ],
         ),
 
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
 
-        // 2. Experience, Overlay & Motion Preferences (Auto-Return + Edge Aurora + Gesture FX)
-        GrassBagGroupedSection(
-          header: '操控体验与动效',
-          footer: '轻点底部胶囊展开控制，拖至边缘收成浮球，长按 1 秒急停。',
-          dividerIndent: 56,
-          children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.arrow_uturn_left_circle_fill,
-                color: t.primary,
-                size: 32,
-                iconSize: 16,
-                filled: slice.phoneAutoReturn,
-              ),
-              title: const Text('完成后自动返回'),
-              subtitle: const Text('任务结束后切回 GrassBag'),
-              trailing: GrassBagGlassSwitch(
-                value: slice.phoneAutoReturn,
-                tier: slice.glassTier,
-                onChanged: (v) => ctrl.setPhoneSetting(autoReturn: v),
-              ),
-            ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.rays,
-                color: t.isDark ? const Color(0xFF4EC5F1) : const Color(0xFF1F87C4),
-                size: 32,
-                iconSize: 16,
-                filled: slice.phoneShowEdgeAurora,
-              ),
-              title: const Text('屏幕边缘光晕'),
-              subtitle: const Text('操控期间在屏幕四周显示状态光晕'),
-              trailing: GrassBagGlassSwitch(
-                value: slice.phoneShowEdgeAurora,
-                tier: slice.glassTier,
-                onChanged: (v) => ctrl.setPhoneSetting(showEdgeAurora: v),
-              ),
-            ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.hand_point_right_fill,
-                color: t.isDark ? const Color(0xFF43C996) : const Color(0xFF199567),
-                size: 32,
-                iconSize: 16,
-                filled: slice.phoneShowGestureFx,
-              ),
-              title: const Text('触控轨迹反馈'),
-              subtitle: const Text('显示点击波纹、滑动轨迹与输入提示'),
-              trailing: GrassBagGlassSwitch(
-                value: slice.phoneShowGestureFx,
-                tier: slice.glassTier,
-                onChanged: (v) => ctrl.setPhoneSetting(showGestureFx: v),
-              ),
-            ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.wand_stars,
-                color: t.dusk,
-                size: 32,
-                iconSize: 15,
-              ),
-              title: const Text('演示操控动效'),
-              showChevron: true,
-              onTap: () {
-                if (!perms.accessibilityEnabled && !perms.overlayGranted) {
-                  ctrl.showToast('请先开启无障碍服务或悬浮窗权限以演示动效', tone: ToastTone.warn);
-                  return;
-                }
-                unawaited(ctrl.previewPhoneOverlay(mode: 'gestures'));
-              },
-            ),
-          ],
-        ),
-
-        const SizedBox(height: 14),
-
-        // 3. SafetyGate Policy & Emergency Stop
-        GrassBagCard(
-          borderRadius: 24,
+        // 4. SafetyGate Policy & Emergency Stop
+        GrassBagNeutralGlassCard(
+          borderRadius: 22,
           padding: const EdgeInsets.all(15),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
-                  GrassBagSquircleIcon(
+                  GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.shield_lefthalf_fill,
-                    color: t.primary,
+                    accent: t.primary,
                     size: 36,
                     iconSize: 17,
                   ),
@@ -732,35 +726,26 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                       children: [
                         Text(
                           '安全护栏',
-                          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
+                          style: style.textStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                            color: style.text,
+                          ),
                         ),
                         Text(
                           '银行、支付、系统设置与密码框始终拦截',
-                          style: TextStyle(fontSize: 11.5, color: t.text3),
+                          style: style.textStyle(fontSize: 11.5, color: style.textMuted),
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(width: 8),
-                  GrassBagSpringTap(
-                    enablePointerGlow: false,
-                    haptic: true,
+                  GrassBagIos27ActionButton(
+                    label: '规则详情',
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    variant: GrassBagIos27ButtonStyle.ghost,
                     onTap: () => _showProtectedRulesSheet(context, slice.glassTier),
-                    child: GrassBagFresnelGlassSurface(
-                      isPill: true,
-                      innerWell: true,
-                      interactive: true,
-                      tintColor: t.primarySoft,
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                      child: Text(
-                        '规则详情',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: t.primary,
-                        ),
-                      ),
-                    ),
                   ),
                 ],
               ),
@@ -808,12 +793,15 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     ],
                   ),
                   child: polIdx == 2
-                      ? GrassBagFresnelGlassSurface(
+                      ? Container(
                           key: const ValueKey('policy-desc-always'),
-                          borderRadius: 12,
-                          innerWell: true,
-                          tintColor: t.warnSoft,
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          decoration: ShapeDecoration(
+                            color: style.warnSoft,
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(11),
+                            ),
+                          ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -822,18 +810,18 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                                 child: Icon(
                                   CupertinoIcons.exclamationmark_triangle_fill,
                                   size: 13.5,
-                                  color: t.warn,
+                                  color: style.warn,
                                 ),
                               ),
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Text(
                                   '日常应用免弹窗执行；银行、支付、系统设置与密码框仍受强制拦截。',
-                                  style: TextStyle(
+                                  style: style.textStyle(
                                     fontSize: 11.5,
                                     height: 1.38,
                                     fontWeight: FontWeight.w500,
-                                    color: t.warn,
+                                    color: style.warn,
                                   ),
                                 ),
                               ),
@@ -848,7 +836,11 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                               0 => '每次操作前弹出确认卡，可单步放行或升级为本轮允许。',
                               _ => '确认一次后本轮连续执行；银行、支付与微信敏感操作仍强制确认。',
                             },
-                            style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
+                            style: style.textStyle(
+                              fontSize: 11.5,
+                              height: 1.4,
+                              color: style.textMuted,
+                            ),
                           ),
                         ),
                 ),
@@ -878,12 +870,12 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
               ),
               if (!slice.emergencyStopped && !slice.phoneLiveActive) ...[
                 const SizedBox(height: 8),
-                GrassBagSecondaryGlassButton(
+                GrassBagIos27ActionButton(
                   label: '紧急急停锁定',
                   icon: CupertinoIcons.stop_circle_fill,
-                  tier: slice.glassTier,
-                  insideGlass: true,
-                  destructive: true,
+                  height: 38,
+                  variant: GrassBagIos27ButtonStyle.destructive,
+                  expanded: true,
                   onTap: () async {
                     final ok = await showGrassBagConfirmDialog(
                       context,
@@ -902,35 +894,28 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           ),
         ),
 
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
 
-        // 4. Readiness & System Permissions Checklist
-        GrassBagGroupedSection(
+        // 5. Readiness & System Permissions Checklist
+        _PhoneSectionCard(
           header: '权限检查',
-          dividerIndent: 58,
           children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.hand_draw_fill,
-                color: perms.accessibilityEnabled
-                    ? t.ok
-                    : (needsRetoggle ? t.err : t.warn),
-                size: 30,
-                iconSize: 15,
-                filled: perms.accessibilityEnabled,
-              ),
-              title: const Text('无障碍服务'),
-              subtitle: Text(
-                perms.accessibilityEnabled
-                    ? '运行正常'
-                    : (needsRetoggle ? '已开但未绑定，请先关再开' : '必需 · 点击前往开启'),
-              ),
-              trailing: _StatusChip(
+            _PhoneSettingRow(
+              icon: CupertinoIcons.hand_draw_fill,
+              accent: perms.accessibilityEnabled
+                  ? t.ok
+                  : (needsRetoggle ? t.err : t.warn),
+              title: '无障碍服务',
+              subtitle: perms.accessibilityEnabled
+                  ? '运行正常'
+                  : (needsRetoggle ? '已开但未绑定，请先关再开' : '必需 · 点击前往开启'),
+              trailing: _InlineStatusPill(
                 label: perms.accessibilityEnabled
                     ? '运行中'
                     : (needsRetoggle ? '需重开' : '去开启'),
-                fg: perms.accessibilityEnabled ? t.ok : (needsRetoggle ? t.err : t.warn),
-                bg: perms.accessibilityEnabled ? t.okSoft : (needsRetoggle ? t.errSoft : t.warnSoft),
+                color: perms.accessibilityEnabled
+                    ? t.ok
+                    : (needsRetoggle ? t.err : t.warn),
               ),
               onTap: () {
                 if (!perms.accessibilityEnabled && !needsRetoggle && perms.sdkInt >= 33) {
@@ -940,49 +925,29 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 }
               },
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.layers_alt_fill,
-                color: perms.overlayGranted ? t.ok : t.primary,
-                size: 30,
-                iconSize: 15,
-                filled: perms.overlayGranted,
-              ),
-              title: const Text('悬浮窗权限'),
-              subtitle: Text(
-                perms.overlayGranted ? '已授权' : '用于显示悬浮状态与急停按钮',
-              ),
-              trailing: _StatusChip(
+            _PhoneSettingRow(
+              icon: CupertinoIcons.layers_alt_fill,
+              accent: perms.overlayGranted ? t.ok : t.primary,
+              title: '悬浮窗权限',
+              subtitle: perms.overlayGranted ? '已授权' : '用于显示液态玻璃胶囊与安全确认卡',
+              trailing: _InlineStatusPill(
                 label: perms.overlayGranted ? '已授权' : '去开启',
-                fg: perms.overlayGranted ? t.ok : t.text2,
-                bg: perms.overlayGranted ? t.okSoft : t.fill1,
+                color: perms.overlayGranted ? t.ok : t.text2,
               ),
               onTap: () => native.openPermissionSettings('overlay'),
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.battery_100,
-                color: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
-                size: 30,
-                iconSize: 15,
-                filled: perms.batteryOptIgnored && !perms.backgroundRestricted,
-              ),
-              title: const Text('忽略电池优化'),
-              subtitle: Text(
-                perms.backgroundRestricted
-                    ? '后台受限，请设为无限制'
-                    : (perms.batteryOptIgnored
-                        ? '已允许后台保活'
-                        : '防止切出应用时断连'),
-              ),
-              trailing: _StatusChip(
+            _PhoneSettingRow(
+              icon: CupertinoIcons.battery_100,
+              accent: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
+              title: '忽略电池优化',
+              subtitle: perms.backgroundRestricted
+                  ? '后台受限，请设为无限制'
+                  : (perms.batteryOptIgnored ? '已允许后台保活' : '防止切出应用时断连'),
+              trailing: _InlineStatusPill(
                 label: perms.backgroundRestricted
                     ? '受限·去解除'
                     : (perms.batteryOptIgnored ? '已允许' : '去设置'),
-                fg: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
-                bg: (perms.batteryOptIgnored && !perms.backgroundRestricted)
-                    ? t.okSoft
-                    : t.warnSoft,
+                color: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
               ),
               onTap: () => native.openPermissionSettings(
                 (perms.backgroundRestricted || perms.batteryOptIgnored)
@@ -990,15 +955,11 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     : 'battery',
               ),
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.checkmark_shield_fill,
-                color: t.primary,
-                size: 30,
-                iconSize: 15,
-              ),
-              title: const Text('权限管理中心'),
-              subtitle: Text('已授权 ${perms.grantedCoreCount}/6 项'),
+            _PhoneSettingRow(
+              icon: CupertinoIcons.checkmark_shield_fill,
+              accent: t.primary,
+              title: '权限管理中心',
+              subtitle: '已授权 ${perms.grantedCoreCount}/6 项核心权限',
               showChevron: true,
               onTap: () => Navigator.of(context).push(
                 GrassBagPageRoute<void>(builder: (_) => const PermissionsCenterPage()),
@@ -1007,26 +968,30 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           ],
         ),
 
-        // 5. Readable Audit Timeline (always visible with clear empty state when no logs yet)
-        const SizedBox(height: 14),
-        GrassBagGroupedSection(
-          header: slice.safetyAudit.isEmpty
-              ? '最近安全审计记录'
-              : '最近安全审计记录 (${slice.safetyAudit.length})',
-          dividerIndent: 52,
-          children: [
-            if (slice.safetyAudit.isEmpty)
-              GrassBagListTile(
-                leading: GrassBagSquircleIcon(
-                  icon: CupertinoIcons.doc_text_search,
-                  color: t.text3,
-                  size: 30,
-                  iconSize: 14,
-                ),
-                title: const Text('暂无审计记录'),
-                subtitle: const Text('读屏、点击或拦截记录会显示在这里'),
-              )
-            else ...[
+        // 6. Readable Audit Timeline (Frameless empty state on open canvas!)
+        const SizedBox(height: 16),
+        if (slice.safetyAudit.isEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.only(left: 10, bottom: 4),
+            child: Text(
+              '最近安全审计记录',
+              style: style.textStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: style.textMuted,
+              ),
+            ),
+          ),
+          const GrassBagFramelessEmptyState(
+            icon: CupertinoIcons.doc_text_search,
+            title: '暂无审计记录',
+            subtitle: '读屏、点击、滑动或安全护栏拦截记录会按时间清晰记录在这里',
+            padding: EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+          ),
+        ] else
+          _PhoneSectionCard(
+            header: '最近安全审计记录 (${slice.safetyAudit.length})',
+            children: [
               for (final entry in visibleAudit) _AuditRowTile(entry: entry),
               if (slice.safetyAudit.length > 5)
                 GrassBagListTile(
@@ -1034,16 +999,534 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     width: double.infinity,
                     child: Text(
                       _showAllAudit ? '收起审计记录' : '展开全部 ${slice.safetyAudit.length} 条记录',
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.primary),
+                      style: style.textStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: style.primary,
+                      ),
                       textAlign: TextAlign.center,
                     ),
                   ),
                   onTap: () => setState(() => _showAllAudit = !_showAllAudit),
                 ),
             ],
-          ],
-        ),
+          ),
       ],
+    );
+  }
+}
+
+/// Restrained iOS 27 grouped section card built on [GrassBagNeutralGlassCard] with 0.5px hairlines.
+class _PhoneSectionCard extends StatelessWidget {
+  const _PhoneSectionCard({
+    required this.header,
+    required this.children,
+    this.footer,
+  });
+
+  final String header;
+  final List<Widget> children;
+  final String? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 7),
+          child: Text(
+            header,
+            style: style.textStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.1,
+              color: style.textMuted,
+            ),
+          ),
+        ),
+        GrassBagNeutralGlassCard(
+          borderRadius: 22,
+          padding: EdgeInsets.zero,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < children.length; i++) ...[
+                if (i > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 58),
+                    child: Container(
+                      height: 0.5,
+                      color: style.border,
+                    ),
+                  ),
+                children[i],
+              ],
+            ],
+          ),
+        ),
+        if (footer != null && footer!.trim().isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+            child: Text(
+              footer!,
+              style: style.textStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: style.textMuted,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _PhoneSettingRow extends StatelessWidget {
+  const _PhoneSettingRow({
+    required this.icon,
+    required this.accent,
+    required this.title,
+    this.subtitle,
+    this.badgeLabel,
+    this.badgeColor,
+    this.trailing,
+    this.showChevron = false,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final String? subtitle;
+  final String? badgeLabel;
+  final Color? badgeColor;
+  final Widget? trailing;
+  final bool showChevron;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          GrassBagFrostedIconBadge(
+            icon: icon,
+            accent: accent,
+            size: 34,
+            iconSize: 16,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: style.textStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: style.text,
+                        ),
+                      ),
+                    ),
+                    if (badgeLabel != null) ...[
+                      const SizedBox(width: 6),
+                      _InlineStatusPill(
+                        label: badgeLabel!,
+                        color: badgeColor ?? accent,
+                      ),
+                    ],
+                  ],
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: style.textStyle(
+                      fontSize: 11.8,
+                      height: 1.35,
+                      color: style.textMuted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...[
+            const SizedBox(width: 8),
+            trailing!,
+          ],
+          if (showChevron) ...[
+            const SizedBox(width: 6),
+            Icon(
+              CupertinoIcons.chevron_forward,
+              size: 14,
+              color: style.textMuted.withValues(alpha: 0.72),
+            ),
+          ],
+        ],
+      ),
+    );
+    if (onTap == null) return row;
+    return GrassBagSpringTap(
+      onTap: onTap!,
+      pressedScale: 0.985,
+      enablePointerGlow: false,
+      child: row,
+    );
+  }
+}
+
+/// Restrained inline status badge with hairline semantic tint (zero nested glass boxes).
+class _InlineStatusPill extends StatelessWidget {
+  const _InlineStatusPill({
+    required this.label,
+    required this.color,
+    this.pulsing = false,
+  });
+
+  final String label;
+  final Color color;
+  final bool pulsing;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final fg = style.isDark ? Color.lerp(color, Colors.white, 0.18)! : color;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: ShapeDecoration(
+        color: color.withValues(alpha: style.isDark ? 0.18 : 0.10),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: color.withValues(alpha: style.isDark ? 0.28 : 0.18),
+            width: 0.5,
+          ),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (pulsing) ...[
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: fg,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            style: style.textStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Miniature visual showcase strip showing the Apple Intelligence rounded-corner organic edge
+/// aurora and the top-safe-zone slim liquid glass capsule (with keyboard supplement button).
+class _OverlayLivePreviewStrip extends StatelessWidget {
+  const _OverlayLivePreviewStrip({
+    required this.glowEnabled,
+    required this.isListening,
+    required this.isStopped,
+    required this.activeAction,
+    required this.onPreviewTap,
+  });
+
+  final bool glowEnabled;
+  final bool isListening;
+  final bool isStopped;
+  final String activeAction;
+  final VoidCallback onPreviewTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final isDark = style.isDark;
+    final canvasBg = isDark ? const Color(0xFF0C131D) : const Color(0xFFF3F7FC);
+
+    return GrassBagSpringTap(
+      onTap: onPreviewTap,
+      pressedScale: 0.985,
+      borderRadius: 18,
+      enablePointerGlow: false,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: CustomPaint(
+          foregroundPainter: glowEnabled
+              ? _MiniEdgeAuroraPainter(
+                  isListening: isListening,
+                  isStopped: isStopped,
+                )
+              : null,
+          child: Container(
+            height: 76,
+            decoration: BoxDecoration(
+              color: canvasBg,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: style.border,
+                width: 0.5,
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                // Top-safe-zone slim liquid glass capsule preview (34dp scale)
+                Center(
+                  child: Container(
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                    decoration: ShapeDecoration(
+                      color: isDark
+                          ? const Color(0xCC121C28)
+                          : const Color(0xD9FFFFFF),
+                      shape: StadiumBorder(
+                        side: BorderSide(
+                          color: isDark
+                              ? Colors.white.withValues(alpha: 0.16)
+                              : const Color(0x1C0E1E32),
+                          width: 0.65,
+                        ),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: isStopped
+                                ? style.error
+                                : (isListening ? style.warn : const Color(0xFF64B5F6)),
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Flexible(
+                          child: Text(
+                            activeAction,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: style.textStyle(
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w600,
+                              color: style.text,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          width: 21,
+                          height: 21,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: isDark
+                                ? Colors.white.withValues(alpha: 0.10)
+                                : const Color(0x120E1E32),
+                          ),
+                          child: Icon(
+                            CupertinoIcons.keyboard,
+                            size: 11.5,
+                            color: style.text,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Container(
+                          width: 21,
+                          height: 21,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: style.error.withValues(alpha: isDark ? 0.22 : 0.14),
+                          ),
+                          child: Icon(
+                            CupertinoIcons.stop_fill,
+                            size: 9.5,
+                            color: style.error,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                // Bottom hint row
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      glowEnabled
+                          ? '贴圆角有机极光 · 顶部纤薄悬浮胶囊 · 随时键盘补充'
+                          : '已关闭边缘流光 · 顶部纤薄悬浮胶囊已就绪',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: style.textStyle(
+                        fontSize: 10.5,
+                        color: style.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniEdgeAuroraPainter extends CustomPainter {
+  const _MiniEdgeAuroraPainter({
+    required this.isListening,
+    required this.isStopped,
+  });
+
+  final bool isListening;
+  final bool isStopped;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(rect.deflate(1.0), const Radius.circular(17.5));
+    final colors = isStopped
+        ? const [
+            Color(0xFFF47B7B),
+            Color(0xFFFCA5A5),
+            Color(0xFFE86674),
+            Color(0xFFFFE4E6),
+            Color(0xFFF47B7B),
+          ]
+        : (isListening
+            ? const [
+                Color(0xFFF4C57A),
+                Color(0xFFFCE7C2),
+                Color(0xFFF0A68A),
+                Color(0xFFFFF8EE),
+                Color(0xFFF4C57A),
+              ]
+            : const [
+                Color(0xFF64B5F6),
+                Color(0xFF9B8AFB),
+                Color(0xFF5EEAD4),
+                Color(0xFFF2F7FF),
+                Color(0xFF64B5F6),
+              ]);
+    final shader = SweepGradient(
+      colors: colors,
+      stops: const [0.0, 0.28, 0.56, 0.80, 1.0],
+      transform: const GradientRotation(math.pi * 0.15),
+    ).createShader(rect);
+
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(rect, const Radius.circular(18)));
+
+    // Soft feathered inner aura
+    final innerPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 9.0
+      ..shader = shader
+      ..color = Colors.white.withValues(alpha: 0.24)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7.0);
+    canvas.drawRRect(rrect, innerPaint);
+
+    // Delicate flowing outer edge rim
+    final rimPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..shader = shader
+      ..color = Colors.white.withValues(alpha: 0.78);
+    canvas.drawRRect(rrect, rimPaint);
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _MiniEdgeAuroraPainter oldDelegate) =>
+      oldDelegate.isListening != isListening || oldDelegate.isStopped != isStopped;
+}
+
+/// Compact single-line inline supplement instruction bar shown inside PhoneControlView when
+/// a phone-control task is actively running.
+class _InlineSupplementBar extends StatelessWidget {
+  const _InlineSupplementBar({
+    required this.controller,
+    required this.submitting,
+    required this.onSubmit,
+  });
+
+  final TextEditingController controller;
+  final bool submitting;
+  final VoidCallback onSubmit;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 4, 5, 4),
+      decoration: ShapeDecoration(
+        color: style.isDark
+            ? Colors.white.withValues(alpha: 0.07)
+            : Colors.black.withValues(alpha: 0.04),
+        shape: StadiumBorder(
+          side: BorderSide(color: style.border, width: 0.5),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.keyboard,
+            size: 15,
+            color: style.textMuted,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: CupertinoTextField(
+              controller: controller,
+              placeholder: '随时补充要求或纠正下一步…',
+              placeholderStyle: style.textStyle(fontSize: 12.8, color: style.textMuted),
+              style: style.textStyle(fontSize: 13, color: style.text),
+              decoration: null,
+              padding: const EdgeInsets.symmetric(vertical: 7),
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => onSubmit(),
+            ),
+          ),
+          const SizedBox(width: 6),
+          GrassBagIos27ActionButton(
+            label: '发送',
+            icon: CupertinoIcons.arrow_up,
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 11),
+            variant: GrassBagIos27ButtonStyle.primary,
+            loading: submitting,
+            onTap: onSubmit,
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1121,23 +1604,14 @@ class _AuditRowTile extends StatelessWidget {
       if (timeStr.isNotEmpty) timeStr,
     ];
 
-    return GrassBagListTile(
-      leading: GrassBagSquircleIcon(
-        icon: icon,
-        color: allowed ? t.primary : t.err,
-        size: 30,
-        iconSize: 14,
-      ),
-      title: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        subParts.join(' · '),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      trailing: _StatusChip(
+    return _PhoneSettingRow(
+      icon: icon,
+      accent: allowed ? t.primary : t.err,
+      title: label,
+      subtitle: subParts.join(' · '),
+      trailing: _InlineStatusPill(
         label: allowed ? '放行' : '拦截',
-        fg: allowed ? t.ok : t.err,
-        bg: allowed ? t.okSoft : t.errSoft,
+        color: allowed ? t.ok : t.err,
       ),
       showChevron: true,
       onTap: () {
@@ -1149,9 +1623,8 @@ class _AuditRowTile extends StatelessWidget {
           iconColor: allowed ? t.primary : t.err,
           bodyBuilder: (sheetCtx) {
             final st = GrassBagTokens.of(sheetCtx);
-            return GrassBagFresnelGlassSurface(
+            return GrassBagNeutralGlassCard(
               borderRadius: 16,
-              innerWell: true,
               padding: const EdgeInsets.all(14),
               child: SelectableText(
                 [
@@ -1167,36 +1640,6 @@ class _AuditRowTile extends StatelessWidget {
           },
         );
       },
-    );
-  }
-}
-
-class _StatusChip extends StatelessWidget {
-  const _StatusChip({
-    required this.label,
-    required this.fg,
-    required this.bg,
-  });
-
-  final String label;
-  final Color fg;
-  final Color bg;
-
-  @override
-  Widget build(BuildContext context) {
-    return GrassBagFresnelGlassSurface(
-      isPill: true,
-      innerWell: true,
-      tintColor: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: fg,
-        ),
-      ),
     );
   }
 }

@@ -688,7 +688,11 @@ class GrassBagWebBackdropController extends ChangeNotifier {
     final prevCapturing = GrassBagWebBackdropCaptureContext._isCapturing;
     GrassBagWebBackdropCaptureContext._isCapturing = true;
     try {
-      captured = boundary.toImageSync(pixelRatio: cappedPr);
+      if (boundary is _RenderWebBackdropHost) {
+        captured = boundary.captureBackdropImageSync(pixelRatio: cappedPr);
+      } else {
+        captured = boundary.toImageSync(pixelRatio: cappedPr);
+      }
     } catch (_) {
       captured = null;
     } finally {
@@ -1085,18 +1089,274 @@ class _RenderWebBackdropHost extends RenderRepaintBoundary {
       _controller.markDirty(immediate: true);
     }
   }
+
+  /// Captures the subtree rooted at this [RenderRepaintBoundary] into a
+  /// [ui.Image] WITHOUT calling [OffsetLayer.buildScene] / [Layer.addToScene]
+  /// on the live Flutter layer tree.
+  ///
+  /// On Flutter Web (both SkWasm and CanvasKit), `ViewRasterizer.draw()` is
+  /// async (`await prepareToDraw()` / queued in `RenderQueue`), so the
+  /// just-submitted frame's `LayerTree` still references the live
+  /// `ContainerLayer._engineLayer` instances when `postFrameCallbacks` executes.
+  /// Calling `boundary.toImageSync()` invokes `buildScene()`, rebuilding
+  /// ancestor layers and calling `Layer.engineLayer = ...` which synchronously
+  /// calls `_engineLayer?.dispose()`. In Flutter Web's `ContainerLayer.dispose()`,
+  /// that disposes direct child `PictureLayer`s before the queued frame is
+  /// rasterized, causing `MeasureVisitor` / `PaintVisitor` to silently drop
+  /// sibling widgets and flicker across the page.
+  ///
+  /// Walking the public [Layer] tree into a fresh, isolated [ui.SceneBuilder]
+  /// with `oldLayer: null` never mutates or disposes any live `engineLayer` or
+  /// `_needsAddToScene` flag, and directly skips excluded glass layers.
+  ui.Image? captureBackdropImageSync({required double pixelRatio}) {
+    final root = layer;
+    if (root is! OffsetLayer || !hasSize) return null;
+    final bounds = Offset.zero & size;
+    final width = (pixelRatio * bounds.width).ceil();
+    final height = (pixelRatio * bounds.height).ceil();
+    if (width <= 0 || height <= 0) return null;
+
+    final builder = ui.SceneBuilder();
+    final ownedEngineLayers = <ui.EngineLayer>[];
+    ui.Scene? scene;
+    try {
+      final transform = Matrix4.diagonal3Values(pixelRatio, pixelRatio, 1.0)
+        ..translateByDouble(
+          -(bounds.left + root.offset.dx),
+          -(bounds.top + root.offset.dy),
+          0.0,
+          1.0,
+        );
+      ownedEngineLayers.add(builder.pushTransform(transform.storage));
+      _emitLayerIntoIsolatedScene(root, builder, ownedEngineLayers);
+      builder.pop();
+
+      scene = builder.build();
+      return scene.toImageSync(width, height);
+    } finally {
+      scene?.dispose();
+      // Flutter Web's `ContainerLayer.dispose()` only disposes direct
+      // `PictureLayer` children (it does not recurse), so explicitly dispose
+      // every temporary `EngineLayer` created above to release cloned pictures.
+      for (final engineLayer in ownedEngineLayers) {
+        try {
+          engineLayer.dispose();
+        } catch (_) {}
+      }
+    }
+  }
+
+  static void _emitChildrenIntoIsolatedScene(
+    ContainerLayer container,
+    ui.SceneBuilder builder,
+    List<ui.EngineLayer> owned,
+  ) {
+    var child = container.firstChild;
+    while (child != null) {
+      _emitLayerIntoIsolatedScene(child, builder, owned);
+      child = child.nextSibling;
+    }
+  }
+
+  static void _emitLayerIntoIsolatedScene(
+    Layer node,
+    ui.SceneBuilder builder,
+    List<ui.EngineLayer> owned,
+  ) {
+    if (node is _WebGlassExcludeLayer) {
+      if (node.excludeFromBackdrop) return;
+      owned.add(builder.pushOffset(node.offset.dx, node.offset.dy));
+      _emitChildrenIntoIsolatedScene(node, builder, owned);
+      builder.pop();
+      return;
+    }
+    if (node is PictureLayer) {
+      final picture = node.picture;
+      if (picture == null) return;
+      try {
+        builder.addPicture(
+          Offset.zero,
+          picture,
+          isComplexHint: node.isComplexHint,
+          willChangeHint: node.willChangeHint,
+        );
+      } catch (_) {}
+      return;
+    }
+    if (node is TransformLayer) {
+      final transform = node.transform;
+      if (transform != null) {
+        owned.add(builder.pushTransform(transform.storage));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is OpacityLayer) {
+      final alpha = node.alpha;
+      if (alpha != null) {
+        owned.add(builder.pushOpacity(alpha, offset: node.offset));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ImageFilterLayer) {
+      final filter = node.imageFilter;
+      if (filter != null) {
+        owned.add(builder.pushImageFilter(filter, offset: node.offset));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is OffsetLayer) {
+      owned.add(builder.pushOffset(node.offset.dx, node.offset.dy));
+      _emitChildrenIntoIsolatedScene(node, builder, owned);
+      builder.pop();
+      return;
+    }
+    if (node is ClipRectLayer) {
+      final rect = node.clipRect;
+      if (rect != null) {
+        owned.add(builder.pushClipRect(rect, clipBehavior: node.clipBehavior));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ClipRRectLayer) {
+      final rrect = node.clipRRect;
+      if (rrect != null) {
+        owned.add(
+          builder.pushClipRRect(rrect, clipBehavior: node.clipBehavior),
+        );
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ClipRSuperellipseLayer) {
+      final rsuper = node.clipRSuperellipse;
+      if (rsuper != null) {
+        owned.add(
+          builder.pushClipRSuperellipse(
+            rsuper,
+            clipBehavior: node.clipBehavior,
+          ),
+        );
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ClipPathLayer) {
+      final path = node.clipPath;
+      if (path != null) {
+        owned.add(builder.pushClipPath(path, clipBehavior: node.clipBehavior));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ColorFilterLayer) {
+      final filter = node.colorFilter;
+      if (filter != null) {
+        owned.add(builder.pushColorFilter(filter));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is ShaderMaskLayer) {
+      final shader = node.shader;
+      final maskRect = node.maskRect;
+      final blendMode = node.blendMode;
+      if (shader != null && maskRect != null && blendMode != null) {
+        owned.add(builder.pushShaderMask(shader, maskRect, blendMode));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is BackdropFilterLayer) {
+      final filter = node.filter;
+      if (filter != null) {
+        owned.add(
+          builder.pushBackdropFilter(filter, blendMode: node.blendMode),
+        );
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else {
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+      }
+      return;
+    }
+    if (node is LeaderLayer) {
+      owned.add(builder.pushOffset(node.offset.dx, node.offset.dy));
+      _emitChildrenIntoIsolatedScene(node, builder, owned);
+      builder.pop();
+      return;
+    }
+    if (node is FollowerLayer) {
+      if (node.link.leader == null && !(node.showWhenUnlinked ?? false)) {
+        return;
+      }
+      final first = node.firstChild;
+      if (first == null) return;
+      final mat = Matrix4.identity();
+      node.applyTransform(first, mat);
+      owned.add(builder.pushTransform(mat.storage));
+      _emitChildrenIntoIsolatedScene(node, builder, owned);
+      builder.pop();
+      return;
+    }
+    if (node is TextureLayer) {
+      builder.addTexture(
+        node.textureId,
+        offset: node.rect.topLeft,
+        width: node.rect.width,
+        height: node.rect.height,
+        freeze: node.freeze,
+        filterQuality: node.filterQuality,
+      );
+      return;
+    }
+    if (node is PlatformViewLayer || node is PerformanceOverlayLayer) {
+      return;
+    }
+    if (node is ContainerLayer) {
+      _emitChildrenIntoIsolatedScene(node, builder, owned);
+    }
+  }
 }
 
-/// Custom [OffsetLayer] whose [alwaysNeedsAddToScene] guarantees that
-/// [GrassBagWebBackdropController.captureNow] never reads a stale retained
-/// layer and cleanly excludes floating glass surfaces from the captured scene.
+/// Custom [OffsetLayer] whose [excludeFromBackdrop] flag lets
+/// [_RenderWebBackdropHost.captureBackdropImageSync] omit floating glass
+/// surfaces from the isolated backdrop scene without invalidating or disposing
+/// retained ancestor engine layers during normal compositing.
 class _WebGlassExcludeLayer extends OffsetLayer {
   _WebGlassExcludeLayer({this.excludeFromBackdrop = true});
 
   bool excludeFromBackdrop;
-
-  @override
-  bool get alwaysNeedsAddToScene => excludeFromBackdrop;
 
   @override
   void addToScene(ui.SceneBuilder builder) {

@@ -1035,7 +1035,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         ? requestedOrigin
         : safeLoopbackOrigin;
       const isDesktopProfile = ctx?.get?.('profileContext')?.name === 'desktop';
-      const defaultLoginSource = isDesktopProfile || mode === 'lan' ? 'desktop' : 'web';
+      const defaultLoginSource = process.env.GBRIDGE_LOCAL_IOS === '1'
+        ? 'web'
+        : (isDesktopProfile || mode === 'lan' ? 'desktop' : 'web');
       payload = {
         client: clientMeta,
         callbackOrigin,

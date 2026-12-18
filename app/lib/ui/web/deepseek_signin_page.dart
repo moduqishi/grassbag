@@ -112,6 +112,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   String? _loadError;
   bool _completed = false;
   bool _popped = false;
+  bool _popScheduled = false;
   bool _callbackHit = false;
   bool _pollingAfterCallback = false;
   bool _relayingRemoteCallback = false;
@@ -124,6 +125,20 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   late final GrassBagController _appController;
   ProviderContainer? _providerContainer;
   Timer? _bgAccountPollTimer;
+
+  void _scheduleSafePop({bool haptic = false}) {
+    if (_popped || _popScheduled || !mounted) return;
+    _popScheduled = true;
+    if (haptic) {
+      HapticFeedback.mediumImpact();
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _popped) return;
+      if (Navigator.of(context).canPop()) {
+        unawaited(Navigator.of(context).maybePop());
+      }
+    });
+  }
 
   Future<void> _syncCanGoBack() async {
     try {
@@ -147,12 +162,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
     _lastKnownSignedIn = initialState.isAccountSignedIn;
     if (initialState.isAccountSignedIn) {
       _completed = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_popped) {
-          _popped = true;
-          Navigator.of(context).pop();
-        }
-      });
+      _scheduleSafePop();
     }
     final initialUri = Uri.tryParse(widget.initialUrl);
     if (initialUri != null && initialUri.host.isNotEmpty) {
@@ -251,7 +261,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         unawaited(
           _bgPollGate
               .runIfIdle(
-                () => ref.read(appProvider.notifier).refreshAccount(silent: true),
+                () => ref.read(appProvider.notifier).refreshAccount(silent: true, fast: true),
                 canRun: () {
                   if (!mounted || _completed || _pollingAfterCallback || _manualChecking) {
                     return false;
@@ -270,9 +280,8 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   void dispose() {
     _bgAccountPollTimer?.cancel();
     _bgAccountPollTimer = null;
-    try {
-      unawaited(_controller.loadRequest(Uri.parse('about:blank')).catchError((_) {}));
-    } catch (_) {}
+    // Do NOT inject `about:blank` into a tearing-down WKWebView during dispose:
+    // starting a new navigation while the native WebView is detaching can race on iOS.
     if (shouldCancelOAuthOnDispose(
       completed: _completed,
       handedOffExternally: _handedOffExternally,
@@ -308,16 +317,12 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
     setState(() => _manualChecking = true);
     try {
       final ctrl = ref.read(appProvider.notifier);
-      await ctrl.refreshAccount(silent: true);
+      await ctrl.refreshAccount(silent: true, fast: true);
       if (!mounted || _completed) return;
       if (ref.read(appProvider).isAccountSignedIn) {
         _lastKnownSignedIn = true;
         _completed = true;
-        if (!_popped) {
-          _popped = true;
-          HapticFeedback.mediumImpact();
-          Navigator.of(context).pop();
-        }
+        _scheduleSafePop(haptic: true);
         return;
       }
       ctrl.showToast('尚未检测到授权完成，请在浏览器完成登录后再试', tone: ToastTone.info);
@@ -370,11 +375,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
           _lastKnownSignedIn = true;
           _completed = true;
           _progress.value = 1.0;
-          if (!_popped) {
-            _popped = true;
-            HapticFeedback.mediumImpact();
-            Navigator.of(context).pop();
-          }
+          _scheduleSafePop(haptic: true);
           return;
         }
       }
@@ -398,7 +399,10 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       for (final delayMs in const [150, 500, 1200, 2000]) {
         await Future<void>.delayed(Duration(milliseconds: delayMs));
         if (!mounted || _completed) return;
-        await ctrl.refreshAccount(silent: true);
+        await _bgPollGate.runIfIdle(
+          () => ctrl.refreshAccount(silent: true, fast: true),
+          canRun: () => mounted && !_completed,
+        );
         if (!mounted || _completed) return;
         if (ref.read(appProvider).isAccountSignedIn) return;
       }
@@ -452,11 +456,9 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       appProvider.select((s) => s.isAccountSignedIn),
       (prev, next) {
         _lastKnownSignedIn = next;
-        if (next && !_completed && !_popped && mounted) {
+        if (next && !_completed && !_popped && !_popScheduled && mounted) {
           _completed = true;
-          _popped = true;
-          HapticFeedback.mediumImpact();
-          Navigator.of(context).pop();
+          _scheduleSafePop(haptic: true);
         }
       },
     );
@@ -467,9 +469,19 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
     final t = GrassBagTokens.of(context);
 
     return PopScope(
-      canPop: false,
+      canPop: _completed,
       onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
+        if (didPop) {
+          _popped = true;
+          return;
+        }
+        if (_completed) {
+          if (!_popped && mounted) {
+            _popped = true;
+            Navigator.of(context).pop();
+          }
+          return;
+        }
         if (_canGoBack && !_callbackHit && _loadError == null) {
           try {
             if (await _controller.canGoBack()) {

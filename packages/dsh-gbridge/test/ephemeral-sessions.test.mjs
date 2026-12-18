@@ -2996,3 +2996,97 @@ test('temporary legacy marker without matching session proof is reported, not re
   assert.equal(existsSync(marker),true);
   assert.equal(readFileSync(join(saved,'keep'),'utf8'),'public');
 });
+
+test('ancestor symlink (macOS /var -> /private/var semantics) allows v1 recovery and fallback allocation, while direct symlinks are rejected', async (t) => {
+  const { EphemeralSessionManager } = await import('../lib/ephemeral-sessions.js');
+  const outer = mkdtempSync(join(tmpdir(), 'gb-ephem-ancestor-link-'));
+  const realBase = join(outer, 'real-base');
+  const linkBase = join(outer, 'link-base');
+  const victimDir = join(outer, 'victim');
+  mkdirSync(realBase, { recursive: true });
+  mkdirSync(victimDir, { recursive: true });
+  writeFileSync(join(victimDir, 'secret.txt'), 'must-not-delete');
+  symlinkSync(realBase, linkBase, 'dir');
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+
+  // 1. v1 marker stored through an ancestor symlink (link-base -> real-base) sweeps cleanly.
+  const logicalDshHome = join(linkBase, 'dsh-home');
+  const logicalEphemRoot = join(linkBase, 'ephem-root');
+  const tokenOk = 'ephem-ancestor-v1-ok';
+  const workDirOk = join(logicalEphemRoot, tokenOk);
+  const sessDirOk = join(logicalDshHome, 'sessions', `slug-${tokenOk}`, 'sid-v1-ok');
+  mkdirSync(join(logicalEphemRoot, '.registry'), { recursive: true });
+  mkdirSync(workDirOk, { recursive: true });
+  mkdirSync(sessDirOk, { recursive: true });
+  writeFileSync(join(workDirOk, 'temp.txt'), 'bye');
+  writeFileSync(
+    join(logicalEphemRoot, '.registry', `${tokenOk}.json`),
+    JSON.stringify({
+      v: 1,
+      pid: 99999999,
+      bootId: 'dead-boot',
+      sessionId: 'sid-v1-ok',
+      workDir: workDirOk,
+      token: tokenOk,
+      dshHome: logicalDshHome,
+      createdAtMs: Date.now() - 5_000,
+      createdDigests: [],
+    }),
+  );
+
+  // 2. v1 marker whose workDir itself is a symlink to victimDir MUST be rejected.
+  const tokenSymWork = 'ephem-v1-sym-work';
+  const workDirSym = join(logicalEphemRoot, tokenSymWork);
+  const sessDirSym = join(logicalDshHome, 'sessions', `slug-${tokenSymWork}`, 'sid-v1-sym');
+  symlinkSync(victimDir, workDirSym, 'dir');
+  mkdirSync(sessDirSym, { recursive: true });
+  writeFileSync(
+    join(logicalEphemRoot, '.registry', `${tokenSymWork}.json`),
+    JSON.stringify({
+      v: 1,
+      pid: 99999999,
+      bootId: 'dead-boot',
+      sessionId: 'sid-v1-sym',
+      workDir: workDirSym,
+      token: tokenSymWork,
+      dshHome: logicalDshHome,
+      createdAtMs: Date.now() - 5_000,
+      createdDigests: [],
+    }),
+  );
+
+  const mgr = new EphemeralSessionManager({
+    dshHome: logicalDshHome,
+    ephemeralRootDir: logicalEphemRoot,
+  });
+  t.after(() => mgr.dispose());
+
+  const swept = mgr.sweepOrphanedOnBoot();
+  assert.equal(swept, 1);
+  assert.equal(existsSync(workDirOk), false, 'legitimate ancestor-symlink v1 workDir must be swept');
+  assert.equal(existsSync(sessDirOk), false, 'legitimate ancestor-symlink v1 transcript must be swept');
+  assert.equal(existsSync(join(victimDir, 'secret.txt')), true, 'symlinked v1 workDir target must never be touched');
+  assert.equal(mgr.cleanupPending, true, 'rejected symlinked v1 marker must keep cleanupPending=true');
+
+  // 3. allocateScratchDir({ preferFallbackRoot: true }) works through ancestor symlink
+  const fbAlloc = mgr.allocateScratchDir({ preferFallbackRoot: true });
+  assert.ok(fbAlloc.workDir.startsWith(mgr.realFallbackRootDir), 'fallback allocation must succeed under ancestor symlink');
+  assert.equal(existsSync(fbAlloc.workDir), true);
+  mgr.abortPendingAllocation(fbAlloc);
+  assert.equal(existsSync(fbAlloc.workDir), false);
+
+  // 4. Direct symlink on fallbackEphemeralRootDir itself must be rejected (falls back to primaryRoot)
+  const symlinkFbHome = join(linkBase, 'dsh-sym-fb');
+  const primaryForSymFb = join(linkBase, 'primary-for-sym-fb');
+  mkdirSync(symlinkFbHome, { recursive: true });
+  symlinkSync(victimDir, join(symlinkFbHome, '.grassbag-ephemeral'), 'dir');
+  const mgr2 = new EphemeralSessionManager({
+    dshHome: symlinkFbHome,
+    ephemeralRootDir: primaryForSymFb,
+  });
+  t.after(() => mgr2.dispose());
+  const alloc2 = mgr2.allocateScratchDir({ preferFallbackRoot: true });
+  assert.ok(!alloc2.workDir.startsWith(victimDir), 'must never allocate inside symlinked fallback root');
+  assert.ok(alloc2.workDir.startsWith(mgr2.realEphemeralRootDir), 'must skip symlinked fallback root and use primary root');
+  mgr2.abortPendingAllocation(alloc2);
+});

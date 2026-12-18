@@ -77,21 +77,44 @@ function isZeroBlock(buf) {
 
 function parsePaxRecords(buf) {
   const out = {};
-  const str = buf.toString('utf8');
-  let i = 0;
-  while (i < str.length) {
-    const sp = str.indexOf(' ', i);
-    if (sp < 0) break;
-    const len = parseInt(str.slice(i, sp), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = str.slice(sp + 1, i + len).replace(/\n$/, '');
-    const eq = record.indexOf('=');
-    if (eq > 0) {
-      out[record.slice(0, eq)] = record.slice(eq + 1);
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return out;
+  let offset = 0;
+  while (offset < buf.length) {
+    const spaceIdx = buf.indexOf(0x20, offset);
+    if (spaceIdx <= offset) break;
+    const lenStr = buf.subarray(offset, spaceIdx).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) break;
+    const byteLen = Number(lenStr);
+    const recordEnd = offset + byteLen;
+    if (!Number.isSafeInteger(byteLen) || byteLen <= (spaceIdx - offset + 1) || recordEnd > buf.length) {
+      break;
     }
-    i += len;
+    let contentEnd = recordEnd;
+    if (contentEnd > spaceIdx + 1 && buf[contentEnd - 1] === 0x0a) {
+      contentEnd -= 1;
+    }
+    const eqIdx = buf.indexOf(0x3d, spaceIdx + 1);
+    if (eqIdx > spaceIdx + 1 && eqIdx < contentEnd) {
+      const key = buf.subarray(spaceIdx + 1, eqIdx).toString('utf8');
+      const val = buf.subarray(eqIdx + 1, contentEnd).toString('utf8');
+      out[key] = val;
+    }
+    offset = recordEnd;
   }
   return out;
+}
+
+function resolveEffectiveTarSize(rawSize, pendingPax) {
+  if (pendingPax && typeof pendingPax.size === 'string') {
+    const trimmed = pendingPax.size.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= Number.MAX_SAFE_INTEGER - 511) {
+        return parsed;
+      }
+    }
+  }
+  return rawSize;
 }
 
 async function detectArchiveKind(filePath) {
@@ -349,7 +372,8 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
           const combinedRaw = pendingPax?.path ??
             pendingLongName ??
             (prefix ? `${prefix}/${rawName}` : rawName);
-          const effSize = pendingPax?.size ? Number(pendingPax.size) || rawSize : rawSize;
+          const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
+          const effPadded = Math.ceil(effSize / 512) * 512;
           pendingLongName = null;
           pendingPax = null;
 
@@ -373,9 +397,9 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
               truncated = true;
             }
           }
-          if (padded > 0) {
+          if (effPadded > 0) {
             state = 'skip';
-            bytesRemaining = padded;
+            bytesRemaining = effPadded;
           }
         } else if (state === 'skip') {
           if (buf.length < bytesRemaining) {
@@ -492,7 +516,8 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
           const combinedRaw = pendingPax?.path ??
             pendingLongName ??
             (prefix ? `${prefix}/${rawName}` : rawName);
-          const effSize = pendingPax?.size ? Number(pendingPax.size) || rawSize : rawSize;
+          const effSize = resolveEffectiveTarSize(rawSize, pendingPax);
+          const effPadded = Math.ceil(effSize / 512) * 512;
           pendingLongName = null;
           pendingPax = null;
 
@@ -513,9 +538,9 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
             captureChunks = [];
             continue;
           }
-          if (padded > 0) {
+          if (effPadded > 0) {
             state = 'skip';
-            bytesRemaining = padded;
+            bytesRemaining = effPadded;
           }
         } else if (state === 'skip') {
           if (buf.length < bytesRemaining) {

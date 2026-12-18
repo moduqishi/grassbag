@@ -240,6 +240,7 @@ export function startMdnsAdvertiser({
   requiresAuth = true,
   getIpv4List = () => [],
   logger = console,
+  createSocket = () => dgram.createSocket({ type: 'udp4', reuseAddr: true }),
 } = {}) {
   let disposed = false;
   let current = {
@@ -298,7 +299,7 @@ export function startMdnsAdvertiser({
   };
 
   try {
-    socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    socket = createSocket();
     socket.on('error', (err) => {
       ready = false;
       logSuppressed(logger, 'mdns', err, { level: 'debug', detail: 'mDNS UDP socket unavailable (non-fatal)' });
@@ -407,18 +408,40 @@ export function startMdnsAdvertiser({
         clearTimeout(burstTimer);
         burstTimer = null;
       }
-      if (ready && socket) {
+      const wasReady = ready;
+      ready = false;
+      const s = socket;
+      socket = null;
+      if (!s) return;
+
+      let closed = false;
+      let closeTimer = null;
+      const closeOnce = () => {
+        if (closed) return;
+        closed = true;
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
+        try { s.close(); } catch (err) { ignoreCleanupError(err); }
+      };
+
+      if (wasReady) {
         const bye = buildPacket({ ttl: 0 });
         if (bye) {
-          try { socket.send(bye, 0, bye.length, MDNS_PORT, MDNS_ADDR, () => {}); } catch (err) { ignoreCleanupError(err); }
+          closeTimer = setTimeout(closeOnce, 150);
+          closeTimer.unref?.();
+          try {
+            s.send(bye, 0, bye.length, MDNS_PORT, MDNS_ADDR, () => {
+              closeOnce();
+            });
+            return;
+          } catch (err) {
+            ignoreCleanupError(err);
+          }
         }
       }
-      ready = false;
-      if (socket) {
-        const s = socket;
-        socket = null;
-        try { s.close(); } catch (err) { ignoreCleanupError(err); }
-      }
+      closeOnce();
     },
   };
 }

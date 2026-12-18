@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import 'flutter_impeller_backend.dart';
@@ -441,6 +442,35 @@ abstract final class ScriptingStyleModifier {
       final effectiveAlpha =
           (spec.glassOpacity ?? defaultAlpha).clamp(0.0, 1.0);
 
+      final isUniformRadius =
+          effectiveBorderRadius.topLeft == effectiveBorderRadius.topRight &&
+              effectiveBorderRadius.topLeft == effectiveBorderRadius.bottomLeft &&
+              effectiveBorderRadius.topLeft == effectiveBorderRadius.bottomRight;
+
+      // Route standard `surfaceStyle: 'glass'` through GrassBag's authentic
+      // hardware Liquid Glass engine (Android Impeller Kyant0 / Web PR #167 /
+      // iOS paraxial) with zero harsh dark wireframe borders.
+      if (isUniformRadius &&
+          spec.borderColor == null &&
+          spec.borderWidth == null &&
+          mode != ScriptingStyleSurfaceMode.frosted) {
+        final uniformRadius = effectiveBorderRadius.topLeft.x;
+        final glassTint = spec.backgroundColor != null
+            ? (spec.glassOpacity != null
+                ? spec.backgroundColor!.withValues(alpha: effectiveAlpha)
+                : spec.backgroundColor!)
+            : null;
+        return GrassBagGlass(
+          tier: tier,
+          borderRadius: uniformRadius,
+          elevated: false,
+          clearGlass: effectiveAlpha <= 0.68,
+          tintColor: glassTint,
+          clipBehavior: Clip.antiAlias,
+          child: child,
+        );
+      }
+
       final Color baseTint = spec.backgroundColor != null
           ? (spec.glassOpacity != null
               ? spec.backgroundColor!.withValues(alpha: effectiveAlpha)
@@ -455,8 +485,8 @@ abstract final class ScriptingStyleModifier {
           : BorderSide(
               color: iosStyle.isDark
                   ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.white.withValues(alpha: 0.82),
-              width: 0.6,
+                  : Colors.white.withValues(alpha: 0.74),
+              width: 0.55,
             );
 
       Widget glassInner = DecoratedBox(
@@ -469,24 +499,6 @@ abstract final class ScriptingStyleModifier {
         ),
         child: child,
       );
-
-      // Subtle neutral outer definition stroke in light mode so translucent
-      // panels stay crisply readable on pale canvases without hard outlines.
-      if (!iosStyle.isDark && spec.borderColor == null) {
-        glassInner = DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: ShapeDecoration(
-            shape: RoundedSuperellipseBorder(
-              borderRadius: effectiveBorderRadius,
-              side: BorderSide(
-                color: iosStyle.border.withValues(alpha: 0.55),
-                width: 0.5,
-              ),
-            ),
-          ),
-          child: glassInner,
-        );
-      }
 
       if (sigma > 0.1) {
         glassInner = BackdropFilter(

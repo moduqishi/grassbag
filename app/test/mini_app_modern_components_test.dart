@@ -464,7 +464,7 @@ void main() {
       expect(reordered!.$2, greaterThanOrEqualTo(1));
     });
 
-    testWidgets('<FloatingActionBar> uses real BackdropFilter in liquidGlass and degrades cleanly in highContrast',
+    testWidgets('<FloatingActionBar> uses real GrassBagGlass in liquidGlass and degrades cleanly in highContrast',
         (tester) async {
       var primaryHits = 0;
       var secondaryHits = 0;
@@ -492,7 +492,7 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.byType(BackdropFilter), findsOneWidget);
+      expect(find.byType(GrassBagGlass), findsOneWidget);
       await tester.tap(find.text('立即完成'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('归档'));
@@ -503,7 +503,7 @@ void main() {
       expect(secondaryHits, 1);
       expect(iconHits, 1);
 
-      // High Contrast degrades cleanly to solid (0 BackdropFilter)
+      // High Contrast degrades cleanly to solid (0 GrassBagGlass / BackdropFilter)
       await tester.pumpWidget(
         _wrapMiniAppHost(
           highContrast: true,
@@ -516,6 +516,7 @@ void main() {
         ),
       );
       await tester.pump();
+      expect(find.byType(GrassBagGlass), findsNothing);
       expect(find.byType(BackdropFilter), findsNothing);
     });
 
@@ -814,7 +815,7 @@ void main() {
       expect(fuzzSpec!.aspectRatio, isNull);
 
       expect(nonMapSpec, isNull);
-      expect(find.byType(BackdropFilter), findsOneWidget);
+      expect(find.byType(GrassBagGlass), findsOneWidget);
     });
 
     testWidgets('degrades surfaceStyle: glass to solid when highContrast or solid tier is active',
@@ -839,6 +840,7 @@ void main() {
         ),
       );
       await tester.pump();
+      expect(find.byType(GrassBagGlass), findsNothing);
       expect(find.byType(BackdropFilter), findsNothing);
       expect(find.text('实色降级'), findsOneWidget);
     });

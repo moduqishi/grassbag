@@ -565,16 +565,23 @@ class ScriptingFloatingActionBar extends StatelessWidget {
       }
     }
 
+    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
     if (hasSecondary) {
       rowChildren.add(
-        GrassBagIos27ActionButton(
-          label: secondaryLabel!.trim(),
-          icon: secondaryIcon,
-          height: 38.0,
-          padding: const EdgeInsets.symmetric(horizontal: 15),
-          variant: GrassBagIos27ButtonStyle.secondary,
-          onTap: onSecondary,
-        ),
+        usesGlass
+            ? _FloatingGlassSecondaryPill(
+                label: secondaryLabel!.trim(),
+                icon: secondaryIcon,
+                onTap: onSecondary,
+              )
+            : GrassBagIos27ActionButton(
+                label: secondaryLabel!.trim(),
+                icon: secondaryIcon,
+                height: 38.0,
+                padding: const EdgeInsets.symmetric(horizontal: 15),
+                variant: GrassBagIos27ButtonStyle.secondary,
+                onTap: onSecondary,
+              ),
       );
       if (hasPrimary) rowChildren.add(const SizedBox(width: 8));
     }
@@ -597,23 +604,17 @@ class ScriptingFloatingActionBar extends StatelessWidget {
     if (rowChildren.isEmpty) return const SizedBox.shrink();
 
     final isCapsule = style.controlRadius() >= 900.0;
-    final surfaceRadius = BorderRadius.circular(
-      isCapsule ? 999.0 : style.scaleRadius(16.0),
-    );
+    final resolvedRadius = isCapsule ? 999.0 : style.scaleRadius(16.0);
 
-    Widget bar = ScriptingIos27GlassSurface(
+    Widget bar = _ScriptingRealLiquidGlassSurface(
       key: const ValueKey('scripting-floating-action-bar'),
       theme: theme,
       tier: tier,
       isPill: isCapsule,
-      borderRadius: surfaceRadius,
-      blurSigma: 24.0,
-      lightTopAlpha: 0.72,
-      lightBottomAlpha: 0.54,
-      darkTopAlpha: 0.62,
-      darkBottomAlpha: 0.48,
-      elevatedShadow: true,
-      useBackdropFilter: true,
+      borderRadius: resolvedRadius,
+      elevated: false,
+      clearGlass: true,
+      interactiveGlow: true,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1238,7 +1239,6 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
     final theme = resolveMiniAppShellTheme(context, tier: tier);
     final accent = accentColor ?? style.primary;
     final ratio = _resolvedProgress;
-    final radius = BorderRadius.circular(style.scaleRadius(22.0));
 
     final resolvedCurrent = currentLabel ??
         (currentSeconds != null
@@ -1388,19 +1388,16 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
       ],
     );
 
-    return ScriptingIos27GlassSurface(
+    final radiusValue = style.scaleRadius(22.0);
+    return _ScriptingRealLiquidGlassSurface(
       key: const ValueKey('scripting-audio-player-bar'),
       theme: theme,
       tier: tier,
-      borderRadius: radius,
-      blurSigma: 22.0,
-      lightTopAlpha: 0.72,
-      lightBottomAlpha: 0.56,
-      darkTopAlpha: 0.60,
-      darkBottomAlpha: 0.48,
-      elevatedShadow: true,
+      borderRadius: radiusValue,
+      elevated: false,
+      clearGlass: false,
       useBackdropFilter: useBackdropFilter,
-      padding: const EdgeInsets.fromLTRB(13, 12, 13, 10),
+      padding: const EdgeInsets.fromLTRB(14, 13, 14, 11),
       child: content,
     );
   }
@@ -1559,26 +1556,19 @@ class ScriptingToastBanner extends StatelessWidget {
     final hasAction =
         actionLabel != null && actionLabel!.trim().isNotEmpty && onAction != null;
     final isCapsule = !hasSubtitle && style.controlRadius() >= 900.0;
-    final radius = BorderRadius.circular(
-      isCapsule ? 999.0 : style.scaleRadius(18.0),
-    );
+    final radiusValue = isCapsule ? 999.0 : style.scaleRadius(18.0);
 
     Widget banner = Semantics(
       liveRegion: true,
       label: hasSubtitle ? '$message，${subtitle!.trim()}' : message,
-      child: ScriptingIos27GlassSurface(
+      child: _ScriptingRealLiquidGlassSurface(
         key: ValueKey('scripting-toast-banner-${tone.name}'),
         theme: theme,
         tier: tier,
         isPill: isCapsule,
-        borderRadius: radius,
-        blurSigma: 22.0,
-        lightTopAlpha: 0.78,
-        lightBottomAlpha: 0.62,
-        darkTopAlpha: 0.66,
-        darkBottomAlpha: 0.52,
-        elevatedShadow: true,
-        useBackdropFilter: true,
+        borderRadius: radiusValue,
+        elevated: false,
+        clearGlass: true,
         padding: EdgeInsets.symmetric(
           horizontal: 14,
           vertical: hasSubtitle ? 10 : 9,
@@ -1658,9 +1648,15 @@ class ScriptingToastBanner extends StatelessWidget {
                       vertical: 4,
                     ),
                     decoration: ShapeDecoration(
-                      color: dotColor.withValues(
-                        alpha: style.isDark ? 0.18 : 0.12,
-                      ),
+                      color: style.isDark
+                          ? Color.alphaBlend(
+                              dotColor.withValues(alpha: 0.24),
+                              style.surfaceSolid.withValues(alpha: 0.68),
+                            )
+                          : Color.alphaBlend(
+                              dotColor.withValues(alpha: 0.14),
+                              Colors.white.withValues(alpha: 0.78),
+                            ),
                       shape: const StadiumBorder(),
                     ),
                     child: Text(
@@ -1933,6 +1929,175 @@ class _ScriptingSkeletonState extends State<ScriptingSkeleton>
       child: KeyedSubtree(
         key: ValueKey('scripting-skeleton-${widget.variant.name}'),
         child: body,
+      ),
+    );
+  }
+}
+
+// =============================================================================
+// Shared Real Hardware Liquid Glass Surface (Android Impeller Kyant0 / Web / iOS)
+// =============================================================================
+
+/// Routes floating Mini-App chrome (`<FloatingActionBar>`, `<ToastBanner>`,
+/// `<AudioPlayerBar>`) through GrassBag's authentic hardware [GrassBagGlass]
+/// optical engine (Android Impeller Vulkan `KyantLiquidGlass` curved SDF
+/// refraction, Web PR #167 `GrassBagWebLiquidGlass`, iOS/macOS paraxial glass)
+/// with zero hard dark wireframe borders, degrading cleanly to calm solid /
+/// outlined surfaces under `editorial`, `minimalFlat`, `solidNative`,
+/// `highContrast`, `reduceTransparency`, and [GrassBagGlassTier.solid].
+class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
+  const _ScriptingRealLiquidGlassSurface({
+    super.key,
+    required this.child,
+    required this.theme,
+    required this.tier,
+    required this.borderRadius,
+    this.isPill = false,
+    this.elevated = false,
+    this.clearGlass = false,
+    this.interactiveGlow = false,
+    this.useBackdropFilter = true,
+    this.padding,
+  });
+
+  final Widget child;
+  final MiniAppThemeData theme;
+  final GrassBagGlassTier tier;
+  final double borderRadius;
+  final bool isPill;
+  final bool elevated;
+  final bool clearGlass;
+  final bool interactiveGlow;
+  final bool useBackdropFilter;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
+    final resolvedRadius = isPill ? 999.0 : borderRadius;
+
+    if (usesGlass && useBackdropFilter) {
+      final effectiveTier = theme.surfaceStyle == MiniAppSurfaceStyle.frosted
+          ? GrassBagGlassTier.frosted
+          : tier;
+      return GrassBagGlass(
+        tier: effectiveTier,
+        borderRadius: resolvedRadius,
+        elevated: elevated,
+        clearGlass: clearGlass,
+        interactiveGlow: interactiveGlow,
+        padding: padding,
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      );
+    }
+
+    final side = BorderSide(
+      color: theme.highContrast
+          ? theme.colors.borderStrong
+          : theme.colors.border,
+      width: theme.surface.borderWidth,
+    );
+    final shape = isPill
+        ? StadiumBorder(side: side)
+        : RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(resolvedRadius),
+            side: side,
+          );
+    final inner = padding != null ? Padding(padding: padding!, child: child) : child;
+    final clipped = isPill
+        ? ClipRRect(borderRadius: BorderRadius.circular(999.0), child: inner)
+        : ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(resolvedRadius),
+            child: inner,
+          );
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: theme.colors.surfaceSolid,
+        shape: shape,
+        shadows: theme.highContrast
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: theme.isDark ? 0.24 : 0.065,
+                  ),
+                  blurRadius: 16,
+                  offset: const Offset(0, 5),
+                ),
+              ],
+      ),
+      child: clipped,
+    );
+  }
+}
+
+/// Calm, borderless translucent secondary pill used inside a refractive
+/// [ScriptingFloatingActionBar] so controls inside live Liquid Glass obey
+/// Apple HIG Rule 2 (zero double-outlined hard boxes inside glass).
+class _FloatingGlassSecondaryPill extends StatelessWidget {
+  const _FloatingGlassSecondaryPill({
+    required this.label,
+    required this.onTap,
+    this.icon,
+  });
+
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final fill = style.isDark
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.white.withValues(alpha: 0.56);
+    final content = Container(
+      height: 38.0,
+      padding: const EdgeInsets.symmetric(horizontal: 15),
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: const StadiumBorder(),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 15.5, color: style.text),
+            const SizedBox(width: 6),
+          ],
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: style.textStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.15,
+              color: style.text,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (onTap == null) {
+      return Opacity(opacity: 0.46, child: content);
+    }
+    return Semantics(
+      button: true,
+      label: label,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GrassBagSpringTap(
+          pressedScale: 0.96,
+          borderRadius: 19.0,
+          onTap: () {
+            GrassBagHaptics.selection();
+            onTap!();
+          },
+          child: content,
+        ),
       ),
     );
   }

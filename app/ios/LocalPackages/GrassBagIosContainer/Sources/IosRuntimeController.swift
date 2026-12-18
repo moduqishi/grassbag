@@ -63,6 +63,7 @@ public final class IosRuntimeController {
   private var bridgePort: Int = 13180
   private var bridgeHttpUrl: String = "http://127.0.0.1:13180"
   private var dshWebUrl: String = ""
+  private var localWebUiEnabled: Bool = false
   private var bridgeToken: String
   private var bridgeReady: Bool = false
   private var useSystemProxy: Bool = false
@@ -588,6 +589,16 @@ public final class IosRuntimeController {
     stateLock.unlock()
     if prev != clamped {
       appendLog("[grassbag-ios] 温控降载等级已切换：\(prev) -> \(clamped)")
+      workerQueue.async { [weak self] in
+        guard let self else { return }
+        guard GbNodeMobileBridge.shared.isStarted && self.currentSupervisorPort() > 0 else { return }
+        _ = self.callSupervisor(
+          method: "POST",
+          path: "/v1/worker/thermal",
+          body: ["level": clamped],
+          timeoutSec: 3.0
+        )
+      }
     }
     if clamped >= 2 {
       handleMemoryPressure()
@@ -775,6 +786,7 @@ public final class IosRuntimeController {
     let toolkits = installedToolkits
     let tkComplete = toolkitInventoryComplete
     let thermalLevel = thermalReliefLevel
+    let webUiEnabled = localWebUiEnabled
     stateLock.unlock()
 
     let slotOk = isSlotExtracted(curSlot)
@@ -859,6 +871,7 @@ public final class IosRuntimeController {
       "deviceAbi": "arm64",
       "sdkInt": osMajor,
       "thermalReliefLevel": thermalLevel,
+      "localWebUiEnabled": webUiEnabled,
     ]
     if let e = err, !e.isEmpty {
       map["engineError"] = e
@@ -1706,7 +1719,25 @@ public final class IosRuntimeController {
 
   public func enableLocalWebUi(completion: @escaping ([String: Any]) -> Void) {
     workerQueue.async {
-      let res = self.ensureLocalEngineHealthy(trigger: "local_webui", allowRestart: true)
+      self.engineLifecycleLock.lock()
+      self.stateLock.lock()
+      let wasEnabled = self.localWebUiEnabled
+      self.localWebUiEnabled = true
+      let wasRunning = self.engineRunning
+      self.stateLock.unlock()
+
+      let res: [String: Any]
+      if !wasEnabled && wasRunning {
+        self.appendLog("[grassbag-ios] 正在从 Slim 模式切换至完整本地 WebUI 模式并重启 DSH 引擎…")
+        _ = self.stopEngineSync()
+        res = self.withBackgroundTask(name: "GrassBagIosEnableLocalWebUi") {
+          self.startEngineSync()
+        }
+      } else {
+        res = self.ensureLocalEngineHealthy(trigger: "local_webui", allowRestart: true)
+      }
+      self.engineLifecycleLock.unlock()
+
       self.stateLock.lock()
       let webUrl = self.dshWebUrl
       self.stateLock.unlock()
@@ -1836,6 +1867,8 @@ public final class IosRuntimeController {
     let curSlot = activeSlot
     let tok = bridgeToken
     let proxyEnabled = useSystemProxy
+    let thermalLevel = thermalReliefLevel
+    let fullWebUi = localWebUiEnabled
     stateLock.unlock()
     emitRuntimeState()
 
@@ -1864,6 +1897,8 @@ public final class IosRuntimeController {
       "bridgeSocketPath": "",
       "bridgeToken": tok,
       "proxyUrl": proxyUrl,
+      "thermalReliefLevel": thermalLevel,
+      "fullWebUi": fullWebUi,
     ]
     let startResp = callSupervisor(method: "POST", path: "/v1/worker/start", body: startBody, timeoutSec: 12.0)
     if (startResp?["ok"] as? Bool) != true {
@@ -1964,6 +1999,9 @@ public final class IosRuntimeController {
     engineState = "stopped"
     engineRunning = false
     bridgeReady = false
+    dshWebUrl = ""
+    bridgePort = 13180
+    bridgeHttpUrl = "http://127.0.0.1:13180"
     stateLock.unlock()
     appendLog("[grassbag-ios] 本机 DSH 引擎已停止")
     emitRuntimeState()

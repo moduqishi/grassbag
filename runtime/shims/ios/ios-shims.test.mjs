@@ -1215,7 +1215,194 @@ test('ios-node-supervisor handles /v1/worker/install-dsh concurrency, cancel, an
     assert.equal(install3Body.ok, true);
     assert.equal(install3Body.version, '0.3.6');
     assert.ok(emittedEvents.some((e) => e.type === 'upgrade_progress' && e.data.version === '0.3.6'));
+
+    // 5. /v1/worker/thermal enforces auth, validates level, clamps, and notifies worker
+    const unauthThermal = await fetch(`${base}/v1/worker/thermal`, { method: 'POST', body: '{}' });
+    assert.equal(unauthThermal.status, 401);
+
+    const badThermal = await fetch(`${base}/v1/worker/thermal`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ level: 'not-a-number' }),
+    });
+    assert.equal(badThermal.status, 400);
+
+    const thermalRes = await fetch(`${base}/v1/worker/thermal`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ level: 5 }),
+    });
+    assert.equal(thermalRes.status, 200);
+    const thermalBody = await thermalRes.json();
+    assert.deepEqual(thermalBody, { ok: true, level: 3, throttled: true, workerNotified: true });
+    assert.deepEqual(postedToWorker.at(-1), { type: 'thermal', level: 3 });
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('ios-path-map buildGuestEnvironment strips supervisor and gbridge secrets', async () => {
+  const { buildGuestEnvironment } = await import(`./ios-path-map.mjs?strip=${Date.now()}`);
+  const prevRpcPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevRpcTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    process.env.IOS_NATIVE_RPC_PORT = '14444';
+    process.env.IOS_NATIVE_RPC_TOKEN = 'rpc-keep-tok';
+    const guest = buildGuestEnvironment({
+      GBRIDGE_TOKEN: 'secret-gbridge',
+      GBRIDGE_LAN_TOKEN: 'secret-gbridge-lan',
+      GRASSBAG_IOS_SUPERVISOR_PORT: '18888',
+      GRASSBAG_IOS_SUPERVISOR_TOKEN: 'secret-supervisor',
+      NODE_OPTIONS: '--inspect',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      SAFE_KEY: 'hello',
+    });
+    assert.equal(guest.GBRIDGE_TOKEN, undefined);
+    assert.equal(guest.GBRIDGE_LAN_TOKEN, undefined);
+    assert.equal(guest.GRASSBAG_IOS_SUPERVISOR_PORT, undefined);
+    assert.equal(guest.GRASSBAG_IOS_SUPERVISOR_TOKEN, undefined);
+    assert.equal(guest.NODE_OPTIONS, undefined);
+    assert.equal(guest.DYLD_INSERT_LIBRARIES, undefined);
+    assert.equal(guest.SAFE_KEY, 'hello');
+    assert.equal(guest.IOS_NATIVE_RPC_PORT, '14444');
+    assert.equal(guest.IOS_NATIVE_RPC_TOKEN, 'rpc-keep-tok');
+  } finally {
+    if (prevRpcPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevRpcPort;
+    if (prevRpcTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevRpcTok;
+  }
+});
+
+test('ios-node-supervisor real Worker supports --expose-gc ack and initial/dynamic thermal throttling', async () => {
+  const { createSupervisorServer } = await import('./ios-node-supervisor.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-real-worker-'));
+  const engineDir = path.join(tmp, 'engine');
+  const homeDir = path.join(tmp, 'home');
+  const dshHome = path.join(homeDir, '.dsh');
+  const workspaceDir = path.join(homeDir, 'workspace');
+  const stateFile = path.join(tmp, 'worker-state.json');
+  fs.mkdirSync(path.join(engineDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const shimPath = path.join(shimsDir, 'ios-shim.mjs');
+  fs.writeFileSync(
+    path.join(engineDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    `
+      import fs from 'node:fs';
+      import { parentPort } from 'node:worker_threads';
+      import { pathToFileURL } from 'node:url';
+      const shim = await import(pathToFileURL(${JSON.stringify(shimPath)}).href);
+      const stateFile = ${JSON.stringify(stateFile)};
+      const writeState = () => {
+        fs.writeFileSync(stateFile, JSON.stringify({
+          hasGc: typeof globalThis.gc === 'function',
+          initialThermalEnv: process.env.GB_IOS_THERMAL_THROTTLE,
+          maxConcurrent: shim.getIshMaxConcurrency(),
+        }), 'utf8');
+      };
+      export async function runCli() {
+        writeState();
+        parentPort?.on('message', (msg) => {
+          if (msg?.type === 'thermal') {
+            setTimeout(writeState, 20);
+          }
+        });
+        setInterval(() => {}, 1000);
+      }
+    `,
+    'utf8',
+  );
+
+  const token = 'real-worker-e2e-token';
+  const server = createSupervisorServer(token, { onEvent: () => {} });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  const waitForState = async (predicate, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(stateFile)) {
+        try {
+          const obj = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+          if (predicate(obj)) return obj;
+        } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error('Timed out waiting for worker state');
+  };
+
+  try {
+    const startRes = await fetch(`${base}/v1/worker/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        engineDir,
+        homeDir,
+        dshHome,
+        workspaceDir,
+        bridgeToken: 'test-bridge-tok',
+        thermalReliefLevel: 2,
+      }),
+    });
+    assert.equal(startRes.status, 200);
+
+    const bootState = await waitForState((s) => s.hasGc === true);
+    assert.equal(bootState.hasGc, true, 'DSH Worker must have --expose-gc');
+    assert.equal(bootState.initialThermalEnv, '1', 'initial thermalReliefLevel=2 must set GB_IOS_THERMAL_THROTTLE=1');
+    assert.equal(bootState.maxConcurrent, 1, 'initial maxConcurrent must be 1 when thermalReliefLevel=2');
+
+    // GC must actually run and ack back
+    const gcRes = await fetch(`${base}/v1/worker/gc`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ reason: 'e2e_test' }),
+    });
+    assert.equal(gcRes.status, 200);
+    const gcBody = await gcRes.json();
+    assert.equal(gcBody.workerNotified, true);
+    assert.equal(gcBody.workerGcAcked, true);
+    assert.equal(gcBody.workerGcInvoked, true);
+    assert.ok(gcBody.workerMemoryUsage && typeof gcBody.workerMemoryUsage.heapUsed === 'number');
+
+    // Cool down -> level 0 restores maxConcurrent to 2
+    const coolRes = await fetch(`${base}/v1/worker/thermal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ level: 0 }),
+    });
+    assert.equal(coolRes.status, 200);
+    const coolState = await waitForState((s) => s.maxConcurrent === 2);
+    assert.equal(coolState.maxConcurrent, 2);
+
+    // Heat up -> level 3 throttles maxConcurrent back to 1
+    await fetch(`${base}/v1/worker/thermal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ level: 3 }),
+    });
+    const hotState = await waitForState((s) => s.maxConcurrent === 1);
+    assert.equal(hotState.maxConcurrent, 1);
+  } finally {
+    await fetch(`${base}/v1/worker/stop`, { method: 'POST', headers, body: '{}' }).catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('IosRuntimeController.swift wires thermal forwarding, fullWebUi restart, and stopEngineSync resets', () => {
+  const swiftSrc = fs.readFileSync(
+    path.join(repoRoot, 'app', 'ios', 'LocalPackages', 'GrassBagIosContainer', 'Sources', 'IosRuntimeController.swift'),
+    'utf8',
+  );
+  assert.match(swiftSrc, /path:\s*"\/v1\/worker\/thermal"/);
+  assert.match(swiftSrc, /"thermalReliefLevel":\s*thermalLevel/);
+  assert.match(swiftSrc, /"fullWebUi":\s*fullWebUi/);
+  assert.match(swiftSrc, /private var localWebUiEnabled:\s*Bool\s*=\s*false/);
+  assert.match(swiftSrc, /self\.localWebUiEnabled\s*=\s*true/);
+  assert.match(swiftSrc, /dshWebUrl\s*=\s*""/);
+  assert.match(swiftSrc, /bridgePort\s*=\s*13180/);
 });

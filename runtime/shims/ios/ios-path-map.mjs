@@ -91,15 +91,20 @@ export function translateArgForGuest(arg) {
   return arg;
 }
 
+export const STRIPPED_GUEST_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'DYLD_INSERT_LIBRARIES',
+  'GRASSBAG_IOS_SUPERVISOR_PORT',
+  'GRASSBAG_IOS_SUPERVISOR_TOKEN',
+  'GBRIDGE_TOKEN',
+  'GBRIDGE_LAN_TOKEN',
+]);
+
 export function buildGuestEnvironment(rawEnv = {}) {
   const out = {};
   for (const [k, v] of Object.entries(rawEnv)) {
     if (v === undefined || v === null) continue;
-    if (
-      k === 'NODE_OPTIONS' ||
-      k === 'DYLD_INSERT_LIBRARIES' ||
-      k === 'GRASSBAG_IOS_SUPERVISOR_TOKEN'
-    ) {
+    if (STRIPPED_GUEST_ENV_KEYS.has(k)) {
       continue;
     }
     out[k] = translateArgForGuest(String(v));

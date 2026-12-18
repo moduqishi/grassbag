@@ -193,6 +193,68 @@ function shouldBootWorker() {
   return parentPort !== null || isExecutedDirectly();
 }
 
+export function handleWorkerControlMessage(
+  msg,
+  {
+    postMessage = (payload) => parentPort?.postMessage(payload),
+    gcFn = () => globalThis.gc,
+    setIshMaxConcurrencyFn = null,
+    exitFn = (code) => process.exit(code),
+    memoryUsageFn = () => process.memoryUsage(),
+    env = process.env,
+  } = {},
+) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.type === 'shutdown') {
+    exitFn(0);
+    return true;
+  }
+  if (msg.type === 'gc') {
+    const gc = typeof gcFn === 'function' ? gcFn() : gcFn;
+    let invoked = false;
+    let error = null;
+    if (typeof gc === 'function') {
+      try {
+        gc();
+        invoked = true;
+      } catch (err) {
+        error = err?.message || String(err);
+      }
+    }
+    try {
+      postMessage({
+        type: 'gc_result',
+        requestId: msg.requestId ?? null,
+        reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : 'memory_pressure',
+        invoked,
+        ...(error ? { error } : {}),
+        memoryUsage: memoryUsageFn(),
+      });
+    } catch {}
+    return true;
+  }
+  if (msg.type === 'thermal') {
+    const rawLevel = Number(msg.level);
+    const level = Number.isFinite(rawLevel) ? Math.max(0, Math.min(3, Math.floor(rawLevel))) : 0;
+    if (env) {
+      env.GB_IOS_THERMAL_THROTTLE = level >= 2 ? '1' : '0';
+    }
+    let maxConcurrent = null;
+    if (typeof setIshMaxConcurrencyFn === 'function') {
+      maxConcurrent = setIshMaxConcurrencyFn(level >= 2 ? 1 : null);
+    }
+    try {
+      postMessage({
+        type: 'thermal_result',
+        level,
+        maxConcurrent,
+      });
+    } catch {}
+    return true;
+  }
+  return false;
+}
+
 async function bootIosEngineWorker() {
   const cfg = workerData || {};
   const engineDir = cfg.engineDir;
@@ -213,10 +275,16 @@ async function bootIosEngineWorker() {
     process.chdir(workspaceDir);
   } catch {}
 
-  parentPort?.on('message', (msg) => {
-    if (msg && msg.type === 'shutdown') {
-      process.exit(0);
+  let setIshMaxConcurrencyFn = null;
+  try {
+    const shimMod = await import('./ios-shim.mjs');
+    if (typeof shimMod?.setIshMaxConcurrency === 'function') {
+      setIshMaxConcurrencyFn = shimMod.setIshMaxConcurrency;
     }
+  } catch {}
+
+  parentPort?.on('message', (msg) => {
+    handleWorkerControlMessage(msg, { setIshMaxConcurrencyFn });
   });
 
   const webPort = await pickLoopbackPort(preferredWebPort);

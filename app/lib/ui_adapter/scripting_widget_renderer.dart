@@ -20,8 +20,10 @@ import 'mini_app_floating_capsule.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_theme.dart';
+import 'scripting_modern_components.dart';
 import 'scripting_navigation_shell.dart';
 import 'scripting_runtime.dart';
+import 'scripting_style_modifier.dart';
 import 'scripting_webview_bridge.dart';
 import 'ui_backend.dart';
 
@@ -479,8 +481,10 @@ class _ScNodeWidget extends StatelessWidget {
               },
             );
           }
-        case 'ForEach' || 'ReorderableForEach':
+        case 'ForEach':
           core = _buildForEach(context, t, effectiveFg);
+        case 'ReorderableList' || 'ReorderableForEach':
+          core = _buildReorderableList(context, t, effectiveFg);
         case 'Text':
           core = _buildText(context, t, effectiveFg);
         case 'TimerText' || 'DateLabel' || 'DateRangeLabel' || 'DateIntervalLabel' || 'TimerIntervalLabel':
@@ -540,7 +544,7 @@ class _ScNodeWidget extends StatelessWidget {
         case 'Menu':
           core = _buildMenu(context, t, backend);
         case 'ContentUnavailableView' || 'EmptyState':
-          core = _buildEmptyView(context, backend);
+          core = _buildEmptyView(context, t, backend);
         case 'WebView':
           core = _buildWebView(context, backend);
         case 'VideoPlaybackView' || 'VideoPlaybackPlayer' || 'AVPlayerView' || 'VideoPlayer' || 'VideoPreviewView' || 'CaptureVideoPreviewView' || 'VideoRecorderPreviewView' || 'SampleBufferView':
@@ -671,6 +675,18 @@ class _ScNodeWidget extends StatelessWidget {
           core = _buildChips(context, backend);
         case 'KvList':
           core = _buildKvList(context, t);
+        case 'AnimatedNumber':
+          core = _buildAnimatedNumber(context, t);
+        case 'FloatingActionBar':
+          core = _buildFloatingActionBar(context, t, effectiveFg);
+        case 'MediaCard':
+          core = _buildMediaCard(context, t, effectiveFg);
+        case 'AudioPlayerBar':
+          core = _buildAudioPlayerBar(context, t);
+        case 'ToastBanner' || 'Toast':
+          core = _buildToastBanner(context, t);
+        case 'Skeleton':
+          core = _buildSkeleton(context, t);
         default:
           // Graceful fallback for any unknown custom or HTML-like tag: render children vertically
           core = node.children.isEmpty
@@ -1799,10 +1815,19 @@ class _ScNodeWidget extends StatelessWidget {
     final searchCfg = suppressSearchable ? null : props['searchable'];
 
     if (isHorizontal) {
-      return SingleChildScrollView(
+      final scroll = SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
         child: _buildHStack(context, t, fg: fg, unboundedWidth: true),
+      );
+      if (props['edgeFade'] == false || props['fadeEdges'] == false) {
+        return scroll;
+      }
+      return GrassBagEdgeFadeMask(
+        fadeStart: _asBool(props['fadeStart']),
+        fadeEnd: _asBool(props['fadeEnd'], fallback: true),
+        fadeWidth: _asDouble(props['fadeWidth']) ?? 24.0,
+        child: scroll,
       );
     }
     final maxH = _asDouble(props['height']);
@@ -3778,20 +3803,398 @@ class _ScNodeWidget extends StatelessWidget {
     );
   }
 
-  Widget _buildEmptyView(BuildContext context, GbUiRenderBackend backend) {
+  Widget _buildEmptyView(
+    BuildContext context,
+    GrassBagTokens t,
+    GbUiRenderBackend backend,
+  ) {
+    final iosStyle = GrassBagIos27Style.of(context);
     final title = (props['title'] ?? '暂无内容').toString();
     final desc = (props['description'] ?? props['subtitle'])?.toString();
     final iconName = (props['systemImage'] ?? props['icon'] ?? 'tray').toString();
-    final actionLabel = props['actionLabel']?.toString();
+    final actionLabel = (props['actionLabel'] ?? props['buttonTitle'])?.toString();
+    final actionIconRaw = props['actionIcon']?.toString();
     final cb = _callbackProp(['onAction', 'action']);
-    return GrassBagFramelessEmptyState(
+    final secondaryLabel = props['secondaryActionLabel']?.toString();
+    final secondaryIconRaw = props['secondaryActionIcon']?.toString();
+    final secondaryCb = _callbackProp(['onSecondaryAction']);
+    final accent = _resolveAccentOverride(props['accentColor'] ?? props['tint'], t, iosStyle);
+    return ScriptingEmptyState(
       icon: GrassBagUiAdapter.resolveIcon(iconName),
       title: title,
       subtitle: desc,
+      accentColor: accent,
       actionLabel: actionLabel,
+      actionIcon: actionIconRaw != null && actionIconRaw.trim().isNotEmpty
+          ? GrassBagUiAdapter.resolveIcon(actionIconRaw)
+          : null,
       onAction: cb != null ? () => _fire(cb) : null,
-      primaryAction: true,
+      primaryAction: _asBool(props['primaryAction'], fallback: true),
+      secondaryActionLabel: secondaryLabel,
+      secondaryActionIcon:
+          secondaryIconRaw != null && secondaryIconRaw.trim().isNotEmpty
+              ? GrassBagUiAdapter.resolveIcon(secondaryIconRaw)
+              : null,
+      onSecondaryAction: secondaryCb != null ? () => _fire(secondaryCb) : null,
       tier: tier,
+    );
+  }
+
+  Color? _resolveAccentOverride(
+    Object? rawColor,
+    GrassBagTokens t,
+    GrassBagIos27Style iosStyle,
+  ) {
+    if (rawColor != null) {
+      final parsed =
+          MiniAppThemeColorUtils.parseColor(rawColor, isDark: iosStyle.isDark) ??
+              GrassBagUiAdapter.resolveColor(rawColor, t);
+      if (parsed != null) return parsed;
+    }
+    if (props['tone'] != null) {
+      return switch (_asTone(props['tone'])) {
+        GbSemanticTone.ok => iosStyle.ok,
+        GbSemanticTone.warn => iosStyle.warn,
+        GbSemanticTone.error => iosStyle.error,
+        GbSemanticTone.muted => iosStyle.textMuted,
+        _ => iosStyle.primary,
+      };
+    }
+    return null;
+  }
+
+  Widget _buildAnimatedNumber(BuildContext context, GrassBagTokens t) {
+    final iosStyle = GrassBagIos27Style.of(context);
+    final rawVal = _asDouble(props['value'] ?? _collectText(node.children)) ?? 0.0;
+    final prefix = (props['prefix'] ?? '').toString();
+    final suffix = (props['suffix'] ?? '').toString();
+    final rawDec = props['decimals'] ?? props['fractionDigits'];
+    final decimals = rawDec is num && rawDec.isFinite ? rawDec.toInt() : null;
+    final durationMs =
+        (_asDouble(props['durationMs'] ?? props['duration']) ?? 520.0).round();
+    final fontSize = _asDouble(props['fontSize']) ?? 28.0;
+    final color = _resolveAccentOverride(
+      props['color'] ?? props['foregroundColor'] ?? props['tint'],
+      t,
+      iosStyle,
+    );
+    final alignStr = (props['textAlign'] ?? '').toString().trim().toLowerCase();
+    final textAlign = switch (alignStr) {
+      'center' => TextAlign.center,
+      'right' || 'trailing' => TextAlign.right,
+      _ => TextAlign.start,
+    };
+    return ScriptingAnimatedNumber(
+      value: rawVal,
+      prefix: prefix,
+      suffix: suffix,
+      decimals: decimals,
+      durationMs: durationMs,
+      fontSize: fontSize,
+      color: color,
+      grouping: _asBool(props['grouping'] ?? props['formatThousands']),
+      textAlign: textAlign,
+    );
+  }
+
+  Widget _buildReorderableList(
+    BuildContext context,
+    GrassBagTokens t,
+    Color? fg,
+  ) {
+    final spacing = _asDouble(props['spacing']) ?? 8.0;
+    final showDragHandle =
+        _asBool(props['showDragHandle'] ?? props['dragHandle'], fallback: true);
+    final surfaceItems = _asBool(props['surfaceItems'], fallback: true);
+    final shrinkWrap = _asBool(props['shrinkWrap'], fallback: true);
+    final onReorderCb = _callbackProp(['onReorder', 'onMove']);
+
+    final items = <ScriptingReorderableItem>[];
+    final dataProp = props['data'];
+    final builder = props['builder'] ??
+        props['itemBuilder'] ??
+        props['renderItem'] ??
+        (node.children.length == 1 && node.children.first is ScriptingCallable
+            ? node.children.first
+            : null);
+
+    if (dataProp != null && builder is ScriptingCallable) {
+      final rawList = _unwrapProp(dataProp);
+      if (rawList is List) {
+        for (var i = 0; i < rawList.length; i++) {
+          final entry = rawList[i];
+          final built = builder.callSync([entry, i]);
+          if (built == null || built is bool) continue;
+          final keyStr = (built is ScriptingVNode && built.key != null)
+              ? built.key.toString()
+              : (entry is Map && entry['id'] != null
+                  ? entry['id'].toString()
+                  : 'idx-$i');
+          items.add(
+            ScriptingReorderableItem(
+              itemKey: keyStr,
+              child: _renderChild(built, fg: fg),
+            ),
+          );
+        }
+      }
+    } else {
+      void collect(List<Object?> children) {
+        for (var i = 0; i < children.length; i++) {
+          final c = children[i];
+          if (c == null || c is bool) continue;
+          if (c is List) {
+            collect(c);
+            continue;
+          }
+          final keyStr = (c is ScriptingVNode && c.key != null)
+              ? c.key.toString()
+              : (c is ScriptingVNode && c.props['id'] != null
+                  ? c.props['id'].toString()
+                  : 'child-${items.length}');
+          items.add(
+            ScriptingReorderableItem(
+              itemKey: keyStr,
+              child: _renderChild(c, fg: fg),
+            ),
+          );
+        }
+      }
+
+      collect(node.children);
+    }
+
+    return ScriptingReorderableList(
+      items: items,
+      showDragHandle: showDragHandle,
+      spacing: spacing,
+      shrinkWrap: shrinkWrap,
+      surfaceItems: surfaceItems,
+      onReorder: onReorderCb != null
+          ? (oldIdx, newIdx) => _fire(onReorderCb, [oldIdx, newIdx])
+          : null,
+    );
+  }
+
+  Widget _buildFloatingActionBar(
+    BuildContext context,
+    GrassBagTokens t,
+    Color? fg,
+  ) {
+    final primaryLabel =
+        (props['primaryLabel'] ?? props['title'] ?? props['actionLabel'])
+            ?.toString();
+    final primaryIconRaw =
+        (props['primaryIcon'] ?? props['icon'] ?? props['systemImage'])
+            ?.toString();
+    final onPrimary = _callbackProp(['onPrimary', 'onAction', 'action']);
+    final secondaryLabel = props['secondaryLabel']?.toString();
+    final secondaryIconRaw = props['secondaryIcon']?.toString();
+    final onSecondary = _callbackProp(['onSecondary']);
+    final leadingText =
+        (props['leadingText'] ?? props['subtitle'] ?? props['statusText'])
+            ?.toString();
+
+    final parsedActions = <ScriptingFloatingBarAction>[];
+    final rawActions = _unwrapProp(props['actions']);
+    if (rawActions is List) {
+      for (final raw in rawActions) {
+        if (raw is! Map) continue;
+        final label = (raw['label'] ?? raw['title'])?.toString();
+        final iconRaw = (raw['icon'] ?? raw['systemImage'])?.toString();
+        final cb = raw['onAction'] ?? raw['action'] ?? raw['onPress'];
+        parsedActions.add(
+          ScriptingFloatingBarAction(
+            label: label,
+            icon: iconRaw != null && iconRaw.trim().isNotEmpty
+                ? GrassBagUiAdapter.resolveIcon(iconRaw)
+                : null,
+            destructive: _asBool(raw['destructive']),
+            enabled: !_asBool(raw['disabled']),
+            onTap: cb != null ? () => _fire(cb) : null,
+          ),
+        );
+      }
+    }
+
+    final customChildren = <Widget>[
+      for (final c in node.children)
+        if (c != null && c is! bool) _renderChild(c, fg: fg),
+    ];
+
+    return ScriptingFloatingActionBar(
+      primaryLabel: primaryLabel,
+      primaryIcon: primaryIconRaw != null && primaryIconRaw.trim().isNotEmpty
+          ? GrassBagUiAdapter.resolveIcon(primaryIconRaw)
+          : null,
+      onPrimary: onPrimary != null ? () => _fire(onPrimary) : null,
+      primaryLoading: _asBool(props['primaryLoading'] ?? props['loading']),
+      primaryDisabled: _asBool(props['primaryDisabled'] ?? props['disabled']),
+      secondaryLabel: secondaryLabel,
+      secondaryIcon:
+          secondaryIconRaw != null && secondaryIconRaw.trim().isNotEmpty
+              ? GrassBagUiAdapter.resolveIcon(secondaryIconRaw)
+              : null,
+      onSecondary: onSecondary != null ? () => _fire(onSecondary) : null,
+      leadingText: leadingText,
+      actions: parsedActions,
+      tier: tier,
+      respectSafeArea: _asBool(props['safeArea'] ?? props['respectSafeArea']),
+      children: customChildren,
+    );
+  }
+
+  Widget _buildMediaCard(
+    BuildContext context,
+    GrassBagTokens t,
+    Color? fg,
+  ) {
+    final iosStyle = GrassBagIos27Style.of(context);
+    final title = (props['title'] ?? '').toString();
+    final subtitle = (props['subtitle'] ?? props['description'])?.toString();
+    final eyebrow = (props['eyebrow'] ?? props['category'])?.toString();
+    final badge = props['badge']?.toString();
+    final duration = props['duration']?.toString();
+    final meta = (props['meta'] ?? props['footerText'])?.toString();
+    final iconRaw =
+        (props['icon'] ?? props['systemImage'] ?? 'music.note').toString();
+    final imageUrl =
+        (props['imageUrl'] ?? props['coverUrl'] ?? props['artwork'])?.toString();
+    final accent = _resolveAccentOverride(
+      props['accentColor'] ?? props['accent'] ?? props['tint'] ?? props['color'],
+      t,
+      iosStyle,
+    );
+    final layout = (props['layout'] ?? '').toString().trim().toLowerCase();
+    final compact = _asBool(props['compact']) || layout == 'horizontal';
+    final onTap = _callbackProp(['onTap', 'onPress', 'action']);
+    final onPlay = _callbackProp(['onPlay', 'onTogglePlay']);
+    final validKids = [
+      for (final c in node.children)
+        if (c != null && c is! bool) c,
+    ];
+    final footerWidget = validKids.isEmpty
+        ? null
+        : (validKids.length == 1
+            ? _renderChild(validKids.first, fg: fg)
+            : _buildHStack(context, t, fg: fg));
+
+    return ScriptingMediaCard(
+      title: title,
+      subtitle: subtitle,
+      eyebrow: eyebrow,
+      badge: badge,
+      duration: duration,
+      meta: meta,
+      icon: GrassBagUiAdapter.resolveIcon(iconRaw),
+      imageUrl: imageUrl,
+      accentColor: accent,
+      aspectRatio: _asDouble(props['aspectRatio']) ?? (16.0 / 9.0),
+      progress: _asDouble(props['progress']),
+      compact: compact,
+      playable: _asBool(props['playable']) || onPlay != null,
+      isPlaying: _asBool(props['isPlaying'] ?? props['playing']),
+      onTap: onTap != null ? () => _fire(onTap) : null,
+      onPlay: onPlay != null ? () => _fire(onPlay) : null,
+      footer: footerWidget,
+    );
+  }
+
+  Widget _buildAudioPlayerBar(BuildContext context, GrassBagTokens t) {
+    final iosStyle = GrassBagIos27Style.of(context);
+    final title = (props['title'] ?? '正在播放').toString();
+    final subtitle = (props['subtitle'] ?? props['artist'])?.toString();
+    final iconRaw =
+        (props['icon'] ?? props['systemImage'] ?? 'waveform').toString();
+    final isPlaying = _asBool(props['isPlaying'] ?? props['playing']);
+    final progress = _asDouble(props['progress']) ?? 0.0;
+    final currentSeconds = _asDouble(props['currentSeconds'] ?? props['position']);
+    final durationSeconds = _asDouble(props['durationSeconds'] ?? props['duration']);
+    final accent = _resolveAccentOverride(
+      props['accentColor'] ?? props['accent'] ?? props['tint'] ?? props['color'],
+      t,
+      iosStyle,
+    );
+    final onToggle =
+        _callbackProp(['onTogglePlay', 'onPlayPause', 'onPlay', 'onPause']);
+    final onSeek = _callbackProp(['onSeek', 'onChanged']);
+    final onPrev = _callbackProp(['onPrevious', 'onPrev']);
+    final onNext = _callbackProp(['onNext']);
+
+    return ScriptingAudioPlayerBar(
+      title: title,
+      subtitle: subtitle,
+      icon: GrassBagUiAdapter.resolveIcon(iconRaw),
+      isPlaying: isPlaying,
+      progress: progress,
+      currentSeconds: currentSeconds,
+      durationSeconds: durationSeconds,
+      currentLabel: props['currentLabel']?.toString(),
+      durationLabel: props['durationLabel']?.toString(),
+      accentColor: accent,
+      onTogglePlay: onToggle != null ? () => _fire(onToggle, [!isPlaying]) : null,
+      onSeek: onSeek != null
+          ? (ratio) => _fire(onSeek, [
+                ratio,
+                if (durationSeconds != null && durationSeconds > 0)
+                  ratio * durationSeconds,
+              ])
+          : null,
+      onPrevious: onPrev != null ? () => _fire(onPrev) : null,
+      onNext: onNext != null ? () => _fire(onNext) : null,
+      useBackdropFilter:
+          _asBool(props['useBackdropFilter'] ?? props['floating'], fallback: true),
+      tier: tier,
+    );
+  }
+
+  Widget _buildToastBanner(BuildContext context, GrassBagTokens t) {
+    final message =
+        (props['message'] ?? props['title'] ?? props['text'] ?? _collectText(node.children))
+            .toString();
+    final subtitle = (props['subtitle'] ?? props['description'])?.toString();
+    final tone = ScriptingToastTone.parse(
+      props['tone'] ?? props['variant'] ?? props['type'],
+    );
+    final iconRaw = (props['icon'] ?? props['systemImage'])?.toString();
+    final actionLabel = props['actionLabel']?.toString();
+    final onAction = _callbackProp(['onAction', 'action']);
+    final onDismiss = _callbackProp(['onDismiss']);
+    final visible = props.containsKey('visible')
+        ? _unwrapBoolProp(props['visible'])
+        : (props.containsKey('isPresented')
+            ? _unwrapBoolProp(props['isPresented'])
+            : true);
+
+    return ScriptingToastBanner(
+      message: message,
+      subtitle: subtitle,
+      tone: tone,
+      icon: iconRaw != null && iconRaw.trim().isNotEmpty
+          ? GrassBagUiAdapter.resolveIcon(iconRaw)
+          : null,
+      actionLabel: actionLabel,
+      onAction: onAction != null ? () => _fire(onAction) : null,
+      dismissible: _asBool(props['dismissible']) || onDismiss != null,
+      onDismiss: onDismiss != null ? () => _fire(onDismiss) : null,
+      visible: visible,
+      respectSafeArea: _asBool(props['safeArea'] ?? props['respectSafeArea']),
+      tier: tier,
+    );
+  }
+
+  Widget _buildSkeleton(BuildContext context, GrassBagTokens t) {
+    final variant =
+        ScriptingSkeletonVariant.parse(props['variant'] ?? props['shape']);
+    final rawLines = props['lines'] ?? props['count'];
+    final lines = rawLines is num && rawLines.isFinite ? rawLines.toInt() : 1;
+    return ScriptingSkeleton(
+      variant: variant,
+      width: _asDouble(props['width']),
+      height: _asDouble(props['height']),
+      borderRadius: _asDouble(props['borderRadius'] ?? props['radius']),
+      lines: lines,
+      spacing: _asDouble(props['spacing']) ?? 8.0,
     );
   }
 
@@ -4700,8 +5103,8 @@ class _ScNodeWidget extends StatelessWidget {
       w = Padding(padding: pad, child: w);
     }
 
-    // 2. aspectRatio
-    final arRaw = props['aspectRatio'];
+    // 2. aspectRatio (MediaCard applies aspectRatio natively to its cover artwork)
+    final arRaw = node.tag == 'MediaCard' ? null : props['aspectRatio'];
     if (arRaw is num && arRaw > 0) {
       w = AspectRatio(aspectRatio: arRaw.toDouble(), child: w);
     } else if (arRaw is Map) {
@@ -4803,12 +5206,13 @@ class _ScNodeWidget extends StatelessWidget {
       }
     }
 
-    // 4. badge modifier (trailing iOS capsule pill; Tab & HeroCard & LiveActivityUI render badges natively)
+    // 4. badge modifier (trailing iOS capsule pill; Tab & HeroCard & MediaCard & LiveActivityUI render badges natively)
     final badgeRaw = props['badge'];
     if (badgeRaw != null &&
         badgeRaw != false &&
         node.tag != 'Tab' &&
         node.tag != 'HeroCard' &&
+        node.tag != 'MediaCard' &&
         node.tag != 'LiveActivityUI' &&
         badgeRaw.toString().trim().isNotEmpty) {
       final badgeLabel = badgeRaw.toString().trim();
@@ -5073,6 +5477,16 @@ class _ScNodeWidget extends StatelessWidget {
     final opacity = _asDouble(props['opacity']);
     if (opacity != null && opacity < 1.0) {
       w = Opacity(opacity: opacity.clamp(0.0, 1.0), child: w);
+    }
+
+    // 10.5. Unified `style={{ ... }}` safe override pipeline
+    if (props['style'] is Map) {
+      w = ScriptingStyleModifier.apply(
+        context,
+        child: w,
+        rawStyle: props['style'],
+        tier: tier,
+      );
     }
 
     // 11. disabled

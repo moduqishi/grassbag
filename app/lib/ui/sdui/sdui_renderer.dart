@@ -11,6 +11,21 @@ import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/web_embed.dart';
 import 'schemastery_form.dart';
+import 'sdui_security.dart';
+
+export 'sdui_security.dart'
+    show
+        SduiRenderBudget,
+        kSduiMaxCodeDiffLines,
+        kSduiMaxDepth,
+        kSduiMaxMarkdownLines,
+        kSduiMaxNodes,
+        kSduiMaxTableColumns,
+        kSduiMaxTableRows,
+        sduiIsSafeExternalUrl,
+        sduiSanitizeExternalUrl,
+        sduiSanitizeNodeTree,
+        sduiValidateAction;
 
 typedef SduiActionCallback = FutureOr<String?> Function(String actionId, Map<String, dynamic>? payload);
 
@@ -26,105 +41,183 @@ class SduiNodeRenderer extends StatelessWidget {
     required this.onAction,
     this.onCopied,
     this.depth = 0,
-  });
+  }) : _sanitized = false;
 
-  static const int maxDepth = 24;
+  const SduiNodeRenderer._sanitized({
+    super.key,
+    required this.node,
+    required this.tier,
+    required this.onAction,
+    this.onCopied,
+    required this.depth,
+  }) : _sanitized = true;
+
+  static const int maxDepth = kSduiMaxDepth;
+  static const int maxNodes = kSduiMaxNodes;
+
+  static final RegExp _markdownInlineRe =
+      RegExp(r'(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))');
+
+  /// Validates an external URL against the strict `http`/`https` allowlist.
+  static String? sanitizeExternalUrl(String? raw) =>
+      sduiSanitizeExternalUrl(raw);
+
+  /// Returns `true` iff [raw] is a safe `http`/`https` external URL.
+  static bool isSafeExternalUrl(String? raw) => sduiIsSafeExternalUrl(raw);
+
+  /// Sanitizes an SDUI node tree once with bounded depth, node budget, and cycle detection.
+  static Map<String, dynamic> sanitizeTree(
+    Map<String, dynamic> root, {
+    int maxDepth = kSduiMaxDepth,
+    int maxNodes = kSduiMaxNodes,
+  }) =>
+      sduiSanitizeNodeTree(root, maxDepth: maxDepth, maxNodes: maxNodes);
 
   final Map<String, dynamic> node;
   final GrassBagGlassTier tier;
   final SduiActionCallback onAction;
   final ValueChanged<String>? onCopied;
   final int depth;
+  final bool _sanitized;
 
   @override
   Widget build(BuildContext context) {
-    if (depth > maxDepth) {
-      final t = GrassBagTokens.of(context);
-      return Text(
-        '（嵌套层级超过上限，已省略渲染）',
-        style: TextStyle(fontSize: 12, color: t.text3),
-      );
+    final effectiveDepth = depth < 0 ? 0 : depth;
+    if (effectiveDepth > maxDepth) {
+      return _buildTruncationNotice(context, 'depth');
     }
-    final type = node['type']?.toString() ?? 'text';
+    final safeNode = _sanitized
+        ? node
+        : sduiSanitizeNodeTree(
+            node,
+            initialDepth: effectiveDepth,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes,
+          );
+    final type = safeNode['type']?.toString() ?? 'text';
+    if (type == kSduiTruncatedNodeType) {
+      return _buildTruncationNotice(context, safeNode['reason']?.toString());
+    }
     return switch (type) {
-      'column' => _buildColumn(context),
-      'row' => _buildRow(context),
+      'column' => _buildColumn(context, safeNode, effectiveDepth),
+      'row' => _buildRow(context, safeNode, effectiveDepth),
       'card' || 'section' => _SduiCardSection(
-          node: node,
+          node: safeNode,
           tier: tier,
           onAction: onAction,
           onCopied: onCopied,
-          depth: depth,
+          depth: effectiveDepth,
         ),
       'tabs' => _SduiTabsNode(
-          node: node,
+          node: safeNode,
           tier: tier,
           onAction: onAction,
           onCopied: onCopied,
-          depth: depth,
+          depth: effectiveDepth,
         ),
-      'metric' => _buildMetric(context),
-      'kv_list' => _buildKvList(context),
-      'progress' => _buildProgress(context),
-      'badge' => _buildBadge(context),
-      'table' => _buildTable(context),
-      'chart' => _buildChart(context),
-      'code_diff' => _buildCodeDiff(context),
-      'schema_form' => _buildSchemaForm(context),
-      'actions' => _buildActions(context),
-      'button' => _buildSingleAction(context, node),
-      'alert' => _buildAlert(context),
-      'markdown' => _buildMarkdown(context),
-      'text' || _ => _buildText(context),
+      'metric' => _buildMetric(context, safeNode),
+      'kv_list' => _buildKvList(context, safeNode),
+      'progress' => _buildProgress(context, safeNode),
+      'badge' => _buildBadge(context, safeNode),
+      'table' => _buildTable(context, safeNode),
+      'chart' => _buildChart(context, safeNode),
+      'code_diff' => _buildCodeDiff(context, safeNode),
+      'schema_form' => _buildSchemaForm(context, safeNode),
+      'actions' => _buildActions(context, safeNode),
+      'button' => _buildSingleAction(context, safeNode),
+      'alert' => _buildAlert(context, safeNode),
+      'markdown' => _buildMarkdown(context, safeNode),
+      'text' || _ => _buildText(context, safeNode),
     };
   }
 
-  static List<Map<String, dynamic>> _mapList(Object? raw) {
-    if (raw is! List) return const [];
-    return [
-      for (final item in raw)
-        if (item is Map) Map<String, dynamic>.from(item),
-    ];
+  static Widget _buildTruncationNotice(BuildContext context, String? reason) {
+    final t = GrassBagTokens.of(context);
+    final message = switch (reason) {
+      'depth' => '（嵌套层级超过上限，已省略渲染）',
+      'cycle' => '（检测到循环引用，已省略渲染）',
+      _ => '（节点数量超过上限，其余内容已省略）',
+    };
+    return Text(
+      message,
+      style: TextStyle(fontSize: 12, color: t.text3),
+    );
   }
+
+  static List<Map<String, dynamic>> _mapList(Object? raw) => sduiToMapList(raw);
 
   static Map<String, dynamic> _mapOrEmpty(Object? raw) =>
-      raw is Map ? Map<String, dynamic>.from(raw) : const {};
+      sduiToStringKeyMap(raw);
 
-  static double _parseFiniteDouble(Object? raw, {double fallback = 0.0}) {
-    final v = raw is num ? raw.toDouble() : double.tryParse(raw?.toString().trim() ?? '');
-    return (v != null && v.isFinite) ? v : fallback;
+  static double _parseFiniteDouble(Object? raw, {double fallback = 0.0}) =>
+      sduiParseFiniteDouble(raw, fallback: fallback);
+
+  static List<Map<String, dynamic>> _childrenOf(Map<String, dynamic> target) =>
+      _mapList(target['children']);
+
+  static bool _containsNestedLayoutContainer(Map<String, dynamic> cardNode) {
+    final children = _childrenOf(cardNode);
+    for (final child in children) {
+      final childType = child['type']?.toString();
+      if (childType == 'column' ||
+          childType == 'row' ||
+          childType == 'card' ||
+          childType == 'section' ||
+          childType == 'tabs' ||
+          childType == 'table' ||
+          childType == 'schema_form') {
+        return true;
+      }
+    }
+    return false;
   }
 
-  List<Map<String, dynamic>> _children() => _mapList(node['children']);
-
-  Widget _buildColumn(BuildContext context) {
-    final gap = _parseFiniteDouble(node['gap'], fallback: 10.0).clamp(0.0, 64.0).toDouble();
-    final items = _children();
+  Widget _buildColumn(
+    BuildContext context,
+    Map<String, dynamic> target,
+    int effectiveDepth,
+  ) {
+    final gap = _parseFiniteDouble(target['gap'], fallback: 10.0)
+        .clamp(0.0, 64.0)
+        .toDouble();
+    final items = _childrenOf(target);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < items.length; i++) ...[
           if (i > 0) SizedBox(height: gap),
-          SduiNodeRenderer(
+          SduiNodeRenderer._sanitized(
             node: items[i],
             tier: tier,
             onAction: onAction,
             onCopied: onCopied,
-            depth: depth + 1,
+            depth: effectiveDepth + 1,
           ),
         ],
       ],
     );
   }
 
-  Widget _buildRow(BuildContext context) {
-    final gap = _parseFiniteDouble(node['gap'], fallback: 10.0).clamp(0.0, 64.0).toDouble();
-    final items = _children();
-    final equalHeightCards = items.length >= 2 &&
+  Widget _buildRow(
+    BuildContext context,
+    Map<String, dynamic> target,
+    int effectiveDepth,
+  ) {
+    final gap = _parseFiniteDouble(target['gap'], fallback: 10.0)
+        .clamp(0.0, 64.0)
+        .toDouble();
+    final items = _childrenOf(target);
+    if (items.isEmpty) return const SizedBox.shrink();
+    final equalHeightCards = effectiveDepth <= 2 &&
+        items.length >= 2 &&
         items.every((c) {
           final type = c['type']?.toString();
-          return type == 'metric' || type == 'card' || type == 'section';
+          if (type == 'metric') return true;
+          if (type == 'card' || type == 'section') {
+            return !_containsNestedLayoutContainer(c);
+          }
+          return false;
         });
     if (items.length >= 3 && MediaQuery.sizeOf(context).width < 480) {
       // Paired rows (no LayoutBuilder, safe inside IntrinsicHeight!) with an odd trailing card
@@ -135,12 +228,12 @@ class SduiNodeRenderer extends StatelessWidget {
         final hasSecond = i + 1 < items.length;
         if (!hasSecond) {
           rows.add(
-            SduiNodeRenderer(
+            SduiNodeRenderer._sanitized(
               node: items[i],
               tier: tier,
               onAction: onAction,
               onCopied: onCopied,
-              depth: depth + 1,
+              depth: effectiveDepth + 1,
             ),
           );
         } else {
@@ -149,22 +242,22 @@ class SduiNodeRenderer extends StatelessWidget {
                 equalHeightCards ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: SduiNodeRenderer(
+                child: SduiNodeRenderer._sanitized(
                   node: items[i],
                   tier: tier,
                   onAction: onAction,
                   onCopied: onCopied,
-                  depth: depth + 1,
+                  depth: effectiveDepth + 1,
                 ),
               ),
               SizedBox(width: gap),
               Expanded(
-                child: SduiNodeRenderer(
+                child: SduiNodeRenderer._sanitized(
                   node: items[i + 1],
                   tier: tier,
                   onAction: onAction,
                   onCopied: onCopied,
-                  depth: depth + 1,
+                  depth: effectiveDepth + 1,
                 ),
               ),
             ],
@@ -184,12 +277,12 @@ class SduiNodeRenderer extends StatelessWidget {
         for (var i = 0; i < items.length; i++) ...[
           if (i > 0) SizedBox(width: gap),
           Expanded(
-            child: SduiNodeRenderer(
+            child: SduiNodeRenderer._sanitized(
               node: items[i],
               tier: tier,
               onAction: onAction,
               onCopied: onCopied,
-              depth: depth + 1,
+              depth: effectiveDepth + 1,
             ),
           ),
         ],
@@ -207,17 +300,17 @@ class SduiNodeRenderer extends StatelessWidget {
         _ => t.text,
       };
 
-  Widget _buildMarkdown(BuildContext context) {
+  Widget _buildMarkdown(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final raw = node['value']?.toString() ?? '';
-    final tone = _toneColor(t, node['tone']?.toString());
+    final raw = target['value']?.toString() ?? '';
+    final tone = _toneColor(t, target['tone']?.toString());
     final lines = raw.split('\n');
-    final inlineRe = RegExp(r'(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))');
+    final truncatedLines = target['_sduiTruncatedLines'] == true;
 
     List<InlineSpan> parseInline(String text, TextStyle base) {
       final spans = <InlineSpan>[];
       var cursor = 0;
-      for (final m in inlineRe.allMatches(text)) {
+      for (final m in _markdownInlineRe.allMatches(text)) {
         if (m.start > cursor) {
           spans.add(TextSpan(text: text.substring(cursor, m.start)));
         }
@@ -244,9 +337,10 @@ class SduiNodeRenderer extends StatelessWidget {
           final sep = tok.indexOf('](');
           final label = sep > 1 ? tok.substring(1, sep) : tok;
           final rawUrl = (sep > 1 && tok.endsWith(')'))
-              ? tok.substring(sep + 2, tok.length - 1).trim()
+              ? tok.substring(sep + 2, tok.length - 1)
               : '';
-          if (rawUrl.startsWith('https://') || rawUrl.startsWith('http://')) {
+          final safeUrl = sduiSanitizeExternalUrl(rawUrl);
+          if (safeUrl != null) {
             spans.add(
               WidgetSpan(
                 alignment: PlaceholderAlignment.baseline,
@@ -254,18 +348,18 @@ class SduiNodeRenderer extends StatelessWidget {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () async {
-                    var opened = openUrlInNewTab(rawUrl);
+                    var opened = openUrlInNewTab(safeUrl);
                     if (!opened && GrassBagNativeBridge.instance.hasNativeChannel) {
-                      opened = await GrassBagNativeBridge.instance.openExternalUrl(rawUrl);
+                      opened = await GrassBagNativeBridge.instance.openExternalUrl(safeUrl);
                     }
                     if (!opened) {
-                      await Clipboard.setData(ClipboardData(text: rawUrl));
-                      onCopied?.call('已复制链接：$rawUrl');
+                      await Clipboard.setData(ClipboardData(text: safeUrl));
+                      onCopied?.call('已复制链接：$safeUrl');
                     }
                   },
                   onLongPress: () {
-                    Clipboard.setData(ClipboardData(text: rawUrl));
-                    onCopied?.call('已复制链接：$rawUrl');
+                    Clipboard.setData(ClipboardData(text: safeUrl));
+                    onCopied?.call('已复制链接：$safeUrl');
                   },
                   child: Text(
                     label,
@@ -283,7 +377,7 @@ class SduiNodeRenderer extends StatelessWidget {
             spans.add(
               TextSpan(
                 text: label,
-                style: base.copyWith(color: t.primary, fontWeight: FontWeight.w500),
+                style: base,
               ),
             );
           }
@@ -349,15 +443,23 @@ class SduiNodeRenderer extends StatelessWidget {
                 );
               }(),
             ),
+        if (truncatedLines)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              '（内容超过 $kSduiMaxMarkdownLines 行上限，其余行已省略）',
+              style: TextStyle(fontSize: 11.5, color: t.text3),
+            ),
+          ),
       ],
     );
   }
 
-  Widget _buildText(BuildContext context) {
+  Widget _buildText(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final val = node['value']?.toString() ?? '';
-    final style = node['style']?.toString() ?? 'body';
-    final tone = _toneColor(t, node['tone']?.toString());
+    final val = target['value']?.toString() ?? '';
+    final style = target['style']?.toString() ?? 'body';
+    final tone = _toneColor(t, target['tone']?.toString());
     return Text(
       val,
       style: TextStyle(
@@ -375,12 +477,12 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildMetric(BuildContext context) {
+  Widget _buildMetric(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final label = node['label']?.toString() ?? '';
-    final value = node['value']?.toString() ?? '-';
-    final delta = node['delta']?.toString();
-    final color = _toneColor(t, node['tone']?.toString());
+    final label = target['label']?.toString() ?? '';
+    final value = target['value']?.toString() ?? '-';
+    final delta = target['delta']?.toString();
+    final color = _toneColor(t, target['tone']?.toString());
     return GrassBagCard(
       borderRadius: 18,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
@@ -404,9 +506,12 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildKvList(BuildContext context) {
+  Widget _buildKvList(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final raw = _mapList(node['items']);
+    final raw = _mapList(target['items']);
+    final truncatedCount = target['_sduiTruncatedCount'] is int
+        ? target['_sduiTruncatedCount'] as int
+        : 0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -466,17 +571,27 @@ class SduiNodeRenderer extends StatelessWidget {
             ],
           ),
         ],
+        if (truncatedCount > 0) ...[
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              '（列表超过节点上限，已省略其余 $truncatedCount 项）',
+              style: TextStyle(fontSize: 11.5, color: t.text3),
+            ),
+          ),
+        ],
       ],
     );
   }
 
-  Widget _buildProgress(BuildContext context) {
+  Widget _buildProgress(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final val = _parseFiniteDouble(node['value']);
-    final maxVal = _parseFiniteDouble(node['max'], fallback: 100.0);
+    final val = _parseFiniteDouble(target['value']);
+    final maxVal = _parseFiniteDouble(target['max'], fallback: 100.0);
     final rawRatio = maxVal <= 0 ? 0.0 : val / maxVal;
     final ratio = rawRatio.isFinite ? rawRatio.clamp(0.0, 1.0).toDouble() : 0.0;
-    final label = node['label']?.toString();
+    final label = target['label']?.toString();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -495,9 +610,9 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildBadge(BuildContext context) {
+  Widget _buildBadge(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final tone = _toneColor(t, node['tone']?.toString());
+    final tone = _toneColor(t, target['tone']?.toString());
     return Align(
       alignment: Alignment.centerLeft,
       child: GrassBagFresnelGlassSurface(
@@ -506,27 +621,38 @@ class SduiNodeRenderer extends StatelessWidget {
         tintColor: tone.withValues(alpha: t.isDark ? 0.22 : 0.12),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         child: Text(
-          node['label']?.toString() ?? '',
+          target['label']?.toString() ?? '',
           style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: tone),
         ),
       ),
     );
   }
 
-  Widget _buildTable(BuildContext context) {
+  Widget _buildTable(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final rawCols = node['columns'];
-    final cols = rawCols is List ? rawCols.map((e) => e.toString()).toList() : const <String>[];
-    final rawRows = node['rows'];
+    final rawCols = target['columns'];
+    final cols = rawCols is List
+        ? rawCols.take(kSduiMaxTableColumns).map((e) => e?.toString() ?? '').toList()
+        : const <String>[];
+    final rawRows = target['rows'];
     final rows = rawRows is List
         ? rawRows
             .whereType<List<dynamic>>()
-            .map((r) => r.map((c) => c.toString()).toList())
+            .take(kSduiMaxTableRows)
+            .map((r) => r.take(kSduiMaxTableColumns).map((c) => c?.toString() ?? '').toList())
             .toList()
         : const <List<String>>[];
-    final colCount = cols.isNotEmpty
-        ? cols.length
-        : rows.fold<int>(0, (m, r) => math.max(m, r.length));
+    final truncatedRows = target['_sduiTruncatedRows'] is int
+        ? target['_sduiTruncatedRows'] as int
+        : (rawRows is List && rawRows.length > kSduiMaxTableRows
+            ? rawRows.length - kSduiMaxTableRows
+            : 0);
+    final colCount = math.min(
+      kSduiMaxTableColumns,
+      cols.isNotEmpty
+          ? cols.length
+          : rows.fold<int>(0, (m, r) => math.max(m, r.length)),
+    );
     if (colCount == 0) return const SizedBox.shrink();
     final tableBody = Column(
       mainAxisSize: MainAxisSize.min,
@@ -579,12 +705,24 @@ class SduiNodeRenderer extends StatelessWidget {
             ),
           ),
         ],
+        if (truncatedRows > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                '（表格超过 $kSduiMaxTableRows 行上限，已省略其余 $truncatedRows 行）',
+                style: TextStyle(fontSize: 11.5, color: t.text3),
+              ),
+            ),
+          ),
       ],
     );
     if (colCount < 4) return tableBody;
     return LayoutBuilder(
       builder: (_, box) {
-        final minW = math.max(box.maxWidth.isFinite ? box.maxWidth : 320.0, colCount * 110.0);
+        final rawMinW = math.max(box.maxWidth.isFinite ? box.maxWidth : 320.0, colCount * 110.0);
+        final minW = rawMinW.clamp(200.0, 4096.0).toDouble();
         return ShaderMask(
           blendMode: BlendMode.dstIn,
           shaderCallback: (bounds) => const LinearGradient(
@@ -604,10 +742,10 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildChart(BuildContext context) {
+  Widget _buildChart(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final chartType = node['chartType']?.toString() ?? 'bar';
-    final rawSeries = _mapList(node['series']);
+    final chartType = target['chartType']?.toString() ?? 'bar';
+    final rawSeries = _mapList(target['series']);
     final parsedSeries = <({String name, List<Map<String, dynamic>> points})>[
       for (final s in rawSeries)
         if (_mapList(s['points']).isNotEmpty)
@@ -663,10 +801,10 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildAlert(BuildContext context) {
-    final toneName = node['tone']?.toString() ?? 'warn';
-    final title = node['title']?.toString() ?? '';
-    final message = node['message']?.toString() ?? node['value']?.toString() ?? '';
+  Widget _buildAlert(BuildContext context, Map<String, dynamic> target) {
+    final toneName = target['tone']?.toString() ?? 'warn';
+    final title = target['title']?.toString() ?? '';
+    final message = target['message']?.toString() ?? target['value']?.toString() ?? '';
     final bannerTone = switch (toneName) {
       'good' || 'ok' => GrassBagBannerTone.ok,
       'bad' || 'danger' || 'error' => GrassBagBannerTone.error,
@@ -689,11 +827,12 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildCodeDiff(BuildContext context) {
+  Widget _buildCodeDiff(BuildContext context, Map<String, dynamic> target) {
     final t = GrassBagTokens.of(context);
-    final path = node['path']?.toString() ?? 'diff';
-    final diff = node['diff']?.toString() ?? '';
+    final path = target['path']?.toString() ?? 'diff';
+    final diff = target['diff']?.toString() ?? '';
     final lines = diff.split('\n');
+    final truncatedLines = target['_sduiTruncatedLines'] == true;
     var maxCols = 40;
     for (final l in lines) {
       var cols = 0;
@@ -815,6 +954,14 @@ class SduiNodeRenderer extends StatelessWidget {
                                 ),
                               ),
                             ),
+                          if (truncatedLines)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6, left: 6),
+                              child: Text(
+                                '（Diff 超过 $kSduiMaxCodeDiffLines 行上限，其余行已省略）',
+                                style: TextStyle(fontSize: 11, color: t.text3),
+                              ),
+                            ),
                         ],
                       ),
                     ),
@@ -843,44 +990,71 @@ class SduiNodeRenderer extends StatelessWidget {
     );
   }
 
-  Widget _buildSchemaForm(BuildContext context) {
-    final schema = _mapOrEmpty(node['schema']);
-    final values = _mapOrEmpty(node['values']);
-    final submitId = node['submitActionId']?.toString() ?? 'submit';
+  Widget _buildSchemaForm(BuildContext context, Map<String, dynamic> target) {
+    final schema = _mapOrEmpty(target['schema']);
+    final values = _mapOrEmpty(target['values']);
+    final submitId = target['submitActionId']?.toString() ?? 'submit';
     return SchemasteryForm(
       schema: schema,
       initialValues: values,
       tier: tier,
       insideGlass: true,
-      onSubmit: (v) async => await onAction(submitId, v),
+      onSubmit: (v) async {
+        final violation = sduiValidateAction(actionId: submitId);
+        if (violation != null) return violation;
+        return await onAction(submitId, v);
+      },
     );
   }
 
-  Widget _buildActions(BuildContext context) {
-    final items = _mapList(node['items']);
-    return Wrap(
+  Widget _buildActions(BuildContext context, Map<String, dynamic> target) {
+    final t = GrassBagTokens.of(context);
+    final items = _mapList(target['items']);
+    final truncatedCount = target['_sduiTruncatedCount'] is int
+        ? target['_sduiTruncatedCount'] as int
+        : 0;
+    final wrap = Wrap(
       spacing: 8,
       runSpacing: 8,
       children: [
-        for (final item in items)
-          _buildSingleAction(context, item),
+        for (var i = 0; i < items.length; i++)
+          _buildSingleAction(context, items[i], slotKey: '$i'),
+      ],
+    );
+    if (truncatedCount <= 0) return wrap;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        wrap,
+        const SizedBox(height: 6),
+        Text(
+          '（操作项超过节点上限，已省略其余 $truncatedCount 项）',
+          style: TextStyle(fontSize: 11.5, color: t.text3),
+        ),
       ],
     );
   }
 
-  Widget _buildSingleAction(BuildContext context, Map<String, dynamic> item) {
+  Widget _buildSingleAction(
+    BuildContext context,
+    Map<String, dynamic> item, {
+    String slotKey = 'single',
+  }) {
     final id = (item['id'] ?? item['actionId'])?.toString() ?? 'action';
     final label = item['label']?.toString() ?? id;
     final style = (item['style'] ?? item['variant'])?.toString() ?? 'secondary';
     final confirmText = item['confirmText']?.toString().trim();
     final payload = item['payload'] is Map
-        ? Map<String, dynamic>.from(item['payload'] as Map)
+        ? sduiToStringKeyMap(item['payload'])
         : null;
     return _SduiActionButton(
+      key: ValueKey('sdui-action:$slotKey:$id:$style'),
       actionId: id,
       label: label,
       style: style,
       confirmText: confirmText,
+      itemMeta: item,
       payload: payload,
       tier: tier,
       onAction: onAction,
@@ -890,10 +1064,12 @@ class SduiNodeRenderer extends StatelessWidget {
 
 class _SduiActionButton extends StatefulWidget {
   const _SduiActionButton({
+    super.key,
     required this.actionId,
     required this.label,
     required this.style,
     required this.confirmText,
+    required this.itemMeta,
     required this.payload,
     required this.tier,
     required this.onAction,
@@ -903,6 +1079,7 @@ class _SduiActionButton extends StatefulWidget {
   final String label;
   final String style;
   final String? confirmText;
+  final Map<String, dynamic> itemMeta;
   final Map<String, dynamic>? payload;
   final GrassBagGlassTier tier;
   final SduiActionCallback onAction;
@@ -913,20 +1090,76 @@ class _SduiActionButton extends StatefulWidget {
 
 class _SduiActionButtonState extends State<_SduiActionButton> {
   bool _busy = false;
+  bool _confirming = false;
   String? _error;
+  int _actionSeq = 0;
+
+  @override
+  void didUpdateWidget(covariant _SduiActionButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.actionId != widget.actionId ||
+        oldWidget.confirmText != widget.confirmText ||
+        oldWidget.label != widget.label ||
+        oldWidget.style != widget.style) {
+      _actionSeq++;
+      _busy = false;
+      _confirming = false;
+      _error = null;
+    }
+  }
 
   Future<void> _trigger() async {
-    if (_busy) return;
+    if (_busy || _confirming) return;
+    // Snapshot action identity and payload up front so a panel refresh during
+    // the confirmation dialog can never swap in an unconfirmed action.
+    final actionId = widget.actionId;
+    final label = widget.label;
+    final style = widget.style;
     final confirm = widget.confirmText;
+    final itemMeta = sduiToStringKeyMap(widget.itemMeta);
+    final payload = widget.payload != null
+        ? sduiSafeDeepCopy(widget.payload, maxDepth: 12, maxNodes: 256)
+            as Map<String, dynamic>
+        : null;
+    final seq = ++_actionSeq;
+
+    final violation = sduiValidateAction(
+      actionId: actionId,
+      item: itemMeta,
+      payload: payload,
+    );
+    if (violation != null) {
+      if (mounted && seq == _actionSeq) {
+        setState(() => _error = violation);
+      }
+      return;
+    }
+
     if (confirm != null && confirm.isNotEmpty) {
-      final ok = await showGrassBagConfirmDialog(
-        context,
-        title: widget.label,
-        message: confirm,
-        confirmLabel: '确认执行',
-        isDestructive: widget.style == 'danger',
-      );
-      if (!ok || !mounted) return;
+      setState(() {
+        _confirming = true;
+        _error = null;
+      });
+      var ok = false;
+      try {
+        ok = await showGrassBagConfirmDialog(
+          context,
+          title: label,
+          message: confirm,
+          confirmLabel: '确认执行',
+          isDestructive: style == 'danger',
+        );
+      } finally {
+        if (mounted && seq == _actionSeq) {
+          _confirming = false;
+        }
+      }
+      if (!ok || !mounted || seq != _actionSeq || widget.actionId != actionId) {
+        if (mounted && seq == _actionSeq) {
+          setState(() {});
+        }
+        return;
+      }
     }
     setState(() {
       _busy = true;
@@ -934,11 +1167,11 @@ class _SduiActionButtonState extends State<_SduiActionButton> {
     });
     String? err;
     try {
-      err = await widget.onAction(widget.actionId, widget.payload);
+      err = await widget.onAction(actionId, payload);
     } catch (e) {
       err = e.toString();
     } finally {
-      if (mounted) {
+      if (mounted && seq == _actionSeq && widget.actionId == actionId) {
         setState(() {
           _busy = false;
           _error = err;
@@ -950,14 +1183,15 @@ class _SduiActionButtonState extends State<_SduiActionButton> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final locked = _busy || _confirming;
     final btn = widget.style == 'primary'
         ? GrassBagPrimaryGlassButton(
             label: _busy ? '执行中…' : widget.label,
             height: 40,
             tier: widget.tier,
             insideGlass: true,
-            enabled: !_busy,
-            onTap: _busy ? null : _trigger,
+            enabled: !locked,
+            onTap: locked ? null : _trigger,
           )
         : GrassBagSecondaryGlassButton(
             label: _busy ? '执行中…' : widget.label,
@@ -965,8 +1199,8 @@ class _SduiActionButtonState extends State<_SduiActionButton> {
             tier: widget.tier,
             insideGlass: true,
             destructive: widget.style == 'danger',
-            enabled: !_busy,
-            onTap: _busy ? null : _trigger,
+            enabled: !locked,
+            onTap: locked ? null : _trigger,
           );
     if (_error == null) return btn;
     return Column(
@@ -1090,7 +1324,7 @@ class _SduiCardSectionState extends State<_SduiCardSection> {
                       if (title != null) const SizedBox(height: 12),
                       for (var i = 0; i < children.length; i++) ...[
                         if (i > 0) const SizedBox(height: 10),
-                        SduiNodeRenderer(
+                        SduiNodeRenderer._sanitized(
                           node: children[i],
                           tier: widget.tier,
                           onAction: widget.onAction,
@@ -1132,12 +1366,26 @@ class _SduiTabsNodeState extends State<_SduiTabsNode> {
   int _prevIdx = 0;
 
   @override
+  void didUpdateWidget(covariant _SduiTabsNode oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final items = SduiNodeRenderer._mapList(widget.node['items']);
+    if (items.isEmpty) {
+      _idx = 0;
+      _prevIdx = 0;
+    } else {
+      final maxIdx = items.length - 1;
+      if (_idx > maxIdx) _idx = maxIdx;
+      if (_prevIdx > maxIdx) _prevIdx = maxIdx;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final items = SduiNodeRenderer._mapList(widget.node['items']);
     if (items.isEmpty) return const SizedBox.shrink();
     final safeIdx = _idx.clamp(0, items.length - 1);
     final rawChild = items[safeIdx]['child'];
-    final child = rawChild is Map ? Map<String, dynamic>.from(rawChild) : null;
+    final child = rawChild is Map ? sduiToStringKeyMap(rawChild) : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -1156,7 +1404,7 @@ class _SduiTabsNodeState extends State<_SduiTabsNode> {
           GrassBagDirectionalTabSwitcher(
             direction: safeIdx >= _prevIdx ? 1 : -1,
             duration: const Duration(milliseconds: 175),
-            child: SduiNodeRenderer(
+            child: SduiNodeRenderer._sanitized(
               key: ValueKey('sdui-tab-$safeIdx'),
               node: child,
               tier: widget.tier,
@@ -1187,19 +1435,20 @@ class _SduiChartPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (seriesList.isEmpty || size.width <= 0 || size.height <= 0) return;
+    if (palette.isEmpty || seriesList.isEmpty || size.width <= 0 || size.height <= 0) return;
     final count = seriesList.fold<int>(0, (m, pts) => math.max(m, pts.length));
     if (count == 0) return;
     var maxY = 1.0;
     for (final pts in seriesList) {
       for (final p in pts) {
         final v = SduiNodeRenderer._parseFiniteDouble(p['y']);
-        if (v > maxY) maxY = v;
+        if (v.isFinite && v > maxY) maxY = v;
       }
     }
-    final plotBottom = size.height - 22;
-    final plotTop = 8.0;
-    final plotH = math.max(20.0, plotBottom - plotTop);
+    if (!maxY.isFinite || maxY <= 0) maxY = 1.0;
+    const plotTop = 8.0;
+    final plotBottom = math.max(plotTop + 1.0, size.height - 22.0);
+    final plotH = math.max(1.0, plotBottom - plotTop);
 
     // Subtle baseline grid + compact Y-axis reference labels (max & mid) for scale readability
     final gridPaint = Paint()
@@ -1208,6 +1457,7 @@ class _SduiChartPainter extends CustomPainter {
     canvas.drawLine(Offset(0, plotBottom), Offset(size.width, plotBottom), gridPaint);
     canvas.drawLine(Offset(0, plotTop + plotH * 0.5), Offset(size.width, plotTop + plotH * 0.5), gridPaint);
     String fmtTick(double v) {
+      if (!v.isFinite) return '0';
       if (v >= 1000000) return '${(v / 1000000).toStringAsFixed(1)}M';
       if (v >= 1000) return '${(v / 1000).toStringAsFixed(1)}k';
       return v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
@@ -1228,6 +1478,7 @@ class _SduiChartPainter extends CustomPainter {
     }
 
     final slotW = size.width / count;
+    if (!slotW.isFinite || slotW <= 0) return;
 
     if (chartType == 'line') {
       for (var sIdx = 0; sIdx < seriesList.length; sIdx++) {
@@ -1239,18 +1490,23 @@ class _SduiChartPainter extends CustomPainter {
           ..strokeWidth = 2.4
           ..style = PaintingStyle.stroke
           ..strokeCap = StrokeCap.round;
+        var hasStarted = false;
         for (var i = 0; i < pts.length; i++) {
           final y = math.max(0.0, SduiNodeRenderer._parseFiniteDouble(pts[i]['y']));
           final cx = slotW * (i + 0.5);
           final cy = plotBottom - (y / maxY) * plotH;
-          if (i == 0) {
+          if (!cx.isFinite || !cy.isFinite) continue;
+          if (!hasStarted) {
             path.moveTo(cx, cy);
+            hasStarted = true;
           } else {
             path.lineTo(cx, cy);
           }
           canvas.drawCircle(Offset(cx, cy), pts.length > 24 ? 2.2 : 3.2, Paint()..color = color);
         }
-        canvas.drawPath(path, linePaint);
+        if (hasStarted) {
+          canvas.drawPath(path, linePaint);
+        }
       }
     } else {
       final sCount = seriesList.length;
@@ -1265,6 +1521,7 @@ class _SduiChartPainter extends CustomPainter {
           final h = math.max(2.0, (y / maxY) * plotH);
           final groupLeft = slotW * (i + 0.5) - (singleBarW * sCount) / 2;
           final left = groupLeft + sIdx * singleBarW;
+          if (!h.isFinite || !left.isFinite) continue;
           final radius = Radius.circular(math.min(6.0, singleBarW / 2));
           final rrect = RRect.fromRectAndCorners(
             Rect.fromLTWH(left, plotBottom - h, math.max(1.5, singleBarW - (sCount > 1 ? 1.5 : 0.0)), h),
@@ -1287,6 +1544,7 @@ class _SduiChartPainter extends CustomPainter {
     // X-axis labels (automatically thinned on dense series + collision-checked so
     // rightmost adjacent ticks never collide)
     final primaryPoints = seriesList.first;
+    if (primaryPoints.isEmpty) return;
     final maxLabels = math.max(2, (size.width / 46.0).floor());
     final labelStep = math.max(1, (count / maxLabels).ceil());
     final lastIdx = primaryPoints.length - 1;

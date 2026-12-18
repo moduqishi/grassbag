@@ -11,6 +11,7 @@ import '../../ui_adapter/surface_tree.dart';
 import '../common/grassbag_sheets.dart';
 import 'schemastery_form.dart';
 import 'sdui_renderer.dart';
+import 'sdui_security.dart';
 
 /// One host for the extension viewport. Keep native event IDs local to this
 /// host: a slot at the same index in a refreshed remote panel is NOT the
@@ -51,12 +52,17 @@ class SduiSurfaceViewport extends StatefulWidget {
 class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
   final _busy = <String>{};
   final _errors = <String, String>{};
+  final _actionSeq = <String, int>{};
+  int _rootGeneration = 0;
+
   @override
   void didUpdateWidget(SduiSurfaceViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.root, widget.root)) {
+      _rootGeneration++;
       _busy.clear();
       _errors.clear();
+      _actionSeq.clear();
     }
   }
 
@@ -65,12 +71,34 @@ class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
     final label = item['label']?.toString() ?? id;
     final style = (item['style'] ?? item['variant'])?.toString() ?? 'secondary';
     final confirm = item['confirmText']?.toString().trim();
+    final itemMeta = sduiToStringKeyMap(item);
+    final payload = item['payload'] is Map
+        ? sduiSafeDeepCopy(sduiToStringKeyMap(item['payload']),
+            maxDepth: 12, maxNodes: 256) as Map<String, dynamic>
+        : null;
     final pending = _busy.contains(path);
     final root = widget.root;
+    final gen = _rootGeneration;
     Future<void> trigger() async {
-      if (!mounted || !identical(root, widget.root) || _busy.contains(path)) {
+      if (!mounted ||
+          gen != _rootGeneration ||
+          !identical(root, widget.root) ||
+          _busy.contains(path)) {
         return;
       }
+      final violation = sduiValidateAction(
+        actionId: id,
+        item: itemMeta,
+        payload: payload,
+      );
+      if (violation != null) {
+        setState(() {
+          _errors[path] = violation;
+        });
+        return;
+      }
+      final seq = (_actionSeq[path] ?? 0) + 1;
+      _actionSeq[path] = seq;
       setState(() {
         _busy.add(path);
         _errors.remove(path);
@@ -83,17 +111,22 @@ class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
               message: confirm,
               confirmLabel: '确认执行',
               isDestructive: style == 'danger');
-          if (!ok || !mounted || !identical(widget.root, root)) return;
+          if (!ok ||
+              !mounted ||
+              gen != _rootGeneration ||
+              !identical(widget.root, root) ||
+              _actionSeq[path] != seq) {
+            return;
+          }
         }
-        error = await widget.onAction(
-            id,
-            item['payload'] is Map
-                ? Map<String, dynamic>.from(item['payload'] as Map)
-                : null);
+        error = await widget.onAction(id, payload);
       } catch (e) {
         error = e.toString();
       } finally {
-        if (mounted && identical(widget.root, root)) {
+        if (mounted &&
+            gen == _rootGeneration &&
+            identical(widget.root, root) &&
+            _actionSeq[path] == seq) {
           setState(() {
             _busy.remove(path);
             if (error != null) _errors[path] = error;
@@ -145,14 +178,18 @@ class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
           viewportPadding: widget.padding,
           readOnly: !widget.connected,
           readOnlyMessage: '主机已断开，重连后才能提交表单。',
-          schema: Map<String, dynamic>.from(root['schema'] as Map),
+          schema: sduiToStringKeyMap(root['schema']),
           ownsViewport: true,
           initialValues: root['values'] is Map
-              ? Map<String, dynamic>.from(root['values'] as Map)
+              ? sduiToStringKeyMap(root['values'])
               : const {},
           tier: widget.tier,
-          onSubmit: (values) async => await widget.onAction(
-              root['submitActionId']?.toString() ?? 'submit', values));
+          onSubmit: (values) async {
+            final submitId = root['submitActionId']?.toString() ?? 'submit';
+            final violation = sduiValidateAction(actionId: submitId);
+            if (violation != null) return violation;
+            return await widget.onAction(submitId, values);
+          });
     }
     if (GbPageScope.of(context) == null) return widget.fallback;
     final surface = GbDeclarativeSurface.sdui(
@@ -170,8 +207,8 @@ class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
             id: const GbNodeId('offline'),
             kind: GbElement.item,
             props: const {
-              'title': '未连接到 DSH 主机 · 重试连接',
-              'subtitle': '扩展诊断面板来自已连接的 DSH 主机，恢复连接后自动加载。',
+              'title': '未连接主机 · 重试连接',
+              'subtitle': '扩展诊断面板来自已连接的主机，恢复连接后自动加载。',
               'warn': true,
               'icon': 'wifi.exclamationmark'
             },
@@ -189,7 +226,13 @@ class _SduiSurfaceViewportState extends State<SduiSurfaceViewport> {
               'pickerStyle': widget.tabs.length <= 3 ? 'segmented' : 'menu'
             },
             handlers: {
-              GbInput.change: (v) => widget.select(v as int)
+              GbInput.change: (v) {
+                final idx =
+                    v is int ? v : (v is num && v.isFinite ? v.toInt() : -1);
+                if (idx >= 0 && idx < widget.tabs.length) {
+                  widget.select(idx);
+                }
+              }
             }),
       if (widget.loading)
         GbElementNode(

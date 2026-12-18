@@ -6,6 +6,8 @@ part of 'schemastery_form.dart';
 GbSurfaceTree? _schemaSurface(
   SchemasteryForm form,
   Map<String, dynamic> schema, {
+  required AgentKernelPort kernel,
+  required SchemaNormalizerPort normalizer,
   required dynamic Function(List<String>, dynamic) read,
   required List<SchemaDynamicOption>? Function(List<String>) options,
   required bool dirty,
@@ -15,6 +17,12 @@ GbSurfaceTree? _schemaSurface(
   required Future<void> Function() save,
 }) {
   if (form.secretPaths.isNotEmpty) return null;
+  var nodeCount = 0;
+  Never unsupported() => throw const FormatException('use full schema editor');
+  void consumeBudget() {
+    if (++nodeCount > kSduiMaxNodes) unsupported();
+  }
+
   const shared = {
     'type',
     'title',
@@ -27,7 +35,6 @@ GbSurfaceTree? _schemaSurface(
   final privateKey = RegExp(
       r'(password|passphrase|api[_-]?key|secret|credential|bearer|access[_-]?token|^token$|authorization|cookie|private[_-]?key)',
       caseSensitive: false);
-  Never unsupported() => throw const FormatException('use full schema editor');
 
   void allowed(Map data, Set<String> keys) {
     if (data.keys.any((key) => !keys.contains(key))) unsupported();
@@ -56,6 +63,7 @@ GbSurfaceTree? _schemaSurface(
   final grouped = <GbElementNode>[];
 
   GbElementNode field(List<String> path, Map<String, dynamic> f) {
+    consumeBudget();
     final key = path.last;
     final type = f['type'] ?? 'string';
     allowed(f, {...shared, 'enum', 'minimum', 'maximum', 'step', 'constValue'});
@@ -65,9 +73,14 @@ GbSurfaceTree? _schemaSurface(
       unsupported();
     }
     final id = 'field:${path.map(Uri.encodeComponent).join('/')}';
-    final info = kDshFieldCatalog[key];
-    final title = f['title']?.toString() ?? info?.$1 ?? key;
-    final desc = f['description']?.toString() ?? info?.$2;
+    final title = normalizer.resolveFieldTitle(
+      key,
+      explicitTitle: f['title']?.toString(),
+    );
+    final desc = normalizer.resolveFieldDescription(
+      key,
+      explicitDescription: f['description']?.toString(),
+    );
     final current = read(path, f['default']);
     if (current != null && !scalar(current)) unsupported();
     final disabled = locked || f['readOnly'] == true || type == 'const';
@@ -91,8 +104,9 @@ GbSurfaceTree? _schemaSurface(
     }
     if (type == 'boolean') {
       if (current != null && current is! bool) unsupported();
-      return control(
-          GbElement.toggle, {'value': current == true}, (v) => write(path, v));
+      return control(GbElement.toggle, {'value': current == true}, (v) {
+        if (v is bool) write(path, v);
+      });
     }
     final dynamicOptions = options(path);
     if (dynamicOptions != null && dynamicOptions.isNotEmpty) {
@@ -131,12 +145,16 @@ GbSurfaceTree? _schemaSurface(
           GbElement.picker,
           {
             'options': <String>[
-              for (final v in values) kDshOptionLabels['$v'] ?? '$v'
+              for (final v in values) normalizer.resolveOptionLabel(v)
             ],
             'value': index,
             'pickerStyle': 'menu',
-          },
-          (v) => write(path, values[v as int]));
+          }, (v) {
+        final idx = v is int ? v : (v is num && v.isFinite ? v.toInt() : -1);
+        if (idx >= 0 && idx < values.length) {
+          write(path, values[idx]);
+        }
+      });
     }
     if (type == 'integer' || type == 'number') {
       final lo = f['minimum'], hi = f['maximum'];
@@ -153,6 +171,7 @@ GbSurfaceTree? _schemaSurface(
       }
       final value = current ?? lo;
       if (value is! num ||
+          !value.isFinite ||
           value < lo ||
           value > hi ||
           (integer && value != value.round())) {
@@ -165,12 +184,14 @@ GbSurfaceTree? _schemaSurface(
             'min': lo,
             'max': hi,
             if (integer) 'step': 1,
-          },
-          (v) => write(
-              path,
-              integer
-                  ? (v as num).round()
-                  : double.parse((v as num).toStringAsFixed(2))));
+          }, (v) {
+        if (v is! num || !v.isFinite) return;
+        final clamped = v.clamp(lo, hi);
+        write(
+          path,
+          integer ? clamped.round() : double.parse(clamped.toStringAsFixed(2)),
+        );
+      });
     }
     final text = read(path, null) ?? '';
     if (text is! String || text.length > 32768 || text.contains('\n')) {
@@ -183,8 +204,10 @@ GbSurfaceTree? _schemaSurface(
         {
           'value': text,
           'placeholder': d is String && d.isNotEmpty ? '默认 $d' : '输入 $title'
-        },
-        (v) => write(path, v == '' && f['required'] != true ? null : v));
+        }, (v) {
+      if (v is! String) return;
+      write(path, v == '' && f['required'] != true ? null : v);
+    });
   }
 
   Map<String, dynamic> properties(Map<String, dynamic> data) {
@@ -221,9 +244,10 @@ GbSurfaceTree? _schemaSurface(
               id: GbNodeId('object:$key'),
               kind: GbElement.section,
               props: {
-                'header': data['title']?.toString() ??
-                    kDshFieldCatalog[key]?.$1 ??
-                    key
+                'header': normalizer.resolveFieldTitle(
+                  key,
+                  explicitTitle: data['title']?.toString(),
+                )
               },
               children: children));
         }
@@ -266,11 +290,11 @@ GbSurfaceTree? _schemaSurface(
           id: const GbNodeId('save'),
           kind: GbElement.button,
           props: {
-            'title': saving
-                ? '正在写入 DSH…'
-                : dirty
-                    ? '${form.submitLabel}（有未保存改动）'
-                    : form.submitLabel,
+            'title': kernel.formatSavingLabel(
+              saving: saving,
+              dirty: dirty,
+              submitLabel: form.submitLabel,
+            ),
             'buttonStyle': 'primary',
             'icon': saving ? 'hourglass' : 'checkmark',
             if (saving) 'disabled': true

@@ -63,10 +63,10 @@ jobs:
           PY
 
       - name: Check out only the reviewed public SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
           submodules: false
           lfs: false
@@ -81,7 +81,8 @@ jobs:
           # Keep raw build/test output on the disposable runner; never emit it or upload an xcresult.
           HOME = Path(os.environ["GITHUB_WORKSPACE"])
           ROOT = Path(os.environ["RUNNER_TEMP"])
-          PARENT = "367af2d3db13ece5ac44ac57de85e239fae03e8a"
+          PUBLIC_BASE = "367af2d3db13ece5ac44ac57de85e239fae03e8a"
+          PREVIOUS_QA = "4e78563f09c3378c09027b2daca556f16562ef3e"
           FLUTTER = "ff37bef603469fb030f2b72995ab929ccfc227f0"
           ARCHIVE_SHA = "16984a0dae1f13c7b3e05b973913a939144b7e9e3aa6439fa3382599a6326f8c"
           SOURCE_PATHS = {
@@ -163,9 +164,14 @@ jobs:
                           stdout=subprocess.PIPE if output else log, stderr=log, timeout=timeout, check=True)
                   return proc.stdout.decode("utf-8") if output else ""
               try:
-                  assert run("git", "rev-parse", "HEAD", output=True).strip() == os.environ["GITHUB_SHA"]
-                  assert run("git", "rev-parse", "HEAD^", output=True).strip() == PARENT
-                  assert set(run("git", "diff", "--name-only", "HEAD^", "HEAD", output=True).splitlines()) == SOURCE_PATHS
+                  head = os.environ["GITHUB_SHA"]
+                  parents = run("git", "rev-list", "--parents", "-n", "2", "HEAD", output=True).splitlines()
+                  assert parents == [f"{head} {PREVIOUS_QA}", f"{PREVIOUS_QA} {PUBLIC_BASE}"]
+                  def changed_since(base):
+                      return set(run("git", "diff", "--no-renames", "--name-only", "-z", base, head,
+                                     output=True).split("\0")[:-1])
+                  assert changed_since(PREVIOUS_QA) == {".github/workflows/ci.yml"}
+                  assert changed_since(PUBLIC_BASE) == SOURCE_PATHS
                   assert not run("git", "status", "--porcelain", "--untracked-files=no", output=True)
                   container = HOME / "app/ios/LocalPackages/GrassBagIosContainer"
                   assert not (container / "Vendor/NodeMobile.xcframework").exists()

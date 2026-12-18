@@ -10,9 +10,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { installDshIntoSlot } from './ios-dsh-slot-installer.mjs';
 
 const shimsDir = path.dirname(fileURLToPath(import.meta.url));
 const supervisorPort = Number(process.env.GRASSBAG_IOS_SUPERVISOR_PORT || 0);
@@ -23,6 +25,53 @@ const nativeRpcToken = process.env.IOS_NATIVE_RPC_TOKEN || '';
 export const DEFAULT_INLINE_TIMEOUT_MS = 120_000;
 export const DEFAULT_INLINE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const MAX_LOG_LINE_BYTES = 512 * 1024; // 512 KiB
+export const DEFAULT_WORKER_MAX_OLD_MB = 384;
+export const MIN_WORKER_MAX_OLD_MB = 192;
+export const MAX_WORKER_MAX_OLD_MB = 512;
+export const DEFAULT_WORKER_MAX_YOUNG_MB = 32;
+export const MIN_WORKER_MAX_YOUNG_MB = 16;
+export const MAX_WORKER_MAX_YOUNG_MB = 64;
+
+export function resolveWorkerResourceLimits({
+  env = process.env,
+  cfg = {},
+  totalMemBytes = os.totalmem(),
+} = {}) {
+  let defaultOldMb = DEFAULT_WORKER_MAX_OLD_MB;
+  if (Number.isFinite(totalMemBytes) && totalMemBytes > 0) {
+    const gib = totalMemBytes / (1024 * 1024 * 1024);
+    if (gib <= 3.1) {
+      defaultOldMb = 256;
+    } else if (gib <= 4.1) {
+      defaultOldMb = 320;
+    }
+  }
+
+  const rawOld = cfg?.maxOldGenerationSizeMb ?? env?.GB_IOS_WORKER_MAX_OLD_MB;
+  const parsedOld = rawOld !== undefined && rawOld !== '' ? Number(rawOld) : NaN;
+  const maxOldGenerationSizeMb = Math.max(
+    MIN_WORKER_MAX_OLD_MB,
+    Math.min(
+      MAX_WORKER_MAX_OLD_MB,
+      Number.isFinite(parsedOld) && parsedOld > 0 ? Math.floor(parsedOld) : defaultOldMb,
+    ),
+  );
+
+  const rawYoung = cfg?.maxYoungGenerationSizeMb ?? env?.GB_IOS_WORKER_MAX_YOUNG_MB;
+  const parsedYoung = rawYoung !== undefined && rawYoung !== '' ? Number(rawYoung) : NaN;
+  const maxYoungGenerationSizeMb = Math.max(
+    MIN_WORKER_MAX_YOUNG_MB,
+    Math.min(
+      MAX_WORKER_MAX_YOUNG_MB,
+      Number.isFinite(parsedYoung) && parsedYoung > 0 ? Math.floor(parsedYoung) : DEFAULT_WORKER_MAX_YOUNG_MB,
+    ),
+  );
+
+  return {
+    maxOldGenerationSizeMb,
+    maxYoungGenerationSizeMb,
+  };
+}
 export const SENSITIVE_INLINE_ENV_KEYS = Object.freeze([
   'GRASSBAG_IOS_SUPERVISOR_PORT',
   'GRASSBAG_IOS_SUPERVISOR_TOKEN',
@@ -235,17 +284,26 @@ async function startEngineWorker(cfg) {
   delete workerEnv.GRASSBAG_IOS_SUPERVISOR_PORT;
   delete workerEnv.GRASSBAG_IOS_SUPERVISOR_TOKEN;
 
+  const resourceLimits = resolveWorkerResourceLimits({ env: process.env, cfg });
+
   const w = new Worker(workerEntry, {
     workerData: cfg,
     env: workerEnv,
     execArgv: ['--expose-internals', `--import=${shimUrl}`],
+    resourceLimits,
     stdout: true,
     stderr: true,
     trackUnmanagedFds: false,
   });
 
   activeWorker = w;
-  workerMeta = { gen, startedAt: Date.now(), port: cfg.bridgePort || 13180, dshWebUrl: '' };
+  workerMeta = {
+    gen,
+    startedAt: Date.now(),
+    port: cfg.bridgePort || 13180,
+    dshWebUrl: '',
+    resourceLimits,
+  };
 
   const inspectOutputLine = (line) => {
     emitLogLine(line);
@@ -429,7 +487,16 @@ function readJsonBody(req) {
   });
 }
 
-export function createSupervisorServer(expectedToken = supervisorToken) {
+export function createSupervisorServer(
+  expectedToken = supervisorToken,
+  {
+    installDsh = installDshIntoSlot,
+    onEvent = notifySwiftEvent,
+    getActiveWorker = () => activeWorker,
+  } = {},
+) {
+  let activeInstall = null;
+
   return http.createServer(async (req, res) => {
     const sendJson = (code, obj) => {
       if (res.writableEnded || res.destroyed || res.headersSent) return;
@@ -451,10 +518,12 @@ export function createSupervisorServer(expectedToken = supervisorToken) {
         sendJson(200, {
           ok: true,
           nodeVersion: process.version,
-          workerRunning: activeWorker !== null,
+          workerRunning: getActiveWorker() !== null,
           generation: workerGen,
           port: workerMeta?.port ?? 0,
           dshWebUrl: workerMeta?.dshWebUrl ?? '',
+          resourceLimits: workerMeta?.resourceLimits ?? resolveWorkerResourceLimits(),
+          installInProgress: activeInstall !== null,
         });
         return;
       }
@@ -476,6 +545,120 @@ export function createSupervisorServer(expectedToken = supervisorToken) {
         const body = await readJsonBody(req);
         const outcome = await runInlineNodeScript(body);
         sendJson(200, outcome);
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/install-dsh') {
+        if (activeInstall !== null) {
+          sendJson(409, {
+            ok: false,
+            error: 'install_in_progress',
+            message: '已有正在进行的 DSH 核心安装任务',
+          });
+          return;
+        }
+        const controller = new AbortController();
+        const installToken = { controller, version: '', stageDir: '', startedAt: Date.now() };
+        activeInstall = installToken;
+        const onResClose = () => {
+          if (!res.writableEnded && !controller.signal.aborted) {
+            controller.abort(new Error('client_disconnected'));
+          }
+        };
+        res.on('close', onResClose);
+
+        let lastProgressAt = 0;
+        let lastPhase = '';
+        try {
+          const body = await readJsonBody(req);
+          const version = typeof body?.version === 'string' ? body.version.trim() : '';
+          const stageDir = typeof body?.stageDir === 'string' ? body.stageDir.trim() : '';
+          const registries = Array.isArray(body?.registries) ? body.registries : undefined;
+          if (!version || !stageDir) {
+            sendJson(400, { ok: false, error: '缺少必填参数 version 或 stageDir' });
+            return;
+          }
+          installToken.version = version;
+          installToken.stageDir = stageDir;
+
+          const result = await installDsh({
+            version,
+            stageDir,
+            registries,
+            signal: controller.signal,
+            onProgress: (progress) => {
+              const now = Date.now();
+              const phase = String(progress?.phase || '');
+              const pct = Number(progress?.percent ?? 0);
+              if (phase === lastPhase && pct < 100 && now - lastProgressAt < 120) {
+                return;
+              }
+              lastProgressAt = now;
+              lastPhase = phase;
+              try {
+                onEvent('upgrade_progress', {
+                  version,
+                  phase,
+                  percent: pct,
+                  message: String(progress?.message || ''),
+                  completedPackages: progress?.completedPackages,
+                  totalPackages: progress?.totalPackages,
+                });
+              } catch {}
+            },
+          });
+          sendJson(200, result);
+        } catch (err) {
+          if (controller.signal.aborted || err?.name === 'AbortError') {
+            sendJson(200, { ok: false, cancelled: true, error: '安装已取消' });
+          } else {
+            const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+            sendJson(statusCode, { ok: false, error: err?.message || String(err) });
+          }
+        } finally {
+          res.removeListener('close', onResClose);
+          if (activeInstall === installToken) {
+            activeInstall = null;
+          }
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/install-dsh/cancel') {
+        if (activeInstall && !activeInstall.controller.signal.aborted) {
+          activeInstall.controller.abort(new Error('cancelled'));
+          sendJson(200, { ok: true, cancelled: true });
+        } else {
+          sendJson(200, { ok: true, cancelled: false });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/gc') {
+        const body = await readJsonBody(req);
+        const reason = typeof body?.reason === 'string' && body.reason ? body.reason : 'memory_pressure';
+        let supervisorGcInvoked = false;
+        if (typeof globalThis.gc === 'function') {
+          try {
+            globalThis.gc();
+            supervisorGcInvoked = true;
+          } catch {}
+        }
+        let workerNotified = false;
+        const worker = getActiveWorker();
+        if (worker && typeof worker.postMessage === 'function') {
+          try {
+            worker.postMessage({ type: 'gc', reason });
+            workerNotified = true;
+          } catch {}
+        }
+        sendJson(200, {
+          ok: true,
+          reason,
+          supervisorGcInvoked,
+          workerNotified,
+          memoryUsage: process.memoryUsage(),
+        });
         return;
       }
 

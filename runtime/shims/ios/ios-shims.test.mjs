@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const shimsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(shimsDir, '..', '..', '..');
@@ -672,5 +674,548 @@ test('build-ios-runtime-bundle.sh --thin rejects lock overrides before touching 
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// Pure-JS TAR+GZIP builder helper for 100% offline deterministic installer tests
+function buildTestTarGz(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    const header = Buffer.alloc(512, 0);
+    const name = entry.name;
+    const typeFlag = entry.type || '0';
+    const data = entry.data ? (Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8')) : Buffer.alloc(0);
+    const linkName = entry.linkName || '';
+    const mode = entry.mode ?? (typeFlag === '5' ? 0o755 : 0o644);
+
+    header.write(name.slice(0, 100), 0, 'utf8');
+    header.write(`${mode.toString(8).padStart(7, '0')}\0`, 100, 'ascii');
+    header.write('0000000\0', 108, 'ascii');
+    header.write('0000000\0', 116, 'ascii');
+    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+    header.write(`${Math.floor(1735689600).toString(8).padStart(11, '0')}\0`, 136, 'ascii');
+    header.fill(0x20, 148, 156);
+    header.write(typeFlag, 156, 1, 'ascii');
+    if (linkName) header.write(linkName.slice(0, 100), 157, 'utf8');
+    header.write('ustar\0', 257, 'ascii');
+    header.write('00', 263, 'ascii');
+
+    let chksum = 0;
+    for (let i = 0; i < 512; i += 1) chksum += header[i];
+    header.write(`${chksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+
+    blocks.push(header);
+    if (data.length > 0) {
+      blocks.push(data);
+      const rem = data.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+function makeFakeResponse(status, body, contentType = 'application/json') {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Map([
+      ['content-type', contentType],
+      ['content-length', String(buf.length)],
+    ]),
+    async json() {
+      return JSON.parse(buf.toString('utf8'));
+    },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        yield buf;
+      },
+    },
+  };
+}
+
+test('ios-dsh-slot-installer validates SemVer, range matching, and non-iOS package skipping', async () => {
+  const {
+    isValidSemver,
+    satisfiesRange,
+    resolveBestVersion,
+    shouldSkipIosPackage,
+  } = await import('./ios-dsh-slot-installer.mjs');
+
+  assert.equal(isValidSemver('0.3.0-rc.2'), true);
+  assert.equal(isValidSemver('0.4.1'), true);
+  assert.equal(isValidSemver('1.0.0-beta.1'), true);
+  assert.equal(isValidSemver('v0.3.1'), false);
+  assert.equal(isValidSemver('../0.3.1'), false);
+  assert.equal(isValidSemver('0.3.1; rm -rf /'), false);
+  assert.equal(isValidSemver('0.3.1-..'), false);
+  assert.equal(isValidSemver(''), false);
+
+  assert.equal(satisfiesRange('1.5.2', '^1.2.0'), true);
+  assert.equal(satisfiesRange('2.0.0', '^1.2.0'), false);
+  assert.equal(satisfiesRange('1.2.9', '~1.2.3'), true);
+  assert.equal(satisfiesRange('1.3.0', '~1.2.3'), false);
+  assert.equal(satisfiesRange('1.50.0', '>= 1.43.0 < 2'), true);
+  assert.equal(satisfiesRange('2.0.0', '>= 1.43.0 < 2'), false);
+  assert.equal(satisfiesRange('4.2.1', '4'), true);
+  assert.equal(satisfiesRange('1.5.0', '1.2.0 - 1.6.0'), true);
+  assert.equal(satisfiesRange('2.1.0', '^1.0.0 || ^2.0.0'), true);
+  assert.equal(satisfiesRange('1.3.0-rc.1', '^1.2.0'), false);
+  assert.equal(satisfiesRange('0.3.0-rc.2', '0.3.0-rc.2'), true);
+
+  const pack = {
+    versions: {
+      '1.0.0': {},
+      '1.2.0': {},
+      '1.2.5': {},
+      '1.3.0-rc.1': {},
+      '2.0.0': {},
+    },
+  };
+  assert.equal(resolveBestVersion(pack, '~1.2.0'), '1.2.5');
+  assert.equal(resolveBestVersion(pack, '^1.0.0'), '1.2.5');
+  assert.equal(resolveBestVersion(pack, '1.3.0-rc.1'), '1.3.0-rc.1');
+
+  assert.equal(shouldSkipIosPackage('@deepseek-ai/libreoffice-kit-linux-arm64-glibc', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('@deepseek-ai/libreoffice-kit-wasm', null, { isOptional: false }), true);
+  assert.equal(shouldSkipIosPackage('@deepseek-ai/node-addon-system-darwin-arm64', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('@img/sharp-darwin-arm64', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('@img/colour', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('@vscode/ripgrep-linux-arm64', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('node-pty', null, { isOptional: false }), true);
+  assert.equal(shouldSkipIosPackage('sherpa-onnx-darwin-arm64', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('some-native-win32-x64', null, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('custom-opt', { os: ['linux'] }, { isOptional: true }), true);
+  assert.equal(shouldSkipIosPackage('@deepseek-ai/dsh', null, { isOptional: false }), false);
+  assert.equal(shouldSkipIosPackage('js-yaml', null, { isOptional: false }), false);
+});
+
+test('ios-dsh-slot-installer resolves graph with fallback registry, nesting, SRI verification, and cleanup', async () => {
+  const { installDshIntoSlot } = await import('./ios-dsh-slot-installer.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-install-'));
+  const stageDir = path.join(tmp, 'slot-b.stage');
+
+  try {
+    const tgzDsh = buildTestTarGz([
+      {
+        name: 'package/package.json',
+        data: JSON.stringify({
+          name: '@deepseek-ai/dsh',
+          version: '0.3.1',
+          dependencies: {
+            'pure-dep': '^1.0.0',
+            'nested-parent': '^1.0.0',
+          },
+          devDependencies: { 'should-never-fetch-dev': '^1.0.0' },
+          optionalDependencies: {
+            '@img/sharp-darwin-arm64': '^0.33.0',
+            'sherpa-onnx-linux-arm64': '^1.0.0',
+            'node-pty': '^1.0.0',
+          },
+        }),
+      },
+      { name: 'package/lib/bin.js', data: 'export async function runCli() { return "v0.3.1"; }\n' },
+      { name: 'package/lib/bin.js.map', data: '{"mappings":"AAAA"}' },
+      { name: 'package/lib/types.d.ts', data: 'export declare function runCli(): Promise<string>;' },
+      { name: 'package/docs/guide.md', data: '# unused docs' },
+      { name: 'package/skills/demo/SKILL.md', data: '# keep skill' },
+    ]);
+
+    const tgzPureV1 = buildTestTarGz([
+      {
+        name: 'package/package.json',
+        data: JSON.stringify({
+          name: 'pure-dep',
+          version: '1.2.0',
+          // Circular reference back to root should not loop infinitely
+          dependencies: { '@deepseek-ai/dsh': '0.3.1' },
+        }),
+      },
+      { name: 'package/index.js', data: 'module.exports = "pure-1.2.0";\n' },
+      { name: 'package/native.node', data: 'fake-binary' },
+    ]);
+
+    const tgzPureV2 = buildTestTarGz([
+      { name: 'package/package.json', data: JSON.stringify({ name: 'pure-dep', version: '2.0.0' }) },
+      { name: 'package/index.js', data: 'module.exports = "pure-2.0.0";\n' },
+    ]);
+
+    const tgzNestedParent = buildTestTarGz([
+      {
+        name: 'package/package.json',
+        data: JSON.stringify({
+          name: 'nested-parent',
+          version: '1.0.0',
+          dependencies: { 'pure-dep': '^2.0.0' },
+        }),
+      },
+      { name: 'package/index.js', data: 'module.exports = require("pure-dep");\n' },
+    ]);
+
+    const sri = (buf) => `sha512-${crypto.createHash('sha512').update(buf).digest('base64')}`;
+    const sha1 = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
+
+    const reg1 = 'https://reg1.example.test';
+    const reg2 = 'https://reg2.example.test';
+    const fetchedUrls = [];
+
+    const packuments = {
+      '@deepseek-ai%2Fdsh': {
+        versions: {
+          '0.3.1': {
+            name: '@deepseek-ai/dsh',
+            version: '0.3.1',
+            dependencies: { 'pure-dep': '^1.0.0', 'nested-parent': '^1.0.0' },
+            devDependencies: { 'should-never-fetch-dev': '^1.0.0' },
+            optionalDependencies: {
+              '@img/sharp-darwin-arm64': '^0.33.0',
+              'sherpa-onnx-linux-arm64': '^1.0.0',
+              'node-pty': '^1.0.0',
+            },
+            dist: { tarball: `${reg2}/tarballs/dsh-0.3.1.tgz`, integrity: sri(tgzDsh) },
+          },
+        },
+      },
+      'pure-dep': {
+        versions: {
+          '1.2.0': {
+            name: 'pure-dep',
+            version: '1.2.0',
+            dependencies: { '@deepseek-ai/dsh': '0.3.1' },
+            dist: { tarball: `${reg2}/tarballs/pure-1.2.0.tgz`, shasum: sha1(tgzPureV1) },
+          },
+          '2.0.0': {
+            name: 'pure-dep',
+            version: '2.0.0',
+            dist: { tarball: `${reg2}/tarballs/pure-2.0.0.tgz`, integrity: sri(tgzPureV2) },
+          },
+        },
+      },
+      'nested-parent': {
+        versions: {
+          '1.0.0': {
+            name: 'nested-parent',
+            version: '1.0.0',
+            dependencies: { 'pure-dep': '^2.0.0' },
+            dist: { tarball: `${reg2}/tarballs/nested-1.0.0.tgz`, integrity: sri(tgzNestedParent) },
+          },
+        },
+      },
+    };
+
+    const tarballs = {
+      '/tarballs/dsh-0.3.1.tgz': tgzDsh,
+      '/tarballs/pure-1.2.0.tgz': tgzPureV1,
+      '/tarballs/pure-2.0.0.tgz': tgzPureV2,
+      '/tarballs/nested-1.0.0.tgz': tgzNestedParent,
+    };
+
+    const fetcher = async (url) => {
+      fetchedUrls.push(url);
+      if (url.startsWith(reg1)) {
+        return makeFakeResponse(503, { error: 'mirror unavailable' });
+      }
+      const u = new URL(url);
+      if (tarballs[u.pathname]) {
+        return makeFakeResponse(200, tarballs[u.pathname], 'application/octet-stream');
+      }
+      const key = u.pathname.slice(1);
+      if (packuments[key]) {
+        return makeFakeResponse(200, packuments[key]);
+      }
+      return makeFakeResponse(404, { error: 'not found' });
+    };
+
+    const progressEvents = [];
+    const result = await installDshIntoSlot({
+      version: '0.3.1',
+      stageDir,
+      registries: [reg1, reg2],
+      onProgress: (ev) => progressEvents.push(ev),
+      fetcher,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.version, '0.3.1');
+    assert.equal(result.registry, reg2);
+    assert.ok(progressEvents.some((e) => e.phase === 'done' && e.percent === 100));
+
+    // Confirm devDependencies and skipped optionalDependencies were never fetched
+    assert.equal(fetchedUrls.some((u) => u.includes('should-never-fetch-dev')), false);
+    assert.equal(fetchedUrls.some((u) => u.includes('sharp-darwin')), false);
+    assert.equal(fetchedUrls.some((u) => u.includes('sherpa-onnx')), false);
+    assert.equal(fetchedUrls.some((u) => u.includes('node-pty')), false);
+
+    // Confirm hoisted & nested package placement
+    const installedDshPkg = JSON.parse(
+      fs.readFileSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), 'utf8'),
+    );
+    assert.equal(installedDshPkg.version, '0.3.1');
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')), true);
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'skills', 'demo', 'SKILL.md')), true);
+
+    // Confirm unused files were stripped
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js.map')), false);
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'types.d.ts')), false);
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', '@deepseek-ai', 'dsh', 'docs', 'guide.md')), false);
+    assert.equal(fs.existsSync(path.join(stageDir, 'node_modules', 'pure-dep', 'native.node')), false);
+
+    const rootPurePkg = JSON.parse(fs.readFileSync(path.join(stageDir, 'node_modules', 'pure-dep', 'package.json'), 'utf8'));
+    const nestedPurePkg = JSON.parse(
+      fs.readFileSync(path.join(stageDir, 'node_modules', 'nested-parent', 'node_modules', 'pure-dep', 'package.json'), 'utf8'),
+    );
+    assert.equal(rootPurePkg.version, '1.2.0');
+    assert.equal(nestedPurePkg.version, '2.0.0');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-dsh-slot-installer rejects tampered integrity, tar traversal/symlink escapes, and cleans up stageDir', async () => {
+  const { installDshIntoSlot, extractTarGzSafe } = await import('./ios-dsh-slot-installer.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-dsh-sec-'));
+
+  try {
+    // 1. Direct TAR traversal / absolute path / symlink / hardlink escape checks
+    const badArchives = [
+      { label: 'dotdot', entries: [{ name: 'package/../../evil.txt', data: 'pwn' }] },
+      { label: 'absolute', entries: [{ name: '/etc/evil.txt', data: 'pwn' }] },
+      { label: 'symlink-escape', entries: [{ name: 'package/link', type: '2', linkName: '../../../etc/passwd' }] },
+      { label: 'symlink-abs', entries: [{ name: 'package/link', type: '2', linkName: '/etc/passwd' }] },
+      { label: 'hardlink-escape', entries: [{ name: 'package/hl', type: '1', linkName: '../../etc/passwd' }] },
+    ];
+    for (const item of badArchives) {
+      const target = path.join(tmp, `bad-${item.label}`);
+      const tgz = buildTestTarGz(item.entries);
+      await assert.rejects(
+        () => extractTarGzSafe(tgz, target),
+        /拒绝/,
+        `must reject malicious archive: ${item.label}`,
+      );
+    }
+
+    // 2. Integrity mismatch must abort and delete stageDir
+    const stageBadSha = path.join(tmp, 'stage-bad-sha');
+    const goodTgz = buildTestTarGz([
+      { name: 'package/package.json', data: JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.2' }) },
+      { name: 'package/lib/bin.js', data: 'export {};\n' },
+    ]);
+    const badIntegrityFetcher = async (url) => {
+      if (url.endsWith('.tgz')) {
+        return makeFakeResponse(200, goodTgz, 'application/octet-stream');
+      }
+      return makeFakeResponse(200, {
+        versions: {
+          '0.3.2': {
+            name: '@deepseek-ai/dsh',
+            version: '0.3.2',
+            dist: {
+              tarball: 'https://reg.example.test/dsh-0.3.2.tgz',
+              integrity: `sha512-${Buffer.alloc(64, 0xaa).toString('base64')}`,
+            },
+          },
+        },
+      });
+    };
+    await assert.rejects(
+      () =>
+        installDshIntoSlot({
+          version: '0.3.2',
+          stageDir: stageBadSha,
+          registries: ['https://reg.example.test'],
+          fetcher: badIntegrityFetcher,
+        }),
+      /完整性校验失败/,
+    );
+    assert.equal(fs.existsSync(stageBadSha), false, 'failed stageDir must be cleaned up');
+
+    // 3. AbortSignal cancellation cleans up stageDir
+    const stageAbort = path.join(tmp, 'stage-abort');
+    const ac = new AbortController();
+    const slowFetcher = async (_url, { signal }) => {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 5_000);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          },
+          { once: true },
+        );
+      });
+      return makeFakeResponse(200, {});
+    };
+    const pendingInstall = installDshIntoSlot({
+      version: '0.3.3',
+      stageDir: stageAbort,
+      registries: ['https://reg.example.test'],
+      signal: ac.signal,
+      fetcher: slowFetcher,
+    });
+    setTimeout(() => ac.abort(), 40);
+    await assert.rejects(() => pendingInstall, (err) => err?.name === 'AbortError');
+    assert.equal(fs.existsSync(stageAbort), false, 'cancelled stageDir must be cleaned up');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-node-supervisor resolveWorkerResourceLimits enforces safe bounds and RAM scaling', async () => {
+  const { resolveWorkerResourceLimits } = await import('./ios-node-supervisor.mjs');
+  const GiB = 1024 * 1024 * 1024;
+
+  // Dynamic RAM defaults
+  assert.deepEqual(resolveWorkerResourceLimits({ env: {}, totalMemBytes: 3 * GiB }), {
+    maxOldGenerationSizeMb: 256,
+    maxYoungGenerationSizeMb: 32,
+  });
+  assert.deepEqual(resolveWorkerResourceLimits({ env: {}, totalMemBytes: 4 * GiB }), {
+    maxOldGenerationSizeMb: 320,
+    maxYoungGenerationSizeMb: 32,
+  });
+  assert.deepEqual(resolveWorkerResourceLimits({ env: {}, totalMemBytes: 8 * GiB }), {
+    maxOldGenerationSizeMb: 384,
+    maxYoungGenerationSizeMb: 32,
+  });
+
+  // Environment override clamping [192, 512] and [16, 64]
+  assert.deepEqual(
+    resolveWorkerResourceLimits({
+      env: { GB_IOS_WORKER_MAX_OLD_MB: '64', GB_IOS_WORKER_MAX_YOUNG_MB: '4' },
+      totalMemBytes: 8 * GiB,
+    }),
+    { maxOldGenerationSizeMb: 192, maxYoungGenerationSizeMb: 16 },
+  );
+  assert.deepEqual(
+    resolveWorkerResourceLimits({
+      env: { GB_IOS_WORKER_MAX_OLD_MB: '2048', GB_IOS_WORKER_MAX_YOUNG_MB: '256' },
+      totalMemBytes: 8 * GiB,
+    }),
+    { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 },
+  );
+  assert.deepEqual(
+    resolveWorkerResourceLimits({
+      env: { GB_IOS_WORKER_MAX_OLD_MB: '448' },
+      totalMemBytes: 8 * GiB,
+    }),
+    { maxOldGenerationSizeMb: 448, maxYoungGenerationSizeMb: 32 },
+  );
+});
+
+test('ios-node-supervisor handles /v1/worker/install-dsh concurrency, cancel, and /v1/worker/gc', async () => {
+  const { createSupervisorServer } = await import('./ios-node-supervisor.mjs');
+  const token = 'supervisor-install-gc-test-token';
+  const postedToWorker = [];
+  const emittedEvents = [];
+
+  let releaseFirstInstall = null;
+  const fakeInstallDsh = async ({ version, stageDir, signal, onProgress }) => {
+    onProgress?.({ phase: 'resolve', percent: 25, message: `Resolving ${version}` });
+    await new Promise((resolve, reject) => {
+      releaseFirstInstall = resolve;
+      signal?.addEventListener(
+        'abort',
+        () => {
+          const e = new Error('cancelled');
+          e.name = 'AbortError';
+          reject(e);
+        },
+        { once: true },
+      );
+    });
+    onProgress?.({ phase: 'done', percent: 100, message: 'done' });
+    return { ok: true, version, stageDir, packageCount: 3 };
+  };
+
+  const server = createSupervisorServer(token, {
+    installDsh: fakeInstallDsh,
+    onEvent: (type, data) => emittedEvents.push({ type, data }),
+    getActiveWorker: () => ({
+      postMessage(msg) {
+        postedToWorker.push(msg);
+      },
+    }),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const authHeaders = {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    };
+
+    // 1. Unauthorized /v1/worker/gc must return 401
+    const unauthGc = await fetch(`${base}/v1/worker/gc`, { method: 'POST', body: '{}' });
+    assert.equal(unauthGc.status, 401);
+
+    // 2. Authorized /v1/worker/gc notifies active worker and returns memoryUsage
+    const gcRes = await fetch(`${base}/v1/worker/gc`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ reason: 'thermal_critical' }),
+    });
+    assert.equal(gcRes.status, 200);
+    const gcBody = await gcRes.json();
+    assert.equal(gcBody.ok, true);
+    assert.equal(gcBody.workerNotified, true);
+    assert.ok(gcBody.memoryUsage && typeof gcBody.memoryUsage.rss === 'number');
+    assert.deepEqual(postedToWorker, [{ type: 'gc', reason: 'thermal_critical' }]);
+
+    // 3. Start install #1 -> concurrent install #2 must be rejected with 409 -> cancel aborts #1 cleanly
+    const install1Promise = fetch(`${base}/v1/worker/install-dsh`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ version: '0.3.5', stageDir: '/tmp/stage-1' }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const install2Res = await fetch(`${base}/v1/worker/install-dsh`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ version: '0.3.5', stageDir: '/tmp/stage-2' }),
+    });
+    assert.equal(install2Res.status, 409);
+    const install2Body = await install2Res.json();
+    assert.equal(install2Body.error, 'install_in_progress');
+
+    const cancelRes = await fetch(`${base}/v1/worker/install-dsh/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelBody = await cancelRes.json();
+    assert.equal(cancelBody.cancelled, true);
+
+    const install1Res = await install1Promise;
+    const install1Body = await install1Res.json();
+    assert.equal(install1Body.ok, false);
+    assert.equal(install1Body.cancelled, true);
+
+    // 4. Subsequent install after cancellation succeeds cleanly and emits progress events
+    const install3Promise = fetch(`${base}/v1/worker/install-dsh`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ version: '0.3.6', stageDir: '/tmp/stage-3' }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    releaseFirstInstall?.();
+    const install3Res = await install3Promise;
+    assert.equal(install3Res.status, 200);
+    const install3Body = await install3Res.json();
+    assert.equal(install3Body.ok, true);
+    assert.equal(install3Body.version, '0.3.6');
+    assert.ok(emittedEvents.some((e) => e.type === 'upgrade_progress' && e.data.version === '0.3.6'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

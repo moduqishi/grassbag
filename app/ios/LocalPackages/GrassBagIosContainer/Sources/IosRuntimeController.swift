@@ -73,7 +73,17 @@ public final class IosRuntimeController {
 
   private var bootstrapActive: Bool = false
   private var bootstrapCancelled: Bool = false
+  private var upgradeInstallActive: Bool = false
   private var activeDownloadTask: URLSessionDataTask?
+  private var thermalReliefLevel: Int = 0
+  private var lastGcRequestAt: Date = .distantPast
+  private let ishBootLock = NSLock()
+  private var cachedHomeSizeKb: Int?
+  private var cachedHomeSizeAt: Date?
+  private static let homeSizeCacheTtlSeconds: TimeInterval = 30.0
+  private static let semverStrictRegex = try! NSRegularExpression(
+    pattern: "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?$"
+  )
 
   private final class BackgroundTaskBox {
     private let lock = NSLock()
@@ -205,6 +215,12 @@ public final class IosRuntimeController {
       name: UIApplication.didEnterBackgroundNotification,
       object: nil
     )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(onMemoryWarningNotification),
+      name: UIApplication.didReceiveMemoryWarningNotification,
+      object: nil
+    )
   }
 
   deinit {
@@ -232,6 +248,15 @@ public final class IosRuntimeController {
       if !isDigit && !isLowerHex { return false }
     }
     return true
+  }
+
+  private static func isValidSemver(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128,
+          !value.contains(".."), !value.contains("/"), !value.contains("\\") else {
+      return false
+    }
+    let range = NSRange(value.startIndex..<value.endIndex, in: value)
+    return semverStrictRegex.firstMatch(in: value, options: [], range: range) != nil
   }
 
   private static func isValidApkPackageName(_ name: String) -> Bool {
@@ -441,7 +466,9 @@ public final class IosRuntimeController {
       let changed = (metered != self.isMeteredNetwork)
       self.isMeteredNetwork = metered
       self.stateLock.unlock()
-      GbIshBridge.shared.refreshSystemDns()
+      if GbIshBridge.shared.isBooted {
+        GbIshBridge.shared.refreshSystemDns()
+      }
       if changed {
         self.emit("network_changed", [:])
       }
@@ -469,7 +496,7 @@ public final class IosRuntimeController {
 
   @objc private func onAppDidEnterBackground() {
     stateLock.lock()
-    let hasActiveRuntimeWork = engineRunning || bootstrapActive || activeDownloadTask != nil
+    let hasActiveRuntimeWork = engineRunning || bootstrapActive || upgradeInstallActive || activeDownloadTask != nil
     stateLock.unlock()
     jobLock.lock()
     let hasActiveJobs = !activeIshJobs.isEmpty
@@ -510,7 +537,9 @@ public final class IosRuntimeController {
 
   @objc private func onAppWillEnterForeground() {
     endBackgroundKeepAliveWindow()
-    GbIshBridge.shared.refreshSystemDns()
+    if GbIshBridge.shared.isBooted {
+      GbIshBridge.shared.refreshSystemDns()
+    }
     stateLock.lock()
     let wasRunning = engineRunning
     stateLock.unlock()
@@ -518,6 +547,50 @@ public final class IosRuntimeController {
       workerQueue.async { [weak self] in
         _ = self?.ensureLocalEngineHealthy(trigger: "foreground", allowRestart: true)
       }
+    }
+  }
+
+  @objc private func onMemoryWarningNotification() {
+    handleMemoryPressure()
+  }
+
+  public func handleMemoryPressure() {
+    let shouldNotify: Bool
+    stateLock.lock()
+    let now = Date()
+    if now.timeIntervalSince(lastGcRequestAt) >= 2.0 {
+      lastGcRequestAt = now
+      shouldNotify = true
+    } else {
+      shouldNotify = false
+    }
+    stateLock.unlock()
+
+    guard shouldNotify else { return }
+    appendLog("[grassbag-ios] 收到系统内存压力警告，正在请求 NodeMobile Supervisor 执行 GC 回收")
+    workerQueue.async { [weak self] in
+      guard let self else { return }
+      guard GbNodeMobileBridge.shared.isStarted && self.currentSupervisorPort() > 0 else { return }
+      _ = self.callSupervisor(
+        method: "POST",
+        path: "/v1/worker/gc",
+        body: ["reason": "memory_pressure"],
+        timeoutSec: 4.0
+      )
+    }
+  }
+
+  public func setThermalReliefLevel(_ level: Int) {
+    let clamped = max(0, min(3, level))
+    stateLock.lock()
+    let prev = thermalReliefLevel
+    thermalReliefLevel = clamped
+    stateLock.unlock()
+    if prev != clamped {
+      appendLog("[grassbag-ios] 温控降载等级已切换：\(prev) -> \(clamped)")
+    }
+    if clamped >= 2 {
+      handleMemoryPressure()
     }
   }
 
@@ -556,14 +629,27 @@ public final class IosRuntimeController {
     return fm.fileExists(atPath: binJs.path)
   }
 
-  private func readInstalledDshVersion(slot: String) -> String? {
-    let pkg = slotDirectory(slot).appendingPathComponent("node_modules/@deepseek-ai/dsh/package.json")
+  private func readInstalledDshPackageInfo(at slotRoot: URL) -> (name: String, version: String, hasBin: Bool)? {
+    let dshDir = slotRoot.appendingPathComponent("node_modules/@deepseek-ai/dsh", isDirectory: true)
+    let pkg = dshDir.appendingPathComponent("package.json")
     guard let data = try? Data(contentsOf: pkg),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let name = obj["name"] as? String, !name.isEmpty,
           let ver = obj["version"] as? String, !ver.isEmpty else {
       return nil
     }
-    return ver
+    let binJs = dshDir.appendingPathComponent("lib/bin.js")
+    var isDir: ObjCBool = false
+    let hasBin = fm.fileExists(atPath: binJs.path, isDirectory: &isDir) && !isDir.boolValue
+    return (name: name, version: ver, hasBin: hasBin)
+  }
+
+  private func readInstalledDshVersion(at slotRoot: URL) -> String? {
+    return readInstalledDshPackageInfo(at: slotRoot)?.version
+  }
+
+  private func readInstalledDshVersion(slot: String) -> String? {
+    return readInstalledDshVersion(at: slotDirectory(slot))
   }
 
   private func readInstalledBridgeInfo() -> (version: String, sha256: String, state: String) {
@@ -588,7 +674,25 @@ public final class IosRuntimeController {
     return (ver, installedSha, state)
   }
 
-  private func calculateHomeSizeKb() -> Int {
+  private func invalidateHomeSizeCache() {
+    stateLock.lock()
+    cachedHomeSizeKb = nil
+    cachedHomeSizeAt = nil
+    stateLock.unlock()
+  }
+
+  private func calculateHomeSizeKb(forceRefresh: Bool = false) -> Int {
+    let now = Date()
+    if !forceRefresh {
+      stateLock.lock()
+      if let cached = cachedHomeSizeKb,
+         let cachedAt = cachedHomeSizeAt,
+         now.timeIntervalSince(cachedAt) < Self.homeSizeCacheTtlSeconds {
+        stateLock.unlock()
+        return cached
+      }
+      stateLock.unlock()
+    }
     guard let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
       return 0
     }
@@ -601,7 +705,12 @@ public final class IosRuntimeController {
         bytes += Int64(sz)
       }
     }
-    return Int(bytes / 1024)
+    let kb = Int(bytes / 1024)
+    stateLock.lock()
+    cachedHomeSizeKb = kb
+    cachedHomeSizeAt = now
+    stateLock.unlock()
+    return kb
   }
 
   private func computeDownloadEstimate(manifest: [String: Any]?, slotOk: Bool = false) -> (total: Int64, remaining: Int64, hasPartial: Bool) {
@@ -665,6 +774,7 @@ public final class IosRuntimeController {
     let proxyOn = useSystemProxy
     let toolkits = installedToolkits
     let tkComplete = toolkitInventoryComplete
+    let thermalLevel = thermalReliefLevel
     stateLock.unlock()
 
     let slotOk = isSlotExtracted(curSlot)
@@ -748,6 +858,7 @@ public final class IosRuntimeController {
       "toolkitInventoryComplete": tkComplete,
       "deviceAbi": "arm64",
       "sdkInt": osMajor,
+      "thermalReliefLevel": thermalLevel,
     ]
     if let e = err, !e.isEmpty {
       map["engineError"] = e
@@ -758,7 +869,6 @@ public final class IosRuntimeController {
   private func emitRuntimeState() {
     let snap = getStatus()
     emit("runtime.state", snap)
-    emit("engine_state", ["engineState": snap["engineState"] ?? "stopped", "engineRunning": snap["engineRunning"] ?? false])
   }
 
   // MARK: - Bootstrap, Resumable Download & SHA-256 Verification
@@ -1395,7 +1505,8 @@ public final class IosRuntimeController {
 
   public func cancelBootstrap() -> [String: Any] {
     stateLock.lock()
-    let wasActive = bootstrapActive || activeDownloadTask != nil
+    let wasUpgrade = upgradeInstallActive
+    let wasActive = bootstrapActive || upgradeInstallActive || activeDownloadTask != nil
     if wasActive {
       bootstrapCancelled = true
     }
@@ -1403,8 +1514,21 @@ public final class IosRuntimeController {
     activeDownloadTask = nil
     stateLock.unlock()
     task?.cancel()
+    if wasUpgrade && GbNodeMobileBridge.shared.isStarted && currentSupervisorPort() > 0 {
+      workerQueue.async { [weak self] in
+        _ = self?.callSupervisor(method: "POST", path: "/v1/worker/install-dsh/cancel", body: [:], timeoutSec: 3.0)
+      }
+    }
     if wasActive {
-      emit("runtime_progress", ["percent": 0, "message": "正在暂停下载，将保留断点进度…", "stage": "", "canCancel": false])
+      emit(
+        "runtime_progress",
+        [
+          "percent": 0,
+          "message": wasUpgrade ? "正在取消 DSH 核心更新…" : "正在暂停下载，将保留断点进度…",
+          "stage": "",
+          "canCancel": false,
+        ]
+      )
       emitRuntimeState()
     }
     return IosRuntimeDownloadPolicy.buildCancelBootstrapResult(wasActive: wasActive)
@@ -1519,6 +1643,7 @@ public final class IosRuntimeController {
         return ["ok": false, "error": errStr, "status": getStatus()]
       }
       emit("runtime_progress", ["percent": 100, "message": "本机容器与 DSH 引擎准备就绪", "stage": "done", "canCancel": false])
+      invalidateHomeSizeCache()
       return ["ok": true, "status": getStatus()]
     } catch {
       let msg = error.localizedDescription
@@ -1591,6 +1716,82 @@ public final class IosRuntimeController {
     }
   }
 
+  private func ensureSupervisorRunning() throws {
+    if let manifest = loadBundledManifest(),
+       !fm.fileExists(atPath: shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path) {
+      try syncBundledOverlaysIfNeeded(manifest: manifest)
+    }
+
+    // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env`
+    startNativeRpcServer()
+    let rpcPort = activeRpcPort()
+    let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
+    try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
+
+    // 2. Boot NodeMobile 24 Supervisor thread once per process
+    stateLock.lock()
+    if supervisorPort == 0 {
+      supervisorPort = Self.allocateFreeLoopbackPort()
+    }
+    let supPort = supervisorPort
+    stateLock.unlock()
+
+    let supScript = shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path
+    try GbNodeMobileBridge.shared.startSupervisor(
+      withScriptPath: supScript,
+      homeDir: homeDir.path,
+      tmpDir: sharedTmpDir.path,
+      supervisorPort: supPort,
+      supervisorToken: supervisorToken,
+      nativeRpcPort: rpcPort,
+      nativeRpcToken: nativeRpcToken
+    )
+
+    if !waitForSupervisorHealth(timeoutSec: 8.0) {
+      throw NSError(
+        domain: "GrassBagIosContainer",
+        code: 2102,
+        userInfo: [NSLocalizedDescriptionKey: "NodeMobile 24 宿主守护线程响应超时"]
+      )
+    }
+  }
+
+  /// Lazily boots the embedded iSH-ARM64 Alpine Linux kernel ONLY when a caller actually
+  /// executes a guest command (`/v1/ish/exec-stream`), opens an interactive terminal (`startLocalShell`),
+  /// or installs Alpine packages (`installToolkit`). Normal chat/login never boots iSH.
+  private func ensureIshBooted() throws {
+    if GbIshBridge.shared.isBooted {
+      return
+    }
+    ishBootLock.lock()
+    defer { ishBootLock.unlock() }
+    if GbIshBridge.shared.isBooted {
+      return
+    }
+    guard isContainerExtracted() else {
+      throw NSError(
+        domain: "GrassBagIosContainer",
+        code: 2101,
+        userInfo: [NSLocalizedDescriptionKey: "请先初始化并启动本机 DSH 容器"]
+      )
+    }
+    startNativeRpcServer()
+    let rpcPort = activeRpcPort()
+    let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
+    try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
+
+    try GbIshBridge.shared.boot(
+      withRootPath: alpineRootfsDir.path,
+      hostHomePath: homeDir.path,
+      hostDocumentsPath: sharedDocumentsDir.path,
+      hostSharedTmpPath: sharedTmpDir.path,
+      dnsResolvConfPath: dnsResolvFile.path,
+      rpcEnvFilePath: rpcEnvFile.path
+    )
+    GbIshBridge.shared.reassertSignalHandlers()
+    appendLog("[grassbag-ios] iSH-ARM64 Alpine 容器已按需懒启动")
+  }
+
   private func startEngineSync() -> [String: Any] {
     engineLifecycleLock.lock()
     defer { engineLifecycleLock.unlock() }
@@ -1638,61 +1839,17 @@ public final class IosRuntimeController {
     stateLock.unlock()
     emitRuntimeState()
 
-    // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env`
-    startNativeRpcServer()
-    let rpcPort = activeRpcPort()
-    let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
-    try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
-
-    // 2. Boot NodeMobile 24 Supervisor thread once per process FIRST (before iSH installs its SIGUSR1 handler)
-    stateLock.lock()
-    if supervisorPort == 0 {
-      supervisorPort = Self.allocateFreeLoopbackPort()
-    }
-    let supPort = supervisorPort
-    stateLock.unlock()
-    let supScript = shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path
+    // 1-2. Ensure Native RPC server & NodeMobile 24 Supervisor thread are running.
+    //      iSH-ARM64 Alpine Linux is intentionally NOT booted here (strictly lazy-booted on demand).
     do {
-      try GbNodeMobileBridge.shared.startSupervisor(
-        withScriptPath: supScript,
-        homeDir: homeDir.path,
-        tmpDir: sharedTmpDir.path,
-        supervisorPort: supPort,
-        supervisorToken: supervisorToken,
-        nativeRpcPort: rpcPort,
-        nativeRpcToken: nativeRpcToken
-      )
+      try ensureSupervisorRunning()
     } catch {
       let msg = error.localizedDescription.isEmpty ? "启动 NodeMobile 24 引擎失败" : error.localizedDescription
       failEngineStart(msg)
       return ["ok": false, "error": msg]
     }
 
-    // Wait up to 8s for supervisor health endpoint
-    if !waitForSupervisorHealth(timeoutSec: 8.0) {
-      let msg = "NodeMobile 24 宿主守护线程响应超时"
-      failEngineStart(msg)
-      return ["ok": false, "error": msg]
-    }
-
-    // 3. Boot embedded iSH-ARM64 Alpine Linux kernel & re-assert iSH's non-SA_RESTART SIGUSR1 handler
-    do {
-      try GbIshBridge.shared.boot(
-        withRootPath: alpineRootfsDir.path,
-        hostHomePath: homeDir.path,
-        hostDocumentsPath: sharedDocumentsDir.path,
-        hostSharedTmpPath: sharedTmpDir.path,
-        dnsResolvConfPath: dnsResolvFile.path,
-        rpcEnvFilePath: rpcEnvFile.path
-      )
-      GbIshBridge.shared.reassertSignalHandlers()
-    } catch {
-      let msg = error.localizedDescription.isEmpty ? "启动 iSH-ARM64 Alpine 容器失败" : error.localizedDescription
-      failEngineStart(msg)
-      return ["ok": false, "error": msg]
-    }
-
-    // 4. Ask supervisor to launch `@deepseek-ai/dsh` + `dsh-gbridge` Worker
+    // 3. Ask supervisor to launch `@deepseek-ai/dsh` + `dsh-gbridge` Worker
     let proxyUrl = proxyEnabled ? resolveSystemHttpProxyUrl() : ""
     let startBody: [String: Any] = [
       "engineDir": slotDirectory(curSlot).path,
@@ -1765,7 +1922,7 @@ public final class IosRuntimeController {
     let finalWeb = dshWebUrl
     stateLock.unlock()
 
-    appendLog("[grassbag-ios] 本机 DSH v\(installedVer) + Alpine 容器已就绪 (\(finalHttp))")
+    appendLog("[grassbag-ios] 本机 DSH v\(installedVer) 已就绪（iSH 容器按需懒启动）(\(finalHttp))")
     emit("engine_ready", [
       "bridgeSocketPath": "",
       "bridgeHttpUrl": finalHttp,
@@ -1865,8 +2022,8 @@ public final class IosRuntimeController {
     return out
   }
 
-  private func probeGbridgeCapabilities(baseUrl: String, token: String) -> Bool {
-    guard let url = URL(string: "\(baseUrl)/gbridge/v1/capabilities") else { return false }
+  private func probeGbridgeCapabilitiesInfo(baseUrl: String, token: String) -> (ok: Bool, dshVersion: String?) {
+    guard let url = URL(string: "\(baseUrl)/gbridge/v1/capabilities") else { return (false, nil) }
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.6)
     if !token.isEmpty {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1878,14 +2035,27 @@ public final class IosRuntimeController {
 
     let sem = DispatchSemaphore(value: 0)
     var ok = false
-    session.dataTask(with: req) { _, resp, _ in
+    var detectedVersion: String?
+    session.dataTask(with: req) { data, resp, _ in
       if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
         ok = true
+        if let data,
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let ver = obj["dshVersion"] as? String {
+          let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty {
+            detectedVersion = trimmed
+          }
+        }
       }
       sem.signal()
     }.resume()
     _ = sem.wait(timeout: .now() + 1.8)
-    return ok
+    return (ok, detectedVersion)
+  }
+
+  private func probeGbridgeCapabilities(baseUrl: String, token: String) -> Bool {
+    return probeGbridgeCapabilitiesInfo(baseUrl: baseUrl, token: token).ok
   }
 
   // MARK: - Maintenance, A/B Upgrade, Rollback, Toolkits & Backups
@@ -1920,6 +2090,7 @@ public final class IosRuntimeController {
     let v8Cache = homeDir.appendingPathComponent(".cache/v8-compile-cache")
     freedBytes += directoryBytes(v8Cache)
     try? fm.removeItem(at: v8Cache)
+    invalidateHomeSizeCache()
     emitRuntimeState()
     return ["ok": true, "freedKb": freedBytes / 1024, "status": getStatus()]
   }
@@ -2013,6 +2184,7 @@ public final class IosRuntimeController {
             }
             try sha.write(to: pkgRoot.appendingPathComponent(".gbridge-sha256"), atomically: true, encoding: .utf8)
             try self.replaceDirectoryAtomically(from: pkgRoot, to: self.gbridgeDir)
+            self.invalidateHomeSizeCache()
             self.emit("runtime_progress", ["percent": 100, "message": "连接桥热更新完成", "stage": "", "canCancel": false])
             self.stateLock.lock()
             let wasRunning = self.engineRunning
@@ -2029,51 +2201,248 @@ public final class IosRuntimeController {
           }
         }
 
-        // Standard A/B DSH core slot refresh from current verified runtime engine archive
+        // Real A/B DSH core upgrade via native ARM64 NodeMobile installer (0% iSH dependency).
+        // NEVER re-extract bundled `engineInit` archive to fake an upgrade!
+        let targetVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidSemver(targetVersion) else {
+          return ["ok": false, "error": "目标 DSH 版本号格式无效：\(targetVersion)"]
+        }
+
+        if let unsupported = GbNodeMobileBridge.shared.unsupportedReason {
+          return ["ok": false, "error": unsupported]
+        }
+
         self.stateLock.lock()
+        if self.bootstrapActive || self.upgradeInstallActive {
+          self.stateLock.unlock()
+          return ["ok": false, "error": "本机运行时正在部署或更新中，请稍候"]
+        }
         let curSlot = self.activeSlot
         let nextSlot = (curSlot == "slot-a") ? "slot-b" : "slot-a"
+        let oldLkgSlot = self.lkgSlot
+        let oldCanRollback = self.canRollback
+        let oldPrevVer = self.dshPrevVersion
         self.stateLock.unlock()
 
-        let prevVer = self.readInstalledDshVersion(slot: curSlot) ?? ""
-        guard let manifest else {
-          return ["ok": false, "error": "缺少运行时清单"]
+        let curInfo = self.readInstalledDshPackageInfo(at: self.slotDirectory(curSlot))
+        let curVer = curInfo?.version ?? ""
+        if curInfo?.name == "@deepseek-ai/dsh",
+           curVer == targetVersion,
+           curInfo?.hasBin == true {
+          return [
+            "ok": true,
+            "alreadyInstalled": true,
+            "dshVersion": curVer,
+            "message": "当前已是 DSH v\(curVer)，无需重复更新",
+            "status": self.getStatus(),
+          ]
         }
-        do {
-          let engineTar = try self.acquireArtifactArchive(
-            key: "engineInit",
-            label: "DSH 核心包",
-            manifest: manifest,
-            pctStart: 10,
-            pctEnd: 75
-          )
-          self.emit("runtime_progress", ["percent": 82, "message": "正在写入备用槽位 \(nextSlot)…", "stage": "upgrade_extract", "canCancel": false])
-          let stage = self.slotsDir.appendingPathComponent("\(nextSlot).stage.\(UUID().uuidString)")
-          defer { try? self.fm.removeItem(at: stage) }
-          try IosTarGzExtractor.extractTarGz(from: engineTar, to: stage)
-          let dest = self.slotDirectory(nextSlot)
-          try self.replaceDirectoryAtomically(from: stage, to: dest)
 
+        let minUpgradeBytes: Int64 = 128 * 1024 * 1024
+        if let avail = self.availableDiskBytes(for: self.slotsDir), avail < minUpgradeBytes {
+          let availMB = max(0, avail / (1024 * 1024))
+          return ["ok": false, "error": "可用存储空间不足（升级 DSH v\(targetVersion) 至少需要 128 MB，当前约 \(availMB) MB）"]
+        }
+
+        self.stateLock.lock()
+        self.bootstrapActive = true
+        self.upgradeInstallActive = true
+        self.bootstrapCancelled = false
+        self.stateLock.unlock()
+        self.emitRuntimeState()
+
+        let clearUpgradeFlags = {
           self.stateLock.lock()
-          self.lkgSlot = curSlot
-          self.activeSlot = nextSlot
-          self.canRollback = true
-          self.dshPrevVersion = prevVer
+          self.bootstrapActive = false
+          self.upgradeInstallActive = false
+          self.bootstrapCancelled = false
+          self.stateLock.unlock()
+        }
+
+        let stage = self.slotsDir.appendingPathComponent("\(nextSlot).stage.\(UUID().uuidString)")
+        defer {
+          try? self.fm.removeItem(at: stage)
+          clearUpgradeFlags()
+        }
+
+        do {
+          if let manifest {
+            try self.syncBundledOverlaysIfNeeded(manifest: manifest)
+          }
+          try self.ensureSupervisorRunning()
+        } catch {
+          clearUpgradeFlags()
+          self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+          self.emitRuntimeState()
+          let msg = error.localizedDescription.isEmpty ? "无法启动 NodeMobile 宿主守护线程" : error.localizedDescription
+          return ["ok": false, "error": msg]
+        }
+
+        self.emit("runtime_progress", [
+          "percent": 6,
+          "message": "正在通过原生 NodeMobile 安装 DSH v\(targetVersion)…",
+          "stage": "upgrade_download",
+          "canCancel": true,
+        ])
+        self.appendLog("[grassbag-ios] 开始 A/B 核心升级：v\(curVer.isEmpty ? "unknown" : curVer) -> v\(targetVersion) (targetSlot=\(nextSlot))")
+
+        let installResp = self.callSupervisor(
+          method: "POST",
+          path: "/v1/worker/install-dsh",
+          body: [
+            "version": targetVersion,
+            "stageDir": stage.path,
+          ],
+          timeoutSec: 300.0
+        )
+
+        self.stateLock.lock()
+        let wasCancelled = self.bootstrapCancelled
+        self.stateLock.unlock()
+        if wasCancelled || (installResp?["cancelled"] as? Bool) == true {
+          try? self.fm.removeItem(at: stage)
+          clearUpgradeFlags()
+          self.emit("runtime_progress", ["percent": 0, "message": "已取消 DSH 更新", "stage": "", "canCancel": false])
+          self.emitRuntimeState()
+          return ["ok": false, "cancelled": true, "error": "已取消 DSH 更新"]
+        }
+
+        guard let installResp, (installResp["ok"] as? Bool) == true else {
+          try? self.fm.removeItem(at: stage)
+          clearUpgradeFlags()
+          let errMsg = (installResp?["error"] as? String) ?? "通过原生 NodeMobile 下载安装 DSH v\(targetVersion) 失败"
+          self.appendLog("[grassbag-ios] DSH v\(targetVersion) 安装失败：\(errMsg)")
+          self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+          self.emitRuntimeState()
+          return ["ok": false, "error": errMsg]
+        }
+
+        // Independent Swift-side verification of staged slot before touching active slot
+        self.emit("runtime_progress", [
+          "percent": 82,
+          "message": "正在独立校验 DSH v\(targetVersion) 槽位完整性…",
+          "stage": "upgrade_verify",
+          "canCancel": false,
+        ])
+        guard let stagedInfo = self.readInstalledDshPackageInfo(at: stage),
+              stagedInfo.name == "@deepseek-ai/dsh",
+              stagedInfo.version == targetVersion,
+              stagedInfo.hasBin else {
+          let actualDesc = self.readInstalledDshVersion(at: stage) ?? "缺失或缺少 lib/bin.js"
+          try? self.fm.removeItem(at: stage)
+          clearUpgradeFlags()
+          let errMsg = "DSH v\(targetVersion) 槽位独立校验失败（检测到：\(actualDesc)），已取消切换"
+          self.appendLog("[grassbag-ios] \(errMsg)")
+          self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+          self.emitRuntimeState()
+          return ["ok": false, "error": errMsg]
+        }
+
+        let dest = self.slotDirectory(nextSlot)
+        let rollbackToPreviousSlot: (String) -> [String: Any] = { reason in
+          self.appendLog("[grassbag-ios] 升级至 DSH v\(targetVersion) 校验失败（\(reason)），正在自动回滚至 \(curSlot) (v\(curVer))…")
+          self.emit("runtime_progress", [
+            "percent": 0,
+            "message": "升级验证失败，正在自动回滚至原版本…",
+            "stage": "upgrade_rollback",
+            "canCancel": false,
+          ])
+          self.stateLock.lock()
+          self.activeSlot = curSlot
+          self.lkgSlot = oldLkgSlot
+          self.canRollback = oldCanRollback
+          self.dshPrevVersion = oldPrevVer
           self.savePersistedState()
-          let wasRunning = self.engineRunning
           self.stateLock.unlock()
 
-          self.emit("runtime_progress", ["percent": 100, "message": "已切换至 \(nextSlot)", "stage": "", "canCancel": false])
-          if wasRunning {
-            _ = self.stopEngineSync()
-            return self.startEngineSync()
+          _ = self.stopEngineSync()
+          try? self.fm.removeItem(at: stage)
+          if oldLkgSlot != nextSlot {
+            try? self.fm.removeItem(at: dest)
           }
-          self.emitRuntimeState()
-          return ["ok": true, "status": self.getStatus()]
-        } catch {
+          self.invalidateHomeSizeCache()
+          _ = self.startEngineSync()
+          clearUpgradeFlags()
           self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
-          return ["ok": false, "error": error.localizedDescription]
+          self.emitRuntimeState()
+          let prevDisplay = curVer.isEmpty ? curSlot : "v\(curVer)"
+          return [
+            "ok": false,
+            "rolledBack": true,
+            "error": "升级至 DSH v\(targetVersion) 验证失败（\(reason)），已自动回滚至 \(prevDisplay)",
+            "status": self.getStatus(),
+          ]
         }
+
+        do {
+          self.emit("runtime_progress", [
+            "percent": 88,
+            "message": "正在原子切换至备用槽位 \(nextSlot)…",
+            "stage": "upgrade_switch",
+            "canCancel": false,
+          ])
+          try self.replaceDirectoryAtomically(from: stage, to: dest)
+        } catch {
+          try? self.fm.removeItem(at: stage)
+          clearUpgradeFlags()
+          self.emit("runtime_progress", ["percent": 0, "message": "", "stage": "", "canCancel": false])
+          self.emitRuntimeState()
+          return ["ok": false, "error": "原子替换备用槽位失败：\(error.localizedDescription)"]
+        }
+
+        self.stateLock.lock()
+        self.lkgSlot = curSlot
+        self.activeSlot = nextSlot
+        self.canRollback = true
+        self.dshPrevVersion = curVer
+        self.savePersistedState()
+        self.stateLock.unlock()
+        self.invalidateHomeSizeCache()
+
+        // Restart Worker on new slot and verify `/gbridge/v1/capabilities` reports `dshVersion == targetVersion`
+        self.emit("runtime_progress", [
+          "percent": 92,
+          "message": "正在重启本机引擎并验证 DSH v\(targetVersion)…",
+          "stage": "upgrade_restart",
+          "canCancel": false,
+        ])
+        _ = self.stopEngineSync()
+        let startRes = self.startEngineSync()
+        guard (startRes["ok"] as? Bool) == true else {
+          let errReason = (startRes["error"] as? String) ?? "新槽位 Worker 启动失败"
+          return rollbackToPreviousSlot(errReason)
+        }
+
+        self.stateLock.lock()
+        let liveUrl = self.bridgeHttpUrl
+        let liveTok = self.bridgeToken
+        self.stateLock.unlock()
+
+        let cap = self.probeGbridgeCapabilitiesInfo(baseUrl: liveUrl, token: liveTok)
+        guard cap.ok else {
+          return rollbackToPreviousSlot("新槽位连接桥探活失败")
+        }
+        guard cap.dshVersion == targetVersion else {
+          return rollbackToPreviousSlot("探活版本不匹配（期望 v\(targetVersion)，实际 \(cap.dshVersion ?? "unknown")）")
+        }
+
+        self.invalidateHomeSizeCache()
+        clearUpgradeFlags()
+        self.appendLog("[grassbag-ios] A/B 核心升级完成：v\(curVer.isEmpty ? "unknown" : curVer) -> v\(targetVersion) (slot=\(nextSlot))")
+        self.emit("runtime_progress", [
+          "percent": 100,
+          "message": "已切换至 DSH v\(targetVersion)（\(nextSlot)）",
+          "stage": "",
+          "canCancel": false,
+        ])
+        self.emitRuntimeState()
+        return [
+          "ok": true,
+          "dshVersion": targetVersion,
+          "previousVersion": curVer,
+          "activeSlot": nextSlot,
+          "status": self.getStatus(),
+        ]
       }
       completion(res)
     }
@@ -2094,6 +2463,7 @@ public final class IosRuntimeController {
       self.savePersistedState()
       let wasRunning = self.engineRunning
       self.stateLock.unlock()
+      self.invalidateHomeSizeCache()
 
       if wasRunning {
         _ = self.stopEngineSync()
@@ -2120,12 +2490,19 @@ public final class IosRuntimeController {
 
   public func installToolkit(id: String, packages: [String], completion: @escaping ([String: Any]) -> Void) {
     workerQueue.async {
-      if !GbIshBridge.shared.isBooted {
-        let startRes = self.startEngineSync()
-        if (startRes["ok"] as? Bool) != true {
-          completion(startRes)
+      if !self.isContainerExtracted() {
+        let bootRes = self.performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
+        if (bootRes["ok"] as? Bool) != true {
+          completion(bootRes)
           return
         }
+      }
+      do {
+        try self.ensureIshBooted()
+      } catch {
+        let msg = error.localizedDescription.isEmpty ? "启动 iSH-ARM64 Alpine 容器失败" : error.localizedDescription
+        completion(["ok": false, "error": msg])
+        return
       }
 
       // Map Debian/Ubuntu package names to Alpine `apk` equivalents where needed
@@ -2540,6 +2917,7 @@ public final class IosRuntimeController {
             restored += 1
           }
         }
+        self.invalidateHomeSizeCache()
         if wasRunning {
           _ = self.startEngineSync()
         }
@@ -2553,25 +2931,10 @@ public final class IosRuntimeController {
   // MARK: - Interactive Multi-Tab POSIX PTY (`term.*` for Flutter xterm)
 
   public func startLocalShell(tabId: String, cwd: String?, cols: Int, rows: Int) -> [String: Any] {
-    if !GbIshBridge.shared.isBooted {
-      if !isContainerExtracted() {
-        return ["ok": false, "error": "请先初始化并启动本机 DSH 容器"]
-      }
-      let rpcPort = activeRpcPort()
-      let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
-      try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
-      do {
-        try GbIshBridge.shared.boot(
-          withRootPath: alpineRootfsDir.path,
-          hostHomePath: homeDir.path,
-          hostDocumentsPath: sharedDocumentsDir.path,
-          hostSharedTmpPath: sharedTmpDir.path,
-          dnsResolvConfPath: dnsResolvFile.path,
-          rpcEnvFilePath: rpcEnvFile.path
-        )
-      } catch {
-        return ["ok": false, "error": error.localizedDescription.isEmpty ? "Alpine 容器启动失败" : error.localizedDescription]
-      }
+    do {
+      try ensureIshBooted()
+    } catch {
+      return ["ok": false, "error": error.localizedDescription.isEmpty ? "Alpine 容器启动失败" : error.localizedDescription]
     }
 
     let guestCwd: String
@@ -2673,6 +3036,15 @@ public final class IosRuntimeController {
           writer.finish()
           return
         }
+        do {
+          try self.ensureIshBooted()
+        } catch {
+          let errMsg = error.localizedDescription.isEmpty ? "Failed to lazily boot iSH-ARM64 Alpine container" : error.localizedDescription
+          writer.writeNdjson(["type": "error", "error": errMsg, "exitCode": 127])
+          writer.writeNdjson(["type": "exit", "exitCode": 127])
+          writer.finish()
+          return
+        }
         self.jobLock.lock()
         self.activeIshJobs[jobId] = IshJobEntry()
         self.jobLock.unlock()
@@ -2762,7 +3134,18 @@ public final class IosRuntimeController {
       let cols = (obj["cols"] as? NSNumber)?.int32Value ?? 80
       let rows = (obj["rows"] as? NSNumber)?.int32Value ?? 24
       let env = obj["env"] as? [String: String]
-      return .stream { writer in
+      return .stream { [weak self] writer in
+        guard let self else {
+          writer.finish()
+          return
+        }
+        do {
+          try self.ensureIshBooted()
+        } catch {
+          writer.writeNdjson(["type": "exit", "exitCode": 1])
+          writer.finish()
+          return
+        }
         let opened = GbIshBridge.shared.openPtyTab(
           tabId,
           cwd: cwd,
@@ -2847,6 +3230,20 @@ public final class IosRuntimeController {
         stateLock.unlock()
         emit("engine_web_url", ["dshWebUrl": url])
       }
+    case "upgrade_progress":
+      stateLock.lock()
+      let isUpgrading = upgradeInstallActive && !bootstrapCancelled
+      stateLock.unlock()
+      guard isUpgrading else { return }
+      let rawPct = (data["percent"] as? NSNumber)?.intValue ?? 0
+      let mappedPct = max(8, min(78, 8 + Int(Double(max(0, min(100, rawPct))) * 0.70)))
+      let msg = (data["message"] as? String) ?? "正在下载并安装 DSH 核心…"
+      emit("runtime_progress", [
+        "percent": mappedPct,
+        "message": msg,
+        "stage": "upgrade_download",
+        "canCancel": true,
+      ])
     case "worker_exited":
       let code = (data["exitCode"] as? NSNumber)?.intValue ?? 0
       stateLock.lock()

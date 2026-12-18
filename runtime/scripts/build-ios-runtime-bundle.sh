@@ -135,22 +135,49 @@ mkdir -p "$BRIDGE_STAGE"
 cp "$ROOT_DIR/packages/dsh-gbridge/package.json" "$BRIDGE_STAGE/"
 cp "$ROOT_DIR/packages/dsh-gbridge/README.md" "$BRIDGE_STAGE/" 2>/dev/null || true
 cp -R "$ROOT_DIR/packages/dsh-gbridge/lib" "$BRIDGE_STAGE/lib"
-if [[ -d "$ROOT_DIR/packages/dsh-gbridge/client" ]]; then
-  cp -R "$ROOT_DIR/packages/dsh-gbridge/client" "$BRIDGE_STAGE/client"
-fi
+for dir in presets skills locale client; do
+  if [[ -d "$ROOT_DIR/packages/dsh-gbridge/$dir" ]]; then
+    cp -R "$ROOT_DIR/packages/dsh-gbridge/$dir" "$BRIDGE_STAGE/$dir"
+  fi
+done
+for file in icon.svg cordis.patch.yml; do
+  if [[ -f "$ROOT_DIR/packages/dsh-gbridge/$file" ]]; then
+    cp "$ROOT_DIR/packages/dsh-gbridge/$file" "$BRIDGE_STAGE/$file"
+  fi
+done
+[[ -d "$BRIDGE_STAGE/lib" && -f "$BRIDGE_STAGE/lib/index.js" ]] ||
+  fail "bundled lib/index.js missing from iOS gbridge stage"
+[[ -d "$BRIDGE_STAGE/presets" && -f "$BRIDGE_STAGE/presets/xiaomajiang/cordis.patch.yml" ]] ||
+  fail "bundled preset presets/xiaomajiang/cordis.patch.yml missing from iOS gbridge stage"
+[[ -d "$BRIDGE_STAGE/skills" && -f "$BRIDGE_STAGE/skills/grassbag-miniapp-builder/SKILL.md" ]] ||
+  fail "bundled skill skills/grassbag-miniapp-builder/SKILL.md missing from iOS gbridge stage"
+[[ -d "$BRIDGE_STAGE/locale" && -f "$BRIDGE_STAGE/locale/zh.json" && -f "$BRIDGE_STAGE/locale/en.json" ]] ||
+  fail "bundled locale/*.json missing from iOS gbridge stage"
+[[ -f "$BRIDGE_STAGE/icon.svg" && -f "$BRIDGE_STAGE/cordis.patch.yml" ]] ||
+  fail "bundled icon.svg or cordis.patch.yml missing from iOS gbridge stage"
 
 if [[ "$PAYLOADS_ONLY" == "0" ]]; then
   # Package ios-shims.gbag
   SHIMS_STAGE="$WORK_DIR/ios-shims"
   mkdir -p "$SHIMS_STAGE/ios-bin"
-  cp "$ROOT_DIR"/runtime/shims/ios/*.mjs "$SHIMS_STAGE/"
+  for shim_file in "$ROOT_DIR"/runtime/shims/ios/*.mjs; do
+    [[ -f "$shim_file" ]] || continue
+    [[ "$(basename "$shim_file")" == *.test.mjs ]] && continue
+    cp "$shim_file" "$SHIMS_STAGE/"
+  done
   cp "$ROOT_DIR"/runtime/shims/ios/ios-bin/* "$SHIMS_STAGE/ios-bin/"
   chmod +x "$SHIMS_STAGE"/ios-bin/*
   if [[ -f "$ROOT_DIR/runtime/shims/ca-certificates.crt" ]]; then
     cp "$ROOT_DIR/runtime/shims/ca-certificates.crt" "$SHIMS_STAGE/ca-certificates.crt"
   fi
+  if find "$SHIMS_STAGE" -name '*.test.mjs' | grep . >/dev/null; then
+    fail "ios-shims stage must not contain *.test.mjs files"
+  fi
   SHIMS_TAR="$OUT_DIR/ios-shims.gbag"
-  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$SHIMS_STAGE" -czf "$SHIMS_TAR" .
+  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} --exclude='*.test.mjs' -C "$SHIMS_STAGE" -czf "$SHIMS_TAR" .
+  if tar -tzf "$SHIMS_TAR" | grep -E '\.test\.mjs$' >/dev/null; then
+    fail "ios-shims.gbag must not contain *.test.mjs files"
+  fi
   SHIMS_SHA="$(sha256_file "$SHIMS_TAR")"
   SHIMS_BYTES="$(file_bytes "$SHIMS_TAR")"
 

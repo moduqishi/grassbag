@@ -27,6 +27,7 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/presets/xiaomajiang/cordis.patch.yml',
   'package/presets/xiaomajiang/preset.definition.json',
   'package/presets/xiaomajiang/prompt-inject.md',
+  'package/skills/grassbag-miniapp-builder/SKILL.md',
   'package/locale/zh.json',
   'package/locale/en.json',
   'package/test/dsh-contract-roundtrip.test.mjs',

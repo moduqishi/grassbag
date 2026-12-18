@@ -2416,6 +2416,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           state.filter == SessionFilter.all &&
                           state.searchQuery.trim().isEmpty &&
                           state.sidebarWorkspaceFilter == null;
+                      final compactEmpty = MediaQuery.textScalerOf(context).scale(15) > 19 ||
+                          MediaQuery.sizeOf(context).height < 545;
                       return ValueListenableBuilder<bool>(
                         valueListenable: _searchFocused,
                         builder: (_, focused, emptyChild) => focused
@@ -2423,7 +2425,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             : emptyChild!,
                         child: Center(
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 24,
+                              vertical: compactEmpty ? 6 : 20,
+                            ),
                             child: Builder(
                               builder: (_) {
                                 if (localStep != null && state.sessions.isEmpty) {
@@ -4561,6 +4566,7 @@ class _LocalDrawerStatus extends ConsumerWidget {
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 15,
+              height: compact ? 1.2 : null,
               fontWeight: FontWeight.w600,
               color: t.text,
             ),
@@ -4569,7 +4575,7 @@ class _LocalDrawerStatus extends ConsumerWidget {
             const SizedBox(height: 5),
             Text(detail, textAlign: TextAlign.center, style: hint),
           ],
-          if (showAction) ...[const SizedBox(height: 16), action],
+          if (showAction) ...[SizedBox(height: compact ? 8 : 16), action],
         ],
       ),
     );

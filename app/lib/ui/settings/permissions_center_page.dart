@@ -653,13 +653,14 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     required List<PermissionTier> permTiers,
     required String activePermissionId,
     required Set<String> allowedPrefixes,
+    String? customHeader,
   }) {
     final sortedPrefixes = allowedPrefixes.toList(growable: false)..sort();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GrassBagGroupedSection(
-          header: 'AI 工具与终端操作权限（全平台）',
+          header: customHeader ?? 'AI 工具与终端操作权限（全平台）',
           footer: '控制助手读写工作区文件与执行终端命令的默认审批级别；敏感命令的会话级自动放行规则可在此随时撤销。',
           dividerIndent: 58,
           children: [
@@ -838,6 +839,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
           permissionTiers: s.permissionTiers,
           activePermissionId: s.activePermissionId,
           allowedPrefixes: s.sessionAllowedCommandPrefixes,
+          isLocalHost: s.activeHost.isLocal,
+          hostName: s.activeHost.name,
         ),
       ),
     );
@@ -1049,6 +1052,19 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (!watched.isLocalHost) ...[
+          _buildAiToolPermissionsSection(
+            context: context,
+            ctrl: ctrl,
+            t: t,
+            tier: tier,
+            permTiers: permTiers,
+            activePermissionId: watched.activePermissionId,
+            allowedPrefixes: watched.allowedPrefixes,
+            customHeader: '当前连接电脑（${watched.hostName}）· AI 工具与终端权限',
+          ),
+          const SizedBox(height: 16),
+        ],
         // 1. Summary Hero Card with visual readiness progress bar & 1-Tap ADB Auto-Grant CTA
         GrassBagCard(
           borderRadius: 24,
@@ -1686,18 +1702,20 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
           ],
         ),
 
-        const SizedBox(height: 16),
+        if (watched.isLocalHost) ...[
+          const SizedBox(height: 16),
 
-        // 6. Cross-platform AI Tool Permissions & Session Command Rules
-        _buildAiToolPermissionsSection(
-          context: context,
-          ctrl: ctrl,
-          t: t,
-          tier: tier,
-          permTiers: permTiers,
-          activePermissionId: watched.activePermissionId,
-          allowedPrefixes: watched.allowedPrefixes,
-        ),
+          // 6. Cross-platform AI Tool Permissions & Session Command Rules
+          _buildAiToolPermissionsSection(
+            context: context,
+            ctrl: ctrl,
+            t: t,
+            tier: tier,
+            permTiers: permTiers,
+            activePermissionId: watched.activePermissionId,
+            allowedPrefixes: watched.allowedPrefixes,
+          ),
+        ],
       ],
     );
   }

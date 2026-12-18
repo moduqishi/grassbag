@@ -37,6 +37,7 @@ import {
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
 import { EphemeralSessionManager } from './ephemeral-sessions.js';
+import { createPluginAutoUpdater } from './plugin-auto-update.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 
 let presetManagerModulePromise = null;
@@ -141,11 +142,19 @@ if (latchedAndroidEnv.unixSocket) {
   delete process.env.GBRIDGE_PHONE_TOKEN;
 }
 
-const activeUdsListeners = new Map();
-const activeLanListeners = new Map();
-let udsGenCounter = 0;
-let lanGenCounter = 0;
-let pidFileGenCounter = 0;
+const LISTENER_REGISTRY_SYM = Symbol.for('grassbag.gbridge.listenerRegistry');
+const sharedListenerRegistry = (globalThis[LISTENER_REGISTRY_SYM] ??= {
+  activeUdsListeners: new Map(),
+  activeLanListeners: new Map(),
+  udsGen: 0,
+  lanGen: 0,
+  pidGen: 0,
+});
+const activeUdsListeners = sharedListenerRegistry.activeUdsListeners;
+const activeLanListeners = sharedListenerRegistry.activeLanListeners;
+const nextUdsGen = () => ++sharedListenerRegistry.udsGen;
+const nextLanGen = () => ++sharedListenerRegistry.lanGen;
+const nextPidGen = () => ++sharedListenerRegistry.pidGen;
 
 function isLoopbackHost(rawHost) {
   const h = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -596,7 +605,10 @@ function scheduleLanTeardown(listenKey, expectedGen, { immediate = false } = {})
     }
     return closeNow();
   }
-  entry.closeTimer = setTimeout(() => { closeNow(); }, 5000);
+  const rawGrace = Number(process.env.GBRIDGE_LAN_RELOAD_GRACE_MS);
+  const graceMs = Number.isFinite(rawGrace) && rawGrace >= 1000 ? Math.min(rawGrace, 60_000) : 15_000;
+  try { entry.server?.unref?.(); } catch (err) { ignoreCleanupError(err); }
+  entry.closeTimer = setTimeout(() => { closeNow(); }, graceMs);
   entry.closeTimer.unref?.();
   return Promise.resolve();
 }
@@ -649,13 +661,14 @@ export function startLanBridgeListener(core, {
     ? Number(port)
     : 3081;
   const listenKey = `${host}:${preferredPort}`;
-  const myGen = ++lanGenCounter;
+  const myGen = nextLanGen();
   const existing = activeLanListeners.get(listenKey);
   if (existing && existing.server?.listening) {
     if (existing.closeTimer) {
       clearTimeout(existing.closeTimer);
       existing.closeTimer = null;
     }
+    try { existing.server?.ref?.(); } catch (err) { ignoreCleanupError(err); }
     existing.disposed = false;
     existing.gen = myGen;
     existing.core = core;
@@ -1206,6 +1219,19 @@ export function createGbridgeCore(ctx, options = {}) {
   // Live pairing controller wired by `apply(ctx)` (and safely usable standalone in tests).
   let pairingController = options.pairingController ?? null;
 
+  const pluginAutoUpdater = options.pluginAutoUpdater ?? createPluginAutoUpdater({
+    ctx,
+    gateway,
+    hub,
+    ephemeralSessions,
+    bridgeVersion: PKG_VERSION,
+    isLocalAndroid,
+    udsPath: capturedUnixSocket,
+    dshHome: options.dshHome,
+    ...(options.autoUpdaterOptions || {}),
+    logger,
+  });
+
   const router = new Router();
   const deps = {
     ctx,
@@ -1220,6 +1246,7 @@ export function createGbridgeCore(ctx, options = {}) {
     miniAppToolsState,
     isLocalAndroid,
     waitForLegacyImageRepair,
+    pluginAutoUpdater,
   };
   ephemeralSessions.attachRuntimeDeps(deps);
   ephemeralSessions.attachWorkingDirectoryGuard(ctx);
@@ -1340,7 +1367,7 @@ export function createGbridgeCore(ctx, options = {}) {
     sendJson(res, 200, next);
   }, { domain: 'meta' });
 
-  const myPidGen = ++pidFileGenCounter;
+  const myPidGen = nextPidGen();
   if (capturedPidFile) {
     const tmpPid = `${capturedPidFile}.tmp.${process.pid}.${myPidGen}`;
     try {
@@ -1437,6 +1464,7 @@ export function createGbridgeCore(ctx, options = {}) {
   };
 
   const dispose = ({ preserveActiveEphemeral = false } = {}) => {
+    pluginAutoUpdater?.dispose?.();
     ephemeralSessions.dispose({ preserveActive: Boolean(preserveActiveEphemeral) });
     hub.dispose();
     phoneState.dispose();
@@ -1458,6 +1486,7 @@ export function createGbridgeCore(ctx, options = {}) {
     hub,
     sdui,
     phoneState,
+    pluginAutoUpdater,
     router,
     setPairingController(ctrl) { pairingController = ctrl; },
     setLegacyImageRepairPromise(p) { legacyRepairPromise = p; },
@@ -1510,7 +1539,7 @@ function scheduleUdsTeardown(socketPath, expectedGen) {
  * Start (or hot-swap) a private `0600` Unix Domain Socket listener for Android local host UID isolation.
  */
 function startUdsListener(core, socketPath, bearerToken, logger) {
-  const myGen = ++udsGenCounter;
+  const myGen = nextUdsGen();
   const existing = activeUdsListeners.get(socketPath);
   if (existing && existing.server?.listening && existsSync(socketPath)) {
     if (existing.closeTimer) {
@@ -2111,6 +2140,7 @@ export function createPairingController(ctx, core, config = {}) {
         preferredPort,
         error: lanError,
       },
+      autoUpdate: core.pluginAutoUpdater?.getSummarySnapshot?.() ?? null,
       endpoints,
       primaryEndpoint: endpoints[0] ?? null,
     };
@@ -2172,6 +2202,25 @@ export function createPairingController(ctx, core, config = {}) {
       await startLan(nextPort, {
         deferPrevDispose: Boolean(deferPrevDispose),
         onDeferredDispose,
+      });
+      return getSnapshot();
+    }
+    if (action === 'setAutoUpdate' && core.pluginAutoUpdater) {
+      core.pluginAutoUpdater.setConfig({
+        autoUpdateBridge: typeof body?.autoUpdateBridge === 'boolean' ? body.autoUpdateBridge : undefined,
+        autoUpdatePlugins: typeof body?.autoUpdatePlugins === 'boolean' ? body.autoUpdatePlugins : undefined,
+      });
+      return getSnapshot();
+    }
+    if (action === 'checkPluginUpdates' && core.pluginAutoUpdater) {
+      await core.pluginAutoUpdater.checkForUpdates();
+      return getSnapshot();
+    }
+    if (action === 'applyPluginUpdates' && core.pluginAutoUpdater) {
+      await core.pluginAutoUpdater.applyUpdates({
+        target: typeof body?.target === 'string' ? body.target : 'all',
+        force: Boolean(body?.force),
+        detachBridgeSwap: true,
       });
       return getSnapshot();
     }

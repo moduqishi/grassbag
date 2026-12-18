@@ -1689,7 +1689,7 @@ class GbridgeClient {
   Future<Map<String, dynamic>> setSessionPermission(String sessionId, String preset) async {
     final adapter = _vanilla;
     final response = adapter != null
-        ? await adapter.executeSlashCommand(sessionId, command: '/permission $preset')
+        ? await adapter.setSessionPermission(sessionId, preset)
         : await _transport.requestJson(
             'PUT',
             '$prefix/sessions/${Uri.encodeComponent(sessionId)}/permission',
@@ -1702,7 +1702,9 @@ class GbridgeClient {
       throw GbridgeException(
         status: 422,
         code: 'gbridge/permission_error',
-        message: outcome is Map ? (outcome['text']?.toString() ?? 'DSH 拒绝切换会话权限') : 'DSH 拒绝切换会话权限',
+        message: outcome is Map
+            ? (outcome['text']?.toString() ?? 'DSH 拒绝切换会话权限')
+            : (response['text']?.toString() ?? 'DSH 拒绝切换会话权限'),
       );
     }
     return response;
@@ -2201,6 +2203,57 @@ class GbridgeClient {
       body: {
         'version': version,
         if (options != null && options.isNotEmpty) 'options': options,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> getPluginAutoUpdateStatus({bool check = false}) {
+    final v = _vanilla;
+    if (v != null) return v.getPluginAutoUpdateStatus(check: check);
+    return _transport.requestJson(
+      'GET',
+      '$prefix/system/plugin-updates',
+      query: {if (check) 'check': 'true'},
+    );
+  }
+
+  Future<Map<String, dynamic>> setPluginAutoUpdateConfig({
+    bool? autoUpdateBridge,
+    bool? autoUpdatePlugins,
+  }) {
+    final v = _vanilla;
+    if (v != null) {
+      return v.setPluginAutoUpdateConfig(
+        autoUpdateBridge: autoUpdateBridge,
+        autoUpdatePlugins: autoUpdatePlugins,
+      );
+    }
+    return _transport.requestJson(
+      'PATCH',
+      '$prefix/system/plugin-updates',
+      body: {
+        if (autoUpdateBridge != null) 'autoUpdateBridge': autoUpdateBridge,
+        if (autoUpdatePlugins != null) 'autoUpdatePlugins': autoUpdatePlugins,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> applyPluginAutoUpdates({
+    String target = 'all',
+    List<String>? names,
+    bool force = false,
+  }) {
+    final v = _vanilla;
+    if (v != null) {
+      return v.applyPluginAutoUpdates(target: target, names: names, force: force);
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/system/plugin-updates/apply',
+      body: {
+        'target': target,
+        if (names != null && names.isNotEmpty) 'names': names,
+        if (force) 'force': true,
       },
     );
   }

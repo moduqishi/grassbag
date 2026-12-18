@@ -3432,6 +3432,10 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
               presets: s.presets,
               activePresetId: s.activePresetId,
               glassTier: s.glassTier,
+              hasLockedTurns: !s.isTemporaryChat &&
+                  s.activeSessionId != null &&
+                  !s.activeSessionId!.startsWith('pending-session-') &&
+                  s.turns.isNotEmpty,
             ),
           ),
         );
@@ -3444,9 +3448,32 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
           (CupertinoIcons.person_crop_circle_fill, t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E)),
         ];
         final presets = state.presets;
+        final hasLockedTurns = state.hasLockedTurns;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (hasLockedTurns) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: t.primarySoft.withValues(alpha: 0.75),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    Icon(CupertinoIcons.info_circle_fill, size: 15, color: t.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '当前会话已开始对话，点选其他预设将自动开启新对话并设为默认',
+                        style: TextStyle(fontSize: 12, color: t.text2),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
             _SheetSectionCard(
               children: [
                 for (int i = 0; i < presets.length; i++) ...[
@@ -3485,12 +3512,20 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     ),
                     onTap: () {
                       final targetPreset = presets[i];
-                      final current = ref.read(appProvider).chatScope;
+                      final curState = ref.read(appProvider);
+                      final current = curState.chatScope;
                       Navigator.of(ctx).pop();
                       if (openingScope != current) return;
                       if (targetPreset.isBroken || targetPreset.pendingRestart) {
                         showPresetDetailSheet(context, ref, targetPreset);
                       } else {
+                        final curLocked = !curState.isTemporaryChat &&
+                            curState.activeSessionId != null &&
+                            !curState.activeSessionId!.startsWith('pending-session-') &&
+                            curState.turns.isNotEmpty;
+                        if (curLocked && targetPreset.id != curState.activePresetId) {
+                          ctrl.startNewChat();
+                        }
                         ctrl.setPreset(targetPreset.id);
                       }
                     },

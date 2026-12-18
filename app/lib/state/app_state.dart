@@ -391,6 +391,7 @@ class ManagedHost {
     String? dshLatest,
     this.dshPrevVersion = '',
     this.helperVersion,
+    this.helperLatestVersion,
     this.bridgeMode,
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
     String? containerLatest,
@@ -509,6 +510,7 @@ class ManagedHost {
   final String dshLatest;
   final String dshPrevVersion;
   final String? helperVersion;
+  final String? helperLatestVersion;
   final String? bridgeMode;
   final String containerVersion;
   final String containerLatest;
@@ -574,6 +576,14 @@ class ManagedHost {
       dshLatest != '检测中' &&
       (dshVersion != dshLatest || containerVersion != containerLatest);
 
+  bool get helperUpdateAvailable {
+    if (isLocal || !bridged) return false;
+    final cur = parseAppVersion(helperVersion ?? '');
+    final latest = parseAppVersion(helperLatestVersion ?? kBundledGbridgeVersion);
+    if (cur == null || latest == null) return false;
+    return compareAppVersions(latest, cur) > 0;
+  }
+
   /// Detect unencrypted non-LAN public `http://` endpoints per architecture §4.2 security rule.
   bool get isInsecurePublicHttp {
     if (isLocal) return false;
@@ -627,6 +637,7 @@ class ManagedHost {
     String? dshLatest,
     String? dshPrevVersion,
     String? helperVersion,
+    String? helperLatestVersion,
     String? bridgeMode,
     String? containerVersion,
     String? containerLatest,
@@ -657,6 +668,7 @@ class ManagedHost {
       dshLatest: dshLatest ?? this.dshLatest,
       dshPrevVersion: dshPrevVersion ?? this.dshPrevVersion,
       helperVersion: helperVersion ?? this.helperVersion,
+      helperLatestVersion: helperLatestVersion ?? this.helperLatestVersion,
       bridgeMode: bridgeMode ?? this.bridgeMode,
       containerVersion: containerVersion ?? this.containerVersion,
       containerLatest: containerLatest ?? this.containerLatest,
@@ -690,6 +702,7 @@ class ManagedHost {
         other.dshLatest == dshLatest &&
         other.dshPrevVersion == dshPrevVersion &&
         other.helperVersion == helperVersion &&
+        other.helperLatestVersion == helperLatestVersion &&
         other.bridgeMode == bridgeMode &&
         other.containerVersion == containerVersion &&
         other.containerLatest == containerLatest &&
@@ -720,6 +733,7 @@ class ManagedHost {
         dshLatest,
         dshPrevVersion,
         helperVersion,
+        helperLatestVersion,
         bridgeMode,
         containerVersion,
         containerLatest,
@@ -884,6 +898,8 @@ class PluginItem {
     this.clientPanelIds = const [],
     this.clientSettingsSectionIds = const [],
     this.sduiViewIds = const [],
+    this.latestVersion,
+    this.updateAvailable = false,
   });
 
   final String id;
@@ -913,6 +929,8 @@ class PluginItem {
   final List<String> clientPanelIds;
   final List<String> clientSettingsSectionIds;
   final List<String> sduiViewIds;
+  final String? latestVersion;
+  final bool updateAvailable;
 
   bool get isHiddenCore => kHiddenCorePluginBundles.contains(id);
   bool get isManagementRequired => readOnlyReason == 'management-required';
@@ -930,6 +948,8 @@ class PluginItem {
     String? version,
     bool? installed,
     List<PluginRowItem>? rows,
+    String? latestVersion,
+    bool? updateAvailable,
   }) =>
       PluginItem(
         id: id,
@@ -959,6 +979,8 @@ class PluginItem {
         clientPanelIds: clientPanelIds,
         clientSettingsSectionIds: clientSettingsSectionIds,
         sduiViewIds: sduiViewIds,
+        latestVersion: latestVersion ?? this.latestVersion,
+        updateAvailable: updateAvailable ?? this.updateAvailable,
       );
 
   @override
@@ -986,6 +1008,8 @@ class PluginItem {
         other.clientPlatform == clientPlatform &&
         other.errorCode == errorCode &&
         other.errorDiagnostic == errorDiagnostic &&
+        other.latestVersion == latestVersion &&
+        other.updateAvailable == updateAvailable &&
         listEquals(other.rows, rows) &&
         listEquals(other.overrides, overrides) &&
         listEquals(other.clientSlots, clientSlots) &&
@@ -1017,6 +1041,8 @@ class PluginItem {
         clientPlatform,
         errorCode,
         errorDiagnostic,
+        latestVersion,
+        updateAvailable,
         rows.length,
         overrides.length,
         sduiViewIds.length,
@@ -1276,6 +1302,9 @@ class GrassBagAppState {
     this.schedules = const [],
     this.marketPlugins = const [],
     this.dynamicCordis = const [],
+    this.autoUpdatePlugins = true,
+    this.checkingPluginUpdates = false,
+    this.applyingPluginUpdates = false,
     this.engineSchema = const {},
     this.engineValues = const {},
     this.presets = kPresetOptions,
@@ -1495,6 +1524,9 @@ class GrassBagAppState {
   final List<ScheduleTaskRecord> schedules;
   final List<PluginMarketEntry> marketPlugins;
   final List<DynamicCordisEntry> dynamicCordis;
+  final bool autoUpdatePlugins;
+  final bool checkingPluginUpdates;
+  final bool applyingPluginUpdates;
   final Map<String, dynamic> engineSchema;
   final Map<String, dynamic> engineValues;
   final List<PresetOption> presets;
@@ -2353,6 +2385,9 @@ class GrassBagAppState {
     List<ScheduleTaskRecord>? schedules,
     List<PluginMarketEntry>? marketPlugins,
     List<DynamicCordisEntry>? dynamicCordis,
+    bool? autoUpdatePlugins,
+    bool? checkingPluginUpdates,
+    bool? applyingPluginUpdates,
     Map<String, dynamic>? engineSchema,
     Map<String, dynamic>? engineValues,
     List<PresetOption>? presets,
@@ -2704,6 +2739,9 @@ class GrassBagAppState {
       expandedStepIds: expandedStepIds ?? this.expandedStepIds,
       tipIndex: tipIndex ?? this.tipIndex,
       plugins: plugins ?? this.plugins,
+      autoUpdatePlugins: autoUpdatePlugins ?? this.autoUpdatePlugins,
+      checkingPluginUpdates: checkingPluginUpdates ?? this.checkingPluginUpdates,
+      applyingPluginUpdates: applyingPluginUpdates ?? this.applyingPluginUpdates,
       phoneAccessibility: phoneAccessibility ?? this.phoneAccessibility,
       phoneOverlay: phoneOverlay ?? this.phoneOverlay,
       phoneShizuku: phoneShizuku ?? this.phoneShizuku,
@@ -2845,6 +2883,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Timer? _persistHostContextsTimer;
   Timer? _miniAppCatalogSyncTimer;
   Timer? _appUpdateTimer;
+  Timer? _remotePluginUpdateTimer;
   AppUpdateService _appUpdateService = const AppUpdateService();
   bool _appUpdateDownloadCancelled = false;
   DateTime? _lastDownloadProgressEmit;
@@ -7251,6 +7290,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         onboardingCompleted: prefs?['onboardingCompleted'] is bool
             ? prefs!['onboardingCompleted'] as bool
             : state.onboardingCompleted,
+        autoUpdatePlugins: prefs?['autoUpdatePlugins'] is bool
+            ? prefs!['autoUpdatePlugins'] as bool
+            : state.autoUpdatePlugins,
         skippedAppUpdateVersion: (skippedUpdateVer != null && skippedUpdateVer.isNotEmpty)
             ? skippedUpdateVer
             : state.skippedAppUpdateVersion,
@@ -7803,6 +7845,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'phoneShowGestureFx': state.phoneShowGestureFx,
           'phoneVirtualDisplayEnabled': state.phoneVirtualDisplayEnabled,
           'onboardingCompleted': state.onboardingCompleted,
+          'autoUpdatePlugins': state.autoUpdatePlugins,
           'sessionGroupMode': state.sessionGroupMode.name,
           'activeHostId': state.activeHostId,
           if (state.skippedAppUpdateVersion != null && state.skippedAppUpdateVersion!.isNotEmpty)
@@ -8235,6 +8278,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     _localConnectRetryTimer?.cancel();
     _localConnectRetryTimer = null;
+    _remotePluginUpdateTimer?.cancel();
+    _remotePluginUpdateTimer = null;
     final attemptSeq = ++_localConnectAttemptSeq;
     _connectingLocalAndroid = true;
     _connectingLocalGen = targetGen;
@@ -13620,6 +13665,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final hasStartedSession = state.activeSessionId != null &&
         !state.activeSessionId!.startsWith('pending-session-') &&
         state.turns.isNotEmpty;
+    final unstartedSessionId = (!state.isTemporaryChat &&
+            state.activeSessionId != null &&
+            !state.activeSessionId!.startsWith('pending-session-') &&
+            state.turns.isEmpty)
+        ? state.activeSessionId
+        : null;
+    if (unstartedSessionId != null) {
+      unawaited(
+        client.selectPreset({
+          'agentPreset': presetId,
+          'preset': presetId,
+          'id': presetId,
+          'sessionId': unstartedSessionId,
+        }).catchError((_) => const <String, dynamic>{}),
+      );
+    }
     state = state.copyWith(
       activePresetId: hasStartedSession || state.isTemporaryChat ? state.activePresetId : presetId,
       presets: [
@@ -14059,16 +14120,63 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> setPermission(String permId) => _setPermission(permId);
 
+  /// Dedicated setter for Settings -> General (`默认操作权限（新建对话生效）`).
+  /// Writes `permission.defaultPreset` on the connected host without mutating
+  /// any open conversation or Temporary Chat's live per-session permission.
+  Future<bool> setDefaultPermission(String permId) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机后再修改默认权限', tone: ToastTone.warn);
+      return false;
+    }
+    if (permId == 'auto') {
+      showToast('「自动」不能设为全局默认权限，请在具体对话内开启', tone: ToastTone.warn);
+      return false;
+    }
+    final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull;
+    if (perm == null) return false;
+    final myPermGen = ++_permissionSelectionGen;
+    final hostGen = _hostConnectGen;
+    bool stillOwnsChoice() =>
+        _isStillLive(client, gen: hostGen) && myPermGen == _permissionSelectionGen;
+    final applied = await _writePermissionDefault(client, permId, stillOwnsChoice);
+    if (!stillOwnsChoice() || !applied) return false;
+    _permissionSelectionGen++;
+    final updateBlankOrdinary = !state.isTemporaryChat && state.activeSessionId == null;
+    if (updateBlankOrdinary) {
+      _lastOrdinaryPermissionPick = _permissionSelectionGen;
+      _unconfirmedOrdinaryPermission = null;
+    }
+    state = state.copyWith(
+      activePermissionId: updateBlankOrdinary ? permId : state.activePermissionId,
+      permissionTiers: [
+        for (final tier in state.effectivePermissionTiers)
+          PermissionTier(
+            id: tier.id,
+            name: tier.name,
+            desc: tier.desc,
+            risky: tier.risky,
+            isDefault: tier.id == permId,
+          ),
+      ],
+    );
+    if (updateBlankOrdinary) _syncNativeChatPermissionPreset(permId);
+    showToast('默认操作权限：${perm.name}', tone: perm.risky ? ToastTone.warn : ToastTone.ok);
+    unawaited(_hydrateLiveDomains(client, skipAutoDefaultSync: true));
+    return true;
+  }
+
   Future<void> setConversationPermission(String permId) {
     final localAndroid = GrassBagNativeBridge.instance.supportsMobileContainer &&
         state.activeHost.isLocal && state.liveCapabilities?.host.isLocalAndroid == true;
-    // The ordinary home had always selected the host's default. On a blank
-    // home there is no DSH session to switch, so write/read the real default;
-    // never create an empty chat or defer a failed write until the first send.
-    // Once a local session exists, its strict per-session endpoint is enough.
+    final hasSession = state.activeSessionId != null;
+    // On a blank home (`activeSessionId == null`) there is no DSH session to
+    // switch yet, so write/read the real default (or stage per-session 'auto').
+    // Once ANY session exists (local or remote PC), switch that session directly
+    // via PUT /sessions/:id/permission without forcing a global settings write!
     return _setPermission(permId,
-        conversationOnly: localAndroid && state.activeSessionId != null,
-        locallyScoped: localAndroid);
+        conversationOnly: hasSession,
+        locallyScoped: localAndroid || hasSession);
   }
 
   Future<void> _setPermission(String permId, {bool conversationOnly = false, bool locallyScoped = false}) async {
@@ -14077,12 +14185,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('请先连接到运行中的 DSH 主机后再修改权限策略', tone: ToastTone.warn);
       return;
     }
-    // 'auto' can be staged before a Temporary Chat has a host session. It is
-    // not a persistent default or evidence that the host has applied it.
-    final temporaryDraftAuto = permId == 'auto' && state.isTemporaryChat &&
-        state.activeSessionId == null;
+    // 'auto' can be staged before a new chat or Temporary Chat has a host session.
+    // It is not a persistent default or evidence that the host has applied it yet.
+    final blankDraftAuto = permId == 'auto' && state.activeSessionId == null;
     final perm = state.effectivePermissionTiers.where((p) => p.id == permId).firstOrNull ??
-        (temporaryDraftAuto ? const PermissionTier(id: 'auto', name: '自动', desc: '') : null);
+        (blankDraftAuto ? const PermissionTier(id: 'auto', name: '自动', desc: '', risky: true) : null);
     if (perm == null) return;
     final scope = state.chatScope;
     final sid = scope.session;
@@ -14113,7 +14220,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (sid == null && permId == 'auto') {
-      showToast('「自动」只能在已打开的对话里切换，默认权限不变', tone: ToastTone.info);
+      state = state.copyWith(
+        activePermissionId: permId,
+        chatPermissionRequest: (scope: scope, preset: permId, draft: true),
+      );
+      showToast('新对话将使用「${perm.name}」权限（默认权限不变）', tone: ToastTone.warn);
       return;
     }
     state = state.copyWith(chatPermissionRequest: (scope: scope, preset: permId, draft: false));
@@ -16263,7 +16374,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         client.listPluginEntries().catchError((_) => const <String, dynamic>{}),
       ]);
       if (!mounted || !identical(_liveClient, client)) return;
-      final parsed = _parsePluginBundlesResp(results[0], entriesResp: results[1]);
+      final prevById = {for (final old in state.plugins) old.id: old};
+      final parsed = [
+        for (final p in _parsePluginBundlesResp(results[0], entriesResp: results[1]))
+          (() {
+            final prev = prevById[p.id];
+            if (prev == null || prev.latestVersion == null) return p;
+            final curVer = parseAppVersion(p.version);
+            final latVer = parseAppVersion(prev.latestVersion!);
+            final stillOutdated = curVer != null && latVer != null && compareAppVersions(latVer, curVer) > 0;
+            return p.copyWith(
+              latestVersion: prev.latestVersion,
+              updateAvailable: stillOutdated,
+            );
+          })(),
+      ];
       final installedMap = {for (final p in parsed) if (p.installed) p.id: p};
       state = state.copyWith(
         plugins: parsed,
@@ -16346,6 +16471,38 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return const [];
   }
 
+  ({String application, String? errorMessage, List<String> pendingBuilds}) _extractPluginChangeOutcome(
+    Map<String, dynamic> resp,
+  ) {
+    final inner = resp['result'] is Map ? Map<String, dynamic>.from(resp['result'] as Map) : resp;
+    final appState = (inner['application'] ?? resp['application'] ?? '').toString().trim();
+    final rawPending = inner['pendingBuilds'] ?? inner['packages'] ?? resp['pendingBuilds'];
+    final pendingBuilds = rawPending is List
+        ? rawPending.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList(growable: false)
+        : const <String>[];
+    String? errMsg;
+    final rawErr = inner['error'] ?? inner['message'] ?? inner['reason'] ?? inner['diagnostic'];
+    if (rawErr is Map) {
+      errMsg = (rawErr['message'] ?? rawErr['reason'] ?? rawErr['code'] ?? rawErr.toString()).toString();
+    } else if (rawErr != null && rawErr.toString().trim().isNotEmpty) {
+      errMsg = rawErr.toString().trim();
+    }
+    return (application: appState, errorMessage: errMsg, pendingBuilds: pendingBuilds);
+  }
+
+  void _throwIfPluginChangeRejected(
+    ({String application, String? errorMessage, List<String> pendingBuilds}) outcome,
+    String fallbackAction,
+  ) {
+    if (outcome.application == 'failed' || outcome.application == 'cancelled') {
+      throw GbridgeException(
+        status: 422,
+        code: 'dsh/plugin_change_${outcome.application}',
+        message: outcome.errorMessage ?? '$fallbackAction未生效 (${outcome.application})',
+      );
+    }
+  }
+
   Future<void> togglePluginRow(String entryId, bool enabled) async {
     final client = _liveClient;
     if (client == null) {
@@ -16353,12 +16510,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     try {
-      await client.setPluginEntryEnabled(entryId, enabled);
+      final resp = await client.setPluginEntryEnabled(entryId, enabled);
       if (!_isStillLive(client)) return;
+      final outcome = _extractPluginChangeOutcome(resp);
+      _throwIfPluginChangeRejected(outcome, '切换插件子组件');
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       _scheduleLiveDomainsRefresh();
       if (_isStillLive(client)) {
-        showToast('组件已${enabled ? '启用' : '停用'}', tone: ToastTone.info);
+        if (outcome.application == 'overridden') {
+          showToast('该子组件受主机启动参数或配置覆盖，当前修改未生效', tone: ToastTone.warn);
+        } else if (outcome.application == 'restart-required') {
+          showToast('组件已${enabled ? '启用' : '停用'}，重启主机后生效', tone: ToastTone.info);
+        } else {
+          showToast('组件已${enabled ? '启用' : '停用'}', tone: ToastTone.info);
+        }
       }
     } catch (e) {
       if (_isStillLive(client)) showError('切换插件子组件失败', error: e);
@@ -16383,8 +16548,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       final resp = await client.updatePluginBundle(name, version: version);
       if (!_isStillLive(client)) return false;
-      final inner = resp['result'] is Map ? resp['result'] as Map : resp;
-      final appState = inner['application']?.toString() ?? '';
+      final outcome = _extractPluginChangeOutcome(resp);
+      _throwIfPluginChangeRejected(outcome, '更新插件 $name');
+      final appState = outcome.application;
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       _scheduleLiveDomainsRefresh();
       if (!_isStillLive(client)) return false;
@@ -16405,10 +16571,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
       showToast(
-        appState == 'restart-required'
-            ? '已更新 $name，重启主机后生效'
-            : '已更新插件 $name',
-        tone: ToastTone.ok,
+        appState == 'overridden'
+            ? '插件 $name 受主机配置覆盖，需解除覆盖后生效'
+            : (appState == 'restart-required'
+                ? '已更新 $name，重启主机后生效'
+                : '已更新插件 $name'),
+        tone: appState == 'overridden' ? ToastTone.warn : ToastTone.ok,
       );
       return true;
     } catch (e) {
@@ -16604,11 +16772,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         },
       });
       if (!_isStillLive(client)) return false;
-      final inner = resp['result'] is Map ? Map<String, dynamic>.from(resp['result'] as Map) : resp;
-      final appState = inner['application']?.toString() ?? '';
-      final note = (appState.isNotEmpty && appState != 'applied' && appState != 'live')
-          ? '（状态：$appState，重启主机后生效）'
-          : '';
+      final outcome = _extractPluginChangeOutcome(resp);
+      if (outcome.pendingBuilds.isNotEmpty) {
+        state = state.copyWith(
+          activeInstallState: 'needs-build-approval',
+          pendingBuildPackages: outcome.pendingBuilds,
+          activeInstallLogs: [
+            ...state.activeInstallLogs,
+            '> 待批准构建脚本：${outcome.pendingBuilds.join(', ')}',
+          ],
+        );
+        showToast('该插件包含待批准构建脚本，请在插件中心进度卡片中确认允许', tone: ToastTone.warn);
+        return false;
+      }
+      _throwIfPluginChangeRejected(outcome, '安装插件 $spec');
+      final appState = outcome.application;
+      final note = appState == 'overridden'
+          ? '（受主机配置覆盖）'
+          : ((appState.isNotEmpty && appState != 'applied' && appState != 'live')
+              ? '（状态：$appState，重启主机后生效）'
+              : '');
       state = state.copyWith(
         activeInstallState: 'succeeded',
         activeInstallLogs: [...state.activeInstallLogs, '> 安装完成：$spec$note'],
@@ -16730,8 +16913,291 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _refreshDynamicCordisOnly(),
       loadPluginMarketIndexes(silent: true),
     ]);
+    if (!state.activeHost.isLocal && _isStillLive(client)) {
+      unawaited(checkPluginUpdates(silent: true));
+    }
     if (!silent && _isStillLive(client)) {
       showToast('已刷新插件与动态模块状态', tone: ToastTone.info);
+    }
+  }
+
+  Future<void> setAutoUpdatePlugins(bool enabled) async {
+    state = state.copyWith(autoUpdatePlugins: enabled);
+    _persistPrefs();
+    final client = _liveClient;
+    if (client != null && !state.activeHost.isLocal) {
+      unawaited(
+        client
+            .setPluginAutoUpdateConfig(
+              autoUpdateBridge: enabled,
+              autoUpdatePlugins: enabled,
+            )
+            .catchError((_) => const <String, dynamic>{}),
+      );
+    }
+    showToast(enabled ? '已开启插件自动更新' : '已关闭插件自动更新', tone: ToastTone.info);
+  }
+
+  Future<int> checkPluginUpdates({
+    bool silent = false,
+    bool autoApplyIfEnabled = false,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return 0;
+    }
+    if (state.checkingPluginUpdates) return 0;
+    final hostId = state.activeHostId;
+    state = state.copyWith(checkingPluginUpdates: true);
+    var totalUpdates = 0;
+    try {
+      final pluginLatestMap = <String, ({String latest, bool available})>{};
+      String? helperLatest;
+      bool usedHostAutoUpdater = false;
+
+      try {
+        final status = await client.getPluginAutoUpdateStatus(check: true);
+        if (!_isStillLive(client) || state.activeHostId != hostId) return 0;
+        usedHostAutoUpdater = true;
+        final bUp = status['bridgeUpdate'];
+        if (bUp is Map) {
+          final lat = bUp['latestVersion']?.toString().trim();
+          final avail = bUp['updateAvailable'] == true;
+          if (lat != null && lat.isNotEmpty) {
+            helperLatest = lat;
+            pluginLatestMap['dsh-gbridge'] = (latest: lat, available: avail);
+          }
+        }
+        final pList = status['pluginUpdates'];
+        if (pList is List) {
+          for (final item in pList) {
+            if (item is! Map) continue;
+            final name = item['name']?.toString().trim() ?? '';
+            final lat = item['latestVersion']?.toString().trim() ?? '';
+            if (name.isEmpty || lat.isEmpty) continue;
+            pluginLatestMap[name] = (
+              latest: lat,
+              available: item['updateAvailable'] == true,
+            );
+          }
+        }
+      } on GbridgeException catch (e) {
+        if (!e.isNotFound && !e.isUnsupported) rethrow;
+      }
+
+      if (!usedHostAutoUpdater) {
+        // Fallback for older `dsh-gbridge <= 0.2.10` hosts: compare against bundled/release bridge
+        // version and inspect installed profile registry plugins via `listPluginBundleVersions`.
+        final activeHost = state.activeHost;
+        if (!activeHost.isLocal && activeHost.bridged) {
+          final releaseBridgeVer = state.appUpdateInfo?.gbridgeVersion;
+          final targetBridgeVer = (releaseBridgeVer != null && releaseBridgeVer.isNotEmpty)
+              ? releaseBridgeVer
+              : kBundledGbridgeVersion;
+          helperLatest = targetBridgeVer;
+          final curParsed = parseAppVersion(activeHost.helperVersion ?? '');
+          final latParsed = parseAppVersion(targetBridgeVer);
+          if (curParsed != null && latParsed != null) {
+            pluginLatestMap['dsh-gbridge'] = (
+              latest: targetBridgeVer,
+              available: compareAppVersions(latParsed, curParsed) > 0,
+            );
+          }
+        }
+        final registryCandidates = state.plugins.where(
+          (p) =>
+              p.installed &&
+              p.id != 'dsh-gbridge' &&
+              p.availability == 'profile' &&
+              (p.updateKind == null || p.updateKind == 'registry'),
+        );
+        for (final p in registryCandidates) {
+          try {
+            final versResp = await client.listPluginVersions(p.id);
+            if (!_isStillLive(client) || state.activeHostId != hostId) return 0;
+            final rawList = versResp['versions'];
+            final curParsed = parseAppVersion(p.version);
+            if (rawList is List && curParsed != null) {
+              String? bestVer;
+              ParsedAppVersion? bestParsed;
+              final curIsPre = curParsed.prerelease != null;
+              for (final entry in rawList) {
+                String? vStr;
+                if (entry is String) {
+                  vStr = entry.trim();
+                } else if (entry is Map) {
+                  if (entry['bundle'] == false ||
+                      entry['incompatible'] != null ||
+                      entry['deprecated'] != null) {
+                    continue;
+                  }
+                  if (entry['prerelease'] == true && !curIsPre) continue;
+                  vStr = entry['version']?.toString().trim();
+                }
+                if (vStr == null || vStr.isEmpty) continue;
+                final parsedV = parseAppVersion(vStr);
+                if (parsedV == null) continue;
+                if (!curIsPre && parsedV.prerelease != null) continue;
+                if (bestParsed == null || compareAppVersions(parsedV, bestParsed) > 0) {
+                  bestParsed = parsedV;
+                  bestVer = vStr;
+                }
+              }
+              if (bestVer != null && bestParsed != null) {
+                pluginLatestMap[p.id] = (
+                  latest: bestVer,
+                  available: compareAppVersions(bestParsed, curParsed) > 0,
+                );
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      if (!_isStillLive(client) || state.activeHostId != hostId) return 0;
+
+      final nextPlugins = [
+        for (final p in state.plugins)
+          if (pluginLatestMap.containsKey(p.id))
+            p.copyWith(
+              latestVersion: pluginLatestMap[p.id]!.latest,
+              updateAvailable: pluginLatestMap[p.id]!.available,
+            )
+          else
+            p,
+      ];
+      final nextHosts = helperLatest == null
+          ? state.hosts
+          : [
+              for (final h in state.hosts)
+                h.id == hostId ? h.copyWith(helperLatestVersion: helperLatest) : h,
+            ];
+
+      final helperHasUp = nextHosts.where((h) => h.id == hostId).firstOrNull?.helperUpdateAvailable == true;
+      final pluginUpCount = nextPlugins.where((p) => p.id != 'dsh-gbridge' && p.updateAvailable).length;
+      final bridgePluginMarked = nextPlugins.any((p) => p.id == 'dsh-gbridge' && p.updateAvailable);
+      totalUpdates = pluginUpCount + ((helperHasUp || bridgePluginMarked) ? 1 : 0);
+
+      state = state.copyWith(
+        plugins: nextPlugins,
+        hosts: nextHosts,
+      );
+
+      if (!silent) {
+        if (totalUpdates > 0) {
+          showToast('发现 $totalUpdates 个可更新插件', tone: ToastTone.info);
+        } else {
+          showToast('所有已安装插件均为最新版本', tone: ToastTone.ok);
+        }
+      }
+
+      if (autoApplyIfEnabled &&
+          state.autoUpdatePlugins &&
+          !state.activeHost.isLocal &&
+          !state.isStreaming &&
+          totalUpdates > 0) {
+        await applyAllPluginUpdates(silent: true);
+      }
+      return totalUpdates;
+    } catch (e) {
+      if (!silent && _isStillLive(client)) {
+        showError('检查插件更新失败', error: e);
+      }
+      return 0;
+    } finally {
+      if (mounted) {
+        state = state.copyWith(checkingPluginUpdates: false);
+      }
+    }
+  }
+
+  Future<bool> applyAllPluginUpdates({
+    bool silent = false,
+    List<String>? names,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    if (state.applyingPluginUpdates) return false;
+    final hostId = state.activeHostId;
+    state = state.copyWith(applyingPluginUpdates: true);
+    try {
+      bool handledByHostEndpoint = false;
+      bool bridgeScheduledReload = false;
+      int updatedCount = 0;
+
+      try {
+        final applied = await client.applyPluginAutoUpdates(
+          target: (names != null && names.isNotEmpty) ? 'plugins' : 'all',
+          names: names,
+          force: !silent,
+        );
+        handledByHostEndpoint = true;
+        final pList = applied['plugins'];
+        if (pList is List) {
+          updatedCount += pList.where((e) => e is Map && e['ok'] == true).length;
+        }
+        final bRes = applied['bridge'];
+        if (bRes is Map && bRes['ok'] == true && bRes['upToDate'] != true && bRes['waitingForIdle'] != true) {
+          updatedCount += 1;
+          bridgeScheduledReload = bRes['reloading'] == true || bRes['scheduled'] == true;
+        }
+      } on GbridgeException catch (e) {
+        if (!e.isNotFound && !e.isUnsupported) rethrow;
+      }
+
+      if (!handledByHostEndpoint) {
+        final filter = (names != null && names.isNotEmpty) ? names.toSet() : null;
+        final targets = state.plugins
+            .where(
+              (p) =>
+                  p.id != 'dsh-gbridge' &&
+                  p.updateAvailable &&
+                  (filter == null || filter.contains(p.id)),
+            )
+            .toList(growable: false);
+        for (final p in targets) {
+          final ok = await updatePluginBundle(p.id, version: p.latestVersion ?? 'latest');
+          if (ok) updatedCount++;
+        }
+        final activeHost = state.hosts.where((h) => h.id == hostId).firstOrNull;
+        if (filter == null &&
+            activeHost != null &&
+            !activeHost.isLocal &&
+            activeHost.helperUpdateAvailable &&
+            !activeHost.isDesktopLanBridge) {
+          await installHelperOnHost(hostId, forceUpgrade: true);
+          updatedCount++;
+        }
+      }
+
+      if (bridgeScheduledReload) {
+        // Give detached HMR self-swap a brief moment to reload before refreshing bundle inventory.
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+      }
+      if (_isStillLive(client) && state.activeHostId == hostId) {
+        await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+        _scheduleLiveDomainsRefresh();
+      }
+      if (!silent && mounted) {
+        showToast(
+          updatedCount > 0 ? '已完成 $updatedCount 个插件更新' : '当前没有需要应用的插件更新',
+          tone: ToastTone.ok,
+        );
+      }
+      return updatedCount > 0;
+    } catch (e) {
+      if (!silent && _isStillLive(client)) {
+        showError('应用插件更新失败', error: e);
+      }
+      return false;
+    } finally {
+      if (mounted) {
+        state = state.copyWith(applyingPluginUpdates: false);
+      }
     }
   }
 
@@ -16756,11 +17222,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ],
     );
     try {
-      await client.removePluginBundle(id);
+      final resp = await client.removePluginBundle(id);
       if (!_isStillLive(client)) return;
+      final outcome = _extractPluginChangeOutcome(resp);
+      _throwIfPluginChangeRejected(outcome, '卸载插件');
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       _scheduleLiveDomainsRefresh();
-      if (_isStillLive(client)) showToast('已卸载插件', tone: ToastTone.info);
+      if (_isStillLive(client)) {
+        showToast(
+          outcome.application == 'restart-required' ? '已卸载插件，重启主机后完全清理' : '已卸载插件',
+          tone: ToastTone.info,
+        );
+      }
     } catch (e) {
       if (!_isStillLive(client)) return;
       state = state.copyWith(plugins: prevPlugins, marketPlugins: prevMarket);
@@ -16940,7 +17413,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           !hasLockedActiveSession) {
         nextPreset = nextVal['selectedDefault'].toString();
       }
-      if (!state.isTemporaryChat && permissionGen == _permissionSelectionGen &&
+      if (!state.isTemporaryChat && state.activeSessionId == null &&
+          permissionGen == _permissionSelectionGen &&
           ns == 'permission' && nextVal['defaultPreset'] is String) {
         nextPerm = nextVal['defaultPreset'].toString();
       }
@@ -16949,7 +17423,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         activePresetId: nextPreset,
         activePermissionId: nextPerm,
       );
-      if (!state.isTemporaryChat && permissionGen == _permissionSelectionGen &&
+      if (!state.isTemporaryChat && state.activeSessionId == null &&
+          permissionGen == _permissionSelectionGen &&
           ns == 'permission' && nextVal['defaultPreset'] is String) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
@@ -17134,7 +17609,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           !hasLockedActiveSession) {
         nextPreset = nextVal['selectedDefault'].toString();
       }
-      if (!state.isTemporaryChat && permissionGen == _permissionSelectionGen &&
+      if (!state.isTemporaryChat && state.activeSessionId == null &&
+          permissionGen == _permissionSelectionGen &&
           ns == 'permission' && nextVal['defaultPreset'] is String) {
         nextPerm = nextVal['defaultPreset'].toString();
       }
@@ -17143,7 +17619,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         activePresetId: nextPreset,
         activePermissionId: nextPerm,
       );
-      if (!state.isTemporaryChat && permissionGen == _permissionSelectionGen &&
+      if (!state.isTemporaryChat && state.activeSessionId == null &&
+          permissionGen == _permissionSelectionGen &&
           ns == 'permission' && nextVal['defaultPreset'] is String) {
         _syncNativeChatPermissionPreset(nextPerm);
       }
@@ -23721,6 +24198,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _localEscalationTimer = null;
     _localConnectRetryTimer?.cancel();
     _localConnectRetryTimer = null;
+    _remotePluginUpdateTimer?.cancel();
+    _remotePluginUpdateTimer = null;
     _reconnectStreamCheckTimer?.cancel();
     _reconnectStreamCheckTimer = null;
     _hydrationGen++;
@@ -25902,6 +26381,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     client.stream.subscribe('host');
     if (!client.isVanillaDirect) client.stream.subscribe('miniapp:v2');
     _scheduleMiniAppCatalogSync(clientOverride: client);
+    _remotePluginUpdateTimer?.cancel();
+    if (hostId != 'local' && !state.activeHost.isLocal && !disableAutoAppUpdateCheck) {
+      _remotePluginUpdateTimer = Timer(const Duration(seconds: 4), () {
+        _remotePluginUpdateTimer = null;
+        if (!mounted || !identical(_liveClient, client) || state.activeHostId != hostId) return;
+        if (state.autoUpdatePlugins && ! client.isVanillaDirect) {
+          unawaited(
+            client
+                .setPluginAutoUpdateConfig(
+                  autoUpdateBridge: true,
+                  autoUpdatePlugins: true,
+                )
+                .catchError((_) => const <String, dynamic>{}),
+          );
+        }
+        unawaited(
+          checkPluginUpdates(
+            silent: true,
+            autoApplyIfEnabled: state.autoUpdatePlugins,
+          ),
+        );
+      });
+    }
     final activeSid = state.activeSessionId;
     if (activeSid != null && !activeSid.startsWith('pending-session-')) {
       client.stream.subscribe('session:$activeSid');
@@ -26739,7 +27241,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 id: val,
                 name: known?.name ?? o['name']?.toString() ?? val,
                 desc: known?.desc ?? 'DSH 权限预设 ($val)',
-                risky: val.contains('danger') || val.contains('full'),
+                risky: val.contains('danger') || val.contains('full') || val == 'auto',
                 isDefault: val == rawPermCat['defaultPreset']?.toString(),
               ),
             );
@@ -29256,9 +29758,52 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String hostId, {
     String packageSpec = kOfficialGbridgeAcceleratedUrl,
     String? registryUrl,
+    bool forceUpgrade = false,
   }) async {
     final host = state.hosts.where((h) => h.id == hostId).firstOrNull;
-    if (host == null || host.bridged || host.installing) return;
+    if (host == null || (host.bridged && !forceUpgrade) || host.installing) return;
+    if (forceUpgrade &&
+        host.bridged &&
+        hostId == state.activeHostId &&
+        _liveClient != null &&
+        state.liveCapabilities?.hasFeature('plugins', 'autoUpdate') == true) {
+      state = state.copyWith(
+        hosts: [
+          for (final h in state.hosts) h.id == hostId ? h.copyWith(installing: true) : h,
+        ],
+      );
+      try {
+        final applied = await _liveClient!.applyPluginAutoUpdates(target: 'bridge', force: true);
+        final bRes = applied['bridge'];
+        if (bRes is Map && (bRes['reloading'] == true || bRes['scheduled'] == true)) {
+          showToast('电脑端连接助手正在热更新，稍候自动恢复连接…', tone: ToastTone.info);
+          await Future<void>.delayed(const Duration(milliseconds: 1200));
+        }
+        await probeAndRefreshHost(hostId);
+        return;
+      } catch (e) {
+        if (host.isDesktopLanBridge) {
+          if (mounted) {
+            state = state.copyWith(
+              hosts: [
+                for (final h in state.hosts) h.id == hostId ? h.copyWith(installing: false) : h,
+              ],
+            );
+            showError('升级桌面端连接助手失败', error: e);
+          }
+          return;
+        }
+        // On `dsh web` (:3080), fall through to direct `pluginManager/installBundle` tarball upgrade!
+      } finally {
+        if (mounted && state.hosts.any((h) => h.id == hostId && h.installing)) {
+          state = state.copyWith(
+            hosts: [
+              for (final h in state.hosts) h.id == hostId ? h.copyWith(installing: false) : h,
+            ],
+          );
+        }
+      }
+    }
     state = state.copyWith(
       hosts: [
         for (final h in state.hosts) h.id == hostId ? h.copyWith(installing: true) : h,
@@ -30008,11 +30553,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ],
     );
     try {
-      await client.setPluginBundleEnabled(id, nextEnabled);
+      final resp = await client.setPluginBundleEnabled(id, nextEnabled);
       if (!_isStillLive(client)) return;
+      final outcome = _extractPluginChangeOutcome(resp);
+      _throwIfPluginChangeRejected(outcome, '切换插件状态');
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       unawaited(_hydrateLiveDomains(client));
-      showToast('${target.name}已${nextEnabled ? '开启' : '关闭'}', tone: ToastTone.info);
+      if (outcome.application == 'overridden') {
+        showToast('${target.name}受主机启动参数或配置覆盖，当前开关未生效', tone: ToastTone.warn);
+      } else if (outcome.application == 'restart-required') {
+        showToast('${target.name}已${nextEnabled ? '开启' : '关闭'}，重启主机后生效', tone: ToastTone.info);
+      } else {
+        showToast('${target.name}已${nextEnabled ? '开启' : '关闭'}', tone: ToastTone.info);
+      }
     } catch (e) {
       if (!_isStillLive(client)) return;
       state = state.copyWith(plugins: prev);

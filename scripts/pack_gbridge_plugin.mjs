@@ -20,6 +20,7 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/ephemeral-sqlite-purge.js',
   'package/lib/qr-svg.js',
   'package/lib/pairing-ui.js',
+  'package/lib/plugin-auto-update.js',
   'package/lib/preset-manager.js',
   'package/lib/models-dev.js',
   'package/presets/xiaomajiang/package.json',

@@ -73,12 +73,19 @@ class VanillaDshAdapter {
 
   static bool _isSchemaMismatchError(Object err) {
     if (err is! GbridgeException) return false;
+    final lowerCode = err.code.toLowerCase();
+    final lowerMsg = err.message.toLowerCase();
     return err.status == 400 ||
         err.status == 404 ||
         err.status == 422 ||
-        err.code.toLowerCase().contains('arguments-invalid') ||
-        err.code.toLowerCase().contains('invalid_argument') ||
-        err.message.toLowerCase().contains('invalid arguments');
+        err.status == 501 ||
+        lowerCode.contains('invocation-unavailable') ||
+        lowerCode.contains('method-unavailable') ||
+        lowerCode.contains('bad-request') ||
+        lowerCode.contains('input-invalid') ||
+        lowerCode.contains('arguments-invalid') ||
+        lowerCode.contains('invalid_argument') ||
+        lowerMsg.contains('invalid arguments');
   }
 
   Future<T> _cachedRead<T>(String key, Future<T> Function() loader) {
@@ -130,6 +137,12 @@ class VanillaDshAdapter {
       _invalidateCacheKey('settings/describe');
       _invalidateCacheKey('llm/listProviders');
       _invalidateCacheKey('llm/listConfigurableProviders');
+      _invalidateCacheKey('agentPresets/list');
+      _invalidateCacheKey('permissionPresets/catalog');
+    }
+    if (method == 'permissionPresets/set') {
+      _invalidateCacheKey('permissionPresets/catalog');
+      _invalidateCacheKey('settings/describe');
     }
     if (method == 'session/selectModel' || method == 'session/create') {
       _invalidateCacheKey('settings/describe');
@@ -328,11 +341,22 @@ class VanillaDshAdapter {
     final lower = code.toLowerCase();
     if (lower == 'settings/rejected') return 422;
     if (lower == 'goal_stale_revision') return 409;
+    if (lower == 'gateway/invocation-unavailable' || lower == 'gateway/method-unavailable') {
+      return 404;
+    }
+    if (lower == 'gateway/bad-request' ||
+        lower == 'gateway/input-invalid' ||
+        lower == 'gateway/arguments-invalid') {
+      return 400;
+    }
     if (lower.contains('not-found') || lower.contains('not_found')) return 404;
-    if (lower.contains('invalid') || lower.contains('arguments')) return 400;
+    if (lower.contains('invalid') || lower.contains('arguments') || lower.contains('validation')) {
+      return 400;
+    }
     if (lower.contains('unauthorized') || lower.contains('auth')) return 401;
     if (lower.contains('forbidden') || lower.contains('denied')) return 403;
     if (lower.contains('conflict') || lower.contains('busy')) return 409;
+    if (lower.contains('unavailable')) return 503;
     return 502;
   }
 
@@ -589,7 +613,7 @@ class VanillaDshAdapter {
       }
       if (permission != null && permission.trim().isNotEmpty) {
         setupFutures.add(
-          executeSlashCommand(sid, command: '/permission ${permission.trim()}').catchError((Object e) {
+          setSessionPermission(sid, permission.trim()).catchError((Object e) {
             setupWarnings.add({'step': 'permission', 'message': e.toString()});
             return const <String, dynamic>{};
           }),
@@ -1299,6 +1323,20 @@ class VanillaDshAdapter {
       'line': line,
       'submittedAttachments': submitted,
     });
+    if (res == null || (res is Map && res['matched'] == false)) {
+      final cmdToken = line.trim().split(RegExp(r'\s+')).first;
+      final msg = RegExp(r'^/plan(?:\s|$)', caseSensitive: false).hasMatch(line.trim())
+          ? '当前角色预设未启用计划模式（/plan）组件，请切换到标准或编程预设后再开启'
+          : '当前角色预设或主机不支持命令 $cmdToken';
+      return {
+        'v': 1,
+        'ok': false,
+        'kind': 'error',
+        'unmatched': true,
+        'text': msg,
+        'result': null,
+      };
+    }
     final resMap = _asMap(res);
     final inner = resMap['result'] is Map ? _asMap(resMap['result']) : resMap;
     final kind = inner['kind']?.toString() ?? 'success';
@@ -1308,6 +1346,54 @@ class VanillaDshAdapter {
       'ok': kind != 'error',
       'kind': kind,
       'text': text,
+      'result': res,
+    };
+  }
+
+  Future<Map<String, dynamic>> setSessionPermission(String sessionId, String preset) async {
+    final clean = preset.trim();
+    if (clean.isEmpty) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'permission preset is required',
+      );
+    }
+    try {
+      final cmdRes = await executeSlashCommand(sessionId, command: '/permission $clean');
+      if (cmdRes['unmatched'] != true) {
+        if (cmdRes['ok'] == false || cmdRes['kind'] == 'error') {
+          throw GbridgeException(
+            status: 422,
+            code: 'gbridge/permission_error',
+            message: cmdRes['text']?.toString().trim().isNotEmpty == true
+                ? cmdRes['text'].toString()
+                : 'DSH 拒绝切换会话权限',
+          );
+        }
+        return {
+          'v': 1,
+          'ok': true,
+          'kind': 'success',
+          'sessionId': sessionId,
+          'preset': clean,
+          'result': cmdRes['result'],
+        };
+      }
+    } on GbridgeException catch (e) {
+      if (!_isSchemaMismatchError(e)) rethrow;
+    }
+    final res = await rpc('permissionPresets/set', {
+      'request': {'sessionId': sessionId, 'preset': clean},
+    });
+    final resMap = _asMap(res);
+    final applied = resMap['currentValue']?.toString().trim();
+    return {
+      'v': 1,
+      'ok': true,
+      'kind': 'success',
+      'sessionId': sessionId,
+      'preset': (applied != null && applied.isNotEmpty) ? applied : clean,
       'result': res,
     };
   }
@@ -2441,11 +2527,49 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> listPresets() async {
-    final res = await _cachedRead<dynamic>(
-      'agentPresets/list',
-      () => rpc('agentPresets/list', const {}),
-    ).catchError((_) => const <dynamic>[]);
-    return {'v': 1, 'presets': res};
+    final results = await Future.wait<dynamic>([
+      _cachedRead<dynamic>(
+        'agentPresets/list',
+        () => rpc('agentPresets/list', const {}),
+      ).catchError((_) => const <dynamic>[]),
+      _cachedRead<dynamic>(
+        'settings/describe',
+        () => rpc('settings/describe', const {}),
+      ).catchError((_) => null),
+    ]);
+    final res = results[0];
+    String? selectedDefault;
+    final desc = _asMap(results[1]);
+    for (final ns in _asList(desc['namespaces'])) {
+      if (ns is Map && ns['ns']?.toString() == 'agent-preset-registry') {
+        final val = _asMap(ns['value'])['selectedDefault']?.toString().trim();
+        if (val != null && val.isNotEmpty) selectedDefault = val;
+        break;
+      }
+    }
+    final rawList = res is List ? res : _asList(_asMap(res)['presets']);
+    if (selectedDefault == null || selectedDefault.isEmpty) {
+      for (final item in rawList) {
+        if (item is Map && item['isDefault'] == true && item['id'] != null) {
+          selectedDefault = item['id'].toString().trim();
+          break;
+        }
+      }
+    }
+    final normalized = [
+      for (final item in rawList)
+        if (item is Map)
+          <String, dynamic>{
+            ..._asMap(item),
+            if (selectedDefault != null && selectedDefault.isNotEmpty)
+              'isDefault': item['id']?.toString().trim() == selectedDefault,
+          },
+    ];
+    return {
+      'v': 1,
+      'presets': normalized.isNotEmpty ? normalized : res,
+      if (selectedDefault != null && selectedDefault.isNotEmpty) 'selectedDefault': selectedDefault,
+    };
   }
 
   Future<Map<String, dynamic>> readPreset(String id) async {
@@ -2454,21 +2578,33 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> selectPreset(Map<String, dynamic> body) async {
-    final presetId = (body['agentPreset'] ?? body['presetId'] ?? body['id'] ?? '').toString().trim();
+    if (body['ephemeral'] == true || body['ephemeralLease'] != null) {
+      throw const GbridgeException(
+        status: 409,
+        code: 'gbridge/ephemeral_preset_locked',
+        message: '临时聊天只能在发送首条消息前选择角色，未更改默认角色。',
+      );
+    }
+    final presetId = (body['agentPreset'] ?? body['preset'] ?? body['presetId'] ?? body['id'] ?? '')
+        .toString()
+        .trim();
     final sid = (body['agentId'] ?? body['sessionId'] ?? '').toString().trim();
     if (sid.isEmpty) {
       final res = await patchSettings({
         'ns': 'agent-preset-registry',
         'patch': {'selectedDefault': presetId},
       });
-      return {'v': 1, 'scope': 'global', 'result': res};
+      _invalidateCacheKey('agentPresets/list');
+      _invalidateCacheKey('settings/describe');
+      return {'v': 1, 'scope': 'default', 'agentPreset': presetId, 'result': res['result'] ?? res};
     }
     try {
       final res = await rpc('agentPresets/select', {
         'agentId': sid,
         'agentPreset': presetId,
       });
-      return {'v': 1, 'scope': 'session', 'result': res};
+      _invalidateCacheKey('agentPresets/list');
+      return {'v': 1, 'scope': 'session', 'agentPreset': presetId, 'result': res};
     } on GbridgeException catch (e) {
       final lowerMsg = e.message.toLowerCase();
       if (e.code.contains('locked') ||
@@ -2478,7 +2614,15 @@ class VanillaDshAdapter {
           'ns': 'agent-preset-registry',
           'patch': {'selectedDefault': presetId},
         });
-        return {'v': 1, 'scope': 'global', 'lockedSession': true, 'result': res};
+        _invalidateCacheKey('agentPresets/list');
+        _invalidateCacheKey('settings/describe');
+        return {
+          'v': 1,
+          'scope': 'default',
+          'lockedSession': true,
+          'agentPreset': presetId,
+          'result': res['result'] ?? res,
+        };
       }
       rethrow;
     }
@@ -2623,6 +2767,11 @@ class VanillaDshAdapter {
         .map((o) => {'value': '${o['value'] ?? ''}', 'label': '${o['name'] ?? o['value'] ?? ''}'})
         .where((o) => (o['value'] ?? '').isNotEmpty)
         .toList();
+    final defaultPermOpts = _asList(perms['defaultOptions'] ?? perms['options'])
+        .whereType<Map>()
+        .map((o) => {'value': '${o['value'] ?? ''}', 'label': '${o['name'] ?? o['value'] ?? ''}'})
+        .where((o) => (o['value'] ?? '').isNotEmpty && o['value'] != 'auto')
+        .toList();
     final presetOpts = rawPresets
         .whereType<Map>()
         .map((p) => {
@@ -2639,7 +2788,7 @@ class VanillaDshAdapter {
       'dynamicOptions': {
         'web.searchProvider': searchOpts,
         'web.fetchProvider': fetchOpts,
-        'permission.defaultPreset': permOpts,
+        'permission.defaultPreset': defaultPermOpts,
         'agent-preset-registry.selectedDefault': presetOpts,
         'searchProviders': searchOpts,
         'fetchProviders': fetchOpts,
@@ -2668,6 +2817,42 @@ class VanillaDshAdapter {
         .toList();
   }
 
+  bool _settingsUpdateUnavailable = false;
+
+  static List<Map<String, dynamic>> _patchMapToMutateOps(Map<String, dynamic> patchMap) {
+    return [
+      for (final e in patchMap.entries)
+        if (e.value == null)
+          {'op': 'unset', 'path': [e.key]}
+        else
+          {'op': 'set', 'path': [e.key], 'value': e.value},
+    ];
+  }
+
+  Future<dynamic> _writeSettingsPatchRpc(
+    String ns,
+    Map<String, dynamic> patchMap, {
+    Object? expectedRev,
+  }) async {
+    if (!_settingsUpdateUnavailable) {
+      try {
+        return await rpc('settings/update', {
+          'ns': ns,
+          'patch': patchMap,
+          if (expectedRev != null) 'expectedRevision': expectedRev,
+        });
+      } on GbridgeException catch (e) {
+        if (!e.isNotFound && !e.isUnsupported && !_isSchemaMismatchError(e)) rethrow;
+        _settingsUpdateUnavailable = true;
+      }
+    }
+    return rpc('settings/mutate', {
+      'ns': ns,
+      'ops': _patchMapToMutateOps(patchMap),
+      if (expectedRev != null) 'expectedRevision': expectedRev,
+    });
+  }
+
   Future<Map<String, dynamic>> patchSettings(Map<String, dynamic> patch) async {
     final ns = patch['ns']?.toString();
     if (ns != null && ns.isNotEmpty) {
@@ -2688,11 +2873,11 @@ class VanillaDshAdapter {
           });
           return {'v': 1, 'result': res};
         }
-        final res = await rpc('settings/update', {
-          'ns': ns,
-          'patch': _asMap(patch['patch'] ?? patch['value']),
-          if (expectedRev != null) 'expectedRevision': expectedRev,
-        });
+        final res = await _writeSettingsPatchRpc(
+          ns,
+          _asMap(patch['patch'] ?? patch['value']),
+          expectedRev: expectedRev,
+        );
         return {'v': 1, 'result': res};
       }
 
@@ -2723,10 +2908,7 @@ class VanillaDshAdapter {
     final results = <String, dynamic>{};
     for (final entry in patch.entries) {
       if (entry.value is Map) {
-        results[entry.key] = await rpc('settings/update', {
-          'ns': entry.key,
-          'patch': _asMap(entry.value),
-        });
+        results[entry.key] = await _writeSettingsPatchRpc(entry.key, _asMap(entry.value));
       }
     }
     return {'v': 1, 'results': results};
@@ -2745,6 +2927,21 @@ class VanillaDshAdapter {
       if (refs != null) ...refs,
     };
     final validRe = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+    try {
+      final configurable = _asList(
+        await _cachedRead<dynamic>(
+          'llm/listConfigurableProviders',
+          () => rpc('llm/listConfigurableProviders', const {}),
+        ).catchError((_) => const <dynamic>[]),
+      );
+      for (final p in configurable) {
+        if (p is! Map) continue;
+        for (final key in const ['apiKeyEnv', 'defaultApiKeyEnv', 'envKey', 'env']) {
+          final envVal = p[key]?.toString().trim();
+          if (envVal != null && validRe.hasMatch(envVal)) refSet.add(envVal);
+        }
+      }
+    } catch (_) {}
     try {
       final desc = _asMap(
         await _cachedRead<dynamic>(
@@ -3039,13 +3236,33 @@ class VanillaDshAdapter {
     var targetVersion = version;
     if (targetVersion == 'latest' || targetVersion.isEmpty) {
       try {
-        final versions = _asList(await rpc('pluginManager/listVersions', {'name': name}));
+        final raw = await rpc('pluginManager/listVersions', {'name': name});
+        final rawMap = _asMap(raw);
+        final installedVer = rawMap['installed']?.toString() ?? '';
+        final installedIsPre = installedVer.contains('-');
+        final versions = raw is List ? raw : _asList(rawMap['versions']);
         for (final v in versions) {
-          final vs = v is String ? v : (v is Map ? v['version']?.toString() : null);
-          if (vs != null && vs.isNotEmpty) {
-            targetVersion = vs;
-            break;
+          if (v is String && v.isNotEmpty) {
+            if (installedIsPre || !v.contains('-')) {
+              targetVersion = v;
+              break;
+            }
+          } else if (v is Map) {
+            if (v['bundle'] == false || v['incompatible'] != null || v['deprecated'] != null) {
+              continue;
+            }
+            if (v['prerelease'] == true && !installedIsPre) continue;
+            final vs = v['version']?.toString().trim();
+            if (vs != null && vs.isNotEmpty) {
+              targetVersion = vs;
+              break;
+            }
           }
+        }
+        if ((targetVersion == 'latest' || targetVersion.isEmpty) && versions.isNotEmpty) {
+          final first = versions.first;
+          final vs = first is String ? first : (first is Map ? first['version']?.toString() : null);
+          if (vs != null && vs.isNotEmpty) targetVersion = vs;
         }
       } catch (_) {}
     }
@@ -3055,6 +3272,165 @@ class VanillaDshAdapter {
       if (options != null && options.isNotEmpty) 'options': options,
     });
     return {'v': 1, 'result': res};
+  }
+
+  bool _autoUpdatePluginsPref = true;
+
+  static int _comparePluginSemver(String aRaw, String bRaw) {
+    final re = RegExp(r'^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?');
+    final ma = re.firstMatch(aRaw.trim());
+    final mb = re.firstMatch(bRaw.trim());
+    if (ma == null && mb == null) return 0;
+    if (ma != null && mb == null) return 1;
+    if (ma == null && mb != null) return -1;
+    for (var i = 1; i <= 3; i++) {
+      final na = int.parse(ma!.group(i)!);
+      final nb = int.parse(mb!.group(i)!);
+      if (na != nb) return na.compareTo(nb);
+    }
+    final pa = ma!.group(4);
+    final pb = mb!.group(4);
+    if (pa == null && pb == null) return 0;
+    if (pa == null) return 1;
+    if (pb == null) return -1;
+    return pa.compareTo(pb);
+  }
+
+  String? _pickNewestSafeVersion(Object? raw, String installedVer) {
+    final rawMap = _asMap(raw);
+    final installedIsPre = installedVer.contains('-');
+    final versions = raw is List ? raw : _asList(rawMap['versions']);
+    String? best;
+    for (final v in versions) {
+      String? cand;
+      if (v is String && v.trim().isNotEmpty) {
+        if (!installedIsPre && v.contains('-')) continue;
+        cand = v.trim();
+      } else if (v is Map) {
+        if (v['bundle'] == false || v['incompatible'] != null || v['deprecated'] != null) {
+          continue;
+        }
+        final vs = v['version']?.toString().trim();
+        if (vs == null || vs.isEmpty) continue;
+        final isPre = v['prerelease'] == true || vs.contains('-');
+        if (isPre && !installedIsPre) continue;
+        cand = vs;
+      }
+      if (cand != null && (best == null || _comparePluginSemver(cand, best) > 0)) {
+        best = cand;
+      }
+    }
+    return best;
+  }
+
+  Future<Map<String, dynamic>> getPluginAutoUpdateStatus({bool check = false}) async {
+    final pluginUpdates = <Map<String, dynamic>>[];
+    if (check) {
+      try {
+        final bundlesResp = await listPluginBundles();
+        final bundles = _asList(bundlesResp['bundles']);
+        for (final item in bundles) {
+          if (item is! Map) continue;
+          final name = item['name']?.toString().trim() ?? '';
+          if (name.isEmpty || name == 'dsh-gbridge') continue;
+          if (item['installed'] == false) continue;
+          final avail = item['availability']?.toString();
+          if (avail != null && avail != 'profile') continue;
+          if (item['updateRefusal'] != null) continue;
+          final updateKind = item['update']?.toString();
+          if (updateKind != null && updateKind != 'registry') continue;
+          final curVer = item['version']?.toString().trim() ?? '';
+          try {
+            final versRaw = await rpc('pluginManager/listVersions', {'name': name});
+            final versMap = _asMap(versRaw);
+            final installedVer = versMap['installed']?.toString().trim().isNotEmpty == true
+                ? versMap['installed'].toString().trim()
+                : curVer;
+            final latestVer = _pickNewestSafeVersion(versRaw, installedVer) ?? installedVer;
+            final hasUp = latestVer.isNotEmpty &&
+                installedVer.isNotEmpty &&
+                _comparePluginSemver(latestVer, installedVer) > 0;
+            pluginUpdates.add({
+              'name': name,
+              'currentVersion': installedVer,
+              'latestVersion': latestVer,
+              'updateAvailable': hasUp,
+              'enabled': item['enabled'] != false,
+            });
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    final updatableCount = pluginUpdates.where((p) => p['updateAvailable'] == true).length;
+    return {
+      'v': 1,
+      'phase': 'idle',
+      'autoUpdateBridge': false,
+      'autoUpdatePlugins': _autoUpdatePluginsPref,
+      'selfUpdateSupported': false,
+      'selfUpdateUnsupportedReason': 'direct-mode',
+      'registryUpdateSupported': true,
+      'hostIdle': true,
+      'bridgeUpdate': null,
+      'pluginUpdates': pluginUpdates,
+      'totalUpdatesAvailable': updatableCount,
+    };
+  }
+
+  Future<Map<String, dynamic>> setPluginAutoUpdateConfig({
+    bool? autoUpdateBridge,
+    bool? autoUpdatePlugins,
+  }) async {
+    if (autoUpdatePlugins != null) _autoUpdatePluginsPref = autoUpdatePlugins;
+    return getPluginAutoUpdateStatus(check: false);
+  }
+
+  Future<Map<String, dynamic>> applyPluginAutoUpdates({
+    String target = 'all',
+    List<String>? names,
+    bool force = false,
+  }) async {
+    final status = await getPluginAutoUpdateStatus(check: true);
+    final rawList = _asList(status['pluginUpdates']);
+    final filter = (names != null && names.isNotEmpty) ? names.toSet() : null;
+    final updated = <Map<String, dynamic>>[];
+    if (target == 'all' || target == 'plugins') {
+      for (final item in rawList) {
+        if (item is! Map || item['updateAvailable'] != true) continue;
+        final name = item['name']?.toString() ?? '';
+        if (name.isEmpty || (filter != null && !filter.contains(name))) continue;
+        final fromVer = item['currentVersion']?.toString() ?? '';
+        final toVer = item['latestVersion']?.toString() ?? 'latest';
+        try {
+          final res = await updatePluginBundle(name, version: toVer);
+          final inner = _asMap(res['result']);
+          final app = inner['application']?.toString() ?? 'applied';
+          final ok = app != 'failed' && app != 'cancelled';
+          updated.add({
+            'name': name,
+            'fromVersion': fromVer,
+            'toVersion': toVer,
+            'ok': ok,
+            'application': app,
+          });
+        } catch (e) {
+          updated.add({
+            'name': name,
+            'fromVersion': fromVer,
+            'toVersion': toVer,
+            'ok': false,
+            'error': e.toString(),
+          });
+        }
+      }
+    }
+    return {
+      'v': 1,
+      'ok': true,
+      'bridge': null,
+      'plugins': updated,
+      'status': await getPluginAutoUpdateStatus(check: false),
+    };
   }
 
   Future<Map<String, dynamic>> readPluginBundleDetail(

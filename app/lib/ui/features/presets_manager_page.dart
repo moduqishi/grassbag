@@ -97,6 +97,9 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
           isLocalHost: s.activeHost.isLocal,
+          isDirectMode: s.activeHost.directMode,
+          activeHostId: s.activeHostId,
+          installingHelper: s.activeHost.installing,
           writeHint: _presetWriteHint(s),
         ),
       ),
@@ -166,6 +169,19 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   message: hint,
                                   borderRadius: 18,
                                   padding: const EdgeInsets.all(12),
+                                  trailing: (connected && slice.isDirectMode)
+                                      ? GrassBagSecondaryGlassButton(
+                                          label: slice.installingHelper ? '安装中…' : '启用助手',
+                                          height: 30,
+                                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                                          tier: slice.glassTier,
+                                          insideGlass: true,
+                                          accentForeground: true,
+                                          onTap: slice.installingHelper
+                                              ? null
+                                              : () => unawaited(ctrl.installHelperOnHost(slice.activeHostId)),
+                                        )
+                                      : null,
                                 ),
                                 const SizedBox(height: 12),
                               ],

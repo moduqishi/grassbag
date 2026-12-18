@@ -49,6 +49,7 @@ jobs:
       version_label: ${{ steps.version.outputs.VERSION_LABEL }}
       plugin_name: ${{ steps.plugin_pkg.outputs.plugin_name }}
       plugin_sha: ${{ steps.plugin_pkg.outputs.plugin_sha }}
+      plugin_version: ${{ steps.plugin_pkg.outputs.plugin_version }}
 
     defaults:
       run:
@@ -298,7 +299,8 @@ jobs:
             --dart-define=GRASSBAG_VERSION_NAME=${{ needs.prepare_release.outputs.version_name }} \
             --dart-define=GRASSBAG_BUILD_NUMBER=${{ needs.prepare_release.outputs.build_number }} \
             --dart-define=GRASSBAG_GBRIDGE_RELEASE_TAG="${GRASSBAG_GBRIDGE_RELEASE_TAG}" \
-            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }}
+            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }} \
+            --dart-define=GRASSBAG_GBRIDGE_VERSION=${{ needs.prepare_release.outputs.plugin_version }}
 
       - name: Verify APK versionName & versionCode match pubspec.yaml
         run: |
@@ -417,7 +419,8 @@ jobs:
             --dart-define=GRASSBAG_VERSION_NAME=${{ needs.prepare_release.outputs.version_name }} \
             --dart-define=GRASSBAG_BUILD_NUMBER=${{ needs.prepare_release.outputs.build_number }} \
             --dart-define=GRASSBAG_GBRIDGE_RELEASE_TAG="${GRASSBAG_GBRIDGE_RELEASE_TAG}" \
-            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }}
+            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }} \
+            --dart-define=GRASSBAG_GBRIDGE_VERSION=${{ needs.prepare_release.outputs.plugin_version }}
 
       - name: Cache iOS NodeMobile & iSH-ARM64 prebuilt vendors
         uses: actions/cache@v4
@@ -443,7 +446,8 @@ jobs:
             --dart-define=GRASSBAG_VERSION_NAME=${{ needs.prepare_release.outputs.version_name }} \
             --dart-define=GRASSBAG_BUILD_NUMBER=${{ needs.prepare_release.outputs.build_number }} \
             --dart-define=GRASSBAG_GBRIDGE_RELEASE_TAG="${GRASSBAG_GBRIDGE_RELEASE_TAG}" \
-            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }}
+            --dart-define=GRASSBAG_GBRIDGE_SHA256=${{ needs.prepare_release.outputs.plugin_sha }} \
+            --dart-define=GRASSBAG_GBRIDGE_VERSION=${{ needs.prepare_release.outputs.plugin_version }}
 
       - name: Package macOS .zip & Universal iOS/iPadOS .ipa archives
         id: package_apple
@@ -596,6 +600,7 @@ jobs:
             --ios-sha256 "${{ needs.build_apple.outputs.ios_sha }}" \
             --plugin-name "${{ needs.prepare_release.outputs.plugin_name }}" \
             --plugin-sha256 "${{ needs.prepare_release.outputs.plugin_sha }}" \
+            --plugin-version "${{ needs.prepare_release.outputs.plugin_version }}" \
             --runtime-manifest "${assets_dir}/runtime-manifest.json" \
             --output "${notes_path}"
           echo "path=${notes_path}" >> "$GITHUB_OUTPUT"

@@ -1,31 +1,47 @@
 part of 'dsh_dynamic_sections.dart';
 
+String _effectiveDefaultPermissionId(
+  GrassBagAppState state,
+  Map<String, DshSettingsNamespace> namespaces,
+) {
+  final flagged = state.effectivePermissionTiers
+      .where((t) => t.isDefault && t.id != 'auto')
+      .firstOrNull;
+  if (flagged != null) return flagged.id;
+  final nsDefault = namespaces['permission']?.value['defaultPreset'];
+  if (nsDefault is String && nsDefault.trim().isNotEmpty && nsDefault.trim() != 'auto') {
+    return nsDefault.trim();
+  }
+  return state.activePermissionId == 'auto' ? 'workspace-write' : state.activePermissionId;
+}
+
 // Both renderers must pass the same permission check. Never turn a remote
 // preset identifier, role or namespace into an executable native command.
 Future<void> _selectPermission(
     BuildContext context, WidgetRef ref, PermissionTier option) async {
   final state = ref.read(appProvider);
-  if (!state.effectivePermissionTiers.contains(option)) return;
-  if (option.risky && state.activePermissionId != option.id) {
+  if (option.id == 'auto' || !state.effectivePermissionTiers.contains(option)) return;
+  final namespaces = {for (final n in state.effectiveDshNamespaces) n.ns: n};
+  final currentDefault = _effectiveDefaultPermissionId(state, namespaces);
+  if (option.risky && currentDefault != option.id) {
     final ok = await showGrassBagConfirmDialog(
       context,
-      title: '切换到「${option.name}」高权限模式？',
-      message: '该模式可能跳过敏感命令或文件写入的手动审批，请确认你信任当前对话与工作区操作。',
+      title: '将新对话默认权限设为「${option.name}」？',
+      message: '该模式可能跳过敏感命令或文件写入的手动审批，请确认你信任后续新建对话与工作区操作。',
       confirmLabel: '确认开启',
       isDestructive: true,
     );
     if (!ok || !context.mounted) return;
   }
-  final ctrl = ref.read(appProvider.notifier);
-  if (!ctrl.canApplyPermissionChoice(state.chatScope, state.activePermissionId, option)) return;
-  ctrl.setPermission(option.id);
+  if (!ref.read(appProvider).effectivePermissionTiers.contains(option)) return;
+  await ref.read(appProvider.notifier).setDefaultPermission(option.id);
 }
 
 void _selectPreset(BuildContext context, WidgetRef ref, PresetOption preset) {
   if (preset.isBroken || preset.pendingRestart) {
     showPresetDetailSheet(context, ref, preset);
   } else {
-    ref.read(appProvider.notifier).setPreset(preset.id);
+    unawaited(ref.read(appProvider.notifier).setDefaultPreset(preset.id));
   }
 }
 
@@ -190,9 +206,10 @@ class DshSettingsViewport extends ConsumerWidget {
         ])
           if (namespaces.containsKey(id)) namespace(namespaces[id]!),
       ];
+      final defaultPermId = _effectiveDefaultPermissionId(state, namespaces);
       entries.addAll([
         group('permissions', '默认操作权限（新建对话生效）', [
-          for (final option in state.effectivePermissionTiers)
+          for (final option in state.effectivePermissionTiers.where((o) => o.id != 'auto'))
             item(
                 'permission:${option.id}',
                 option.name,
@@ -201,7 +218,7 @@ class DshSettingsViewport extends ConsumerWidget {
                     ? 'exclamationmark.shield.fill'
                     : 'checkmark.shield.fill',
                 () => unawaited(_selectPermission(context, ref, option)),
-                selected: state.activePermissionId == option.id,
+                selected: defaultPermId == option.id,
                 warn: option.risky)
         ]),
         group('presets', '默认角色与 Agent 预设 (${state.presets.length})', [

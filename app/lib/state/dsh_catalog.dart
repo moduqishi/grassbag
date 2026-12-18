@@ -57,10 +57,21 @@ List<DshSettingsNamespace> parseDshSettingsNamespaces(Map<String, dynamic> descr
     final secrets = <String>[];
     if (m['secrets'] is List) {
       for (final s in m['secrets'] as List) {
-        if (s is String) {
-          secrets.add(s);
-        } else if (s is Map && s['ref'] != null) {
-          secrets.add(s['ref'].toString());
+        if (s is String && s.trim().isNotEmpty) {
+          secrets.add(s.trim());
+        } else if (s is Map) {
+          if (s['path'] is List) {
+            if (s['set'] != false) {
+              final dotted = (s['path'] as List)
+                  .map((seg) => seg?.toString().trim() ?? '')
+                  .where((seg) => seg.isNotEmpty)
+                  .join('.');
+              if (dotted.isNotEmpty) secrets.add(dotted);
+            }
+          } else if (s['ref'] != null) {
+            final r = s['ref'].toString().trim();
+            if (r.isNotEmpty) secrets.add(r);
+          }
         }
       }
     }

@@ -203,6 +203,14 @@ void launchPluginInteractiveUi(
     return;
   }
 
+  if (!state.activeHost.isLocal && state.liveCapabilities?.hasDomain('webTicket') == false) {
+    ctrl.showToast(
+      '当前通过桌面端局域网桥接连接，请在电脑端 DSH Desktop 侧栏直接打开「${plugin.name}」面板',
+      tone: ToastTone.info,
+    );
+    return;
+  }
+
   final navKind = preferredNavKind ??
       (plugin.clientPanelIds.isNotEmpty ? 'panel' : 'plugin');
   final navTarget = preferredNavTarget ??
@@ -636,9 +644,16 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (plugin.updateKind != null || plugin.isThirdParty) ...[
+                      if (plugin.updateKind != null ||
+                          plugin.isThirdParty ||
+                          plugin.updateAvailable ||
+                          (plugin.id == 'dsh-gbridge' && !ref.read(appProvider).activeHost.isLocal)) ...[
                         GrassBagSecondaryGlassButton(
-                          label: _busyAction ? '处理中…' : '更新',
+                          label: _busyAction
+                              ? '处理中…'
+                              : (plugin.updateAvailable && plugin.latestVersion != null
+                                  ? '更新至 v${plugin.latestVersion}'
+                                  : '更新'),
                           icon: CupertinoIcons.arrow_up_circle,
                           height: 36,
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -650,7 +665,12 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                               ? null
                               : () async {
                                   setState(() => _busyAction = true);
-                                  await ctrl.updatePluginBundle(plugin.id);
+                                  await ctrl.updatePluginBundle(
+                                    plugin.id,
+                                    version: (plugin.updateAvailable && plugin.latestVersion != null)
+                                        ? plugin.latestVersion!
+                                        : 'latest',
+                                  );
                                   if (mounted) setState(() => _busyAction = false);
                                 },
                         ),

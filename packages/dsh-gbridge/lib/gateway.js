@@ -636,3 +636,49 @@ function mapUpstreamStatus(code) {
   if (lower.includes('unavailable')) return 503;
   return 502;
 }
+
+/**
+ * True when `peer` is an active owner Peer (including legacy DSH 0.2 opaque owner Peers
+ * admitted by `connection.admit` / `operatorPeer` before `.principal` existed, while
+ * strictly rejecting any Peer whose `principal.kind !== 'owner'` or whose signal aborted).
+ */
+export function isOwnerPeer(peer) {
+  if (!peer || peer.signal?.aborted) return false;
+  if (peer.principal) return peer.principal.kind === 'owner';
+  return typeof peer.id === 'string' && peer.id.length > 0;
+}
+
+/**
+ * Convert a shallow `{ [field]: value }` settings patch object into DSH `settings/mutate` path ops.
+ */
+export function patchToSettingsOps(patchObj) {
+  if (!isPlainObject(patchObj)) return [];
+  return Object.entries(patchObj).map(([k, v]) => (
+    v === undefined
+      ? { op: 'unset', path: [k] }
+      : { op: 'set', path: [k], value: v }
+  ));
+}
+
+/**
+ * Write a partial settings patch via `settings/update` when exposed by the host,
+ * seamlessly falling back to `settings/mutate` path operations otherwise.
+ */
+export async function writeSettingsPatch(gateway, ns, patchObj, { expectedRevision, peer } = {}) {
+  const cleanPatch = isPlainObject(patchObj) ? patchObj : {};
+  if (gateway?.has?.('settings/update')) {
+    return gateway.call('settings/update', {
+      ns,
+      patch: cleanPatch,
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+    }, { peer });
+  }
+  if (gateway?.has?.('settings/mutate')) {
+    return gateway.call('settings/mutate', {
+      ns,
+      ops: patchToSettingsOps(cleanPatch),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+    }, { peer });
+  }
+  throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose settings/update or settings/mutate');
+}

@@ -178,6 +178,9 @@ class AppReleaseInfo {
     this.apkSizeBytes,
     this.checksumsDownloadUrl,
     this.apkSha256,
+    this.gbridgeDownloadUrl,
+    this.gbridgeVersion,
+    this.gbridgeSha256,
   });
 
   final String tagName;
@@ -193,6 +196,9 @@ class AppReleaseInfo {
   final int? apkSizeBytes;
   final String? checksumsDownloadUrl;
   final String? apkSha256;
+  final String? gbridgeDownloadUrl;
+  final String? gbridgeVersion;
+  final String? gbridgeSha256;
 
   String get versionKey =>
       (buildNumber != null && buildNumber! > 0) ? '$versionName+$buildNumber' : versionName;
@@ -247,6 +253,7 @@ class AppReleaseInfo {
     String? apkDownloadUrl;
     int? apkSizeBytes;
     String? checksumsDownloadUrl;
+    String? gbridgeDownloadUrl;
 
     final assets = json['assets'];
     if (assets is List) {
@@ -257,6 +264,11 @@ class AppReleaseInfo {
         final map = Map<String, dynamic>.from(item);
         final name = map['name']?.toString() ?? '';
         final lower = name.toLowerCase();
+        if (lower == 'dsh-gbridge.tgz') {
+          final rawGbUrl = map['browser_download_url']?.toString().trim() ?? '';
+          if (rawGbUrl.isNotEmpty) gbridgeDownloadUrl = rawGbUrl;
+          continue;
+        }
         if (lower == 'sha256sums.txt' || lower == 'sha256sums') {
           final rawSumUrl = map['browser_download_url']?.toString().trim() ?? '';
           if (rawSumUrl.isNotEmpty) {
@@ -282,16 +294,20 @@ class AppReleaseInfo {
         apkDownloadUrl = rawApkUrl.isNotEmpty ? rawApkUrl : null;
         apkSizeBytes = (chosen['size'] as num?)?.toInt();
       }
-      // Continue scanning assets in case SHA256SUMS.txt appeared after the preferred arm64 APK.
-      if (checksumsDownloadUrl == null) {
+      // Continue scanning assets in case SHA256SUMS.txt or dsh-gbridge.tgz appeared after the preferred arm64 APK.
+      if (checksumsDownloadUrl == null || gbridgeDownloadUrl == null) {
         for (final item in assets) {
           if (item is! Map) continue;
           final name = item['name']?.toString().trim().toLowerCase() ?? '';
-          if (name == 'sha256sums.txt' || name == 'sha256sums') {
+          if (checksumsDownloadUrl == null && (name == 'sha256sums.txt' || name == 'sha256sums')) {
             final rawSumUrl = item['browser_download_url']?.toString().trim() ?? '';
             if (rawSumUrl.isNotEmpty) {
               checksumsDownloadUrl = rawSumUrl;
-              break;
+            }
+          } else if (gbridgeDownloadUrl == null && name == 'dsh-gbridge.tgz') {
+            final rawGbUrl = item['browser_download_url']?.toString().trim() ?? '';
+            if (rawGbUrl.isNotEmpty) {
+              gbridgeDownloadUrl = rawGbUrl;
             }
           }
         }
@@ -299,6 +315,24 @@ class AppReleaseInfo {
     }
 
     final apkSha256 = extractApkSha256FromReleaseBody(body, apkName: apkName);
+    String? gbridgeVersion;
+    String? gbridgeSha256;
+    final pcMarker = RegExp(r'<!--\s*grassbag-pc-gbridge-v1\s+([^>]+?)-->', caseSensitive: false)
+        .firstMatch(body);
+    if (pcMarker != null) {
+      final attrs = pcMarker.group(1) ?? '';
+      gbridgeVersion = RegExp(r'\bversion=([0-9A-Za-z._+-]+)').firstMatch(attrs)?.group(1);
+      gbridgeSha256 = RegExp(r'\bsha256=([a-fA-F0-9]{64})').firstMatch(attrs)?.group(1)?.toLowerCase();
+    } else {
+      final androidMarker =
+          RegExp(r'<!--\s*grassbag-android-bridge-v1\s+([^>]+?)-->', caseSensitive: false)
+              .firstMatch(body);
+      if (androidMarker != null) {
+        gbridgeVersion = RegExp(r'\bversion=([0-9A-Za-z._+-]+)')
+            .firstMatch(androidMarker.group(1) ?? '')
+            ?.group(1);
+      }
+    }
 
     var buildNumber = parsedTag?.buildNumber;
     if (buildNumber == null && apkName != null) {
@@ -324,6 +358,9 @@ class AppReleaseInfo {
       apkSizeBytes: apkSizeBytes,
       checksumsDownloadUrl: checksumsDownloadUrl,
       apkSha256: apkSha256,
+      gbridgeDownloadUrl: gbridgeDownloadUrl,
+      gbridgeVersion: gbridgeVersion,
+      gbridgeSha256: gbridgeSha256,
     );
   }
 

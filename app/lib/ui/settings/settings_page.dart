@@ -5237,12 +5237,39 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               ),
               const SizedBox(height: 14),
               if (isBridgedReady)
-                GrassBagSecondaryGlassButton(
-                  label: '检查连通性与助手状态',
-                  tier: tier,
-                  insideGlass: true,
-                  onTap: () => ctrl.probeAndRefreshHost(host.id),
-                )
+                host.helperUpdateAvailable
+                    ? Row(
+                        children: [
+                          Expanded(
+                            child: GrassBagSecondaryGlassButton(
+                              label: '检查连通性',
+                              tier: tier,
+                              insideGlass: true,
+                              onTap: () => ctrl.probeAndRefreshHost(host.id),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: GrassBagPrimaryGlassButton(
+                              label: host.installing
+                                  ? '升级中…'
+                                  : '升级助手 (v${host.helperLatestVersion ?? kBundledGbridgeVersion})',
+                              tier: tier,
+                              insideGlass: true,
+                              enabled: !host.installing,
+                              onTap: host.installing
+                                  ? null
+                                  : () => ctrl.installHelperOnHost(host.id, forceUpgrade: true),
+                            ),
+                          ),
+                        ],
+                      )
+                    : GrassBagSecondaryGlassButton(
+                        label: '检查连通性与助手状态',
+                        tier: tier,
+                        insideGlass: true,
+                        onTap: () => ctrl.probeAndRefreshHost(host.id),
+                      )
               else if (isDirectReady)
                 Row(
                   children: [

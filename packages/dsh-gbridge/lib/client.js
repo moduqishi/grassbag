@@ -916,6 +916,68 @@ window.__ModuleLoader__.load({
                   )
                 : null,
 
+              data && data.autoUpdate
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                        flexWrap: 'wrap',
+                        padding: '8px 10px',
+                        borderRadius: '10px',
+                        border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.22))',
+                        background: 'var(--gb-well-bg)',
+                      },
+                    },
+                    h(
+                      'label',
+                      {
+                        style: {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        },
+                      },
+                      h('input', {
+                        type: 'checkbox',
+                        disabled: busy,
+                        checked: Boolean(data.autoUpdate.autoUpdateBridge || data.autoUpdate.autoUpdatePlugins),
+                        onChange: function (e) {
+                          var nextOn = Boolean(e.target.checked);
+                          runAction(
+                            { action: 'setAutoUpdate', autoUpdateBridge: nextOn, autoUpdatePlugins: nextOn },
+                            nextOn
+                              ? (zh ? '已开启插件自动更新' : 'Auto-update enabled')
+                              : (zh ? '已关闭插件自动更新' : 'Auto-update disabled')
+                          );
+                        },
+                      }),
+                      zh ? '自动更新连接助手与插件' : 'Auto-update bridge & plugins'
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy,
+                        style: btnStyle(false),
+                        onClick: function () {
+                          runAction(
+                            { action: 'applyPluginUpdates', target: 'all', force: true },
+                            zh ? '已检查并应用可用更新' : 'Checked and applied updates'
+                          );
+                        },
+                      },
+                      zh ? '检查并更新' : 'Check & Update'
+                    )
+                  )
+                : null,
+
               data
                 ? h(
                     'div',

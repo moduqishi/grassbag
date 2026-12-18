@@ -23,7 +23,8 @@ Map<String, List<SchemaDynamicOption>> buildDynamicSchemaOptions(GrassBagAppStat
   if (!out.containsKey('permission.defaultPreset') && state.effectivePermissionTiers.isNotEmpty) {
     out['permission.defaultPreset'] = [
       for (final p in state.effectivePermissionTiers)
-        SchemaDynamicOption(value: p.id, label: p.name, description: p.desc),
+        if (p.id != 'auto')
+          SchemaDynamicOption(value: p.id, label: p.name, description: p.desc),
     ];
   }
   if (!out.containsKey('agent-preset-registry.selectedDefault') && state.presets.isNotEmpty) {

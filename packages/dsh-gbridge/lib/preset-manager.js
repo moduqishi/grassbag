@@ -23,6 +23,7 @@ import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path
 import { fileURLToPath } from 'node:url';
 
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { writeSettingsPatch } from './gateway.js';
 import { GbridgeError } from './http-util.js';
 
 let _archiveInspectorPromise = null;
@@ -816,18 +817,57 @@ export async function markBundledPresetRemoved({ ctx, presetId, logger = null })
 // ---------------- Live Cordis `agentPresets` Registration ----------------
 
 let cachedJsYaml = undefined;
+let cachedYamlV2 = undefined;
+
+function collectYamlResolutionBases(ctx) {
+  const bases = [];
+  const pushBase = (b) => {
+    if (typeof b === 'string' && b && !bases.includes(b)) bases.push(b);
+  };
+  pushBase(safeGetCtxService(ctx, 'agentPresets')?.owner?.baseUrl);
+  pushBase(safeGetCtxService(ctx, 'settings')?.ownerContext?.baseUrl);
+  pushBase(safeGetCtxService(ctx, 'pluginManager')?.ownerContext?.baseUrl);
+  const profileDir = safeGetCtxService(ctx, 'profileContext')?.dir;
+  if (typeof profileDir === 'string' && profileDir) {
+    pushBase(join(profileDir, 'package.json'));
+  }
+  pushBase(import.meta.url);
+  pushBase(join(process.cwd(), 'package.json'));
+  const dshSlotPkg = '/opt/dsh-slots/current/package.json';
+  if (existsSync(dshSlotPkg)) pushBase(dshSlotPkg);
+
+  // Under pnpm's strict non-hoisted node_modules on macOS/Windows/Linux PCs, `yaml` lives inside
+  // official `@deepseek-ai/*` package virtual-store directories rather than the user profile root.
+  // Hop once through those official DSH packages to reach their direct `yaml` / `js-yaml` deps.
+  const anchorPkgs = [
+    '@deepseek-ai/cordis-plugin-include/package.json',
+    '@deepseek-ai/dsh-agent-preset-registry/package.json',
+    '@deepseek-ai/dsh-settings/package.json',
+    '@deepseek-ai/dsh-plugin-manager/package.json',
+    '@deepseek-ai/dsh-app-boot/package.json',
+    '@deepseek-ai/dsh/package.json',
+  ];
+  for (const base of [...bases]) {
+    try {
+      const req = createRequire(base);
+      for (const pkgSpec of anchorPkgs) {
+        try {
+          pushBase(req.resolve(pkgSpec));
+        } catch {
+          // try next anchor
+        }
+      }
+    } catch {
+      // ignore invalid base
+    }
+  }
+  return bases;
+}
 
 function loadJsYaml(ctx) {
   if (process.env.GB_JS_YAML_DISABLED === '1') return null;
-  if (cachedJsYaml !== undefined) return cachedJsYaml;
-  const bases = [];
-  const ownerBase = safeGetCtxService(ctx, 'agentPresets')?.owner?.baseUrl;
-  if (typeof ownerBase === 'string' && ownerBase) bases.push(ownerBase);
-  bases.push(import.meta.url);
-  bases.push(join(process.cwd(), 'package.json'));
-  const dshSlotPkg = '/opt/dsh-slots/current/package.json';
-  if (existsSync(dshSlotPkg)) bases.push(dshSlotPkg);
-  for (const base of bases) {
+  if (cachedJsYaml !== undefined && cachedJsYaml !== null) return cachedJsYaml;
+  for (const base of collectYamlResolutionBases(ctx)) {
     try {
       const req = createRequire(base);
       const mod = req('js-yaml');
@@ -840,6 +880,25 @@ function loadJsYaml(ctx) {
     }
   }
   cachedJsYaml = null;
+  return null;
+}
+
+function loadYamlV2(ctx) {
+  if (process.env.GB_JS_YAML_DISABLED === '1') return null;
+  if (cachedYamlV2 !== undefined && cachedYamlV2 !== null) return cachedYamlV2;
+  for (const base of collectYamlResolutionBases(ctx)) {
+    try {
+      const req = createRequire(base);
+      const mod = req('yaml');
+      if (mod && typeof mod.parse === 'function') {
+        cachedYamlV2 = mod;
+        return mod;
+      }
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+  }
+  cachedYamlV2 = null;
   return null;
 }
 
@@ -896,21 +955,46 @@ function evaluateSafeCordisJsExpr(rawExpr) {
  * expressions identically to built-in DSH presets) into a live `agentPresets.register(def)` payload.
  */
 export function parsePresetDefinitionForLiveRegister(patchYaml, ctx = null) {
+  const makeJsExpr = (data) => {
+    const raw = String(data ?? '');
+    const evaluated = evaluateSafeCordisJsExpr(raw);
+    return evaluated !== undefined ? evaluated : { __jsExpr: raw };
+  };
+  let doc = undefined;
   const jsYaml = loadJsYaml(ctx);
-  if (!jsYaml) return null;
+  if (jsYaml) {
+    try {
+      const jsTagType = new jsYaml.Type('tag:yaml.org,2002:js', {
+        kind: 'scalar',
+        construct: makeJsExpr,
+      });
+      const jsExprTagType = new jsYaml.Type('tag:yaml.org,2002:js/expr', {
+        kind: 'scalar',
+        construct: makeJsExpr,
+      });
+      const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTagType, jsExprTagType]);
+      doc = jsYaml.load(String(patchYaml || ''), { schema });
+    } catch (err) {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'js-yaml parse for live preset registration failed' });
+    }
+  }
+  if (doc === undefined) {
+    const yamlV2 = loadYamlV2(ctx);
+    if (yamlV2) {
+      try {
+        const customTags = [
+          { tag: 'tag:yaml.org,2002:js', resolve: (str) => makeJsExpr(str) },
+          { tag: 'tag:yaml.org,2002:js/expr', resolve: (str) => makeJsExpr(str) },
+          { tag: '!js', resolve: (str) => makeJsExpr(str) },
+        ];
+        doc = yamlV2.parse(String(patchYaml || ''), { customTags });
+      } catch (err) {
+        logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'yaml v2 parse for live preset registration failed' });
+      }
+    }
+  }
+  if (doc === undefined) return null;
   try {
-    const makeJsExpr = (data) => ({ __jsExpr: String(data ?? '') });
-    const jsTagType = new jsYaml.Type('tag:yaml.org,2002:js', {
-      kind: 'scalar',
-      construct: makeJsExpr,
-    });
-    const jsExprTagType = new jsYaml.Type('tag:yaml.org,2002:js/expr', {
-      kind: 'scalar',
-      construct: makeJsExpr,
-    });
-    const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTagType, jsExprTagType]);
-    const doc = jsYaml.load(String(patchYaml || ''), { schema });
-
     const findPresetConfig = (node) => {
       if (!node || typeof node !== 'object') return null;
       if (Array.isArray(node)) {
@@ -945,7 +1029,7 @@ export function parsePresetDefinitionForLiveRegister(patchYaml, ctx = null) {
       plugins: cfg.plugins,
     };
   } catch (err) {
-    logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'js-yaml parse for live preset registration failed' });
+    logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'preset definition extraction failed' });
     return null;
   }
 }
@@ -2070,6 +2154,10 @@ async function materializeAndInstallPreset({
         spec: targetDir,
         options: { enabled: true },
       }, { peer });
+      if (installResult?.application === 'failed' || installResult?.application === 'cancelled') {
+        const msg = installResult?.error?.message || installResult?.error?.code || `installBundle ${installResult.application}`;
+        installError = new Error(String(msg));
+      }
     } catch (err) {
       installError = err;
       logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `pluginManager/installBundle failed for ${presetId}` });
@@ -2077,32 +2165,32 @@ async function materializeAndInstallPreset({
   }
 
   // Check whether the preset is immediately visible in live `agentPresets/list`
-  let liveVisible = Boolean(liveReg.registered);
-  if (!liveVisible && !liveReg.alreadyRegisteredByBundle && gateway?.has?.('agentPresets/list')) {
+  const application = liveReg.registered ? 'applied' : String(installResult?.application || '');
+  let liveVisible = Boolean(liveReg.registered) || application === 'applied';
+  if (!liveVisible && gateway?.has?.('agentPresets/list')) {
     try {
       const listRes = await gateway.call('agentPresets/list', {}, { peer });
       const items = Array.isArray(listRes) ? listRes : (listRes?.presets ?? []);
-      liveVisible = items.some((p) => String(p?.id || '') === presetId);
+      const inRoster = items.some((p) => String(p?.id || '') === presetId);
+      // If an older bundle revision is still mounted without HMR reload, mark restartRequired
+      // only when `installBundle` explicitly reported `restart-required` or could not run.
+      liveVisible = inRoster && !(liveReg.alreadyRegisteredByBundle && application !== 'applied');
     } catch (err) {
       logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'post-install agentPresets/list check failed' });
     }
   }
 
-  const application = liveReg.registered ? 'applied' : String(installResult?.application || '');
-  const restartRequired = !liveVisible && (
+  const restartRequired = !liveVisible && !installError && (
     application === 'restart-required' ||
-    Boolean(installResult) ||
+    (Boolean(installResult) && application !== 'failed' && application !== 'cancelled') ||
     Boolean(liveReg.alreadyRegisteredByBundle)
   );
 
   // Optional: set as global default preset
   let defaultApplied = false;
-  if (setAsDefault && gateway?.has?.('settings/update')) {
+  if (setAsDefault && (gateway?.has?.('settings/update') || gateway?.has?.('settings/mutate'))) {
     try {
-      await gateway.call('settings/update', {
-        ns: 'agent-preset-registry',
-        patch: { selectedDefault: presetId },
-      }, { peer });
+      await writeSettingsPatch(gateway, 'agent-preset-registry', { selectedDefault: presetId }, { peer });
       defaultApplied = true;
     } catch (err) {
       logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to set selectedDefault=${presetId}` });
@@ -2530,14 +2618,21 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
     gateway?.has?.('pluginManager/listBundles')
       ? coalesced('pluginManager/listBundles', () => gateway.call('pluginManager/listBundles', {}, { peer }))
       : [],
-    gateway?.has?.('settings/read') ? gateway.call('settings/read', { ns: 'agent-preset-registry' }, { peer }) : null,
+    gateway?.has?.('settings/describe')
+      ? coalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }))
+      : (gateway?.has?.('settings/read')
+          ? gateway.call('settings/read', { ns: 'agent-preset-registry' }, { peer })
+          : null),
   ]);
 
   const rawLive = liveRes.status === 'fulfilled' ? liveRes.value : null;
   const liveList = Array.isArray(rawLive) ? rawLive : (Array.isArray(rawLive?.presets) ? rawLive.presets : []);
   const localList = localBundles.status === 'fulfilled' ? localBundles.value : [];
   const allBundles = bundlesRes.status === 'fulfilled' && Array.isArray(bundlesRes.value) ? bundlesRes.value : [];
-  const regVal = settingsRes.status === 'fulfilled' ? (settingsRes.value?.value ?? settingsRes.value) : null;
+  const rawSettings = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+  const regVal = Array.isArray(rawSettings?.namespaces)
+    ? rawSettings.namespaces.find((n) => String(n?.ns || '') === 'agent-preset-registry')?.value
+    : (rawSettings?.value ?? rawSettings);
   const selectedDefault = typeof regVal?.selectedDefault === 'string' && regVal.selectedDefault.trim()
     ? regVal.selectedDefault.trim()
     : null;
@@ -2911,11 +3006,8 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
   });
 
   // Reset default back to `standard` if we just deleted the active default preset
-  if (listData.selectedDefault === cleanId && gateway?.has?.('settings/update')) {
-    await gateway.call('settings/update', {
-      ns: 'agent-preset-registry',
-      patch: { selectedDefault: 'standard' },
-    }, { peer }).catch((err) => {
+  if (listData.selectedDefault === cleanId && (gateway?.has?.('settings/update') || gateway?.has?.('settings/mutate'))) {
+    await writeSettingsPatch(gateway, 'agent-preset-registry', { selectedDefault: 'standard' }, { peer }).catch((err) => {
       logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'reset selectedDefault to standard failed' });
     });
   }

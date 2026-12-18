@@ -2423,7 +2423,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const recent = await listRecentSessionIds(gateway, peer, 8, ephemeralSessions);
     if (gateway.has('terminal/list') && recent.length > 0) {
       for (const sid of recent) {
-        const listed = await gateway.call('terminal/list', { agentId: sid }, { peer }).catch(() => null);
+        const listed = await gateway.call('terminal/list', { sessionId: sid }, { peer })
+          .catch(() => gateway.call('terminal/list', { agentId: sid }, { peer }).catch(() => null));
         const arr = Array.isArray(listed) ? listed : (Array.isArray(listed?.terminals) ? listed.terminals : []);
         if (arr.some((t) => String(t?.id ?? t?.terminalId ?? '') === String(termId))) {
           trackBounded(terminalSessionMap, String(termId), String(sid));
@@ -2548,12 +2549,14 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         mode: body.mode || 'continuable',
       }, { peer }).catch(async () => {
         if (gateway.has('session/cancel')) {
-          return gateway.call('session/cancel', { sessionId: params.id }, { peer });
+          return gateway.call('session/cancel', { request: { sessionId: params.id } }, { peer })
+            .catch(() => gateway.call('session/cancel', { sessionId: params.id }, { peer }));
         }
         throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'subagent interrupt failed');
       });
     } else if (gateway.has('session/cancel')) {
-      result = await gateway.call('session/cancel', { sessionId: params.id }, { peer });
+      result = await gateway.call('session/cancel', { request: { sessionId: params.id } }, { peer })
+        .catch(() => gateway.call('session/cancel', { sessionId: params.id }, { peer }));
     } else {
       throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose subagent interrupt');
     }

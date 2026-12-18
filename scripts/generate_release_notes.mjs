@@ -70,6 +70,7 @@ function main() {
   const iosSha = options['ios-sha256'] ?? '';
   const pluginName = options['plugin-name'] ?? '';
   const pluginSha = options['plugin-sha256'] ?? '';
+  const pluginVersion = options['plugin-version'] ?? '';
   const manifestPath = options['runtime-manifest'] ?? '';
   const outputPath = path.resolve(options.output ?? 'release_notes.md');
 
@@ -148,6 +149,10 @@ function main() {
   if (/^[a-f0-9]{64}$/.test(apkSha) && /^[a-f0-9]{64}$/.test(bridgeSha)
       && /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:[+-][0-9A-Za-z.+-]{1,64})?$/.test(bridgeVersion)) {
     lines.push('', `<!-- grassbag-android-bridge-v1 apk=${apkSha} bridge=${bridgeSha} version=${bridgeVersion} -->`);
+  }
+  if (/^[a-f0-9]{64}$/.test(pluginSha)
+      && /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:[+-][0-9A-Za-z.+-]{1,64})?$/.test(pluginVersion)) {
+    lines.push('', `<!-- grassbag-pc-gbridge-v1 version=${pluginVersion} sha256=${pluginSha} -->`);
   }
 
   lines.push('', '## 更新内容', '');

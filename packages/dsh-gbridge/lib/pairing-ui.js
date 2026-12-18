@@ -206,6 +206,16 @@ export function renderPairingDashboardHtml(
         <button class="btn" id="toggle-lan-btn" style="display:none">暂停局域网桥接</button>
         <button class="btn" id="refresh-btn">刷新状态</button>
       </div>
+      <div class="box" id="auto-update-box" style="margin-top:12px;margin-bottom:0">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;cursor:pointer">
+            <input type="checkbox" id="auto-update-cb" />
+            自动更新连接助手与已装插件
+          </label>
+          <button class="btn" id="check-update-btn" style="padding:5px 11px;font-size:12px">检查并更新</button>
+        </div>
+        <div id="auto-update-desc" style="font-size:11.5px;color:var(--text3);margin-top:5px"></div>
+      </div>
       <div class="meta" id="meta-bar"></div>
     </div>
 
@@ -280,7 +290,7 @@ async function copyTextSafe(text) {
 
 function setBusyState(nextBusy) {
   busy = nextBusy;
-  for (const id of ['primary-btn', 'new-pair-btn', 'refresh-qr-btn', 'rotate-btn', 'toggle-lan-btn', 'refresh-btn']) {
+  for (const id of ['primary-btn', 'new-pair-btn', 'refresh-qr-btn', 'rotate-btn', 'toggle-lan-btn', 'refresh-btn', 'check-update-btn', 'auto-update-cb']) {
     const btn = document.getElementById(id);
     if (btn) btn.disabled = nextBusy;
   }
@@ -383,6 +393,20 @@ function render() {
     '<span>端口：<strong>' + (state.activePort || '--') + '</strong></span>' +
     '<span>当前在线连接数：<strong>' + (state.connectedClients || 0) + '</strong></span>' +
     '<span>版本：<strong>dsh-gbridge v' + escapeHtml(state.bridgeVersion || '0.2.0') + '</strong></span>';
+  const au = state.autoUpdate || null;
+  const auBox = document.getElementById('auto-update-box');
+  if (auBox) {
+    if (!au) {
+      auBox.style.display = 'none';
+    } else {
+      auBox.style.display = 'block';
+      document.getElementById('auto-update-cb').checked = Boolean(au.autoUpdateBridge || au.autoUpdatePlugins);
+      const totalUp = (au.bridgeUpdateAvailable ? 1 : 0) + Number(au.pluginUpdatesAvailable || 0);
+      document.getElementById('auto-update-desc').textContent = totalUp > 0
+        ? ('发现 ' + totalUp + ' 个可用更新（最新助手 v' + (au.bridgeLatestVersion || state.bridgeVersion) + '）')
+        : ('后台空闲时自动校验 SHA-256 并热更新（当前 v' + (state.bridgeVersion || '') + '）');
+    }
+  }
 }
 
 function escapeHtml(s) {
@@ -467,6 +491,26 @@ document.getElementById('toggle-lan-btn').onclick = async () => {
   } catch (e) { showToast('操作失败：' + e.message); }
 };
 document.getElementById('refresh-btn').onclick = async () => { await refreshState(false); };
+document.getElementById('auto-update-cb').onchange = async (ev) => {
+  const on = Boolean(ev.target.checked);
+  try {
+    await callAction({ action: 'setAutoUpdate', autoUpdateBridge: on, autoUpdatePlugins: on });
+    showToast(on ? '已开启插件自动更新' : '已关闭插件自动更新');
+  } catch (e) { showToast('保存失败：' + e.message); }
+};
+document.getElementById('check-update-btn').onclick = async () => {
+  try {
+    await callAction({ action: 'checkPluginUpdates' });
+    const au = state.autoUpdate || {};
+    const total = (au.bridgeUpdateAvailable ? 1 : 0) + Number(au.pluginUpdatesAvailable || 0);
+    if (total > 0) {
+      await callAction({ action: 'applyPluginUpdates', target: 'all', force: true });
+      showToast('已触发更新（共 ' + total + ' 项），热重载后自动恢复');
+    } else {
+      showToast('连接助手与已装插件均已是最新版本');
+    }
+  } catch (e) { showToast('检查更新失败：' + e.message); }
+};
 
 setInterval(() => {
   if (!document.hidden && !busy) { void refreshState(true); }

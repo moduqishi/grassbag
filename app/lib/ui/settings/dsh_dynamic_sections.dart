@@ -110,7 +110,8 @@ class DshGeneralSettingsView extends ConsumerWidget {
     final sessionLogNs = nsMap['session-log-deepseek'];
     final presetRegistryNs = nsMap['agent-preset-registry'];
     final sessionLogEnabled = sessionLogNs?.value['enabled'] == true;
-    final permTiers = state.effectivePermissionTiers;
+    final permTiers = state.effectivePermissionTiers.where((o) => o.id != 'auto').toList(growable: false);
+    final defaultPermId = _effectiveDefaultPermissionId(state, nsMap);
 
     final convNamespaces = [
       for (final id in const ['ui-chat', 'ui-conversation', 'ui-theme', 'locale', 'ui-settings-account'])
@@ -146,11 +147,11 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   color: tierOpt.risky ? t.warn : t.primary,
                   size: 32,
                   iconSize: 15,
-                  filled: state.activePermissionId == tierOpt.id,
+                  filled: defaultPermId == tierOpt.id,
                 ),
                 title: Text(tierOpt.name, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                 subtitle: Text(tierOpt.desc),
-                trailing: state.activePermissionId == tierOpt.id
+                trailing: defaultPermId == tierOpt.id
                     ? Icon(
                         CupertinoIcons.checkmark_circle_fill,
                         size: 19,

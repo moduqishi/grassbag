@@ -9,6 +9,7 @@ import { supportsQueueNext } from '../inbox-queue.js';
 import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from './system.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
+import { isOwnerPeer } from '../gateway.js';
 
 const TICKET_TTL_MS = 60_000;
 let cachedDiscoveredDshVersion = null;
@@ -164,7 +165,7 @@ function detectHostTimeZone() {
   }
 }
 
-export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer } = {}) {
+export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer, pluginAutoUpdater = null } = {}) {
   const has = (ep) => gateway.has(ep);
   const featuresOf = (pairs) => pairs.filter(([, ok]) => ok).map(([name]) => name);
 
@@ -172,7 +173,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['steer', has('session/prompt')],
     ['queue', has('session/updateQueue')],
     ['queue-next-v1', Boolean(bootId) && supportsQueueNext(ctx, gateway) &&
-      (peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))?.principal?.kind === 'owner'],
+      isOwnerPeer(peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))],
     ['fork', has('session/fork')],
     ['export', has('session.export')],
     ['search', has('session/search')],
@@ -181,7 +182,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['skills', has('skills/list')],
     ['ephemeral', Boolean(ephemeralSessions) && has('session/create') && has('session/prompt')],
     ['ephemeralSessionModel', Boolean(bootId && ephemeralSessions) && supportsTemporaryModel(ctx, gateway) &&
-      (peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))?.principal?.kind === 'owner'],
+      isOwnerPeer(peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))],
     ['ephemeralAttachmentCleanup', Boolean(ephemeralSessions) &&
       has('session/create') && has('session/prompt') &&
       (has('session/delete') || has('workspace/archiveSession')) &&
@@ -214,6 +215,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['mcp', has('mcpManager/watch') || has('mcpManager/probe')],
     ['inventory', has('pluginInventory/list')],
     ['cordisDynamic', has('dynamicCordisRunner/inventory')],
+    ['autoUpdate', Boolean(pluginAutoUpdater)],
   ]);
 
   const settingsFeatures = featuresOf([
@@ -238,6 +240,8 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
   return {
     v: 1,
     bridgeVersion,
+    pluginSha256: pluginAutoUpdater?.getConfig?.()?.installedSha256 ?? null,
+    autoUpdate: pluginAutoUpdater?.getSummarySnapshot?.() ?? null,
     bridgeMode: mode || 'webServer',
     dshVersion: detectDshVersion(ctx),
     bootId,
@@ -281,7 +285,7 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
   };
 }
 
-export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSessions = null, sdui, bridgeVersion, bootId, phoneState, isLocalAndroid }) {
+export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSessions = null, sdui, bridgeVersion, bootId, phoneState, isLocalAndroid, pluginAutoUpdater = null }) {
   // Register built-in Host Inspector SDUI surface as live proof of SDUI v1.
   sdui.register({
     id: 'host-diagnostics',
@@ -291,7 +295,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
     placement: 'settings',
     order: 10,
     render: () => {
-      const caps = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid });
+      const caps = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, pluginAutoUpdater });
       const enabledDomains = Object.entries(caps.domains).filter(([, d]) => d.ok).length;
       return {
         type: 'column',
@@ -366,7 +370,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   });
 
   router.get('/capabilities', async (_req, res, { mode, peer } = {}) => {
-    sendJson(res, 200, buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer }));
+    sendJson(res, 200, buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer, pluginAutoUpdater }));
   });
 
   // Single-round-trip cold-start bootstrap: delivers capabilities, sessions, workspaces,
@@ -374,7 +378,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   // `session/list` + `workspaceRegistry` read and ZERO public-internet HTTPS stalls!).
   router.get('/bootstrap', async (_req, res, { searchParams, peer, mode } = {}) => {
     const includeArchived = searchParams?.get('includeArchived') !== 'false';
-    const capabilities = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer });
+    const capabilities = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer, pluginAutoUpdater });
 
     // `session/modelCatalog` on cold boot may trigger an outbound public-internet HTTPS `GET /models`
     // (up to 5,000ms timeout in `dsh-llm-deepseek`).

@@ -436,6 +436,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           const SizedBox(height: 14),
         ],
 
+        // 2.5. Automatic Plugin Update Control Bar
+        _buildAutoUpdateControlBar(state, ctrl, t, visiblePlugins),
+        const SizedBox(height: 12),
+
         // 3. Search & filter chips
         GrassBagGlassSearchBar(
           controller: _installedSearchCtrl,
@@ -581,6 +585,94 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           ],
         ],
       ],
+    );
+  }
+
+  Widget _buildAutoUpdateControlBar(
+    GrassBagAppState state,
+    GrassBagController ctrl,
+    GrassBagTokens t,
+    List<PluginItem> visiblePlugins,
+  ) {
+    final updatableCount = visiblePlugins.where((p) => p.installed && p.updateAvailable).length +
+        ((!state.activeHost.isLocal &&
+                state.activeHost.helperUpdateAvailable &&
+                !visiblePlugins.any((p) => p.id == 'dsh-gbridge' && p.updateAvailable))
+            ? 1
+            : 0);
+    return GrassBagCard(
+      borderRadius: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Row(
+        children: [
+          GrassBagSquircleIcon(
+            icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
+            color: updatableCount > 0 ? t.primary : t.text2,
+            size: 32,
+            iconSize: 16,
+            filled: updatableCount > 0,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  updatableCount > 0 ? '发现 $updatableCount 个插件更新' : '插件自动更新',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                ),
+                Text(
+                  state.activeHost.isLocal
+                      ? '本机内置核心随 App 版本升级；第三方插件支持一键检查更新'
+                      : (state.autoUpdatePlugins
+                          ? '连接电脑空闲时自动检测并校验 SHA-256 热更新'
+                          : '已关闭自动更新，可随时手动检查'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: t.text3),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (updatableCount > 0)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: GrassBagPrimaryGlassButton(
+                label: state.applyingPluginUpdates ? '更新中…' : '一键更新 ($updatableCount)',
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tier: state.glassTier,
+                insideGlass: true,
+                enabled: !state.applyingPluginUpdates && state.isDshConnected,
+                onTap: state.applyingPluginUpdates
+                    ? null
+                    : () => unawaited(ctrl.applyAllPluginUpdates()),
+              ),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: GrassBagSecondaryGlassButton(
+                label: state.checkingPluginUpdates ? '检查中…' : '检查更新',
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tier: state.glassTier,
+                insideGlass: true,
+                accentForeground: true,
+                enabled: !state.checkingPluginUpdates && state.isDshConnected,
+                onTap: state.checkingPluginUpdates
+                    ? null
+                    : () => unawaited(ctrl.checkPluginUpdates()),
+              ),
+            ),
+          _FilterPill(
+            label: state.autoUpdatePlugins ? '自动：开' : '自动：关',
+            selected: state.autoUpdatePlugins,
+            onTap: () => unawaited(ctrl.setAutoUpdatePlugins(!state.autoUpdatePlugins)),
+          ),
+        ],
+      ),
     );
   }
 
@@ -787,6 +879,14 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           if (p.hasInteractiveUi) ...[
             const SizedBox(width: 6),
             _MiniTag(label: '界面', color: t.primary, bg: t.primarySoft),
+          ],
+          if (p.updateAvailable && p.latestVersion != null) ...[
+            const SizedBox(width: 5),
+            _MiniTag(
+              label: '可更新 v${p.latestVersion}',
+              color: t.ok,
+              bg: t.okSoft,
+            ),
           ],
           if (p.hasError || failedCount > 0) ...[
             const SizedBox(width: 5),

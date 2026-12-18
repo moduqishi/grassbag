@@ -28,7 +28,7 @@ import {
   sendJson,
 } from '../http-util.js';
 import { ensureExplicitWorkspaceForPath, readWorkspaceRegistrySnapshot } from './workspace.js';
-import { inspectEndpointParamMeta } from '../gateway.js';
+import { inspectEndpointParamMeta, isOwnerPeer } from '../gateway.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
 import {
   InboxSpliceTracker,
@@ -810,15 +810,34 @@ export function registerChatAndInteractionsDomain(router, {
           }),
         );
       }
-      if (typeof body.permission === 'string' && body.permission.trim() && gateway.has('commands/execute')) {
+      if (typeof body.permission === 'string' && body.permission.trim() &&
+          (gateway.has('commands/execute') || gateway.has('permissionPresets/set'))) {
         const permPreset = body.permission.trim();
         if (/^[a-zA-Z0-9_-]{1,64}$/.test(permPreset)) {
           postOps.push(
-            gateway.call('commands/execute', {
-              agentId: createdId,
-              line: `/permission ${permPreset}`,
-              submittedAttachments: [],
-            }, { peer }).catch((err) => {
+            (async () => {
+              if (gateway.has('commands/execute')) {
+                const cmdRes = await gateway.call('commands/execute', {
+                  agentId: createdId,
+                  line: `/permission ${permPreset}`,
+                  submittedAttachments: [],
+                }, { peer });
+                if (cmdRes !== undefined && cmdRes !== null && cmdRes?.matched !== false) {
+                  const inner = cmdRes?.result ?? cmdRes;
+                  if (inner?.kind === 'error') {
+                    throw new Error(String(inner.text || 'permission setup failed'));
+                  }
+                  return;
+                }
+              }
+              if (gateway.has('permissionPresets/set')) {
+                await gateway.call('permissionPresets/set', {
+                  request: { sessionId: createdId, preset: permPreset },
+                }, { peer });
+                return;
+              }
+              throw new Error('host DSH did not match /permission command');
+            })().catch((err) => {
               warnings.push({ step: 'permission', message: String(err?.message || err || 'permission setup failed') });
             }),
           );
@@ -1014,7 +1033,7 @@ export function registerChatAndInteractionsDomain(router, {
     const operator = peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer() : null);
     const record = ephemeralSessions?.records?.get(sid);
     const assertAccess = () => {
-      if (operator?.principal?.kind !== 'owner' || operator.signal?.aborted) {
+      if (!isOwnerPeer(operator)) {
         throw new GbridgeError(403, 'gbridge/owner_required', '仅主机所有者可切换临时会话模型');
       }
       if (!record?.lease || body?.ephemeralLease !== record.lease ||
@@ -1443,7 +1462,7 @@ export function registerChatAndInteractionsDomain(router, {
     // Never upgrade a guest or disconnected request to an owner.
     const operator = peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer() : null);
     const assertAccess = () => {
-      if (operator?.principal?.kind !== 'owner' || operator.signal?.aborted) {
+      if (!isOwnerPeer(operator)) {
         throw new GbridgeError(403, 'gbridge/owner_required', '仅主机所有者可调整排队顺序');
       }
       const active = ephemeralSessions?.records?.get(sid);
@@ -1665,6 +1684,22 @@ export function registerChatAndInteractionsDomain(router, {
     const result = requireIsolation && submittedAttachments.some(item => item.type === 'image')
       ? await ephemeralSessions.uploadWhileActive(params.id, execute)
       : await execute();
+    if (result === undefined || result === null || result?.matched === false) {
+      const cmdToken = normalizedLine.split(/\s+/)[0] || normalizedLine;
+      const msg = /^\/plan(?:\s|$)/i.test(normalizedLine)
+        ? '当前角色预设未启用计划模式（/plan）组件，请切换到标准或编程预设后再开启'
+        : `当前角色预设或主机不支持命令 ${cmdToken}`;
+      sendJson(res, 200, {
+        v: 1,
+        ok: false,
+        kind: 'error',
+        unmatched: true,
+        text: msg,
+        message: msg,
+        result: null,
+      });
+      return;
+    }
     const inner = result?.result ?? result;
     const isErr = inner?.kind === 'error';
     const text = typeof inner?.text === 'string'
@@ -1766,11 +1801,24 @@ export function registerChatAndInteractionsDomain(router, {
         line: `/permission ${preset}`,
         submittedAttachments: [],
       }, { peer });
-      const inner = result?.result ?? result;
-      if (inner?.kind === 'error') {
-        throw new GbridgeError(400, 'gbridge/permission_error', String(inner.text || 'failed to set permission preset'));
+      if (result !== undefined && result !== null && result?.matched !== false) {
+        const inner = result?.result ?? result;
+        if (inner?.kind === 'error') {
+          throw new GbridgeError(400, 'gbridge/permission_error', String(inner.text || 'failed to set permission preset'));
+        }
+        sendJson(res, 200, { v: 1, ok: true, kind: 'success', sessionId: params.id, preset, result });
+        return;
       }
-      sendJson(res, 200, { v: 1, sessionId: params.id, preset, result });
+      if (!gateway.has('permissionPresets/set')) {
+        throw new GbridgeError(400, 'gbridge/permission_error', 'host DSH did not match /permission command');
+      }
+    }
+    if (gateway.has('permissionPresets/set')) {
+      const result = await gateway.call('permissionPresets/set', {
+        request: { sessionId: params.id, preset },
+      }, { peer });
+      const applied = typeof result?.currentValue === 'string' ? result.currentValue : preset;
+      sendJson(res, 200, { v: 1, ok: true, kind: 'success', sessionId: params.id, preset: applied, result });
       return;
     }
     throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not support per-session permission updates');

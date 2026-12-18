@@ -5,6 +5,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { patchToSettingsOps, writeSettingsPatch } from '../gateway.js';
 import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import { modelCatalogEndpoint } from '../model-catalog.js';
@@ -561,7 +562,7 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
   };
 }
 
-export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null }) {
+export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false, ephemeralSessions = null, pluginAutoUpdater = null }) {
   // Share gateway's event-invalidated RPC coalescing cache when available (falling back to a
   // local Map for standalone mock gateways in unit tests).
   const localShortCache = new Map(); // key -> { ts, value, promise }
@@ -1513,13 +1514,44 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.post('/plugins/bundles/:name/update', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
+    if (params.name === 'dsh-gbridge' && pluginAutoUpdater) {
+      const applied = await pluginAutoUpdater.applyUpdates({
+        target: 'bridge',
+        force: true,
+        detachBridgeSwap: true,
+        peer,
+      });
+      CLIENT_UI_INSPECT_CACHE.clear();
+      invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
+      const bRes = applied?.bridge ?? {};
+      const application = bRes.reloading
+        ? 'applied'
+        : (bRes.restartRequired ? 'restart-required' : (bRes.application || 'applied'));
+      sendJson(res, bRes.scheduled ? 202 : 200, {
+        v: 1,
+        result: {
+          application,
+          ...bRes,
+        },
+        status: applied?.status ?? null,
+      });
+      return;
+    }
     let version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : 'latest';
     if (version === 'latest' && gateway.has('pluginManager/listVersions')) {
       const vers = await gateway.call('pluginManager/listVersions', { name: params.name }, { peer }).catch(() => null);
+      const installedVer = typeof vers?.installed === 'string' ? vers.installed : '';
+      const installedIsPre = installedVer.includes('-');
       const list = Array.isArray(vers) ? vers : (vers?.versions ?? []);
       if (list.length > 0) {
-        const top = list[0];
-        version = typeof top === 'string' ? top : String(top?.version ?? 'latest');
+        const pick = list.find((v) => {
+          if (typeof v === 'string') return installedIsPre || !v.includes('-');
+          if (!v || typeof v !== 'object') return false;
+          if (v.bundle === false || v.incompatible || v.deprecated) return false;
+          if (v.prerelease === true && !installedIsPre) return false;
+          return typeof v.version === 'string' && v.version.trim().length > 0;
+        }) ?? list[0];
+        version = typeof pick === 'string' ? pick : String(pick?.version ?? 'latest');
       }
     }
     const result = await gateway.call('pluginManager/updateBundle', {
@@ -1547,6 +1579,49 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     CLIENT_UI_INSPECT_CACHE.clear();
     invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
+  }, { domain: 'plugins' });
+
+  // ---------------- Plugin Auto-Update (dsh-gbridge + Registry Bundles) ----------------
+  router.get('/system/plugin-updates', async (_req, res, { searchParams, peer }) => {
+    if (!pluginAutoUpdater) {
+      throw new GbridgeError(501, 'gbridge/unsupported', 'plugin auto-updater is not mounted');
+    }
+    const check = searchParams.get('check') === '1' || searchParams.get('check') === 'true';
+    const status = await pluginAutoUpdater.getStatus({ check, peer });
+    sendJson(res, 200, status);
+  }, { domain: 'plugins' });
+
+  router.patch('/system/plugin-updates', async (req, res, { peer }) => {
+    if (!pluginAutoUpdater) {
+      throw new GbridgeError(501, 'gbridge/unsupported', 'plugin auto-updater is not mounted');
+    }
+    const body = await readJsonBody(req);
+    pluginAutoUpdater.setConfig({
+      autoUpdateBridge: typeof body.autoUpdateBridge === 'boolean' ? body.autoUpdateBridge : undefined,
+      autoUpdatePlugins: typeof body.autoUpdatePlugins === 'boolean' ? body.autoUpdatePlugins : undefined,
+    });
+    const status = await pluginAutoUpdater.getStatus({ check: false, peer });
+    sendJson(res, 200, status);
+  }, { domain: 'plugins' });
+
+  router.post('/system/plugin-updates/apply', async (req, res, { peer }) => {
+    if (!pluginAutoUpdater) {
+      throw new GbridgeError(501, 'gbridge/unsupported', 'plugin auto-updater is not mounted');
+    }
+    const body = await readJsonBody(req);
+    const target = ['all', 'bridge', 'plugins'].includes(body.target) ? body.target : 'all';
+    const names = Array.isArray(body.names) ? body.names : null;
+    const force = Boolean(body.force);
+    const applied = await pluginAutoUpdater.applyUpdates({
+      target,
+      names,
+      force,
+      detachBridgeSwap: true,
+      peer,
+    });
+    CLIENT_UI_INSPECT_CACHE.clear();
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
+    sendJson(res, applied?.bridge?.scheduled ? 202 : 200, applied);
   }, { domain: 'plugins' });
 
   router.get('/cordis/dynamic', async (_req, res, { peer }) => {
@@ -1688,6 +1763,12 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       value: String(o?.value ?? ''),
       label: String(o?.name ?? o?.value ?? ''),
     })).filter((o) => o.value);
+    const defaultPermissionOptions = (
+      Array.isArray(rawPerms?.defaultOptions) ? rawPerms.defaultOptions : (Array.isArray(rawPerms?.options) ? rawPerms.options : [])
+    ).map((o) => ({
+      value: String(o?.value ?? ''),
+      label: String(o?.name ?? o?.value ?? ''),
+    })).filter((o) => o.value && o.value !== 'auto');
 
     const rawPresetsWrap = presetsRes.status === 'fulfilled' ? presetsRes.value : null;
     const rawPresets = Array.isArray(rawPresetsWrap) ? rawPresetsWrap : (rawPresetsWrap?.presets ?? []);
@@ -1799,7 +1880,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       dynamicOptions: {
         'web.searchProvider': searchProviders,
         'web.fetchProvider': fetchProviders,
-        'permission.defaultPreset': permissionOptions,
+        'permission.defaultPreset': defaultPermissionOptions,
+        'permissionPresets': permissionOptions,
         'agent-preset-registry.selectedDefault': presetOptions,
       },
       namespacesCount: nsNames.length,
@@ -1838,7 +1920,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       };
     } else {
       ep = 'settings/mutate';
-      args = body;
+      args = {
+        ns,
+        ops: patchToSettingsOps(body.patch ?? body.value ?? {}),
+        ...(body.expectedRevision !== undefined ? { expectedRevision: body.expectedRevision } : {}),
+      };
     }
     try {
       const result = await gateway.call(ep, args, { peer });
@@ -1925,11 +2011,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         const msg = String(err?.message || '');
         const upCode = String(err?.details?.upstreamCode || '');
         const isLocked = upCode === 'agent-preset/locked' || msg.includes('already started');
-        if (!isLocked || !gateway.has('settings/update')) throw err;
-        const result = await gateway.call('settings/update', {
-          ns: 'agent-preset-registry',
-          patch: { selectedDefault: agentPreset },
-        }, { peer });
+        if (!isLocked || (!gateway.has('settings/update') && !gateway.has('settings/mutate'))) throw err;
+        const result = await writeSettingsPatch(gateway, 'agent-preset-registry', { selectedDefault: agentPreset }, { peer });
         invalidateShortCache('agentPresets/list', 'settings/describe');
         if (hub && typeof hub.publish === 'function') {
           hub.publish('host', 'presets.changed', { action: 'default', presetId: agentPreset });
@@ -1938,11 +2021,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         return;
       }
     }
-    if (gateway.has('settings/update')) {
-      const result = await gateway.call('settings/update', {
-        ns: 'agent-preset-registry',
-        patch: { selectedDefault: agentPreset },
-      }, { peer });
+    if (gateway.has('settings/update') || gateway.has('settings/mutate')) {
+      const result = await writeSettingsPatch(gateway, 'agent-preset-registry', { selectedDefault: agentPreset }, { peer });
       invalidateShortCache('agentPresets/list', 'settings/describe');
       if (hub && typeof hub.publish === 'function') {
         hub.publish('host', 'presets.changed', { action: 'default', presetId: agentPreset });

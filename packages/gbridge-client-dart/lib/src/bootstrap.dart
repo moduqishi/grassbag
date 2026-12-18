@@ -5,6 +5,12 @@ import 'dart:typed_data';
 import 'models.dart';
 import 'transport.dart';
 
+/// Bundled companion `dsh-gbridge` version matching `packages/dsh-gbridge/package.json`.
+const String kBundledGbridgeVersion = String.fromEnvironment(
+  'GRASSBAG_GBRIDGE_VERSION',
+  defaultValue: '0.2.11',
+);
+
 /// Official GitHub Release `.tgz` distribution URLs for `dsh-gbridge` (zero runtime dependencies,
 /// strictly ending in `.tgz` without query parameters so DSH `0.2.2+` `TARBALL_SPEC` installs
 /// directly in ~1-2s without hitting npmjs or git!).

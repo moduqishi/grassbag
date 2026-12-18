@@ -2761,28 +2761,28 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                     color: t.isDark
                                         ? Colors.white.withValues(alpha: 0.11)
                                         : const Color(0xFF2B3746),
-                                    width: t.isDark ? 0.7 : 1.1,
+                                    width: t.isDark ? 0.65 : 0.9,
                                   )
                                 : (!t.isDark
                                     ? const BorderSide(
-                                        color: Color(0x360B1726),
-                                        width: 0.85,
+                                        color: Color(0x200B1726),
+                                        width: 0.5,
                                       )
                                     : BorderSide.none),
                           ),
                           shadows: t.isDark
                               ? [
                                   BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.28),
-                                    blurRadius: 20,
-                                    offset: const Offset(0, 8),
+                                    color: Colors.black.withValues(alpha: 0.14),
+                                    blurRadius: 18,
+                                    offset: const Offset(0, 5),
                                   ),
                                 ]
                               : const [
                                   BoxShadow(
-                                    color: Color(0x220B1726),
-                                    blurRadius: 22,
-                                    offset: Offset(0, 8),
+                                    color: Color(0x140B1726),
+                                    blurRadius: 18,
+                                    offset: Offset(0, 5),
                                   ),
                                 ],
                         ),
@@ -2874,44 +2874,81 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                 borderRadius: 999,
                                                 enablePointerGlow: false,
                                                 haptic: false,
-                                                child: Container(
-                                                  padding: const EdgeInsets.symmetric(
-                                                    horizontal: 9,
-                                                    vertical: 4,
-                                                  ),
-                                                  decoration: ShapeDecoration(
-                                                    color: darkTerm.primaryHi.withValues(alpha: 0.24),
-                                                    shape: StadiumBorder(
-                                                      side: BorderSide(
-                                                        color: darkTerm.primaryHi.withValues(alpha: 0.56),
-                                                        width: 0.8,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  child: Row(
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      Text(
-                                                        [
-                                                          if (_ctrl == _ModLatch.once) 'Ctrl•',
-                                                          if (_ctrl == _ModLatch.locked) 'CTRL 锁定',
-                                                          if (_alt == _ModLatch.once) 'Alt•',
-                                                          if (_alt == _ModLatch.locked) 'ALT 锁定',
-                                                        ].join(' + '),
-                                                        style: TextStyle(
-                                                          fontFamily: 'monospace',
-                                                          fontSize: 11,
-                                                          fontWeight: FontWeight.w700,
-                                                          color: darkTerm.primaryHi,
+                                                child: CustomPaint(
+                                                  foregroundPainter: consoleSolid
+                                                      ? null
+                                                      : GrassBagFresnelRimPainter(
+                                                          isDark: true,
+                                                          isPill: true,
+                                                          accent: darkTerm.primaryHi,
+                                                          tinted: true,
+                                                          frosted: consoleTier ==
+                                                              GrassBagGlassTier.frosted,
+                                                          paintTopSheen: true,
+                                                          strokeWidth: 0.65,
                                                         ),
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 4.5,
+                                                    ),
+                                                    decoration: ShapeDecoration(
+                                                      gradient: LinearGradient(
+                                                        begin: Alignment.topCenter,
+                                                        end: Alignment.bottomCenter,
+                                                        colors: [
+                                                          Color.lerp(
+                                                            darkTerm.primaryHi,
+                                                            Colors.white,
+                                                            0.16,
+                                                          )!
+                                                              .withValues(alpha: 0.36),
+                                                          darkTerm.primary.withValues(alpha: 0.30),
+                                                        ],
                                                       ),
-                                                      const SizedBox(width: 4),
-                                                      Icon(
-                                                        CupertinoIcons.xmark,
-                                                        size: 10.5,
-                                                        color: darkTerm.primaryHi,
+                                                      shape: StadiumBorder(
+                                                        side: consoleSolid
+                                                            ? BorderSide(
+                                                                color: darkTerm.primaryHi
+                                                                    .withValues(alpha: 0.56),
+                                                                width: 0.65,
+                                                              )
+                                                            : BorderSide.none,
                                                       ),
-                                                    ],
+                                                      shadows: [
+                                                        BoxShadow(
+                                                          color: darkTerm.primaryHi
+                                                              .withValues(alpha: 0.20),
+                                                          blurRadius: 8,
+                                                          offset: const Offset(0, 2),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Text(
+                                                          [
+                                                            if (_ctrl == _ModLatch.once) 'Ctrl•',
+                                                            if (_ctrl == _ModLatch.locked) 'CTRL 锁定',
+                                                            if (_alt == _ModLatch.once) 'Alt•',
+                                                            if (_alt == _ModLatch.locked) 'ALT 锁定',
+                                                          ].join(' + '),
+                                                          style: const TextStyle(
+                                                            fontFamily: 'monospace',
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: Colors.white,
+                                                          ),
+                                                        ),
+                                                        const SizedBox(width: 4.5),
+                                                        Icon(
+                                                          CupertinoIcons.xmark,
+                                                          size: 10.5,
+                                                          color: Colors.white.withValues(alpha: 0.88),
+                                                        ),
+                                                      ],
+                                                    ),
                                                   ),
                                                 ),
                                               ),
@@ -2930,36 +2967,59 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   enablePointerGlow: false,
                                                   haptic: true,
                                                   onTap: _restartActiveTab,
-                                                  child: Container(
-                                                    height: 34,
-                                                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                                                    decoration: ShapeDecoration(
-                                                      color: darkTerm.codeBar.withValues(alpha: 0.94),
-                                                      shape: StadiumBorder(
-                                                        side: BorderSide(
-                                                          color: darkTerm.primaryHi.withValues(alpha: 0.45),
-                                                          width: 0.8,
+                                                  child: CustomPaint(
+                                                    foregroundPainter: consoleSolid
+                                                        ? null
+                                                        : GrassBagFresnelRimPainter(
+                                                            isDark: true,
+                                                            isPill: true,
+                                                            accent: darkTerm.primaryHi,
+                                                            frosted: consoleTier ==
+                                                                GrassBagGlassTier.frosted,
+                                                            paintTopSheen: true,
+                                                            strokeWidth: 0.6,
+                                                          ),
+                                                    child: Container(
+                                                      height: 34,
+                                                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                                                      decoration: ShapeDecoration(
+                                                        gradient: LinearGradient(
+                                                          begin: Alignment.topCenter,
+                                                          end: Alignment.bottomCenter,
+                                                          colors: [
+                                                            Colors.white.withValues(alpha: 0.13),
+                                                            Colors.white.withValues(alpha: 0.06),
+                                                          ],
+                                                        ),
+                                                        shape: StadiumBorder(
+                                                          side: consoleSolid
+                                                              ? BorderSide(
+                                                                  color: darkTerm.primaryHi
+                                                                      .withValues(alpha: 0.42),
+                                                                  width: 0.6,
+                                                                )
+                                                              : BorderSide.none,
                                                         ),
                                                       ),
-                                                    ),
-                                                    child: Row(
-                                                      mainAxisSize: MainAxisSize.min,
-                                                      children: [
-                                                        Icon(
-                                                          CupertinoIcons.refresh,
-                                                          size: 12.5,
-                                                          color: darkTerm.primaryHi,
-                                                        ),
-                                                        const SizedBox(width: 5),
-                                                        Text(
-                                                          '重启终端',
-                                                          style: TextStyle(
-                                                            fontSize: 11.5,
-                                                            fontWeight: FontWeight.w600,
-                                                            color: darkTerm.codeFg,
+                                                      child: Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          Icon(
+                                                            CupertinoIcons.refresh,
+                                                            size: 12.5,
+                                                            color: darkTerm.primaryHi,
                                                           ),
-                                                        ),
-                                                      ],
+                                                          const SizedBox(width: 5),
+                                                          Text(
+                                                            '重启终端',
+                                                            style: TextStyle(
+                                                              fontSize: 11.5,
+                                                              fontWeight: FontWeight.w600,
+                                                              color: darkTerm.codeFg,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
                                                     ),
                                                   ),
                                                 ),
@@ -2970,36 +3030,60 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   enablePointerGlow: false,
                                                   haptic: true,
                                                   onTap: _quoteTerminalToChat,
-                                                  child: Container(
-                                                    height: 34,
-                                                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                                                    decoration: ShapeDecoration(
-                                                      color: darkTerm.primaryHi.withValues(alpha: 0.22),
-                                                      shape: StadiumBorder(
-                                                        side: BorderSide(
-                                                          color: darkTerm.primaryHi.withValues(alpha: 0.55),
-                                                          width: 0.8,
+                                                  child: CustomPaint(
+                                                    foregroundPainter: consoleSolid
+                                                        ? null
+                                                        : GrassBagFresnelRimPainter(
+                                                            isDark: true,
+                                                            isPill: true,
+                                                            accent: darkTerm.primaryHi,
+                                                            tinted: true,
+                                                            frosted: consoleTier ==
+                                                                GrassBagGlassTier.frosted,
+                                                            paintTopSheen: true,
+                                                            strokeWidth: 0.6,
+                                                          ),
+                                                    child: Container(
+                                                      height: 34,
+                                                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                                                      decoration: ShapeDecoration(
+                                                        gradient: LinearGradient(
+                                                          begin: Alignment.topCenter,
+                                                          end: Alignment.bottomCenter,
+                                                          colors: [
+                                                            darkTerm.primaryHi.withValues(alpha: 0.28),
+                                                            darkTerm.primary.withValues(alpha: 0.20),
+                                                          ],
+                                                        ),
+                                                        shape: StadiumBorder(
+                                                          side: consoleSolid
+                                                              ? BorderSide(
+                                                                  color: darkTerm.primaryHi
+                                                                      .withValues(alpha: 0.50),
+                                                                  width: 0.6,
+                                                                )
+                                                              : BorderSide.none,
                                                         ),
                                                       ),
-                                                    ),
-                                                    child: Row(
-                                                      mainAxisSize: MainAxisSize.min,
-                                                      children: [
-                                                        Icon(
-                                                          CupertinoIcons.quote_bubble,
-                                                          size: 12.5,
-                                                          color: darkTerm.primaryHi,
-                                                        ),
-                                                        const SizedBox(width: 5),
-                                                        Text(
-                                                          '发给助手分析',
-                                                          style: TextStyle(
-                                                            fontSize: 11.5,
-                                                            fontWeight: FontWeight.w600,
+                                                      child: Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          Icon(
+                                                            CupertinoIcons.quote_bubble,
+                                                            size: 12.5,
                                                             color: darkTerm.primaryHi,
                                                           ),
-                                                        ),
-                                                      ],
+                                                          const SizedBox(width: 5),
+                                                          Text(
+                                                            '发给助手分析',
+                                                            style: TextStyle(
+                                                              fontSize: 11.5,
+                                                              fontWeight: FontWeight.w600,
+                                                              color: Colors.white.withValues(alpha: 0.94),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
                                                     ),
                                                   ),
                                                 ),
@@ -3092,9 +3176,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                               shadows: [
                                                                 BoxShadow(
                                                                   color: Colors.black
-                                                                      .withValues(alpha: 0.36),
-                                                                  blurRadius: 12,
-                                                                  offset: const Offset(0, 4),
+                                                                      .withValues(alpha: 0.18),
+                                                                  blurRadius: 10,
+                                                                  offset: const Offset(0, 3),
                                                                 ),
                                                               ],
                                                             ),
@@ -3153,90 +3237,52 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                           ? _ctrl
                                           : (k.$2 == 'alt' ? _alt : _ModLatch.off);
                                       final isActive = latch != _ModLatch.off || k.$2 == 'copy';
-                                      final darkAccent = darkTerm.primaryHi;
+                                      final isLocked = latch == _ModLatch.locked;
                                       final repeatable = k.$2 == 'left' ||
                                           k.$2 == 'up' ||
                                           k.$2 == 'down' ||
                                           k.$2 == 'right' ||
                                           k.$2 == 'tab';
+                                      final arrowIcon = switch (k.$2) {
+                                        'up' => CupertinoIcons.arrow_up,
+                                        'down' => CupertinoIcons.arrow_down,
+                                        'left' => CupertinoIcons.arrow_left,
+                                        'right' => CupertinoIcons.arrow_right,
+                                        _ => null,
+                                      };
                                       final isCompactKey = k.$1.length == 1;
-                                      final keyCore = Container(
-                                        constraints: BoxConstraints(
-                                          minWidth: isCompactKey ? 34 : 38,
-                                        ),
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: isCompactKey ? 8 : 10,
-                                        ),
-                                        alignment: Alignment.center,
-                                        decoration: ShapeDecoration(
-                                          color: consoleSolid
-                                              ? (latch == _ModLatch.locked
-                                                  ? darkAccent.withValues(alpha: 0.36)
-                                                  : (isActive
-                                                      ? darkAccent.withValues(alpha: 0.22)
-                                                      : Colors.white.withValues(alpha: 0.085)))
-                                              : null,
-                                          gradient: consoleSolid
-                                              ? null
-                                              : LinearGradient(
-                                                  begin: Alignment.topLeft,
-                                                  end: Alignment.bottomRight,
-                                                  colors: latch == _ModLatch.locked
-                                                      ? [
-                                                          darkAccent.withValues(alpha: 0.44),
-                                                          darkAccent.withValues(alpha: 0.24),
-                                                        ]
-                                                      : (isActive
-                                                          ? [
-                                                              darkAccent.withValues(alpha: 0.30),
-                                                              darkAccent.withValues(alpha: 0.15),
-                                                            ]
-                                                          : [
-                                                              Colors.white.withValues(alpha: 0.135),
-                                                              Colors.white.withValues(alpha: 0.055),
-                                                            ]),
+                                      final keyFg = isActive
+                                          ? Colors.white
+                                          : Colors.white.withValues(alpha: 0.92);
+                                      final pill = _TerminalGlassKeycap(
+                                        darkTerm: darkTerm,
+                                        tier: consoleTier,
+                                        active: isActive,
+                                        locked: isLocked,
+                                        minWidth: isCompactKey ? 34.0 : 40.0,
+                                        horizontalPadding: isCompactKey ? 8.0 : 10.5,
+                                        child: arrowIcon != null
+                                            ? Semantics(
+                                                label: k.$1,
+                                                child: Icon(
+                                                  arrowIcon,
+                                                  size: 13.5,
+                                                  color: keyFg,
                                                 ),
-                                          shape: RoundedSuperellipseBorder(
-                                            borderRadius: BorderRadius.circular(10),
-                                            side: latch == _ModLatch.locked
-                                                ? BorderSide(color: darkAccent, width: 1.2)
-                                                : (latch == _ModLatch.once
-                                                    ? BorderSide(
-                                                        color: darkAccent.withValues(alpha: 0.55),
-                                                        width: 0.8,
-                                                      )
-                                                    : (consoleSolid
-                                                        ? BorderSide(
-                                                            color: Colors.white.withValues(alpha: 0.07),
-                                                            width: 0.5,
-                                                          )
-                                                        : BorderSide.none)),
-                                          ),
-                                        ),
-                                        child: Text(
-                                          k.$1,
-                                          style: TextStyle(
-                                            fontFamily: 'monospace',
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: isActive ? darkAccent : darkTerm.codeFg,
-                                          ),
-                                        ),
-                                      );
-                                      final pill = (consoleSolid || latch == _ModLatch.locked)
-                                          ? keyCore
-                                          : CustomPaint(
-                                              foregroundPainter: GrassBagFresnelRimPainter(
-                                                isDark: true,
-                                                borderRadius: 10,
-                                                accent: isActive ? darkAccent : null,
-                                                innerWell: !isActive,
-                                                frosted: consoleTier == GrassBagGlassTier.frosted,
-                                                paintTopSheen: false,
-                                                strokeWidth: 0.72,
+                                              )
+                                            : Text(
+                                                k.$1,
+                                                style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 12.0,
+                                                  fontWeight: isActive
+                                                      ? FontWeight.w700
+                                                      : FontWeight.w600,
+                                                  letterSpacing: -0.15,
+                                                  color: keyFg,
+                                                ),
                                               ),
-                                              child: keyCore,
-                                            );
+                                      );
                                       if (repeatable) {
                                         return _RepeatableTerminalKey(
                                           onFire: () => _sendExtraKey(k.$2),
@@ -3251,423 +3297,346 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                         onLongPress: (k.$2 == 'ctrl' || k.$2 == 'alt')
                                             ? () => _toggleModifierLock(k.$2)
                                             : null,
-                                        pressedScale: 0.90,
-                                        borderRadius: 10,
+                                        pressedScale: 0.91,
+                                        borderRadius: 10.5,
+                                        enablePointerGlow: false,
                                         haptic: true,
                                         child: pill,
                                       );
                                     }
 
                                     return AnimatedContainer(
+                                      key: const ValueKey('term-extra-keys-tray'),
                                       duration: GrassBagMotion.duration(
                                         context,
                                         const Duration(milliseconds: 160),
                                       ),
                                       curve: Curves.easeOutCubic,
-                                      height: useTwoRows ? 88 : 52,
+                                      height: useTwoRows ? 90 : 52,
                                       decoration: BoxDecoration(
-                                        color: darkTerm.codeBar,
-                                        border: Border(
-                                          top: BorderSide(
-                                            color: Colors.white.withValues(alpha: 0.08),
-                                            width: 0.5,
-                                          ),
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [
+                                            Color.lerp(darkTerm.codeBar, Colors.white, 0.055)!
+                                                .withValues(alpha: 0.90),
+                                            Color.lerp(darkTerm.codeBar, Colors.black, 0.08)!
+                                                .withValues(alpha: 0.95),
+                                          ],
                                         ),
                                       ),
-                                      child: Row(
+                                      child: Stack(
                                         children: [
-                                          Expanded(
-                                            child: useTwoRows
-                                                ? Column(
-                                                    children: [
-                                                      Expanded(
+                                          // 0.5px 135°-balanced top specular hairline highlight
+                                          Positioned(
+                                            left: 0,
+                                            right: 0,
+                                            top: 0,
+                                            height: 0.5,
+                                            child: IgnorePointer(
+                                              child: DecoratedBox(
+                                                decoration: BoxDecoration(
+                                                  gradient: LinearGradient(
+                                                    colors: [
+                                                      Colors.white.withValues(alpha: 0.06),
+                                                      Colors.white.withValues(alpha: 0.22),
+                                                      Colors.white.withValues(alpha: 0.14),
+                                                      Colors.white.withValues(alpha: 0.05),
+                                                    ],
+                                                    stops: const [0.0, 0.28, 0.72, 1.0],
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: useTwoRows
+                                                    ? Column(
+                                                        children: [
+                                                          Expanded(
+                                                            child: _TerminalAlphaFadeStrip(
+                                                              maskKey: const ValueKey(
+                                                                'term-extra-keys-alpha-mask',
+                                                              ),
+                                                              controller: _extraKeysScrollCtrl,
+                                                              fadeWidth: 24.0,
+                                                              child: ListView.separated(
+                                                                controller: _extraKeysScrollCtrl,
+                                                                scrollDirection: Axis.horizontal,
+                                                                physics: const BouncingScrollPhysics(),
+                                                                padding: const EdgeInsets.fromLTRB(
+                                                                  10,
+                                                                  7,
+                                                                  14,
+                                                                  3.5,
+                                                                ),
+                                                                itemCount: row1Keys.length,
+                                                                separatorBuilder: (_, __) =>
+                                                                    const SizedBox(width: 6),
+                                                                itemBuilder: (_, i) =>
+                                                                    buildSingleKeyPill(row1Keys[i]),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          Expanded(
+                                                            child: _TerminalAlphaFadeStrip(
+                                                              controller: _extraKeysRow2ScrollCtrl,
+                                                              fadeWidth: 24.0,
+                                                              child: ListView.separated(
+                                                                controller: _extraKeysRow2ScrollCtrl,
+                                                                scrollDirection: Axis.horizontal,
+                                                                physics: const BouncingScrollPhysics(),
+                                                                padding: const EdgeInsets.fromLTRB(
+                                                                  10,
+                                                                  3.5,
+                                                                  14,
+                                                                  7,
+                                                                ),
+                                                                itemCount: row2Keys.length,
+                                                                separatorBuilder: (_, __) =>
+                                                                    const SizedBox(width: 6),
+                                                                itemBuilder: (_, i) =>
+                                                                    buildSingleKeyPill(row2Keys[i]),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      )
+                                                    : _TerminalAlphaFadeStrip(
+                                                        maskKey: const ValueKey(
+                                                          'term-extra-keys-alpha-mask',
+                                                        ),
+                                                        controller: _extraKeysScrollCtrl,
+                                                        fadeWidth: 26.0,
                                                         child: ListView.separated(
                                                           controller: _extraKeysScrollCtrl,
                                                           scrollDirection: Axis.horizontal,
                                                           physics: const BouncingScrollPhysics(),
-                                                          padding: const EdgeInsets.fromLTRB(10, 6, 10, 3),
-                                                          itemCount: row1Keys.length,
-                                                          separatorBuilder: (_, __) => const SizedBox(width: 6),
-                                                          itemBuilder: (_, i) => buildSingleKeyPill(row1Keys[i]),
-                                                        ),
-                                                      ),
-                                                      Expanded(
-                                                        child: ListView.separated(
-                                                          controller: _extraKeysRow2ScrollCtrl,
-                                                          scrollDirection: Axis.horizontal,
-                                                          physics: const BouncingScrollPhysics(),
-                                                          padding: const EdgeInsets.fromLTRB(10, 3, 10, 6),
-                                                          itemCount: row2Keys.length,
-                                                          separatorBuilder: (_, __) => const SizedBox(width: 6),
-                                                          itemBuilder: (_, i) => buildSingleKeyPill(row2Keys[i]),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  )
-                                                : Stack(
-                                                    children: [
-                                                      ListView.separated(
-                                                        controller: _extraKeysScrollCtrl,
-                                                        scrollDirection: Axis.horizontal,
-                                                        physics: const BouncingScrollPhysics(),
-                                                        padding: const EdgeInsets.fromLTRB(10, 7, 28, 7),
-                                                        itemCount: extraKeys.length,
-                                                        separatorBuilder: (_, idx) {
-                                                          final curAction = extraKeys[idx].$2;
-                                                          final nextAction = (idx + 1 < extraKeys.length)
-                                                              ? extraKeys[idx + 1].$2
-                                                              : '';
-                                                          final isSignalBoundary =
-                                                              curAction == 'ctrl_c' ||
-                                                              nextAction == 'ctrl_c' ||
-                                                              curAction == 'ctrl_z' ||
-                                                              nextAction == 'ctrl_d';
-                                                          return SizedBox(width: isSignalBoundary ? 10 : 7);
-                                                        },
-                                                        itemBuilder: (_, i) => buildSingleKeyPill(extraKeys[i]),
-                                                      ),
-                                                      Positioned(
-                                                        left: 0,
-                                                        top: 0,
-                                                        bottom: 0,
-                                                        width: 20,
-                                                        child: IgnorePointer(
-                                                          child: ListenableBuilder(
-                                                            listenable: _extraKeysScrollCtrl,
-                                                            builder: (_, __) {
-                                                              final scrolled = _extraKeysScrollCtrl.hasClients &&
-                                                                  _extraKeysScrollCtrl.positions.length == 1 &&
-                                                                  _extraKeysScrollCtrl.position.hasPixels &&
-                                                                  _extraKeysScrollCtrl.offset > 2.0;
-                                                              if (!scrolled) return const SizedBox.shrink();
-                                                              return DecoratedBox(
-                                                                decoration: BoxDecoration(
-                                                                  gradient: LinearGradient(
-                                                                    begin: Alignment.centerLeft,
-                                                                    end: Alignment.centerRight,
-                                                                    colors: [
-                                                                      darkTerm.codeBar,
-                                                                      darkTerm.codeBar.withValues(alpha: 0.0),
-                                                                    ],
-                                                                  ),
-                                                                ),
-                                                              );
-                                                            },
+                                                          padding: const EdgeInsets.fromLTRB(
+                                                            10,
+                                                            7.5,
+                                                            20,
+                                                            7.5,
                                                           ),
-                                                        ),
-                                                      ),
-                                                      Positioned(
-                                                        right: 0,
-                                                        top: 0,
-                                                        bottom: 0,
-                                                        width: 32,
-                                                        child: IgnorePointer(
-                                                          child: ListenableBuilder(
-                                                            listenable: _extraKeysScrollCtrl,
-                                                            builder: (_, __) {
-                                                              final hasMoreRight = !_extraKeysScrollCtrl.hasClients ||
-                                                                  _extraKeysScrollCtrl.positions.length != 1 ||
-                                                                  !_extraKeysScrollCtrl.position.hasContentDimensions ||
-                                                                  (_extraKeysScrollCtrl.position.maxScrollExtent > 2.0 &&
-                                                                      _extraKeysScrollCtrl.position.pixels <
-                                                                          _extraKeysScrollCtrl.position.maxScrollExtent - 2.0);
-                                                              if (!hasMoreRight) return const SizedBox.shrink();
-                                                              return DecoratedBox(
-                                                                decoration: BoxDecoration(
-                                                                  gradient: LinearGradient(
-                                                                    begin: Alignment.centerLeft,
-                                                                    end: Alignment.centerRight,
-                                                                    colors: [
-                                                                      darkTerm.codeBar.withValues(alpha: 0.0),
-                                                                      darkTerm.codeBar.withValues(alpha: 0.82),
-                                                                      darkTerm.codeBar,
-                                                                    ],
-                                                                    stops: const [0.0, 0.62, 0.88],
-                                                                  ),
-                                                                ),
-                                                              );
-                                                            },
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                          ),
-                                          if (hasSel) ...[
-                                            Padding(
-                                              padding: const EdgeInsets.fromLTRB(4, 7, 2, 7),
-                                              child: GrassBagSpringTap(
-                                                onTap: () => _sendExtraKey('copy'),
-                                                pressedScale: 0.90,
-                                                borderRadius: 10,
-                                                haptic: true,
-                                                child: Container(
-                                                  height: 36,
-                                                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                                                  alignment: Alignment.center,
-                                                  decoration: ShapeDecoration(
-                                                    color: darkTerm.primaryHi.withValues(alpha: 0.24),
-                                                    shape: RoundedSuperellipseBorder(
-                                                      borderRadius: BorderRadius.circular(10),
-                                                      side: BorderSide(
-                                                        color: darkTerm.primaryHi.withValues(alpha: 0.48),
-                                                        width: 0.7,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  child: Text(
-                                                    '复制',
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight: FontWeight.w600,
-                                                      color: darkTerm.primaryHi,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                            Padding(
-                                              padding: const EdgeInsets.fromLTRB(2, 7, 4, 7),
-                                              child: GrassBagSpringTap(
-                                                onTap: _quoteTerminalToChat,
-                                                pressedScale: 0.90,
-                                                borderRadius: 10,
-                                                haptic: true,
-                                                child: Container(
-                                                  height: 36,
-                                                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                                                  alignment: Alignment.center,
-                                                  decoration: ShapeDecoration(
-                                                    color: darkTerm.primaryHi.withValues(alpha: 0.16),
-                                                    shape: RoundedSuperellipseBorder(
-                                                      borderRadius: BorderRadius.circular(10),
-                                                      side: BorderSide(
-                                                        color: darkTerm.primaryHi.withValues(alpha: 0.42),
-                                                        width: 0.7,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  child: Text(
-                                                    '发给助手',
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight: FontWeight.w600,
-                                                      color: darkTerm.primaryHi,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                          if (narrowDock)
-                                            Padding(
-                                              padding: const EdgeInsets.fromLTRB(2, 7, 4, 7),
-                                              child: Tooltip(
-                                                message: useTwoRows ? '切换单排按键栏' : '展开双排完整按键栏',
-                                                child: GrassBagSpringTap(
-                                                  key: const ValueKey('term-toggle-two-row-keys'),
-                                                  onTap: () => setState(() => _twoRowExtraKeysOverride = !useTwoRows),
-                                                  pressedScale: 0.90,
-                                                  borderRadius: 10,
-                                                  haptic: true,
-                                                  child: Container(
-                                                    width: 28,
-                                                    height: 36,
-                                                    alignment: Alignment.center,
-                                                    decoration: ShapeDecoration(
-                                                      color: useTwoRows
-                                                          ? darkTerm.primaryHi.withValues(alpha: 0.22)
-                                                          : Colors.white.withValues(alpha: 0.085),
-                                                      shape: RoundedSuperellipseBorder(
-                                                        borderRadius: BorderRadius.circular(10),
-                                                        side: BorderSide(
-                                                          color: useTwoRows
-                                                              ? darkTerm.primaryHi.withValues(alpha: 0.48)
-                                                              : Colors.white.withValues(alpha: 0.08),
-                                                          width: 0.6,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    child: Icon(
-                                                      useTwoRows
-                                                          ? CupertinoIcons.rectangle_compress_vertical
-                                                          : CupertinoIcons.rectangle_expand_vertical,
-                                                      size: 14.5,
-                                                      color: useTwoRows ? darkTerm.primaryHi : darkTerm.codeFg,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          if (!kIsWeb &&
-                                              (defaultTargetPlatform == TargetPlatform.android ||
-                                                  defaultTargetPlatform == TargetPlatform.iOS)) ...[
-                                            Container(
-                                              width: 0.9,
-                                              height: 24,
-                                              color: Colors.white.withValues(alpha: 0.22),
-                                            ),
-                                            Padding(
-                                              padding: const EdgeInsets.fromLTRB(6, 7, 0, 7),
-                                              child: Tooltip(
-                                                message: _imeTextMode
-                                                    ? '当前：中文/语音输入 · 点击切回极速直输'
-                                                    : '当前：极速直输 · 点击启用中文/语音输入',
-                                                child: GrassBagSpringTap(
-                                                  onTap: () => _sendExtraKey('ime_toggle'),
-                                                  pressedScale: 0.90,
-                                                  borderRadius: 10,
-                                                  haptic: false,
-                                                  child: CustomPaint(
-                                                    foregroundPainter: consoleSolid
-                                                        ? null
-                                                        : GrassBagFresnelRimPainter(
-                                                            isDark: true,
-                                                            borderRadius: 10,
-                                                            accent: _imeTextMode
-                                                                ? darkTerm.primaryHi
-                                                                : null,
-                                                            innerWell: true,
-                                                            frosted: consoleTier ==
-                                                                GrassBagGlassTier.frosted,
-                                                            paintTopSheen: false,
-                                                            strokeWidth: 0.72,
-                                                          ),
-                                                    child: Container(
-                                                      width: 38,
-                                                      alignment: Alignment.center,
-                                                      decoration: ShapeDecoration(
-                                                        color: _imeTextMode
-                                                            ? darkTerm.primaryHi
-                                                                .withValues(alpha: 0.24)
-                                                            : (consoleSolid
-                                                                ? Colors.white
-                                                                    .withValues(alpha: 0.085)
-                                                                : null),
-                                                        gradient: (_imeTextMode || consoleSolid)
-                                                            ? null
-                                                            : LinearGradient(
-                                                                begin: Alignment.topLeft,
-                                                                end: Alignment.bottomRight,
-                                                                colors: [
-                                                                  Colors.white
-                                                                      .withValues(alpha: 0.135),
-                                                                  Colors.white
-                                                                      .withValues(alpha: 0.055),
-                                                                ],
-                                                              ),
-                                                        shape: RoundedSuperellipseBorder(
-                                                          borderRadius: BorderRadius.circular(10),
-                                                          side: (_imeTextMode || consoleSolid)
-                                                              ? BorderSide(
-                                                                  color: _imeTextMode
-                                                                      ? darkTerm.primaryHi
-                                                                          .withValues(alpha: 0.52)
-                                                                      : Colors.white
-                                                                          .withValues(alpha: 0.07),
-                                                                  width: 0.55,
-                                                                )
-                                                              : BorderSide.none,
-                                                        ),
-                                                      ),
-                                                      child: Text(
-                                                        _imeTextMode ? '中' : 'EN',
-                                                        style: TextStyle(
-                                                          fontSize: 11.5,
-                                                          fontWeight: FontWeight.w700,
-                                                          color: _imeTextMode
-                                                              ? darkTerm.primaryHi
-                                                              : darkTerm.codeFg,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                            Padding(
-                                              padding: const EdgeInsets.fromLTRB(5, 7, 8, 7),
-                                              child: Builder(
-                                                builder: (kbCtx) {
-                                                  final kbOpen = _TerminalKeyboardScope.isOpenOf(kbCtx);
-                                                  return Tooltip(
-                                                    message: kbOpen ? '收起键盘' : '唤起键盘',
-                                                    child: GrassBagSpringTap(
-                                                      onTap: () {
-                                                        if (kbOpen) {
-                                                          _sendExtraKey('hide_kb');
-                                                        } else {
-                                                          _scrollTabToBottomAndFocus(tab);
-                                                          final viewState = tab.viewKey.currentState;
-                                                          if (viewState != null) {
-                                                            viewState.requestKeyboard();
-                                                          } else {
-                                                            unawaited(
-                                                              SystemChannels.textInput
-                                                                  .invokeMethod<void>('TextInput.show'),
+                                                          itemCount: extraKeys.length,
+                                                          separatorBuilder: (_, idx) {
+                                                            final curAction = extraKeys[idx].$2;
+                                                            final nextAction =
+                                                                (idx + 1 < extraKeys.length)
+                                                                    ? extraKeys[idx + 1].$2
+                                                                    : '';
+                                                            final isSignalBoundary =
+                                                                curAction == 'ctrl_c' ||
+                                                                    nextAction == 'ctrl_c' ||
+                                                                    curAction == 'ctrl_z' ||
+                                                                    nextAction == 'ctrl_d';
+                                                            return SizedBox(
+                                                              width: isSignalBoundary ? 10 : 6.5,
                                                             );
-                                                          }
-                                                        }
-                                                      },
-                                                      pressedScale: 0.90,
-                                                      borderRadius: 10,
+                                                          },
+                                                          itemBuilder: (_, i) =>
+                                                              buildSingleKeyPill(extraKeys[i]),
+                                                        ),
+                                                      ),
+                                              ),
+                                              if (hasSel) ...[
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(4, 7.5, 2, 7.5),
+                                                  child: GrassBagSpringTap(
+                                                    onTap: () => _sendExtraKey('copy'),
+                                                    pressedScale: 0.91,
+                                                    borderRadius: 10.5,
+                                                    enablePointerGlow: false,
+                                                    haptic: true,
+                                                    child: _TerminalGlassKeycap(
+                                                      darkTerm: darkTerm,
+                                                      tier: consoleTier,
+                                                      active: true,
+                                                      height: 36,
+                                                      horizontalPadding: 10.5,
+                                                      child: const Text(
+                                                        '复制',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight: FontWeight.w600,
+                                                          color: Colors.white,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(2, 7.5, 4, 7.5),
+                                                  child: GrassBagSpringTap(
+                                                    onTap: _quoteTerminalToChat,
+                                                    pressedScale: 0.91,
+                                                    borderRadius: 10.5,
+                                                    enablePointerGlow: false,
+                                                    haptic: true,
+                                                    child: _TerminalGlassKeycap(
+                                                      darkTerm: darkTerm,
+                                                      tier: consoleTier,
+                                                      active: true,
+                                                      height: 36,
+                                                      horizontalPadding: 10.5,
+                                                      child: const Text(
+                                                        '发给助手',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight: FontWeight.w600,
+                                                          color: Colors.white,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                              if (narrowDock)
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(2, 7.5, 5, 7.5),
+                                                  child: Tooltip(
+                                                    message: useTwoRows
+                                                        ? '切换单排按键栏'
+                                                        : '展开双排完整按键栏',
+                                                    child: GrassBagSpringTap(
+                                                      key: const ValueKey(
+                                                        'term-toggle-two-row-keys',
+                                                      ),
+                                                      onTap: () => setState(
+                                                        () => _twoRowExtraKeysOverride = !useTwoRows,
+                                                      ),
+                                                      pressedScale: 0.91,
+                                                      borderRadius: 10.5,
+                                                      enablePointerGlow: false,
                                                       haptic: true,
-                                                      child: CustomPaint(
-                                                        foregroundPainter: consoleSolid
-                                                            ? null
-                                                            : GrassBagFresnelRimPainter(
-                                                                isDark: true,
-                                                                borderRadius: 10,
-                                                                innerWell: true,
-                                                                frosted: consoleTier == GrassBagGlassTier.frosted,
-                                                                paintTopSheen: false,
-                                                                strokeWidth: 0.72,
-                                                              ),
-                                                        child: Container(
-                                                          width: 40,
-                                                          alignment: Alignment.center,
-                                                          decoration: ShapeDecoration(
-                                                            color: consoleSolid
-                                                                ? Colors.white.withValues(alpha: 0.085)
-                                                                : null,
-                                                            gradient: consoleSolid
-                                                                ? null
-                                                                : LinearGradient(
-                                                                    begin: Alignment.topLeft,
-                                                                    end: Alignment.bottomRight,
-                                                                    colors: [
-                                                                      Colors.white.withValues(alpha: 0.135),
-                                                                      Colors.white.withValues(alpha: 0.055),
-                                                                    ],
+                                                      child: _TerminalGlassKeycap(
+                                                        darkTerm: darkTerm,
+                                                        tier: consoleTier,
+                                                        active: false,
+                                                        width: 32,
+                                                        height: useTwoRows ? 74 : 36,
+                                                        horizontalPadding: 0,
+                                                        child: Icon(
+                                                          useTwoRows
+                                                              ? CupertinoIcons
+                                                                  .rectangle_compress_vertical
+                                                              : CupertinoIcons
+                                                                  .rectangle_expand_vertical,
+                                                          size: 14.5,
+                                                          color: useTwoRows
+                                                              ? darkTerm.primaryHi
+                                                              : Colors.white.withValues(alpha: 0.90),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              if (!kIsWeb &&
+                                                  (defaultTargetPlatform ==
+                                                          TargetPlatform.android ||
+                                                      defaultTargetPlatform ==
+                                                          TargetPlatform.iOS)) ...[
+                                                Container(
+                                                  width: 0.5,
+                                                  height: useTwoRows ? 54 : 24,
+                                                  color: Colors.white.withValues(alpha: 0.16),
+                                                ),
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(6, 7.5, 0, 7.5),
+                                                  child: Tooltip(
+                                                    message: _imeTextMode
+                                                        ? '当前：中文/语音输入 · 点击切回极速直输'
+                                                        : '当前：极速直输 · 点击启用中文/语音输入',
+                                                    child: GrassBagSpringTap(
+                                                      onTap: () => _sendExtraKey('ime_toggle'),
+                                                      pressedScale: 0.91,
+                                                      borderRadius: 10.5,
+                                                      enablePointerGlow: false,
+                                                      haptic: false,
+                                                      child: _TerminalGlassKeycap(
+                                                        darkTerm: darkTerm,
+                                                        tier: consoleTier,
+                                                        active: _imeTextMode,
+                                                        width: 38,
+                                                        height: useTwoRows ? 74 : 36,
+                                                        horizontalPadding: 0,
+                                                        child: Text(
+                                                          _imeTextMode ? '中' : 'EN',
+                                                          style: TextStyle(
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w700,
+                                                            letterSpacing: -0.1,
+                                                            color: _imeTextMode
+                                                                ? Colors.white
+                                                                : Colors.white
+                                                                    .withValues(alpha: 0.92),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                Padding(
+                                                  padding: const EdgeInsets.fromLTRB(5, 7.5, 8, 7.5),
+                                                  child: Builder(
+                                                    builder: (kbCtx) {
+                                                      final kbOpen =
+                                                          _TerminalKeyboardScope.isOpenOf(kbCtx);
+                                                      return Tooltip(
+                                                        message: kbOpen ? '收起键盘' : '唤起键盘',
+                                                        child: GrassBagSpringTap(
+                                                          onTap: () {
+                                                            if (kbOpen) {
+                                                              _sendExtraKey('hide_kb');
+                                                            } else {
+                                                              _scrollTabToBottomAndFocus(tab);
+                                                              final viewState =
+                                                                  tab.viewKey.currentState;
+                                                              if (viewState != null) {
+                                                                viewState.requestKeyboard();
+                                                              } else {
+                                                                unawaited(
+                                                                  SystemChannels.textInput
+                                                                      .invokeMethod<void>(
+                                                                    'TextInput.show',
                                                                   ),
-                                                            shape: RoundedSuperellipseBorder(
-                                                              borderRadius: BorderRadius.circular(10),
-                                                              side: consoleSolid
-                                                                  ? BorderSide(
-                                                                      color: Colors.white.withValues(alpha: 0.07),
-                                                                      width: 0.5,
-                                                                    )
-                                                                  : BorderSide.none,
+                                                                );
+                                                              }
+                                                            }
+                                                          },
+                                                          pressedScale: 0.91,
+                                                          borderRadius: 10.5,
+                                                          enablePointerGlow: false,
+                                                          haptic: true,
+                                                          child: _TerminalGlassKeycap(
+                                                            darkTerm: darkTerm,
+                                                            tier: consoleTier,
+                                                            width: 40,
+                                                            height: useTwoRows ? 74 : 36,
+                                                            horizontalPadding: 0,
+                                                            child: Icon(
+                                                              kbOpen
+                                                                  ? CupertinoIcons
+                                                                      .keyboard_chevron_compact_down
+                                                                  : CupertinoIcons.keyboard,
+                                                              size: 17,
+                                                              color: Colors.white
+                                                                  .withValues(alpha: 0.92),
                                                             ),
                                                           ),
-                                                          child: Icon(
-                                                            kbOpen
-                                                                ? CupertinoIcons.keyboard_chevron_compact_down
-                                                                : CupertinoIcons.keyboard,
-                                                            size: 17,
-                                                            color: darkTerm.codeFg,
-                                                          ),
                                                         ),
-                                                      ),
-                                                    ),
-                                                  );
-                                                },
-                                              ),
-                                            ),
-                                          ],
+                                                      );
+                                                    },
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
                                         ],
                                       ),
-                                );
+                                    );
                               },
                             ),
                           ],
@@ -3681,8 +3650,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                           borderRadius: 24,
                           accent: darkTerm.primaryHi,
                           frosted: consoleTier == GrassBagGlassTier.frosted,
-                          paintTopSheen: false,
-                          strokeWidth: 0.95,
+                          paintTopSheen: true,
+                          strokeWidth: 0.62,
                         ),
                         child: consoleCard,
                       );
@@ -3710,6 +3679,223 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           body: bodyStack,
         ),
       ),
+    );
+  }
+}
+
+/// Pure-Alpha edge-dissolving wrapper for horizontal terminal keycap rows
+/// (`ShaderMask(BlendMode.dstIn)` — zero opaque dark/grey fade cover blocks).
+class _TerminalAlphaFadeStrip extends StatefulWidget {
+  const _TerminalAlphaFadeStrip({
+    required this.controller,
+    required this.child,
+    this.maskKey,
+    this.fadeWidth = 24.0,
+  });
+
+  final ScrollController controller;
+  final Widget child;
+  final Key? maskKey;
+  final double fadeWidth;
+
+  @override
+  State<_TerminalAlphaFadeStrip> createState() => _TerminalAlphaFadeStripState();
+}
+
+class _TerminalAlphaFadeStripState extends State<_TerminalAlphaFadeStrip> {
+  bool _fadeLeft = false;
+  bool _fadeRight = true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_sync);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+  }
+
+  @override
+  void didUpdateWidget(covariant _TerminalAlphaFadeStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_sync);
+      widget.controller.addListener(_sync);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_sync);
+    super.dispose();
+  }
+
+  void _sync() {
+    if (!mounted) return;
+    if (!widget.controller.hasClients || widget.controller.positions.length != 1) return;
+    final pos = widget.controller.position;
+    if (!pos.hasContentDimensions || !pos.hasPixels) return;
+    final nextLeft = pos.pixels > 1.5;
+    final nextRight = pos.maxScrollExtent > 1.5 && pos.pixels < pos.maxScrollExtent - 1.5;
+    if (nextLeft != _fadeLeft || nextRight != _fadeRight) {
+      setState(() {
+        _fadeLeft = nextLeft;
+        _fadeRight = nextRight;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (_) {
+        _sync();
+        return false;
+      },
+      child: ShaderMask(
+        key: widget.maskKey,
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (Rect bounds) {
+          if (bounds.width <= 0 || (!_fadeLeft && !_fadeRight)) {
+            return const LinearGradient(
+              colors: [Colors.white, Colors.white],
+            ).createShader(bounds);
+          }
+          final edgeFrac = (widget.fadeWidth / bounds.width).clamp(0.02, 0.28);
+          final leftStop = _fadeLeft ? edgeFrac : 0.0;
+          final rightStop = _fadeRight ? (1.0 - edgeFrac) : 1.0;
+          return LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [
+              _fadeLeft ? Colors.transparent : Colors.white,
+              Colors.white,
+              Colors.white,
+              _fadeRight ? Colors.transparent : Colors.white,
+            ],
+            stops: [0.0, leftStop, rightStop, 1.0],
+          ).createShader(bounds);
+        },
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// Apple iOS/iPadOS virtual keyboard-grade Liquid Glass tactile micro-keycap:
+/// 10.5pt superellipse with 0.55px 135° top Fresnel specular edge highlight, subtle
+/// physical bottom contact depth, and high-contrast illuminated accent glass when active/locked.
+class _TerminalGlassKeycap extends StatelessWidget {
+  const _TerminalGlassKeycap({
+    required this.darkTerm,
+    required this.tier,
+    required this.child,
+    this.active = false,
+    this.locked = false,
+    this.width,
+    this.height,
+    this.minWidth = 34.0,
+    this.horizontalPadding = 9.0,
+  });
+
+  final GrassBagTokens darkTerm;
+  final GrassBagGlassTier tier;
+  final Widget child;
+  final bool active;
+  final bool locked;
+  final double? width;
+  final double? height;
+  final double minWidth;
+  final double horizontalPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final isSolid = tier == GrassBagGlassTier.solid;
+    final darkAccent = darkTerm.primaryHi;
+    final darkPrimary = darkTerm.primary;
+
+    final List<Color> fillColors;
+    if (locked) {
+      fillColors = [
+        Color.lerp(darkPrimary, darkAccent, 0.42)!.withValues(alpha: 0.94),
+        darkPrimary.withValues(alpha: 0.88),
+      ];
+    } else if (active) {
+      fillColors = [
+        Color.lerp(darkAccent, Colors.white, 0.18)!.withValues(alpha: 0.38),
+        darkPrimary.withValues(alpha: 0.30),
+      ];
+    } else {
+      fillColors = [
+        Colors.white.withValues(alpha: 0.155),
+        Colors.white.withValues(alpha: 0.068),
+      ];
+    }
+
+    final keySurface = Container(
+      width: width,
+      height: height,
+      constraints: width == null ? BoxConstraints(minWidth: minWidth) : null,
+      padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        color: isSolid ? fillColors.first : null,
+        gradient: isSolid
+            ? null
+            : LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: fillColors,
+              ),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(10.5),
+          side: isSolid
+              ? BorderSide(
+                  color: locked
+                      ? darkAccent
+                      : (active
+                          ? darkAccent.withValues(alpha: 0.56)
+                          : Colors.white.withValues(alpha: 0.09)),
+                  width: locked ? 1.0 : 0.55,
+                )
+              : BorderSide.none,
+        ),
+        shadows: [
+          if (locked)
+            BoxShadow(
+              color: darkAccent.withValues(alpha: 0.28),
+              blurRadius: 9,
+              offset: const Offset(0, 1.5),
+            )
+          else if (active)
+            BoxShadow(
+              color: darkAccent.withValues(alpha: 0.20),
+              blurRadius: 7,
+              offset: const Offset(0, 1.5),
+            )
+          else
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.22),
+              blurRadius: 2.0,
+              offset: const Offset(0, 1.0),
+            ),
+        ],
+      ),
+      child: child,
+    );
+
+    if (isSolid) return keySurface;
+    return CustomPaint(
+      foregroundPainter: GrassBagFresnelRimPainter(
+        isDark: true,
+        borderRadius: 10.5,
+        accent: (active || locked) ? darkAccent : null,
+        tinted: active || locked,
+        innerWell: false,
+        frosted: tier == GrassBagGlassTier.frosted,
+        paintTopSheen: true,
+        strokeWidth: locked ? 0.80 : (active ? 0.68 : 0.55),
+      ),
+      child: keySurface,
     );
   }
 }

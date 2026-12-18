@@ -398,6 +398,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         final s = ref.read(appProvider);
+        if (s.workspaceCurrentPath.isNotEmpty) {
+          _scrollBreadcrumbsToEnd(animate: false);
+        }
         if (s.workspaceFiles.isEmpty && s.connectionPhase == ConnectionPhase.connected) {
           unawaited(_refreshFiles());
         }
@@ -1275,13 +1278,138 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
 
     final relSegs = relPath.split('/').where((s) => s.isNotEmpty).toList();
     final stackSegs = _dirStack.map((d) => d.name).toList();
+    final rootIsActive = relSegs.isEmpty && stackSegs.isEmpty;
+
+    Widget buildBreadcrumbSegment({
+      required String label,
+      required bool isActive,
+      required VoidCallback onTap,
+      IconData? leadingIcon,
+    }) {
+      final activeTint = t.isDark
+          ? Color.lerp(Colors.white, t.primary, 0.36)!.withValues(alpha: 0.20)
+          : Color.lerp(Colors.white, t.primary, 0.11)!.withValues(alpha: 0.88);
+      final ancestorTint = t.isDark
+          ? Colors.white.withValues(alpha: 0.065)
+          : Colors.white.withValues(alpha: 0.56);
+      final fg = isActive
+          ? (t.isDark ? t.primaryHi : t.primary)
+          : (leadingIcon != null ? t.primary.withValues(alpha: t.isDark ? 0.88 : 0.85) : t.text2);
+      return Semantics(
+        button: true,
+        selected: isActive,
+        label: label,
+        child: GrassBagSpringTap(
+          pressedScale: 0.95,
+          enablePointerGlow: false,
+          haptic: true,
+          onTap: onTap,
+          child: GrassBagFresnelGlassSurface(
+            key: isActive ? const ValueKey('workspace-breadcrumb-active-capsule') : null,
+            isPill: true,
+            elevated: false,
+            innerWell: !isActive,
+            interactive: true,
+            paintTopSheen: isActive,
+            tintColor: isActive ? activeTint : ancestorTint,
+            padding: EdgeInsets.symmetric(
+              horizontal: isActive ? 10 : 8.5,
+              vertical: 5,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (leadingIcon != null) ...[
+                  Icon(
+                    leadingIcon,
+                    size: 11.5,
+                    color: isActive ? fg : t.primary.withValues(alpha: t.isDark ? 0.82 : 0.80),
+                  ),
+                  const SizedBox(width: 4.5),
+                ] else if (isActive) ...[
+                  Icon(
+                    CupertinoIcons.folder_open,
+                    size: 11.5,
+                    color: fg,
+                  ),
+                  const SizedBox(width: 4.5),
+                ],
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.4,
+                    fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                    letterSpacing: -0.1,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget buildFilesActionPill({
+      required String label,
+      required IconData icon,
+      required Color color,
+      required VoidCallback onTap,
+      bool enabled = true,
+      bool loading = false,
+      bool accented = false,
+    }) {
+      final pillTint = accented
+          ? (t.isDark
+              ? Color.lerp(Colors.white, color, 0.34)!.withValues(alpha: 0.17)
+              : Color.lerp(Colors.white, color, 0.11)!.withValues(alpha: 0.78))
+          : (t.isDark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.white.withValues(alpha: 0.68));
+      return GrassBagSpringTap(
+        enabled: enabled,
+        enablePointerGlow: false,
+        haptic: true,
+        pressedScale: 0.95,
+        onTap: onTap,
+        child: GrassBagFresnelGlassSurface(
+          isPill: true,
+          elevated: false,
+          interactive: enabled,
+          paintTopSheen: true,
+          tintColor: pillTint,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loading)
+                GrassBagActivityIndicator(radius: 6, color: color)
+              else
+                Icon(icon, size: 12.5, color: color),
+              const SizedBox(width: 3.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.1,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Clickable multi-segment path breadcrumbs (with inline compact back button)
+        // Full-width clickable multi-segment path breadcrumbs with pure Alpha edge fade
+        // (ShaderMask BlendMode.dstIn — zero opaque grey/dark cover blocks)
         Padding(
-          padding: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.only(bottom: 7),
           child: Row(
             children: [
               if (_dirStack.isNotEmpty || relPath.isNotEmpty) ...[
@@ -1289,199 +1417,136 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   message: '返回上一级',
                   child: GrassBagSpringTap(
                     pressedScale: 0.90,
+                    enablePointerGlow: false,
                     haptic: true,
                     onTap: goParent,
                     child: GrassBagFresnelGlassSurface(
                       isCircle: true,
-                      innerWell: true,
+                      elevated: false,
                       interactive: true,
-                      width: 30,
-                      height: 30,
+                      paintTopSheen: true,
+                      tintColor: t.isDark
+                          ? Colors.white.withValues(alpha: 0.09)
+                          : Colors.white.withValues(alpha: 0.72),
+                      width: 28,
+                      height: 28,
                       alignment: Alignment.center,
-                      child: Icon(CupertinoIcons.chevron_back, size: 13.5, color: t.primary),
+                      child: Icon(
+                        CupertinoIcons.chevron_back,
+                        size: 13,
+                        color: t.isDark ? t.primaryHi : t.primary,
+                      ),
                     ),
                   ),
                 ),
                 const SizedBox(width: 6),
               ],
               Expanded(
-                child: SingleChildScrollView(
+                child: _AlphaFadeHorizontalScroller(
+                  maskKey: const ValueKey('workspace-breadcrumb-alpha-mask'),
                   controller: _breadcrumbScrollCtrl,
-                  scrollDirection: Axis.horizontal,
-                  physics: const BouncingScrollPhysics(),
+                  fadeWidth: 26.0,
+                  padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      GrassBagSpringTap(
-                        pressedScale: 0.95,
+                      buildBreadcrumbSegment(
+                        label: shortRoot,
+                        isActive: rootIsActive,
+                        leadingIcon: CupertinoIcons.folder_fill,
                         onTap: () {
                           clearFileFilter();
                           if (_dirStack.isNotEmpty) setState(() => _dirStack.clear());
                           if (relPath.isNotEmpty) unawaited(_refreshFiles(path: '.'));
                         },
-                        child: GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(CupertinoIcons.folder_fill, size: 11.5, color: t.primary),
-                              const SizedBox(width: 4),
-                              Text(
-                                shortRoot,
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 11.2,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.primary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                       ),
                       for (var i = 0; i < relSegs.length; i++) ...[
                         Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 3),
-                          child: Icon(CupertinoIcons.chevron_right, size: 10, color: t.text3),
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Icon(
+                            CupertinoIcons.chevron_right,
+                            size: 9.5,
+                            color: t.text3.withValues(alpha: t.isDark ? 0.56 : 0.62),
+                          ),
                         ),
-                        GrassBagSpringTap(
-                          pressedScale: 0.95,
+                        buildBreadcrumbSegment(
+                          label: relSegs[i],
+                          isActive: i == relSegs.length - 1 && stackSegs.isEmpty,
                           onTap: () {
                             if (_dirStack.isNotEmpty) setState(() => _dirStack.clear());
                             final target = relSegs.sublist(0, i + 1).join('/');
                             if (target != relPath) unawaited(_refreshFiles(path: target));
                           },
-                          child: GrassBagFresnelGlassSurface(
-                            isPill: true,
-                            innerWell: true,
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
-                            child: Text(
-                              relSegs[i],
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 11.2,
-                                fontWeight: (i == relSegs.length - 1 && stackSegs.isEmpty)
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: (i == relSegs.length - 1 && stackSegs.isEmpty)
-                                    ? t.text
-                                    : t.text2,
-                              ),
-                            ),
-                          ),
                         ),
                       ],
                       for (var i = 0; i < stackSegs.length; i++) ...[
                         Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 3),
-                          child: Icon(CupertinoIcons.chevron_right, size: 10, color: t.text3),
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: Icon(
+                            CupertinoIcons.chevron_right,
+                            size: 9.5,
+                            color: t.text3.withValues(alpha: t.isDark ? 0.56 : 0.62),
+                          ),
                         ),
-                        GrassBagSpringTap(
-                          pressedScale: 0.95,
+                        buildBreadcrumbSegment(
+                          label: stackSegs[i],
+                          isActive: i == stackSegs.length - 1,
                           onTap: () {
                             if (i < _dirStack.length - 1) {
                               setState(() => _dirStack.removeRange(i + 1, _dirStack.length));
                             }
                           },
-                          child: GrassBagFresnelGlassSurface(
-                            isPill: true,
-                            innerWell: true,
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
-                            child: Text(
-                              stackSegs[i],
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 11.2,
-                                fontWeight: i == stackSegs.length - 1
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: i == stackSegs.length - 1 ? t.text : t.text2,
-                              ),
-                            ),
-                          ),
                         ),
                       ],
                     ],
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
-              if (!state.activeHost.directMode) ...[
-                GrassBagSpringTap(
-                  enablePointerGlow: false,
-                  haptic: true,
-                  onTap: () => _showCreateWorkspaceFileSheet(context),
-                  child: GrassBagFresnelGlassSurface(
-                    isPill: true,
-                    innerWell: true,
-                    interactive: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 6),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.add, size: 12.5, color: t.primary),
-                        const SizedBox(width: 3),
-                        Text(
-                          '新建',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
-                        ),
-                      ],
-                    ),
+            ],
+          ),
+        ),
+        // Compact Liquid Glass workspace action strip (count + 新建 / 预览 / 刷新)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Row(
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(left: 2),
+                child: Text(
+                  '${filteredNodes.length} 项',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.text3,
                   ),
                 ),
+              ),
+              const Spacer(),
+              if (!state.activeHost.directMode) ...[
+                buildFilesActionPill(
+                  label: '新建',
+                  icon: CupertinoIcons.add,
+                  color: t.isDark ? t.primaryHi : t.primary,
+                  onTap: () => _showCreateWorkspaceFileSheet(context),
+                ),
                 const SizedBox(width: 6),
-                GrassBagSpringTap(
-                  enablePointerGlow: false,
-                  haptic: true,
+                buildFilesActionPill(
+                  label: '预览',
+                  icon: CupertinoIcons.globe,
+                  color: t.ok,
                   onTap: () => showLivePortPreviewSheet(context),
-                  child: GrassBagFresnelGlassSurface(
-                    isPill: true,
-                    innerWell: true,
-                    interactive: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 6),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.globe, size: 12.5, color: t.ok),
-                        const SizedBox(width: 3),
-                        Text(
-                          '预览',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.ok),
-                        ),
-                      ],
-                    ),
-                  ),
                 ),
                 const SizedBox(width: 6),
               ],
-              GrassBagSpringTap(
+              buildFilesActionPill(
+                label: '刷新',
+                icon: CupertinoIcons.refresh,
+                color: t.isDark ? t.primaryHi : t.primary,
                 enabled: !_loadingFiles,
-                enablePointerGlow: false,
-                haptic: true,
+                loading: _loadingFiles,
+                accented: true,
                 onTap: () => unawaited(_refreshFiles()),
-                child: GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  interactive: !_loadingFiles,
-                  tintColor: t.primarySoft,
-                  padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_loadingFiles)
-                        GrassBagActivityIndicator(radius: 6, color: t.primary)
-                      else
-                        Icon(CupertinoIcons.refresh, size: 12.5, color: t.primary),
-                      const SizedBox(width: 4),
-                      Text(
-                        '刷新',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
-                      ),
-                    ],
-                  ),
-                ),
               ),
             ],
           ),
@@ -1659,6 +1724,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                         fontFamily: 'monospace',
                                         fontSize: 10.5,
                                         fontWeight: FontWeight.w700,
+                                        fontFeatures: const [FontFeature.tabularFigures()],
                                         color: nodeDiff.summary == '新增'
                                             ? t.ok
                                             : (nodeDiff.summary == '已删除' ? t.err : t.warn),
@@ -1883,10 +1949,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       child: Row(
         children: [
           Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(4, 0, 8, 0),
+            child: _AlphaFadeHorizontalScroller(
+              fadeWidth: 18.0,
+              padding: const EdgeInsets.fromLTRB(2, 0, 8, 0),
               child: Row(
                 children: [
                   for (final item in scopes) ...[
@@ -1916,19 +1981,29 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             onTap: () => unawaited(_refreshDiffs(diffScope)),
             child: GrassBagFresnelGlassSurface(
               isPill: true,
-              innerWell: true,
+              elevated: false,
               interactive: !_loadingDiffs,
-              tintColor: t.primarySoft,
+              paintTopSheen: true,
+              tintColor: t.isDark
+                  ? Color.lerp(Colors.white, t.primary, 0.34)!.withValues(alpha: 0.17)
+                  : Color.lerp(Colors.white, t.primary, 0.11)!.withValues(alpha: 0.78),
               padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (_loadingDiffs)
-                    GrassBagActivityIndicator(radius: 6, color: t.primary)
+                    GrassBagActivityIndicator(radius: 6, color: t.isDark ? t.primaryHi : t.primary)
                   else
-                    Icon(CupertinoIcons.refresh, size: 12.5, color: t.primary),
+                    Icon(CupertinoIcons.refresh, size: 12.5, color: t.isDark ? t.primaryHi : t.primary),
                   const SizedBox(width: 4),
-                  Text('刷新', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary)),
+                  Text(
+                    '刷新',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: t.isDark ? t.primaryHi : t.primary,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -2121,7 +2196,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               _ => t.primarySoft,
             };
             return RepaintBoundary(
-              child: GrassBagCard(
+              child: GrassBagFresnelGlassSurface(
+                borderRadius: 20,
+                elevated: false,
+                paintTopSheen: true,
+                tintColor: t.isDark
+                    ? Colors.white.withValues(alpha: 0.068)
+                    : Colors.white.withValues(alpha: 0.80),
                 padding: const EdgeInsets.all(13),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -2255,6 +2336,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   fontFamily: 'monospace',
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
                                   color: t.ok,
                                 ),
                               ),
@@ -2271,6 +2353,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   fontFamily: 'monospace',
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
                                   color: t.err,
                                 ),
                               ),
@@ -6010,6 +6093,154 @@ class _StackedContextBar extends StatelessWidget {
   }
 }
 
+/// Pure-Alpha horizontal scroller (`ShaderMask(BlendMode.dstIn)`): dissolves overflowing left
+/// and right edges smoothly into ANY light/dark Liquid Glass background without opaque gradient
+/// cover slabs.
+class _AlphaFadeHorizontalScroller extends StatefulWidget {
+  const _AlphaFadeHorizontalScroller({
+    required this.child,
+    this.controller,
+    this.maskKey,
+    this.fadeWidth = 24.0,
+    this.padding,
+  });
+
+  final Widget child;
+  final ScrollController? controller;
+  final Key? maskKey;
+  final double fadeWidth;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  State<_AlphaFadeHorizontalScroller> createState() => _AlphaFadeHorizontalScrollerState();
+}
+
+class _AlphaFadeHorizontalScrollerState extends State<_AlphaFadeHorizontalScroller> {
+  ScrollController? _ownedController;
+  bool _fadeLeft = false;
+  bool _fadeRight = false;
+
+  ScrollController get _ctrl => widget.controller ?? (_ownedController ??= ScrollController());
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.addListener(_syncFadeFlags);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFadeFlags());
+  }
+
+  @override
+  void didUpdateWidget(covariant _AlphaFadeHorizontalScroller oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?.removeListener(_syncFadeFlags);
+      if (oldWidget.controller == null) {
+        _ownedController?.removeListener(_syncFadeFlags);
+        _ownedController?.dispose();
+        _ownedController = null;
+      }
+      _ctrl.addListener(_syncFadeFlags);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFadeFlags());
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeListener(_syncFadeFlags);
+    _ownedController?.dispose();
+    super.dispose();
+  }
+
+  void _syncFadeFlags() {
+    if (!mounted) return;
+    if (!_ctrl.hasClients || _ctrl.positions.length != 1) return;
+    final pos = _ctrl.position;
+    if (!pos.hasContentDimensions || !pos.hasPixels) return;
+    final nextLeft = pos.pixels > 1.5;
+    final nextRight = pos.maxScrollExtent > 1.5 && pos.pixels < pos.maxScrollExtent - 1.5;
+    if (nextLeft != _fadeLeft || nextRight != _fadeRight) {
+      setState(() {
+        _fadeLeft = nextLeft;
+        _fadeRight = nextRight;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (_) {
+        _syncFadeFlags();
+        return false;
+      },
+      child: ShaderMask(
+        key: widget.maskKey,
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (Rect bounds) {
+          if (bounds.width <= 0 || (!_fadeLeft && !_fadeRight)) {
+            return const LinearGradient(
+              colors: [Colors.white, Colors.white],
+            ).createShader(bounds);
+          }
+          final edgeFrac = (widget.fadeWidth / bounds.width).clamp(0.02, 0.28);
+          final leftStop = _fadeLeft ? edgeFrac : 0.0;
+          final rightStop = _fadeRight ? (1.0 - edgeFrac) : 1.0;
+          return LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [
+              _fadeLeft ? Colors.transparent : Colors.white,
+              Colors.white,
+              Colors.white,
+              _fadeRight ? Colors.transparent : Colors.white,
+            ],
+            stops: [0.0, leftStop, rightStop, 1.0],
+          ).createShader(bounds);
+        },
+        child: SingleChildScrollView(
+          controller: _ctrl,
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          padding: widget.padding,
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+enum _DiffLineKind { hunk, add, del, context, meta }
+
+class _ParsedDiffLine {
+  const _ParsedDiffLine({
+    required this.kind,
+    required this.text,
+    this.oldLine,
+    this.newLine,
+    this.prefix = '',
+    this.hunkRange,
+    this.hunkContext,
+    this.hunkIndex = 0,
+  });
+
+  final _DiffLineKind kind;
+  final String text;
+  final int? oldLine;
+  final int? newLine;
+  final String prefix;
+  final String? hunkRange;
+  final String? hunkContext;
+  final int hunkIndex;
+}
+
+class _DiffRenderSection {
+  const _DiffRenderSection.hunk(this.hunkLine) : codeRows = const [];
+  const _DiffRenderSection.code(this.codeRows) : hunkLine = null;
+
+  final _ParsedDiffLine? hunkLine;
+  final List<_ParsedDiffLine> codeRows;
+}
+
 class _UnifiedDiffCodeBox extends StatefulWidget {
   const _UnifiedDiffCodeBox({
     required this.diffText,
@@ -6023,23 +6254,156 @@ class _UnifiedDiffCodeBox extends StatefulWidget {
 }
 
 class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
-  List<String> _lines = const [];
+  static final RegExp _hunkHeaderRe = RegExp(
+    r'^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$',
+  );
+  static const double _kDiffFontSize = 12.0;
+  static const double _kDiffLineHeight = 1.52;
+  static const StrutStyle _kDiffStrut = StrutStyle(
+    fontFamily: 'monospace',
+    fontSize: _kDiffFontSize,
+    height: _kDiffLineHeight,
+    forceStrutHeight: true,
+  );
+  static const List<FontFeature> _kTabularFeatures = [FontFeature.tabularFigures()];
+
+  List<_DiffRenderSection> _sections = const [];
   bool _clipped = false;
   int _hiddenCount = 0;
-  double _contentWidth = 280.0;
+  int _oldDigits = 2;
+  int _newDigits = 2;
+  double _codeContentWidth = 260.0;
 
   void _rebuildCache() {
-    final allLines = widget.diffText.split('\n');
-    final maxLines = widget.maxPreviewLines;
-    _clipped = maxLines != null && allLines.length > maxLines;
-    _lines = _clipped ? allLines.sublist(0, maxLines) : allLines;
-    _hiddenCount = _clipped ? allLines.length - _lines.length : 0;
-    var maxPx = 280.0;
-    for (final l in _lines) {
-      final px = estimateMonospaceLinePx(l, fontSize: 11.5) + 28.0;
-      if (px > maxPx) maxPx = px;
+    final rawAll = widget.diffText.split('\n');
+    // Trim trailing blank newline from git diff output while keeping meaningful lines.
+    var end = rawAll.length;
+    while (end > 1 && rawAll[end - 1].isEmpty) {
+      end--;
     }
-    _contentWidth = maxPx.clamp(280.0, 3200.0);
+    final trimmedRaw = rawAll.sublist(0, end);
+    final hasHunkHeader = trimmedRaw.any((l) => l.startsWith('@@'));
+
+    final parsedAll = <_ParsedDiffLine>[];
+    var oldCur = 1;
+    var newCur = 1;
+    var hunkIdx = 0;
+
+    for (final raw in trimmedRaw) {
+      // When standard `@@` hunks are present, elide redundant git header boilerplate
+      // (`diff --git`, `index`, `---`, `+++`) because file path & status already live in card chrome.
+      if (hasHunkHeader &&
+          (raw.startsWith('diff --git ') ||
+              raw.startsWith('index ') ||
+              raw.startsWith('--- ') ||
+              raw.startsWith('+++ '))) {
+        continue;
+      }
+      final expanded = expandTabs(raw);
+      if (expanded.startsWith('@@')) {
+        final match = _hunkHeaderRe.firstMatch(expanded);
+        if (match != null) {
+          oldCur = int.tryParse(match.group(1) ?? '') ?? oldCur;
+          newCur = int.tryParse(match.group(3) ?? '') ?? newCur;
+          final oldSpan = match.group(2) != null ? '${match.group(1)},${match.group(2)}' : '${match.group(1)}';
+          final newSpan = match.group(4) != null ? '${match.group(3)},${match.group(4)}' : '${match.group(3)}';
+          final ctx = (match.group(5) ?? '').trim();
+          parsedAll.add(
+            _ParsedDiffLine(
+              kind: _DiffLineKind.hunk,
+              text: expanded,
+              hunkRange: '@@ -$oldSpan +$newSpan @@',
+              hunkContext: ctx,
+              hunkIndex: hunkIdx++,
+            ),
+          );
+        } else {
+          parsedAll.add(
+            _ParsedDiffLine(
+              kind: _DiffLineKind.hunk,
+              text: expanded,
+              hunkRange: expanded,
+              hunkContext: '',
+              hunkIndex: hunkIdx++,
+            ),
+          );
+        }
+      } else if (expanded.startsWith('+') && !expanded.startsWith('+++')) {
+        parsedAll.add(
+          _ParsedDiffLine(
+            kind: _DiffLineKind.add,
+            newLine: newCur++,
+            prefix: '+',
+            text: expanded.substring(1),
+          ),
+        );
+      } else if (expanded.startsWith('-') && !expanded.startsWith('---')) {
+        parsedAll.add(
+          _ParsedDiffLine(
+            kind: _DiffLineKind.del,
+            oldLine: oldCur++,
+            prefix: '-',
+            text: expanded.substring(1),
+          ),
+        );
+      } else if (expanded.startsWith('\\')) {
+        parsedAll.add(
+          _ParsedDiffLine(
+            kind: _DiffLineKind.meta,
+            text: expanded,
+          ),
+        );
+      } else {
+        final body = expanded.startsWith(' ') ? expanded.substring(1) : expanded;
+        parsedAll.add(
+          _ParsedDiffLine(
+            kind: _DiffLineKind.context,
+            oldLine: oldCur++,
+            newLine: newCur++,
+            prefix: ' ',
+            text: body,
+          ),
+        );
+      }
+    }
+
+    final maxLines = widget.maxPreviewLines;
+    _clipped = maxLines != null && parsedAll.length > maxLines;
+    final visible = _clipped ? parsedAll.sublist(0, maxLines) : parsedAll;
+    _hiddenCount = _clipped ? parsedAll.length - visible.length : 0;
+
+    var maxOld = 9;
+    var maxNew = 9;
+    var maxCodePx = 220.0;
+    for (final row in visible) {
+      if (row.oldLine != null && row.oldLine! > maxOld) maxOld = row.oldLine!;
+      if (row.newLine != null && row.newLine! > maxNew) maxNew = row.newLine!;
+      if (row.kind != _DiffLineKind.hunk) {
+        final px = estimateMonospaceLinePx(row.text, fontSize: _kDiffFontSize) + 42.0;
+        if (px > maxCodePx) maxCodePx = px;
+      }
+    }
+    _oldDigits = math.max(2, maxOld.toString().length);
+    _newDigits = math.max(2, maxNew.toString().length);
+    _codeContentWidth = maxCodePx.clamp(220.0, 3400.0);
+
+    final sections = <_DiffRenderSection>[];
+    var bucket = <_ParsedDiffLine>[];
+    for (final row in visible) {
+      if (row.kind == _DiffLineKind.hunk) {
+        if (bucket.isNotEmpty) {
+          sections.add(_DiffRenderSection.code(bucket));
+          bucket = <_ParsedDiffLine>[];
+        }
+        sections.add(_DiffRenderSection.hunk(row));
+      } else {
+        bucket.add(row);
+      }
+    }
+    if (bucket.isNotEmpty) {
+      sections.add(_DiffRenderSection.code(bucket));
+    }
+    _sections = sections;
   }
 
   @override
@@ -6060,69 +6424,230 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final lines = _lines;
-    final clipped = _clipped;
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
-    final contentWidth = (_contentWidth * textScale).clamp(280.0, 4800.0);
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.8);
+    final diffScaler = TextScaler.linear(textScale);
+    final rowHeight = (_kDiffFontSize * _kDiffLineHeight * textScale).ceilToDouble() + 3.0;
+    final digitAdvance = 7.4 * textScale;
+    final oldColWidth = (_oldDigits * digitAdvance + 11.0).ceilToDouble();
+    final newColWidth = (_newDigits * digitAdvance + 11.0).ceilToDouble();
+    final codeWidth = (_codeContentWidth * textScale).clamp(220.0, 4800.0);
 
-    final horizontalView = LayoutBuilder(
-      builder: (_, box) {
-        final effectiveWidth = math.max(box.maxWidth, contentWidth);
-        // SelectionArea strictly OUTSIDE horizontal scroller so Android horizontal drag never stalls!
-        return SelectionArea(
-          contextMenuBuilder: buildGrassBagSelectableContextMenu,
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: SizedBox(
-              width: effectiveWidth,
+    final addRailColor = t.isDark ? const Color(0xFF34D399) : const Color(0xFF10B981);
+    final delRailColor = t.isDark ? const Color(0xFFF87171) : const Color(0xFFE5484D);
+
+    final addRowBg = t.isDark
+        ? const Color(0xFF34D399).withValues(alpha: 0.115)
+        : const Color(0xFF10B981).withValues(alpha: 0.088);
+    final delRowBg = t.isDark
+        ? const Color(0xFFF87171).withValues(alpha: 0.12)
+        : const Color(0xFFE5484D).withValues(alpha: 0.082);
+
+    final addGutterBg = t.isDark
+        ? const Color(0xFF34D399).withValues(alpha: 0.155)
+        : const Color(0xFF10B981).withValues(alpha: 0.125);
+    final delGutterBg = t.isDark
+        ? const Color(0xFFF87171).withValues(alpha: 0.16)
+        : const Color(0xFFE5484D).withValues(alpha: 0.115);
+
+    final addTextFg = t.isDark ? const Color(0xFFA7F3D0) : const Color(0xFF0A5C3B);
+    final delTextFg = t.isDark ? const Color(0xFFFECACA) : const Color(0xFF991B1B);
+    final addGutterFg = t.isDark
+        ? const Color(0xFF6EE7B7).withValues(alpha: 0.78)
+        : const Color(0xFF0E744A).withValues(alpha: 0.80);
+    final delGutterFg = t.isDark
+        ? const Color(0xFFFCA5A5).withValues(alpha: 0.78)
+        : const Color(0xFFB42318).withValues(alpha: 0.80);
+    final ctxGutterFg = t.text3.withValues(alpha: t.isDark ? 0.50 : 0.56);
+
+    final gutterDividerColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.095)
+        : t.sep.withValues(alpha: t.sep.a * 0.95);
+    final innerGutterSepColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.055)
+        : t.sep.withValues(alpha: t.sep.a * 0.55);
+    final gutterBaseBg = t.isDark
+        ? Colors.white.withValues(alpha: 0.022)
+        : t.primary.withValues(alpha: 0.026);
+
+    final hunkBandBg = t.isDark
+        ? const Color(0xFF38BDF8).withValues(alpha: 0.082)
+        : const Color(0xFF0284C7).withValues(alpha: 0.052);
+    final hunkBorderColor = t.isDark
+        ? const Color(0xFF7DD3FC).withValues(alpha: 0.14)
+        : const Color(0xFF0284C7).withValues(alpha: 0.12);
+    final hunkCapsuleTint = t.isDark
+        ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
+        : const Color(0xFFE0F2FE).withValues(alpha: 0.90);
+    final hunkAccentFg = t.isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0369A1);
+
+    Widget buildHunkBanner(_ParsedDiffLine hunk, {required bool isFirst}) {
+      return SelectionContainer.disabled(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: hunkBandBg,
+            border: Border(
+              top: isFirst ? BorderSide.none : BorderSide(color: hunkBorderColor, width: 0.5),
+              bottom: BorderSide(color: hunkBorderColor, width: 0.5),
+            ),
+          ),
+          child: Row(
+            children: [
+              GrassBagFresnelGlassSurface(
+                key: ValueKey('diff-hunk-capsule-${hunk.hunkIndex}'),
+                isPill: true,
+                elevated: false,
+                paintTopSheen: true,
+                tintColor: hunkCapsuleTint,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                child: Text(
+                  hunk.hunkRange ?? hunk.text,
+                  textScaler: diffScaler,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10.6,
+                    height: 1.25,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: _kTabularFeatures,
+                    letterSpacing: -0.1,
+                    color: hunkAccentFg,
+                  ),
+                ),
+              ),
+              if (hunk.hunkContext != null && hunk.hunkContext!.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    hunk.hunkContext!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: diffScaler,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.0,
+                      height: 1.25,
+                      fontWeight: FontWeight.w500,
+                      color: t.text2.withValues(alpha: t.isDark ? 0.82 : 0.84),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget buildCodeBlock(List<_ParsedDiffLine> rows) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Pinned dual line-number gutter (2.5px semantic rail + old | new tabular digits)
+          SelectionContainer.disabled(
+            child: DecoratedBox(
+              key: const ValueKey('diff-dual-gutter-column'),
+              decoration: BoxDecoration(
+                color: gutterBaseBg,
+                border: Border(
+                  right: BorderSide(color: gutterDividerColor, width: 0.5),
+                ),
+              ),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  for (final rawLine in lines)
-                    () {
-                      final line = expandTabs(rawLine);
-                      final isAdd = line.startsWith('+') && !line.startsWith('+++');
-                      final isDel = line.startsWith('-') && !line.startsWith('---');
-                      final isHunk = line.startsWith('@@');
-                      return Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                        color: isAdd
-                            ? (t.isDark ? const Color(0x2834D399) : const Color(0x1D117A4B))
-                            : (isDel
-                                ? (t.isDark ? const Color(0x28F87171) : const Color(0x1DA6302C))
-                                : (isHunk
-                                    ? (t.isDark ? const Color(0x203B82F6) : const Color(0x142563EB))
-                                    : Colors.transparent)),
-                        child: Text(
-                          line,
-                          softWrap: false,
-                          overflow: TextOverflow.visible,
-                          style: TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 11.5,
-                            height: 1.42,
-                            fontWeight: isHunk ? FontWeight.w600 : FontWeight.w400,
-                            color: isHunk
-                                ? (t.isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB))
-                                : (isAdd
-                                    ? (t.isDark ? const Color(0xFF6EE7B7) : const Color(0xFF0D7A4F))
-                                    : (isDel
-                                        ? (t.isDark ? const Color(0xFFFCA5A5) : const Color(0xFFA6302C))
-                                        : t.codeFg)),
-                          ),
+                  for (final row in rows)
+                    SizedBox(
+                      height: rowHeight,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: switch (row.kind) {
+                            _DiffLineKind.add => addGutterBg,
+                            _DiffLineKind.del => delGutterBg,
+                            _ => Colors.transparent,
+                          },
                         ),
-                      );
-                    }(),
-                  if (clipped)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 5, top: 4),
-                      child: Text(
-                        '… 还有 $_hiddenCount 行，点击下方全屏查看',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: t.isDark ? const Color(0xFF8294AC) : t.text3,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            // 2.5px soft semantic color rail
+                            Container(
+                              key: switch (row.kind) {
+                                _DiffLineKind.add => const ValueKey('diff-semantic-rail-add'),
+                                _DiffLineKind.del => const ValueKey('diff-semantic-rail-del'),
+                                _ => null,
+                              },
+                              width: 2.5,
+                              color: switch (row.kind) {
+                                _DiffLineKind.add => addRailColor,
+                                _DiffLineKind.del => delRailColor,
+                                _ => Colors.transparent,
+                              },
+                            ),
+                            // Old line number
+                            SizedBox(
+                              width: oldColWidth,
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: Align(
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    row.oldLine?.toString() ?? '',
+                                    key: row.oldLine != null
+                                        ? ValueKey('diff-gutter-old-${row.oldLine}')
+                                        : null,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    textScaler: diffScaler,
+                                    strutStyle: _kDiffStrut,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: _kDiffFontSize,
+                                      height: _kDiffLineHeight,
+                                      fontFeatures: _kTabularFeatures,
+                                      color: row.kind == _DiffLineKind.del
+                                          ? delGutterFg
+                                          : ctxGutterFg,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            // 0.5px delicate divider between old & new gutters
+                            Container(
+                              width: 0.5,
+                              color: innerGutterSepColor,
+                            ),
+                            // New line number
+                            SizedBox(
+                              width: newColWidth,
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: Align(
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    row.newLine?.toString() ?? '',
+                                    key: row.newLine != null
+                                        ? ValueKey('diff-gutter-new-${row.newLine}')
+                                        : null,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    textScaler: diffScaler,
+                                    strutStyle: _kDiffStrut,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: _kDiffFontSize,
+                                      height: _kDiffLineHeight,
+                                      fontFeatures: _kTabularFeatures,
+                                      color: row.kind == _DiffLineKind.add
+                                          ? addGutterFg
+                                          : ctxGutterFg,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -6130,30 +6655,154 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
               ),
             ),
           ),
-        );
-      },
-    );
+          // Smooth horizontal code scroller with pure Alpha edge fade
+          Expanded(
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final effectiveWidth = math.max(box.maxWidth, codeWidth);
+                return _AlphaFadeHorizontalScroller(
+                  fadeWidth: 20.0,
+                  child: SizedBox(
+                    width: effectiveWidth,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final row in rows)
+                          SizedBox(
+                            height: rowHeight,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: switch (row.kind) {
+                                  _DiffLineKind.add => addRowBg,
+                                  _DiffLineKind.del => delRowBg,
+                                  _ => Colors.transparent,
+                                },
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.only(left: 7, right: 12),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    if (row.kind != _DiffLineKind.meta)
+                                      SelectionContainer.disabled(
+                                        child: SizedBox(
+                                          width: 13.0 * textScale,
+                                          child: Text(
+                                            row.prefix,
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            textScaler: diffScaler,
+                                            strutStyle: _kDiffStrut,
+                                            style: TextStyle(
+                                              fontFamily: 'monospace',
+                                              fontSize: _kDiffFontSize,
+                                              height: _kDiffLineHeight,
+                                              fontWeight: FontWeight.w700,
+                                              color: switch (row.kind) {
+                                                _DiffLineKind.add => addRailColor,
+                                                _DiffLineKind.del => delRailColor,
+                                                _ => Colors.transparent,
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    Expanded(
+                                      child: Text(
+                                        row.text,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        overflow: TextOverflow.visible,
+                                        textScaler: diffScaler,
+                                        strutStyle: _kDiffStrut,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: _kDiffFontSize,
+                                          height: _kDiffLineHeight,
+                                          fontWeight: FontWeight.w400,
+                                          color: switch (row.kind) {
+                                            _DiffLineKind.add => addTextFg,
+                                            _DiffLineKind.del => delTextFg,
+                                            _DiffLineKind.meta => t.text3,
+                                            _ => t.codeFg,
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    }
 
     final diffTier = resolveAmbientGlassTier(context);
     final diffSolid = diffTier == GrassBagGlassTier.solid;
+    final wellSurface = t.isDark
+        ? Color.lerp(t.codeBg, const Color(0xFF0A101A), 0.28)!
+        : Color.lerp(t.codeBg, Colors.white, 0.36)!;
+
     final diffBox = ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.all(10),
+      borderRadius: BorderRadius.circular(15),
+      child: DecoratedBox(
         decoration: ShapeDecoration(
-          color: t.codeBg,
+          color: wellSurface,
           shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(15),
             side: diffSolid
                 ? BorderSide(
                     color: t.isDark ? Colors.white.withValues(alpha: 0.09) : t.sep,
-                    width: 0.65,
+                    width: 0.6,
                   )
                 : BorderSide.none,
           ),
         ),
-        child: horizontalView,
+        child: SelectionArea(
+          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var sIdx = 0; sIdx < _sections.length; sIdx++)
+                if (_sections[sIdx].hunkLine != null)
+                  buildHunkBanner(_sections[sIdx].hunkLine!, isFirst: sIdx == 0)
+                else
+                  buildCodeBlock(_sections[sIdx].codeRows),
+              if (_clipped)
+                SelectionContainer.disabled(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
+                    decoration: BoxDecoration(
+                      color: t.isDark
+                          ? Colors.white.withValues(alpha: 0.03)
+                          : t.primary.withValues(alpha: 0.032),
+                      border: Border(
+                        top: BorderSide(color: gutterDividerColor, width: 0.5),
+                      ),
+                    ),
+                    child: Text(
+                      '… 还有 $_hiddenCount 行，点击下方全屏查看',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: t.isDark ? const Color(0xFF8AA0BC) : t.text3,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
 
@@ -6163,12 +6812,12 @@ class _UnifiedDiffCodeBoxState extends State<_UnifiedDiffCodeBox> {
           : CustomPaint(
               foregroundPainter: GrassBagFresnelRimPainter(
                 isDark: t.isDark,
-                borderRadius: 14,
+                borderRadius: 15,
                 accent: t.isDark ? t.primaryHi : null,
                 innerWell: true,
                 frosted: diffTier == GrassBagGlassTier.frosted,
                 paintTopSheen: false,
-                strokeWidth: 0.8,
+                strokeWidth: 0.55,
               ),
               child: diffBox,
             ),

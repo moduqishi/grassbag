@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mountMiniAppTools } from '../lib/miniapp-tools.js';
 
-function createMockCtx() {
+function createMockCtx({ permissionPresets = null, config = null } = {}) {
   const registeredTools = new Map();
   const sections = new Map();
   const toolsService = {
@@ -29,9 +29,11 @@ function createMockCtx() {
     },
   };
   const ctx = {
+    ...(config ? { config } : {}),
     get(name) {
       if (name === 'tools') return toolsService;
       if (name === 'systemPrompt') return systemPromptService;
+      if (name === 'permissionPresets') return permissionPresets;
       return null;
     },
     inject(deps, cb) {
@@ -140,6 +142,99 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
     state.dispose();
     state2.dispose();
     assert.equal(registeredTools.size, 0);
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('miniapp_package blocks disk write in read-only session while allowing base64 output without outputPath', async () => {
+  const tempHome = mkdtempSync(join(tmpdir(), 'gb-miniapp-ro-home-'));
+  const workDir = mkdtempSync(join(tmpdir(), 'gb-miniapp-ro-work-'));
+  try {
+    const roSession = { id: 'sess-readonly-1' };
+    const { ctx, registeredTools } = createMockCtx({
+      permissionPresets: {
+        current(session) {
+          return session === roSession ? 'read-only' : 'workspace-write';
+        },
+      },
+    });
+    const mockHub = { clients: new Map(), publish() {} };
+    const state = mountMiniAppTools(ctx, { hub: mockHub, dshHome: tempHome, workspaceRoot: workDir });
+    const pkgTool = registeredTools.get('miniapp_package');
+    const files = { 'index.tsx': 'export default function App() { return null; }' };
+
+    // Read-only session with outputPath -> blocked with READ_ONLY_SESSION and nothing written to disk
+    const blocked = await pkgTool.execute(
+      { files, outputPath: 'dist/ro-blocked.scripting' },
+      { agent: { session: roSession, cwd: workDir } },
+    );
+    assert.deepEqual(blocked, {
+      ok: false,
+      offline: true,
+      code: 'READ_ONLY_SESSION',
+      retryable: false,
+      error: '当前会话为只读模式，禁止将小程序打包文件写入磁盘（可省略 outputPath 仅返回 base64）。',
+    });
+    assert.equal(existsSync(join(workDir, 'dist', 'ro-blocked.scripting')), false);
+
+    // Also blocks when session is passed directly on execCtx.session
+    const blockedDirect = await pkgTool.execute(
+      { files, outputPath: 'dist/ro-blocked-2.scripting' },
+      { session: roSession, cwd: workDir },
+    );
+    assert.equal(blockedDirect.ok, false);
+    assert.equal(blockedDirect.code, 'READ_ONLY_SESSION');
+    assert.equal(blockedDirect.retryable, false);
+    assert.equal(existsSync(join(workDir, 'dist', 'ro-blocked-2.scripting')), false);
+
+    // Read-only session without outputPath -> allowed, returns base64
+    const allowedMem = await pkgTool.execute(
+      { files },
+      { agent: { session: roSession, cwd: workDir } },
+    );
+    assert.equal(allowedMem.ok, true);
+    assert.equal(allowedMem.offline, true);
+    assert.equal(allowedMem.outputPath, undefined);
+    assert.equal(typeof allowedMem.base64, 'string');
+    assert.ok(allowedMem.base64.length > 0);
+    assert.ok(allowedMem.bytes > 0);
+
+    state.dispose();
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('miniapp_package rejects disk write with NO_WORKSPACE_ROOT when no workspace root is configured (no process.cwd fallback)', async () => {
+  const tempHome = mkdtempSync(join(tmpdir(), 'gb-miniapp-nowork-home-'));
+  try {
+    const { ctx, registeredTools } = createMockCtx();
+    const mockHub = { clients: new Map(), publish() {} };
+    const state = mountMiniAppTools(ctx, { hub: mockHub, dshHome: tempHome });
+    const pkgTool = registeredTools.get('miniapp_package');
+    const files = { 'index.tsx': 'export default function App() { return null; }' };
+    const probeRelPath = `.miniapp-no-workspace-root-probe-${process.pid}.scripting`;
+    const probeInCwd = join(process.cwd(), probeRelPath);
+
+    const rejected = await pkgTool.execute({ files, outputPath: probeRelPath }, {});
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.offline, true);
+    assert.equal(rejected.code, 'NO_WORKSPACE_ROOT');
+    assert.equal(rejected.retryable, false);
+    assert.equal(typeof rejected.error, 'string');
+    assert.ok(rejected.error.length > 0);
+    assert.equal(existsSync(probeInCwd), false, 'must not silently fall back to process.cwd()');
+
+    // Without outputPath, packaging to base64 still succeeds without workspaceRoot
+    const memOk = await pkgTool.execute({ files }, {});
+    assert.equal(memOk.ok, true);
+    assert.equal(memOk.offline, true);
+    assert.equal(typeof memOk.base64, 'string');
+    assert.ok(memOk.base64.length > 0);
+
+    state.dispose();
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
   }

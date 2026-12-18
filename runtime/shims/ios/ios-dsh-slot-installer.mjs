@@ -1,0 +1,1434 @@
+/**
+ * GrassBag iOS Native ARM64 NodeMobile DSH Slot Installer (`ios-dsh-slot-installer.mjs`)
+ *
+ * Pure-JS npm registry resolver, integrity-verified streaming downloader, and
+ * path-traversal-hardened TAR/GZIP extractor for `@deepseek-ai/dsh@<version>`.
+ *
+ * Runs directly on native ARM64 NodeMobile 24 with ZERO iSH-ARM64 dependency:
+ *   1. Strict SemVer validation & registry fallback chain (npmmirror -> npmjs).
+ *   2. Concurrent dependency resolution with standard npm semver range matching,
+ *      hoisting + nested conflict isolation, skipping `devDependencies` and all
+ *      non-iOS native `optionalDependencies` / desktop binary packages.
+ *   3. Streaming `.tgz` download with timeout, byte-cap, AbortSignal support,
+ *      and mandatory `dist.integrity` (SHA-512/384/256/1 SRI) or `dist.shasum` verification.
+ *   4. Pure-JS USTAR/PAX/GNU-LongName TAR + `node:zlib` gunzip extractor that
+ *      strictly rejects `..`, absolute paths, backslashes, NUL bytes, device nodes,
+ *      and symlink/hardlink escapes, plus strips unused maps/types/docs/tests/binaries.
+ *   5. Post-install verification of `<stageDir>/node_modules/@deepseek-ai/dsh/package.json`
+ *      and `lib/bin.js`, with automatic cleanup of `stageDir` on any failure.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+export const DSH_PACKAGE_NAME = '@deepseek-ai/dsh';
+export const DEFAULT_REGISTRIES = Object.freeze([
+  'https://registry.npmmirror.com',
+  'https://registry.npmjs.org',
+]);
+
+export const DEFAULT_METADATA_TIMEOUT_MS = 25_000;
+export const DEFAULT_TARBALL_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_TARBALL_BYTES = 64 * 1024 * 1024; // 64 MiB compressed per package
+export const DEFAULT_MAX_UNPACKED_TARBALL_BYTES = 160 * 1024 * 1024; // 160 MiB uncompressed per package
+export const DEFAULT_MAX_TOTAL_UNPACKED_BYTES = 512 * 1024 * 1024; // 512 MiB total slot cap
+export const DEFAULT_MAX_TAR_ENTRIES = 20_000;
+export const DEFAULT_CONCURRENCY = 6;
+
+const SEMVER_STRICT_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+
+const SEMVER_PARSE_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+
+// Known desktop / native binary packages that must never be downloaded or unpacked on iOS NodeMobile.
+// Matches `runtime/scripts/build-ios-runtime-bundle.sh` exclusion policy plus cross-platform suffixes.
+const HARD_SKIPPED_PACKAGE_NAMES = new Set([
+  '@deepseek-ai/libreoffice-kit-wasm',
+  '@deepseek-ai/dsh-experimental-cua-macos',
+  '@deepseek-ai/dsh-cua-macos',
+  '@deepseek-ai/dsh-cua-windows',
+  'node-pty',
+  'koffi',
+]);
+
+const SKIPPED_PACKAGE_PATTERNS = [
+  /^@deepseek-ai\/libreoffice-kit-/,
+  /^@deepseek-ai\/node-addon-system-/,
+  /^@img\/sharp-/,
+  /^@img\/sharp-libvips-/,
+  /^@vscode\/ripgrep-/,
+  /^@koromix\/koffi-/,
+  /^sherpa-onnx-/,
+  /^node-addon-require-builtin-/,
+  /^libreoffice-kit-/,
+  /^node-addon-system-/,
+  /-(?:win32|linux|darwin|freebsd|openbsd|sunos|android|linuxmusl)(?:-|$)/,
+];
+
+const OPTIONAL_ONLY_SKIPPED_PATTERNS = [
+  /^@img\//,
+];
+
+const STRIPPED_FILE_EXTENSIONS = [
+  '.node',
+  '.so',
+  '.dylib',
+  '.dll',
+  '.exe',
+  '.map',
+  '.d.ts',
+  '.d.mts',
+  '.d.cts',
+];
+
+const STRIPPED_TOP_LEVEL_DIRS = new Set([
+  'docs',
+  'doc',
+  '__tests__',
+  'test',
+  'tests',
+  'example',
+  'examples',
+]);
+
+export function isValidSemver(version) {
+  if (typeof version !== 'string') return false;
+  if (version.length === 0 || version.length > 128) return false;
+  if (version.includes('..') || version.includes('/') || version.includes('\\')) return false;
+  return SEMVER_STRICT_RE.test(version);
+}
+
+export function parseSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const m = SEMVER_PARSE_RE.exec(trimmed);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  const prerelease = m[4]
+    ? m[4].split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part))
+    : [];
+  return {
+    raw: trimmed,
+    major,
+    minor,
+    patch,
+    prerelease,
+  };
+}
+
+export function compareSemver(aRaw, bRaw) {
+  const a = typeof aRaw === 'string' ? parseSemver(aRaw) : aRaw;
+  const b = typeof bRaw === 'string' ? parseSemver(bRaw) : bRaw;
+  if (!a || !b) {
+    throw new Error(`Invalid semver comparison: ${String(aRaw)} vs ${String(bRaw)}`);
+  }
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+
+  const aPre = a.prerelease;
+  const bPre = b.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === bi) continue;
+    const aNum = typeof ai === 'number';
+    const bNum = typeof bi === 'number';
+    if (aNum && bNum) return ai - bi;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+function isWildcardPart(part) {
+  return part === undefined || part === '' || part === '*' || part === 'x' || part === 'X';
+}
+
+function parsePartialVersion(raw) {
+  const cleaned = String(raw || '').trim().replace(/^[v=]+/, '');
+  if (!cleaned || cleaned === '*' || cleaned === 'x' || cleaned === 'X') {
+    return { major: null, minor: null, patch: null, prerelease: [] };
+  }
+  const dashIdx = cleaned.indexOf('-');
+  const plusIdx = cleaned.indexOf('+');
+  let core = cleaned;
+  let preStr = '';
+  if (dashIdx >= 0 && (plusIdx < 0 || dashIdx < plusIdx)) {
+    core = cleaned.slice(0, dashIdx);
+    preStr = plusIdx >= 0 ? cleaned.slice(dashIdx + 1, plusIdx) : cleaned.slice(dashIdx + 1);
+  } else if (plusIdx >= 0) {
+    core = cleaned.slice(0, plusIdx);
+  }
+
+  const parts = core.split('.');
+  if (parts.length > 3) return null;
+  const major = isWildcardPart(parts[0]) ? null : Number(parts[0]);
+  const minor = isWildcardPart(parts[1]) ? null : Number(parts[1]);
+  const patch = isWildcardPart(parts[2]) ? null : Number(parts[2]);
+
+  if (major !== null && (!Number.isInteger(major) || major < 0)) return null;
+  if (minor !== null && (!Number.isInteger(minor) || minor < 0)) return null;
+  if (patch !== null && (!Number.isInteger(patch) || patch < 0)) return null;
+
+  const prerelease = preStr
+    ? preStr.split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p))
+    : [];
+  return { major, minor, patch, prerelease };
+}
+
+function makeVersionObj(major, minor, patch, prerelease = []) {
+  return { major, minor, patch, prerelease };
+}
+
+function expandSingleComparator(token) {
+  const t = token.trim();
+  if (!t || t === '*' || t === 'x' || t === 'X' || t === 'latest') {
+    return [{ op: '>=', ver: makeVersionObj(0, 0, 0) }];
+  }
+
+  const m = /^(>=|<=|>|<|=|\^|~)?\s*(.+)$/.exec(t);
+  if (!m) return null;
+  const op = m[1] || '=';
+  const partial = parsePartialVersion(m[2]);
+  if (!partial) return null;
+
+  const { major, minor, patch, prerelease } = partial;
+
+  if (op === '^') {
+    if (major === null) return [{ op: '>=', ver: makeVersionObj(0, 0, 0) }];
+    const lower = makeVersionObj(major, minor ?? 0, patch ?? 0, prerelease);
+    let upper;
+    if (major > 0) {
+      upper = makeVersionObj(major + 1, 0, 0, [0]);
+    } else if (minor !== null && minor > 0) {
+      upper = makeVersionObj(0, minor + 1, 0, [0]);
+    } else if (minor === null) {
+      upper = makeVersionObj(1, 0, 0, [0]);
+    } else if (patch !== null) {
+      upper = makeVersionObj(0, 0, patch + 1, [0]);
+    } else {
+      upper = makeVersionObj(0, 1, 0, [0]);
+    }
+    return [
+      { op: '>=', ver: lower },
+      { op: '<', ver: upper },
+    ];
+  }
+
+  if (op === '~') {
+    if (major === null) return [{ op: '>=', ver: makeVersionObj(0, 0, 0) }];
+    const lower = makeVersionObj(major, minor ?? 0, patch ?? 0, prerelease);
+    const upper =
+      minor === null
+        ? makeVersionObj(major + 1, 0, 0, [0])
+        : makeVersionObj(major, minor + 1, 0, [0]);
+    return [
+      { op: '>=', ver: lower },
+      { op: '<', ver: upper },
+    ];
+  }
+
+  // Handle x-ranges on =, >=, <=, >, <
+  if (major === null) {
+    if (op === '<' || op === '>') return [{ op: '<', ver: makeVersionObj(0, 0, 0) }];
+    return [{ op: '>=', ver: makeVersionObj(0, 0, 0) }];
+  }
+
+  if (op === '=') {
+    if (minor === null) {
+      return [
+        { op: '>=', ver: makeVersionObj(major, 0, 0) },
+        { op: '<', ver: makeVersionObj(major + 1, 0, 0, [0]) },
+      ];
+    }
+    if (patch === null) {
+      return [
+        { op: '>=', ver: makeVersionObj(major, minor, 0) },
+        { op: '<', ver: makeVersionObj(major, minor + 1, 0, [0]) },
+      ];
+    }
+    return [{ op: '=', ver: makeVersionObj(major, minor, patch, prerelease) }];
+  }
+
+  if (op === '>') {
+    if (minor === null) return [{ op: '>=', ver: makeVersionObj(major + 1, 0, 0) }];
+    if (patch === null) return [{ op: '>=', ver: makeVersionObj(major, minor + 1, 0) }];
+    return [{ op: '>', ver: makeVersionObj(major, minor, patch, prerelease) }];
+  }
+
+  if (op === '<=') {
+    if (minor === null) return [{ op: '<', ver: makeVersionObj(major + 1, 0, 0, [0]) }];
+    if (patch === null) return [{ op: '<', ver: makeVersionObj(major, minor + 1, 0, [0]) }];
+    return [{ op: '<=', ver: makeVersionObj(major, minor, patch, prerelease) }];
+  }
+
+  if (op === '<') {
+    return [{ op: '<', ver: makeVersionObj(major, minor ?? 0, patch ?? 0, prerelease.length ? prerelease : [0]) }];
+  }
+
+  // op === '>='
+  return [{ op: '>=', ver: makeVersionObj(major, minor ?? 0, patch ?? 0, prerelease) }];
+}
+
+function parseComparatorSet(clause) {
+  let text = String(clause || '').trim();
+  if (!text || text === '*') {
+    return [{ op: '>=', ver: makeVersionObj(0, 0, 0) }];
+  }
+
+  // Hyphen range: `1.2.3 - 2.3.4`
+  const hyphenMatch = /^([^\s]+)\s+-\s+([^\s]+)$/.exec(text);
+  if (hyphenMatch) {
+    const lo = parsePartialVersion(hyphenMatch[1]);
+    const hi = parsePartialVersion(hyphenMatch[2]);
+    if (!lo || !hi) return null;
+    const lowerCmp = { op: '>=', ver: makeVersionObj(lo.major ?? 0, lo.minor ?? 0, lo.patch ?? 0, lo.prerelease) };
+    let upperCmp;
+    if (hi.major === null) {
+      return [lowerCmp];
+    } else if (hi.minor === null) {
+      upperCmp = { op: '<', ver: makeVersionObj(hi.major + 1, 0, 0, [0]) };
+    } else if (hi.patch === null) {
+      upperCmp = { op: '<', ver: makeVersionObj(hi.major, hi.minor + 1, 0, [0]) };
+    } else {
+      upperCmp = { op: '<=', ver: makeVersionObj(hi.major, hi.minor, hi.patch, hi.prerelease) };
+    }
+    return [lowerCmp, upperCmp];
+  }
+
+  // Collapse whitespace between operators and versions (e.g. `>= 1.43.0 < 2` -> `>=1.43.0 <2`)
+  text = text.replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1');
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const comparators = [];
+  for (const tok of tokens) {
+    const expanded = expandSingleComparator(tok);
+    if (!expanded) return null;
+    comparators.push(...expanded);
+  }
+  return comparators;
+}
+
+function satisfiesComparatorSet(ver, comparators) {
+  for (const c of comparators) {
+    const cmp = compareSemver(ver, c.ver);
+    if (c.op === '=' && cmp !== 0) return false;
+    if (c.op === '>' && cmp <= 0) return false;
+    if (c.op === '>=' && cmp < 0) return false;
+    if (c.op === '<' && cmp >= 0) return false;
+    if (c.op === '<=' && cmp > 0) return false;
+  }
+
+  // Standard npm semver prerelease rule: a prerelease version only satisfies a comparator set
+  // if at least one comparator in that set explicitly mentions a prerelease on the same tuple.
+  if (ver.prerelease.length > 0) {
+    const allowedByTuple = comparators.some(
+      (c) =>
+        c.ver.prerelease.length > 0 &&
+        !(c.ver.prerelease.length === 1 && c.ver.prerelease[0] === 0 && c.op === '<') &&
+        c.ver.major === ver.major &&
+        c.ver.minor === ver.minor &&
+        c.ver.patch === ver.patch,
+    );
+    if (!allowedByTuple) return false;
+  }
+  return true;
+}
+
+export function satisfiesRange(versionStr, rangeStr) {
+  const ver = typeof versionStr === 'string' ? parseSemver(versionStr) : versionStr;
+  if (!ver) return false;
+  const rawRange = String(rangeStr ?? '').trim();
+  if (!rawRange || rawRange === '*' || rawRange === 'x' || rawRange === 'X') {
+    return ver.prerelease.length === 0;
+  }
+  const clauses = rawRange.split(/\s*\|\|\s*/);
+  for (const clause of clauses) {
+    const comparators = parseComparatorSet(clause);
+    if (comparators && satisfiesComparatorSet(ver, comparators)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveBestVersion(packument, rangeSpec) {
+  const versionsObj = packument?.versions;
+  if (!versionsObj || typeof versionsObj !== 'object') return null;
+
+  const trimmed = String(rangeSpec || '').trim();
+  const distTags = packument['dist-tags'] || {};
+
+  // Exact version match first (also handles prerelease exact pins like `0.3.0-rc.2`)
+  if (Object.prototype.hasOwnProperty.call(versionsObj, trimmed)) {
+    return trimmed;
+  }
+
+  // Dist-tag lookup (e.g. `latest`, `next`)
+  if (trimmed && Object.prototype.hasOwnProperty.call(distTags, trimmed)) {
+    const tagged = distTags[trimmed];
+    if (typeof tagged === 'string' && Object.prototype.hasOwnProperty.call(versionsObj, tagged)) {
+      return tagged;
+    }
+  }
+
+  const candidates = [];
+  for (const verKey of Object.keys(versionsObj)) {
+    const parsed = parseSemver(verKey);
+    if (!parsed) continue;
+    if (satisfiesRange(parsed, trimmed)) {
+      candidates.push({ key: verKey, parsed });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => compareSemver(b.parsed, a.parsed));
+  return candidates[0].key;
+}
+
+export function parseNpmDependencySpec(depName, rawRange) {
+  const spec = String(rawRange || '').trim();
+  if (spec.startsWith('npm:')) {
+    const rest = spec.slice(4);
+    const atIdx = rest.startsWith('@') ? rest.indexOf('@', 1) : rest.indexOf('@');
+    if (atIdx > 0) {
+      return {
+        aliasName: depName,
+        packageName: rest.slice(0, atIdx),
+        range: rest.slice(atIdx + 1) || '*',
+      };
+    }
+    return {
+      aliasName: depName,
+      packageName: rest,
+      range: '*',
+    };
+  }
+  return {
+    aliasName: depName,
+    packageName: depName,
+    range: spec || '*',
+  };
+}
+
+export function shouldSkipIosPackage(packageName, meta = null, { isOptional = false } = {}) {
+  if (typeof packageName !== 'string' || !packageName) return true;
+  if (HARD_SKIPPED_PACKAGE_NAMES.has(packageName)) return true;
+  for (const pattern of SKIPPED_PACKAGE_PATTERNS) {
+    if (pattern.test(packageName)) return true;
+  }
+  if (isOptional) {
+    for (const pattern of OPTIONAL_ONLY_SKIPPED_PATTERNS) {
+      if (pattern.test(packageName)) return true;
+    }
+    // Any optionalDependency constrained by OS/CPU targets desktop/Linux native addons
+    // which cannot load inside the iOS NodeMobile sandbox.
+    if (meta && typeof meta === 'object') {
+      if (Array.isArray(meta.os) && meta.os.length > 0) {
+        const allowsIos = meta.os.some((entry) => entry === 'ios');
+        if (!allowsIos) return true;
+      }
+      if (Array.isArray(meta.cpu) && meta.cpu.length > 0) {
+        // Platform-scoped native binary optional package
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function normalizeRegistries(registries) {
+  const list = Array.isArray(registries) && registries.length > 0 ? registries : DEFAULT_REGISTRIES;
+  const out = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const isLoopbackHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+    if (!isHttps && !isLoopbackHttp) continue;
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  if (out.length === 0) {
+    throw new Error('未配置有效的 HTTPS npm 镜像源');
+  }
+  return out;
+}
+
+function encodePackageName(name) {
+  return name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
+}
+
+function makeAbortError(reason) {
+  const err = new Error(typeof reason === 'string' && reason ? reason : '安装已取消');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw makeAbortError(signal.reason?.message || (typeof signal.reason === 'string' ? signal.reason : '安装已取消'));
+  }
+}
+
+async function fetchWithTimeout(fetcher, url, { headers = {}, signal, timeoutMs }) {
+  throwIfAborted(signal);
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => {
+    controller.abort(signal.reason || makeAbortError('安装已取消'));
+  };
+  if (signal) {
+    signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`请求超时 (${timeoutMs}ms): ${url}`));
+  }, timeoutMs);
+  timer.unref?.();
+
+  try {
+    return await fetcher(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) {
+      throw makeAbortError(signal.reason?.message || '安装已取消');
+    }
+    if (timedOut) {
+      throw new Error(`下载超时 (${timeoutMs}ms): ${url}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+}
+
+async function readResponseBufferBounded(res, maxBytes, signal) {
+  throwIfAborted(signal);
+  const contentLengthHeader = res.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`响应体积 (${declared} 字节) 超出安全上限 (${maxBytes} 字节)`);
+    }
+  }
+
+  if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      throwIfAborted(signal);
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total);
+  }
+
+  const ab = await res.arrayBuffer();
+  throwIfAborted(signal);
+  const buf = Buffer.from(ab);
+  if (buf.length > maxBytes) {
+    throw new Error(`下载体积超出安全上限 (${maxBytes} 字节)`);
+  }
+  return buf;
+}
+
+export function verifyIntegrity(buffer, dist, pkgLabel = 'package') {
+  const integrity = typeof dist?.integrity === 'string' ? dist.integrity.trim() : '';
+  const shasum = typeof dist?.shasum === 'string' ? dist.shasum.trim().toLowerCase() : '';
+
+  if (integrity) {
+    const tokens = integrity.split(/\s+/).filter(Boolean);
+    const supported = [];
+    for (const token of tokens) {
+      const idx = token.indexOf('-');
+      if (idx <= 0) continue;
+      const algo = token.slice(0, idx).toLowerCase();
+      const expectedB64 = token.slice(idx + 1);
+      if (!['sha512', 'sha384', 'sha256', 'sha1'].includes(algo) || !expectedB64) {
+        continue;
+      }
+      supported.push({ algo, expectedB64 });
+    }
+    if (supported.length === 0) {
+      throw new Error(`包 ${pkgLabel} 的 dist.integrity 算法不受支持: ${integrity}`);
+    }
+    // Prefer strongest available algorithm
+    const order = { sha512: 0, sha384: 1, sha256: 2, sha1: 3 };
+    supported.sort((a, b) => order[a.algo] - order[b.algo]);
+    for (const { algo, expectedB64 } of supported) {
+      const actualB64 = crypto.createHash(algo).update(buffer).digest('base64');
+      const aBuf = Buffer.from(actualB64, 'utf8');
+      const eBuf = Buffer.from(expectedB64, 'utf8');
+      if (aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf)) {
+        return { algorithm: algo, verified: true };
+      }
+    }
+    throw new Error(`包 ${pkgLabel} 完整性校验失败（dist.integrity 不匹配）`);
+  }
+
+  if (shasum) {
+    if (!/^[0-9a-f]{40}$/.test(shasum)) {
+      throw new Error(`包 ${pkgLabel} 的 dist.shasum 格式非法`);
+    }
+    const actualHex = crypto.createHash('sha1').update(buffer).digest('hex');
+    const aBuf = Buffer.from(actualHex, 'utf8');
+    const eBuf = Buffer.from(shasum, 'utf8');
+    if (aBuf.length === eBuf.length && crypto.timingSafeEqual(aBuf, eBuf)) {
+      return { algorithm: 'sha1', verified: true };
+    }
+    throw new Error(`包 ${pkgLabel} 完整性校验失败（SHA-1 shasum 不匹配）`);
+  }
+
+  throw new Error(`包 ${pkgLabel} 缺少 dist.integrity 与 dist.shasum 校验元数据，已拒绝安装`);
+}
+
+function readTarString(buf, offset, length) {
+  let end = offset + length;
+  for (let i = offset; i < offset + length; i += 1) {
+    if (buf[i] === 0) {
+      end = i;
+      break;
+    }
+  }
+  return buf.subarray(offset, end).toString('utf8');
+}
+
+function readTarNumber(buf, offset, length) {
+  // GNU base-256 encoding when high bit is set
+  if ((buf[offset] & 0x80) !== 0) {
+    let val = 0;
+    for (let i = offset + 1; i < offset + length; i += 1) {
+      val = val * 256 + buf[i];
+    }
+    return val;
+  }
+  const raw = readTarString(buf, offset, length).trim();
+  if (!raw) return 0;
+  const parsed = parseInt(raw, 8);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function parsePaxRecords(dataBuf) {
+  const out = {};
+  let byteOffset = 0;
+  while (byteOffset < dataBuf.length) {
+    const spaceIdx = dataBuf.indexOf(0x20, byteOffset);
+    if (spaceIdx <= byteOffset) break;
+    const len = parseInt(dataBuf.subarray(byteOffset, spaceIdx).toString('ascii'), 10);
+    if (!Number.isInteger(len) || len <= 0 || byteOffset + len > dataBuf.length) break;
+    const recordBuf = dataBuf.subarray(spaceIdx + 1, byteOffset + len);
+    let recordStr = recordBuf.toString('utf8');
+    if (recordStr.endsWith('\n')) recordStr = recordStr.slice(0, -1);
+    const eq = recordStr.indexOf('=');
+    if (eq > 0) {
+      out[recordStr.slice(0, eq)] = recordStr.slice(eq + 1);
+    }
+    byteOffset += len;
+  }
+  return out;
+}
+
+function sanitizeTarEntryPath(rawPath, { stripComponents = 1 } = {}) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) {
+    throw new Error('TAR 条目路径为空');
+  }
+  if (rawPath.includes('\0') || rawPath.includes('\\')) {
+    throw new Error(`TAR 条目包含非法字符: ${rawPath}`);
+  }
+  if (rawPath.startsWith('/') || /^[A-Za-z]:/.test(rawPath)) {
+    throw new Error(`拒绝 TAR 绝对路径条目: ${rawPath}`);
+  }
+
+  const rawSegments = rawPath.split('/');
+  const cleaned = [];
+  for (const seg of rawSegments) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      throw new Error(`拒绝 TAR 路径穿越条目: ${rawPath}`);
+    }
+    cleaned.push(seg);
+  }
+
+  if (cleaned.length <= stripComponents) {
+    return null; // top-level directory entry (e.g. `package/`)
+  }
+  return cleaned.slice(stripComponents).join('/');
+}
+
+function assertPathWithinRoot(rootResolved, targetResolved, rawLabel) {
+  const prefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
+  if (targetResolved !== rootResolved && !targetResolved.startsWith(prefix)) {
+    throw new Error(`拒绝越界 TAR 路径: ${rawLabel}`);
+  }
+}
+
+function assertNoSymlinkAncestor(rootResolved, targetResolved) {
+  const rel = path.relative(rootResolved, targetResolved);
+  if (!rel || rel === '.') return;
+  const segments = rel.split(path.sep);
+  let cur = rootResolved;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    if (!fs.existsSync(cur)) break;
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝通过符号链接写入目标路径: ${rel}`);
+    }
+  }
+}
+
+function shouldStripPackageFile(relPosixPath, packageName) {
+  if (!relPosixPath) return true;
+  const lower = relPosixPath.toLowerCase();
+  const baseName = path.posix.basename(lower);
+  // Always keep SKILL.md and package.json
+  if (baseName === 'package.json' || baseName === 'skill.md') {
+    return false;
+  }
+  for (const ext of STRIPPED_FILE_EXTENSIONS) {
+    if (lower.endsWith(ext)) return true;
+  }
+  const firstSeg = relPosixPath.split('/')[0];
+  if (STRIPPED_TOP_LEVEL_DIRS.has(firstSeg)) {
+    return true;
+  }
+  if (packageName) {
+    if (packageName.startsWith('@deepseek-ai/') && (firstSeg === 'src' || firstSeg === 'docs')) {
+      return true;
+    }
+    if (packageName === 'zod' && firstSeg === 'src') {
+      return true;
+    }
+    if (packageName === '@vscode/ripgrep' && firstSeg === 'bin') {
+      return true;
+    }
+    if (
+      packageName === '@deepseek-ai/libreoffice-kit' &&
+      (relPosixPath === 'frame-forwarding/prebuilds' || relPosixPath.startsWith('frame-forwarding/prebuilds/'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function gunzipBounded(gzipBuf, maxUnpackedBytes) {
+  return new Promise((resolve, reject) => {
+    const gunzip = zlib.createGunzip();
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      gunzip.destroy();
+      reject(err);
+    };
+    gunzip.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxUnpackedBytes) {
+        fail(new Error(`解压后 TAR 体积超出安全上限 (${maxUnpackedBytes} 字节)`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    gunzip.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+    gunzip.on('error', fail);
+    gunzip.end(gzipBuf);
+  });
+}
+
+export async function extractTarGzSafe(
+  tgzBuffer,
+  destDir,
+  {
+    packageName = '',
+    stripComponents = 1,
+    maxUnpackedBytes = DEFAULT_MAX_UNPACKED_TARBALL_BYTES,
+    maxEntries = DEFAULT_MAX_TAR_ENTRIES,
+    filterUnused = true,
+    signal,
+  } = {},
+) {
+  throwIfAborted(signal);
+  const tarBuf = await gunzipBounded(tgzBuffer, maxUnpackedBytes);
+  throwIfAborted(signal);
+
+  fs.mkdirSync(destDir, { recursive: true });
+  const rootResolved = path.resolve(destDir);
+
+  let offset = 0;
+  let entryCount = 0;
+  let totalWrittenBytes = 0;
+  let globalPax = {};
+  let nextPax = null;
+  let nextLongName = null;
+  let nextLongLink = null;
+  const deferredLinks = [];
+
+  while (offset + 512 <= tarBuf.length) {
+    throwIfAborted(signal);
+    const header = tarBuf.subarray(offset, offset + 512);
+    // Two zero blocks signal end-of-archive
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = readTarString(header, 0, 100);
+    const mode = readTarNumber(header, 100, 8);
+    let size = readTarNumber(header, 124, 12);
+    const typeFlagByte = header[156];
+    const typeFlag = typeFlagByte === 0 ? '0' : String.fromCharCode(typeFlagByte);
+    const rawLinkName = readTarString(header, 157, 100);
+    const magic = readTarString(header, 257, 6);
+    const prefix = magic.startsWith('ustar') ? readTarString(header, 345, 155) : '';
+
+    const isMetaHeader = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L' || typeFlag === 'K';
+    const pax = !isMetaHeader && nextPax ? { ...globalPax, ...nextPax } : (!isMetaHeader ? globalPax : null);
+    if (pax && pax.size !== undefined) {
+      const paxSize = Number(pax.size);
+      if (Number.isFinite(paxSize) && paxSize >= 0) size = paxSize;
+    }
+
+    offset += 512;
+    const dataEnd = offset + size;
+    if (dataEnd > tarBuf.length) {
+      throw new Error('TAR 归档截断或条目长度非法');
+    }
+    const entryData = tarBuf.subarray(offset, dataEnd);
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset += paddedSize;
+
+    // PAX & GNU LongName / LongLink metadata headers
+    if (typeFlag === 'x') {
+      nextPax = parsePaxRecords(entryData);
+      continue;
+    }
+    if (typeFlag === 'g') {
+      globalPax = { ...globalPax, ...parsePaxRecords(entryData) };
+      continue;
+    }
+    if (typeFlag === 'L') {
+      nextLongName = entryData.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'K') {
+      nextLongLink = entryData.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+
+    let fullName = nextLongName ?? pax?.path ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    let linkName = nextLongLink ?? pax?.linkpath ?? rawLinkName;
+    nextPax = null;
+    nextLongName = null;
+    nextLongLink = null;
+
+    entryCount += 1;
+    if (entryCount > maxEntries) {
+      throw new Error(`TAR 条目数超出上限 (${maxEntries})`);
+    }
+
+    // Reject special device/FIFO nodes
+    if (typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
+      throw new Error(`拒绝 TAR 特殊设备条目 (${typeFlag}): ${fullName}`);
+    }
+
+    const relPosix = sanitizeTarEntryPath(fullName, { stripComponents });
+    if (relPosix === null) {
+      continue;
+    }
+
+    // Validate security BEFORE applying optional filter so malicious archives are always rejected!
+    const targetPath = path.resolve(rootResolved, ...relPosix.split('/'));
+    assertPathWithinRoot(rootResolved, targetPath, fullName);
+
+    if (typeFlag === '2') {
+      // Symlink: strictly reject absolute targets, backslashes, NULs, or any target escaping rootResolved
+      if (!linkName || linkName.includes('\0') || linkName.includes('\\') || linkName.startsWith('/') || /^[A-Za-z]:/.test(linkName)) {
+        throw new Error(`拒绝越界或绝对符号链接: ${fullName} -> ${linkName}`);
+      }
+      const resolvedLinkTarget = path.resolve(path.dirname(targetPath), linkName);
+      assertPathWithinRoot(rootResolved, resolvedLinkTarget, `${fullName} -> ${linkName}`);
+      if (!filterUnused || !shouldStripPackageFile(relPosix, packageName)) {
+        deferredLinks.push({ kind: 'symlink', targetPath, linkName });
+      }
+      continue;
+    }
+
+    if (typeFlag === '1') {
+      // Hardlink: linkName is relative to tar archive root; strip same prefix and ensure inside rootResolved
+      if (!linkName || linkName.includes('\0') || linkName.includes('\\') || linkName.startsWith('/') || /^[A-Za-z]:/.test(linkName)) {
+        throw new Error(`拒绝越界或绝对硬链接: ${fullName} -> ${linkName}`);
+      }
+      const relLink = sanitizeTarEntryPath(linkName, { stripComponents });
+      if (!relLink) {
+        throw new Error(`拒绝非法硬链接目标: ${fullName} -> ${linkName}`);
+      }
+      const resolvedHardTarget = path.resolve(rootResolved, ...relLink.split('/'));
+      assertPathWithinRoot(rootResolved, resolvedHardTarget, `${fullName} -> ${linkName}`);
+      if (!filterUnused || !shouldStripPackageFile(relPosix, packageName)) {
+        deferredLinks.push({ kind: 'hardlink', targetPath, resolvedHardTarget });
+      }
+      continue;
+    }
+
+    if (filterUnused && shouldStripPackageFile(relPosix, packageName)) {
+      continue;
+    }
+
+    if (typeFlag === '5') {
+      assertNoSymlinkAncestor(rootResolved, targetPath);
+      fs.mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    if (typeFlag === '0' || typeFlag === '') {
+      totalWrittenBytes += entryData.length;
+      if (totalWrittenBytes > maxUnpackedBytes) {
+        throw new Error(`包解压写入体积超出上限 (${maxUnpackedBytes} 字节)`);
+      }
+      const parentDir = path.dirname(targetPath);
+      assertNoSymlinkAncestor(rootResolved, parentDir);
+      fs.mkdirSync(parentDir, { recursive: true });
+      assertNoSymlinkAncestor(rootResolved, targetPath);
+      const fileMode = (mode & 0o111) !== 0 ? 0o755 : 0o644;
+      fs.writeFileSync(targetPath, entryData, { mode: fileMode });
+    }
+  }
+
+  for (const link of deferredLinks) {
+    assertNoSymlinkAncestor(rootResolved, path.dirname(link.targetPath));
+    fs.mkdirSync(path.dirname(link.targetPath), { recursive: true });
+    if (fs.existsSync(link.targetPath)) {
+      fs.rmSync(link.targetPath, { recursive: true, force: true });
+    }
+    if (link.kind === 'symlink') {
+      fs.symlinkSync(link.linkName, link.targetPath);
+    } else if (link.kind === 'hardlink') {
+      if (fs.existsSync(link.resolvedHardTarget)) {
+        fs.linkSync(link.resolvedHardTarget, link.targetPath);
+      }
+    }
+  }
+
+  return { entryCount, bytesWritten: totalWrittenBytes };
+}
+
+function deduplicateNestedZod(stageDir) {
+  const rootModules = path.join(stageDir, 'node_modules');
+  const rootZodPkgPath = path.join(rootModules, 'zod', 'package.json');
+  if (!fs.existsSync(rootZodPkgPath)) return;
+  let rootZod;
+  try {
+    rootZod = JSON.parse(fs.readFileSync(rootZodPkgPath, 'utf8'));
+  } catch {
+    return;
+  }
+  const rootExports = JSON.stringify(rootZod.exports || {});
+  const scopeDir = path.join(rootModules, '@deepseek-ai');
+  if (!fs.existsSync(scopeDir)) return;
+  for (const name of fs.readdirSync(scopeDir)) {
+    const nestedZodDir = path.join(scopeDir, name, 'node_modules', 'zod');
+    const pkgPath = path.join(nestedZodDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) continue;
+    try {
+      const nested = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (nested.version === rootZod.version && JSON.stringify(nested.exports || {}) === rootExports) {
+        fs.rmSync(nestedZodDir, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+}
+
+async function runPool(items, concurrency, workerFn, signal) {
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      throwIfAborted(signal);
+      const idx = cursor;
+      cursor += 1;
+      await workerFn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+}
+
+/**
+ * Installs `@deepseek-ai/dsh@<version>` and its pure-JS dependency tree into `stageDir`.
+ *
+ * @param {object} options
+ * @param {string} options.version Exact SemVer version of `@deepseek-ai/dsh` (e.g. `0.3.1`).
+ * @param {string} options.stageDir Isolated staging directory path.
+ * @param {string[]} [options.registries] Ordered npm registry fallback list.
+ * @param {AbortSignal} [options.signal] Optional abort signal for cancellation.
+ * @param {(event: object) => void} [options.onProgress] Optional progress callback.
+ * @param {typeof fetch} [options.fetcher] Injectable fetch implementation for offline tests.
+ * @param {number} [options.concurrency] Max concurrent network fetches (default 6).
+ * @param {number} [options.metadataTimeoutMs] Per-packument request timeout.
+ * @param {number} [options.tarballTimeoutMs] Per-tarball download timeout.
+ * @param {number} [options.maxTarballBytes] Per-tarball compressed size cap.
+ * @param {number} [options.maxTotalUnpackedBytes] Total extracted slot size cap.
+ */
+export async function installDshIntoSlot({
+  version,
+  stageDir,
+  registries = DEFAULT_REGISTRIES,
+  signal,
+  onProgress,
+  fetcher = globalThis.fetch,
+  concurrency = DEFAULT_CONCURRENCY,
+  metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
+  tarballTimeoutMs = DEFAULT_TARBALL_TIMEOUT_MS,
+  maxTarballBytes = DEFAULT_MAX_TARBALL_BYTES,
+  maxTotalUnpackedBytes = DEFAULT_MAX_TOTAL_UNPACKED_BYTES,
+} = {}) {
+  const startedAt = Date.now();
+  const targetVersion = typeof version === 'string' ? version.trim() : '';
+  if (!isValidSemver(targetVersion)) {
+    const err = new Error(`非法的 DSH SemVer 版本号: ${String(version ?? '')}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  if (typeof stageDir !== 'string' || !stageDir.trim() || stageDir.includes('\0')) {
+    const err = new Error('非法的安装临时目录 stageDir');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (typeof fetcher !== 'function') {
+    throw new Error('当前 Node 运行时缺少 fetch 实现');
+  }
+
+  const normalizedRegistries = normalizeRegistries(registries);
+  const resolvedStageDir = path.resolve(stageDir);
+
+  const report = (phase, percent, message, extra = {}) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress({ phase, percent, message, ...extra });
+      } catch {}
+    }
+  };
+
+  throwIfAborted(signal);
+  fs.rmSync(resolvedStageDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(resolvedStageDir, 'node_modules'), { recursive: true });
+
+  // Active registry index starts at 0 and advances automatically on fallback.
+  let preferredRegistryIdx = 0;
+  const packumentCache = new Map(); // packageName -> Promise<{ packument, registry }>
+
+  const fetchPackument = (pkgName) => {
+    if (packumentCache.has(pkgName)) {
+      return packumentCache.get(pkgName);
+    }
+    const promise = (async () => {
+      throwIfAborted(signal);
+      const encoded = encodePackageName(pkgName);
+      const errors = [];
+      const totalRegs = normalizedRegistries.length;
+      for (let attempt = 0; attempt < totalRegs; attempt += 1) {
+        const regIdx = (preferredRegistryIdx + attempt) % totalRegs;
+        const reg = normalizedRegistries[regIdx];
+        const url = `${reg}/${encoded}`;
+        try {
+          const res = await fetchWithTimeout(fetcher, url, {
+            headers: {
+              accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8',
+              'user-agent': 'GrassBag-iOS-NodeMobile/1.0',
+            },
+            signal,
+            timeoutMs: metadataTimeoutMs,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const json = await res.json();
+          if (!json || typeof json !== 'object' || !json.versions || typeof json.versions !== 'object') {
+            throw new Error('返回的包元数据格式无效');
+          }
+          preferredRegistryIdx = regIdx;
+          return { packument: json, registry: reg };
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError') {
+            throw makeAbortError(err?.message);
+          }
+          errors.push(`${reg}: ${err?.message || String(err)}`);
+        }
+      }
+      throw new Error(`无法获取包 ${pkgName} 元数据（已尝试所有镜像源）：${errors.join(' | ')}`);
+    })();
+    packumentCache.set(pkgName, promise);
+    return promise;
+  };
+
+  try {
+    report('resolve', 5, `正在解析 ${DSH_PACKAGE_NAME}@${targetVersion} 依赖树…`);
+
+    // Step 1: Resolve root `@deepseek-ai/dsh@<targetVersion>`
+    const rootFetched = await fetchPackument(DSH_PACKAGE_NAME);
+    const rootMeta = rootFetched.packument.versions[targetVersion];
+    if (!rootMeta) {
+      throw new Error(`注册表中未找到 ${DSH_PACKAGE_NAME}@${targetVersion}`);
+    }
+
+    // Dependency placement tree:
+    // Each placed node has: { relDir, aliasName, packageName, version, meta, registry, ancestors }
+    // `relDir` is relative to `resolvedStageDir`, e.g. `node_modules/@deepseek-ai/dsh`
+    const placedByRelDir = new Map();
+    const rootModulesInstalled = new Map(); // aliasName -> { packageName, version }
+
+    const rootNode = {
+      relDir: path.join('node_modules', ...DSH_PACKAGE_NAME.split('/')),
+      aliasName: DSH_PACKAGE_NAME,
+      packageName: DSH_PACKAGE_NAME,
+      version: targetVersion,
+      meta: rootMeta,
+      registry: rootFetched.registry,
+      ancestors: new Map([[DSH_PACKAGE_NAME, { packageName: DSH_PACKAGE_NAME, version: targetVersion }]]),
+    };
+    placedByRelDir.set(rootNode.relDir, rootNode);
+    rootModulesInstalled.set(DSH_PACKAGE_NAME, { packageName: DSH_PACKAGE_NAME, version: targetVersion });
+
+    // BFS dependency resolution with concurrent packument prefetch per wave
+    let wave = [rootNode];
+    let resolvedCount = 1;
+
+    while (wave.length > 0) {
+      throwIfAborted(signal);
+      // Prefetch all unique dependency packuments needed in this wave concurrently
+      const toPrefetch = new Set();
+      for (const node of wave) {
+        const deps = node.meta?.dependencies || {};
+        const optDeps = node.meta?.optionalDependencies || {};
+        for (const [depKey, rawRange] of Object.entries(deps)) {
+          const parsed = parseNpmDependencySpec(depKey, rawRange);
+          if (!shouldSkipIosPackage(parsed.packageName, null, { isOptional: false })) {
+            toPrefetch.add(parsed.packageName);
+          }
+        }
+        for (const [depKey, rawRange] of Object.entries(optDeps)) {
+          const parsed = parseNpmDependencySpec(depKey, rawRange);
+          if (!shouldSkipIosPackage(parsed.packageName, null, { isOptional: true })) {
+            toPrefetch.add(parsed.packageName);
+          }
+        }
+      }
+
+      const prefetchList = [...toPrefetch].filter((n) => !packumentCache.has(n));
+      if (prefetchList.length > 0) {
+        await runPool(
+          prefetchList,
+          concurrency,
+          async (pkgName) => {
+            try {
+              await fetchPackument(pkgName);
+            } catch {
+              // Individual error will be handled below (fatal for required dep, ignored for optional dep)
+            }
+          },
+          signal,
+        );
+      }
+
+      const nextWave = [];
+      for (const node of wave) {
+        throwIfAborted(signal);
+        const depEntries = [
+          ...Object.entries(node.meta?.dependencies || {}).map(([k, r]) => ({ k, r, isOptional: false })),
+          ...Object.entries(node.meta?.optionalDependencies || {}).map(([k, r]) => ({ k, r, isOptional: true })),
+        ];
+
+        for (const { k: depKey, r: rawRange, isOptional } of depEntries) {
+          const parsed = parseNpmDependencySpec(depKey, rawRange);
+          if (shouldSkipIosPackage(parsed.packageName, null, { isOptional })) {
+            continue;
+          }
+
+          let fetched;
+          try {
+            fetched = await fetchPackument(parsed.packageName);
+          } catch (err) {
+            if (isOptional) continue;
+            throw err;
+          }
+
+          const bestVer = resolveBestVersion(fetched.packument, parsed.range);
+          if (!bestVer) {
+            if (isOptional) continue;
+            throw new Error(
+              `无法为 ${node.packageName}@${node.version} 解析依赖 ${parsed.packageName}@${parsed.range}`,
+            );
+          }
+          const depMeta = fetched.packument.versions[bestVer];
+          if (shouldSkipIosPackage(parsed.packageName, depMeta, { isOptional })) {
+            continue;
+          }
+
+          // Check if an ancestor (cycle/parent) already provides a compatible version for `depKey`
+          const ancestorProvided = node.ancestors.get(parsed.aliasName);
+          if (
+            ancestorProvided &&
+            ancestorProvided.packageName === parsed.packageName &&
+            (ancestorProvided.version === bestVer || satisfiesRange(ancestorProvided.version, parsed.range))
+          ) {
+            continue;
+          }
+
+          // Try hoisting to root `node_modules/<aliasName>`
+          const rootProvided = rootModulesInstalled.get(parsed.aliasName);
+          let targetRelDir = null;
+          if (!rootProvided) {
+            targetRelDir = path.join('node_modules', ...parsed.aliasName.split('/'));
+            rootModulesInstalled.set(parsed.aliasName, { packageName: parsed.packageName, version: bestVer });
+          } else if (
+            rootProvided.packageName === parsed.packageName &&
+            (rootProvided.version === bestVer || satisfiesRange(rootProvided.version, parsed.range))
+          ) {
+            // Root hoisted package already satisfies this dependency!
+            continue;
+          } else {
+            // Conflict with root version -> place nested under parent's `node_modules/<aliasName>`
+            targetRelDir = path.join(node.relDir, 'node_modules', ...parsed.aliasName.split('/'));
+          }
+
+          if (placedByRelDir.has(targetRelDir)) {
+            continue;
+          }
+
+          const childAncestors = new Map(node.ancestors);
+          childAncestors.set(parsed.aliasName, { packageName: parsed.packageName, version: bestVer });
+          const childNode = {
+            relDir: targetRelDir,
+            aliasName: parsed.aliasName,
+            packageName: parsed.packageName,
+            version: bestVer,
+            meta: depMeta,
+            registry: fetched.registry,
+            ancestors: childAncestors,
+          };
+          placedByRelDir.set(targetRelDir, childNode);
+          nextWave.push(childNode);
+          resolvedCount += 1;
+        }
+      }
+
+      report(
+        'resolve',
+        Math.min(28, 6 + Math.floor(Math.log2(resolvedCount + 1) * 3)),
+        `已解析 ${resolvedCount} 个纯 JS 依赖包…`,
+        { resolvedPackages: resolvedCount },
+      );
+      wave = nextWave;
+    }
+
+    // Group placements by unique `packageName@version` so each tarball is downloaded & verified ONCE.
+    const uniquePackages = new Map(); // `${pkgName}@${ver}` -> { packageName, version, meta, registry, targets: [relDir] }
+    for (const node of placedByRelDir.values()) {
+      const key = `${node.packageName}@${node.version}`;
+      let entry = uniquePackages.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          packageName: node.packageName,
+          version: node.version,
+          meta: node.meta,
+          registry: node.registry,
+          targets: [],
+        };
+        uniquePackages.set(key, entry);
+      }
+      entry.targets.push(node.relDir);
+    }
+
+    const downloadList = [...uniquePackages.values()];
+    let completedCount = 0;
+    let totalExtractedBytes = 0;
+
+    report('download', 30, `正在下载并校验 ${downloadList.length} 个依赖包…`, {
+      completedPackages: 0,
+      totalPackages: downloadList.length,
+    });
+
+    const downloadTarballWithFallback = async (item) => {
+      const primaryUrl = item.meta?.dist?.tarball;
+      if (typeof primaryUrl !== 'string' || !primaryUrl) {
+        throw new Error(`包 ${item.key} 缺少 dist.tarball 下载地址`);
+      }
+
+      const candidateUrls = [primaryUrl];
+      // Build fallback tarball URLs on alternate registries if primary tarball host fails
+      try {
+        const u = new URL(primaryUrl);
+        for (const reg of normalizedRegistries) {
+          const alt = `${reg}${u.pathname}${u.search}`;
+          if (!candidateUrls.includes(alt)) {
+            candidateUrls.push(alt);
+          }
+        }
+      } catch {
+        // Keep primaryUrl only
+      }
+
+      const errors = [];
+      for (const tarballUrl of candidateUrls) {
+        throwIfAborted(signal);
+        try {
+          const res = await fetchWithTimeout(fetcher, tarballUrl, {
+            headers: { 'user-agent': 'GrassBag-iOS-NodeMobile/1.0' },
+            signal,
+            timeoutMs: tarballTimeoutMs,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const buf = await readResponseBufferBounded(res, maxTarballBytes, signal);
+          verifyIntegrity(buf, item.meta.dist, item.key);
+          return buf;
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError') {
+            throw makeAbortError(err?.message);
+          }
+          // Integrity mismatch must fail immediately — do NOT silently mask tampering unless another mirror exists?
+          // Actually if integrity fails on a mirror, reject immediately per security requirement!
+          if (/完整性校验失败|缺少 dist\.integrity|dist\.integrity 算法不受支持|dist\.shasum 格式非法/.test(err?.message || '')) {
+            throw err;
+          }
+          errors.push(`${tarballUrl}: ${err?.message || String(err)}`);
+        }
+      }
+      throw new Error(`下载包 ${item.key} 失败：${errors.join(' | ')}`);
+    };
+
+    await runPool(
+      downloadList,
+      concurrency,
+      async (item) => {
+        const tgzBuffer = await downloadTarballWithFallback(item);
+        for (const relDir of item.targets) {
+          const destDir = path.join(resolvedStageDir, relDir);
+          const { bytesWritten } = await extractTarGzSafe(tgzBuffer, destDir, {
+            packageName: item.packageName,
+            stripComponents: 1,
+            maxUnpackedBytes: DEFAULT_MAX_UNPACKED_TARBALL_BYTES,
+            filterUnused: true,
+            signal,
+          });
+          totalExtractedBytes += bytesWritten;
+          if (totalExtractedBytes > maxTotalUnpackedBytes) {
+            throw new Error(`槽位总解压体积超出安全上限 (${maxTotalUnpackedBytes} 字节)`);
+          }
+        }
+        completedCount += 1;
+        const pct = 30 + Math.floor((completedCount / Math.max(1, downloadList.length)) * 62);
+        report('download', Math.min(92, pct), `已安装 ${completedCount}/${downloadList.length} 个依赖包…`, {
+          completedPackages: completedCount,
+          totalPackages: downloadList.length,
+        });
+      },
+      signal,
+    );
+
+    // Step 3: Post-extraction cleanup & slot root package.json
+    deduplicateNestedZod(resolvedStageDir);
+    fs.writeFileSync(
+      path.join(resolvedStageDir, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'dsh-ios-arm64',
+          version: '1.0.0',
+          private: true,
+          type: 'commonjs',
+          dependencies: {
+            [DSH_PACKAGE_NAME]: targetVersion,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    // Step 4: Strict post-install verification
+    report('verify', 95, `正在校验 ${DSH_PACKAGE_NAME}@${targetVersion} 槽位完整性…`);
+    const dshDir = path.join(resolvedStageDir, 'node_modules', '@deepseek-ai', 'dsh');
+    const dshPkgPath = path.join(dshDir, 'package.json');
+    const dshBinPath = path.join(dshDir, 'lib', 'bin.js');
+
+    if (!fs.existsSync(dshPkgPath)) {
+      throw new Error('安装校验失败：缺少 @deepseek-ai/dsh/package.json');
+    }
+    let installedPkg;
+    try {
+      installedPkg = JSON.parse(fs.readFileSync(dshPkgPath, 'utf8'));
+    } catch {
+      throw new Error('安装校验失败：@deepseek-ai/dsh/package.json 无法解析');
+    }
+    if (installedPkg?.name !== DSH_PACKAGE_NAME) {
+      throw new Error(`安装校验失败：包名不匹配 (${String(installedPkg?.name)})`);
+    }
+    if (installedPkg?.version !== targetVersion) {
+      throw new Error(`安装校验失败：安装版本 ${String(installedPkg?.version)} 与目标 ${targetVersion} 不一致`);
+    }
+    if (!fs.existsSync(dshBinPath) || !fs.statSync(dshBinPath).isFile()) {
+      throw new Error('安装校验失败：缺少 @deepseek-ai/dsh/lib/bin.js 入口文件');
+    }
+
+    report('done', 100, `DSH v${targetVersion} 槽位安装校验完成`);
+    return {
+      ok: true,
+      version: targetVersion,
+      stageDir: resolvedStageDir,
+      packageCount: placedByRelDir.size,
+      uniqueTarballs: downloadList.length,
+      bytesWritten: totalExtractedBytes,
+      registry: rootFetched.registry,
+      durationMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    try {
+      fs.rmSync(resolvedStageDir, { recursive: true, force: true });
+    } catch {}
+    throw err;
+  }
+}

@@ -163,6 +163,10 @@ class KernelRuntimeDescriptor {
     this.lanTokenPathHint = '',
     this.presetPatchYamlPlaceholder = '',
     this.accountDisplayName = '',
+    this.accountBadgeLabel = '',
+    this.desktopAppDisplayName = '',
+    this.cliBinaryName = '',
+    this.desktopProfilePathHint = '',
   });
 
   final String kernelId;
@@ -178,6 +182,10 @@ class KernelRuntimeDescriptor {
   final String lanTokenPathHint;
   final String presetPatchYamlPlaceholder;
   final String accountDisplayName;
+  final String accountBadgeLabel;
+  final String desktopAppDisplayName;
+  final String cliBinaryName;
+  final String desktopProfilePathHint;
 
   String get effectiveShortName =>
       shortName.trim().isNotEmpty ? shortName.trim() : displayName;
@@ -189,8 +197,117 @@ class KernelRuntimeDescriptor {
           ? accountDisplayName.trim()
           : effectiveShortName;
 
+  /// Compact 1-2 character avatar monogram for account identity badges.
+  String get effectiveAccountBadgeLabel {
+    final explicit = accountBadgeLabel.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final clean = effectiveAccountDisplayName
+        .replaceAll(RegExp(r'[^A-Za-z0-9\u4e00-\u9fff]'), '')
+        .trim();
+    if (clean.isEmpty) return 'AG';
+    if (clean.length == 1) return clean.toUpperCase();
+    return clean.substring(0, 2).toUpperCase();
+  }
+
+  /// Localized account section heading (e.g. `AgentCore 账号`).
+  String get accountSectionTitle => '$effectiveAccountDisplayName 账号';
+
   /// Localized action button label prompting the user to re-authenticate.
   String get signInActionLabel => '重新登录 $effectiveAccountDisplayName';
+
+  /// Desktop application product display name (falls back to [displayName]).
+  String get effectiveDesktopAppDisplayName {
+    final explicit = desktopAppDisplayName.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final full = displayName.trim();
+    return full.isNotEmpty ? full : effectiveShortName;
+  }
+
+  /// macOS desktop app bundle filename (e.g. `AgentCore.app`).
+  String get desktopBundleName => '$effectiveDesktopAppDisplayName.app';
+
+  /// Desktop core label shown in host & runtime panels (e.g. `AgentCore Desktop`).
+  String get desktopCoreLabel => '$effectiveShortName Desktop';
+
+  /// CLI executable binary name (falls back to [kernelId]).
+  String get effectiveCliBinaryName {
+    final explicit = cliBinaryName.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final id = kernelId.trim();
+    return id.isNotEmpty ? id : 'agent';
+  }
+
+  /// CLI web server launch command prefix (e.g. `agent web`).
+  String get cliWebCommand => '$effectiveCliBinaryName web';
+
+  /// Display path hint for the desktop core profile directory.
+  String get effectiveDesktopProfilePathHint {
+    final explicit = desktopProfilePathHint.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final dir = configDirHint;
+    if (dir.isNotEmpty) return '$dir/profiles/desktop';
+    return configPathHint.trim();
+  }
+
+  /// Basename of the kernel config directory (e.g. `.agent-core`).
+  String get configDirName {
+    final dir = configDirHint.trim();
+    if (dir.isNotEmpty) {
+      final normalized =
+          dir.endsWith('/') ? dir.substring(0, dir.length - 1) : dir;
+      final slash = normalized.lastIndexOf('/');
+      final base = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+      if (base.isNotEmpty && base != '~') return base;
+    }
+    return '.$effectiveCliBinaryName';
+  }
+
+  /// Container-side config directory path (e.g. `/root/.agent-core`).
+  String get containerConfigDirPath => '/root/$configDirName';
+
+  /// Canonical registry package name (or [effectiveShortName] fallback).
+  String get corePackageName {
+    final pkg = effectivePackageName;
+    return pkg.isNotEmpty ? pkg : effectiveShortName;
+  }
+
+  /// Localized core settings group heading (e.g. `AgentCore 核心设置`).
+  String get coreSettingsGroupTitle => '$effectiveShortName 核心设置';
+
+  /// Localized capabilities & extensions group heading (e.g. `AgentCore 能力与扩展`).
+  String get capabilitiesGroupTitle => '$effectiveShortName 能力与扩展';
+
+  /// Localized raw namespaces section heading (e.g. `全部 AgentCore 原始配置`).
+  String get rawSettingsSectionTitle => '全部 $effectiveShortName 原始配置';
+
+  /// Returns true when a settings manifest [group] represents core kernel settings.
+  bool isCoreSettingsManifestGroup(String group) {
+    final g = group.trim().toLowerCase();
+    if (g.isEmpty) return false;
+    final id = kernelId.trim().toLowerCase();
+    return g == 'core' || (id.isNotEmpty && g == id);
+  }
+
+  /// Example remote host address placeholder derived from kernel defaults.
+  String formatHostAddressPlaceholder() =>
+      'http://192.168.x.x:$defaultPort 或 https://$effectiveCliBinaryName.example.com';
+
+  /// Localized local host mode label (e.g. `本机 AgentCore`).
+  String formatLocalHostTitle() => '本机 $effectiveShortName';
+
+  /// Localized optional bridge helper installation sheet title.
+  String formatOptionalHelperTitle() {
+    final bridge = bridgePackageName.trim();
+    return bridge.isNotEmpty ? '可选：安装连接助手 ($bridge)' : '可选：安装连接助手';
+  }
+
+  /// Localized warning toast when a desktop bridge plugin lacks Web UI support.
+  String formatUpgradeBridgePluginToast() {
+    final bridge = bridgePackageName.trim();
+    return bridge.isNotEmpty
+        ? '该桌面端桥接插件暂未挂载官方 Web 界面，请升级电脑端 $bridge 插件'
+        : '该桌面端桥接插件暂未挂载官方 Web 界面，请升级电脑端桥接插件';
+  }
 
   /// Resolved fallback core version string when native/host metadata omits one.
   ///
@@ -302,7 +419,11 @@ class KernelRuntimeDescriptor {
           bridgePackageName == other.bridgePackageName &&
           lanTokenPathHint == other.lanTokenPathHint &&
           presetPatchYamlPlaceholder == other.presetPatchYamlPlaceholder &&
-          accountDisplayName == other.accountDisplayName;
+          accountDisplayName == other.accountDisplayName &&
+          accountBadgeLabel == other.accountBadgeLabel &&
+          desktopAppDisplayName == other.desktopAppDisplayName &&
+          cliBinaryName == other.cliBinaryName &&
+          desktopProfilePathHint == other.desktopProfilePathHint;
 
   @override
   int get hashCode => Object.hash(
@@ -319,6 +440,10 @@ class KernelRuntimeDescriptor {
         lanTokenPathHint,
         presetPatchYamlPlaceholder,
         accountDisplayName,
+        accountBadgeLabel,
+        desktopAppDisplayName,
+        cliBinaryName,
+        desktopProfilePathHint,
       );
 }
 

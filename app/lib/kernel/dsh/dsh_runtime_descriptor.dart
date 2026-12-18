@@ -16,6 +16,10 @@ const KernelRuntimeDescriptor kDshRuntimeDescriptor = KernelRuntimeDescriptor(
   presetPatchYamlPlaceholder:
       '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...',
   accountDisplayName: 'DeepSeek',
+  accountBadgeLabel: 'DS',
+  desktopAppDisplayName: 'DeepSeek Harness',
+  cliBinaryName: 'dsh',
+  desktopProfilePathHint: '~/.dsh/profiles/desktop',
 );
 
 /// Full capability matrix advertised by the DSH adapter so the App unlocks all

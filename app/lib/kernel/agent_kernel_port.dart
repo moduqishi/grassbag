@@ -386,8 +386,91 @@ extension AgentKernelPortHelpers on AgentKernelPort {
   /// Fallback core runtime version string when native/host metadata omits one.
   String get defaultCoreVersion => descriptor.effectiveDefaultCoreVersion;
 
+  /// Canonical registry package name (or short display fallback) for this kernel.
+  String get corePackageName => descriptor.corePackageName;
+
+  /// Concrete extension/namespace identifier for MCP server management.
+  String get mcpExtensionId =>
+      settingsPort.namespaceFor(SettingsDomain.mcpManager);
+
+  /// Concrete extension/namespace identifier for the agent execution loop.
+  String get agentLoopExtensionId =>
+      settingsPort.namespaceFor(SettingsDomain.agentLoop);
+
+  /// Concrete extension/namespace identifier for web search & fetch settings.
+  String get webSearchExtensionId =>
+      settingsPort.namespaceFor(SettingsDomain.webSearch);
+
+  /// Concrete extension/namespace identifier for subagent orchestration settings.
+  String get subagentExtensionId =>
+      settingsPort.namespaceFor(SettingsDomain.subagent);
+
+  /// Short display name for the active kernel runtime.
+  String get kernelShortName => descriptor.effectiveShortName;
+
+  /// Display name for the official account provider associated with this kernel.
+  String get accountDisplayName => descriptor.effectiveAccountDisplayName;
+
+  /// Compact 1-2 character avatar monogram for the official account row.
+  String get accountBadgeLabel => descriptor.effectiveAccountBadgeLabel;
+
+  /// Localized account section title (e.g. `AgentCore 账号`).
+  String get accountSectionTitle => descriptor.accountSectionTitle;
+
   /// Localized action label prompting the user to re-authenticate.
   String get signInActionLabel => descriptor.signInActionLabel;
+
+  /// Localized core settings group title.
+  String get coreSettingsGroupTitle => descriptor.coreSettingsGroupTitle;
+
+  /// Localized capabilities & extensions group title.
+  String get capabilitiesGroupTitle => descriptor.capabilitiesGroupTitle;
+
+  /// Localized raw namespaces section title.
+  String get rawSettingsSectionTitle => descriptor.rawSettingsSectionTitle;
+
+  /// Desktop application product display name.
+  String get desktopAppDisplayName => descriptor.effectiveDesktopAppDisplayName;
+
+  /// macOS desktop bundle filename (e.g. `AgentCore.app`).
+  String get desktopBundleName => descriptor.desktopBundleName;
+
+  /// Desktop core label (e.g. `AgentCore Desktop`).
+  String get desktopCoreLabel => descriptor.desktopCoreLabel;
+
+  /// Display path hint for the desktop core profile directory.
+  String get desktopProfilePathHint =>
+      descriptor.effectiveDesktopProfilePathHint;
+
+  /// CLI executable binary name.
+  String get cliBinaryName => descriptor.effectiveCliBinaryName;
+
+  /// CLI web server launch command prefix.
+  String get cliWebCommand => descriptor.cliWebCommand;
+
+  /// Basename of the kernel config directory.
+  String get configDirName => descriptor.configDirName;
+
+  /// Container-side config directory path.
+  String get containerConfigDirPath => descriptor.containerConfigDirPath;
+
+  /// Returns true when a settings manifest [group] belongs to core kernel settings.
+  bool isCoreSettingsManifestGroup(String group) =>
+      descriptor.isCoreSettingsManifestGroup(group);
+
+  /// Example remote host address placeholder derived from kernel defaults.
+  String formatHostAddressPlaceholder() =>
+      descriptor.formatHostAddressPlaceholder();
+
+  /// Localized local host mode label.
+  String formatLocalHostTitle() => descriptor.formatLocalHostTitle();
+
+  /// Localized optional bridge helper installation sheet title.
+  String formatOptionalHelperTitle() => descriptor.formatOptionalHelperTitle();
+
+  /// Localized warning toast when a desktop bridge plugin lacks Web UI support.
+  String formatUpgradeBridgePluginToast() =>
+      descriptor.formatUpgradeBridgePluginToast();
 
   /// Formats the planned bootstrap core target label for this kernel.
   String formatBootstrapCoreLabel([String? bootstrapVersion]) =>

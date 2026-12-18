@@ -65,17 +65,17 @@ enum SettingsSection {
 /// Natural Chinese & English keyword alias map so searching e.g. "无障碍", "代理", "中转",
 /// "Base URL", "备份", "电池", "Token" or "深色" always locates the right Settings section.
 const Map<SettingsSection, String> kSettingsSearchAliases = {
-  SettingsSection.account: 'deepseek 账号 登录 余额 充值 account balance sign in',
+  SettingsSection.account: '账号 登录 余额 充值 account balance sign in',
   SettingsSection.general:
       '通用 对话 权限 审批 预设 角色 折叠 字体 字号 回车 发送 换行 输入 插话 排队 代码块 preset permission language locale font enter send keyboard wrap',
   SettingsSection.model: '模型 渠道 中转 聚合 base url api key 密钥 openai claude gemini deepseek 思考深度 model provider',
   SettingsSection.webSearch: '联网 搜索 抓取 网页 web search fetch tavily brave exa',
   SettingsSection.agentRuntime: '子代理 子智能体 并发 循环 终端 沙箱 subagent sandbox bash loop',
   SettingsSection.mcp: 'mcp 工具 服务器 协议 stdio sse http server',
-  SettingsSection.plugins: '插件 市场 扩展 模块 cordis plugin market',
-  SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu dsh proot tawcroot',
+  SettingsSection.plugins: '插件 市场 扩展 模块 plugin market',
+  SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu proot tawcroot',
   SettingsSection.local:
-      '本机 容器 本机引擎 引擎更新 dsh引擎 dsh 引擎 内置连接桥 连接桥更新 gbridge 工具链 toolkit 备份 下载源 镜像 槽位 分区 ubuntu proot tawcroot mirror backup proxy',
+      '本机 容器 本机引擎 引擎更新 引擎 内置连接桥 连接桥更新 gbridge 工具链 toolkit 备份 下载源 镜像 槽位 分区 ubuntu proot tawcroot mirror backup proxy',
   SettingsSection.appearance:
       '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 通透 着色 柔化 高光 dark light glass theme accent liquid frosted solid refraction dispersion tint diffusion highlights',
   SettingsSection.permissions:
@@ -94,11 +94,13 @@ bool settingsSectionMatchesQuery(
   required String summary,
   required String groupTitle,
   required String rawQuery,
+  String extraAliases = '',
 }) {
   final q = rawQuery.trim().toLowerCase();
   if (q.isEmpty) return true;
   final aliases = kSettingsSearchAliases[section] ?? '';
-  final haystack = '${title.toLowerCase()} ${summary.toLowerCase()} ${groupTitle.toLowerCase()} $aliases';
+  final haystack =
+      '${title.toLowerCase()} ${summary.toLowerCase()} ${groupTitle.toLowerCase()} $aliases ${extraAliases.toLowerCase()}';
   final tokens = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty);
   return tokens.every(haystack.contains);
 }
@@ -187,6 +189,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ref.watch(
       appProvider.select(
         (s) => (
+          kernel: s.kernel,
           glassTier: s.glassTier,
           hosts: s.hosts,
           activeHostId: s.activeHostId,
@@ -564,6 +567,7 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
     ref.watch(
       appProvider.select(
         (s) => (
+          kernel: s.kernel,
           glassTier: s.glassTier,
           hosts: s.hosts,
         ),
@@ -711,6 +715,7 @@ class _SettingsNavList extends ConsumerWidget {
     ref.watch(
       appProvider.select(
         (s) => (
+          kernel: s.kernel,
           glassTier: s.glassTier,
           isDark: s.isDark,
           accent: s.accent,
@@ -748,13 +753,15 @@ class _SettingsNavList extends ConsumerWidget {
       ),
     );
     final state = ref.read(appProvider);
+    final kernel = state.kernel;
+    final kernelShortName = kernel.kernelShortName;
     final t = GrassBagTokens.of(context);
     final local = state.localHost;
     final curHost = state.activeHost;
     final q = query.trim().toLowerCase();
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
 
-    // Build dynamic DSH menu items directly from `GET /gbridge/v1/settings/manifest`!
+    // Build dynamic kernel menu items directly from `GET /gbridge/v1/settings/manifest`!
     final manifestSections = state.dshSettingsSections;
     final dynamicDshCore = <(SettingsSection, IconData, Color, String, String, bool)>[];
     final dynamicDshCaps = <(SettingsSection, IconData, Color, String, String, bool)>[];
@@ -772,19 +779,19 @@ class _SettingsNavList extends ConsumerWidget {
                 : (state.effectiveActiveModelEntry?.name ??
                     (state.modelName.isEmpty ? '未配置' : state.modelName))),
         SettingsSection.webSearch => () {
-            final sp = nsMap['web']?.value['searchProvider']?.toString() ?? '';
+            final sp = nsMap[kernel.webSearchExtensionId]?.value['searchProvider']?.toString() ?? '';
             return sp.isNotEmpty ? sp : '按需配置';
           }(),
         SettingsSection.agentRuntime => () {
-            final depth = nsMap['subagent']?.value['maxDepth'];
-            final par = nsMap['agent-loop']?.value['maxParallelToolCalls'];
+            final depth = nsMap[kernel.subagentExtensionId]?.value['maxDepth'];
+            final par = nsMap[kernel.agentLoopExtensionId]?.value['maxParallelToolCalls'];
             if (depth != null || par != null) {
               return '深度 ${depth ?? '-'} · 并发 ${par ?? '-'}';
             }
             return '子代理与终端';
           }(),
         SettingsSection.mcp => () {
-            final cfgCount = (nsMap['mcp-manager']?.value['servers'] as Map?)?.length ?? 0;
+            final cfgCount = (nsMap[kernel.mcpExtensionId]?.value['servers'] as Map?)?.length ?? 0;
             final liveCount = state.mcpServers.length;
             final total = liveCount > cfgCount ? liveCount : cfgCount;
             return total > 0 ? '$total 个服务' : '未配置';
@@ -845,14 +852,14 @@ class _SettingsNavList extends ConsumerWidget {
         if (sec == null) continue;
         final vis = visualFor(sec);
         final item = (sec, vis.$1, vis.$2, ms.title, liveSummaryFor(sec), needsBadgeFor(sec));
-        if (ms.group == 'dsh') {
+        if (kernel.isCoreSettingsManifestGroup(ms.group)) {
           dynamicDshCore.add(item);
         } else {
           dynamicDshCaps.add(item);
         }
       }
     } else {
-      // Offline / pre-hydration defaults matching DSH WebUI sections
+      // Offline / pre-hydration defaults matching kernel WebUI sections
       for (final sec in const [SettingsSection.general, SettingsSection.model]) {
         final vis = visualFor(sec);
         dynamicDshCore.add((sec, vis.$1, vis.$2, sec.title, liveSummaryFor(sec), needsBadgeFor(sec)));
@@ -987,18 +994,25 @@ class _SettingsNavList extends ConsumerWidget {
             CupertinoIcons.device_phone_portrait,
             t.primary,
             SettingsSection.local.title,
-            'DSH 引擎、连接桥与工具链',
+            '$kernelShortName 引擎、连接桥与工具链',
             false,
           ),
         ]),
       if (hostDisconnected) ('连接与主机', [hostItem]),
-      if (dynamicDshCore.isNotEmpty) ('DSH 核心设置', dynamicDshCore),
-      if (dynamicDshCaps.isNotEmpty) ('DSH 能力与扩展', dynamicDshCaps),
+      if (dynamicDshCore.isNotEmpty) (kernel.coreSettingsGroupTitle, dynamicDshCore),
+      if (dynamicDshCaps.isNotEmpty) (kernel.capabilitiesGroupTitle, dynamicDshCaps),
       ('连接与本机', hostDisconnected ? otherDeviceItems : deviceItems),
     ];
 
+    String extraSearchAliasesFor(SettingsSection section) => switch (section) {
+          SettingsSection.hosts || SettingsSection.local =>
+            '$kernelShortName $kernelShortName引擎 ${kernel.cliBinaryName} ${kernel.descriptor.bridgePackageName}',
+          _ => '',
+        };
+
     final accountSearchHaystack =
-        '${kSettingsSearchAliases[SettingsSection.account]} ${state.accountSummaryLabel}'.toLowerCase();
+        '${kSettingsSearchAliases[SettingsSection.account]} ${kernel.accountSectionTitle} ${kernel.accountDisplayName} ${state.accountSummaryLabel}'
+            .toLowerCase();
     final accountTokens = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty);
     final accountMatchesSearch = q.isEmpty || accountTokens.every(accountSearchHaystack.contains);
 
@@ -1012,6 +1026,7 @@ class _SettingsNavList extends ConsumerWidget {
             summary: it.$5,
             groupTitle: g.$1,
             rawQuery: q,
+            extraAliases: extraSearchAliasesFor(it.$1),
           ))
             it.$1,
     ];
@@ -1151,7 +1166,7 @@ class _SettingsNavList extends ConsumerWidget {
                                     ),
                                     alignment: Alignment.center,
                                     child: Text(
-                                      'DS',
+                                      kernel.accountBadgeLabel,
                                       style: TextStyle(
                                         fontSize: 14.5,
                                         fontWeight: FontWeight.w700,
@@ -1187,7 +1202,7 @@ class _SettingsNavList extends ConsumerWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'DeepSeek 账号',
+                                  kernel.accountSectionTitle,
                                   style: TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w600,
@@ -1542,7 +1557,7 @@ class _SettingsNavList extends ConsumerWidget {
             id: const GbNodeId('settings:hero'),
             kind: GbElement.section,
             children: [
-              item('settings:account', SettingsSection.account, 'DeepSeek 账号',
+              item('settings:account', SettingsSection.account, kernel.accountSectionTitle,
                   accountSummary),
               if (q.isEmpty)
                 item('settings:host', SettingsSection.hosts, hostDisconnected ? '去连接主机' : '主机管理',
@@ -1555,7 +1570,8 @@ class _SettingsNavList extends ConsumerWidget {
           for (final (j, it) in group.$2.indexed)
             if ((q.isNotEmpty || it.$1 != SettingsSection.hosts) &&
                 settingsSectionMatchesQuery(it.$1, title: it.$4, summary: it.$5,
-                    groupTitle: group.$1, rawQuery: q))
+                    groupTitle: group.$1, rawQuery: q,
+                    extraAliases: extraSearchAliasesFor(it.$1)))
               item('settings:$i:$j:${it.$1.name}', it.$1, it.$4, it.$5, warn: it.$6, tint: it.$3),
         ];
         if (children.isNotEmpty) {
@@ -1616,6 +1632,7 @@ class _SettingsDetailBody extends ConsumerWidget {
     ref.watch(
       appProvider.select(
         (s) => (
+          kernel: s.kernel,
           glassTier: s.glassTier,
           isDark: s.isDark,
           accent: s.accent,
@@ -1687,6 +1704,9 @@ class _SettingsDetailBody extends ConsumerWidget {
       ),
     );
     final state = ref.read(appProvider);
+    final kernel = state.kernel;
+    final kernelShortName = kernel.kernelShortName;
+    final accountName = kernel.accountDisplayName;
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
 
@@ -1760,7 +1780,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                           ),
                           alignment: Alignment.center,
                           child: Text(
-                            'DS',
+                            kernel.accountBadgeLabel,
                             style: TextStyle(
                               fontWeight: FontWeight.w700,
                               fontSize: 17,
@@ -1778,7 +1798,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    'DeepSeek 账号',
+                                    kernel.accountSectionTitle,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
@@ -1874,7 +1894,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              '正在等待 DeepSeek 授权完成，授权后自动同步余额与模型…',
+                              '正在等待 $accountName 授权完成，授权后自动同步余额与模型…',
                               style: TextStyle(fontSize: 12, color: t.primary, fontWeight: FontWeight.w500),
                             ),
                           ),
@@ -1912,7 +1932,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                                 onTap: () async {
                                   final ok = await showGrassBagConfirmDialog(
                                     context,
-                                    title: '退出 DeepSeek 官方账号？',
+                                    title: '退出 $accountName 官方账号？',
                                     message: '退出后当前主机的官方模型渠道将暂时不可用，需重新授权登录。',
                                     confirmLabel: '确认退出',
                                     isDestructive: true,
@@ -1921,7 +1941,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                                 },
                               )
                             : GrassBagPrimaryGlassButton(
-                                label: state.accountSigningIn ? '重新打开授权页' : '登录 DeepSeek 账号',
+                                label: state.accountSigningIn ? '重新打开授权页' : '登录 $accountName 账号',
                                 icon: CupertinoIcons.person_crop_circle_badge_checkmark,
                                 tier: state.glassTier,
                                 insideGlass: true,
@@ -1981,7 +2001,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                       size: 32,
                       iconSize: 15,
                     ),
-                    title: const Text('DeepSeek 平台用量与充值'),
+                    title: Text('$accountName 平台用量与充值'),
                     trailing: Text(
                       '打开平台',
                       style: TextStyle(fontSize: 12.5, color: t.text3),
@@ -2435,7 +2455,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                       ? '点进详情管理引擎、备份与日志。'
                       : '支持断点续传，可在详情切换下载源。')
                   : (GrassBagAppleNativeUi.isMacOs
-                      ? '自动连接本机 DSH Desktop 或 dsh web。'
+                      ? '自动连接本机 ${kernel.desktopCoreLabel} 或 ${kernel.cliWebCommand}。'
                       : null),
               dividerIndent: 62,
               children: [
@@ -2481,7 +2501,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                   subtitle: Text(
                     isAndroidLocal || GrassBagAppleNativeUi.isMacOs
                         ? state.hostStatusLabel(local)
-                        : 'DSH v${local.dshVersion} · ${local.containerVersion}',
+                        : '$kernelShortName v${local.dshVersion} · ${local.containerVersion}',
                   ),
                   trailing: state.activeHostId == local.id
                       ? null
@@ -2802,7 +2822,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                     size: 32,
                     iconSize: 15,
                   ),
-                  title: const Text('全部 DSH 原始配置'),
+                  title: Text(kernel.rawSettingsSectionTitle),
                   subtitle: Text('${state.effectiveDshNamespaces.length} 组命名空间'),
                   showChevron: true,
                   onTap: () => showAllRawNamespacesSheet(context, ref),
@@ -2887,7 +2907,9 @@ class _ConnectionSummary extends StatelessWidget {
           _ => '请检查主机和网络后重试。',
         },
     };
-    final mode = host.isLocal ? '本机 DSH' : (direct ? '远程直连' : '远程主机');
+    final mode = host.isLocal
+        ? state.kernel.formatLocalHostTitle()
+        : (direct ? '远程直连' : '远程主机');
     final name = host.isLocal ? mode : '$mode · ${host.name}';
     final isConnecting = phase == ConnectionPhase.connecting ||
         phase == ConnectionPhase.reconnecting ||
@@ -4218,12 +4240,14 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
 
   Future<void> _showMacEngineLogsSheet(GrassBagGlassTier tier) async {
     final ctrl = ref.read(appProvider.notifier);
+    final kernel = ref.read(appProvider).kernel;
+    final kernelShortName = kernel.kernelShortName;
     await ctrl.refreshEngineLogs(forceLocal: true);
     if (!mounted) return;
     await showGrassBagSheet<void>(
       context,
-      title: '本机 DSH 核心日志',
-      subtitle: 'GrassBag 托管的本机 DSH Desktop / CLI 标准输出与诊断信息',
+      title: '本机 $kernelShortName 核心日志',
+      subtitle: 'GrassBag 托管的本机 ${kernel.desktopCoreLabel} / CLI 标准输出与诊断信息',
       icon: CupertinoIcons.doc_text_search,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -4267,7 +4291,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               children: [
                 if (logs.isEmpty)
                   Text(
-                    '暂无日志输出。启动本机 DSH 核心后将实时记录在此处。',
+                    '暂无日志输出。启动本机 $kernelShortName 核心后将实时记录在此处。',
                     style: TextStyle(fontSize: 12.5, color: t.text3),
                   )
                 else
@@ -4297,6 +4321,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final onRemove = widget.onRemove;
     final ctrl = ref.read(appProvider.notifier);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
+    final kernelShortName = kernel.kernelShortName;
     final t = GrassBagTokens.of(context);
 
     if (host.isLocal) {
@@ -4389,8 +4415,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final updateCheck = isCurrent && !awaitingInstall ? appState.updateCheck : null;
       final engineLabel = isAndroidLocal
           ? switch (rt.engineState) {
-              'running' => '本机 DSH 引擎运行中',
-              'starting' => '本机 DSH 引擎启动中…',
+              'running' => '本机 $kernelShortName 引擎运行中',
+              'starting' => '本机 $kernelShortName 引擎启动中…',
               'error' => '本机引擎启动异常',
               _ => rt.initialized
                   ? '本机容器已就绪（点击启动）'
@@ -4402,15 +4428,19 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             }
           : (isMacLocal
               ? (macStarting
-                  ? '本机 DSH 核心启动中…'
+                  ? '本机 $kernelShortName 核心启动中…'
                   : (macManagedRunning
-                      ? (macActiveCore == 'cli' ? '本机 DSH 命令行核心运行中' : '本机 DSH Desktop 核心运行中')
+                      ? (macActiveCore == 'cli'
+                          ? '本机 $kernelShortName 命令行核心运行中'
+                          : '本机 ${kernel.desktopCoreLabel} 核心运行中')
                       : (isConnected
-                          ? '已连接到本机 DSH 主机'
+                          ? '已连接到本机 $kernelShortName 主机'
                           : (macConfiguredMode == 'external'
-                              ? '等待连接外部本机 DSH'
-                              : (macAnyHealthy ? '本机 DSH 核心已就绪' : '未安装本机 DSH 核心')))))
-              : (isConnected ? '已连接到本机 DSH 主机' : '等待连接本机 DSH'));
+                              ? '等待连接外部本机 $kernelShortName'
+                              : (macAnyHealthy
+                                  ? '本机 $kernelShortName 核心已就绪'
+                                  : '未安装本机 $kernelShortName 核心')))))
+              : (isConnected ? '已连接到本机 $kernelShortName 主机' : '等待连接本机 $kernelShortName'));
       final setupInfo = rt.hasBundledRuntimePayloads
           ? '已内置安装包'
           : [
@@ -4422,9 +4452,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           : (rt.engineError != null && rt.engineError!.isNotEmpty
               ? rt.engineError!
               : (macManagedRunning
-                  ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · GrassBag 零配置托管 · 无需单独启动 DSH'
+                  ? '${cleanDshVer != null ? '$kernelShortName v$cleanDshVer' : kernelShortName} · GrassBag 零配置托管 · 无需单独启动 $kernelShortName'
                   : (isConnected || rt.engineRunning
-                      ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
+                      ? '${cleanDshVer != null ? '$kernelShortName v$cleanDshVer' : kernelShortName} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
                       : (isMacLocal && macAnyHealthy
                           ? '已就绪，点击右侧按钮由 GrassBag 直接拉起并直连'
                           : (awaitingInstall && setupInfo.isNotEmpty ? setupInfo : host.address)))));
@@ -4502,7 +4532,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             onTap: () async {
                               final ok = await showGrassBagConfirmDialog(
                                 context,
-                                title: '停止本机 DSH 核心？',
+                                title: '停止本机 $kernelShortName 核心？',
                                 message: '停止后本机对话与后台任务将中断，需要时可一键重新启动。',
                                 confirmLabel: '停止核心',
                                 isDestructive: true,
@@ -4608,7 +4638,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           onTap: () async {
                             final ok = await showGrassBagConfirmDialog(
                               context,
-                              title: '停止本机 DSH 引擎？',
+                              title: '停止本机 $kernelShortName 引擎？',
                               message: '停止后当前本机对话、终端会话与后台任务将中断，需要时可一键重新启动。',
                               confirmLabel: '停止引擎',
                               isDestructive: true,
@@ -4712,7 +4742,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   size: 34,
                   iconSize: 16,
                 ),
-                title: Text('DSH 引擎版本', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                title: Text('$kernelShortName 引擎版本', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                 subtitle: Text(
                   awaitingInstall
                       ? (showInstallFirst
@@ -4721,8 +4751,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       : cleanDshVer == null
                       ? (host.dshVersion == '未启动'
                           ? (isMacLocal
-                              ? '本机 DSH 核心未启动（点击上方「启动核心」即可零配置直连）'
-                              : '本机 DSH 未运行（启动 DSH Desktop 或 dsh web 后可自动连接）')
+                              ? '本机 $kernelShortName 核心未启动（点击上方「启动核心」即可零配置直连）'
+                              : '本机 $kernelShortName 未运行（启动 ${kernel.desktopCoreLabel} 或 ${kernel.cliWebCommand} 后可自动连接）')
                           : '等待连接后自动识别')
                       : (dshHasNew
                           ? '当前 v$cleanDshVer → 可更新至 v$cleanDshLatest'
@@ -4745,7 +4775,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             : () async {
                                 final ok = await showGrassBagConfirmDialog(
                                   context,
-                                  title: '更新本机 DSH 至 v${host.dshLatest}？',
+                                  title: '更新本机 $kernelShortName 至 v${host.dshLatest}？',
                                   message: '更新过程将暂时停止并重启本机引擎，进行中的会话会被中断。确认现在更新吗？',
                                   confirmLabel: '开始更新',
                                   isDestructive: true,
@@ -4764,7 +4794,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                         failed: isCurrent && updateCheck?.error?.isNotEmpty == true,
                         alternateLabel: isCurrent ? null : '切换后检测',
                         onCheck: !isCurrent
-                            ? () => ctrl.showToast('请先切换到本机后再检查本机 DSH 更新', tone: ToastTone.info)
+                            ? () => ctrl.showToast('请先切换到本机后再检查本机 $kernelShortName 更新', tone: ToastTone.info)
                             : () => unawaited(ctrl.checkForDshUpdates()),
                       ),
               ),
@@ -4880,8 +4910,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           if (isMacLocal) ...[
             const SizedBox(height: 16),
             GrassBagGroupedSection(
-              header: '本机 DSH 托管',
-              footer: '自动托管本机 DSH 并注入连接桥，无需手动启动或填令牌。',
+              header: '本机 $kernelShortName 托管',
+              footer: '自动托管本机 $kernelShortName 并注入连接桥，无需手动启动或填令牌。',
               dividerIndent: 62,
               children: [
                 Padding(
@@ -4923,13 +4953,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 16,
                   ),
-                  title: Text('DSH Desktop 核心', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                  title: Text('${kernel.desktopCoreLabel} 核心', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                   subtitle: Text(
                     macDesktopInfo['healthy'] == true
-                        ? 'v${macDesktopInfo['version'] ?? '已安装'} · ${macDesktopInfo['profileReady'] == true ? '复用 ~/.dsh/profiles/desktop 全量配置与插件' : '首次运行自动初始化配置'}'
+                        ? 'v${macDesktopInfo['version'] ?? '已安装'} · ${macDesktopInfo['profileReady'] == true ? '复用 ${kernel.desktopProfilePathHint} 全量配置与插件' : '首次运行自动初始化配置'}'
                         : (macDesktopInfo['installed'] == true
                             ? (macDesktopInfo['error']?.toString() ?? '应用包不完整')
-                            : '未检测到 DeepSeek Harness.app'),
+                            : '未检测到 ${kernel.desktopBundleName}'),
                   ),
                   trailing: Text(
                     macManagedRunning && macActiveCore == 'desktop'
@@ -4953,17 +4983,17 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 16,
                   ),
-                  title: Text('DSH 命令行核心（CLI）', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                  title: Text('$kernelShortName 命令行核心（CLI）', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                   subtitle: Text(
                     macCliInfo['healthy'] == true
-                        ? 'v${macCliInfo['version'] ?? '已安装'} · ${macCliInfo['binPath'] ?? 'dsh'}'
+                        ? 'v${macCliInfo['version'] ?? '已安装'} · ${macCliInfo['binPath'] ?? kernel.cliBinaryName}'
                         : (macCliInfo['installed'] == true
                             ? (macCliInfo['error']?.toString().isNotEmpty == true
                                 ? macCliInfo['error'].toString()
                                 : '已安装但状态异常')
                             : (macCanInstallCli
-                                ? '未安装 @deepseek-ai/dsh，点击右侧可一键安装'
-                                : '未检测到 dsh 命令（需 Node.js / npm）')),
+                                ? '未安装 ${kernel.corePackageName}，点击右侧可一键安装'
+                                : '未检测到 ${kernel.cliBinaryName} 命令（需 Node.js / npm）')),
                   ),
                   trailing: (macCliInfo['healthy'] != true && macCanInstallCli)
                       ? GrassBagSecondaryGlassButton(
@@ -5025,7 +5055,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       iconSize: 16,
                     ),
                     title: const Text('运行架构'),
-                    subtitle: const Text('NodeMobile 运行 DSH，iSH 运行终端'),
+                    subtitle: Text('NodeMobile 运行 $kernelShortName，iSH 运行终端'),
                     trailing: Text('iSH + NodeMobile', style: TextStyle(fontSize: 12, color: t.text3)),
                   )
                 else
@@ -5245,8 +5275,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   ),
                   subtitle: Text(
                     containerMaintenanceBlocked
-                        ? '正在更新 DSH，更新结束后可校验或修复'
-                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? '${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + DSH（${rt.runtimeDownloadSummary}）' : '离线解压 ${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + DSH')}',
+                        ? '正在更新 $kernelShortName，更新结束后可校验或修复'
+                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? '${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + $kernelShortName（${rt.runtimeDownloadSummary}）' : '离线解压 ${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + $kernelShortName')}',
                   ),
                   trailing: _SmallPill(
                     label: rt.initialized
@@ -5282,7 +5312,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   ),
                   title: const Text('保留 /root 重建容器'),
                   subtitle: Text(containerMaintenanceBlocked
-                      ? 'DSH 更新中，稍后可重建'
+                      ? '$kernelShortName 更新中，稍后可重建'
                       : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 资料'),
                   showChevron: !containerMaintenanceBlocked,
                   onTap: containerMaintenanceBlocked ? null : () async {
@@ -5303,13 +5333,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: const Text('加密备份与恢复'),
-                  subtitle: const Text('备份运行时与 .dsh 配置，支持校验恢复'),
+                  subtitle: Text('备份运行时与 ${kernel.configDirName} 配置，支持校验恢复'),
                   showChevron: true,
                   onTap: () {
                     showGrassBagSheet<void>(
                       context,
                       title: '加密备份与恢复',
-                      subtitle: '包含运行时与 /root/.dsh（单文件 ≤8 MB，总计 ≤64 MB）',
+                      subtitle: '包含运行时与 ${kernel.containerConfigDirPath}（单文件 ≤8 MB，总计 ≤64 MB）',
                       bodyBuilder: (_) => const _BackupPassphraseSheetBody(),
                     );
                   },
@@ -5387,7 +5417,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             defaultTargetPlatform == TargetPlatform.macOS);
     final parsedUri = Uri.tryParse(host.address);
     final hostLiteral = parsedUri?.host ?? host.address;
-    final portFlag = (parsedUri != null && parsedUri.hasPort && parsedUri.port != 3080)
+    final portFlag = (parsedUri != null &&
+            parsedUri.hasPort &&
+            parsedUri.port != kernel.descriptor.defaultPort)
         ? ' --port ${parsedUri.port}'
         : '';
     final isIpv6Host = hostLiteral.contains(':') && !hostLiteral.startsWith('[');
@@ -5395,15 +5427,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final isIpHost = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(hostLiteral) || isIpv6Host;
     final suggestedStartCmd = isUntrustedHost
         ? (isIpHost
-            ? 'dsh web --host $hostLiteral$portFlag --no-open'
-            : 'dsh web --trusted-host ${parsedUri?.hasPort == true ? '$formattedHost:${parsedUri!.port}' : formattedHost}$portFlag --no-open')
-        : 'dsh web --host ${isIpHost ? hostLiteral : '<局域网IP>'}$portFlag --no-open';
+            ? '${kernel.cliWebCommand} --host $hostLiteral$portFlag --no-open'
+            : '${kernel.cliWebCommand} --trusted-host ${parsedUri?.hasPort == true ? '$formattedHost:${parsedUri!.port}' : formattedHost}$portFlag --no-open')
+        : '${kernel.cliWebCommand} --host ${isIpHost ? hostLiteral : '<局域网IP>'}$portFlag --no-open';
 
     void openTokenEditorSheet() {
       showGrassBagSheet<void>(
         context,
         title: '配置访问令牌 / 粘贴启动链接',
-        subtitle: '支持粘贴完整 dsh web: http://.../?token=... 或纯 Token（留空可清空）',
+        subtitle: '支持粘贴完整 ${kernel.cliWebCommand}: http://.../?token=... 或纯 Token（留空可清空）',
         bodyBuilder: (_) => _HostTokenSheetBody(host: host),
       );
     }
@@ -5426,7 +5458,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     void openOptionalHelperSheet() {
       showGrassBagSheet<void>(
         context,
-        title: '可选：安装连接助手 (dsh-gbridge)',
+        title: kernel.formatOptionalHelperTitle(),
         subtitle: '当前免插件直连已可完整使用；安装助手可额外启用断线增量续传与 SDUI 扩展',
         bodyBuilder: (_) => _InstallHelperSheetBody(host: host),
       );
@@ -5563,7 +5595,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                               const ClipboardData(text: RemoteHostConnectCard.desktopGuiPrompt),
                             );
                             ctrl.showToast(
-                              '已复制一键指令，粘贴发给电脑端 DeepSeek Harness 即可开启共享',
+                              '已复制一键指令，粘贴发给电脑端 ${kernel.desktopAppDisplayName} 即可开启共享',
                               tone: ToastTone.ok,
                             );
                           },
@@ -5721,11 +5753,11 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                         Text(
                           isBridgedReady
                               ? (host.helperVersion?.isNotEmpty == true
-                                  ? '助手 v${host.helperVersion} · DSH ${host.dshVersion}'
-                                  : '已连接助手 · DSH ${host.dshVersion}')
+                                  ? '助手 v${host.helperVersion} · $kernelShortName ${host.dshVersion}'
+                                  : '已连接助手 · $kernelShortName ${host.dshVersion}')
                               : (isDirectReady
-                                  ? '直连原版 DSH ${host.dshVersion} · 无需在远程安装插件'
-                                  : '兼容原版 dsh web（无需安装任何插件）'),
+                                  ? '直连原版 $kernelShortName ${host.dshVersion} · 无需在远程安装插件'
+                                  : '兼容原版 ${kernel.cliWebCommand}（无需安装任何插件）'),
                           style: TextStyle(fontSize: 12, color: t.text3),
                         ),
                       ],
@@ -5739,7 +5771,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     ? '已安装连接助手，支持断线续传、终端、文件对比与扩展面板。'
                     : (isDirectReady
                         ? '已通过原生协议直连，支持对话、模型配置、文件与终端。'
-                        : '免插件直连原版 dsh web；需要断线续传或扩展面板时可安装助手。'),
+                        : '免插件直连原版 ${kernel.cliWebCommand}；需要断线续传或扩展面板时可安装助手。'),
                 style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
               ),
               const SizedBox(height: 14),
@@ -5890,7 +5922,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     if (!context.mounted) return;
                     if (ticketUrl == null && host.isDesktopLanBridge) {
                       ctrl.showToast(
-                        '该桌面端桥接插件暂未挂载官方 Web 界面，请升级电脑端 dsh-gbridge 插件',
+                        kernel.formatUpgradeBridgePluginToast(),
                         tone: ToastTone.warn,
                       );
                       return;
@@ -6079,6 +6111,7 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
   Widget build(BuildContext context) {
     final st = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
     final skippedItems = (_exportResult?['skippedFiles'] as List?)
             ?.whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
@@ -6359,7 +6392,7 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                       )
                     else
                       GrassBagSecondaryGlassButton(
-                        label: _busy ? '正在恢复并重启引擎…' : '确认覆盖恢复 .dsh 数据',
+                        label: _busy ? '正在恢复并重启引擎…' : '确认覆盖恢复 ${kernel.configDirName} 数据',
                         icon: CupertinoIcons.exclamationmark_triangle_fill,
                         tier: tier,
                         insideGlass: true,
@@ -6368,8 +6401,8 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                         onTap: () async {
                           final ok = await showGrassBagConfirmDialog(
                             context,
-                            title: '覆盖当前 .dsh 数据并恢复？',
-                            message: '此操作会用所选备份覆盖本机 /root/.dsh 内的配置与历史记录并重启引擎，无法撤销。',
+                            title: '覆盖当前 ${kernel.configDirName} 数据并恢复？',
+                            message: '此操作会用所选备份覆盖本机 ${kernel.containerConfigDirPath} 内的配置与历史记录并重启引擎，无法撤销。',
                             confirmLabel: '确认覆盖恢复',
                             isDestructive: true,
                           );
@@ -6519,6 +6552,7 @@ class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6530,7 +6564,7 @@ class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
           monospace: true,
           obscureText: _obscureToken,
           hasError: _err != null,
-          placeholder: '粘贴 dsh web: http://.../?token=... 或纯 Token（留空清空）',
+          placeholder: '粘贴 ${kernel.cliWebCommand}: http://.../?token=... 或纯 Token（留空清空）',
           fontSize: 13.5,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           suffix: GestureDetector(
@@ -6759,6 +6793,7 @@ class _HostEditSheetBodyState extends ConsumerState<_HostEditSheetBody> {
   Widget build(BuildContext context) {
     final st = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6780,7 +6815,7 @@ class _HostEditSheetBodyState extends ConsumerState<_HostEditSheetBody> {
           monospace: true,
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.done,
-          placeholder: 'http://192.168.x.x:3080 或 https://dsh.example.com',
+          placeholder: kernel.formatHostAddressPlaceholder(),
           fontSize: 13,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           hasError: _err != null,
@@ -6843,6 +6878,7 @@ class _EngineLogsConsole extends ConsumerWidget {
     final slice = ref.watch(
       appProvider.select(
         (s) => (
+          kernel: s.kernel,
           logs: s.engineLogs,
           activeHostId: s.activeHostId,
           activeHostName: s.activeHost.name,
@@ -6986,7 +7022,7 @@ class _EngineLogsConsole extends ConsumerWidget {
                   haptic: true,
                   onTap: () {
                     final content = logs.isEmpty
-                        ? '[engine] ${slice.activeHostName} · DSH ${slice.activeHostDshVersion}$slotTag\n'
+                        ? '[engine] ${slice.activeHostName} · ${slice.kernel.kernelShortName} ${slice.activeHostDshVersion}$slotTag\n'
                             '[bridge] 通道状态：${slice.connectionPhase.name} · ${slice.namespacesCount} 组配置模块\n'
                             '[runtime] 环境：${slice.activeHostContainerVersion}'
                         : logs.join('\n');
@@ -7041,7 +7077,7 @@ class _EngineLogsConsole extends ConsumerWidget {
             const SizedBox(height: 8),
             if (logs.isEmpty) ...[
               Text(
-                '[engine] ${slice.activeHostName} · DSH ${slice.activeHostDshVersion}$slotTag',
+                '[engine] ${slice.activeHostName} · ${slice.kernel.kernelShortName} ${slice.activeHostDshVersion}$slotTag',
                 style: TextStyle(
                   fontFamily: 'monospace',
                   fontSize: 11.5,

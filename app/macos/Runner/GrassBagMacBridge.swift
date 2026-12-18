@@ -48,6 +48,7 @@ private func gbClearMethodChannel(_ channel: FlutterMethodChannel) {
 private final class MacGlassContainerView: NSView {
   private let channel: FlutterMethodChannel
   private var currentView: NSView?
+  private var fallbackTintOverlay: NSView?
 
   init(viewId: Int64, messenger: FlutterBinaryMessenger, args: [String: Any]) {
     self.channel = FlutterMethodChannel(
@@ -96,6 +97,7 @@ private final class MacGlassContainerView: NSView {
         glassView = existing
       } else {
         currentView?.removeFromSuperview()
+        fallbackTintOverlay = nil
         let created = NSGlassEffectView(frame: bounds)
         created.autoresizingMask = [.width, .height]
         addSubview(created)
@@ -113,6 +115,7 @@ private final class MacGlassContainerView: NSView {
       fxView = existing
     } else {
       currentView?.removeFromSuperview()
+      fallbackTintOverlay = nil
       let created = NSVisualEffectView(frame: bounds)
       created.autoresizingMask = [.width, .height]
       created.wantsLayer = true
@@ -126,6 +129,33 @@ private final class MacGlassContainerView: NSView {
     fxView.layer?.cornerRadius = radius
     fxView.layer?.cornerCurve = .continuous
     fxView.layer?.masksToBounds = true
+
+    let tintOverlay: NSView
+    if let existingOverlay = fallbackTintOverlay, existingOverlay.superview === fxView {
+      tintOverlay = existingOverlay
+    } else {
+      fallbackTintOverlay?.removeFromSuperview()
+      let overlay = NSView(frame: fxView.bounds)
+      overlay.autoresizingMask = [.width, .height]
+      overlay.wantsLayer = true
+      fxView.addSubview(overlay)
+      fallbackTintOverlay = overlay
+      tintOverlay = overlay
+    }
+    tintOverlay.layer?.cornerRadius = radius
+    tintOverlay.layer?.cornerCurve = .continuous
+    tintOverlay.layer?.masksToBounds = true
+    if let tintColor = gbColorFromArgb(tintArgb), tintColor.alphaComponent > 0 {
+      // Preserve caller's translucent tint alpha; cap opaque colors so frosted backdrop stays clear
+      let resolvedTint = tintColor.alphaComponent > 0.28
+        ? tintColor.withAlphaComponent(0.22)
+        : tintColor
+      tintOverlay.layer?.backgroundColor = resolvedTint.cgColor
+      tintOverlay.isHidden = false
+    } else {
+      tintOverlay.layer?.backgroundColor = nil
+      tintOverlay.isHidden = true
+    }
   }
 }
 
@@ -1026,6 +1056,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private static let incomingScriptMaxFileBytes = 24 * 1024 * 1024
   private let clipboardQueue = DispatchQueue(label: "dev.grassbag.mac.clipboard", qos: .userInitiated)
   private var observersRegistered = false
+  private var memoryPressureSource: DispatchSourceMemoryPressure?
 
   // Speech & WAV recording & TTS
   private var audioRecorder: AVAudioRecorder?
@@ -1070,6 +1101,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   deinit {
     removeNotificationObservers()
+    stopMemoryPressureMonitor()
     if let ch = methodChannel {
       gbClearMethodChannel(ch)
     }
@@ -1095,6 +1127,37 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       NotificationCenter.default.removeObserver(self)
       observersRegistered = false
     }
+  }
+
+  private func setupMemoryPressureMonitor() {
+    guard memoryPressureSource == nil else { return }
+    let source = DispatchSource.makeMemoryPressureSource(
+      eventMask: [.warning, .critical],
+      queue: pdfQueue
+    )
+    source.setEventHandler { [weak self] in
+      guard let self = self else { return }
+      let event = self.memoryPressureSource?.data ?? []
+      let isSevere = event.contains(.critical)
+      self.handleMemoryPressure(severe: isSevere)
+    }
+    source.resume()
+    memoryPressureSource = source
+  }
+
+  private func stopMemoryPressureMonitor() {
+    if let source = memoryPressureSource {
+      source.cancel()
+      memoryPressureSource = nil
+    }
+  }
+
+  private func handleMemoryPressure(severe: Bool) {
+    pdfCache.removeAll()
+    emitEvent("device.memory_pressure", data: [
+      "severe": severe,
+      "level": severe ? "critical" : "warning",
+    ])
   }
 
   func attach(to controller: FlutterViewController, window: NSWindow) {
@@ -1149,6 +1212,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       object: nil
     )
     observersRegistered = true
+    setupMemoryPressureMonitor()
   }
 
   func handleIncomingURL(_ url: URL) {

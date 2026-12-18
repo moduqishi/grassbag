@@ -75,6 +75,68 @@ public final class IosRuntimeController {
   private var bootstrapCancelled: Bool = false
   private var activeDownloadTask: URLSessionDataTask?
 
+  private final class BackgroundTaskBox {
+    private let lock = NSLock()
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+    private var ended = false
+
+    func assign(_ id: UIBackgroundTaskIdentifier) {
+      var immediateEnd: UIBackgroundTaskIdentifier = .invalid
+      lock.lock()
+      if ended {
+        immediateEnd = id
+      } else {
+        taskId = id
+      }
+      lock.unlock()
+      if immediateEnd != .invalid {
+        Self.endOnMain(immediateEnd)
+      }
+    }
+
+    @discardableResult
+    func takeForEnd() -> UIBackgroundTaskIdentifier {
+      lock.lock()
+      defer { lock.unlock() }
+      guard !ended else { return .invalid }
+      ended = true
+      let id = taskId
+      taskId = .invalid
+      return id
+    }
+
+    func endOnce() {
+      let id = takeForEnd()
+      guard id != .invalid else { return }
+      Self.endOnMain(id)
+    }
+
+    static func runOnMainSync<T>(_ block: () -> T) -> T {
+      if Thread.isMainThread {
+        return block()
+      }
+      return DispatchQueue.main.sync(execute: block)
+    }
+
+    private static func endOnMain(_ id: UIBackgroundTaskIdentifier) {
+      if Thread.isMainThread {
+        UIApplication.shared.endBackgroundTask(id)
+      } else {
+        DispatchQueue.main.async {
+          UIApplication.shared.endBackgroundTask(id)
+        }
+      }
+    }
+  }
+
+  private let backgroundGraceLock = NSLock()
+  private var backgroundKeepAliveBox: BackgroundTaskBox?
+  private var backgroundKeepAliveTimer: DispatchWorkItem?
+  private static let backgroundGraceWindowSeconds: TimeInterval = 20.0
+  private static let backupMaxSingleFileBytes = 16 * 1024 * 1024
+  private static let backupMaxTotalUncompressedBytes = 64 * 1024 * 1024
+  private static let backupMaxEncryptedArchiveBytes = 96 * 1024 * 1024
+
   private var engineLogs: [String] = []
   private let maxLogLines = 320
 
@@ -137,6 +199,17 @@ public final class IosRuntimeController {
       name: UIApplication.willEnterForegroundNotification,
       object: nil
     )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(onAppDidEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification,
+      object: nil
+    )
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+    endBackgroundKeepAliveWindow()
   }
 
   private static func randomHexToken(byteCount: Int = 24) -> String {
@@ -375,7 +448,66 @@ public final class IosRuntimeController {
     self.pathMonitor = monitor
   }
 
+  private func endBackgroundKeepAliveWindow(onlyIfMatching expectedBox: BackgroundTaskBox? = nil) {
+    let boxToEnd: BackgroundTaskBox?
+    let timerToCancel: DispatchWorkItem?
+    backgroundGraceLock.lock()
+    if let expectedBox, backgroundKeepAliveBox !== expectedBox {
+      backgroundGraceLock.unlock()
+      return
+    }
+    boxToEnd = backgroundKeepAliveBox
+    backgroundKeepAliveBox = nil
+    timerToCancel = backgroundKeepAliveTimer
+    backgroundKeepAliveTimer = nil
+    backgroundGraceLock.unlock()
+    timerToCancel?.cancel()
+    boxToEnd?.endOnce()
+  }
+
+  @objc private func onAppDidEnterBackground() {
+    stateLock.lock()
+    let hasActiveRuntimeWork = engineRunning || bootstrapActive || activeDownloadTask != nil
+    stateLock.unlock()
+    jobLock.lock()
+    let hasActiveJobs = !activeIshJobs.isEmpty
+    jobLock.unlock()
+
+    guard hasActiveRuntimeWork || hasActiveJobs else {
+      endBackgroundKeepAliveWindow()
+      return
+    }
+
+    let box = BackgroundTaskBox()
+    let timer = DispatchWorkItem { [weak self, weak box] in
+      guard let box else { return }
+      box.endOnce()
+      self?.endBackgroundKeepAliveWindow(onlyIfMatching: box)
+    }
+
+    let oldBox: BackgroundTaskBox?
+    let oldTimer: DispatchWorkItem?
+    backgroundGraceLock.lock()
+    oldBox = backgroundKeepAliveBox
+    oldTimer = backgroundKeepAliveTimer
+    backgroundKeepAliveBox = box
+    backgroundKeepAliveTimer = timer
+    backgroundGraceLock.unlock()
+    oldTimer?.cancel()
+    oldBox?.endOnce()
+
+    BackgroundTaskBox.runOnMainSync {
+      let id = UIApplication.shared.beginBackgroundTask(withName: "GrassBagIosBackgroundGraceWindow") { [weak self] in
+        box.endOnce()
+        self?.endBackgroundKeepAliveWindow(onlyIfMatching: box)
+      }
+      box.assign(id)
+    }
+    workerQueue.asyncAfter(deadline: .now() + Self.backgroundGraceWindowSeconds, execute: timer)
+  }
+
   @objc private func onAppWillEnterForeground() {
+    endBackgroundKeepAliveWindow()
     GbIshBridge.shared.refreshSystemDns()
     stateLock.lock()
     let wasRunning = engineRunning
@@ -630,22 +762,15 @@ public final class IosRuntimeController {
   // MARK: - Bootstrap, Resumable Download & SHA-256 Verification
 
   private func withBackgroundTask<T>(name: String, _ work: () throws -> T) rethrows -> T {
-    var bgId: UIBackgroundTaskIdentifier = .invalid
-    DispatchQueue.main.sync {
-      bgId = UIApplication.shared.beginBackgroundTask(withName: name) {
-        if bgId != .invalid {
-          UIApplication.shared.endBackgroundTask(bgId)
-          bgId = .invalid
-        }
+    let box = BackgroundTaskBox()
+    BackgroundTaskBox.runOnMainSync {
+      let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+        box.endOnce()
       }
+      box.assign(id)
     }
     defer {
-      if bgId != .invalid {
-        let toEnd = bgId
-        DispatchQueue.main.async {
-          UIApplication.shared.endBackgroundTask(toEnd)
-        }
-      }
+      box.endOnce()
     }
     return try work()
   }
@@ -1829,6 +1954,123 @@ public final class IosRuntimeController {
 
   // MARK: - Encrypted Backup Export / List / Preview / Restore
 
+  private enum BackupFileValidationError: LocalizedError {
+    case invalidPath
+    case notRegularFile
+    case tooLarge(maxMB: Int)
+    case unreadable
+
+    var errorDescription: String? {
+      switch self {
+      case .invalidPath:
+        return "备份路径不在允许的备份目录内"
+      case .notRegularFile:
+        return "备份目标不是有效的普通文件"
+      case .tooLarge(let maxMB):
+        return "备份文件超过 \(maxMB) MB 上限"
+      case .unreadable:
+        return "无法读取备份文件"
+      }
+    }
+  }
+
+  private static func readBoundedRegularFileData(at url: URL, maxBytes: Int, rejectSymlink: Bool = true) -> Data? {
+    guard maxBytes >= 0 else { return nil }
+    if rejectSymlink {
+      var lst = stat()
+      guard lstat(url.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+        return nil
+      }
+      if Int64(lst.st_size) > Int64(maxBytes) {
+        return nil
+      }
+    } else {
+      var st = stat()
+      guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return nil
+      }
+      if Int64(st.st_size) > Int64(maxBytes) {
+        return nil
+      }
+    }
+
+    let flags = O_RDONLY | (rejectSymlink ? O_NOFOLLOW : 0)
+    let fd = open(url.path, flags)
+    guard fd >= 0 else { return nil }
+    var fst = stat()
+    if fstat(fd, &fst) != 0 || (fst.st_mode & S_IFMT) != S_IFREG || Int64(fst.st_size) > Int64(maxBytes) {
+      Darwin.close(fd)
+      return nil
+    }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+
+    var buffer = Data()
+    let chunkSize = 256 * 1024
+    do {
+      while true {
+        let remaining = (maxBytes + 1) - buffer.count
+        guard remaining > 0 else { break }
+        let toRead = min(chunkSize, remaining)
+        guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+          break
+        }
+        buffer.append(chunk)
+        if buffer.count > maxBytes {
+          return nil
+        }
+      }
+      return buffer
+    } catch {
+      return nil
+    }
+  }
+
+  private func readValidatedBackupArchiveData(atPath path: String) throws -> Data {
+    guard !path.isEmpty, !path.contains("\0") else {
+      throw BackupFileValidationError.invalidPath
+    }
+    let candidateURL = URL(fileURLWithPath: path)
+    let rawVals = try? candidateURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+    if rawVals?.isSymbolicLink == true {
+      throw BackupFileValidationError.invalidPath
+    }
+    var lst = stat()
+    if lstat(candidateURL.path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+      throw BackupFileValidationError.invalidPath
+    }
+
+    let canonicalBackupsDir = backupsDir.resolvingSymlinksInPath().standardizedFileURL.path
+    let canonicalCandidateURL = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+    guard let rel = Self.stripPathPrefix(canonicalCandidateURL.path, prefixDir: canonicalBackupsDir),
+          !rel.isEmpty else {
+      throw BackupFileValidationError.invalidPath
+    }
+
+    guard let vals = try? canonicalCandidateURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else {
+      throw BackupFileValidationError.unreadable
+    }
+    guard vals.isSymbolicLink != true, vals.isRegularFile == true else {
+      throw BackupFileValidationError.notRegularFile
+    }
+    if let fileSize = vals.fileSize, fileSize > Self.backupMaxEncryptedArchiveBytes {
+      throw BackupFileValidationError.tooLarge(maxMB: Self.backupMaxEncryptedArchiveBytes / (1024 * 1024))
+    }
+
+    guard let data = Self.readBoundedRegularFileData(
+      at: canonicalCandidateURL,
+      maxBytes: Self.backupMaxEncryptedArchiveBytes,
+      rejectSymlink: true
+    ) else {
+      var st = stat()
+      if lstat(canonicalCandidateURL.path, &st) == 0 && Int64(st.st_size) > Int64(Self.backupMaxEncryptedArchiveBytes) {
+        throw BackupFileValidationError.tooLarge(maxMB: Self.backupMaxEncryptedArchiveBytes / (1024 * 1024))
+      }
+      throw BackupFileValidationError.unreadable
+    }
+    return data
+  }
+
   public func exportEncryptedBackup(passphrase: String) -> [String: Any] {
     guard passphrase.count >= 4 else {
       return ["ok": false, "error": "备份口令至少需要 4 个字符"]
@@ -1836,22 +2078,50 @@ public final class IosRuntimeController {
     do {
       var filesDict: [String: String] = [:]
       var count = 0
+      var totalUncompressedBytes = 0
       let canonicalHomeDir = homeDir.resolvingSymlinksInPath().standardizedFileURL.path
-      if let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+      if let enumerator = fm.enumerator(
+        at: homeDir,
+        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+      ) {
         for case let fileURL as URL in enumerator {
-          let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
-          guard let rel = Self.stripPathPrefix(fileCanonPath, prefixDir: canonicalHomeDir)
-                  ?? Self.stripPathPrefix(fileURL.path, prefixDir: homeDir.path),
-                !rel.isEmpty else {
-            continue
-          }
-          if rel == ".cache" || rel.hasPrefix(".cache/") || rel == "node_modules" || rel.hasPrefix("node_modules/") || rel.contains("/node_modules/") {
-            continue
-          }
-          if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
-             vals.isRegularFile == true,
-             let data = try? Data(contentsOf: fileURL),
-             data.count <= 16 * 1024 * 1024 {
+          autoreleasepool {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  vals.isSymbolicLink == false,
+                  vals.isRegularFile == true else {
+              return
+            }
+
+            let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard let rel = Self.stripPathPrefix(fileCanonPath, prefixDir: canonicalHomeDir),
+                  !rel.isEmpty else {
+              return
+            }
+            if rel == ".cache" || rel.hasPrefix(".cache/") || rel == "node_modules" || rel.hasPrefix("node_modules/") || rel.contains("/node_modules/") {
+              return
+            }
+
+            let remainingTotalBytes = Self.backupMaxTotalUncompressedBytes - totalUncompressedBytes
+            guard remainingTotalBytes >= 0 else { return }
+            if let fileSize = vals.fileSize {
+              if fileSize < 0 || fileSize > Self.backupMaxSingleFileBytes || fileSize > remainingTotalBytes {
+                return
+              }
+            }
+
+            let maxAllowedForFile = min(Self.backupMaxSingleFileBytes, remainingTotalBytes)
+            guard let data = Self.readBoundedRegularFileData(
+              at: fileURL,
+              maxBytes: maxAllowedForFile,
+              rejectSymlink: true
+            ) else {
+              return
+            }
+            guard data.count <= Self.backupMaxSingleFileBytes,
+                  totalUncompressedBytes + data.count <= Self.backupMaxTotalUncompressedBytes else {
+              return
+            }
+            totalUncompressedBytes += data.count
             filesDict[rel] = data.base64EncodedString()
             count += 1
           }
@@ -1903,7 +2173,7 @@ public final class IosRuntimeController {
 
   public func previewEncryptedBackup(path: String, passphrase: String) -> [String: Any] {
     do {
-      let data = try Data(contentsOf: URL(fileURLWithPath: path))
+      let data = try readValidatedBackupArchiveData(atPath: path)
       let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
       guard let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any] else {
         return ["ok": false, "error": "备份元数据解析失败"]
@@ -1914,6 +2184,8 @@ public final class IosRuntimeController {
         "fileCount": obj["fileCount"] ?? 0,
         "dshVersion": obj["dshVersion"] ?? "",
       ]
+    } catch let err as BackupFileValidationError {
+      return ["ok": false, "error": err.localizedDescription]
     } catch {
       return ["ok": false, "error": "口令不正确或备份文件已损坏"]
     }
@@ -1924,7 +2196,7 @@ public final class IosRuntimeController {
       self.engineLifecycleLock.lock()
       defer { self.engineLifecycleLock.unlock() }
       do {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let data = try self.readValidatedBackupArchiveData(atPath: path)
         let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
         guard let obj = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
               let files = obj["files"] as? [String: String] else {
@@ -1945,36 +2217,38 @@ public final class IosRuntimeController {
 
         var restored = 0
         for (rel, b64) in files {
-          if rel.isEmpty || rel.hasPrefix("/") || rel.contains("\\") || rel.contains("\0") {
-            continue
+          try autoreleasepool {
+            if rel.isEmpty || rel.hasPrefix("/") || rel.contains("\\") || rel.contains("\0") {
+              return
+            }
+            let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
+            if parts.isEmpty || parts.contains("..") {
+              return
+            }
+            let cleanParts = parts.filter { $0 != "." }.map(String.init)
+            if cleanParts.isEmpty { return }
+            let cleanRel = cleanParts.joined(separator: "/")
+
+            guard let fileBytes = Data(base64Encoded: b64) else { return }
+            let target = canonicalHomeURL.appendingPathComponent(cleanRel).standardizedFileURL
+            let parent = target.deletingLastPathComponent()
+            let preParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isWithinHome(preParentCanon) else { return }
+
+            try self.fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let postParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isWithinHome(postParentCanon) else { return }
+
+            var st = stat()
+            if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+              return
+            }
+            let targetCanon = target.resolvingSymlinksInPath().standardizedFileURL.path
+            guard isWithinHome(targetCanon) else { return }
+
+            try fileBytes.write(to: target, options: .atomic)
+            restored += 1
           }
-          let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
-          if parts.isEmpty || parts.contains("..") {
-            continue
-          }
-          let cleanParts = parts.filter { $0 != "." }.map(String.init)
-          if cleanParts.isEmpty { continue }
-          let cleanRel = cleanParts.joined(separator: "/")
-
-          guard let fileBytes = Data(base64Encoded: b64) else { continue }
-          let target = canonicalHomeURL.appendingPathComponent(cleanRel).standardizedFileURL
-          let parent = target.deletingLastPathComponent()
-          let preParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
-          guard isWithinHome(preParentCanon) else { continue }
-
-          try self.fm.createDirectory(at: parent, withIntermediateDirectories: true)
-          let postParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
-          guard isWithinHome(postParentCanon) else { continue }
-
-          var st = stat()
-          if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-            continue
-          }
-          let targetCanon = target.resolvingSymlinksInPath().standardizedFileURL.path
-          guard isWithinHome(targetCanon) else { continue }
-
-          try fileBytes.write(to: target, options: .atomic)
-          restored += 1
         }
         if wasRunning {
           _ = self.startEngineSync()

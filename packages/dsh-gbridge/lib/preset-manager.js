@@ -334,62 +334,42 @@ export function getBundledSkillsDir() {
   }
 }
 
-function isSafeSkillSegment(name) {
-  return typeof name === 'string' && name.length > 0 && !name.startsWith('.') &&
-    name !== '..' && !/[\\/\x00]/.test(name);
-}
+const isSafeSkillSeg = (n) => typeof n === 'string' && n.length > 0 && !n.startsWith('.') && n !== '..' && !/[\\/\x00]/.test(n);
+const inRealDir = (root, cand) => cand === root || cand.startsWith(`${root}${sep}`);
 
-function isWithinRealDir(rootReal, candidateReal) {
-  return candidateReal === rootReal || candidateReal.startsWith(`${rootReal}${sep}`);
-}
-
-async function collectBundledSkillFiles(skillRealRoot, curDir, relPrefix = '', out = []) {
-  const entries = (await readdir(curDir, { withFileTypes: true }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  for (const dirent of entries) {
-    if (dirent.isSymbolicLink() || !isSafeSkillSegment(dirent.name)) continue;
-    const absPath = join(curDir, dirent.name);
-    const entryReal = await realpath(absPath);
-    if (!isWithinRealDir(skillRealRoot, entryReal)) continue;
-    const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
-    if (dirent.isDirectory()) {
-      await collectBundledSkillFiles(skillRealRoot, absPath, relPath, out);
-    } else if (dirent.isFile()) {
-      const content = await readFile(absPath, 'utf8');
-      out.push({ relPath, content, hash: sha256OfText(content) });
+async function collectBundledSkillFiles(rootReal, curDir, rel = '', out = []) {
+  for (const d of (await readdir(curDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (d.isSymbolicLink() || !isSafeSkillSeg(d.name)) continue;
+    const abs = join(curDir, d.name);
+    if (!inRealDir(rootReal, await realpath(abs))) continue;
+    const nextRel = rel ? `${rel}/${d.name}` : d.name;
+    if (d.isDirectory()) await collectBundledSkillFiles(rootReal, abs, nextRel, out);
+    else if (d.isFile()) {
+      const content = await readFile(abs, 'utf8');
+      out.push({ relPath: nextRel, content, hash: sha256OfText(content) });
     }
   }
   return out;
 }
 
-async function assertSafeSkillTarget(dstDir, dstReal, relPath) {
-  const segments = relPath.split('/');
-  if (segments.length === 0 || !segments.every(isSafeSkillSegment)) {
-    throw new Error(`unsafe skill relative path: ${relPath}`);
-  }
-  const dstFile = resolve(dstDir, ...segments);
-  if (!dstFile.startsWith(`${dstDir}${sep}`)) {
-    throw new Error(`skill path escapes destination root: ${relPath}`);
-  }
+async function resolveSafeSkillTarget(dstDir, dstReal, relPath) {
+  const segs = relPath.split('/');
+  if (!segs.length || !segs.every(isSafeSkillSeg)) throw new Error(`unsafe skill path: ${relPath}`);
+  const dstFile = resolve(dstDir, ...segs);
+  if (!dstFile.startsWith(`${dstDir}${sep}`)) throw new Error(`skill path escapes root: ${relPath}`);
   let probe = dstDir;
-  for (const seg of segments) {
+  for (const seg of segs) {
     probe = join(probe, seg);
     try {
-      const st = await lstat(probe);
-      if (st.isSymbolicLink()) {
-        throw new Error(`refusing to traverse symlink inside skill dir: ${relPath}`);
-      }
-    } catch (err) {
-      if (err?.code === 'ENOENT') break;
-      throw err;
+      if ((await lstat(probe)).isSymbolicLink()) throw new Error(`symlink refused: ${relPath}`);
+    } catch (e) {
+      if (e?.code === 'ENOENT') break;
+      throw e;
     }
   }
-  const parentDir = dirname(dstFile);
-  await mkdir(parentDir, { recursive: true });
-  const parentReal = await realpath(parentDir);
-  if (!isWithinRealDir(dstReal, parentReal)) {
-    throw new Error(`skill target escapes resolved directory: ${relPath}`);
-  }
+  const parent = dirname(dstFile);
+  await mkdir(parent, { recursive: true });
+  if (!inRealDir(dstReal, await realpath(parent))) throw new Error(`target escapes root: ${relPath}`);
   return dstFile;
 }
 
@@ -407,64 +387,48 @@ async function seedBundledSkills({ ctx, logger = null }) {
   }
 
   for (const dirent of entries) {
-    if (!dirent.isDirectory() || dirent.isSymbolicLink() || !isSafeSkillSegment(dirent.name)) continue;
+    if (!dirent.isDirectory() || dirent.isSymbolicLink() || !isSafeSkillSeg(dirent.name)) continue;
     const skillName = dirent.name;
-    const srcSkillDir = resolve(bundledRoot, skillName);
-    const srcSkillFile = join(srcSkillDir, 'SKILL.md');
-    if (!existsSync(srcSkillFile)) continue;
+    const srcDir = resolve(bundledRoot, skillName);
+    if (!existsSync(join(srcDir, 'SKILL.md'))) continue;
     try {
-      const srcSkillReal = await realpath(srcSkillDir);
-      const bundledFiles = await collectBundledSkillFiles(srcSkillReal, srcSkillDir);
-      const mainSkill = bundledFiles.find((f) => f.relPath === 'SKILL.md');
-      if (!mainSkill) continue;
-
+      const bundledFiles = await collectBundledSkillFiles(await realpath(srcDir), srcDir);
+      if (!bundledFiles.some((f) => f.relPath === 'SKILL.md')) continue;
       const dstDir = resolve(targetRoot, skillName);
       if (!dstDir.startsWith(`${targetRoot}${sep}`)) continue;
       if (existsSync(dstDir)) {
-        const dstStat = await lstat(dstDir);
-        if (dstStat.isSymbolicLink() || !dstStat.isDirectory()) {
-          throw new Error(`unsafe skill destination directory: ${skillName}`);
-        }
+        const st = await lstat(dstDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`unsafe skill dir: ${skillName}`);
       }
-      const hadSkillBefore = existsSync(join(dstDir, 'SKILL.md'));
+      const hadSkill = existsSync(join(dstDir, 'SKILL.md'));
       await mkdir(dstDir, { recursive: true });
       const dstReal = await realpath(dstDir);
-
       const metaFile = join(dstDir, '.grassbag-skill-seed.json');
       let prevMeta = null;
       if (existsSync(metaFile)) {
         try {
-          const metaStat = await lstat(metaFile);
-          if (!metaStat.isSymbolicLink()) {
-            prevMeta = JSON.parse(await readFile(metaFile, 'utf8'));
-          }
+          if (!(await lstat(metaFile)).isSymbolicLink()) prevMeta = JSON.parse(await readFile(metaFile, 'utf8'));
         } catch (_) {}
       }
       const prevFiles = (prevMeta?.files && typeof prevMeta.files === 'object') ? { ...prevMeta.files } : {};
       if (!Object.prototype.hasOwnProperty.call(prevFiles, 'SKILL.md') && typeof prevMeta?.hash === 'string' && prevMeta.hash) {
         prevFiles['SKILL.md'] = prevMeta.hash;
       }
-
       const nextFiles = { ...prevFiles };
       let wroteNew = false;
       let wroteUpgrade = false;
-
       for (const file of bundledFiles) {
-        const dstFile = await assertSafeSkillTarget(dstDir, dstReal, file.relPath);
+        const dstFile = await resolveSafeSkillTarget(dstDir, dstReal, file.relPath);
         if (existsSync(dstFile)) {
-          const existing = await readFile(dstFile, 'utf8');
-          const existingHash = sha256OfText(existing);
+          const existingHash = sha256OfText(await readFile(dstFile, 'utf8'));
           if (existingHash === file.hash) {
             nextFiles[file.relPath] = file.hash;
+          } else if (typeof prevFiles[file.relPath] === 'string' && prevFiles[file.relPath] === existingHash) {
+            await writeFile(dstFile, file.content, 'utf8');
+            nextFiles[file.relPath] = file.hash;
+            wroteUpgrade = true;
           } else {
-            const seededHash = typeof prevFiles[file.relPath] === 'string' ? prevFiles[file.relPath] : '';
-            if (seededHash && seededHash === existingHash) {
-              await writeFile(dstFile, file.content, 'utf8');
-              nextFiles[file.relPath] = file.hash;
-              wroteUpgrade = true;
-            } else {
-              nextFiles[file.relPath] = null;
-            }
+            nextFiles[file.relPath] = null;
           }
         } else {
           await writeFile(dstFile, file.content, 'utf8');
@@ -472,28 +436,11 @@ async function seedBundledSkills({ ctx, logger = null }) {
           wroteNew = true;
         }
       }
-
-      const now = new Date().toISOString();
-      const nextHash = nextFiles['SKILL.md'] || null;
-      const metaChanged = wroteNew || wroteUpgrade || !prevMeta || !prevMeta.files ||
-        Object.keys(nextFiles).some((k) => prevFiles[k] !== nextFiles[k]);
-      if (metaChanged) {
-        await writeFile(
-          metaFile,
-          JSON.stringify(
-            {
-              hash: nextHash,
-              files: nextFiles,
-              ...(hadSkillBefore ? { updatedAt: now } : { seededAt: now }),
-            },
-            null,
-            2,
-          ),
-          'utf8',
-        );
+      if (wroteNew || wroteUpgrade || !prevMeta?.files || Object.keys(nextFiles).some((k) => prevFiles[k] !== nextFiles[k])) {
+        const tsKey = hadSkill ? 'updatedAt' : 'seededAt';
+        await writeFile(metaFile, JSON.stringify({ hash: nextFiles['SKILL.md'] || null, files: nextFiles, [tsKey]: new Date().toISOString() }, null, 2), 'utf8');
       }
-
-      if (!hadSkillBefore) summary.seeded.push(skillName);
+      if (!hadSkill) summary.seeded.push(skillName);
       else if (wroteUpgrade || wroteNew) summary.upgraded.push(skillName);
       else summary.kept.push(skillName);
     } catch (err) {

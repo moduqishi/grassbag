@@ -185,13 +185,29 @@ class MiniAppHostBridge {
   Map<String, dynamic> get _sharedKvCache =>
       validationOnly || homeShortcut || ownsStorage?.call() == false || package.requiresSkillConsent
           ? _privateSharedKv : _sharedKv;
-  static final Map<String, ScriptingCallable> _scriptSessionServices =
-      <String, ScriptingCallable>{};
+  static const int maxOpenWebSockets = 16;
+
+  static final Map<String, ({MiniAppHostBridge owner, ScriptingCallable handler})>
+      _scriptSessionServices =
+      <String, ({MiniAppHostBridge owner, ScriptingCallable handler})>{};
+  final Set<String> _ownedSessionServices = <String>{};
+
+  @visibleForTesting
+  static int get activeScriptSessionServiceCount => _scriptSessionServices.length;
+
+  @visibleForTesting
+  static bool hasScriptSessionService(String name) => _scriptSessionServices.containsKey(name);
+
   final Map<String, Map<String, Object?>> _liveActivities = <String, Map<String, Object?>>{};
   final Map<String, ScriptingCallable> _appIntents = <String, ScriptingCallable>{};
   final Map<String, ({Map<String, dynamic> spec, ScriptingCallable handler})> runtimeSkills =
       <String, ({Map<String, dynamic> spec, ScriptingCallable handler})>{};
   final List<MiniAppWebSocketHandle> _openWebSockets = <MiniAppWebSocketHandle>[];
+  int _pendingWebSockets = 0;
+  final List<GbScriptingWebViewSession> _webViewSessions = <GbScriptingWebViewSession>[];
+
+  @visibleForTesting
+  int get openWebSocketCount => _openWebSockets.length;
   bool _audioPlayedByBridge = false;
   bool _backgroundKeepAlive = false;
   bool _kvHydrated = false;
@@ -297,12 +313,26 @@ class MiniAppHostBridge {
     }
     _disposed = true;
     _kvSaveTimer?.cancel();
+    for (final serviceId in List<String>.of(_ownedSessionServices)) {
+      final entry = _scriptSessionServices[serviceId];
+      if (entry != null && identical(entry.owner, this)) {
+        _scriptSessionServices.remove(serviceId);
+      }
+    }
+    _ownedSessionServices.clear();
+    _pendingWebSockets = 0;
     for (final ws in List<MiniAppWebSocketHandle>.of(_openWebSockets)) {
       try {
         ws.close(1001, 'disposed');
       } catch (_) {}
     }
     _openWebSockets.clear();
+    for (final session in List<GbScriptingWebViewSession>.of(_webViewSessions)) {
+      try {
+        session.dispose();
+      } catch (_) {}
+    }
+    _webViewSessions.clear();
     if (_audioPlayedByBridge) {
       _audioPlayedByBridge = false;
       unawaited(GrassBagNativeBridge.instance.stopAudio());
@@ -438,6 +468,10 @@ class MiniAppHostBridge {
         'gb': gb,
       };
     }
+    engine.configureHostSandbox(
+      packageId: package.id,
+      sandboxRoot: sandbox.rootPath,
+    );
     final storageObj = _buildStorageApi();
     final fileManagerObj = _buildFileManagerApi();
     final fetchFn = _buildFetchApi();
@@ -2105,11 +2139,11 @@ class MiniAppHostBridge {
     // `Keychain.get(key): string | null`, `set(key, val): boolean`, `remove(key): boolean`,
     // `contains(key): boolean`. Also compatible with `await Keychain.get(...)`.
     bool allowed() {
-      return GbMiniAppPermissionManager.instance.grantState(
-            package.id,
-            GbMiniAppPermission.keychain,
-          ) !=
-          GbPermissionGrant.denied;
+      if (_disposed || validationOnly || homeShortcut) return false;
+      return GbMiniAppPermissionManager.instance.isEffectiveGranted(
+        package.id,
+        GbMiniAppPermission.keychain,
+      );
     }
 
     void persistKeychain() {
@@ -3244,6 +3278,7 @@ class MiniAppHostBridge {
             }
           },
         );
+        _webViewSessions.add(session);
         return session.toJsObject();
       }),
     };
@@ -3591,6 +3626,14 @@ class MiniAppHostBridge {
             if (host.trim().isEmpty || username.trim().isEmpty) {
               throw ArgumentError('SSHClient.connect 需要提供 host 和 username');
             }
+            buildValidatedMiniAppSshArgs(
+              host: host,
+              port: port,
+              username: username,
+              command: '',
+              identityFile: identityFile,
+              sandboxRoot: sandbox.rootPath,
+            );
             await _requirePermission(
               GbMiniAppPermission.phoneControl,
               reason: '建立 SSH 连接至 $username@$host:$port',
@@ -3613,6 +3656,7 @@ class MiniAppHostBridge {
               username: username,
               command: cmd,
               identityFile: identityFile,
+              sandboxRoot: sandbox.rootPath,
             );
             return <String, Object?>{
               'ok': res.ok,
@@ -3850,6 +3894,19 @@ class MiniAppHostBridge {
                 .toList();
           }
         }
+        _openWebSockets.removeWhere((h) => h.readyState == 3);
+        if (_openWebSockets.length + _pendingWebSockets >= maxOpenWebSockets) {
+          throw StateError('WebSocket 并发连接数已达到安全上限 ($maxOpenWebSockets)');
+        }
+        _pendingWebSockets++;
+        var pendingReleased = false;
+        void releasePending() {
+          if (!pendingReleased) {
+            pendingReleased = true;
+            if (_pendingWebSockets > 0) _pendingWebSockets--;
+          }
+        }
+
         final listeners = <String, List<ScriptingCallable>>{};
         final preConnectQueue = <Object>[];
         MiniAppWebSocketHandle? handle;
@@ -3929,6 +3986,7 @@ class MiniAppHostBridge {
                 });
               }
             } else {
+              releasePending();
               wsObj['readyState'] = 3;
               emit('close', <String, Object?>{
                 'type': 'close',
@@ -3960,13 +4018,24 @@ class MiniAppHostBridge {
               reason: '建立 WebSocket 连接 $url',
             );
           } catch (e) {
+            releasePending();
             wsObj['readyState'] = 3;
             emit('error', <String, Object?>{'message': e.toString()});
             emit('close', <String, Object?>{'code': 1008, 'reason': e.toString(), 'wasClean': false});
             return;
           }
           if (_disposed || engine.disposed || closeRequested) {
+            releasePending();
             wsObj['readyState'] = 3;
+            return;
+          }
+          _openWebSockets.removeWhere((h) => h.readyState == 3);
+          if (_openWebSockets.length >= maxOpenWebSockets) {
+            releasePending();
+            wsObj['readyState'] = 3;
+            const msg = 'WebSocket 并发连接数已达到安全上限 ($maxOpenWebSockets)';
+            emit('error', <String, Object?>{'message': msg});
+            emit('close', <String, Object?>{'code': 1008, 'reason': msg, 'wasClean': false});
             return;
           }
           late final MiniAppWebSocketHandle created;
@@ -4003,6 +4072,7 @@ class MiniAppHostBridge {
           );
           handle = created;
           _openWebSockets.add(created);
+          releasePending();
         }());
 
         return wsObj;
@@ -5218,57 +5288,76 @@ class MiniAppHostBridge {
         }),
       };
 
-  Map<String, Object?> _buildScriptSessionApi() => <String, Object?>{
-        'serve': ScriptingHostFunction.sync((args) {
-          if (args.isNotEmpty && args[0] is ScriptingCallable) {
-            _scriptSessionServices[package.name] = args[0] as ScriptingCallable;
-            return package.name;
-          }
-          return '';
-        }),
-        'register': ScriptingHostFunction.sync((args) {
-          if (args.isNotEmpty && args[0] is ScriptingCallable) {
-            _scriptSessionServices[package.name] = args[0] as ScriptingCallable;
-            return package.name;
-          }
-          return '';
-        }),
-        'unregister': ScriptingHostFunction.sync((args) {
-          final id = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
+  Map<String, Object?> _buildScriptSessionApi() {
+    String registerService(List<Object?> args) {
+      if (_disposed || args.isEmpty || args[0] is! ScriptingCallable) {
+        return '';
+      }
+      final existing = _scriptSessionServices[package.name];
+      if (existing != null &&
+          !identical(existing.owner, this) &&
+          !existing.owner._disposed &&
+          existing.owner.package.id != package.id) {
+        return '';
+      }
+      if (existing != null && !identical(existing.owner, this)) {
+        existing.owner._ownedSessionServices.remove(package.name);
+      }
+      _scriptSessionServices[package.name] = (
+        owner: this,
+        handler: args[0] as ScriptingCallable,
+      );
+      _ownedSessionServices.add(package.name);
+      return package.name;
+    }
+
+    return <String, Object?>{
+      'serve': ScriptingHostFunction.sync(registerService),
+      'register': ScriptingHostFunction.sync(registerService),
+      'unregister': ScriptingHostFunction.sync((args) {
+        final id = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
+        if (!_ownedSessionServices.contains(id)) {
+          return false;
+        }
+        final entry = _scriptSessionServices[id];
+        if (entry != null && identical(entry.owner, this)) {
           _scriptSessionServices.remove(id);
-          return true;
-        }),
-        'call': ScriptingHostFunction.async((args) async {
-          final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
-          final name = opts['name']?.toString() ?? '';
-          final msg = opts['message'];
-          final handler = _scriptSessionServices[name];
-          if (handler == null) {
-            throw StateError('SCRIPT_SESSION_SERVER_NOT_REGISTERED: $name');
-          }
-          return handler.callAsync([
-            msg,
-            <String, Object?>{
-              'id': MiniAppCrypto.randomUuidV4(),
-              'source': 'scriptSessionCall',
-              'caller': <String, Object?>{'name': package.name, 'env': 'index'},
-            },
-          ]);
-        }),
-        'request': ScriptingHostFunction.async((args) async {
-          final msg = args.isNotEmpty ? args[0] : null;
-          final handler = _scriptSessionServices[package.name];
-          if (handler == null) return null;
-          return handler.callAsync([
-            msg,
-            <String, Object?>{
-              'id': MiniAppCrypto.randomUuidV4(),
-              'source': 'scriptSessionRequest',
-              'caller': <String, Object?>{'name': package.name, 'env': ''},
-            },
-          ]);
-        }),
-      };
+        }
+        _ownedSessionServices.remove(id);
+        return true;
+      }),
+      'call': ScriptingHostFunction.async((args) async {
+        final opts = args.isNotEmpty && args[0] is Map ? args[0] as Map : const <Object?, Object?>{};
+        final name = opts['name']?.toString() ?? '';
+        final msg = opts['message'];
+        final entry = _scriptSessionServices[name];
+        if (entry == null || entry.owner._disposed) {
+          throw StateError('SCRIPT_SESSION_SERVER_NOT_REGISTERED: $name');
+        }
+        return entry.handler.callAsync([
+          msg,
+          <String, Object?>{
+            'id': MiniAppCrypto.randomUuidV4(),
+            'source': 'scriptSessionCall',
+            'caller': <String, Object?>{'name': package.name, 'env': 'index'},
+          },
+        ]);
+      }),
+      'request': ScriptingHostFunction.async((args) async {
+        final msg = args.isNotEmpty ? args[0] : null;
+        final entry = _scriptSessionServices[package.name];
+        if (entry == null || entry.owner._disposed) return null;
+        return entry.handler.callAsync([
+          msg,
+          <String, Object?>{
+            'id': MiniAppCrypto.randomUuidV4(),
+            'source': 'scriptSessionRequest',
+            'caller': <String, Object?>{'name': package.name, 'env': ''},
+          },
+        ]);
+      }),
+    };
+  }
 
   Map<String, Object?> _buildWebScraperApi() => <String, Object?>{
         'fetchHtml': ScriptingHostFunction.async((args) async {
@@ -5441,6 +5530,7 @@ class MiniAppHostBridge {
           final url = opts['url']?.toString() ?? '';
           final dest = opts['destination']?.toString() ?? _joinPaths([sandbox.documentsPath, 'download_${DateTime.now().millisecondsSinceEpoch}']);
           await _requirePermission(GbMiniAppPermission.network, reason: '下载文件：$url');
+          await _requirePermission(GbMiniAppPermission.files, reason: '将下载内容保存到沙盒文件：$dest');
           final res = await miniAppHttpFetch(url, method: 'GET');
           await sandbox.writeAsBytes(dest, res.bodyBytes);
           return <String, Object?>{'path': dest, 'status': res.status, 'bytes': res.bodyBytes.length};

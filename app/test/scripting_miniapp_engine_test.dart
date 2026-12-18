@@ -384,6 +384,16 @@ Navigation.present(<Text>喝水啦</Text>);
       final sentPrompts = <String>[];
       final promptReceived = Completer<String>();
       final pkg = createBlankScriptingTemplate().copyWith(id: 'cap-test-app');
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.files,
+        GbPermissionGrant.granted,
+      );
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.ai,
+        GbPermissionGrant.granted,
+      );
       final bridge = MiniAppHostBridge(
         package: pkg,
         onSendPrompt: (p) {
@@ -1015,6 +1025,16 @@ export default function Calc() { return <Text>CalcReady</Text>; }
 
     test('Web classes (Headers/FormData/Request/Response/Observable/WebSocket) and extended Scripting APIs work end-to-end', () async {
       final pkg = createBlankScriptingTemplate().copyWith(id: 'ext-apis-test');
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.location,
+        GbPermissionGrant.granted,
+      );
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.network,
+        GbPermissionGrant.granted,
+      );
       final bridge = MiniAppHostBridge(package: pkg, persistKv: false);
       await bridge.hydrate();
 

@@ -159,13 +159,15 @@ void main() {
       expect(await session.loadURL('FILE:///var/mobile/secret'), isFalse);
       expect(await session.loadURL('content://com.android.providers/files/1'), isFalse);
       expect(await session.loadURL('javascript:alert(1)'), isFalse);
+      expect(await session.loadURL('data:text/html,<h1>Hi</h1>'), isFalse);
+      expect(await session.loadURL('data:application/xhtml+xml,<html/>'), isFalse);
       expect(await session.loadURL('   '), isFalse);
       expect(fakeCtrl.loadedUris, isEmpty);
 
       expect(await session.loadURL('https://example.com/app'), isTrue);
       expect(await session.loadURL('http://127.0.0.1:8080/demo'), isTrue);
       expect(await session.loadURL('about:blank'), isTrue);
-      expect(await session.loadURL('data:text/html,<h1>Hi</h1>'), isTrue);
+      expect(await session.loadURL('data:text/plain,hello'), isTrue);
       expect(fakeCtrl.loadedUris.map((u) => u.scheme).toList(), ['https', 'http', 'about', 'data']);
     });
 

@@ -2997,7 +2997,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     showGrassBagSheet<void>(
       context,
       title: '长文编辑',
-      subtitle: '展开编辑多行内容，实时同步到输入框（⌘/Ctrl+Enter 发送）',
       icon: CupertinoIcons.doc_text_fill,
       expandable: true,
       initialExpanded: true,
@@ -3324,8 +3323,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
     showGrassBagSheet<void>(
       parentCtx,
-      title: '插入文件或会话引用',
-      subtitle: '点击即以原子胶囊块插入到当前光标位置（支持多选）',
+      title: '插入引用',
       icon: CupertinoIcons.at,
       preferredHeight: 420,
       scrollableBody: false,
@@ -4009,8 +4007,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final t = GrassBagTokens.of(context);
     showGrassBagSheet<void>(
       context,
-      title: '本会话已放行命令前缀',
-      subtitle: '匹配以下前缀的命令在本会话内自动放行，可随时逐项收回',
+      title: '已放行命令前缀',
+      subtitle: '匹配前缀的命令在本会话内自动放行',
       icon: CupertinoIcons.checkmark_shield_fill,
       preferredHeight: 320,
       bodyBuilder: (sheetCtx) => Consumer(
@@ -4023,7 +4021,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text(
-                '当前会话暂无已自动放行的命令前缀。',
+                '暂无已放行的命令前缀。',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: t.text3),
               ),

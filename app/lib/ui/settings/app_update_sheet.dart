@@ -572,14 +572,14 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 s.appUpdateDownloading
                     ? (s.appUpdateDownloadSource.isNotEmpty
                         ? '正在更新：${s.appUpdateDownloadSource}'
-                        : '正在下载新版本安装包…')
+                        : '正在下载安装包…')
                     : (s.hasAppUpdate
                         ? (GrassBagNativeBridge.instance.isAndroidNative
-                            ? '点击查看更新日志并一键下载安装 APK'
-                            : '点击查看更新日志并前往发布页下载更新')
+                            ? '查看更新日志并下载 APK'
+                            : '查看更新日志并前往下载')
                         : (GrassBagNativeBridge.instance.isAndroidNative
-                            ? '已开启自动检查更新（每 6 小时静默检测一次）'
-                            : '点击手动检查 GitHub Releases 最新版本')),
+                            ? '每 6 小时自动检测更新'
+                            : '检查 GitHub Releases 最新版本')),
               ),
               trailing: s.checkingAppUpdate
                   ? SizedBox(
@@ -670,8 +670,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 size: 32,
                 iconSize: 15,
               ),
-              title: const Text('查看欢迎与快速引导'),
-              subtitle: const Text('重温首次启动引导与环境配置流程'),
+              title: const Text('欢迎与引导'),
               showChevron: true,
               onTap: () {
                 Navigator.of(context).push(

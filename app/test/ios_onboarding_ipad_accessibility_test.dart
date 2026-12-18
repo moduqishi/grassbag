@@ -119,7 +119,7 @@ void main() {
         }
         expect(find.textContaining('下载并部署'), findsNothing);
         final blockedTitle = find.text('系统版本不支持本机运行');
-        final blockedReason = find.textContaining('17 或更新版本');
+        final blockedReason = find.textContaining('17 或更高版本');
         final cta = find.widgetWithText(CupertinoButton, ctaLabel);
         for (final element in [
           blockedTitle,
@@ -141,7 +141,7 @@ void main() {
         await tester.ensureVisible(blockedReason);
         await _settle(tester);
         expect(tester.getSemantics(blockedReason).getSemanticsData().label,
-            contains('17 或更新版本'));
+            contains('17 或更高版本'));
         expect(tester.getSize(cta).height, greaterThanOrEqualTo(44));
 
         bool focusedInsideCta() {

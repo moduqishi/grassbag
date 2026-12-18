@@ -98,20 +98,20 @@
 		<string>_http._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>GrassBag 需要使用摄像头扫描主机配对二维码或拍摄附件图片。</string>
+	<string>用于扫描配对二维码或拍摄附件图片。</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>GrassBag 需要访问本地局域网以自动发现并连接 DeepSeek Harness 服务。</string>
+	<string>用于发现并连接局域网内的 DeepSeek Harness 服务。</string>
 	<key>NSLocationUsageDescription</key>
-	<string>GrassBag 小程序在获得你的明确授权后，可使用位置信息提供天气、日程与本地服务。</string>
+	<string>小程序经你授权后可使用位置信息提供本地服务。</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>GrassBag 需要使用麦克风进行语音输入转写。</string>
+	<string>用于语音输入与转写。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>GrassBag 需要使用系统语音识别将你的语音实时转写为对话文字。</string>
+	<string>用于将语音实时转写为对话文字。</string>
 </dict>
 </plist>

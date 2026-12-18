@@ -27,8 +27,8 @@ Future<void> _selectPermission(
     final ok = await showGrassBagConfirmDialog(
       context,
       title: '将新对话默认权限设为「${option.name}」？',
-      message: '该模式可能跳过敏感命令或文件写入的手动审批，请确认你信任后续新建对话与工作区操作。',
-      confirmLabel: '确认开启',
+      message: '此模式可能跳过敏感命令或文件写入审批，请确认工作区可信。',
+      confirmLabel: '开启',
       isDestructive: true,
     );
     if (!ok || !context.mounted) return;
@@ -135,11 +135,11 @@ class DshSettingsViewport extends ConsumerWidget {
         }, handlers: {
           GbInput.press: (_) => callback()
         });
-    GbElementNode toggle(String id, String title, String subtitle, bool value,
+    GbElementNode toggle(String id, String title, String? subtitle, bool value,
             ValueChanged<bool>? changed) =>
         GbElementNode(id: GbNodeId(id), kind: GbElement.toggle, props: {
           'title': title,
-          'subtitle': subtitle,
+          if (subtitle != null && subtitle.isNotEmpty) 'subtitle': subtitle,
           'value': value,
           if (changed == null) 'disabled': true
         }, handlers: {
@@ -176,23 +176,22 @@ class DshSettingsViewport extends ConsumerWidget {
           if (namespaces.containsKey(id)) namespace(namespaces[id]!)
       ];
       if (rows.isNotEmpty) {
-        entries.add(group('agents', '子智能体、并发循环与 Shell 沙箱', rows,
-            footer: '点按任意模块可编辑授权模型白名单、命令超时与输出上限等参数。'));
+        entries.add(group('agents', '智能体与沙箱', rows));
       } else if (state.isDshConnected) {
         entries.add(GbElementNode(
             id: const GbNodeId('no-agents'),
             kind: GbElement.hero,
             props: const {
-              'title': '暂无可配置的智能体与终端参数',
-              'subtitle': '当前 DSH 实例未暴露子智能体或沙箱配置命名空间。'
+              'title': '暂无智能体与终端参数',
+              'subtitle': '当前主机未提供相关配置项。'
             }));
       } else {
-        entries.add(retry('尚未连接到 DSH 核心 · 重试连接', '连接后自动读取子智能体、并发循环与沙箱参数。'));
+        entries.add(retry('未连接 DSH · 重试', '连接后可配置智能体与沙箱参数。'));
       }
     } else {
       if (!state.isDshConnected) {
-        entries.add(retry('未连接到 ${state.activeHost.name} 的 DSH 核心 · 重试',
-            '所有权限、角色预设与引擎参数均由 DSH 统一读取与保存，连接后自动同步。'));
+        entries.add(retry('未连接 ${state.activeHost.name} · 重试',
+            '权限、预设与引擎参数由 DSH 统一管理，连接后自动同步。'));
       }
       final log = namespaces['session-log-deepseek'];
       final registry = namespaces['agent-preset-registry'];
@@ -208,7 +207,7 @@ class DshSettingsViewport extends ConsumerWidget {
       ];
       final defaultPermId = _effectiveDefaultPermissionId(state, namespaces);
       entries.addAll([
-        group('permissions', '默认操作权限（新建对话生效）', [
+        group('permissions', '默认操作权限（新对话生效）', [
           for (final option in state.effectivePermissionTiers.where((o) => o.id != 'auto'))
             item(
                 'permission:${option.id}',
@@ -237,28 +236,28 @@ class DshSettingsViewport extends ConsumerWidget {
                 warn: p.isBroken),
           item(
               'manage',
-              '本地预设导入与管理',
-              '导入 .zip / .yml / .md 预设包、编辑人设、导出与删除',
+              '本地预设管理',
+              '导入、编辑与导出预设包',
               'tray.and.arrow.down',
               () => Navigator.of(context).push(GrassBagPageRoute<void>(
                   builder: (_) => const PresetsManagerPage()))),
           if (registry != null)
             item(
                 'registry',
-                '高级：编辑 agent-preset-registry',
-                '直接查看或修改底层 DSH 预设注册表配置',
+                '预设注册表配置',
+                '',
                 'slider.horizontal.3',
                 () => showDshNamespaceEditorSheet(context, ref, registry)),
         ]),
         if (conversation.isNotEmpty)
-          group('conversation', '对话展示与交互行为（实时同步至 DSH）', conversation),
+          group('conversation', '对话展示与交互', conversation),
         group('input', '输入与对话交互', [
           toggle(
               'enter',
               '回车发送消息',
               state.enterToSend
-                  ? '按回车直接发送（Shift+Enter 换行；手机键盘回车键变为「发送」）'
-                  : '按回车换行，适合编辑多行内容（Ctrl/⌘+Enter 快捷发送）',
+                  ? '按回车发送，Shift+Enter 换行'
+                  : '按回车换行，Ctrl/⌘+Enter 发送',
               state.enterToSend,
               (v) => ctrl.setEnterToSend(v, persistImmediately: true)),
           GbElementNode(
@@ -268,8 +267,8 @@ class DshSettingsViewport extends ConsumerWidget {
                 'title': '生成中发送方式',
                 'options': const ['排队', '插话'],
                 'subtitle': state.busyEnterMode == 'steer'
-                    ? '插话引导：在当前步骤间隙立即注入新指令'
-                    : '本轮后排队：等待当前回复结束后自动发送',
+                    ? '在步骤间隙立即插入指令'
+                    : '本轮结束后自动发送',
                 'value': state.busyEnterMode == 'steer' ? 1 : 0,
                 'pickerStyle': 'segmented'
               },
@@ -280,10 +279,10 @@ class DshSettingsViewport extends ConsumerWidget {
           toggle(
               'wrap',
               '代码块默认自动换行',
-              '窄屏阅读长命令或代码时免横向拖动，仍可单块切换',
+              null,
               state.codeBlockWrap,
               (v) => ctrl.setCodeBlockWrap(v, persistImmediately: true)),
-          toggle('fold', '回复完成后自动折叠思考过程', '保持对话流清爽，随时可点开查看详细步骤',
+          toggle('fold', '回复后自动折叠思考过程', null,
               state.autoFoldSteps, (v) => ctrl.setEngineFlags(autoFold: v)),
           if (log != null)
             toggle(

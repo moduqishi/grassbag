@@ -294,8 +294,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
         _stage = PairingStage.failed;
         _setDiagnosisState(const RemoteHostDiagnosis(
           kind: RemoteDiagnosisKind.invalidAddress,
-          title: '未识别到有效连接链接',
-          message: '请扫描电脑端「手机连接」二维码，或粘贴完整的 `http://.../?token=...` 连接链接。',
+          title: '未识别到有效链接',
+          message: '请扫描电脑端「手机连接」二维码，或粘贴完整连接链接。',
         ));
       });
       _emitDraftChanged();
@@ -339,7 +339,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     if (!mounted) return;
     final text = data?.text?.trim() ?? '';
     if (text.isEmpty) {
-      ref.read(appProvider.notifier).showToast('剪贴板为空，请先在电脑端复制配对链接或启动链接', tone: ToastTone.info);
+      ref.read(appProvider.notifier).showToast('剪贴板为空，请先复制连接链接', tone: ToastTone.info);
       return;
     }
     final parsed = parseRemoteHostInput(text);
@@ -370,7 +370,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       _stage = PairingStage.idle;
       _setDiagnosisState(null);
     });
-    ref.read(appProvider.notifier).showToast('已取消连接，原对话未受影响', tone: ToastTone.info);
+    ref.read(appProvider.notifier).showToast('已取消连接', tone: ToastTone.info);
   }
 
   Future<void> _openInAppWebLogin() async {
@@ -601,11 +601,6 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         color: t.text,
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '按你手里已有的信息扫码或粘贴链接，确认可打开会话后再切换',
-                      style: TextStyle(fontSize: 11.5, color: t.text3),
-                    ),
                   ],
                 ),
               ),
@@ -651,7 +646,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           _PairingReadyCard(
             host: _verifiedHost!,
             sessionCount: _verifiedSessionCount,
-            message: diag?.message ?? '实时连接与会话列表已就绪，可以开始对话。',
+            message: diag?.message ?? '连接已就绪，可以开始对话。',
             actionLabel: widget.readyActionLabel ?? '打开会话',
             tier: slice.glassTier,
             onOpenSession: () {
@@ -668,20 +663,14 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           if (_supportsQrScan && diag == null) ...[
             GrassBagPrimaryGlassButton(
               key: const ValueKey('pair-scan-qr-btn'),
-              label: '扫电脑上的二维码',
+              label: '扫电脑二维码',
               icon: CupertinoIcons.qrcode_viewfinder,
               height: 44,
               tier: slice.glassTier,
               insideGlass: true,
               onTap: _scanQrCode,
             ),
-            Padding(
-              padding: const EdgeInsets.only(top: 4, left: 4, bottom: 10),
-              child: Text(
-                '电脑已经显示二维码时直接扫，扫完后在此页等待连接完成',
-                style: TextStyle(fontSize: 11.5, color: t.text3),
-              ),
-            ),
+            const SizedBox(height: 10),
           ],
 
           // Action 2: Always-visible Paste Link bar & smart input
@@ -978,7 +967,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                   GrassBagTextField(
                     controller: _tokenCtrl,
                     focusNode: _tokenFocus,
-                    placeholder: '访问令牌 Token（选填，二维码或完整链接已自动包含）',
+                    placeholder: '访问令牌 Token（选填）',
                     insideGlass: true,
                     monospace: true,
                     obscureText: _obscureToken,
@@ -1015,7 +1004,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                   const SizedBox(height: 8),
                   GrassBagTextField(
                     controller: _nameCtrl,
-                    placeholder: '电脑备注名（选填，例如：办公室 Mac）',
+                    placeholder: '备注名（选填，如：办公室 Mac）',
                     insideGlass: true,
                     textInputAction: TextInputAction.done,
                     onChanged: (_) => _emitDraftChanged(),
@@ -1039,7 +1028,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         children: [
                           Expanded(
                             child: Text(
-                              '信任自签名 HTTPS 证书（Tailscale / Caddy / 内网）',
+                              '信任自签名 HTTPS 证书',
                               style: TextStyle(fontSize: 12, color: t.text2),
                             ),
                           ),
@@ -1139,17 +1128,17 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                     if (_guideTab == 0) ...[
                       const _CompactStepRow(
                         step: '1',
-                        text: '已安装助手：在电脑端 DSH Desktop 左侧栏点开「手机连接」，直接扫描屏幕上的二维码。',
+                        text: '已安装助手：在 DSH Desktop 左侧点开「手机连接」并扫码。',
                       ),
                       const SizedBox(height: 8),
                       const _CompactStepRow(
                         step: '2',
-                        text: '还没装助手：在电脑浏览器打开简短指南，按「插件 → 添加插件 → 手机连接」三步完成（复制按钮都在电脑页上）。',
+                        text: '未安装助手：在电脑浏览器打开指南链接，按步骤安装插件。',
                       ),
                       const SizedBox(height: 10),
                       GrassBagSecondaryGlassButton(
                         key: const ValueKey('pair-copy-desktop-guide-btn'),
-                        label: '复制电脑端操作指南链接',
+                        label: '复制电脑端指南链接',
                         icon: CupertinoIcons.compass,
                         height: 40,
                         tier: tier,
@@ -1157,7 +1146,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         accentForeground: true,
                         onTap: () => _copyText(
                           RemoteHostConnectCard.desktopShortGuideUrl,
-                          '已复制指南链接，发到电脑浏览器打开即可一键复制安装',
+                          '已复制指南链接，在电脑浏览器打开即可安装',
                         ),
                       ),
                       const SizedBox(height: 4),
@@ -1236,12 +1225,12 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                     ] else ...[
                       const _CompactStepRow(
                         step: '1',
-                        text: '直接找到电脑终端打印的 `http://<局域网IP>:<端口>/?token=...` 启动链接（免装任何插件）。',
+                        text: '复制电脑终端输出的 `http://<局域网IP>:<端口>/?token=...` 链接。',
                       ),
                       const SizedBox(height: 7),
                       const _CompactStepRow(
                         step: '2',
-                        text: '把链接发到手机，点上方「粘贴连接链接」即可直接打开电脑会话（自动保持 30 天登录态）。',
+                        text: '发到手机后点上方「粘贴连接链接」即可接入（30 天免重登）。',
                       ),
                       const SizedBox(height: 4),
                       GrassBagSpringTap(

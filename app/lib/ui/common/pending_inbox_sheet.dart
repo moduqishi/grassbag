@@ -28,9 +28,7 @@ Future<void> showPendingInboxSheet(
   return showGrassBagSheet<void>(
     context,
     title: '待处理收件箱',
-    subtitle: backgroundOnly
-        ? '其他对话的请求、失败任务与未发送消息'
-        : '集中处理当前主机的待审批、待回答、失败任务与未发送消息',
+    subtitle: backgroundOnly ? '其他对话的待处理项' : null,
     icon: CupertinoIcons.tray_fill,
     expandable: true,
     bodyBuilder: (_) => _PendingInboxSheetBody(
@@ -234,7 +232,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
             ),
             const SizedBox(height: 5),
             Text(
-              '当前主机暂无待审批操作、待回答提问、失败任务或未发送草稿。',
+              '暂无待处理项。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text2),
             ),
@@ -287,7 +285,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
             tone: GrassBagBannerTone.warn,
             icon: CupertinoIcons.wifi_exclamationmark,
             title: '当前主机尚未连接',
-            message: '审批操作需要实时连接到主机，请先重连后再点击允许或拒绝。',
+            message: '主机未连接，请先重连后再操作。',
             padding: const EdgeInsets.all(10),
             borderRadius: 14,
             trailing: GrassBagSecondaryGlassButton(
@@ -696,8 +694,8 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                               item.errorMessage!.trim() != 'host_offline')
                           ? item.errorMessage!.trim()
                           : (connected
-                              ? '已重连主机，可将此消息恢复到输入框确认后发送'
-                              : '主机尚未连接，请先连接主机后再发送'),
+                              ? '已重连，可恢复到输入框发送'
+                              : '主机未连接，请先连接后再发送'),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: t.text3),
@@ -754,7 +752,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                             final ok = await showGrassBagConfirmDialog(
                               context,
                               title: '移除这条未发送消息？',
-                              message: '移除后该条草稿将被永久删除，无法找回。',
+                              message: '移除后草稿将无法找回。',
                               confirmLabel: '确认移除',
                               isDestructive: true,
                             );

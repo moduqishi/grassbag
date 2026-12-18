@@ -1011,9 +1011,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     if (hasLive) {
       final ok = await showGrassBagConfirmDialog(
         context,
-        title: '终止全部终端进程并退出？',
-        message: '将关闭当前全部 ${_tabs.length} 个终端标签并结束其中正在运行的进程。若仅想返回对话，直接点击左上角返回即可保持后台运行。',
-        confirmLabel: '全部终止并退出',
+        title: '终止全部终端并退出？',
+        message: '将关闭全部 ${_tabs.length} 个标签并结束其中进程。点左上角返回可在后台保持运行。',
+        confirmLabel: '全部终止',
         isDestructive: true,
       );
       if (!ok || !mounted) return;
@@ -2002,9 +2002,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             ),
           GrassBagContextMenuItem(
             label: activeTab.terminalController.selection != null
-                ? '引用选中输出到对话'
-                : '引用最近输出到对话',
-            subtitle: '一键带回对话输入框让助手分析',
+                ? '引用选中输出'
+                : '引用最近输出',
             icon: CupertinoIcons.quote_bubble,
             onTap: _quoteTerminalToChat,
           ),
@@ -2014,15 +2013,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             onTap: () => unawaited(_pasteClipboard()),
           ),
           GrassBagContextMenuItem(
-            label: _imeTextMode ? '中文/语音输入模式（已开启）' : '切换中文/语音输入模式',
-            subtitle: _imeTextMode ? '支持拼音选词与语音听写，轻点切回极速直输' : '适合输入中文路径、提交说明或语音听写',
+            label: _imeTextMode ? '关闭中文/语音输入' : '中文/语音输入',
+            subtitle: _imeTextMode ? '切回直输模式' : '支持拼音与语音听写',
             icon: CupertinoIcons.globe,
             selected: _imeTextMode,
             onTap: () => _sendExtraKey('ime_toggle'),
           ),
           GrassBagContextMenuItem(
-            label: '字号大小 (${_fontSize.toStringAsFixed(1)} pt)',
-            subtitle: '点击循环切换 11 / 12.5 / 14 pt',
+            label: '字号 (${_fontSize.toStringAsFixed(1)} pt)',
             icon: CupertinoIcons.textformat_size,
             onTap: () {
               final next = _fontSize == 12.5 ? 14.0 : (_fontSize == 14.0 ? 11.0 : 12.5);

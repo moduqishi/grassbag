@@ -65,7 +65,7 @@ void main() {
     await tester.tap(find.text('开始配置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('选择你的运行方式'), findsOneWidget);
+    expect(find.text('选择运行方式'), findsOneWidget);
     expect(find.text('连接远程电脑'), findsOneWidget);
 
     // Toggle Remote mode and confirm unified "连接电脑" pairing card is visible
@@ -76,7 +76,7 @@ void main() {
     expect(find.byKey(const ValueKey('pair-prepare-guide-btn')), findsOneWidget);
 
     // Step 2 -> Step 3 (When host is not connected yet, shows honest "先连接主机" + "先进入首页" instead of bouncing model buttons!)
-    await tester.tap(find.textContaining('下一步'));
+    await tester.tap(find.text('稍后配置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.text('先连接主机'), findsOneWidget);

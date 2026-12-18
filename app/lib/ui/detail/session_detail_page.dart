@@ -2336,7 +2336,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       ),
                       const SizedBox(height: 1.5),
                       Text(
-                        '当前仅输出执行方案不直接改文件，可在输入框上方审阅勾选步骤并执行',
+                        '当前仅输出方案，不直接改文件',
                         style: TextStyle(fontSize: 11.5, color: t.text3),
                       ),
                     ],
@@ -2708,7 +2708,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       ),
                       const SizedBox(height: 1.5),
                       Text(
-                        '当前仅输出执行方案不直接改文件，可在输入框上方审阅勾选步骤并执行',
+                        '当前仅输出方案，不直接改文件',
                         style: TextStyle(fontSize: 11.5, color: t.text3),
                       ),
                     ],
@@ -2781,8 +2781,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Text(
                     isLiveAgentSynced
-                        ? '助手在执行多步骤任务时会自动同步拆解步骤到此处。'
-                        : '暂无待办项，可在下方手动添加或等待助手在执行中自动拆解步骤。',
+                        ? '多步骤任务会自动同步到此处。'
+                        : '暂无待办，可手动添加或等待自动拆解。',
                     style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text3),
                   ),
                 ),
@@ -3342,7 +3342,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               ] else ...[
                 const SizedBox(height: 8),
                 Text(
-                  '发送对话后将实时采集首字延迟 (TTFT)、解码速率 (tok/s) 与工具耗时。',
+                  '发送对话后显示首字延迟、速率与工具耗时。',
                   style: TextStyle(fontSize: 11.5, color: t.text3),
                 ),
               ],
@@ -3389,11 +3389,6 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                     ),
                   ),
                 ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '缓存命中越高，回复越快、Token 消耗越低',
-                style: TextStyle(fontSize: 11, color: t.text3),
               ),
               if (tel.totalInputTokens > 0) ...[
                 const SizedBox(height: 10),
@@ -4316,11 +4311,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Agent Team 并行协作模式',
+                    'Agent Team 协作',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
                   ),
                   Text(
-                    '复杂任务自动派生多角色子代理并行调研、编码与核验',
+                    '复杂任务自动派发给子代理并行处理',
                     style: TextStyle(fontSize: 11.3, color: t.text3),
                   ),
                 ],
@@ -4355,14 +4350,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             ),
             const SizedBox(height: 10),
             Text(
-              isOffline ? '尚未连接到 DSH 主机' : '当前会话暂无并行子代理',
+              isOffline ? '未连接主机' : '暂无子代理',
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text2),
             ),
             const SizedBox(height: 4),
             Text(
               isOffline
-                  ? '连接在线主机后即可实时查看与操控并行子代理任务'
-                  : '在对话中使用 /teamwork 或拆解复杂任务时，可在此实时查看子代理进度并追加指令',
+                  ? '连接主机后可查看并行子代理'
+                  : '使用 /teamwork 或复杂任务时，可在此查看进度并追加指令',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
             ),
@@ -5074,8 +5069,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     final labelCtrl = TextEditingController();
     showGrassBagSheet<void>(
       context,
-      title: '工作区代码快照 (Checkpoints)',
-      subtitle: '不污染 Git 提交历史与 Stash · 包含未跟踪文件 · 回滚前自动备份',
+      title: '代码快照',
+      subtitle: '不影响 Git 历史，回滚前自动备份',
       icon: CupertinoIcons.clock_fill,
       expandable: true,
       bodyBuilder: (sheetCtx) {
@@ -5145,7 +5140,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 18),
                     child: Text(
-                      '当前 Git 工作区暂无快照。让 AI 大幅重构前点一次「创建快照」，随时可一键无损回滚全部代码！',
+                      '暂无快照。大改前可先创建一份，方便随时回滚。',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 12.3, color: t.text3),
                     ),
@@ -5185,9 +5180,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   onTap: () async {
                                     final ok = await showGrassBagConfirmDialog(
                                       sheetCtx,
-                                      title: '回滚到此代码快照？',
-                                      message: '工作区将恢复至「$label」时的完整状态（回滚前会自动创建一份当前状态的备份快照）。',
-                                      confirmLabel: '立即回滚',
+                                      title: '回滚到此快照？',
+                                      message: '将恢复至「$label」，回滚前会自动备份当前状态。',
+                                      confirmLabel: '回滚',
                                     );
                                     if (!ok || !sheetCtx.mounted) return;
                                     final done = await ctrl.restoreWorkspaceCheckpoint(id);

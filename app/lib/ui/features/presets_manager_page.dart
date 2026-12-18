@@ -622,8 +622,8 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
       context,
       title: isBundled ? '移除内置预设' : '删除本地预设',
       message: isBundled
-          ? '确定移除「${widget.preset.name}」(${widget.preset.id})？该操作将卸载本机预设包，后续重启也不会自动恢复（除非手动重新导入或后续版本更新）。'
-          : '确定删除「${widget.preset.name}」(${widget.preset.id})？该操作将卸载对应的本地预设包，且无法撤销。',
+          ? '确定移除「${widget.preset.name}」？卸载后不会自动恢复。'
+          : '确定删除「${widget.preset.name}」？此操作不可撤销。',
       confirmLabel: '删除',
       isDestructive: true,
       icon: CupertinoIcons.trash_fill,
@@ -1317,9 +1317,6 @@ void showEditLocalPresetSheet(
   showGrassBagSheet<void>(
     context,
     title: title,
-    subtitle: isEdit
-        ? '修改人设提示词或 Cordis 配置并立即保存'
-        : '基于标准 DSH 能力模板构建你的专属智能体预设',
     icon: CupertinoIcons.pencil_circle_fill,
     expandable: true,
     preferredHeight: 620,
@@ -1327,9 +1324,9 @@ void showEditLocalPresetSheet(
       if (!isDirty || !context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
-        title: '放弃未保存的预设修改？',
-        message: '你已编辑该预设的名称、人设提示词或 YAML 配置，离开后修改将会丢失。',
-        confirmLabel: '放弃修改',
+        title: '放弃未保存修改？',
+        message: '离开后未保存的预设修改将会丢失。',
+        confirmLabel: '放弃',
         isDestructive: true,
       );
     },

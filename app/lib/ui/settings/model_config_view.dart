@@ -322,7 +322,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '所有模型、渠道与 API 密钥均由已连接的 DSH 核心统一读取与保存，不会缓存在客户端本地。',
+                            '模型与密钥由连接的 DSH 主机统一管理。',
                             style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
                           ),
                         ],
@@ -587,7 +587,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                             const SizedBox(width: 7),
                             Expanded(
                               child: Text(
-                                '当前模型为标准模式（不支持单独调节思考深度）',
+                                '当前模型不支持调节思考深度',
                                 style: TextStyle(fontSize: 12, color: t.text3),
                               ),
                             ),
@@ -685,7 +685,6 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
             header: pq.isEmpty
                 ? '已启用渠道 (${configured.length})'
                 : '已启用渠道匹配 (${matchedConfigured.length})',
-            footer: '点击任意渠道即可直接修改 API Key、接口地址 (Base URL) 及自定义模型列表，保存后自动刷新。',
             dividerIndent: 60,
             children: [
               for (final p in matchedConfigured)
@@ -1617,11 +1616,9 @@ void showVisualProviderEditorSheet(
     showGrassBagSheet<void>(
       context,
       title: isCustomNew
-          ? '添加自定义渠道 / 中转站'
+          ? '添加自定义渠道'
           : '配置 ${initialDisplayName.isNotEmpty ? initialDisplayName : providerId}',
-      subtitle: isCustomNew
-          ? '选模板预填协议与地址，填好密钥后即可测试连通并保存'
-          : '密钥加密写入宿主机凭据库，修改保存后自动刷新模型目录',
+      subtitle: isCustomNew ? '选模板或手动填写接口信息' : null,
       expandable: true,
       scrollableBody: false,
       shrinkWrapBody: true,
@@ -1630,9 +1627,9 @@ void showVisualProviderEditorSheet(
         if (!context.mounted) return true;
         return showGrassBagConfirmDialog(
           context,
-          title: '放弃未保存的渠道配置？',
-          message: '你已修改该渠道的地址、密钥或模型列表，离开后未保存的内容将会丢失。',
-          confirmLabel: '放弃更改',
+          title: '放弃更改？',
+          message: '未保存的渠道配置将会丢失。',
+          confirmLabel: '放弃',
           isDestructive: true,
         );
       },

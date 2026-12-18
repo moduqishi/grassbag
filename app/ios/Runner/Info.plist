@@ -102,19 +102,19 @@
 		<string>_http._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>GrassBag 需要使用摄像头扫描主机配对二维码或拍摄对话附件图片。</string>
+	<string>用于扫描配对二维码或拍摄对话图片。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>GrassBag 需要访问本地局域网以自动发现并连接你电脑上的 DeepSeek Harness 服务。</string>
+	<string>用于发现并连接局域网内的 DeepSeek Harness 服务。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>GrassBag 小程序在获得你的明确授权后，可使用位置信息提供天气、日程与本地服务。</string>
+	<string>小程序经你授权后可使用位置信息提供本地服务。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>GrassBag 需要使用麦克风进行语音输入转写。</string>
+	<string>用于语音输入与转写。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>GrassBag 需要将导出的图片保存到你的系统相册。</string>
+	<string>用于将导出的图片保存到相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>GrassBag 需要访问相册以选择对话图片附件或识别配对二维码。</string>
+	<string>用于选择对话图片或识别配对二维码。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>GrassBag 需要使用系统语音识别将你的语音实时转写为对话文字。</string>
+	<string>用于将语音实时转写为对话文字。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

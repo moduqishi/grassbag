@@ -95,18 +95,31 @@ test('ios-ish-subprocess-plugin keeps native rg working and degrades shell/PTY c
     assert.equal(rg.readStdout(0).text.trim(), '2:beta match');
     assert.equal(rpcHits, 0);
 
-    // 2. Shell command fails fast with Chinese message and 0 RPC hits
-    const sh = runtime.spawn({ argv: ['/bin/sh', '-c', 'echo hi'], cwd: tmp });
+    // 2. Shell command & pipelines execute natively via built-in Unix commands with 0 RPC hits
+    const sh = runtime.spawn({ argv: ['/bin/sh', '-c', 'echo hi && cat note.txt | grep match | wc -l'], cwd: tmp });
     const shRes = await sh.done;
-    assert.equal(shRes.exitCode, 127);
-    assert.match(sh.readStderr(0).text, new RegExp(EXPECTED_DISABLED_MSG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.equal(shRes.exitCode, 0);
+    assert.equal(sh.readStdout(0).text.trim(), 'hi\n1');
     assert.equal(rpcHits, 0);
 
-    // 3. apk command fails fast with Chinese message and 0 RPC hits
+    // 2b. resolveExecutable maps builtin commands to /usr/local/bin/<cmd> in nodemobile-only mode
+    assert.equal(await runtime.resolveExecutable('jq'), '/usr/local/bin/jq');
+    assert.equal(await runtime.resolveExecutable('sh'), '/bin/sh');
+
+    // 3. Unsupported heavy native binaries (apk/gcc/python3/docker) fail fast with Chinese message + builtin list and 0 RPC hits
     const apk = runtime.spawn({ argv: ['apk', 'add', 'git'], cwd: tmp });
     const apkRes = await apk.done;
     assert.equal(apkRes.exitCode, 127);
-    assert.match(apk.readStderr(0).text, /轻量化模式/);
+    const apkErr = apk.readStderr(0).text;
+    assert.match(apkErr, new RegExp(EXPECTED_DISABLED_MSG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(apkErr, /未内建命令: apk/);
+    assert.match(apkErr, /已支持内建常用命令/);
+    assert.equal(rpcHits, 0);
+
+    const py = runtime.spawn({ argv: ['/bin/sh', '-c', 'python3 -V'], cwd: tmp });
+    const pyRes = await py.done;
+    assert.equal(pyRes.exitCode, 127);
+    assert.match(py.readStderr(0).text, /未内建命令: python3/);
     assert.equal(rpcHits, 0);
 
     // 4. PTY terminal fails fast with Chinese message and 0 RPC hits

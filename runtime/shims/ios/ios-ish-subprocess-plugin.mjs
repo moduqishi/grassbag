@@ -18,6 +18,7 @@ import {
   scrubbedParentEnv,
 } from '@deepseek-ai/dsh-subprocess';
 import { postNativeJson, spawnIshCommand } from './ios-ish-rpc.mjs';
+import { executeIosBuiltinArgv, isBuiltinCommand } from './ios-builtin-commands.mjs';
 import { buildGuestEnvironment, hostPathToGuest } from './ios-path-map.mjs';
 import { IOS_CONFINE_MARKER } from './ios-sandbox-plugin.mjs';
 import {
@@ -139,6 +140,9 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
     if (command.startsWith('/')) return command;
     const base = path.basename(command);
     if (base === 'bash' || base === 'sh') return '/bin/sh';
+    if (isIshDisabled(process.env) && isBuiltinCommand(base)) {
+      return `/usr/local/bin/${base}`;
+    }
     return `/usr/bin/env`;
   }
 
@@ -208,8 +212,20 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
           });
         }
         if (isIshDisabled(process.env)) {
-          err.write(Buffer.from(`${IOS_ISH_DISABLED_MESSAGE}\n`, 'utf8'));
-          return { exitCode: 127, signal: null };
+          const builtinRes = await executeIosBuiltinArgv(argv, {
+            cwd: spec.cwd || process.cwd(),
+            env,
+            stdin: stdinBuf,
+            signal: abort.signal,
+            disabledNotice: IOS_ISH_DISABLED_MESSAGE,
+          });
+          if (builtinRes.stdout && builtinRes.stdout.length > 0) {
+            out.write(builtinRes.stdout);
+          }
+          if (builtinRes.stderr && builtinRes.stderr.length > 0) {
+            err.write(builtinRes.stderr);
+          }
+          return { exitCode: builtinRes.exitCode, signal: null };
         }
         try {
           releaseSlot = await acquireIshSlot(abort.signal);

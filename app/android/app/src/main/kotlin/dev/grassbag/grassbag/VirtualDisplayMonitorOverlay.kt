@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -24,11 +25,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Choreographer
+import android.view.ContextThemeWrapper
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -37,10 +41,14 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -54,21 +62,244 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * GrassBag Liquid Glass Virtual Screen Mini-Phone PiP & Edge Capsule Overlay.
+ * Pure, JVM-testable Apple iOS 27 optical geometry, 3-mode state machine, and takeover policy
+ * for [VirtualDisplayMonitorOverlay]. Free of Android runtime dependencies so JUnit tests can
+ * deterministically verify every geometric, state, and safety invariant.
+ */
+internal object VirtualMonitorUiPolicy {
+
+    const val HARDWARE_BLUR_RADIUS_DP = 34f
+    const val CAPSULE_HEIGHT_DP = 44f
+    const val CAPSULE_RADIUS_DP = 22f
+    const val PIP_OUTER_RADIUS_DP = 24f
+    const val PIP_BEZEL_PAD_DP = 6f
+    const val EXPANDED_OUTER_RADIUS_DP = 26f
+    const val EXPANDED_BEZEL_PAD_DP = 8f
+    const val MINI_SIRI_RIM_WIDTH_DP = 2.0f
+
+    enum class MonitorForm {
+        MINIMIZED_CAPSULE,
+        PIP_MONITOR,
+        EXPANDED_TAKEOVER
+    }
+
+    data class ConcentricSpec(
+        val outerRadiusDp: Float,
+        val bezelPaddingDp: Float,
+        val innerViewportRadiusDp: Float
+    )
+
+    /** Strict Apple concentric corner radius rule: innerRadius = outerRadius - bezelPadding. */
+    fun concentricInnerRadiusDp(outerRadiusDp: Float, bezelPaddingDp: Float): Float =
+        (outerRadiusDp - bezelPaddingDp).coerceAtLeast(0f)
+
+    fun specForForm(form: MonitorForm): ConcentricSpec = when (form) {
+        MonitorForm.MINIMIZED_CAPSULE -> ConcentricSpec(
+            outerRadiusDp = CAPSULE_RADIUS_DP,
+            bezelPaddingDp = 0f,
+            innerViewportRadiusDp = 0f
+        )
+        MonitorForm.PIP_MONITOR -> ConcentricSpec(
+            outerRadiusDp = PIP_OUTER_RADIUS_DP,
+            bezelPaddingDp = PIP_BEZEL_PAD_DP,
+            innerViewportRadiusDp = concentricInnerRadiusDp(PIP_OUTER_RADIUS_DP, PIP_BEZEL_PAD_DP)
+        )
+        MonitorForm.EXPANDED_TAKEOVER -> ConcentricSpec(
+            outerRadiusDp = EXPANDED_OUTER_RADIUS_DP,
+            bezelPaddingDp = EXPANDED_BEZEL_PAD_DP,
+            innerViewportRadiusDp = concentricInnerRadiusDp(EXPANDED_OUTER_RADIUS_DP, EXPANDED_BEZEL_PAD_DP)
+        )
+    }
+
+    /**
+     * Resolves the restrained outer edge rim glow for the virtual monitor glass frame:
+     *  - Running automatically -> mini 5-color Apple Siri silk marquee
+     *  - Paused / AI takeover requested / interactive direct touch -> warm-gold breathing aura
+     *  - Stopped or completed -> none
+     */
+    fun resolveRimGlowMode(
+        stopped: Boolean,
+        paused: Boolean,
+        takeoverNeeded: Boolean,
+        interactive: Boolean,
+        completed: Boolean
+    ): LiquidGlassOverlayKit.RimGlowMode = when {
+        stopped || completed -> LiquidGlassOverlayKit.RimGlowMode.NONE
+        paused || takeoverNeeded || interactive -> LiquidGlassOverlayKit.RimGlowMode.TAKEOVER_AMBER
+        else -> LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING
+    }
+
+    /**
+     * Snaps the floating PiP monitor cleanly into one of the four safe screen corners without
+     * overlapping the top status bar or bottom system gesture bar.
+     */
+    fun snapPipToSafeCorner(
+        rawLeftX: Int,
+        rawTopY: Int,
+        windowWidth: Int,
+        windowHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        safeTop: Int,
+        safeBottom: Int,
+        marginPx: Int,
+        velocityXPerSec: Float = 0f,
+        velocityYPerSec: Float = 0f
+    ): Pair<Int, Int> {
+        val minX = marginPx
+        val maxX = (screenWidth - windowWidth - marginPx).coerceAtLeast(minX)
+        val minY = safeTop + marginPx
+        val maxY = (screenHeight - safeBottom - windowHeight - marginPx).coerceAtLeast(minY)
+
+        val projectedCenterX = rawLeftX + windowWidth * 0.5f + velocityXPerSec * 0.08f
+        val projectedCenterY = rawTopY + windowHeight * 0.5f + velocityYPerSec * 0.08f
+        val targetX = if (projectedCenterX < screenWidth * 0.5f) minX else maxX
+        val usableMidY = safeTop + (screenHeight - safeTop - safeBottom) * 0.5f
+        val targetY = if (projectedCenterY < usableMidY) minY else maxY
+        return targetX.coerceIn(minX, maxX) to targetY.coerceIn(minY, maxY)
+    }
+
+    /**
+     * Computes centered bounds for the spacious [MonitorForm.EXPANDED_TAKEOVER] glass window
+     * strictly inside safe vertical and horizontal insets.
+     */
+    fun computeExpandedWindowOrigin(
+        windowWidth: Int,
+        windowHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        safeTop: Int,
+        safeBottom: Int,
+        marginPx: Int
+    ): Pair<Int, Int> {
+        val x = ((screenWidth - windowWidth) / 2).coerceIn(marginPx, (screenWidth - windowWidth - marginPx).coerceAtLeast(marginPx))
+        val usableH = (screenHeight - safeTop - safeBottom).coerceAtLeast(windowHeight)
+        val idealY = safeTop + ((usableH - windowHeight) / 2)
+        val minY = safeTop + marginPx
+        val maxY = (screenHeight - safeBottom - windowHeight - marginPx).coerceAtLeast(minY)
+        return x to idealY.coerceIn(minY, maxY)
+    }
+
+    /**
+     * Pure deterministic 3-mode & takeover state machine for [VirtualDisplayMonitorOverlay].
+     */
+    class StateMachine {
+        var form: MonitorForm = MonitorForm.PIP_MONITOR
+            private set
+        var paused: Boolean = false
+            private set
+        var aiTakeoverNeeded: Boolean = false
+            private set
+        var interactive: Boolean = false
+            private set
+        var takeoverReason: String? = null
+            private set
+        var pendingSupplementNote: String? = null
+            private set
+
+        val isTakeoverOrPaused: Boolean
+            get() = paused || aiTakeoverNeeded || interactive
+
+        fun minimizeToCapsule() {
+            form = MonitorForm.MINIMIZED_CAPSULE
+            interactive = false
+        }
+
+        fun expandToPip() {
+            form = MonitorForm.PIP_MONITOR
+            interactive = false
+        }
+
+        fun enterExpandedTakeover(
+            reason: String? = null,
+            initiatedByAi: Boolean = false,
+            canDirectTouch: Boolean = true,
+            pauseAutomation: Boolean = true
+        ) {
+            form = MonitorForm.EXPANDED_TAKEOVER
+            interactive = canDirectTouch
+            if (pauseAutomation || initiatedByAi) {
+                paused = true
+            }
+            if (initiatedByAi) {
+                aiTakeoverNeeded = true
+            }
+            val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanReason != null) {
+                takeoverReason = cleanReason
+            } else if (aiTakeoverNeeded && takeoverReason.isNullOrBlank()) {
+                takeoverReason = "遇到需要人工确认或验证的步骤，请直接在下方虚拟屏完成"
+            } else if (paused && takeoverReason.isNullOrBlank()) {
+                takeoverReason = "已暂停后台自动操作，你可以直接在下方虚拟屏触控操作"
+            }
+        }
+
+        fun pauseFromQuickControl(reason: String? = null) {
+            paused = true
+            if (takeoverReason.isNullOrBlank()) {
+                takeoverReason = reason?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "已暂停后台自动操作，完成后可一键交还 AI 继续"
+            }
+        }
+
+        fun resumeFromQuickControl(): String? = handBackToAi(optionalNote = null, collapseExpanded = false)
+
+        fun queueSupplementNote(raw: String?): String? {
+            val clean = SupplementInputSanitizer.sanitize(raw).text ?: return null
+            pendingSupplementNote = clean
+            return clean
+        }
+
+        /**
+         * Hands control back to AI, clears pause/takeover/interactive flags, returns any
+         * sanitized note to dispatch, and smoothly collapses [MonitorForm.EXPANDED_TAKEOVER]
+         * back to [MonitorForm.PIP_MONITOR] (while keeping [MonitorForm.MINIMIZED_CAPSULE] docked).
+         */
+        fun handBackToAi(
+            optionalNote: String? = null,
+            collapseExpanded: Boolean = true
+        ): String? {
+            val explicit = SupplementInputSanitizer.sanitize(optionalNote).text
+            val noteToSend = explicit ?: pendingSupplementNote
+            pendingSupplementNote = null
+            paused = false
+            aiTakeoverNeeded = false
+            interactive = false
+            takeoverReason = null
+            if (collapseExpanded && form == MonitorForm.EXPANDED_TAKEOVER) {
+                form = MonitorForm.PIP_MONITOR
+            }
+            return noteToSend
+        }
+
+        fun reset() {
+            form = MonitorForm.PIP_MONITOR
+            paused = false
+            aiTakeoverNeeded = false
+            interactive = false
+            takeoverReason = null
+            pendingSupplementNote = null
+        }
+    }
+}
+
+/**
+ * GrassBag Apple iOS 27 Optical Liquid Glass Virtual Screen Monitor & Interactive Takeover Overlay.
  *
- * Unified Design & Stability Architecture:
- *  - Shares [LiquidGlassOverlayKit] 135° directional paraxial glass optics, self-contained
- *    translucent glass plates (zero window-level blur), concentric geometry, and semantic status tokens with
- *    [PhoneOverlayController].
- *  - Keeps its live [TextureView] mounted continuously across dock/undock and resize transitions,
- *    eliminating black-frame flashes and `previewEpoch` churn during active agent steps.
- *  - Single-row concentric bottom control rail (never wraps into double rows):
- *     * **Watch Mode (`监看`)**: `[ ⏸/▶ ]` · `[ 👆 接管 ]` · `[ ↗ 主屏 ]` · `[ ■ 停止 ]`
- *     * **Takeover Mode (`接管中`)**: 1:1 streaming `MotionEvent` touch inside the viewport +
- *       dedicated virtual navigation rail `[ ‹ 返回 ]` · `[ ⌂ 主页 ]` · `[ ✓ 退出 ]` · `[ ↗ ]` · `[ ■ ]`.
- *  - Edge-Docked Liquid Glass Capsule coordinates its vertical slot with [PhoneOverlayController]'s
- *    docked Orb via [LiquidGlassOverlayKit.EdgeSlotRegistry] so the two controls never overlap,
- *    and supports **1-second press-and-hold Emergency Stop**.
+ * Flagship Unified Visual & Interaction System (1:1 parity with PR #153 v4):
+ *  - Shares [LiquidGlassOverlayKit] WWDC25 AGSL continuous superellipse optics + Android 12+
+ *    `Window.setBackgroundBlurRadius(34dp)` real clipped hardware background blur (gracefully
+ *    falling back on API < 31, never enabling full-screen `FLAG_BLUR_BEHIND`).
+ *  - Strict Apple Concentric Corner Radii:
+ *     * `PIP_MONITOR`: `24dp` outer − `6dp` inset = `18dp` inner viewport radius
+ *     * `EXPANDED_TAKEOVER`: `26dp` outer − `8dp` inset = `18dp` inner viewport radius
+ *     * `MINIMIZED_CAPSULE`: `44dp` Dynamic Island micro-capsule (`22dp` pill radius)
+ *  - Restrained `2.0dp` outer silk rim glow: 5-color Apple Siri AGSL marquee while AI operates
+ *    in the background, transitioning smoothly to a soft warm-gold breathing glow during pause /
+ *    human takeover.
+ *  - Keeps its live [TextureView] mounted continuously across all 3 forms so `SurfaceTexture`
+ *    never detaches and there is zero black-frame flash.
+ *  - Preserves 100% of `f195c72d` & `f8eee8ea` concurrency & Surface ownership safety invariants.
  */
 class VirtualDisplayMonitorOverlay private constructor(private val appContext: Context) {
 
@@ -80,8 +311,8 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
     enum class SizeTier(val viewportWidthDp: Float) {
         COMPACT(158f),
-        STANDARD(204f),
-        LARGE(268f);
+        STANDARD(196f),
+        LARGE(248f);
 
         fun next(): SizeTier = when (this) {
             COMPACT -> STANDARD
@@ -98,14 +329,19 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         private const val KEY_DOCK_Y = "dock_y"
         private const val KEY_SIZE_TIER = "size_tier"
 
-        private const val OUTER_RADIUS_DP = 24f
-        private const val BEZEL_PAD_DP = 6f
+        private const val HARDWARE_BLUR_RADIUS_DP = VirtualMonitorUiPolicy.HARDWARE_BLUR_RADIUS_DP
+        private const val OUTER_RADIUS_DP = VirtualMonitorUiPolicy.PIP_OUTER_RADIUS_DP
+        private const val BEZEL_PAD_DP = VirtualMonitorUiPolicy.PIP_BEZEL_PAD_DP
         private const val INNER_VIEWPORT_RADIUS_DP = 18f // Concentric: 24dp - 6dp = 18dp
+        private const val EXPANDED_OUTER_RADIUS_DP = VirtualMonitorUiPolicy.EXPANDED_OUTER_RADIUS_DP
+        private const val EXPANDED_BEZEL_PAD_DP = VirtualMonitorUiPolicy.EXPANDED_BEZEL_PAD_DP
         private const val HEADER_HEIGHT_DP = 36f
-        private const val BOTTOM_BAR_HEIGHT_DP = 44f
-        private const val DOCK_HEIGHT_DP = 44f
+        private const val EXPANDED_HEADER_HEIGHT_DP = 38f
+        private const val PIP_FOOTER_HEIGHT_DP = 34f
+        private const val DOCK_HEIGHT_DP = VirtualMonitorUiPolicy.CAPSULE_HEIGHT_DP
+        private const val INPUT_DOCK_MIN_HEIGHT_DP = 50f
         private const val SCREEN_MARGIN_DP = 10f
-        private const val DOCK_IDLE_TUCK_MS = 3_500L
+        private const val DOCK_IDLE_TUCK_MS = 4_200L
 
         @Volatile
         private var instance: VirtualDisplayMonitorOverlay? = null
@@ -137,17 +373,31 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var container: LiquidGlassOverlayKit.LiquidGlassSurfaceView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var attachedWm: WindowManager? = null
+    private var monitorDialog: Dialog? = null
+    private var monitorWindowBgDrawable: GradientDrawable? = null
+    private var monitorHardwareBlurActive: Boolean = false
     private var palette: LiquidGlassOverlayKit.GlassPalette = LiquidGlassOverlayKit.readPalette(appContext)
 
-    // Persistent child hierarchy (never destroyed on dock/undock!)
+    // Persistent child hierarchy (never destroyed across 3-mode transitions so TextureView never detaches!)
     private var miniPhoneColumn: LinearLayout? = null
+    private var headerRowView: LinearLayout? = null
     private var headerMedallion: LiquidGlassOverlayKit.StateMedallionView? = null
     private var headerTitleText: TextView? = null
-    private var headerZoomBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var headerStepChip: TextView? = null
     private var headerDockBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var headerExpandBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var headerCollapsePipBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
     private var headerCloseBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
 
+    // Conditional warm-gold AI takeover banner (visible in EXPANDED_TAKEOVER when paused/takeover needed)
+    private var expandedTakeoverBanner: LinearLayout? = null
+    private var expandedTakeoverHandIcon: LiquidGlassOverlayKit.SfGlyphView? = null
+    private var expandedTakeoverTitleText: TextView? = null
+    private var expandedTakeoverReasonText: TextView? = null
+    private var expandedTakeoverSubHintText: TextView? = null
+
     private var viewportContainer: FrameLayout? = null
+    private var viewportCornerRadiusPx: Float = 0f
     private var textureView: TextureView? = null
     private var ownedSurface: PreviewSurface? = null
     private var fxOverlay: VirtualGestureFxView? = null
@@ -157,22 +407,47 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var standbyTitleText: TextView? = null
     private var actionToastText: TextView? = null
 
-    private var watchControlsRow: LinearLayout? = null
-    private var watchPauseBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
-    private var watchTakeoverPill: TextView? = null
-    private var watchHandoffBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
-    private var watchStopBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    // Subtle floating virtual navigation micro-rail inside bottom-right of canvas during EXPANDED_TAKEOVER
+    private var canvasMicroNavRow: LinearLayout? = null
+    private var canvasNavBackBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var canvasNavHomeBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var canvasNavHandoffBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
 
-    private var takeoverControlsRow: LinearLayout? = null
-    private var takeoverBackBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
-    private var takeoverHomeBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
-    private var takeoverExitPill: TextView? = null
-    private var takeoverHandoffBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
-    private var takeoverStopBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    // Form B (PIP_MONITOR) ultra-light footer
+    private var pipFooterRow: LinearLayout? = null
+    private var pipStatusText: TextView? = null
+    private var pipPauseBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var pipSupplementBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
 
+    // Form C (EXPANDED_TAKEOVER) supplement trigger + unified semantic action bar
+    private var expandedControlsCol: LinearLayout? = null
+    private var expandedSupplementSlot: LinearLayout? = null
+    private var expandedSupplementHintText: TextView? = null
+    private var expandedSupplementIconView: LiquidGlassOverlayKit.SfGlyphView? = null
+    private var expandedOperatingActionsRow: LinearLayout? = null
+    private var expandedPauseTakeoverPill: LinearLayout? = null
+    private var expandedShrinkPipPill: LinearLayout? = null
+    private var expandedOpStopPill: LinearLayout? = null
+    private var expandedTakeoverActionsCol: LinearLayout? = null
+    private var expandedHandBackPrimaryBtn: LinearLayout? = null
+    private var expandedSecondaryShrinkPill: LinearLayout? = null
+    private var expandedSecondaryStopPill: LinearLayout? = null
+
+    // Form A (MINIMIZED_CAPSULE) Dynamic Island 44dp micro-capsule row
     private var dockedCapsuleRow: LinearLayout? = null
     private var dockedMedallion: LiquidGlassOverlayKit.StateMedallionView? = null
     private var dockedLabelText: TextView? = null
+    private var dockedExpandPipBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var dockedPauseBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var dockedHandBackPill: LinearLayout? = null
+
+    // Zero-obstruction 50dp keyboard-attached Liquid Glass supplement input dock
+    private val supplementInputController = FloatingCapsuleInputController()
+    private var supplementDialog: Dialog? = null
+    private var supplementSurface: LiquidGlassOverlayKit.LiquidGlassSurfaceView? = null
+    private var supplementEditText: EditText? = null
+    private var supplementSendBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
+    private var supplementCloseBtn: LiquidGlassOverlayKit.ConcentricDiscButton? = null
 
     private var snapAnimator: ValueAnimator? = null
     private var actionToastHideRunnable: Runnable? = null
@@ -180,6 +455,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var holdPollRunnable: Runnable? = null
     private val holdToStop = PhoneOverlayGeometry.HoldToStopTracker(holdDurationMs = 950L)
 
+    private val uiState = VirtualMonitorUiPolicy.StateMachine()
     private var mode: DisplayMode = DisplayMode.MONITOR
     private var sizeTier: SizeTier = SizeTier.STANDARD
     private var customViewportWidthPx: Int = 0
@@ -211,6 +487,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     private var savedMonitorY: Int = Int.MIN_VALUE
     private var savedDockY: Int = Int.MIN_VALUE
 
+    private var takeoverListenerRegistered = false
+    private val takeoverStateListener: (PhoneOverlayController.Companion.TakeoverStateEvent) -> Unit = { ev ->
+        mainHandler.post {
+            if (container == null) return@post
+            if (ev.takeoverNeeded) {
+                enterExpandedTakeoverOnMain(
+                    reason = ev.reason,
+                    initiatedByAi = true,
+                    syncPhoneOverlay = false
+                )
+            } else if (!ev.paused && uiState.aiTakeoverNeeded) {
+                uiState.handBackToAi(optionalNote = null, collapseExpanded = true)
+                MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
+                transitionForm(uiState.form, animate = true)
+            } else {
+                refreshChromeState()
+            }
+        }
+    }
+
     private var pulseLoopRunning = false
     private val pulseCallback = object : Choreographer.FrameCallback {
         private var lastNs = 0L
@@ -222,6 +518,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             if (frameTimeNanos - lastNs >= 33_000_000L) {
                 lastNs = frameTimeNanos
                 val phase = ((SystemClock.uptimeMillis() % 2800L).toFloat() / 2800f)
+                container?.rimGlowPhase = phase
                 headerMedallion?.pulsePhase = phase
                 dockedMedallion?.pulsePhase = phase
                 (standbyOverlay as? StandbyShimmerView)?.tickPhase(phase)
@@ -269,9 +566,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
     fun isVisible(): Boolean = container != null
 
-    fun isDocked(): Boolean = mode != DisplayMode.MONITOR
+    fun isDocked(): Boolean = uiState.form == VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE
 
     fun isInteractive(): Boolean = interactiveMode.get()
+
+    internal fun currentForm(): VirtualMonitorUiPolicy.MonitorForm = uiState.form
 
     internal fun gestureSurface(): View? = container
 
@@ -310,7 +609,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             if (container != null && boundMonitorOwner === monitorOwner) {
                 if (taskOwner != null) taskOwner = step.turn
                 if (step.expand && isDocked()) {
-                    transitionMode(DisplayMode.MONITOR, animate = true)
+                    transitionForm(VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR, animate = true)
                 } else {
                     refreshChromeState()
                 }
@@ -359,12 +658,13 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
         if (differentDisplay) {
             framePhase = MonitorFramePhase.WAITING
+            uiState.reset()
             MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
         }
 
         if (container != null) {
             if (expandFromDock && isDocked()) {
-                transitionMode(DisplayMode.MONITOR, animate = true)
+                transitionForm(VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR, animate = true)
             } else {
                 updateViewportDimensions()
                 refreshChromeState()
@@ -374,6 +674,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
 
         mode = DisplayMode.MONITOR
+        uiState.expandToPip()
         dockTucked = false
         mountWindow()
     }
@@ -396,7 +697,48 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         mainHandler.post {
             if (container == null) return@post
             MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
-            transitionMode(if (toRight) DisplayMode.DOCKED_RIGHT else DisplayMode.DOCKED_LEFT, animate = true)
+            mode = if (toRight) DisplayMode.DOCKED_RIGHT else DisplayMode.DOCKED_LEFT
+            uiState.minimizeToCapsule()
+            transitionForm(VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE, animate = true)
+        }
+    }
+
+    fun requestTakeover(
+        reason: String? = null,
+        initiatedByAi: Boolean = true,
+        expandWindow: Boolean = true
+    ) {
+        mainHandler.post {
+            if (container == null) return@post
+            if (expandWindow) {
+                enterExpandedTakeoverOnMain(
+                    reason = reason,
+                    initiatedByAi = initiatedByAi,
+                    syncPhoneOverlay = true
+                )
+            } else {
+                uiState.pauseFromQuickControl(reason)
+                MainHudPauseGeneration.shared.transition {
+                    SafetyGate.setPaused(true)
+                }
+                PhoneOverlayController.peekInstance()?.syncPausedState(true)
+                refreshChromeState()
+                relayoutCurrentWindow()
+            }
+        }
+    }
+
+    fun handBackToAi(optionalNote: String? = null) {
+        mainHandler.post {
+            if (container == null) return@post
+            handBackToAiOnMain(optionalNote)
+        }
+    }
+
+    fun collapseToPip() {
+        mainHandler.post {
+            if (container == null) return@post
+            collapseToPipOnMain()
         }
     }
 
@@ -413,6 +755,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         mainHandler.post {
             if (container == null) return@post
             refreshChromeState()
+            if (isDocked()) relayoutCurrentWindow()
             if (!actionLabel.isNullOrBlank()) {
                 pulseActionToast(currentActionLabel)
             }
@@ -467,7 +810,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         mainHandler.post {
             val short = if (clean.length > 16) clean.take(16) + "…" else clean
             fxOverlay?.emitTypeBadge(short)
-            pulseActionToast("⌨ $short")
+            pulseActionToast("输入 · $short")
         }
     }
 
@@ -477,17 +820,18 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             val root = container ?: return@post
             root.palette = palette
             headerMedallion?.palette = palette
-            headerZoomBtn?.palette = palette
             headerDockBtn?.palette = palette
+            headerExpandBtn?.palette = palette
+            headerCollapsePipBtn?.palette = palette
             headerCloseBtn?.palette = palette
-            watchPauseBtn?.palette = palette
-            watchHandoffBtn?.palette = palette
-            watchStopBtn?.palette = palette
-            takeoverBackBtn?.palette = palette
-            takeoverHomeBtn?.palette = palette
-            takeoverHandoffBtn?.palette = palette
-            takeoverStopBtn?.palette = palette
+            pipPauseBtn?.palette = palette
+            pipSupplementBtn?.palette = palette
             dockedMedallion?.palette = palette
+            dockedExpandPipBtn?.palette = palette
+            dockedPauseBtn?.palette = palette
+            supplementSurface?.palette = palette
+            supplementSendBtn?.palette = palette
+            supplementCloseBtn?.palette = palette
             fxOverlay?.updatePalette(palette)
             (standbyOverlay as? StandbyShimmerView)?.updatePalette(palette)
             layoutParams?.let { lp ->
@@ -595,32 +939,65 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     private fun clearSubViewRefs() {
+        dismissSupplementDockOnMain(FloatingCapsuleInputController.DismissReason.HIDE_OR_DESTROY)
+        if (takeoverListenerRegistered) {
+            takeoverListenerRegistered = false
+            PhoneOverlayController.removeTakeoverStateListener(takeoverStateListener)
+        }
+        val dlg = monitorDialog
+        monitorDialog = null
+        monitorWindowBgDrawable = null
+        monitorHardwareBlurActive = false
+        if (dlg != null) {
+            runCatching { dlg.dismiss() }
+        }
+        uiState.reset()
         fxOverlay?.clearAll()
         fxOverlay = null
         standbyOverlay = null
         standbyTitleText = null
         actionToastText = null
         miniPhoneColumn = null
+        headerRowView = null
         headerMedallion = null
         headerTitleText = null
-        headerZoomBtn = null
+        headerStepChip = null
         headerDockBtn = null
+        headerExpandBtn = null
+        headerCollapsePipBtn = null
         headerCloseBtn = null
+        expandedTakeoverBanner = null
+        expandedTakeoverHandIcon = null
+        expandedTakeoverTitleText = null
+        expandedTakeoverReasonText = null
+        expandedTakeoverSubHintText = null
         viewportContainer = null
-        watchControlsRow = null
-        watchPauseBtn = null
-        watchTakeoverPill = null
-        watchHandoffBtn = null
-        watchStopBtn = null
-        takeoverControlsRow = null
-        takeoverBackBtn = null
-        takeoverHomeBtn = null
-        takeoverExitPill = null
-        takeoverHandoffBtn = null
-        takeoverStopBtn = null
+        canvasMicroNavRow = null
+        canvasNavBackBtn = null
+        canvasNavHomeBtn = null
+        canvasNavHandoffBtn = null
+        pipFooterRow = null
+        pipStatusText = null
+        pipPauseBtn = null
+        pipSupplementBtn = null
+        expandedControlsCol = null
+        expandedSupplementSlot = null
+        expandedSupplementHintText = null
+        expandedSupplementIconView = null
+        expandedOperatingActionsRow = null
+        expandedPauseTakeoverPill = null
+        expandedShrinkPipPill = null
+        expandedOpStopPill = null
+        expandedTakeoverActionsCol = null
+        expandedHandBackPrimaryBtn = null
+        expandedSecondaryShrinkPill = null
+        expandedSecondaryStopPill = null
         dockedCapsuleRow = null
         dockedMedallion = null
         dockedLabelText = null
+        dockedExpandPipBtn = null
+        dockedPauseBtn = null
+        dockedHandBackPill = null
     }
 
     private fun cancelTimers() {
@@ -635,7 +1012,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     // -------------------------------------------------------------------------
-    // Window Target & Screen Geometry Helpers
+    // Window Target, Hardware Blur Dialog & Screen Geometry Helpers
     // -------------------------------------------------------------------------
 
     private data class WindowTarget(val context: Context, val wm: WindowManager, val type: Int)
@@ -692,15 +1069,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         )
     }
 
-    private fun resolveViewportDimensions(bounds: ScreenBounds): Pair<Int, Int> {
-        val minVw = dp(152f)
-        val maxVw = min(dp(292f), (bounds.width * 0.76f).roundToInt().coerceAtLeast(minVw))
+    private fun resolvePipViewportDimensions(bounds: ScreenBounds): Pair<Int, Int> {
+        val minVw = dp(148f)
+        val maxVw = min(dp(260f), (bounds.width * 0.66f).roundToInt().coerceAtLeast(minVw))
         val baseVw = if (customViewportWidthPx > 0) customViewportWidthPx else dp(sizeTier.viewportWidthDp)
         var vw = baseVw.coerceIn(minVw, maxVw)
-        val aspect = (virtualH.toFloat() / virtualW.coerceAtLeast(1).toFloat()).coerceIn(1.35f, 2.45f)
+        val aspect = (virtualH.toFloat() / virtualW.coerceAtLeast(1).toFloat()).coerceIn(1.35f, 2.25f)
         var vh = (vw * aspect).roundToInt()
 
-        val maxAllowedVh = (bounds.height - bounds.safeTop - bounds.safeBottom - dp(120f)).coerceAtLeast(dp(220f))
+        val maxAllowedVh = (bounds.height - bounds.safeTop - bounds.safeBottom - dp(156f)).coerceAtLeast(dp(210f))
         if (vh > maxAllowedVh) {
             vh = maxAllowedVh
             vw = (vh / aspect).roundToInt().coerceAtLeast(minVw)
@@ -708,8 +1085,63 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         return vw to vh
     }
 
+    private fun resolveExpandedViewportDimensions(bounds: ScreenBounds, showTakeoverBanner: Boolean): Pair<Int, Int> {
+        val bezelPad = dp(EXPANDED_BEZEL_PAD_DP)
+        val panelW = min(dp(344f), bounds.width - dp(24f)).coerceAtLeast(dp(260f))
+        val maxVw = (panelW - bezelPad * 2).coerceAtLeast(dp(220f))
+        val aspect = (virtualH.toFloat() / virtualW.coerceAtLeast(1).toFloat()).coerceIn(1.35f, 2.25f)
+
+        // Reserve clean vertical room for top header, optional takeover banner, supplement slot & action bar.
+        val chromeReserveDp = EXPANDED_HEADER_HEIGHT_DP +
+            (if (showTakeoverBanner) 86f else 6f) +
+            (if (uiState.isTakeoverOrPaused) 142f else 98f) +
+            EXPANDED_BEZEL_PAD_DP * 2f + 26f
+        val maxVh = (bounds.height - bounds.safeTop - bounds.safeBottom - dp(chromeReserveDp))
+            .coerceAtLeast(dp(260f))
+
+        var vw = maxVw
+        var vh = (vw * aspect).roundToInt()
+        if (vh > maxVh) {
+            vh = maxVh
+            vw = (vh / aspect).roundToInt().coerceIn(dp(196f), maxVw)
+        }
+        return vw to vh
+    }
+
+    private fun applyMonitorCornerRadius(radiusPx: Float) {
+        container?.cornerRadiusPx = radiusPx
+        monitorWindowBgDrawable?.cornerRadius = radiusPx
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && monitorHardwareBlurActive) {
+            runCatching {
+                monitorDialog?.window?.setBackgroundBlurRadius(dp(HARDWARE_BLUR_RADIUS_DP))
+            }
+        }
+    }
+
+    private fun applyMonitorWindowLayout(lp: WindowManager.LayoutParams) {
+        LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
+        val dlg = monitorDialog
+        if (dlg != null) {
+            runCatching {
+                dlg.window?.attributes = lp
+            }
+            return
+        }
+        val wm = attachedWm ?: return
+        val root = container ?: return
+        runCatching { wm.updateViewLayout(root, lp) }
+    }
+
+    private fun pillDrawable(fillColor: Int, strokeColor: Int, radiusPx: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            setStroke(max(1, dp(0.75f)), strokeColor)
+        }
+
     // -------------------------------------------------------------------------
-    // Mounting the Sculpted Liquid Glass Mini-Phone & Docked Capsule Hierarchy
+    // Mounting the iOS 27 Optical Liquid Glass 3-Mode Hierarchy
     // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -720,7 +1152,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
         palette = LiquidGlassOverlayKit.readPalette(appContext)
         val bounds = readScreenBounds(target.wm)
-        val (vw, vh) = resolveViewportDimensions(bounds)
+        val (vw, vh) = resolvePipViewportDimensions(bounds)
         val bezelPad = dp(BEZEL_PAD_DP)
 
         val root = LiquidGlassOverlayKit.LiquidGlassSurfaceView(
@@ -728,44 +1160,51 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             palette = palette,
             cornerRadiusPx = dpF(OUTER_RADIUS_DP)
         ).apply {
-            elevation = dpF(14f)
+            elevation = dpF(12f)
+            rimGlowWidthDp = VirtualMonitorUiPolicy.MINI_SIRI_RIM_WIDTH_DP
+            rimGlowMode = LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING
         }
 
-        // 1. Expanded Mini-Phone Column
+        // 1. Unified Monitor Column (serves both Form B PIP_MONITOR and Form C EXPANDED_TAKEOVER)
         val phoneCol = LinearLayout(target.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(bezelPad, bezelPad, bezelPad, bezelPad)
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
         val headerBar = buildMiniPhoneHeader(target.context)
+        headerRowView = headerBar
         phoneCol.addView(headerBar)
+
+        val takeoverBanner = buildExpandedTakeoverBanner(target.context)
+        expandedTakeoverBanner = takeoverBanner
+        phoneCol.addView(takeoverBanner)
 
         val vpFrame = buildMiniPhoneViewport(target.context, dispId, vw, vh)
         viewportContainer = vpFrame
         phoneCol.addView(vpFrame)
 
-        val watchRow = buildWatchControlsRow(target.context)
-        watchControlsRow = watchRow
-        phoneCol.addView(watchRow)
+        val pipFooter = buildPipFooterRow(target.context)
+        pipFooterRow = pipFooter
+        phoneCol.addView(pipFooter)
 
-        val takeoverRow = buildTakeoverControlsRow(target.context)
-        takeoverControlsRow = takeoverRow
-        phoneCol.addView(takeoverRow)
+        val expandedCol = buildExpandedControlsColumn(target.context)
+        expandedControlsCol = expandedCol
+        phoneCol.addView(expandedCol)
 
         miniPhoneColumn = phoneCol
         root.addView(phoneCol)
 
-        // 2. Docked Edge Liquid Glass Capsule Row (sibling inside root; toggled without unmounting TextureView!)
+        // 2. Form A Dynamic Island 44dp Minimized Micro-Capsule (sibling inside root; TextureView never detaches!)
         val dockRow = buildDockedCapsuleRow(target.context)
         dockedCapsuleRow = dockRow
         root.addView(dockRow)
 
         val totalW = vw + bezelPad * 2
-        val totalH = vh + dp(HEADER_HEIGHT_DP) + dp(BOTTOM_BAR_HEIGHT_DP) + bezelPad * 2 + dp(8f)
+        val totalH = vh + dp(HEADER_HEIGHT_DP) + dp(PIP_FOOTER_HEIGHT_DP) + bezelPad * 2 + dp(8f)
         val margin = dp(SCREEN_MARGIN_DP)
         val initX = if (savedMonitorX != Int.MIN_VALUE) {
             savedMonitorX.coerceIn(margin, (bounds.width - totalW - margin).coerceAtLeast(margin))
@@ -778,7 +1217,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 (bounds.height - bounds.safeBottom - totalH - margin).coerceAtLeast(bounds.safeTop + margin)
             )
         } else {
-            bounds.safeTop + dp(52f)
+            bounds.safeTop + dp(56f)
         }
 
         val lp = WindowManager.LayoutParams(
@@ -803,11 +1242,73 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         container = root
         layoutParams = lp
         attachedWm = target.wm
-        applyModeLayoutImmediate(bounds)
+        applyFormLayoutImmediate(bounds)
         refreshChromeState()
 
-        runCatching {
-            target.wm.addView(root, lp)
+        var mountedViaDialog = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            mountedViaDialog = runCatching {
+                val themedCtx = ContextThemeWrapper(target.context, android.R.style.Theme_Translucent_NoTitleBar)
+                val bgDrawable = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(Color.TRANSPARENT)
+                    cornerRadius = root.cornerRadiusPx
+                }
+                val dlg = Dialog(themedCtx, android.R.style.Theme_Translucent_NoTitleBar)
+                dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                dlg.setCancelable(false)
+                dlg.setCanceledOnTouchOutside(false)
+                // Install content view FIRST so PhoneWindow creates mDecor before setBackgroundBlurRadius!
+                dlg.setContentView(
+                    root,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                val win = dlg.window ?: error("Dialog window unavailable")
+                win.setType(target.type)
+                win.setDimAmount(0f)
+                win.clearFlags(
+                    WindowManager.LayoutParams.FLAG_DIM_BEHIND or
+                        WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                )
+                win.setBackgroundDrawable(bgDrawable)
+                win.setBackgroundBlurRadius(dp(HARDWARE_BLUR_RADIUS_DP))
+                root.elevation = 0f
+                root.hardwareBlurActive = true
+                win.attributes = lp
+                dlg.show()
+                win.attributes = lp
+                monitorDialog = dlg
+                monitorWindowBgDrawable = bgDrawable
+                monitorHardwareBlurActive = true
+                true
+            }.onFailure {
+                (root.parent as? android.view.ViewGroup)?.removeView(root)
+                root.hardwareBlurActive = false
+                monitorDialog = null
+                monitorWindowBgDrawable = null
+                monitorHardwareBlurActive = false
+            }.getOrDefault(false)
+        }
+
+        val mountedOk = if (mountedViaDialog) {
+            true
+        } else {
+            root.hardwareBlurActive = false
+            monitorHardwareBlurActive = false
+            runCatching {
+                target.wm.addView(root, lp)
+                true
+            }.getOrDefault(false)
+        }
+
+        if (mountedOk) {
+            if (!takeoverListenerRegistered) {
+                takeoverListenerRegistered = true
+                PhoneOverlayController.addTakeoverStateListener(takeoverStateListener)
+            }
             root.alpha = 0f
             root.scaleX = 0.90f
             root.scaleY = 0.90f
@@ -816,11 +1317,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 .scaleX(1f)
                 .scaleY(1f)
                 .setDuration(220L)
-                .setInterpolator(OvershootInterpolator(0.85f))
+                .setInterpolator(OvershootInterpolator(0.82f))
                 .start()
             ensurePulseLoop()
             pulseActionToast(currentActionLabel)
-        }.onFailure {
+        } else {
             container = null
             layoutParams = null
             attachedWm = null
@@ -828,6 +1329,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             clearSubViewRefs()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Header Builders (Clean 2-Button PiP Header & Single-Button Expanded Header)
+    // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildMiniPhoneHeader(ctx: Context): LinearLayout {
@@ -843,10 +1348,12 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             setPadding(dp(4f), 0, dp(2f), 0)
         }
 
+        // Left: PR #153 v4 parity rotating Siri aurora micro-ring / SF status glyph
         val medallion = LiquidGlassOverlayKit.StateMedallionView(ctx, palette).apply {
-            medallionDiameterDp = 22f
+            minimalDotMode = true
+            medallionDiameterDp = 18f
             layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f)).apply {
-                marginEnd = dp(6f)
+                marginEnd = dp(5f)
             }
         }
         headerMedallion = medallion
@@ -854,7 +1361,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
         val titleTv = TextView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -863,35 +1370,35 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         headerTitleText = titleTv
         row.addView(titleTv)
 
-        // S / M / L Size Cycle Disc
-        val zoomBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.RESIZE,
-            discDiameterDp = 26f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(32f))
-            contentDescription = "切换画面尺寸"
-            setOnClickListener {
-                LiquidGlassOverlayKit.performTickHaptic(this)
-                customViewportWidthPx = 0
-                sizeTier = sizeTier.next()
-                savePrefs()
-                updateViewportDimensions()
+        // Expanded-mode subtle step chip (hidden in compact PiP so header stays ultra-clean)
+        val stepChip = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(palette.inkSecondary)
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(6f)
+                marginEnd = dp(6f)
             }
+            visibility = View.GONE
         }
-        headerZoomBtn = zoomBtn
-        row.addView(zoomBtn)
+        headerStepChip = stepChip
+        row.addView(stepChip)
 
-        // Dock-to-Edge Capsule Disc
+        // PiP Header Button 1: Minimize into 44dp Dynamic Island Micro-Capsule (30dp SF disc)
         val dockBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.COLLAPSE_ORB,
-            discDiameterDp = 26f
+            glyph = LiquidGlassOverlayKit.Glyph.MINIMIZE_PILL,
+            discDiameterDp = 30f
         ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(32f))
-            contentDescription = "收起为贴边胶囊"
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(34f)).apply {
+                marginEnd = dp(4f)
+            }
+            contentDescription = "收起为微胶囊"
             setOnClickListener {
                 LiquidGlassOverlayKit.performTickHaptic(this)
                 val b = readScreenBounds()
@@ -903,21 +1410,62 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         headerDockBtn = dockBtn
         row.addView(dockBtn)
 
-        // Close Virtual Screen Disc
+        // PiP Header Button 2: Expand to Full Interactive Takeover Window (30dp SF disc)
+        val expandBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.EXPAND_FULL,
+            discDiameterDp = 30f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(34f))
+            contentDescription = "放大接管"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                enterExpandedTakeoverOnMain(
+                    reason = null,
+                    initiatedByAi = false,
+                    syncPhoneOverlay = true
+                )
+            }
+        }
+        headerExpandBtn = expandBtn
+        row.addView(expandBtn)
+
+        // Expanded Header Single Button: Collapse Back to PiP Window (30dp SF disc)
+        val collapsePipBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.MINIMIZE_PILL,
+            discDiameterDp = 30f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(34f))
+            contentDescription = "缩回小窗"
+            visibility = View.GONE
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                collapseToPipOnMain()
+            }
+        }
+        headerCollapsePipBtn = collapsePipBtn
+        row.addView(collapsePipBtn)
+
+        // Ownership-bound close anchor (kept GONE from visual header to preserve ultra-clean
+        // 2-button PiP & 1-button Expanded bars; invoked by "结束任务" semantic pill).
         val closeBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
             glyph = LiquidGlassOverlayKit.Glyph.CLOSE,
-            discDiameterDp = 26f
+            discDiameterDp = 30f
         ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(30f), dp(32f))
+            visibility = View.GONE
             contentDescription = "关闭虚拟屏"
             setOnClickListener { closeFromMonitorUi(this) }
         }
         headerCloseBtn = closeBtn
         row.addView(closeBtn)
 
-        // Header is always draggable to reposition the Mini-Phone (even during Takeover!)
+        // Header is always draggable to reposition the floating PiP window
         attachMiniPhoneDragListener(row, allowTapHint = false)
         return row
     }
@@ -948,18 +1496,20 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         vw: Int,
         vh: Int
     ): FrameLayout {
-        val vpRadius = dpF(INNER_VIEWPORT_RADIUS_DP)
+        viewportCornerRadiusPx = dpF(INNER_VIEWPORT_RADIUS_DP)
         val frame = FrameLayout(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(vw, vh)
+            layoutParams = LinearLayout.LayoutParams(vw, vh).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = vpRadius
+                cornerRadius = viewportCornerRadiusPx
                 setColor(Color.parseColor("#0B1117"))
             }
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, vpRadius)
+                    outline.setRoundRect(0, 0, view.width, view.height, viewportCornerRadiusPx)
                 }
             }
         }
@@ -1008,7 +1558,14 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 }
             }
 
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                if (isCurrent(st)) {
+                    // Preserve the virtual display producer's native buffer resolution across
+                    // PiP <-> Minimized Capsule (1x1) <-> Expanded Takeover layout resizes so
+                    // VirtualDisplayFrameRelay always fills 100% of the rounded viewport cleanly.
+                    st.setDefaultBufferSize(virtualW.coerceAtLeast(320), virtualH.coerceAtLeast(480))
+                }
+            }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                 if (textureView !== tv) return true
@@ -1082,7 +1639,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(99f)
                 setColor(Color.argb(176, 12, 20, 28))
-                setStroke(max(1, dp(0.8f)), Color.argb(72, 255, 255, 255))
+                setStroke(max(1, dp(0.75f)), Color.argb(68, 255, 255, 255))
             }
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1098,6 +1655,93 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         actionToastText = toastTv
         frame.addView(toastTv)
 
+        // Subtle translucent floating virtual nav micro-pill inside bottom-right of canvas
+        // during EXPANDED_TAKEOVER (Back / Home / Handoff to main screen)
+        val microNav = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(99f)
+                setColor(Color.argb(156, 12, 18, 28))
+                setStroke(max(1, dp(0.65f)), Color.argb(64, 255, 255, 255))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                marginEnd = dp(8f)
+                bottomMargin = dp(8f)
+            }
+            visibility = View.GONE
+        }
+
+        val darkGlassPalette = palette.copy(
+            isDark = true,
+            inkPrimary = Color.WHITE,
+            innerPillFill = Color.argb(38, 255, 255, 255),
+            innerPillStroke = Color.argb(58, 255, 255, 255)
+        )
+        val navBack = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = darkGlassPalette,
+            glyph = LiquidGlassOverlayKit.Glyph.BACK,
+            discDiameterDp = 26f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(30f))
+            contentDescription = "虚拟屏返回"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                val id = boundDisplayId
+                touchExecutor.execute {
+                    VirtualDisplayController.injectSystemKey("back", expectedDisplayId = id)
+                }
+            }
+        }
+        canvasNavBackBtn = navBack
+        microNav.addView(navBack)
+
+        val navHome = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = darkGlassPalette,
+            glyph = LiquidGlassOverlayKit.Glyph.HOME,
+            discDiameterDp = 26f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(30f)).apply {
+                marginStart = dp(2f)
+            }
+            contentDescription = "虚拟屏主页"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                val id = boundDisplayId
+                touchExecutor.execute {
+                    VirtualDisplayController.injectSystemKey("home", expectedDisplayId = id)
+                }
+            }
+        }
+        canvasNavHomeBtn = navHome
+        microNav.addView(navHome)
+
+        val navHandoff = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = darkGlassPalette,
+            glyph = LiquidGlassOverlayKit.Glyph.HANDOFF_MAIN,
+            discDiameterDp = 26f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(30f)).apply {
+                marginStart = dp(2f)
+            }
+            contentDescription = "切回主屏"
+            setOnClickListener { triggerBringToMainScreen(this) }
+        }
+        canvasNavHandoffBtn = navHandoff
+        microNav.addView(navHandoff)
+
+        canvasMicroNavRow = microNav
+        frame.addView(microNav)
+
         attachViewportTouchHandler(frame)
         return frame
     }
@@ -1111,225 +1755,419 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     // -------------------------------------------------------------------------
-    // Bottom Single-Row Concentric Control Rails (Watch Mode vs Takeover Mode)
+    // Form C Warm-Gold Takeover Banner, Form B Slim Footer & Form C Semantic Action Bar
     // -------------------------------------------------------------------------
 
-    private fun buildWatchControlsRow(ctx: Context): LinearLayout {
+    private fun buildExpandedTakeoverBanner(ctx: Context): LinearLayout {
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8f)
+            }
+            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
+            visibility = View.GONE
+        }
+
+        val topRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val handIcon = LiquidGlassOverlayKit.SfGlyphView(
+            context = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.TAKEOVER_HAND,
+            tintColor = palette.amber,
+            strokeWidthDp = 1.75f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f)).apply {
+                marginEnd = dp(6f)
+            }
+        }
+        expandedTakeoverHandIcon = handIcon
+        topRow.addView(handIcon)
+
+        val titleTv = TextView(ctx).apply {
+            text = "需要你接管操作"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(palette.amber)
+        }
+        expandedTakeoverTitleText = titleTv
+        topRow.addView(titleTv)
+        card.addView(topRow)
+
+        val reasonTv = TextView(ctx).apply {
+            text = "遇到需要人工确认的步骤，请直接在下方虚拟屏完成"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(palette.inkPrimary)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4f)
+            }
+        }
+        expandedTakeoverReasonText = reasonTv
+        card.addView(reasonTv)
+
+        val hintTv = TextView(ctx).apply {
+            text = "已自动挂起虚拟屏内 AI 自动点击与截屏"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f)
+            setTextColor(palette.inkSecondary)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2f)
+            }
+        }
+        expandedTakeoverSubHintText = hintTv
+        card.addView(hintTv)
+
+        return card
+    }
+
+    private fun buildPipFooterRow(ctx: Context): LinearLayout {
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(BOTTOM_BAR_HEIGHT_DP)
-            ).apply { topMargin = dp(4f) }
+                dp(PIP_FOOTER_HEIGHT_DP)
+            ).apply {
+                topMargin = dp(4f)
+            }
+            setPadding(dp(8f), 0, dp(2f), 0)
         }
 
-        // 1. Pause / Resume Disc
+        val statusTv = TextView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6f)
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(palette.inkSecondary)
+        }
+        pipStatusText = statusTv
+        row.addView(statusTv)
+
+        // Slim quick Pause / Resume disc
         val pauseBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
             glyph = LiquidGlassOverlayKit.Glyph.PAUSE,
-            discDiameterDp = 32f
+            discDiameterDp = 26f
         ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38f), dp(BOTTOM_BAR_HEIGHT_DP))
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(PIP_FOOTER_HEIGHT_DP)).apply {
+                marginEnd = dp(3f)
+            }
             contentDescription = "暂停或继续"
             setOnClickListener {
                 LiquidGlassOverlayKit.performTickHaptic(this)
-                val nextPaused = !SafetyGate.isPaused()
-                MainHudPauseGeneration.shared.transition {
-                    SafetyGate.setPaused(nextPaused)
-                }
-                PhoneOverlayController.peekInstance()?.syncPausedState(nextPaused)
-                refreshChromeState()
-                pulseActionToast(if (nextPaused) "已暂停后台操控" else "已继续后台操控")
+                togglePauseOnMain()
             }
         }
-        watchPauseBtn = pauseBtn
+        pipPauseBtn = pauseBtn
         row.addView(pauseBtn)
 
-        // 2. Primary Takeover Pill (`接管`) — takes remaining flex width cleanly, never wraps!
-        val takeoverBtn = TextView(ctx).apply {
-            text = "接管"
-            gravity = Gravity.CENTER
-            maxLines = 1
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, dp(32f), 1f).apply {
-                marginStart = dp(4f)
-                marginEnd = dp(4f)
-            }
+        // Slim quick Supplement Input disc (opens zero-obstruction 50dp keyboard dock)
+        val supplementBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.KEYBOARD,
+            discDiameterDp = 26f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(PIP_FOOTER_HEIGHT_DP))
+            contentDescription = "补充一句要求"
             setOnClickListener {
-                val allowed = canToggleVirtualTakeover(
-                    displayId = boundDisplayId,
-                    phase = framePhase,
-                    hasFrameTicket = VirtualDisplayController.inputFrameTicket(boundDisplayId) != null,
-                    stopped = SafetyGate.isEmergencyStopped(),
-                    interactive = interactiveMode.get()
-                )
-                if (!allowed) {
-                    pulseActionToast("等待虚拟屏首帧就绪后再接管")
-                    return@setOnClickListener
-                }
                 LiquidGlassOverlayKit.performTickHaptic(this)
-                MainHudPauseGeneration.shared.setLatch(interactiveMode, true)
-                refreshChromeState()
-                pulseActionToast("已进入触控接管 · 可直接点击滑动画面")
+                openSupplementDockOnMain()
             }
         }
-        watchTakeoverPill = takeoverBtn
-        row.addView(takeoverBtn)
-
-        // 3. Handoff-to-Main-Screen Disc (`切回主屏`)
-        val handoffBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.HANDOFF_MAIN,
-            discDiameterDp = 32f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "切回主屏操作"
-            setOnClickListener {
-                triggerBringToMainScreen(this)
-            }
-        }
-        watchHandoffBtn = handoffBtn
-        row.addView(handoffBtn)
-
-        // 4. Rightmost Emergency Stop Disc (`急停`)
-        val stopBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.STOP,
-            isDestructive = true,
-            discDiameterDp = 32f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "急停"
-            setOnClickListener {
-                triggerEmergencyStop(this)
-            }
-        }
-        watchStopBtn = stopBtn
-        row.addView(stopBtn)
+        pipSupplementBtn = supplementBtn
+        row.addView(supplementBtn)
 
         return row
     }
 
-    private fun buildTakeoverControlsRow(ctx: Context): LinearLayout {
-        val row = LinearLayout(ctx).apply {
+    private fun buildExpandedControlsColumn(ctx: Context): LinearLayout {
+        val col = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8f)
+            }
+            visibility = View.GONE
+        }
+
+        // Single-line optional supplement / hand-back note trigger slot (zero keyboard occlusion)
+        val supplementSlot = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(BOTTOM_BAR_HEIGHT_DP)
-            ).apply { topMargin = dp(4f) }
+                dp(36f)
+            )
+            setPadding(dp(12f), 0, dp(10f), 0)
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                openSupplementDockOnMain()
+            }
+        }
+        val slotHint = TextView(ctx).apply {
+            text = "随时补充一句要求或附言…"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.0f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(palette.inkSecondary)
+        }
+        expandedSupplementHintText = slotHint
+        supplementSlot.addView(slotHint)
+
+        val slotIcon = LiquidGlassOverlayKit.SfGlyphView(
+            context = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.KEYBOARD,
+            tintColor = palette.inkSecondary,
+            strokeWidthDp = 1.65f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f))
+        }
+        expandedSupplementIconView = slotIcon
+        supplementSlot.addView(slotIcon)
+        expandedSupplementSlot = supplementSlot
+        col.addView(supplementSlot)
+
+        // Operating bottom semantic action row: Pause/Takeover · Collapse to PiP · End Task
+        val operatingRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8f)
+            }
+        }
+
+        val pauseTakeoverPill = buildSemanticPill(
+            ctx = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.PAUSE,
+            label = "暂停 / 接管",
+            tintColor = palette.inkPrimary,
+            fillColor = palette.innerPillFill,
+            strokeColor = palette.innerPillStroke
+        ) {
+            LiquidGlassOverlayKit.performTickHaptic(it)
+            enterExpandedTakeoverOnMain(
+                reason = "已暂停后台自动操控，可直接在上方虚拟屏触控操作",
+                initiatedByAi = false,
+                syncPhoneOverlay = true
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(36f), 1.15f)
+        }
+        expandedPauseTakeoverPill = pauseTakeoverPill
+        operatingRow.addView(pauseTakeoverPill)
+
+        val shrinkPipPill = buildSemanticPill(
+            ctx = ctx,
+            glyph = null,
+            label = "缩回小窗",
+            tintColor = palette.inkPrimary,
+            fillColor = palette.innerPillFill,
+            strokeColor = palette.innerPillStroke
+        ) {
+            LiquidGlassOverlayKit.performTickHaptic(it)
+            collapseToPipOnMain()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(36f), 0.90f).apply {
+                marginStart = dp(7f)
+            }
+        }
+        expandedShrinkPipPill = shrinkPipPill
+        operatingRow.addView(shrinkPipPill)
+
+        val opStopPill = buildSemanticPill(
+            ctx = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.STOP,
+            label = "结束任务",
+            tintColor = palette.rose,
+            fillColor = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 38 else 24),
+            strokeColor = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 105 else 78)
+        ) {
+            triggerEndVirtualTask(it)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(36f), 0.95f).apply {
+                marginStart = dp(7f)
+            }
+        }
+        expandedOpStopPill = opStopPill
+        operatingRow.addView(opStopPill)
+        expandedOperatingActionsRow = operatingRow
+        col.addView(operatingRow)
+
+        // Takeover / Paused bottom semantic action column:
+        // Primary full-width: "我已完成，交还 AI 继续" (with SF sparkles glyph)
+        // Secondary balanced row: "缩回小窗" + "结束任务"
+        val takeoverActions = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8f)
+            }
             visibility = View.GONE
         }
 
-        // 1. Virtual Back Key (`‹`)
-        val backBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.BACK,
-            discDiameterDp = 30f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "虚拟屏返回键"
-            setOnClickListener {
-                LiquidGlassOverlayKit.performTickHaptic(this)
-                val id = boundDisplayId
-                touchExecutor.execute {
-                    VirtualDisplayController.injectSystemKey("back", expectedDisplayId = id)
-                }
+        val handBackPrimary = buildSemanticPill(
+            ctx = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.HAND_BACK_AI,
+            label = "我已完成，交还 AI 继续",
+            tintColor = Color.WHITE,
+            fillColor = palette.accent,
+            strokeColor = ColorUtils.setAlphaComponent(Color.WHITE, 96),
+            bold = true
+        ) {
+            LiquidGlassOverlayKit.performTickHaptic(it)
+            handBackToAiOnMain(optionalNote = null)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40f)
+            )
+        }
+        expandedHandBackPrimaryBtn = handBackPrimary
+        takeoverActions.addView(handBackPrimary)
+
+        val secondaryRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(7f)
             }
         }
-        takeoverBackBtn = backBtn
-        row.addView(backBtn)
 
-        // 2. Virtual Home Key (`⌂`)
-        val homeBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.HOME,
-            discDiameterDp = 30f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "虚拟屏主页键"
-            setOnClickListener {
-                LiquidGlassOverlayKit.performTickHaptic(this)
-                val id = boundDisplayId
-                touchExecutor.execute {
-                    VirtualDisplayController.injectSystemKey("home", expectedDisplayId = id)
-                }
-            }
+        val secondaryShrink = buildSemanticPill(
+            ctx = ctx,
+            glyph = null,
+            label = "缩回小窗",
+            tintColor = palette.inkPrimary,
+            fillColor = palette.innerPillFill,
+            strokeColor = palette.innerPillStroke
+        ) {
+            LiquidGlassOverlayKit.performTickHaptic(it)
+            collapseToPipOnMain()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(34f), 1.05f)
         }
-        takeoverHomeBtn = homeBtn
-        row.addView(homeBtn)
+        expandedSecondaryShrinkPill = secondaryShrink
+        secondaryRow.addView(secondaryShrink)
 
-        // 3. Exit Takeover Emerald Pill (`退出`)
-        val exitPill = TextView(ctx).apply {
-            text = "退出接管"
-            gravity = Gravity.CENTER
-            maxLines = 1
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, dp(30f), 1f).apply {
-                marginStart = dp(3f)
-                marginEnd = dp(3f)
-            }
-            setOnClickListener {
-                LiquidGlassOverlayKit.performTickHaptic(this)
-                MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
-                refreshChromeState()
-                pulseActionToast("已恢复后台监看模式")
-            }
-        }
-        takeoverExitPill = exitPill
-        row.addView(exitPill)
-
-        // 4. Handoff to Main Screen (`↗`)
-        val handoffBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
-            glyph = LiquidGlassOverlayKit.Glyph.HANDOFF_MAIN,
-            discDiameterDp = 30f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "切回主屏"
-            setOnClickListener {
-                triggerBringToMainScreen(this)
-            }
-        }
-        takeoverHandoffBtn = handoffBtn
-        row.addView(handoffBtn)
-
-        // 5. Rightmost Emergency Stop Disc (`■`)
-        val stopBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
-            context = ctx,
-            palette = palette,
+        val secondaryStop = buildSemanticPill(
+            ctx = ctx,
             glyph = LiquidGlassOverlayKit.Glyph.STOP,
-            isDestructive = true,
-            discDiameterDp = 30f
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(BOTTOM_BAR_HEIGHT_DP))
-            contentDescription = "急停"
-            setOnClickListener {
-                triggerEmergencyStop(this)
+            label = "结束任务",
+            tintColor = palette.rose,
+            fillColor = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 38 else 24),
+            strokeColor = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 105 else 78)
+        ) {
+            triggerEndVirtualTask(it)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(34f), 0.95f).apply {
+                marginStart = dp(7f)
             }
         }
-        takeoverStopBtn = stopBtn
-        row.addView(stopBtn)
+        expandedSecondaryStopPill = secondaryStop
+        secondaryRow.addView(secondaryStop)
+        takeoverActions.addView(secondaryRow)
 
-        return row
+        expandedTakeoverActionsCol = takeoverActions
+        col.addView(takeoverActions)
+
+        return col
     }
+
+    private fun buildSemanticPill(
+        ctx: Context,
+        glyph: LiquidGlassOverlayKit.Glyph?,
+        label: String,
+        tintColor: Int,
+        fillColor: Int,
+        strokeColor: Int,
+        bold: Boolean = false,
+        onClick: (View) -> Unit
+    ): LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        setPadding(dp(11f), 0, dp(11f), 0)
+        background = pillDrawable(fillColor, strokeColor, dpF(99f))
+        if (glyph != null) {
+            val icon = LiquidGlassOverlayKit.SfGlyphView(
+                context = ctx,
+                glyph = glyph,
+                tintColor = tintColor,
+                strokeWidthDp = 1.75f
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f)).apply {
+                    marginEnd = dp(5f)
+                }
+            }
+            addView(icon)
+        }
+        val tv = TextView(ctx).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (bold) 13.0f else 12.0f)
+            typeface = Typeface.create("sans-serif-medium", if (bold) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(tintColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        addView(tv)
+        setOnClickListener(onClick)
+    }
+
+    private fun applySemanticPillStyle(
+        pill: LinearLayout?,
+        tintColor: Int,
+        fillColor: Int,
+        strokeColor: Int
+    ) {
+        if (pill == null) return
+        pill.background = pillDrawable(fillColor, strokeColor, dpF(99f))
+        for (i in 0 until pill.childCount) {
+            when (val child = pill.getChildAt(i)) {
+                is TextView -> child.setTextColor(tintColor)
+                is LiquidGlassOverlayKit.SfGlyphView -> child.tintColor = tintColor
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Form A · Dynamic Island 44dp Minimized Micro-Capsule
+    // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildDockedCapsuleRow(ctx: Context): LinearLayout {
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(7f), 0, dp(12f), 0)
+            setPadding(dp(8f), 0, dp(6f), 0)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 dp(DOCK_HEIGHT_DP)
@@ -1337,26 +2175,482 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             visibility = View.GONE
         }
 
+        // Left: 18dp rotating Siri aurora micro-ring / SF state icon
         val med = LiquidGlassOverlayKit.StateMedallionView(ctx, palette).apply {
-            medallionDiameterDp = 28f
-            layoutParams = LinearLayout.LayoutParams(dp(30f), dp(30f)).apply {
-                marginEnd = dp(7f)
+            minimalDotMode = true
+            medallionDiameterDp = 18f
+            layoutParams = LinearLayout.LayoutParams(dp(26f), dp(DOCK_HEIGHT_DP)).apply {
+                marginEnd = dp(5f)
             }
         }
         dockedMedallion = med
         row.addView(med)
 
+        // Middle: Concise single-line summary ("虚拟屏 · 步骤摘要")
         val labelTv = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(7f)
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(palette.inkPrimary)
         }
         dockedLabelText = labelTv
         row.addView(labelTv)
 
+        // Right Control 1: Spacious 30dp SF circular button -> Expand PiP / Takeover
+        val expandPipBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.PIP_RESTORE,
+            discDiameterDp = 30f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(33f), dp(DOCK_HEIGHT_DP)).apply {
+                marginEnd = dp(4f)
+            }
+            contentDescription = "展开小窗"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                if (uiState.aiTakeoverNeeded) {
+                    enterExpandedTakeoverOnMain(
+                        reason = uiState.takeoverReason,
+                        initiatedByAi = true,
+                        syncPhoneOverlay = false
+                    )
+                } else {
+                    collapseToPipOnMain()
+                }
+            }
+        }
+        dockedExpandPipBtn = expandPipBtn
+        row.addView(expandPipBtn)
+
+        // Right Control 2 (Running): Spacious 30dp SF circular button -> Pause / Takeover
+        val pauseBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.PAUSE,
+            discDiameterDp = 30f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(33f), dp(DOCK_HEIGHT_DP))
+            contentDescription = "暂停或人工接管"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                enterExpandedTakeoverOnMain(
+                    reason = "已暂停后台自动操控，可直接在虚拟屏中操作",
+                    initiatedByAi = false,
+                    syncPhoneOverlay = true
+                )
+            }
+        }
+        dockedPauseBtn = pauseBtn
+        row.addView(pauseBtn)
+
+        // Right Control 2' (Takeover / Paused): High-contrast primary pill "[✨ 交还 AI]"
+        val handBackPill = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(30f)
+            )
+            setPadding(dp(10f), 0, dp(10f), 0)
+            background = pillDrawable(
+                palette.accent,
+                ColorUtils.setAlphaComponent(Color.WHITE, 96),
+                dpF(15f)
+            )
+            visibility = View.GONE
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                handBackToAiOnMain(optionalNote = null)
+            }
+        }
+        val hbIcon = LiquidGlassOverlayKit.SfGlyphView(
+            context = ctx,
+            glyph = LiquidGlassOverlayKit.Glyph.HAND_BACK_AI,
+            tintColor = Color.WHITE,
+            strokeWidthDp = 1.6f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(13f), dp(13f)).apply {
+                marginEnd = dp(4f)
+            }
+        }
+        handBackPill.addView(hbIcon)
+        val hbLabel = TextView(ctx).apply {
+            text = "交还 AI"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.0f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 1
+        }
+        handBackPill.addView(hbLabel)
+        dockedHandBackPill = handBackPill
+        row.addView(handBackPill)
+
+        attachDockedCapsuleTouchHandler(med)
+        attachDockedCapsuleTouchHandler(labelTv)
         attachDockedCapsuleTouchHandler(row)
         return row
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Obstruction 50dp Keyboard-Attached Supplement Input Dock
+    // -------------------------------------------------------------------------
+
+    private fun openSupplementDockOnMain() {
+        if (container == null || supplementInputController.isInputOpen) return
+        val target = resolveWindowTarget() ?: return
+        val bounds = readScreenBounds(target.wm)
+
+        val plan = supplementInputController.openInput(
+            currentForm = PhoneOverlayGeometry.HudForm.CAPSULE,
+            currentAnchor = PhoneOverlayGeometry.HorizontalAnchor.CENTER,
+            currentYFraction = 0.08f
+        )
+        if (plan.suspendPhoneAutomation) {
+            SafetyGate.setSupplementInputActive(true)
+        }
+
+        val ctx = target.context
+        val surface = LiquidGlassOverlayKit.LiquidGlassSurfaceView(
+            context = ctx,
+            palette = palette,
+            cornerRadiusPx = dpF(25f)
+        ).apply {
+            auraTone = LiquidGlassOverlayKit.StatusTone.PAUSED
+            rimGlowMode = LiquidGlassOverlayKit.RimGlowMode.TAKEOVER_AMBER
+            rimGlowWidthDp = 1.8f
+        }
+
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            minimumHeight = dp(INPUT_DOCK_MIN_HEIGHT_DP)
+            setPadding(dp(13f), dp(6f), dp(7f), dp(6f))
+        }
+
+        val dot = View(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(7f), dp(7f)).apply {
+                marginEnd = dp(9f)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette.amber)
+            }
+        }
+        row.addView(dot)
+
+        val edit = object : EditText(ctx) {
+            override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {
+                if (keyCode == KeyEvent.KEYCODE_BACK && event?.action == KeyEvent.ACTION_UP) {
+                    dismissSupplementDockOnMain(FloatingCapsuleInputController.DismissReason.BACK_KEY)
+                    return true
+                }
+                return super.onKeyPreIme(keyCode, event)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = null
+            hint = if (uiState.isTakeoverOrPaused) {
+                "补充一句附言，交还 AI 时一起发送…"
+            } else {
+                "随时补充要求或纠正下一步…"
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(palette.inkPrimary)
+            setHintTextColor(palette.inkTertiary)
+            minHeight = dp(36f)
+            maxLines = 2
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setPadding(0, dp(4f), dp(6f), dp(4f))
+            uiState.pendingSupplementNote?.let { existing ->
+                setText(existing)
+                setSelection(existing.length)
+            }
+            setOnEditorActionListener { _, actionId, event ->
+                val isEnterSend = actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                if (isEnterSend) {
+                    submitSupplementDockOnMain()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        supplementEditText = edit
+        row.addView(edit)
+
+        val sendBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.SEND,
+            discDiameterDp = 32f
+        ).apply {
+            isPrimarySolid = true
+            highlightColorOverride = palette.accent
+            layoutParams = LinearLayout.LayoutParams(dp(38f), dp(38f))
+            contentDescription = "发送补充要求"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                submitSupplementDockOnMain()
+            }
+        }
+        supplementSendBtn = sendBtn
+        row.addView(sendBtn)
+
+        val closeBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.CLOSE,
+            discDiameterDp = 26f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(36f))
+            contentDescription = "收起输入框"
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                dismissSupplementDockOnMain(FloatingCapsuleInputController.DismissReason.CLOSE_BUTTON)
+            }
+        }
+        supplementCloseBtn = closeBtn
+        row.addView(closeBtn)
+
+        surface.addView(row)
+        supplementSurface = surface
+
+        val dockWidth = min(dp(360f), bounds.width - dp(20f)).coerceAtLeast(dp(260f))
+        val lp = WindowManager.LayoutParams(
+            dockWidth,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            target.type,
+            plan.windowFlags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(10f)
+            softInputMode = plan.softInputMode
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
+        }
+
+        val themedCtx = ContextThemeWrapper(ctx, android.R.style.Theme_Translucent_NoTitleBar)
+        val dlg = object : Dialog(themedCtx, android.R.style.Theme_Translucent_NoTitleBar) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    dismissSupplementDockOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.setCancelable(false)
+        dlg.setCanceledOnTouchOutside(false)
+        dlg.setContentView(
+            surface,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        val win = dlg.window
+        if (win != null) {
+            win.setType(target.type)
+            win.setDimAmount(0f)
+            win.clearFlags(
+                WindowManager.LayoutParams.FLAG_DIM_BEHIND or
+                    WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            )
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dpF(25f)
+            }
+            win.setBackgroundDrawable(bg)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    win.setBackgroundBlurRadius(dp(HARDWARE_BLUR_RADIUS_DP))
+                    surface.hardwareBlurActive = true
+                }
+            }
+            win.attributes = lp
+        }
+
+        runCatching {
+            dlg.show()
+            win?.attributes = lp
+            supplementDialog = dlg
+            edit.requestFocus()
+            showSoftKeyboardReliably(edit)
+        }.onFailure {
+            supplementInputController.dismissInput(FloatingCapsuleInputController.DismissReason.HIDE_OR_DESTROY)
+            SafetyGate.setSupplementInputActive(false)
+            supplementDialog = null
+            supplementSurface = null
+            supplementEditText = null
+        }
+    }
+
+    private fun submitSupplementDockOnMain() {
+        val raw = supplementEditText?.text?.toString()
+        val outcome = supplementInputController.submitInstruction(
+            rawText = raw,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        when (outcome) {
+            is FloatingCapsuleInputController.SubmitOutcome.Rejected -> {
+                if (outcome.reason == "blank" || outcome.reason == "empty") {
+                    pulseActionToast("请输入补充内容后再发送")
+                }
+                return
+            }
+            is FloatingCapsuleInputController.SubmitOutcome.Accepted -> {
+                val note = outcome.text
+                closeSupplementWindowAndIme()
+                SafetyGate.setSupplementInputActive(false)
+                if (uiState.isTakeoverOrPaused) {
+                    uiState.queueSupplementNote(note)
+                    refreshChromeState()
+                    pulseActionToast("已保存附言 · 交还 AI 时将一并发送")
+                } else {
+                    mainHandler.postDelayed({
+                        PhoneOverlayController.getInstance(appContext).handBackToAi(optionalNote = note)
+                    }, outcome.closePlan.dispatchDelayMs.coerceAtLeast(0L))
+                    pulseActionToast("已补充给后台 AI")
+                }
+            }
+        }
+    }
+
+    private fun dismissSupplementDockOnMain(reason: FloatingCapsuleInputController.DismissReason) {
+        val plan = supplementInputController.dismissInput(reason)
+        closeSupplementWindowAndIme()
+        if (plan?.resumePhoneAutomation == true || reason == FloatingCapsuleInputController.DismissReason.HIDE_OR_DESTROY) {
+            SafetyGate.setSupplementInputActive(false)
+        }
+    }
+
+    private fun closeSupplementWindowAndIme() {
+        val edit = supplementEditText
+        if (edit != null) {
+            runCatching {
+                val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(edit.windowToken, 0)
+            }
+            edit.clearFocus()
+        }
+        val dlg = supplementDialog
+        supplementDialog = null
+        supplementSurface = null
+        supplementEditText = null
+        supplementSendBtn = null
+        supplementCloseBtn = null
+        if (dlg != null) {
+            runCatching { dlg.dismiss() }
+        }
+    }
+
+    private fun showSoftKeyboardReliably(edit: EditText) {
+        fun trigger() {
+            if (!supplementInputController.isInputOpen) return
+            edit.requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { edit.windowInsetsController?.show(WindowInsets.Type.ime()) }
+            }
+            runCatching {
+                val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        edit.post { trigger() }
+        edit.postDelayed({ trigger() }, 120L)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Interactive Actions (Pause / Takeover / Hand Back / Handoff / Stop)
+    // -------------------------------------------------------------------------
+
+    private fun togglePauseOnMain() {
+        val nextPaused = !SafetyGate.isPaused()
+        if (nextPaused) {
+            uiState.pauseFromQuickControl()
+        } else {
+            uiState.resumeFromQuickControl()
+        }
+        MainHudPauseGeneration.shared.transition {
+            SafetyGate.setPaused(nextPaused)
+        }
+        PhoneOverlayController.peekInstance()?.syncPausedState(nextPaused)
+        refreshChromeState()
+        pulseActionToast(if (nextPaused) "已暂停后台操控" else "已继续后台操控")
+    }
+
+    private fun enterExpandedTakeoverOnMain(
+        reason: String?,
+        initiatedByAi: Boolean,
+        syncPhoneOverlay: Boolean
+    ) {
+        val canTouch = canToggleVirtualTakeover(
+            displayId = boundDisplayId,
+            phase = framePhase,
+            hasFrameTicket = VirtualDisplayController.inputFrameTicket(boundDisplayId) != null,
+            stopped = SafetyGate.isEmergencyStopped(),
+            interactive = interactiveMode.get()
+        )
+        uiState.enterExpandedTakeover(
+            reason = reason,
+            initiatedByAi = initiatedByAi,
+            canDirectTouch = canTouch,
+            pauseAutomation = true
+        )
+        MainHudPauseGeneration.shared.setLatch(interactiveMode, canTouch)
+        MainHudPauseGeneration.shared.transition {
+            SafetyGate.setPaused(true)
+        }
+        if (syncPhoneOverlay) {
+            PhoneOverlayController.peekInstance()?.syncPausedState(true)
+        }
+        mode = DisplayMode.MONITOR
+        transitionForm(VirtualMonitorUiPolicy.MonitorForm.EXPANDED_TAKEOVER, animate = true)
+        if (!canTouch) {
+            pulseActionToast("虚拟屏画面就绪后即可直接触控")
+        } else if (initiatedByAi) {
+            pulseActionToast("已自动挂起 AI · 请直接在画面中完成操作")
+        } else {
+            pulseActionToast("已进入放大触控接管模式")
+        }
+    }
+
+    private fun collapseToPipOnMain() {
+        uiState.expandToPip()
+        MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
+        mode = DisplayMode.MONITOR
+        transitionForm(VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR, animate = true)
+    }
+
+    private fun handBackToAiOnMain(optionalNote: String?) {
+        val noteToSend = uiState.handBackToAi(optionalNote = optionalNote, collapseExpanded = true)
+        MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
+        MainHudPauseGeneration.shared.transition {
+            SafetyGate.setPaused(false)
+        }
+        PhoneOverlayController.getInstance(appContext).handBackToAi(optionalNote = noteToSend)
+        if (uiState.form == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) {
+            mode = DisplayMode.MONITOR
+        }
+        transitionForm(uiState.form, animate = true)
+        pulseActionToast(if (noteToSend != null) "已附言并交还 AI 继续" else "已交还 AI 继续执行")
     }
 
     private fun triggerBringToMainScreen(anchorView: View) {
@@ -1383,6 +2677,26 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }, "gb-vdisp-handoff-main").apply { isDaemon = true; start() }
     }
 
+    private fun triggerEndVirtualTask(anchorView: View) {
+        LiquidGlassOverlayKit.performTickHaptic(anchorView, heavy = true)
+        MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
+        MainHudPauseGeneration.shared.transition {
+            SafetyGate.triggerEmergencyStop()
+        }
+        PhoneOverlayController.peekInstance()?.showCompletionAndReturn(
+            summary = "已结束虚拟屏任务",
+            reason = "emergency_stop",
+            autoReturn = false
+        )
+        val closeBtn = headerCloseBtn
+        if (closeBtn != null) {
+            closeFromMonitorUi(closeBtn)
+        } else {
+            refreshChromeState()
+            pulseActionToast("已结束任务")
+        }
+    }
+
     private fun triggerEmergencyStop(anchorView: View) {
         LiquidGlassOverlayKit.performTickHaptic(anchorView, heavy = true)
         MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
@@ -1399,7 +2713,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     // -------------------------------------------------------------------------
-    // Interactive Viewport Touch: Watch Drag/Pinch-Zoom vs Takeover 1:1 Stream
+    // Interactive Viewport Touch: PiP Tap-Expand / 4-Corner Drag / Pinch vs Takeover 1:1 Stream
     // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1413,7 +2727,6 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         var pinching = false
         var velocityTracker: VelocityTracker? = null
 
-        // Takeover fallback gesture state when streaming motion is unsupported
         var streamActive = false
         var takeoverDownTime = 0L
         var takeoverStartVx = 0f
@@ -1423,7 +2736,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             vp.context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    if (interactiveMode.get()) return false
+                    if (interactiveMode.get() || uiState.form != VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) return false
                     pinching = true
                     val curW = viewportContainer?.layoutParams?.width ?: dp(sizeTier.viewportWidthDp)
                     customViewportWidthPx = curW
@@ -1431,10 +2744,10 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 }
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    if (interactiveMode.get()) return false
+                    if (interactiveMode.get() || uiState.form != VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) return false
                     val b = readScreenBounds()
-                    val minW = dp(152f)
-                    val maxW = min(dp(292f), (b.width * 0.76f).roundToInt().coerceAtLeast(minW))
+                    val minW = dp(148f)
+                    val maxW = min(dp(260f), (b.width * 0.66f).roundToInt().coerceAtLeast(minW))
                     val nextW = (customViewportWidthPx * detector.scaleFactor).roundToInt().coerceIn(minW, maxW)
                     if (kotlin.math.abs(nextW - customViewportWidthPx) >= dp(2f)) {
                         customViewportWidthPx = nextW
@@ -1447,10 +2760,12 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
         vp.setOnTouchListener { _, ev ->
             if (!interactiveMode.get()) {
-                scaleDetector.onTouchEvent(ev)
-                if (ev.pointerCount > 1) {
-                    pinching = true
-                    return@setOnTouchListener true
+                if (uiState.form == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) {
+                    scaleDetector.onTouchEvent(ev)
+                    if (ev.pointerCount > 1) {
+                        pinching = true
+                        return@setOnTouchListener true
+                    }
                 }
                 val lp = layoutParams ?: return@setOnTouchListener false
                 val wm = attachedWm ?: return@setOnTouchListener false
@@ -1477,7 +2792,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         if (!draggingWindow && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
                             draggingWindow = true
                         }
-                        if (draggingWindow) {
+                        if (draggingWindow && uiState.form == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) {
                             moveExpandedWindowDuringDrag(lp, wm, root, startWinX + dx.roundToInt(), startWinY + dy.roundToInt())
                         }
                         return@setOnTouchListener true
@@ -1486,13 +2801,24 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         velocityTracker?.addMovement(ev)
                         velocityTracker?.computeCurrentVelocity(1000)
                         val vx = velocityTracker?.xVelocity ?: 0f
+                        val vy = velocityTracker?.yVelocity ?: 0f
                         velocityTracker?.recycle()
                         velocityTracker = null
 
                         if (!pinching && !draggingWindow && ev.actionMasked == MotionEvent.ACTION_UP) {
-                            pulseActionToast("当前为监看模式 · 轻点下方「接管」可直接触控")
-                        } else if (draggingWindow) {
-                            finishExpandedWindowDrag(lp, wm, root, vx)
+                            // Single tap on PiP viewport smoothly expands directly into Takeover mode!
+                            if (uiState.form == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) {
+                                LiquidGlassOverlayKit.performTickHaptic(vp)
+                                enterExpandedTakeoverOnMain(
+                                    reason = null,
+                                    initiatedByAi = false,
+                                    syncPhoneOverlay = true
+                                )
+                            } else {
+                                pulseActionToast("虚拟屏画面就绪后即可直接触控")
+                            }
+                        } else if (draggingWindow && uiState.form == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) {
+                            finishPipWindowDrag(lp, wm, root, vx, vy)
                         }
                         draggingWindow = false
                         pinching = false
@@ -1502,7 +2828,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                 return@setOnTouchListener false
             }
 
-            // Interactive Takeover Mode (`接管中`): 1:1 streaming touch into virtual display!
+            // Interactive Direct Touch Mode (Form C EXPANDED_TAKEOVER): 1:1 streaming touch into virtual display!
             val vw = vp.width.coerceAtLeast(1).toFloat()
             val vh = vp.height.coerceAtLeast(1).toFloat()
             val mappedX = (ev.x / vw).coerceIn(0f, 1f) * (virtualW - 1).coerceAtLeast(1)
@@ -1580,6 +2906,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         var velocityTracker: VelocityTracker? = null
 
         dragHandle.setOnTouchListener { _, ev ->
+            if (uiState.form != VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) return@setOnTouchListener false
             val lp = layoutParams ?: return@setOnTouchListener false
             val wm = attachedWm ?: return@setOnTouchListener false
             val root = container ?: return@setOnTouchListener false
@@ -1612,10 +2939,11 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     velocityTracker?.addMovement(ev)
                     velocityTracker?.computeCurrentVelocity(1000)
                     val vx = velocityTracker?.xVelocity ?: 0f
+                    val vy = velocityTracker?.yVelocity ?: 0f
                     velocityTracker?.recycle()
                     velocityTracker = null
                     if (dragging) {
-                        finishExpandedWindowDrag(lp, wm, root, vx)
+                        finishPipWindowDrag(lp, wm, root, vx, vy)
                     } else if (allowTapHint && ev.actionMasked == MotionEvent.ACTION_UP) {
                         pulseActionToast(currentActionLabel)
                     }
@@ -1643,14 +2971,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             b.safeTop + dp(4f),
             (b.height - b.safeBottom - h - dp(4f)).coerceAtLeast(b.safeTop)
         )
-        runCatching { wm.updateViewLayout(root, lp) }
+        applyMonitorWindowLayout(lp)
     }
 
-    private fun finishExpandedWindowDrag(
+    private fun finishPipWindowDrag(
         lp: WindowManager.LayoutParams,
         wm: WindowManager,
         root: View,
-        vxPerSec: Float
+        vxPerSec: Float,
+        vyPerSec: Float
     ) {
         val b = readScreenBounds(wm)
         val w = max(root.width, lp.width)
@@ -1666,23 +2995,30 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             savedDockY = lp.y
             LiquidGlassOverlayKit.performTickHaptic(root)
             MainHudPauseGeneration.shared.setLatch(interactiveMode, false)
-            transitionMode(
-                if (foldSide == PhoneOverlayGeometry.EdgeSide.LEFT) DisplayMode.DOCKED_LEFT else DisplayMode.DOCKED_RIGHT,
-                animate = true
-            )
+            mode = if (foldSide == PhoneOverlayGeometry.EdgeSide.LEFT) {
+                DisplayMode.DOCKED_LEFT
+            } else {
+                DisplayMode.DOCKED_RIGHT
+            }
+            uiState.minimizeToCapsule()
+            transitionForm(VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE, animate = true)
             return
         }
 
         val margin = dp(SCREEN_MARGIN_DP)
-        val targetX = if (lp.x + w / 2 < b.width / 2) {
-            margin
-        } else {
-            (b.width - w - margin).coerceAtLeast(margin)
-        }
-        val h = max(root.height, dp(180f))
-        val targetY = lp.y.coerceIn(
-            b.safeTop + margin,
-            (b.height - b.safeBottom - h - margin).coerceAtLeast(b.safeTop + margin)
+        val h = max(root.height, dp(220f))
+        val (targetX, targetY) = VirtualMonitorUiPolicy.snapPipToSafeCorner(
+            rawLeftX = lp.x,
+            rawTopY = lp.y,
+            windowWidth = w,
+            windowHeight = h,
+            screenWidth = b.width,
+            screenHeight = b.height,
+            safeTop = b.safeTop,
+            safeBottom = b.safeBottom,
+            marginPx = margin,
+            velocityXPerSec = vxPerSec,
+            velocityYPerSec = vyPerSec
         )
         savedMonitorX = targetX
         savedMonitorY = targetY
@@ -1691,7 +3027,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     // -------------------------------------------------------------------------
-    // Docked Liquid Glass Edge Capsule: Tap-Expand, Edge-Snap, 1s Hold-to-Stop
+    // Minimized Dynamic Island Capsule: Tap-Expand, Drag-Snap, 1s Hold-to-Stop
     // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1740,14 +3076,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                     }
                     if (dragging && !holdToStop.triggered) {
                         val b = readScreenBounds(wm)
-                        val w = max(root.width, dp(112f))
+                        val w = max(root.width, lp.width)
                         val h = dp(DOCK_HEIGHT_DP)
-                        lp.x = (startWinX + dx.roundToInt()).coerceIn(0, (b.width - w).coerceAtLeast(0))
+                        val margin = dp(8f)
+                        lp.x = (startWinX + dx.roundToInt()).coerceIn(margin, (b.width - w - margin).coerceAtLeast(margin))
                         lp.y = (startWinY + dy.roundToInt()).coerceIn(
-                            b.safeTop + dp(8f),
+                            b.safeTop + dp(6f),
                             (b.height - b.safeBottom - h - dp(8f)).coerceAtLeast(b.safeTop)
                         )
-                        runCatching { wm.updateViewLayout(root, lp) }
+                        applyMonitorWindowLayout(lp)
                     }
                     true
                 }
@@ -1765,10 +3102,18 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
                     if (!dragging && ev.actionMasked == MotionEvent.ACTION_UP) {
                         LiquidGlassOverlayKit.performTickHaptic(root)
-                        transitionMode(DisplayMode.MONITOR, animate = true)
+                        if (uiState.aiTakeoverNeeded) {
+                            enterExpandedTakeoverOnMain(
+                                reason = uiState.takeoverReason,
+                                initiatedByAi = true,
+                                syncPhoneOverlay = false
+                            )
+                        } else {
+                            collapseToPipOnMain()
+                        }
                     } else {
                         val b = readScreenBounds(wm)
-                        val w = max(root.width, dp(112f))
+                        val w = max(root.width, lp.width)
                         val side = PhoneOverlayGeometry.snapEdgeSide(lp.x + w / 2f, b.width, vx)
                         mode = if (side == PhoneOverlayGeometry.EdgeSide.LEFT) {
                             DisplayMode.DOCKED_LEFT
@@ -1791,9 +3136,15 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
                         )
                         savePrefs()
                         updateDockEdgeRegistry(side, savedDockY)
-                        val targetX = computeDockedX(b.width, w, side, tucked = false)
+                        val margin = dp(10f)
+                        val targetX = if (w >= b.width - dp(60f)) {
+                            ((b.width - w) / 2).coerceAtLeast(margin)
+                        } else if (side == PhoneOverlayGeometry.EdgeSide.LEFT) {
+                            margin
+                        } else {
+                            (b.width - w - margin).coerceAtLeast(margin)
+                        }
                         animateWindowTo(targetX, savedDockY)
-                        scheduleDockIdleTuck()
                     }
                     dragging = false
                     true
@@ -1832,38 +3183,46 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
     }
 
     // -------------------------------------------------------------------------
-    // Mode Transitions, Viewport Resizing & Chrome State Sync
+    // 3-Mode Transitions, Concentric Viewport Resizing & Chrome State Sync
     // -------------------------------------------------------------------------
 
-    private fun transitionMode(nextMode: DisplayMode, animate: Boolean) {
+    private fun transitionForm(nextForm: VirtualMonitorUiPolicy.MonitorForm, animate: Boolean) {
         val root = container ?: return
         val wm = attachedWm ?: return
         val lp = layoutParams ?: return
-        val prevDocked = isDocked()
-        if (prevDocked == (nextMode != DisplayMode.MONITOR) && mode == nextMode) return
+        val prevForm = uiState.form
 
-        // Save current expanded monitor coordinates before docking
-        if (!prevDocked && nextMode != DisplayMode.MONITOR) {
+        if (prevForm == VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR &&
+            nextForm != VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR
+        ) {
             savedMonitorX = lp.x
             savedMonitorY = lp.y
-            if (savedDockY == Int.MIN_VALUE) {
-                savedDockY = lp.y + dp(24f)
+        }
+
+        when (nextForm) {
+            VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE -> {
+                if (mode == DisplayMode.MONITOR) mode = DisplayMode.DOCKED_RIGHT
+                uiState.minimizeToCapsule()
+            }
+            VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR -> {
+                mode = DisplayMode.MONITOR
+                uiState.expandToPip()
+            }
+            VirtualMonitorUiPolicy.MonitorForm.EXPANDED_TAKEOVER -> {
+                mode = DisplayMode.MONITOR
             }
         }
 
-        mode = nextMode
         dockTucked = false
         dockTuckRunnable?.let { mainHandler.removeCallbacks(it) }
         savePrefs()
 
         val bounds = readScreenBounds(wm)
-        applyModeLayoutImmediate(bounds)
+        applyFormLayoutImmediate(bounds)
         refreshChromeState()
-        runCatching { wm.updateViewLayout(root, lp) }
+        applyMonitorWindowLayout(lp)
 
-        if (isDocked()) {
-            scheduleDockIdleTuck()
-        } else {
+        if (!isDocked()) {
             LiquidGlassOverlayKit.EdgeSlotRegistry.virtualMonitorDockSlot = null
             root.alpha = 1f
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1872,113 +3231,195 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
 
         if (animate) {
-            root.scaleX = 0.92f
-            root.scaleY = 0.92f
+            root.scaleX = 0.94f
+            root.scaleY = 0.94f
             root.animate()
                 .scaleX(1f)
                 .scaleY(1f)
                 .alpha(1f)
-                .setDuration(190L)
-                .setInterpolator(DecelerateInterpolator(1.6f))
+                .setDuration(195L)
+                .setInterpolator(DecelerateInterpolator(1.65f))
                 .start()
         }
     }
 
-    private fun applyModeLayoutImmediate(bounds: ScreenBounds) {
-        val root = container ?: return
+    private fun relayoutCurrentWindow() {
+        val wm = attachedWm ?: return
         val lp = layoutParams ?: return
-        val bezelPad = dp(BEZEL_PAD_DP)
-
-        if (!isDocked()) {
-            val (vw, vh) = resolveViewportDimensions(bounds)
-            // Restore full viewport & controls while keeping the exact same live TextureView!
-            miniPhoneColumn?.apply {
-                setPadding(bezelPad, bezelPad, bezelPad, bezelPad)
-                alpha = 1f
-            }
-            headerTitleText?.parent?.let { (it as? View)?.visibility = View.VISIBLE }
-            viewportContainer?.layoutParams = LinearLayout.LayoutParams(vw, vh)
-            dockedCapsuleRow?.visibility = View.GONE
-            root.cornerRadiusPx = dpF(OUTER_RADIUS_DP)
-
-            val totalW = vw + bezelPad * 2
-            val totalH = vh + dp(HEADER_HEIGHT_DP) + dp(BOTTOM_BAR_HEIGHT_DP) + bezelPad * 2 + dp(8f)
-            val margin = dp(SCREEN_MARGIN_DP)
-            lp.width = totalW
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-            lp.x = (if (savedMonitorX != Int.MIN_VALUE) savedMonitorX else (bounds.width - totalW - margin))
-                .coerceIn(margin, (bounds.width - totalW - margin).coerceAtLeast(margin))
-            lp.y = (if (savedMonitorY != Int.MIN_VALUE) savedMonitorY else (bounds.safeTop + dp(52f)))
-                .coerceIn(
-                    bounds.safeTop + margin,
-                    (bounds.height - bounds.safeBottom - totalH - margin).coerceAtLeast(bounds.safeTop + margin)
-                )
-        } else {
-            // Keep TextureView attached at 1x1 zero-alpha so SurfaceTexture NEVER detaches on dock!
-            miniPhoneColumn?.apply {
-                setPadding(0, 0, 0, 0)
-                alpha = 0f
-            }
-            headerTitleText?.parent?.let { (it as? View)?.visibility = View.GONE }
-            watchControlsRow?.visibility = View.GONE
-            takeoverControlsRow?.visibility = View.GONE
-            viewportContainer?.layoutParams = LinearLayout.LayoutParams(1, 1)
-
-            dockedCapsuleRow?.visibility = View.VISIBLE
-            root.cornerRadiusPx = dpF(DOCK_HEIGHT_DP / 2f)
-
-            refreshChromeState()
-            dockedCapsuleRow?.measure(
-                View.MeasureSpec.makeMeasureSpec(bounds.width, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(dp(DOCK_HEIGHT_DP), View.MeasureSpec.EXACTLY)
-            )
-            val pillW = (dockedCapsuleRow?.measuredWidth ?: dp(136f)).coerceAtLeast(dp(116f))
-            val side = if (mode == DisplayMode.DOCKED_LEFT) {
-                PhoneOverlayGeometry.EdgeSide.LEFT
-            } else {
-                PhoneOverlayGeometry.EdgeSide.RIGHT
-            }
-            val defaultY = (bounds.safeTop + (bounds.height - bounds.safeTop - bounds.safeBottom) * 0.44f).roundToInt()
-            val phoneOrb = LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot
-            val resolvedY = PhoneOverlayGeometry.resolveNonOverlappingEdgeTopY(
-                desiredTopY = if (savedDockY != Int.MIN_VALUE) savedDockY else defaultY,
-                ownHeight = dp(DOCK_HEIGHT_DP),
-                safeTop = bounds.safeTop,
-                safeBottom = bounds.safeBottom,
-                screenHeight = bounds.height,
-                marginPx = dp(8f),
-                otherSide = phoneOrb?.side,
-                ownSide = side,
-                otherTopY = phoneOrb?.topY,
-                otherHeight = phoneOrb?.heightPx ?: 0,
-                minGapPx = dp(10f)
-            )
-            savedDockY = resolvedY
-            updateDockEdgeRegistry(side, resolvedY)
-
-            lp.width = pillW
-            lp.height = dp(DOCK_HEIGHT_DP)
-            lp.x = computeDockedX(bounds.width, pillW, side, dockTucked)
-            lp.y = resolvedY
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                root.systemGestureExclusionRects = listOf(Rect(0, 0, pillW + dp(16f), dp(DOCK_HEIGHT_DP + 12f)))
-            }
-        }
+        val bounds = readScreenBounds(wm)
+        applyFormLayoutImmediate(bounds)
+        applyMonitorWindowLayout(lp)
     }
 
-    private fun computeDockedX(
-        screenWidth: Int,
-        pillWidth: Int,
-        side: PhoneOverlayGeometry.EdgeSide,
-        tucked: Boolean
-    ): Int {
-        val margin = dp(8f)
-        val tuckPx = dp(20f)
-        return when (side) {
-            PhoneOverlayGeometry.EdgeSide.LEFT -> if (tucked) -tuckPx else margin
-            PhoneOverlayGeometry.EdgeSide.RIGHT ->
-                if (tucked) screenWidth - pillWidth + tuckPx else (screenWidth - pillWidth - margin).coerceAtLeast(0)
+    private fun applyFormLayoutImmediate(bounds: ScreenBounds) {
+        val root = container ?: return
+        val lp = layoutParams ?: return
+        val form = uiState.form
+        val spec = VirtualMonitorUiPolicy.specForForm(form)
+
+        when (form) {
+            VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR -> {
+                val (vw, vh) = resolvePipViewportDimensions(bounds)
+                val bezelPad = dp(spec.bezelPaddingDp)
+                viewportCornerRadiusPx = dpF(spec.innerViewportRadiusDp)
+
+                miniPhoneColumn?.apply {
+                    setPadding(bezelPad, bezelPad, bezelPad, bezelPad)
+                    alpha = 1f
+                }
+                headerRowView?.apply {
+                    visibility = View.VISIBLE
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                        height = dp(HEADER_HEIGHT_DP)
+                        bottomMargin = dp(4f)
+                    }
+                }
+                expandedTakeoverBanner?.visibility = View.GONE
+                viewportContainer?.apply {
+                    layoutParams = LinearLayout.LayoutParams(vw, vh).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                    }
+                    (background as? GradientDrawable)?.cornerRadius = viewportCornerRadiusPx
+                    invalidateOutline()
+                }
+                canvasMicroNavRow?.visibility = View.GONE
+                (actionToastText?.layoutParams as? FrameLayout.LayoutParams)?.let { tlp ->
+                    tlp.bottomMargin = dp(8f)
+                    actionToastText?.layoutParams = tlp
+                }
+                pipFooterRow?.visibility = View.VISIBLE
+                expandedControlsCol?.visibility = View.GONE
+                dockedCapsuleRow?.visibility = View.GONE
+
+                applyMonitorCornerRadius(dpF(spec.outerRadiusDp))
+
+                val totalW = vw + bezelPad * 2
+                val totalH = vh + dp(HEADER_HEIGHT_DP) + dp(PIP_FOOTER_HEIGHT_DP) + bezelPad * 2 + dp(8f)
+                val margin = dp(SCREEN_MARGIN_DP)
+                lp.width = totalW
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                lp.x = (if (savedMonitorX != Int.MIN_VALUE) savedMonitorX else (bounds.width - totalW - margin))
+                    .coerceIn(margin, (bounds.width - totalW - margin).coerceAtLeast(margin))
+                lp.y = (if (savedMonitorY != Int.MIN_VALUE) savedMonitorY else (bounds.safeTop + dp(56f)))
+                    .coerceIn(
+                        bounds.safeTop + margin,
+                        (bounds.height - bounds.safeBottom - totalH - margin).coerceAtLeast(bounds.safeTop + margin)
+                    )
+            }
+
+            VirtualMonitorUiPolicy.MonitorForm.EXPANDED_TAKEOVER -> {
+                val showBanner = uiState.isTakeoverOrPaused || SafetyGate.isPaused()
+                val (vw, vh) = resolveExpandedViewportDimensions(bounds, showBanner)
+                val bezelPad = dp(spec.bezelPaddingDp)
+                viewportCornerRadiusPx = dpF(spec.innerViewportRadiusDp)
+
+                miniPhoneColumn?.apply {
+                    setPadding(bezelPad, bezelPad, bezelPad, bezelPad)
+                    alpha = 1f
+                }
+                headerRowView?.apply {
+                    visibility = View.VISIBLE
+                    layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                        height = dp(EXPANDED_HEADER_HEIGHT_DP)
+                        bottomMargin = dp(6f)
+                    }
+                }
+                expandedTakeoverBanner?.visibility = if (showBanner) View.VISIBLE else View.GONE
+                viewportContainer?.apply {
+                    layoutParams = LinearLayout.LayoutParams(vw, vh).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                    }
+                    (background as? GradientDrawable)?.cornerRadius = viewportCornerRadiusPx
+                    invalidateOutline()
+                }
+                canvasMicroNavRow?.visibility = View.VISIBLE
+                (actionToastText?.layoutParams as? FrameLayout.LayoutParams)?.let { tlp ->
+                    tlp.bottomMargin = dp(48f)
+                    actionToastText?.layoutParams = tlp
+                }
+                pipFooterRow?.visibility = View.GONE
+                expandedControlsCol?.visibility = View.VISIBLE
+                dockedCapsuleRow?.visibility = View.GONE
+
+                applyMonitorCornerRadius(dpF(spec.outerRadiusDp))
+
+                val panelW = min(dp(344f), bounds.width - dp(24f)).coerceAtLeast(vw + bezelPad * 2)
+                miniPhoneColumn?.measure(
+                    View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(bounds.height - bounds.safeTop - bounds.safeBottom, View.MeasureSpec.AT_MOST)
+                )
+                val estH = (miniPhoneColumn?.measuredHeight ?: (vh + dp(196f))).coerceAtLeast(vh + dp(120f))
+                val (cx, cy) = VirtualMonitorUiPolicy.computeExpandedWindowOrigin(
+                    windowWidth = panelW,
+                    windowHeight = estH,
+                    screenWidth = bounds.width,
+                    screenHeight = bounds.height,
+                    safeTop = bounds.safeTop,
+                    safeBottom = bounds.safeBottom,
+                    marginPx = dp(SCREEN_MARGIN_DP)
+                )
+                lp.width = panelW
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                lp.x = cx
+                lp.y = cy
+            }
+
+            VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE -> {
+                // Keep TextureView attached at 1x1 zero-alpha so SurfaceTexture NEVER detaches!
+                miniPhoneColumn?.apply {
+                    setPadding(0, 0, 0, 0)
+                    alpha = 0f
+                }
+                headerRowView?.visibility = View.GONE
+                expandedTakeoverBanner?.visibility = View.GONE
+                pipFooterRow?.visibility = View.GONE
+                expandedControlsCol?.visibility = View.GONE
+                canvasMicroNavRow?.visibility = View.GONE
+                viewportContainer?.layoutParams = LinearLayout.LayoutParams(1, 1)
+
+                dockedCapsuleRow?.visibility = View.VISIBLE
+                applyMonitorCornerRadius(dpF(spec.outerRadiusDp))
+
+                refreshChromeState()
+                val maxCapsuleW = min(dp(344f), bounds.width - dp(24f)).coerceAtLeast(dp(236f))
+                dockedCapsuleRow?.measure(
+                    View.MeasureSpec.makeMeasureSpec(maxCapsuleW, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(dp(DOCK_HEIGHT_DP), View.MeasureSpec.EXACTLY)
+                )
+                val pillW = (dockedCapsuleRow?.measuredWidth ?: dp(276f))
+                    .coerceIn(dp(236f), maxCapsuleW)
+                val side = if (mode == DisplayMode.DOCKED_LEFT) {
+                    PhoneOverlayGeometry.EdgeSide.LEFT
+                } else {
+                    PhoneOverlayGeometry.EdgeSide.RIGHT
+                }
+                val defaultY = bounds.safeTop + dp(10f)
+                val phoneOrb = LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot
+                val resolvedY = PhoneOverlayGeometry.resolveNonOverlappingEdgeTopY(
+                    desiredTopY = if (savedDockY != Int.MIN_VALUE) savedDockY else defaultY,
+                    ownHeight = dp(DOCK_HEIGHT_DP),
+                    safeTop = bounds.safeTop,
+                    safeBottom = bounds.safeBottom,
+                    screenHeight = bounds.height,
+                    marginPx = dp(8f),
+                    otherSide = phoneOrb?.side,
+                    ownSide = side,
+                    otherTopY = phoneOrb?.topY,
+                    otherHeight = phoneOrb?.heightPx ?: 0,
+                    minGapPx = dp(10f)
+                )
+                savedDockY = resolvedY
+                updateDockEdgeRegistry(side, resolvedY)
+
+                lp.width = pillW
+                lp.height = dp(DOCK_HEIGHT_DP)
+                lp.x = ((bounds.width - pillW) / 2).coerceAtLeast(dp(10f))
+                lp.y = resolvedY
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    root.systemGestureExclusionRects = listOf(Rect(0, 0, pillW + dp(12f), dp(DOCK_HEIGHT_DP + 10f)))
+                }
+            }
         }
     }
 
@@ -1991,50 +3432,29 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         }
     }
 
-    private fun scheduleDockIdleTuck() {
-        dockTuckRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (!isDocked()) return
-        val task = Runnable {
-            val root = container ?: return@Runnable
-            val wm = attachedWm ?: return@Runnable
-            val lp = layoutParams ?: return@Runnable
-            if (!isDocked() || dockTucked || holdToStop.isArmed) return@Runnable
-            dockTucked = true
-            val b = readScreenBounds(wm)
-            val side = if (mode == DisplayMode.DOCKED_LEFT) {
-                PhoneOverlayGeometry.EdgeSide.LEFT
-            } else {
-                PhoneOverlayGeometry.EdgeSide.RIGHT
-            }
-            val targetX = computeDockedX(b.width, max(root.width, lp.width), side, tucked = true)
-            root.animate().alpha(0.78f).setDuration(220L).start()
-            animateWindowTo(targetX, lp.y)
-        }
-        dockTuckRunnable = task
-        mainHandler.postDelayed(task, DOCK_IDLE_TUCK_MS)
-    }
-
     private fun updateViewportDimensions() {
-        if (isDocked()) return
+        if (uiState.form != VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR) return
         val root = container ?: return
         val wm = attachedWm ?: return
         val lp = layoutParams ?: return
         val b = readScreenBounds(wm)
-        val (vw, vh) = resolveViewportDimensions(b)
+        val (vw, vh) = resolvePipViewportDimensions(b)
         val bezelPad = dp(BEZEL_PAD_DP)
 
-        viewportContainer?.layoutParams = LinearLayout.LayoutParams(vw, vh)
+        viewportContainer?.layoutParams = LinearLayout.LayoutParams(vw, vh).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
         val totalW = vw + bezelPad * 2
         val margin = dp(SCREEN_MARGIN_DP)
         lp.width = totalW
         lp.x = lp.x.coerceIn(margin, (b.width - totalW - margin).coerceAtLeast(margin))
         savedMonitorX = lp.x
-        runCatching { wm.updateViewLayout(root, lp) }
+        applyMonitorWindowLayout(lp)
     }
 
     private fun refreshChromeState() {
         val stopped = SafetyGate.isEmergencyStopped()
-        val paused = SafetyGate.isPaused()
+        val paused = SafetyGate.isPaused() || uiState.paused
         val labels = virtualMonitorLabels(
             displayId = boundDisplayId,
             phase = framePhase,
@@ -2044,43 +3464,31 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             paused = paused,
             interactive = interactiveMode.get()
         )
-        val takingOver = labels.takingOver
+        val takingOver = labels.takingOver || uiState.aiTakeoverNeeded
+        val isTakeoverOrPaused = paused || takingOver
 
         val tone = when {
             stopped -> LiquidGlassOverlayKit.StatusTone.STOPPED
             completedFlag -> LiquidGlassOverlayKit.StatusTone.COMPLETED
-            paused -> LiquidGlassOverlayKit.StatusTone.PAUSED
-            takingOver -> LiquidGlassOverlayKit.StatusTone.TAKEOVER
-            framePhase != MonitorFramePhase.VERIFIED -> LiquidGlassOverlayKit.StatusTone.WAITING
+            uiState.aiTakeoverNeeded -> LiquidGlassOverlayKit.StatusTone.WAITING
+            paused || takingOver -> LiquidGlassOverlayKit.StatusTone.PAUSED
+            framePhase != MonitorFramePhase.VERIFIED -> LiquidGlassOverlayKit.StatusTone.ACTIVE
             else -> LiquidGlassOverlayKit.StatusTone.ACTIVE
         }
 
+        val rimMode = VirtualMonitorUiPolicy.resolveRimGlowMode(
+            stopped = stopped,
+            paused = paused,
+            takeoverNeeded = uiState.aiTakeoverNeeded,
+            interactive = takingOver,
+            completed = completedFlag
+        )
         container?.auraTone = tone
+        container?.rimGlowMode = rimMode
         headerMedallion?.tone = tone
         dockedMedallion?.tone = tone
 
-        // Clean single-line header title: prioritize app name + concise mode indicator
-        val titleStr = if (labels.app.isNotBlank()) {
-            val modeBadge = when {
-                stopped -> " · 已急停"
-                paused -> " · 已暂停"
-                takingOver -> " · 接管中"
-                else -> ""
-            }
-            "${labels.app}$modeBadge"
-        } else {
-            labels.status
-        }
-        headerTitleText?.text = titleStr
-        headerTitleText?.setTextColor(
-            when {
-                stopped -> palette.rose
-                paused -> palette.amber
-                takingOver -> palette.emerald
-                else -> palette.inkPrimary
-            }
-        )
-
+        // Standby shimmer visibility
         if (framePhase == MonitorFramePhase.VERIFIED) {
             standbyOverlay?.visibility = View.GONE
         } else {
@@ -2092,59 +3500,209 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             }
         }
 
-        if (!isDocked()) {
-            watchControlsRow?.visibility = if (takingOver) View.GONE else View.VISIBLE
-            takeoverControlsRow?.visibility = if (takingOver) View.VISIBLE else View.GONE
+        val stepNum = stepCount.get()
+        val cleanApp = currentAppLabel.trim().takeIf { it.isNotEmpty() && it != "虚拟屏" }
+        val cleanAction = currentActionLabel.trim()
 
-            watchPauseBtn?.glyph = if (paused) LiquidGlassOverlayKit.Glyph.PLAY else LiquidGlassOverlayKit.Glyph.PAUSE
-            watchPauseBtn?.isHighlighted = paused
+        when (uiState.form) {
+            VirtualMonitorUiPolicy.MonitorForm.PIP_MONITOR -> {
+                headerDockBtn?.visibility = View.VISIBLE
+                headerExpandBtn?.visibility = View.VISIBLE
+                headerCollapsePipBtn?.visibility = View.GONE
+                headerStepChip?.visibility = View.GONE
 
-            val canTakeover = canToggleVirtualTakeover(
-                displayId = boundDisplayId,
-                phase = framePhase,
-                hasFrameTicket = VirtualDisplayController.inputFrameTicket(boundDisplayId) != null,
-                stopped = stopped,
-                interactive = interactiveMode.get()
-            )
-            watchTakeoverPill?.apply {
-                alpha = if (canTakeover) 1f else 0.48f
-                setTextColor(if (canTakeover) palette.accent else palette.inkTertiary)
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dpF(99f)
-                    setColor(
-                        if (canTakeover) {
-                            ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 48 else 26)
-                        } else {
-                            palette.innerPillFill
+                val pipHeader = when {
+                    stopped -> "${cleanApp ?: "虚拟屏"} · 已结束"
+                    uiState.aiTakeoverNeeded -> "${cleanApp ?: "虚拟屏"} · 待接管"
+                    paused -> "${cleanApp ?: "虚拟屏"} · 已暂停"
+                    cleanApp != null -> cleanApp
+                    stepNum > 0 -> "虚拟屏 · 步骤 $stepNum"
+                    else -> "后台虚拟屏"
+                }
+                headerTitleText?.text = pipHeader
+                headerTitleText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f)
+                headerTitleText?.setTextColor(
+                    when {
+                        stopped -> palette.rose
+                        isTakeoverOrPaused -> palette.amber
+                        else -> palette.inkPrimary
+                    }
+                )
+
+                val footerSummary = when {
+                    stopped -> "已停止后台操控"
+                    uiState.aiTakeoverNeeded -> "需要你接管 · 轻点画面放大"
+                    paused -> "已暂停 · 轻点画面直接接管"
+                    cleanAction.isNotEmpty() && cleanAction != "后台独立运行 · 不抢占主屏" ->
+                        if (stepNum > 0) "步骤 $stepNum · $cleanAction" else cleanAction
+                    stepNum > 0 -> "步骤 $stepNum · 轻点画面可接管"
+                    else -> "后台运行中 · 轻点画面接管"
+                }
+                pipStatusText?.text = footerSummary
+                pipStatusText?.setTextColor(
+                    if (isTakeoverOrPaused) palette.amber else palette.inkSecondary
+                )
+
+                pipPauseBtn?.glyph = if (paused) {
+                    LiquidGlassOverlayKit.Glyph.PLAY
+                } else {
+                    LiquidGlassOverlayKit.Glyph.PAUSE
+                }
+                pipPauseBtn?.isHighlighted = paused
+            }
+
+            VirtualMonitorUiPolicy.MonitorForm.EXPANDED_TAKEOVER -> {
+                headerDockBtn?.visibility = View.GONE
+                headerExpandBtn?.visibility = View.GONE
+                headerCollapsePipBtn?.visibility = View.VISIBLE
+
+                headerTitleText?.text = when {
+                    stopped -> "虚拟屏 · 任务已结束"
+                    uiState.aiTakeoverNeeded -> "虚拟屏 · 需要你接管"
+                    else -> "虚拟屏实时操控"
+                }
+                headerTitleText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.8f)
+                headerTitleText?.setTextColor(
+                    when {
+                        stopped -> palette.rose
+                        uiState.aiTakeoverNeeded -> palette.amber
+                        else -> palette.inkPrimary
+                    }
+                )
+
+                headerStepChip?.apply {
+                    if (stepNum > 0 || cleanApp != null) {
+                        visibility = View.VISIBLE
+                        text = buildString {
+                            if (cleanApp != null) append(cleanApp)
+                            if (stepNum > 0) {
+                                if (isNotEmpty()) append(" · ")
+                                append("步骤 $stepNum")
+                            }
                         }
+                        setTextColor(palette.inkSecondary)
+                        background = pillDrawable(
+                            palette.innerPillFill,
+                            palette.innerPillStroke,
+                            dpF(99f)
+                        )
+                    } else {
+                        visibility = View.GONE
+                    }
+                }
+
+                // Warm-gold takeover banner
+                expandedTakeoverBanner?.apply {
+                    visibility = if (isTakeoverOrPaused && !stopped) View.VISIBLE else View.GONE
+                    background = pillDrawable(
+                        ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 40 else 28),
+                        ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 128 else 96),
+                        dpF(16f)
                     )
-                    setStroke(
-                        max(1, dp(1f)),
-                        if (canTakeover) {
-                            ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 125 else 90)
+                }
+                expandedTakeoverHandIcon?.tintColor = palette.amber
+                expandedTakeoverTitleText?.apply {
+                    text = if (uiState.aiTakeoverNeeded) "需要你接管操作" else "已暂停自动操控 · 直接触控中"
+                    setTextColor(palette.amber)
+                }
+                expandedTakeoverReasonText?.apply {
+                    text = uiState.takeoverReason
+                        ?: if (uiState.aiTakeoverNeeded) {
+                            "遇到图形验证码或登录确认，请直接在下方虚拟屏画面中完成"
                         } else {
-                            palette.innerPillStroke
+                            "你已接管虚拟屏，可直接点击、滑动或操作应用，完成后交还 AI"
+                        }
+                    setTextColor(palette.inkPrimary)
+                }
+                expandedTakeoverSubHintText?.setTextColor(
+                    ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 184 else 166)
+                )
+
+                // Supplement slot styling
+                val queuedNote = uiState.pendingSupplementNote
+                expandedSupplementSlot?.background = pillDrawable(
+                    if (queuedNote != null) {
+                        ColorUtils.setAlphaComponent(palette.emerald, if (palette.isDark) 34 else 22)
+                    } else {
+                        ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 20 else 13)
+                    },
+                    if (queuedNote != null) {
+                        ColorUtils.setAlphaComponent(palette.emerald, if (palette.isDark) 110 else 80)
+                    } else {
+                        ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 36 else 24)
+                    },
+                    dpF(18f)
+                )
+                expandedSupplementHintText?.apply {
+                    text = if (queuedNote != null) "已附言：$queuedNote" else "随时补充一句要求或附言…"
+                    setTextColor(
+                        if (queuedNote != null) {
+                            palette.emerald
+                        } else {
+                            ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 188 else 166)
                         }
                     )
                 }
+                expandedSupplementIconView?.tintColor = if (queuedNote != null) {
+                    palette.emerald
+                } else {
+                    ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 200 else 178)
+                }
+
+                expandedOperatingActionsRow?.visibility = if (isTakeoverOrPaused) View.GONE else View.VISIBLE
+                expandedTakeoverActionsCol?.visibility = if (isTakeoverOrPaused) View.VISIBLE else View.GONE
+                val neutralFill = palette.innerPillFill
+                val neutralStroke = palette.innerPillStroke
+                val roseFill = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 38 else 24)
+                val roseStroke = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 105 else 78)
+                applySemanticPillStyle(expandedPauseTakeoverPill, palette.inkPrimary, neutralFill, neutralStroke)
+                applySemanticPillStyle(expandedShrinkPipPill, palette.inkPrimary, neutralFill, neutralStroke)
+                applySemanticPillStyle(expandedOpStopPill, palette.rose, roseFill, roseStroke)
+                applySemanticPillStyle(
+                    expandedHandBackPrimaryBtn,
+                    Color.WHITE,
+                    palette.accent,
+                    ColorUtils.setAlphaComponent(Color.WHITE, 96)
+                )
+                applySemanticPillStyle(expandedSecondaryShrinkPill, palette.inkPrimary, neutralFill, neutralStroke)
+                applySemanticPillStyle(expandedSecondaryStopPill, palette.rose, roseFill, roseStroke)
             }
 
-            takeoverExitPill?.background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(99f)
-                setColor(palette.emerald)
-                setStroke(max(1, dp(1f)), ColorUtils.setAlphaComponent(Color.WHITE, 90))
+            VirtualMonitorUiPolicy.MonitorForm.MINIMIZED_CAPSULE -> {
+                val capsuleText = when {
+                    stopped -> "虚拟屏 · 已结束"
+                    uiState.aiTakeoverNeeded -> "虚拟屏 · 等待你接管"
+                    paused -> "虚拟屏 · 已暂停"
+                    cleanAction.isNotEmpty() && cleanAction != "后台独立运行 · 不抢占主屏" ->
+                        "虚拟屏 · $cleanAction"
+                    cleanApp != null && stepNum > 0 -> "虚拟屏 · $cleanApp · 步骤 $stepNum"
+                    cleanApp != null -> "虚拟屏 · $cleanApp"
+                    else -> virtualDockLabel(
+                        displayId = boundDisplayId,
+                        steps = stepNum,
+                        stopped = stopped,
+                        paused = paused,
+                        interactive = takingOver
+                    )
+                }
+                dockedLabelText?.text = capsuleText
+                dockedLabelText?.setTextColor(
+                    when {
+                        stopped -> palette.rose
+                        isTakeoverOrPaused -> palette.amber
+                        else -> palette.inkPrimary
+                    }
+                )
+                dockedPauseBtn?.visibility = if (isTakeoverOrPaused) View.GONE else View.VISIBLE
+                dockedHandBackPill?.apply {
+                    visibility = if (isTakeoverOrPaused && !stopped) View.VISIBLE else View.GONE
+                    background = pillDrawable(
+                        palette.accent,
+                        ColorUtils.setAlphaComponent(Color.WHITE, 96),
+                        dpF(15f)
+                    )
+                }
             }
-        } else {
-            dockedLabelText?.text = virtualDockLabel(
-                displayId = boundDisplayId,
-                steps = stepCount.get(),
-                stopped = stopped,
-                paused = paused,
-                interactive = takingOver
-            )
-            dockedLabelText?.setTextColor(palette.inkPrimary)
         }
     }
 
@@ -2165,7 +3723,6 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
     private fun animateWindowTo(targetX: Int, targetY: Int) {
         val root = container ?: return
-        val wm = attachedWm ?: return
         val lp = layoutParams ?: return
         val startX = lp.x
         val startY = lp.y
@@ -2173,14 +3730,14 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
 
         snapAnimator?.cancel()
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 200L
+            duration = 210L
             interpolator = DecelerateInterpolator(1.75f)
             addUpdateListener { va ->
                 if (container !== root) return@addUpdateListener
                 val f = va.animatedFraction
                 lp.x = (startX + (targetX - startX) * f).roundToInt()
                 lp.y = (startY + (targetY - startY) * f).roundToInt()
-                runCatching { wm.updateViewLayout(root, lp) }
+                applyMonitorWindowLayout(lp)
             }
         }
         snapAnimator = anim

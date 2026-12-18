@@ -197,7 +197,12 @@ internal object MiniAppCards {
             val intent = Intent(c, MiniAppHomeActivity::class.java)
                 .setAction(OPEN).setData("gbcard:open/$id/${slot.nonce}".toUri())
                 .putExtra(ID, id)
-            val tap = PendingIntent.getActivity(c, id, intent, PendingIntent.FLAG_IMMUTABLE)
+            val tap = PendingIntent.getActivity(
+                c,
+                id,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
             views(c, slot.card).apply { setOnClickPendingIntent(R.id.card_root, tap) }
         }
         AppWidgetManager.getInstance(c).updateAppWidget(id, next)

@@ -1889,7 +1889,7 @@ class PhoneControlDaemon(
                         val comp = intent.component?.flattenToShortString()
                         if (comp != null && AdbPrivilegeController.activePrivilegeChannel() != "none") {
                             staleMainHudWrite(tool, displayId, turnId)?.let { return it }
-                            val sh = AdbPrivilegeController.execPrivilegedShellSync("am start --display 0 -n $comp",
+                            val sh = AdbPrivilegeController.execPrivilegedShellSync("am start --display 0 -n ${shellQuote(comp)}",
                                 timeoutMs = 5_000L, beforeDispatch = mainHudWriteGuard(tool, displayId, turnId))
                             fencedTransportResult(sh, tool, displayId, turnId)?.let { return it }
                             if (sh.ok) {
@@ -2132,6 +2132,11 @@ class PhoneControlDaemon(
     }
 
     companion object {
+        private const val MAX_HTTP_BODY_BYTES = 2L * 1024L * 1024L
+
+        internal fun shellQuote(arg: String): String =
+            "'" + arg.replace("'", "'\\''") + "'"
+
         fun constantTimeEquals(a: String, b: String): Boolean =
             MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
@@ -2176,11 +2181,12 @@ class PhoneControlDaemon(
             } else {
                 null
             }
-            if (rawLenLong != null && (rawLenLong < 0L || rawLenLong > 2L * 1024L * 1024L)) {
+            if (rawLenLong != null && (rawLenLong < 0L || rawLenLong > MAX_HTTP_BODY_BYTES)) {
                 throw IllegalArgumentException("payload_too_large")
             }
             val bodyStr = if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
                 val out = java.io.ByteArrayOutputStream()
+                val scratch = ByteArray(8192)
                 while (true) {
                     val lineBytes = ArrayList<Byte>(16)
                     var gotNewline = false
@@ -2204,18 +2210,19 @@ class PhoneControlDaemon(
                         ?: throw IllegalArgumentException("invalid_chunk_size")
                     if (chunkSizeLong < 0L) throw IllegalArgumentException("invalid_chunk_size")
                     if (chunkSizeLong == 0L) break
-                    if (out.size().toLong() + chunkSizeLong > 2L * 1024L * 1024L) {
+                    if (chunkSizeLong > MAX_HTTP_BODY_BYTES ||
+                        out.size().toLong() > MAX_HTTP_BODY_BYTES - chunkSizeLong
+                    ) {
                         throw IllegalArgumentException("payload_too_large")
                     }
-                    val chunkSize = chunkSizeLong.toInt()
-                    val buf = ByteArray(chunkSize)
-                    var got = 0
-                    while (got < chunkSize) {
-                        val n = input.read(buf, got, chunkSize - got)
+                    var remaining = chunkSizeLong.toInt()
+                    while (remaining > 0) {
+                        val want = minOf(remaining, scratch.size)
+                        val n = input.read(scratch, 0, want)
                         if (n <= 0) throw java.io.EOFException("unexpected_eof_in_chunk_body")
-                        got += n
+                        out.write(scratch, 0, n)
+                        remaining -= n
                     }
-                    out.write(buf, 0, got)
                     val cr = input.read()
                     val lf = if (cr == '\r'.code) input.read() else cr
                     if (cr == -1 || lf == -1) throw java.io.EOFException("unexpected_eof_after_chunk")
@@ -2223,14 +2230,16 @@ class PhoneControlDaemon(
                 String(out.toByteArray(), Charsets.UTF_8)
             } else {
                 val contentLength = (rawLenLong ?: 0L).toInt()
-                val bodyBytes = ByteArray(contentLength)
-                var read = 0
-                while (read < contentLength) {
-                    val n = input.read(bodyBytes, read, contentLength - read)
+                val out = java.io.ByteArrayOutputStream(minOf(contentLength, 65536))
+                val scratch = ByteArray(8192)
+                var remaining = contentLength
+                while (remaining > 0) {
+                    val n = input.read(scratch, 0, minOf(remaining, scratch.size))
                     if (n <= 0) throw java.io.EOFException("unexpected_eof_in_body")
-                    read += n
+                    out.write(scratch, 0, n)
+                    remaining -= n
                 }
-                String(bodyBytes, 0, read, Charsets.UTF_8)
+                String(out.toByteArray(), Charsets.UTF_8)
             }
             return SimpleHttpRequest(
                 method = first[0],

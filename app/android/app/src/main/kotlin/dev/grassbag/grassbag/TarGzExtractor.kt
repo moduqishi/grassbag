@@ -362,7 +362,7 @@ object TarGzExtractor {
         deleteTreeNoFollow(file)
     }
 
-    private fun sanitizeRelativePath(raw: String): String? {
+    internal fun sanitizeRelativePath(raw: String): String? {
         if (raw.indexOf('\u0000') >= 0) return null
         var s = raw
         while (s.startsWith("./")) s = s.substring(2)
@@ -373,7 +373,7 @@ object TarGzExtractor {
         return parts.joinToString("/")
     }
 
-    private fun parsePaxHeaders(bytes: ByteArray): Map<String, String> {
+    internal fun parsePaxHeaders(bytes: ByteArray): Map<String, String> {
         val map = HashMap<String, String>()
         var idx = 0
         while (idx < bytes.size) {
@@ -395,7 +395,7 @@ object TarGzExtractor {
 
     private const val MAX_METADATA_PAYLOAD_BYTES = 1024L * 1024L // 1 MiB safety cap for PAX/GNU headers
 
-    private fun readPayloadBytes(ins: InputStream, size: Long): ByteArray {
+    internal fun readPayloadBytes(ins: InputStream, size: Long): ByteArray {
         if (size < 0 || size > MAX_METADATA_PAYLOAD_BYTES) {
             throw IOException("Tar metadata payload size out of bounds: $size")
         }
@@ -404,7 +404,9 @@ object TarGzExtractor {
         var rem = size
         while (rem > 0) {
             val n = ins.read(buf, 0, minOf(rem, buf.size.toLong()).toInt())
-            if (n <= 0) break
+            if (n <= 0) {
+                throw IOException("Unexpected EOF while reading tar metadata payload ($rem bytes remaining)")
+            }
             out.write(buf, 0, n)
             rem -= n
         }

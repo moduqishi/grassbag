@@ -202,6 +202,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
     }
 
     private fun cleanupServiceState() {
+        mainHandler.removeCallbacksAndMessages(null)
         if (screenOffRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenOffRegistered = false

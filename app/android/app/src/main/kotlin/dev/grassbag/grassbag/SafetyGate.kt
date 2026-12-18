@@ -148,6 +148,7 @@ object SafetyGate {
         "password", "passcode", "密码", "支付密码", "验证码", "指纹", "人脸验证", "银行卡号"
     )
     private val shortSecretTokenRe = Regex("\\b(pin|otp|cvv|cvc)\\b", RegexOption.IGNORE_CASE)
+    private val otpDigitsRe = Regex("""\b\d{4,8}\b""")
 
     private val sensitiveActionKeywords = listOf(
         "发送", "删除", "清空", "支付", "付款", "转账", "下单", "立即购买", "提交订单",
@@ -399,8 +400,8 @@ object SafetyGate {
      * generation or another text-only chat) NEVER wipe an active phone-control turn!
      */
     fun endTurn(sessionId: String? = null, turnId: String? = null): Boolean {
-        val key = sessionId?.takeIf { it.isNotBlank() && it != "null" }
-        val tKey = turnId?.takeIf { it.isNotBlank() && it != "null" }
+        val key = sessionId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        val tKey = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
         val (removed, nowEmpty) = synchronized(turnPolicyLock) {
             val didRemove = if (key != null || tKey != null) {
                 var anyRemoved = false
@@ -536,7 +537,7 @@ object SafetyGate {
             text.contains("动态码") ||
             text.contains("校验码")
         return if (hasOtpContext) {
-            text.replace(Regex("""\b\d{4,8}\b"""), "[REDACTED_CODE]")
+            text.replace(otpDigitsRe, "[REDACTED_CODE]")
         } else {
             text
         }
@@ -545,20 +546,25 @@ object SafetyGate {
     fun isEmergencyStopped(): Boolean = emergencyStopped.get()
 
     fun isPackageBlocked(packageName: String?): Boolean {
-        if (packageName.isNullOrBlank()) return false
-        return hardDeniedPackages.contains(packageName) ||
-            packageName.contains(".bank", ignoreCase = true) ||
-            packageName.contains("mobilebank", ignoreCase = true) ||
-            packageName.contains("wallet", ignoreCase = true) ||
-            packageName.contains("alipay", ignoreCase = true) ||
-            packageName.contains("unionpay", ignoreCase = true)
+        val clean = packageName?.trim()
+        if (clean.isNullOrEmpty()) return false
+        return hardDeniedPackages.contains(clean) ||
+            clean.contains(".bank", ignoreCase = true) ||
+            clean.contains("mobilebank", ignoreCase = true) ||
+            clean.contains("wallet", ignoreCase = true) ||
+            clean.contains("alipay", ignoreCase = true) ||
+            clean.contains("unionpay", ignoreCase = true)
     }
 
-    fun isSystemWriteBlocked(packageName: String?): Boolean =
-        !packageName.isNullOrBlank() && systemWriteBlockedPackages.contains(packageName)
+    fun isSystemWriteBlocked(packageName: String?): Boolean {
+        val clean = packageName?.trim()
+        return !clean.isNullOrEmpty() && systemWriteBlockedPackages.contains(clean)
+    }
 
-    fun isConfirmEveryWritePackage(packageName: String?): Boolean =
-        !packageName.isNullOrBlank() && confirmEveryWritePackages.contains(packageName)
+    fun isConfirmEveryWritePackage(packageName: String?): Boolean {
+        val clean = packageName?.trim()
+        return !clean.isNullOrEmpty() && confirmEveryWritePackages.contains(clean)
+    }
 
     fun sensitiveActionHit(label: String?): String? {
         if (label.isNullOrBlank()) return null
@@ -748,8 +754,8 @@ object SafetyGate {
     )
 
     private fun sessionKey(sessionId: String?, turnId: String?): String =
-        sessionId?.takeIf { it.isNotBlank() && it != "null" }
-            ?: turnId?.takeIf { it.isNotBlank() && it != "null" }
+        sessionId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+            ?: turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
             ?: "default"
 
     fun recordAudit(tool: String, target: String, allowed: Boolean, reason: String) {

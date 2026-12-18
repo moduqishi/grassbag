@@ -2117,14 +2117,7 @@ class _InlineModeTrigger extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (busy)
-            SizedBox(
-              width: 10,
-              height: 10,
-              child: CircularProgressIndicator(
-                strokeWidth: 1.5,
-                valueColor: AlwaysStoppedAnimation<Color>(color),
-              ),
-            )
+            GrassBagActivityIndicator(radius: 5.5, color: color)
           else if (showBolt)
             Icon(CupertinoIcons.bolt_fill, size: 11.5, color: color)
           else if (showCheck)
@@ -2135,7 +2128,7 @@ class _InlineModeTrigger extends StatelessWidget {
               height: 6,
               decoration: BoxDecoration(shape: BoxShape.circle, color: color),
             ),
-          SizedBox(width: showBolt || showCheck ? 4 : 6),
+          SizedBox(width: busy || showBolt || showCheck ? 4 : 6),
           Text(
             label,
             maxLines: 1,
@@ -2314,14 +2307,7 @@ class _QueueModePill extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (busy)
-            SizedBox(
-              width: 10.5,
-              height: 10.5,
-              child: CircularProgressIndicator(
-                strokeWidth: 1.5,
-                valueColor: AlwaysStoppedAnimation<Color>(foreground),
-              ),
-            )
+            GrassBagActivityIndicator(radius: 5.5, color: foreground)
           else
             Icon(icon, size: 11, color: foreground),
           const SizedBox(width: 4.5),

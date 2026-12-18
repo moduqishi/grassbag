@@ -852,6 +852,120 @@ void main() {
     );
 
     testWidgets(
+      'busy queue triggers render GrassBagActivityIndicator instead of CircularProgressIndicator and respect reduceMotion',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        try {
+          for (final reduceMotion in [false, true]) {
+            // 1. Collapsed slim micro-strip (_InlineModeTrigger) busy state
+            final collapsedCtrl = _OrchestrationTestController(
+              queued: _kSingleQueueLight,
+            );
+            final collapsedCompleter = Completer<bool>();
+            collapsedCtrl.pendingPromoteCompleter = collapsedCompleter;
+
+            await tester.binding.setSurfaceSize(const Size(390, 844));
+            await tester.pumpWidget(
+              KeyedSubtree(
+                key: ValueKey('busy-collapsed-$reduceMotion'),
+                child: _wrapInteractiveDeck(
+                  collapsedCtrl,
+                  disableAnimations: reduceMotion,
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(
+              find.byKey(const ValueKey('queue-mode-pill-q-single-1')),
+            );
+            await tester.pump();
+
+            final collapsedFinder = find.descendant(
+              of: find.byKey(const ValueKey('queue-mode-pill-q-single-1')),
+              matching: find.byType(GrassBagActivityIndicator),
+            );
+            expect(collapsedFinder, findsOneWidget);
+            expect(find.byType(CircularProgressIndicator), findsNothing);
+            expect(
+              tester.widget<GrassBagActivityIndicator>(collapsedFinder).radius,
+              5.5,
+            );
+            expect(
+              tester
+                  .widget<CupertinoActivityIndicator>(
+                    find.descendant(
+                      of: collapsedFinder,
+                      matching: find.byType(CupertinoActivityIndicator),
+                    ),
+                  )
+                  .animating,
+              !reduceMotion,
+            );
+
+            collapsedCompleter.complete(false);
+            await tester.pumpAndSettle();
+            expect(collapsedFinder, findsNothing);
+
+            // 2. Expanded inline list (_QueueModePill) busy state
+            final expandedCtrl = _OrchestrationTestController(
+              queued: _kMultiQueueItems,
+            );
+            final expandedCompleter = Completer<bool>();
+            expandedCtrl.pendingPromoteCompleter = expandedCompleter;
+
+            await tester.pumpWidget(
+              KeyedSubtree(
+                key: ValueKey('busy-expanded-$reduceMotion'),
+                child: _wrapInteractiveDeck(
+                  expandedCtrl,
+                  initialExpanded: true,
+                  disableAnimations: reduceMotion,
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(
+              find.byKey(const ValueKey('queue-inline-mode-q-m-2')),
+            );
+            await tester.pump();
+
+            final expandedFinder = find.descendant(
+              of: find.byKey(const ValueKey('queue-inline-mode-q-m-2')),
+              matching: find.byType(GrassBagActivityIndicator),
+            );
+            expect(expandedFinder, findsOneWidget);
+            expect(find.byType(CircularProgressIndicator), findsNothing);
+            expect(
+              tester.widget<GrassBagActivityIndicator>(expandedFinder).radius,
+              5.5,
+            );
+            expect(
+              tester
+                  .widget<CupertinoActivityIndicator>(
+                    find.descendant(
+                      of: expandedFinder,
+                      matching: find.byType(CupertinoActivityIndicator),
+                    ),
+                  )
+                  .animating,
+              !reduceMotion,
+            );
+
+            expandedCompleter.complete(false);
+            await tester.pumpAndSettle();
+            expect(expandedFinder, findsNothing);
+            expect(tester.takeException(), isNull);
+          }
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          await tester.binding.setSurfaceSize(null);
+        }
+      },
+    );
+
+    testWidgets(
       '320pt narrow screen with 1.5x textScale renders expanded orchestration with zero overflow',
       (tester) async {
         final ctrl = _OrchestrationTestController(queued: _kMultiQueueItems);

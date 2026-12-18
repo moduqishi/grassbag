@@ -187,26 +187,29 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                         ),
                       if (surfaces.isNotEmpty) ...[
                         SizedBox(
-                          height: 46,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            clipBehavior: Clip.none,
-                            physics: const BouncingScrollPhysics(),
-                            itemCount: surfaces.length,
-                            separatorBuilder: (_, __) => const SizedBox(width: 8),
-                            itemBuilder: (_, i) {
-                              final meta = surfaces[i];
-                              final selected = meta.id == _activeViewId;
-                              return Center(
-                                child: GrassBagFilterChip(
-                                  label: meta.title,
-                                  selected: selected,
-                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7.5),
-                                  fontSize: 13,
-                                  onTap: () => select(i),
-                                ),
-                              );
-                            },
+                          height: 44,
+                          child: _SduiEdgeFadeMask(
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              clipBehavior: Clip.none,
+                              padding: const EdgeInsets.only(right: 18),
+                              physics: const BouncingScrollPhysics(),
+                              itemCount: surfaces.length,
+                              separatorBuilder: (_, __) => const SizedBox(width: 8),
+                              itemBuilder: (_, i) {
+                                final meta = surfaces[i];
+                                final selected = meta.id == _activeViewId;
+                                return Center(
+                                  child: GrassBagFilterChip(
+                                    label: meta.title,
+                                    selected: selected,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7.5),
+                                    fontSize: 13,
+                                    onTap: () => select(i),
+                                  ),
+                                );
+                              },
+                            ),
                           ),
                         ),
                         const SizedBox(height: 14),
@@ -230,12 +233,10 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                               ],
                             ),
                             child: (_loading && activeView == null)
-                                ? GrassBagCard(
+                                ? _SduiFramelessLoadingPill(
                                     key: const ValueKey('sdui-loading'),
-                                    padding: const EdgeInsets.symmetric(vertical: 36),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(color: t.primary),
-                                    ),
+                                    label: '正在加载扩展面板…',
+                                    topSpacer: surfaces.isNotEmpty ? 96 : 168,
                                   )
                                 : (activeView != null
                                     ? SduiNodeRenderer(
@@ -245,7 +246,8 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                         onAction: invoke,
                                       onCopied: (val) => ctrl.showToast('已复制：$val', tone: ToastTone.info),
                                     )
-                                  : GrassBagEmptyStateCard(
+                                  : _SduiFramelessEmptyHero(
+                                      key: const ValueKey('sdui-empty-hero'),
                                       icon: CupertinoIcons.square_grid_2x2,
                                       title: surfaces.isNotEmpty ? '加载面板失败' : '暂无扩展面板',
                                       subtitle: surfaces.isNotEmpty
@@ -254,6 +256,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                       actionLabel: '重新加载',
                                       actionIcon: CupertinoIcons.refresh,
                                       tier: state.glassTier,
+                                      topSpacer: surfaces.isNotEmpty ? 92 : 148,
                                       onAction: () => _loadCurrent(refreshSurfaces: true, silent: false),
                                     )),
                           ),
@@ -310,6 +313,191 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
         ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Pure alpha [ShaderMask] fading horizontal scroll overflow at the trailing edge.
+class _SduiEdgeFadeMask extends StatelessWidget {
+  const _SduiEdgeFadeMask({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) => const LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [Colors.white, Colors.white, Colors.transparent],
+        stops: [0.0, 0.88, 1.0],
+      ).createShader(bounds),
+      child: child,
+    );
+  }
+}
+
+/// Frameless floating neutral frosted loading capsule positioned directly on
+/// the atmospheric canvas with zero boxy wrapper card.
+class _SduiFramelessLoadingPill extends StatelessWidget {
+  const _SduiFramelessLoadingPill({
+    super.key,
+    required this.label,
+    required this.topSpacer,
+  });
+
+  final String label;
+  final double topSpacer;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.05)!.withValues(alpha: 0.72)
+            : Colors.white.withValues(alpha: 0.80));
+
+    return Semantics(
+      label: label,
+      liveRegion: true,
+      child: Padding(
+        padding: EdgeInsets.only(top: topSpacer, bottom: 32),
+        child: Center(
+          child: GrassBagFresnelGlassSurface(
+            isPill: true,
+            elevated: false,
+            paintTopSheen: false,
+            tintColor: fill,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GrassBagActivityIndicator(radius: 8, color: t.primary),
+                const SizedBox(width: 10),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: -0.15,
+                    color: t.text2,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Frameless Apple iOS 27 floating empty-state hero rendered directly on the
+/// page canvas with zero enclosing box: 70dp neutral frosted superellipse badge
+/// + crisp title + single-line subtitle + floating translucent capsule action.
+class _SduiFramelessEmptyHero extends StatelessWidget {
+  const _SduiFramelessEmptyHero({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.actionLabel,
+    required this.actionIcon,
+    required this.tier,
+    required this.topSpacer,
+    required this.onAction,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String actionLabel;
+  final IconData actionIcon;
+  final GrassBagGlassTier tier;
+  final double topSpacer;
+  final VoidCallback onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final badgeFill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.075)
+            : Colors.white.withValues(alpha: 0.80));
+    final badgeBorder = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide(
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.11)
+                : const Color(0x180E1E32),
+            width: 0.5,
+          );
+    final iconColor = t.isDark ? Color.lerp(t.primary, Colors.white, 0.22)! : t.primary;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(24, topSpacer, 24, 36),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              key: const ValueKey('sdui-empty-hero-badge'),
+              width: 70,
+              height: 70,
+              alignment: Alignment.center,
+              decoration: ShapeDecoration(
+                color: badgeFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(21),
+                  side: badgeBorder,
+                ),
+              ),
+              child: Icon(icon, size: 30, color: iconColor),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 17.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.3,
+                color: t.text,
+              ),
+            ),
+            const SizedBox(height: 6),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 260),
+              child: Text(
+                subtitle,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.42,
+                  color: t.text3,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            GrassBagSecondaryGlassButton(
+              label: actionLabel,
+              icon: actionIcon,
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              tier: tier,
+              accentForeground: true,
+              onTap: onAction,
+            ),
+          ],
         ),
       ),
     );

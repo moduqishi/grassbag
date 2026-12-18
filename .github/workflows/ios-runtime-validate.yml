@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -47,7 +47,7 @@ jobs:
     env:
       IOS_RUNTIME_REVIEWED_BUILD_COMMIT: ${{ vars.IOS_RUNTIME_REVIEWED_BUILD_COMMIT }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

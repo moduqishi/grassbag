@@ -69,14 +69,23 @@ jobs:
           flutter build web --release
 
   runtime_shims:
-    name: Android Runtime Shims (node --test)
+    name: Runtime Shims & iOS Validation (node + python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: node --test runtime/shims/*.test.mjs
+      - name: Test Android runtime shims
+        run: node --test runtime/shims/*.test.mjs
+      - name: Test iOS runtime shims
+        run: node --test runtime/shims/ios/*.test.mjs
+      - name: Validate iOS runtime lock metadata
+        run: python3 -B .github/ios-runtime/runtime_validation.py validate
+      - name: Run iOS runtime validation unit tests
+        run: python3 -B -m unittest discover -s .github/ios-runtime -p 'test_*.py'
+      - name: Run iOS runtime QA unit tests
+        run: python3 -B -m unittest discover -s tools/ios-runtime-qa -p 'test_*.py'
 
   android_build:
     name: Android Kotlin & APK Build (arm64 debug)
@@ -112,6 +121,9 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -123,6 +135,8 @@ jobs:
         run: |
           flutter pub get
           flutter build macos --release
+      - name: Build lean runtime overlays for iOS assets
+        run: bash runtime/scripts/build-ios-runtime-bundle.sh --thin --github-repo "${{ github.repository }}"
       - name: Build Universal iOS & iPadOS UIKit & Metal Release app (no codesign)
         working-directory: app
         run: |

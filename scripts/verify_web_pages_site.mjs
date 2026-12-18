@@ -60,6 +60,14 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
   { label: '颠覆', regex: /颠覆/ },
+  { label: '光学', regex: /光学/ },
+  { label: '折射', regex: /折射/ },
+  { label: '色散', regex: /色散/ },
+  { label: '外观材质', regex: /外观材质/ },
+  { label: '液态玻璃', regex: /液态玻璃/ },
+  { label: '光学丝绸', regex: /光学丝绸/ },
+  { label: '长出真实玻璃', regex: /长出真实玻璃/ },
+  { label: '外观与主题', regex: /外观与主题/ },
 ];
 
 function extractVisibleTextFromHtml(html) {

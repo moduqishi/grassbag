@@ -6,6 +6,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gbridge_client/gbridge_client.dart'
+    show NormalizedTurn, NormalizedUserMessage, NoticeStep, ToolStep;
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
@@ -168,7 +170,9 @@ GrassBagAppState _seedFlagshipState(
   GrassBagGlassTier glassTier = GrassBagGlassTier.frosted,
   bool withActiveDraft = true,
   bool withSessions = true,
+  bool withPendingBackgroundSession = true,
   String? activeSessionId,
+  List<NormalizedTurn> turns = const [],
 }) {
   final now = DateTime.now().millisecondsSinceEpoch;
   const host = ManagedHost(
@@ -257,7 +261,7 @@ GrassBagAppState _seedFlagshipState(
             workspaceName: wsApi.name,
             cwd: wsApi.path,
             updatedAt: now - 45 * 60 * 1000,
-            pendingApproval: true,
+            pendingApproval: withPendingBackgroundSession,
           ),
           ChatSessionItem(
             id: 'sess-5',
@@ -307,6 +311,7 @@ GrassBagAppState _seedFlagshipState(
     modelEffort: '深度',
     sessions: sessions,
     activeSessionId: activeSessionId,
+    turns: turns,
     sessionGroupMode: SessionGroupMode.workspace,
     pendingAttachments: attachments,
     tipIndex: 0,
@@ -599,5 +604,276 @@ void main() {
       container.dispose();
       await tester.pump(const Duration(seconds: 2));
     });
+
+    List<NormalizedTurn> buildRichLiveTurns() {
+      return const [
+        NormalizedTurn(
+          turnId: 'turn-live-1',
+          stableKey: 'turn-live-1',
+          status: 'completed',
+          userMessage: NormalizedUserMessage(
+            id: 'u-live-1',
+            text: '请帮我核查顶部悬浮导航、底部输入栏与侧边栏在滚动经过高亮代码块和彩色气泡时的液态玻璃透底折射表现。',
+          ),
+          steps: [
+            ToolStep(
+              callId: 'call-read-1',
+              name: 'read_file',
+              title: '读取 grassbag_shell.dart · 顶部悬浮玻璃层',
+              status: 'completed',
+              summary: '已定位 GrassBagGlassBarLayer 与底部 scrim 透明度配置',
+              durationMs: 280,
+            ),
+            ToolStep(
+              callId: 'call-read-2',
+              name: 'read_file',
+              title: '读取 composer_bar.dart · 悬浮输入栏胶囊',
+              status: 'completed',
+              summary: '已核对 BackdropFilter sigma 26 与 Fresnel 微边',
+              durationMs: 190,
+            ),
+          ],
+          assistantText: '''
+已定位影响液态玻璃实景通透度的三个关键参数，并将悬浮层透明度校准至原生 iOS 27 区间：
+
+```dart
+final liveTint = t.isDark
+    ? Color.lerp(t.cardSolid, const Color(0xFF0E1726), 0.30)!
+        .withValues(alpha: 0.44)
+    : Colors.white.withValues(alpha: 0.56);
+
+const double navSigma = 18.0;
+const double composerSigma = 18.0;
+const String glassProfile = "iOS 27 Liquid Glass · Live Backdrop";
+final backdrop = BackdropFilter(
+  filter: ui.ImageFilter.blur(sigmaX: navSigma, sigmaY: composerSigma),
+  child: GrassBagFresnelGlassSurface(tintColor: liveTint),
+);
+```
+
+这样当消息流滚动到悬浮胶囊背后时，既保持前景文字高对比度，又能自然透出背后的色彩光晕。
+''',
+        ),
+        NormalizedTurn(
+          turnId: 'turn-live-2',
+          stableKey: 'turn-live-2',
+          status: 'completed',
+          userMessage: NormalizedUserMessage(
+            id: 'u-live-2',
+            text: '把侧边栏抽屉覆盖在活跃对话上时的透底模糊和背景遮罩压暗比例也一并校准，确保一眼看清真实的液态玻璃层次！',
+          ),
+          steps: [
+            ToolStep(
+              callId: 'call-edit-1',
+              name: 'edit_file',
+              title: '更新 sessions_drawer.dart · 28pt 柔焦透底面板',
+              status: 'completed',
+              summary: '深色 0.50 / 浅色 0.62 柔焦玻璃 + 3×18 主题选中竖条',
+              durationMs: 420,
+            ),
+            NoticeStep(
+              level: 'warn',
+              text: '提示：侧边栏遮罩压暗从 48% 下调至 22%，避免先压暗背景再模糊导致发灰。',
+            ),
+          ],
+          assistantText: '''
+同步校准了三处滚动透底细节并完成 390pt 窄屏实景复核：
+
+```swift
+// iOS 27 Liquid Glass optical calibration
+struct LiquidChromeMetrics {
+    static let lightAlpha: Double = 0.58
+    static let darkAlpha: Double  = 0.48
+    static let blurSigma: Double  = 26.0
+    static let drawerSigma: Double = 28.0
+}
+```
+
+- **顶部悬浮导航**：取消过厚顶雾遮挡，让彩色气泡与工具状态卡直接滚入胶囊后方。
+- **底部悬浮输入栏**：保留纯 Alpha 附件渐隐，同时清晰透出下方代码块的高亮色彩。
+''',
+        ),
+        NormalizedTurn(
+          turnId: 'turn-live-3',
+          stableKey: 'turn-live-3',
+          status: 'completed',
+          userMessage: NormalizedUserMessage(
+            id: 'u-live-3',
+            text: '很好！再输出一段终端构建检查结果与 JSON 指标，验证底部输入栏压在彩色内容上方时的文字清晰度。',
+          ),
+          steps: [
+            ToolStep(
+              callId: 'call-test-1',
+              name: 'run_tests',
+              title: 'flutter test · 360 项回归与窄屏布局检查',
+              status: 'completed',
+              summary: '360/360 passed · 0 analyzer issues · 5/5 invariants',
+              durationMs: 1240,
+            ),
+          ],
+          assistantText: '''
+实景构建与质量门禁指标已汇总：
+
+```json
+{
+  "glassTier": "liquid",
+  "navBar": { "sigma": 24, "lightAlpha": 0.60, "darkAlpha": 0.48 },
+  "composer": { "sigma": 26, "lightAlpha": 0.58, "darkAlpha": 0.48 },
+  "drawer": { "sigma": 28, "lightAlpha": 0.62, "darkAlpha": 0.50 },
+  "qualityGate": "3/3 green"
+}
+```
+
+所有关键交互键与无障碍语义保持 100% 兼容，无任何裁切或脏阴影。
+''',
+        ),
+      ];
+    }
+
+    Future<void> scrollChatToMidContent(WidgetTester tester, double fraction) async {
+      final scrollables = find.byType(Scrollable);
+      for (final elem in scrollables.evaluate()) {
+        final state = (elem as StatefulElement).state;
+        if (state is ScrollableState &&
+            state.widget.axisDirection == AxisDirection.down &&
+            state.position.maxScrollExtent > 120.0) {
+          final target = (state.position.maxScrollExtent * fraction).clamp(
+            0.0,
+            state.position.maxScrollExtent,
+          );
+          state.position.jumpTo(target);
+          break;
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+
+    testWidgets(
+      'Live Active Chat Glass Light (390x844) shows real BackdropFilter refraction behind top nav & composer',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        _configurePhoneViewport(tester);
+        final container = ProviderContainer();
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = _seedFlagshipState(
+          container.read(appProvider),
+          glassTier: GrassBagGlassTier.liquid,
+          activeSessionId: 'sess-1',
+          withPendingBackgroundSession: false,
+          turns: buildRichLiveTurns(),
+        );
+        ctrl.setComposerDraftForActiveHost(
+          '继续检查 @app/lib/ui/chat/composer_bar.dart:L12-L48 的透光效果',
+        );
+
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          _wrapTestApp(
+            const GrassBagShell(),
+            container: container,
+            boundaryKey: boundaryKey,
+            brightness: Brightness.light,
+            glassTier: GrassBagGlassTier.liquid,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        await scrollChatToMidContent(tester, 0.36);
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('composer-pill')), findsOneWidget);
+        await _maybeSaveScreenshot(tester, boundaryKey, 'u5-live-glass-light.png');
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        container.dispose();
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
+
+    testWidgets(
+      'Live Active Chat Glass Dark (390x844) shows real BackdropFilter refraction behind top nav & composer',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        _configurePhoneViewport(tester);
+        final container = ProviderContainer();
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = _seedFlagshipState(
+          container.read(appProvider),
+          glassTier: GrassBagGlassTier.liquid,
+          activeSessionId: 'sess-1',
+          withPendingBackgroundSession: false,
+          turns: buildRichLiveTurns(),
+        );
+        ctrl.setComposerDraftForActiveHost(
+          '继续检查 @app/lib/ui/chat/composer_bar.dart:L12-L48 的透光效果',
+        );
+
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          _wrapTestApp(
+            const GrassBagShell(),
+            container: container,
+            boundaryKey: boundaryKey,
+            brightness: Brightness.dark,
+            glassTier: GrassBagGlassTier.liquid,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        await scrollChatToMidContent(tester, 0.36);
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('composer-pill')), findsOneWidget);
+        await _maybeSaveScreenshot(tester, boundaryKey, 'u5-live-glass-dark.png');
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        container.dispose();
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
+
+    testWidgets(
+      'Live Floating Drawer over Active Chat Dark (390x844) shows translucent blur over live chat bubbles & code',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      (tester) async {
+        _configurePhoneViewport(tester);
+        final container = ProviderContainer();
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = _seedFlagshipState(
+          container.read(appProvider),
+          glassTier: GrassBagGlassTier.liquid,
+          activeSessionId: 'sess-1',
+          withPendingBackgroundSession: false,
+          withActiveDraft: false,
+          turns: buildRichLiveTurns(),
+        );
+
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          _wrapTestApp(
+            const GrassBagShell(),
+            container: container,
+            boundaryKey: boundaryKey,
+            brightness: Brightness.dark,
+            glassTier: GrassBagGlassTier.liquid,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 700));
+        await scrollChatToMidContent(tester, 0.36);
+
+        // Open the real floating Liquid Glass phone drawer directly on top of the active chat!
+        await tester.tap(find.byKey(const ValueKey('top-left-false')));
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 650));
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('drawer-new-chat-btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('drawer-host-name')), findsOneWidget);
+        await _maybeSaveScreenshot(tester, boundaryKey, 'u5-live-drawer-dark.png');
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        container.dispose();
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
   });
 }

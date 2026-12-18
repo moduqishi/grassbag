@@ -2550,16 +2550,21 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     }
 
     // Phone floating Apple Liquid Glass Drawer:
-    // - Frosted tier: true translucent BackdropFilter blur + native GrassBagFresnelGlassSurface
-    //   (aligned with approved Command Palette PR #71 so the atmospheric canvas glows softly through!)
-    // - Liquid / Solid tier: native GrassBagGlass sheet platter.
+    // - Liquid & Frosted tiers (non-Kyant): real BackdropFilter(sigma: 16) blur + crystal
+    //   translucent GrassBagFresnelGlassSurface so live colorful chat bubbles & code blocks
+    //   behind the open drawer glow softly through while foreground titles stay WCAG legible!
+    // - Android Kyant Liquid / Solid / High Contrast: native GrassBagGlass sheet platter.
     final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
     final highContrast = MediaQuery.highContrastOf(context);
+    final useLiveBackdropDrawer =
+        effectiveTier != GrassBagGlassTier.solid &&
+        !highContrast &&
+        !GrassBagGlassConfig.useKyantLiquidEngine;
     final Widget drawerSurface;
-    if (effectiveTier == GrassBagGlassTier.frosted && !highContrast) {
+    if (useLiveBackdropDrawer) {
       final drawerTint = t.isDark
-          ? Color.lerp(t.cardSolid, t.bgTop, 0.18)!.withValues(alpha: 0.62)
-          : Color.lerp(Colors.white, t.bgTop, 0.12)!.withValues(alpha: 0.78);
+          ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!.withValues(alpha: 0.38)
+          : Colors.white.withValues(alpha: 0.54);
       drawerSurface = DecoratedBox(
         decoration: ShapeDecoration(
           shape: RoundedSuperellipseBorder(
@@ -2577,7 +2582,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(28),
           child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+            filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
             child: GrassBagFresnelGlassSurface(
               borderRadius: 28,
               elevated: false,

@@ -437,65 +437,58 @@ class ChatEmptyState extends ConsumerWidget {
     final staticWorkspaceAndSetup = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        GrassBagSpringTap(
-          pressedScale: 0.965,
-          borderRadius: 999,
-          enablePointerGlow: false,
-          haptic: true,
+        GrassBagGlassPillButton(
+          tier: state.glassTier,
+          height: compactStage ? 34 : 36,
+          padding: EdgeInsets.symmetric(horizontal: compactStage ? 13.5 : 15),
           onTap: state.isTemporaryChat
               ? () => ctrl.exitTemporaryChat()
               : () => (state.activeWorkspace.isEmpty &&
                       (isHostTransientConnecting || state.hydratingDomains))
                   ? showHostQuickSheet(context, ref)
                   : showWorkspaceSheet(context, ref),
-          child: _EmptyGlassSurface(
-            isPill: true,
-            height: compactStage ? 34 : 36,
-            elevated: true,
-            padding: EdgeInsets.symmetric(horizontal: compactStage ? 13.5 : 15),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (state.isTemporaryChat) ...[
-                  Icon(CupertinoIcons.eye_slash_fill, size: 14.0, color: t.dusk),
-                  const SizedBox(width: 6.5),
-                ] else if (isLocalTransientBooting ||
-                    (isHostTransientConnecting && state.activeWorkspace.isNotEmpty)) ...[
-                  GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
-                  const SizedBox(width: 6.5),
-                ] else ...[
-                  Icon(CupertinoIcons.folder_fill, size: 14.0, color: t.primary),
-                  const SizedBox(width: 6.5),
-                ],
-                Flexible(
-                  child: Text(
-                    state.isTemporaryChat
-                        ? '退出临时聊天'
-                        : (state.activeWorkspace.isEmpty
-                            ? ((isLocalTransientBooting ||
-                                    isHostTransientConnecting ||
-                                    state.hydratingDomains)
-                                ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
-                                : '选择工作区')
-                            : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.8,
-                      fontWeight: FontWeight.w500,
-                      letterSpacing: -0.15,
-                      color: state.isTemporaryChat ? t.dusk : t.text,
-                    ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (state.isTemporaryChat) ...[
+                Icon(CupertinoIcons.eye_slash_fill, size: 14.0, color: t.dusk),
+                const SizedBox(width: 6.5),
+              ] else if (isLocalTransientBooting ||
+                  (isHostTransientConnecting && state.activeWorkspace.isNotEmpty)) ...[
+                GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
+                const SizedBox(width: 6.5),
+              ] else ...[
+                Icon(CupertinoIcons.folder_fill, size: 14.0, color: t.primary),
+                const SizedBox(width: 6.5),
+              ],
+              Flexible(
+                child: Text(
+                  state.isTemporaryChat
+                      ? '退出临时聊天'
+                      : (state.activeWorkspace.isEmpty
+                          ? ((isLocalTransientBooting ||
+                                  isHostTransientConnecting ||
+                                  state.hydratingDomains)
+                              ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
+                              : '选择工作区')
+                          : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.8,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: -0.15,
+                    color: state.isTemporaryChat ? t.dusk : t.text,
                   ),
                 ),
-                const SizedBox(width: 4.5),
-                Icon(
-                  state.isTemporaryChat ? CupertinoIcons.xmark_circle_fill : CupertinoIcons.chevron_down,
-                  size: state.isTemporaryChat ? 13.0 : 11.0,
-                  color: state.isTemporaryChat ? t.dusk.withValues(alpha: 0.8) : t.text3,
-                ),
-              ],
-            ),
+              ),
+              const SizedBox(width: 4.5),
+              Icon(
+                state.isTemporaryChat ? CupertinoIcons.xmark_circle_fill : CupertinoIcons.chevron_down,
+                size: state.isTemporaryChat ? 13.0 : 11.0,
+                color: state.isTemporaryChat ? t.dusk.withValues(alpha: 0.8) : t.text3,
+              ),
+            ],
           ),
         ),
         SizedBox(height: setupGap),
@@ -1736,7 +1729,6 @@ class _EmptyGlassSurface extends StatelessWidget {
     this.elevated = false,
     this.subtleFill = false,
     this.hovered = false,
-    this.height,
     this.padding,
   });
 
@@ -1746,7 +1738,6 @@ class _EmptyGlassSurface extends StatelessWidget {
   final bool elevated;
   final bool subtleFill;
   final bool hovered;
-  final double? height;
   final EdgeInsetsGeometry? padding;
 
   @override
@@ -1774,7 +1765,6 @@ class _EmptyGlassSurface extends StatelessWidget {
               side: BorderSide(color: t.sepStrong, width: 1.0),
             );
       return Container(
-        height: height,
         padding: padding,
         decoration: ShapeDecoration(color: fill, shape: shape),
         child: child,
@@ -1786,7 +1776,6 @@ class _EmptyGlassSurface extends StatelessWidget {
       isPill: isPill,
       elevated: elevated,
       paintTopSheen: false,
-      height: height,
       padding: padding,
       tintColor: fill,
       clipBehavior: Clip.antiAlias,

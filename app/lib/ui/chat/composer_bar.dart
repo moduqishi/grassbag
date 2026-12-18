@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -8269,17 +8270,37 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       child: c,
                                     ),
                                   ),
-                                  child: GrassBagGlass(
-                                    key: const ValueKey('composer-pill'),
-                                    tier: state.glassTier,
-                                    borderRadius: 28,
-                                    elevated: true,
-                                    // Keep live glass behind the editor's own ink.
-                                    androidForegroundLegibility: widget.immersiveBackdrop,
-                                    useCardQuality: false,
-                                    interactiveGlow: false,
-                                    padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
-                                    child: Column(
+                                  child: Builder(
+                                    builder: (pillCtx) {
+                                      final composerTier = resolveEffectiveGlassTier(
+                                        pillCtx,
+                                        state.glassTier,
+                                      );
+                                      final useLiveFrost =
+                                          composerTier != GrassBagGlassTier.solid &&
+                                          !GrassBagGlassConfig.useKyantLiquidEngine;
+                                      final liveTint = useLiveFrost
+                                          ? (t.isDark
+                                              ? Color.lerp(
+                                                  t.cardSolid,
+                                                  const Color(0xFF101929),
+                                                  0.25,
+                                                )!
+                                                  .withValues(alpha: 0.34)
+                                              : Colors.white.withValues(alpha: 0.48))
+                                          : null;
+                                      final Widget glassPill = GrassBagGlass(
+                                        key: const ValueKey('composer-pill'),
+                                        tier: state.glassTier,
+                                        borderRadius: 28,
+                                        elevated: true,
+                                        // Keep live glass behind the editor's own ink.
+                                        androidForegroundLegibility: widget.immersiveBackdrop,
+                                        useCardQuality: false,
+                                        interactiveGlow: false,
+                                        tintColor: liveTint,
+                                        padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
+                                        child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     if ((widget.editingContextNotifier?.value == null
@@ -10106,7 +10127,47 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                           ),
                         ],
                       ),
-                    ),
+                    );
+                                      if (!useLiveFrost) return glassPill;
+                                      final blurSigma =
+                                          composerTier == GrassBagGlassTier.liquid ? 14.0 : 12.0;
+                                      return DecoratedBox(
+                                        decoration: ShapeDecoration(
+                                          shape: RoundedSuperellipseBorder(
+                                            borderRadius: BorderRadius.circular(28),
+                                          ),
+                                          shadows: [
+                                            BoxShadow(
+                                              color: t.isDark
+                                                  ? const Color(0x2C060B15)
+                                                  : const Color(0x140E2238),
+                                              blurRadius: 22,
+                                              spreadRadius: -4,
+                                              offset: const Offset(0, 8),
+                                            ),
+                                          ],
+                                        ),
+                                        child: ClipRSuperellipse(
+                                          borderRadius: BorderRadius.circular(28),
+                                          child: BackdropFilter(
+                                            filter: ui.ImageFilter.blur(
+                                              sigmaX: blurSigma,
+                                              sigmaY: blurSigma,
+                                            ),
+                                            child: CustomPaint(
+                                              foregroundPainter: GrassBagFresnelRimPainter(
+                                                isDark: t.isDark,
+                                                borderRadius: 28,
+                                                frosted: true,
+                                                paintTopSheen: false,
+                                              ),
+                                              child: glassPill,
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
                                 ),
                               ),
                   ),

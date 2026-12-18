@@ -606,7 +606,12 @@ class MiniAppFileSandbox {
       throw FileSystemException('沙盒根目录越界，拒绝执行卸载清理', rootDir.path);
     }
 
-    final entityType = await FileSystemEntity.type(rootDir.path, followLinks: false);
+    // Fast-path existence check via lstat (followLinks: false) before dispatching
+    // async dart:io work. When no sandbox exists on disk (the common case for
+    // mini-apps that never touched FileManager, as well as widget tests running
+    // inside FakeAsync), returning immediately avoids awaiting real OS I/O inside
+    // GbMiniAppRegistry's serialized _write queue.
+    final entityType = FileSystemEntity.typeSync(rootDir.path, followLinks: false);
     if (entityType == FileSystemEntityType.notFound) return;
 
     if (!await baseDir.exists()) return;

@@ -8,6 +8,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 class SubagentsPage extends ConsumerStatefulWidget {
@@ -41,7 +42,7 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
   void _openPromptSheet(BuildContext context, SubagentItem sub) {
     if (!ref.read(appProvider).isDshConnected) {
       ref.read(appProvider.notifier).showToast(
-            '当前未连接到 DSH 主机，请先恢复连接后再发送补充指令',
+            '当前未连接主机，请先恢复连接后再发送补充指令',
             tone: ToastTone.warn,
           );
       return;
@@ -97,7 +98,6 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
-    final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
     final botPad = metrics.bottomSafeInset;
@@ -126,7 +126,12 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
                       slivers: [
                         SliverPadding(
-                          padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            topPad + 76,
+                            16,
+                            state.subagents.isEmpty ? 0 : 40 + botPad,
+                          ),
                           sliver: SliverMainAxisGroup(
                             slivers: [
                               if (state.connectionPhase != ConnectionPhase.connected)
@@ -152,39 +157,7 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                     ),
                                   ),
                                 ),
-                              if (state.subagents.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
-                                  ),
-                                )
-                              else if (state.subagents.isEmpty)
-                                SliverToBoxAdapter(
-                                  child: GrassBagEmptyStateCard(
-                                    icon: CupertinoIcons.arrow_branch,
-                                    title: '暂无协作子代理',
-                                    subtitle: '复杂调研、重构或审查时，助手可派出多个子代理并行处理。',
-                                    actionLabel: '去对话试试多代理协作',
-                                    actionIcon: CupertinoIcons.paperplane_fill,
-                                    primaryAction: true,
-                                    onAction: () {
-                                      ctrl.prefillComposerPrompt(
-                                        '/teamwork 并行分析项目结构、找出关键问题并整理优化方案',
-                                      );
-                                      if (Navigator.of(context).canPop()) {
-                                        Navigator.of(context).popUntil((r) => r.isFirst);
-                                      }
-                                    },
-                                    secondaryActionLabel: '刷新状态',
-                                    secondaryActionIcon: CupertinoIcons.refresh,
-                                    onSecondaryAction: () => unawaited(ctrl.refreshSubagentsOnly()),
-                                    tier: state.glassTier,
-                                  ),
-                                )
-                              else
+                              if (state.subagents.isNotEmpty)
                                 SliverList.builder(
                                   itemCount: state.subagents.length,
                                   itemBuilder: (_, idx) {
@@ -241,6 +214,49 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                             ],
                           ),
                         ),
+                        if (state.subagents.isEmpty && _initialLoading)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: const Align(
+                                alignment: Alignment(0, -0.34),
+                                child: GrassBagFeatureSkeletonList(
+                                  preset: GrassBagFeatureSkeletonPreset.subagent,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (state.subagents.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: Align(
+                                alignment: const Alignment(0, -0.34),
+                                child: GrassBagFeatureEmptyCard(
+                                  icon: CupertinoIcons.arrow_branch,
+                                  title: '暂无协作子代理',
+                                  subtitle: '复杂调研、重构或审查时，助手可派出多个子代理并行处理。',
+                                  actionLabel: '去对话试试多代理协作',
+                                  actionIcon: CupertinoIcons.paperplane_fill,
+                                  primaryAction: true,
+                                  onAction: () {
+                                    ctrl.prefillComposerPrompt(
+                                      '/teamwork 并行分析项目结构、找出关键问题并整理优化方案',
+                                    );
+                                    if (Navigator.of(context).canPop()) {
+                                      Navigator.of(context).popUntil((r) => r.isFirst);
+                                    }
+                                  },
+                                  secondaryActionLabel: '刷新状态',
+                                  secondaryActionIcon: CupertinoIcons.refresh,
+                                  onSecondaryAction: () => unawaited(ctrl.refreshSubagentsOnly()),
+                                  tier: state.glassTier,
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -349,32 +365,18 @@ class SubagentLineageCard extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 7),
-                        GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          tintColor: statusColor.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (isRunning || isPending) ...[
-                                GrassBagStatusDot(
-                                  color: statusColor,
-                                  size: 6,
-                                  pulsing: true,
-                                ),
-                                const SizedBox(width: 5),
-                              ],
-                              Text(
-                                statusLabel,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: statusColor,
-                                ),
-                              ),
-                            ],
-                          ),
+                        GrassBagFeatureStatusPill(
+                          label: statusLabel,
+                          tone: isRunning
+                              ? GrassBagFeatureStatusTone.primary
+                              : (isPending || isInterrupted
+                                  ? GrassBagFeatureStatusTone.warning
+                                  : (isFailed
+                                      ? GrassBagFeatureStatusTone.danger
+                                      : GrassBagFeatureStatusTone.success)),
+                          showDot: isRunning || isPending,
+                          pulsing: isRunning || isPending,
+                          compact: true,
                         ),
                       ],
                     ),

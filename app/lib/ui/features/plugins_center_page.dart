@@ -9,6 +9,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/official_web_page.dart';
 import 'plugin_detail_page.dart';
@@ -36,15 +37,24 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
   final TextEditingController _installedSearchCtrl = TextEditingController();
   final TextEditingController _marketSearchCtrl = TextEditingController();
   final Set<String> _busyPluginIds = <String>{};
+  bool _initialLoading = false;
   Timer? _filterTimer;
   Timer? _searchTimer;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        unawaited(ref.read(appProvider.notifier).refreshPluginsAndCordis(silent: true));
+    final initState = ref.read(appProvider);
+    if (initState.plugins.where((p) => !p.isHiddenCore).isEmpty &&
+        initState.connectionPhase == ConnectionPhase.connected) {
+      _initialLoading = true;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      try {
+        await ref.read(appProvider.notifier).refreshPluginsAndCordis(silent: true);
+      } finally {
+        if (mounted && _initialLoading) setState(() => _initialLoading = false);
       }
     });
   }
@@ -264,8 +274,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                                       GrassBagStatusBanner(
                                         tone: GrassBagBannerTone.warn,
                                         icon: CupertinoIcons.wifi_exclamationmark,
-                                        title: '未连接到 DSH 主机',
-                                        message: '插件详情、市场安装与有界面插件操作均运行在已连接的 DSH 主机上。',
+                                        title: '未连接主机',
+                                        message: '插件详情、市场安装与有界面插件均运行在已连接主机上。',
                                         borderRadius: 18,
                                         padding: const EdgeInsets.all(12),
                                         trailing: GrassBagSecondaryGlassButton(
@@ -365,7 +375,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                       useOwnLayer: false,
                       onTap: () {
                         if (!state.isDshConnected) {
-                          ctrl.showToast('当前未连接到 DSH 主机，请先恢复连接后再安装插件', tone: ToastTone.warn);
+                          ctrl.showToast('当前未连接主机，请先恢复连接后再安装插件', tone: ToastTone.warn);
                           return;
                         }
                         _openCustomInstallSheet(context);
@@ -482,8 +492,12 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         ),
         const SizedBox(height: 14),
 
-        if (filtered.isEmpty) ...[
-          GrassBagEmptyStateCard(
+        if (visiblePlugins.isEmpty && _initialLoading) ...[
+          const GrassBagFeatureSkeletonList(
+            preset: GrassBagFeatureSkeletonPreset.plugin,
+          ),
+        ] else if (filtered.isEmpty) ...[
+          GrassBagFeatureEmptyCard(
             icon: CupertinoIcons.square_stack_3d_up,
             title: visiblePlugins.isEmpty ? '暂未发现可用插件' : '没有匹配的插件',
             subtitle: visiblePlugins.isEmpty
@@ -491,6 +505,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 : '尝试清除筛选条件或切换搜索关键词。',
             actionLabel: visiblePlugins.isEmpty ? '浏览插件市场' : '清除筛选',
             actionIcon: visiblePlugins.isEmpty ? CupertinoIcons.bag : CupertinoIcons.clear_circled,
+            primaryAction: visiblePlugins.isEmpty,
             tier: state.glassTier,
             onAction: () {
               if (visiblePlugins.isEmpty) {
@@ -704,7 +719,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                   GrassBagPageRoute<void>(
                     builder: (_) => OfficialWebPage(
                       hostName: state.activeHost.name,
-                      customTitle: 'DSH 网页版插件中心',
+                      customTitle: '网页版插件中心',
                       navKind: 'plugins',
                     ),
                   ),
@@ -877,19 +892,27 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           ),
           if (p.hasInteractiveUi) ...[
             const SizedBox(width: 6),
-            _MiniTag(label: '界面', color: t.primary, bg: t.primarySoft),
+            const GrassBagFeatureStatusPill(
+              label: '界面',
+              tone: GrassBagFeatureStatusTone.primary,
+              compact: true,
+            ),
           ],
           if (p.updateAvailable && p.latestVersion != null) ...[
             const SizedBox(width: 5),
-            _MiniTag(
+            GrassBagFeatureStatusPill(
               label: '可更新 v${p.latestVersion}',
-              color: t.ok,
-              bg: t.okSoft,
+              tone: GrassBagFeatureStatusTone.success,
+              compact: true,
             ),
           ],
           if (p.hasError || failedCount > 0) ...[
             const SizedBox(width: 5),
-            _MiniTag(label: '异常', color: t.err, bg: t.errSoft),
+            const GrassBagFeatureStatusPill(
+              label: '异常',
+              tone: GrassBagFeatureStatusTone.danger,
+              compact: true,
+            ),
           ],
         ],
       ),
@@ -960,7 +983,11 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     },
             )
           else if (p.isManagementRequired)
-            _MiniTag(label: '核心保护', color: t.warn, bg: t.warnSoft)
+            const GrassBagFeatureStatusPill(
+              label: '核心保护',
+              tone: GrassBagFeatureStatusTone.warning,
+              compact: true,
+            )
           else
             GrassBagGlassSwitch(
               value: p.enabled,
@@ -1147,19 +1174,24 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         ),
       ),
       if (state.searchingMarket && state.marketPlugins.isEmpty)
-        SliverToBoxAdapter(
+        const SliverToBoxAdapter(
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 40),
-            child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
+            padding: EdgeInsets.only(top: 28),
+            child: GrassBagFeatureSkeletonList(
+              preset: GrassBagFeatureSkeletonPreset.plugin,
+            ),
           ),
         )
       else if (state.marketPlugins.isEmpty)
         SliverToBoxAdapter(
-          child: GrassBagEmptyStateCard(
-            icon: CupertinoIcons.bag,
-            title: '暂无匹配插件',
-            subtitle: '可尝试更换搜索词、切换市场索引源，或点击右上角「+」通过包名 / Git 地址直接安装。',
-            tier: state.glassTier,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 20),
+            child: GrassBagFeatureEmptyCard(
+              icon: CupertinoIcons.bag,
+              title: '暂无匹配插件',
+              subtitle: '可尝试更换搜索词、切换市场索引源，或点击右上角「+」通过包名 / Git 地址直接安装。',
+              tier: state.glassTier,
+            ),
           ),
         )
       else ...[
@@ -1265,10 +1297,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     onTap: () => unawaited(ctrl.updatePluginBundle(item.name, version: item.version)),
                   )
                 else if (isInstalled)
-                  _MiniTag(
+                  GrassBagFeatureStatusPill(
                     label: item.installedVersion != null ? '已装 v${item.installedVersion}' : '已安装',
-                    color: t.ok,
-                    bg: t.okSoft,
+                    tone: GrassBagFeatureStatusTone.success,
+                    compact: true,
                   )
                 else
                   GrassBagPrimaryGlassButton(
@@ -1296,9 +1328,17 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 runSpacing: 4,
                 children: [
                   if (item.category != null)
-                    _MiniTag(label: item.category!, color: t.primary, bg: t.primarySoft),
+                    GrassBagFeatureStatusPill(
+                      label: item.category!,
+                      tone: GrassBagFeatureStatusTone.primary,
+                      compact: true,
+                    ),
                   for (final lbl in item.labels.take(4))
-                    _MiniTag(label: lbl, color: t.text2, bg: t.fill2),
+                    GrassBagFeatureStatusPill(
+                      label: lbl,
+                      tone: GrassBagFeatureStatusTone.neutral,
+                      compact: true,
+                    ),
                 ],
               ),
             ],
@@ -1475,14 +1515,29 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     GrassBagController ctrl,
     GrassBagTokens t,
   ) {
+    if (state.dynamicCordis.isEmpty && _initialLoading) {
+      return const [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.only(top: 72),
+            child: GrassBagFeatureSkeletonList(
+              preset: GrassBagFeatureSkeletonPreset.plugin,
+            ),
+          ),
+        ),
+      ];
+    }
     if (state.dynamicCordis.isEmpty) {
       return [
         SliverToBoxAdapter(
-          child: GrassBagEmptyStateCard(
-            icon: CupertinoIcons.bolt_circle,
-            title: '暂无动态模块',
-            subtitle: '由智能体按需动态定义并加载的运行时扩展会实时展示在此，支持启停与移除。',
-            tier: state.glassTier,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 56),
+            child: GrassBagFeatureEmptyCard(
+              icon: CupertinoIcons.bolt_circle,
+              title: '暂无动态模块',
+              subtitle: '由智能体按需动态定义并加载的运行时扩展会实时展示在此，支持启停与移除。',
+              tier: state.glassTier,
+            ),
           ),
         ),
       ];
@@ -1521,11 +1576,21 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            'ID: ${item.id} · ${running ? '运行中' : item.status}',
-                            style: TextStyle(fontSize: 12, color: running ? t.ok : t.text3),
+                            'ID: ${item.id}',
+                            style: TextStyle(fontSize: 12, color: t.text3),
                           ),
                         ],
                       ),
+                    ),
+                    const SizedBox(width: 8),
+                    GrassBagFeatureStatusPill(
+                      label: running ? '运行中' : item.status,
+                      tone: running
+                          ? GrassBagFeatureStatusTone.success
+                          : GrassBagFeatureStatusTone.neutral,
+                      showDot: running,
+                      pulsing: running,
+                      compact: true,
                     ),
                   ],
                 ),
@@ -1601,32 +1666,6 @@ class _FilterPill extends StatelessWidget {
       onTap: onTap,
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
       fontSize: 12.5,
-    );
-  }
-}
-
-class _MiniTag extends StatelessWidget {
-  const _MiniTag({
-    required this.label,
-    required this.color,
-    required this.bg,
-  });
-
-  final String label;
-  final Color color;
-  final Color bg;
-
-  @override
-  Widget build(BuildContext context) {
-    return GrassBagFresnelGlassSurface(
-      isPill: true,
-      innerWell: true,
-      tintColor: bg,
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-      child: Text(
-        label,
-        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
-      ),
     );
   }
 }
@@ -2186,10 +2225,12 @@ class _PluginInventorySheetBodyState extends ConsumerState<_PluginInventorySheet
                     ),
                   ),
                   if (item['enabled'] != null)
-                    _MiniTag(
+                    GrassBagFeatureStatusPill(
                       label: item['enabled'] == true ? '启用' : '停用',
-                      color: item['enabled'] == true ? t.ok : t.text3,
-                      bg: item['enabled'] == true ? t.okSoft : t.fill1,
+                      tone: item['enabled'] == true
+                          ? GrassBagFeatureStatusTone.success
+                          : GrassBagFeatureStatusTone.neutral,
+                      compact: true,
                     ),
                 ],
               ),

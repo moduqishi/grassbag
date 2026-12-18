@@ -1264,13 +1264,6 @@ export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
       reason: '待收口：读取对话偏好命名空间待迁移至 KernelSettingsPort',
     },
   ],
-  [
-    'app/lib/ui/settings/settings_page.dart',
-    {
-      literals: new Set(['@deepseek-ai/dsh', 'mcp-manager', 'agent-loop', '~/.dsh/']),
-      reason: '待收口：主设置页残留命名空间/安装提示待迁移至 AgentKernelPort',
-    },
-  ],
 ]);
 
 function walkDartFiles(absDir, out = []) {

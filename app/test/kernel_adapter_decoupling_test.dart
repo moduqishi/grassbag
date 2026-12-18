@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gbridge_client/gbridge_client.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/kernel/agent_kernel_port.dart';
 import 'package:grassbag/kernel/dsh/dsh_auth_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_bundle_policy.dart';
@@ -18,13 +19,22 @@ import 'package:grassbag/kernel/kernel_models.dart';
 import 'package:grassbag/services/diagnostics_report.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart'
-    show ActiveCordisRunRequest, DshSettingsNamespace, PluginItem, appProvider;
+    show
+        ActiveCordisRunRequest,
+        ConnectionPhase,
+        DshSettingsNamespace,
+        GrassBagController,
+        ManagedHost,
+        PluginItem,
+        appProvider;
 import 'package:grassbag/state/dsh_catalog.dart' as compat_catalog;
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/turn_process_widget.dart';
 import 'package:grassbag/ui/features/plugin_detail_page.dart';
 import 'package:grassbag/ui/sdui/schemastery_form.dart';
+import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:grassbag/ui/web/web_ssl_utils.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Minimal non-DSH mock kernel used to verify that UI components like
 /// [SchemasteryForm] operate purely on [AgentKernelPort] & [FormFieldSpec] IR.
@@ -52,7 +62,7 @@ class _MockAltKernelAdapter implements AgentKernelPort {
   KernelAuthPolicy get authPolicy => DshAuthPolicy.instance;
 
   @override
-  KernelSettingsPort get settingsPort => DshSettingsPort.instance;
+  KernelSettingsPort get settingsPort => const _MockAltSettingsPort();
 
   @override
   KernelBundlePolicy get bundlePolicy => DshBundlePolicy.instance;
@@ -1193,15 +1203,252 @@ void main() {
     });
   });
 
-  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4 + R4-A5)', () {
-    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) + Phase 4 (R4-A5) guarded files:
+  group('Phase 5 (R5-A6) settings_page kernel decoupling', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      GrassBagStorage.instance.resetCacheForTest();
+      GrassBagController.disableAutoAppUpdateCheck = true;
+    });
+
+    tearDown(() {
+      GrassBagController.disableAutoAppUpdateCheck = false;
+      GrassBagStorage.instance.resetCacheForTest();
+    });
+
+    test('KernelRuntimeDescriptor and AgentKernelPortHelpers expose complete settings/host metadata', () {
+      const dsh = DshKernelAdapter.instance;
+      expect(dsh.corePackageName, '@deepseek-ai/dsh');
+      expect(dsh.mcpExtensionId, 'mcp-manager');
+      expect(dsh.agentLoopExtensionId, 'agent-loop');
+      expect(dsh.webSearchExtensionId, 'web');
+      expect(dsh.subagentExtensionId, 'subagent');
+      expect(dsh.kernelShortName, 'DSH');
+      expect(dsh.accountDisplayName, 'DeepSeek');
+      expect(dsh.accountBadgeLabel, 'DS');
+      expect(dsh.accountSectionTitle, 'DeepSeek 账号');
+      expect(dsh.coreSettingsGroupTitle, 'DSH 核心设置');
+      expect(dsh.capabilitiesGroupTitle, 'DSH 能力与扩展');
+      expect(dsh.rawSettingsSectionTitle, '全部 DSH 原始配置');
+      expect(dsh.desktopAppDisplayName, 'DeepSeek Harness');
+      expect(dsh.desktopBundleName, 'DeepSeek Harness.app');
+      expect(dsh.desktopCoreLabel, 'DSH Desktop');
+      expect(dsh.desktopProfilePathHint, '~/.dsh/profiles/desktop');
+      expect(dsh.cliBinaryName, 'dsh');
+      expect(dsh.cliWebCommand, 'dsh web');
+      expect(dsh.configDirName, '.dsh');
+      expect(dsh.containerConfigDirPath, '/root/.dsh');
+      expect(dsh.isCoreSettingsManifestGroup('dsh'), isTrue);
+      expect(dsh.isCoreSettingsManifestGroup('core'), isTrue);
+      expect(dsh.isCoreSettingsManifestGroup('capabilities'), isFalse);
+      expect(dsh.formatHostAddressPlaceholder(), 'http://192.168.x.x:3080 或 https://dsh.example.com');
+      expect(dsh.formatLocalHostTitle(), '本机 DSH');
+      expect(dsh.formatOptionalHelperTitle(), '可选：安装连接助手 (dsh-gbridge)');
+      expect(dsh.formatUpgradeBridgePluginToast(), contains('dsh-gbridge'));
+
+      const AgentKernelPort alt = _MockAltKernelAdapter();
+      expect(alt.corePackageName, '@acme/alt-agent');
+      expect(alt.mcpExtensionId, 'alt-mcp');
+      expect(alt.agentLoopExtensionId, 'alt-loop');
+      expect(alt.webSearchExtensionId, 'alt-web');
+      expect(alt.subagentExtensionId, 'alt-subagent');
+      expect(alt.kernelShortName, 'AltAgent');
+      expect(alt.accountDisplayName, 'AltAgent');
+      expect(alt.accountBadgeLabel, 'AL');
+      expect(alt.accountSectionTitle, 'AltAgent 账号');
+      expect(alt.coreSettingsGroupTitle, 'AltAgent 核心设置');
+      expect(alt.capabilitiesGroupTitle, 'AltAgent 能力与扩展');
+      expect(alt.rawSettingsSectionTitle, '全部 AltAgent 原始配置');
+      expect(alt.desktopAppDisplayName, 'Alt Agent Runtime');
+      expect(alt.desktopBundleName, 'Alt Agent Runtime.app');
+      expect(alt.desktopCoreLabel, 'AltAgent Desktop');
+      expect(alt.desktopProfilePathHint, '~/.alt-agent/profiles/desktop');
+      expect(alt.cliBinaryName, 'alt-agent');
+      expect(alt.cliWebCommand, 'alt-agent web');
+      expect(alt.configDirName, '.alt-agent');
+      expect(alt.containerConfigDirPath, '/root/.alt-agent');
+      expect(alt.isCoreSettingsManifestGroup('alt-agent'), isTrue);
+      expect(alt.isCoreSettingsManifestGroup('core'), isTrue);
+      expect(alt.isCoreSettingsManifestGroup('dsh'), isFalse);
+      expect(
+        alt.formatHostAddressPlaceholder(),
+        'http://192.168.x.x:3080 或 https://alt-agent.example.com',
+      );
+      expect(alt.formatLocalHostTitle(), '本机 AltAgent');
+      expect(alt.formatOptionalHelperTitle(), '可选：安装连接助手 (alt-bridge)');
+      expect(alt.formatUpgradeBridgePluginToast(), contains('alt-bridge'));
+      expect(alt.formatUpgradeBridgePluginToast(), isNot(contains('dsh')));
+    });
+
+    testWidgets('SettingsPage renders default DSH copy and switches cleanly to custom non-DSH kernel with zero DSH leakage', (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(412, 920);
+      addTearDown(tester.view.reset);
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(appProvider.notifier);
+      ctrl.setGlassTier(GrassBagGlassTier.solid);
+      ctrl.state = ctrl.state.copyWith(
+        connectionPhase: ConnectionPhase.connected,
+        hosts: [
+          ctrl.state.localHost.copyWith(online: true, bridged: true, dshVersion: '1.4.0-alt'),
+        ],
+        activeHostId: 'local',
+        dshNamespaces: const [
+          DshSettingsNamespace(
+            ns: 'alt-web',
+            title: 'Alt Web',
+            group: 'capabilities',
+            subtitle: '',
+            schema: {},
+            value: {'searchProvider': 'brave'},
+          ),
+          DshSettingsNamespace(
+            ns: 'alt-subagent',
+            title: 'Alt Subagent',
+            group: 'capabilities',
+            subtitle: '',
+            schema: {},
+            value: {'maxDepth': 4},
+          ),
+          DshSettingsNamespace(
+            ns: 'alt-loop',
+            title: 'Alt Loop',
+            group: 'capabilities',
+            subtitle: '',
+            schema: {},
+            value: {'maxParallelToolCalls': 6},
+          ),
+          DshSettingsNamespace(
+            ns: 'alt-mcp',
+            title: 'Alt MCP',
+            group: 'capabilities',
+            subtitle: '',
+            schema: {},
+            value: {
+              'servers': {
+                'fs': {'command': 'npx'},
+                'git': {'command': 'npx'},
+              },
+            },
+          ),
+        ],
+      );
+
+      Widget buildSettings({
+        SettingsSection? initialSection,
+        String? initialHostDetailId,
+      }) {
+        return UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+            home: SettingsPage(
+              key: ValueKey('settings-$initialSection-$initialHostDetailId'),
+              initialSection: initialSection,
+              initialHostDetailId: initialHostDetailId,
+              onOpenWebUi: () {},
+            ),
+          ),
+        );
+      }
+
+      // 1. Default DSH kernel preserves existing root settings copy
+      await tester.pumpWidget(buildSettings());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('DeepSeek 账号'), findsOneWidget);
+      expect(find.text('DS'), findsOneWidget);
+      expect(find.text('DSH 核心设置'), findsOneWidget);
+      expect(find.text('DSH 能力与扩展'), findsOneWidget);
+
+      // 2. Switching to custom non-DSH kernel removes all DSH/DeepSeek copy and reads custom extension namespaces
+      ctrl.state = ctrl.state.copyWith(
+        kernel: const _MockAltKernelAdapter(),
+        containerToolkits: const [],
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('AltAgent 账号'), findsOneWidget);
+      expect(find.text('AL'), findsOneWidget);
+      expect(find.text('AltAgent 核心设置'), findsOneWidget);
+      expect(find.text('AltAgent 能力与扩展'), findsOneWidget);
+      expect(find.text('brave'), findsOneWidget);
+      expect(find.text('深度 4 · 并发 6'), findsOneWidget);
+      expect(find.text('2 个服务'), findsOneWidget);
+      expect(find.textContaining('DSH'), findsNothing);
+      expect(find.textContaining('DeepSeek'), findsNothing);
+
+      // 3. Diagnostics section under custom non-DSH kernel
+      await tester.pumpWidget(buildSettings(initialSection: SettingsSection.diagnostics));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('本机 AltAgent'), findsOneWidget);
+      expect(find.text('全部 AltAgent 原始配置'), findsOneWidget);
+      expect(find.textContaining('DSH'), findsNothing);
+      expect(find.textContaining('DeepSeek'), findsNothing);
+
+      // 4. Account section under custom non-DSH kernel
+      await tester.pumpWidget(buildSettings(initialSection: SettingsSection.account));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('AltAgent 账号'), findsOneWidget);
+      expect(find.text('AL'), findsOneWidget);
+      expect(find.text('登录 AltAgent 账号'), findsOneWidget);
+      expect(find.textContaining('DSH'), findsNothing);
+      expect(find.textContaining('DeepSeek'), findsNothing);
+
+      // 5. Local host detail under custom non-DSH kernel
+      await tester.pumpWidget(buildSettings(initialSection: SettingsSection.local));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('AltAgent 引擎版本'), findsOneWidget);
+      expect(find.textContaining('DSH'), findsNothing);
+      expect(find.textContaining('DeepSeek'), findsNothing);
+      expect(find.textContaining('@deepseek-ai/dsh'), findsNothing);
+      expect(find.textContaining('~/.dsh/'), findsNothing);
+
+      // 6. Remote host detail under custom non-DSH kernel
+      const remoteHost = ManagedHost(
+        id: 'alt-remote',
+        isLocal: false,
+        name: 'AltBox',
+        address: 'http://192.168.1.99:3080',
+        latency: '5ms',
+        online: true,
+        bridged: false,
+        directMode: true,
+        dshVersion: '1.4.0-alt',
+      );
+      ctrl.state = ctrl.state.copyWith(
+        hosts: [ctrl.state.localHost, remoteHost],
+        activeHostId: remoteHost.id,
+      );
+      await tester.pumpWidget(
+        buildSettings(
+          initialSection: SettingsSection.hosts,
+          initialHostDetailId: remoteHost.id,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('直连原版 AltAgent 1.4.0-alt · 无需在远程安装插件'), findsOneWidget);
+      expect(find.textContaining('DSH'), findsNothing);
+      expect(find.textContaining('dsh web'), findsNothing);
+      expect(find.textContaining('dsh-gbridge'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4 + R4-A5 + R5-A6)', () {
+    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) + Phase 4 (R4-A5) + Phase 5 (R5-A6) guarded files:
     /// kernel-agnostic contracts, core state/models, settings/model UI, sheets,
     /// presets/plugin detail, web auth, inbox, diagnostics, turn_process_widget,
-    /// and native_bridge.
+    /// native_bridge, and settings_page.
     ///
-    /// Remaining follow-up files (Rule 5 allowlist compressed to 2 entries):
+    /// Remaining follow-up files (Rule 5 allowlist compressed to 1 entry):
     ///   - [ ] `lib/ui/chat/composer_bar.dart`
-    ///   - [ ] `lib/ui/settings/settings_page.dart`
+    ///   - [x] `lib/ui/settings/settings_page.dart`
     ///   - [x] `lib/ui/chat/turn_process_widget.dart`
     ///   - [x] `lib/services/native_bridge.dart`
     ///   - [x] `lib/ui/features/presets_manager_page.dart`
@@ -1215,6 +1462,7 @@ void main() {
       'lib/ui/sdui/schemastery_form.dart',
       'lib/state/app_state.dart',
       'lib/state/domain_models.dart',
+      'lib/ui/settings/settings_page.dart',
       'lib/ui/settings/model_config_view.dart',
       'lib/ui/settings/dsh_settings_surface.dart',
       'lib/ui/settings/dsh_dynamic_sections.dart',
@@ -1279,11 +1527,12 @@ void main() {
       }
     });
 
-    test('kernel contracts and decoupled Phase 2/3/4 UI/service/model files never import concrete DSH adapters', () {
+    test('kernel contracts and decoupled Phase 2/3/4/5 UI/service/model files never import concrete DSH adapters', () {
       for (final relPath in const [
         'lib/kernel/agent_kernel_port.dart',
         'lib/kernel/kernel_models.dart',
         'lib/state/domain_models.dart',
+        'lib/ui/settings/settings_page.dart',
         'lib/ui/settings/model_config_view.dart',
         'lib/ui/settings/dsh_settings_surface.dart',
         'lib/ui/settings/dsh_dynamic_sections.dart',
@@ -1322,6 +1571,38 @@ void main() {
       // Native MethodChannel contracts MUST remain intact
       expect(nativeBridgeSrc.contains("'mac.discoverLocalDsh'"), isTrue);
       expect(nativeBridgeSrc.contains("'mac.installCliCore'"), isTrue);
+    });
+
+    test('settings_page avoids hardcoded DSH/DeepSeek/bridge display copy and delegates to AgentKernelPort', () {
+      final settingsSrc = resolveAppFile('lib/ui/settings/settings_page.dart');
+      for (final forbidden in const [
+        "'DSH 核心设置'",
+        "'DSH 能力与扩展'",
+        "'全部 DSH 原始配置'",
+        "'本机 DSH'",
+        "'DeepSeek 账号'",
+        "'DeepSeek Harness.app'",
+        'dsh-gbridge',
+        'dsh web',
+        '/root/.dsh',
+        '~/.dsh/',
+        '@deepseek-ai/dsh',
+        'mcp-manager',
+        'agent-loop',
+      ]) {
+        expect(
+          settingsSrc.contains(forbidden),
+          isFalse,
+          reason: 'settings_page.dart must not hardcode "$forbidden"; route through state.kernel.',
+        );
+      }
+      expect(settingsSrc.contains('kernel.coreSettingsGroupTitle'), isTrue);
+      expect(settingsSrc.contains('kernel.capabilitiesGroupTitle'), isTrue);
+      expect(settingsSrc.contains('kernel.rawSettingsSectionTitle'), isTrue);
+      expect(settingsSrc.contains('kernel.corePackageName'), isTrue);
+      expect(settingsSrc.contains('kernel.mcpExtensionId'), isTrue);
+      expect(settingsSrc.contains('kernel.agentLoopExtensionId'), isTrue);
+      expect(settingsSrc.contains('kernel.desktopProfilePathHint'), isTrue);
     });
 
     test('plugin_detail_page never hardcodes bridge package identifier directly', () {
@@ -1370,4 +1651,59 @@ class _CustomCookieAuthPolicy implements KernelAuthPolicy {
   @override
   KernelAuthGuidance buildAuthGuidance({String? hostAddress}) =>
       const KernelAuthGuidance(title: 'Alt Login', summary: 'Sign in');
+}
+
+class _MockAltSettingsPort implements KernelSettingsPort {
+  const _MockAltSettingsPort();
+
+  @override
+  String namespaceFor(SettingsDomain domain) => switch (domain) {
+        SettingsDomain.webSearch => 'alt-web',
+        SettingsDomain.subagent => 'alt-subagent',
+        SettingsDomain.agentLoop => 'alt-loop',
+        SettingsDomain.mcpManager => 'alt-mcp',
+        _ => DshSettingsPort.instance.namespaceFor(domain),
+      };
+
+  @override
+  SettingsDomain? domainForNamespace(String namespaceId) => switch (namespaceId.trim()) {
+        'alt-web' => SettingsDomain.webSearch,
+        'alt-subagent' => SettingsDomain.subagent,
+        'alt-loop' => SettingsDomain.agentLoop,
+        'alt-mcp' => SettingsDomain.mcpManager,
+        _ => DshSettingsPort.instance.domainForNamespace(namespaceId),
+      };
+
+  @override
+  String dynamicOptionKey(SettingsDomain domain, String fieldKey) =>
+      '${namespaceFor(domain)}.$fieldKey';
+
+  @override
+  List<String> get conversationSectionNamespaces =>
+      DshSettingsPort.instance.conversationSectionNamespaces;
+
+  @override
+  List<String> get agentRuntimeSectionNamespaces =>
+      const ['alt-subagent', 'alt-loop'];
+
+  @override
+  bool isModelProviderNamespace(String namespaceId) =>
+      DshSettingsPort.instance.isModelProviderNamespace(namespaceId);
+
+  @override
+  bool isWebExtensionNamespace(String namespaceId) =>
+      namespaceId.startsWith('alt-web-');
+
+  @override
+  bool requiresLiveDomainHydration(String namespaceId) =>
+      namespaceId == 'alt-mcp' ||
+      DshSettingsPort.instance.requiresLiveDomainHydration(namespaceId);
+
+  @override
+  SettingsNamespaceCategory classifyNamespaceCategory(String namespaceId) =>
+      DshSettingsPort.instance.classifyNamespaceCategory(namespaceId);
+
+  @override
+  String formatMcpPluginDisabledHint() =>
+      '在插件中心启用 alt-mcp 后即可添加 MCP 服务。';
 }

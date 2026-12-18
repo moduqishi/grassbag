@@ -777,12 +777,12 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
   }
 });
 
-test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5 decoupled files and rejects re-introduced literals', () => {
+test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5/R5-A6 decoupled files and rejects re-introduced literals', () => {
   const remaining = [...LEGACY_KERNEL_LITERAL_ALLOWLIST.keys()].sort();
   assert.deepEqual(remaining, [
     'app/lib/ui/chat/composer_bar.dart',
-    'app/lib/ui/settings/settings_page.dart',
   ]);
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/settings/settings_page.dart'), false);
   assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/chat/turn_process_widget.dart'), false);
   assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/services/native_bridge.dart'), false);
 
@@ -822,6 +822,17 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5 decoupled files and r
       dir,
       'app/lib/services/native_bridge.dart',
       "const pkg = '@deepseek-ai/dsh';\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/settings/settings_page.dart',
+      [
+        "const pkg = '@deepseek-ai/dsh';",
+        "const mcp = 'mcp-manager';",
+        "const loop = 'agent-loop';",
+        "const profile = '~/.dsh/profiles/desktop';",
+        '',
+      ].join('\n'),
     );
 
     const violations = checkKernelBoundary(dir);
@@ -868,6 +879,26 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5 decoupled files and r
     assert.ok(
       violations.some(
         (v) => v.file === 'app/lib/services/native_bridge.dart' && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/settings/settings_page.dart' && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/settings/settings_page.dart' && /mcp-manager/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/settings/settings_page.dart' && /agent-loop/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/settings/settings_page.dart' && /~\/\.dsh\//.test(v.message),
       ),
     );
   } finally {

@@ -28,9 +28,18 @@ VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 MAX_PAYLOAD = 512 * 1024 * 1024
 
 
+class ValidationError(ValueError):
+    """Validation failure carrying only a hardcoded ASCII reason constant."""
+
+    def __init__(self, reason, details=()):
+        super().__init__(reason)
+        self.reason = reason
+        self.details = tuple(details)
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise ValidationError(reason)
 
 
 def fields_unique(pairs):
@@ -91,13 +100,18 @@ def allow_build(lock, lock_sha, review, environment, checkout_sha):
             "reviewed recipe is missing or does not match the new runtime lock")
 
 
-def exact_file(path, bytes_max, digest, size=None):
+def inspect_regular_file(path, bytes_max):
     require(not path.is_symlink() and path.is_file(), "expected a regular file")
     with path.open("rb") as data:
         info = os.fstat(data.fileno())
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= bytes_max
-                and (size is None or info.st_size == size), "unexpected file size")
-        require(hashlib.file_digest(data, "sha256").hexdigest() == digest, "reviewed hash mismatch")
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= bytes_max, "unexpected file size")
+        return info.st_size, hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def exact_file(path, bytes_max, digest, size=None):
+    actual_size, actual_digest = inspect_regular_file(path, bytes_max)
+    require(size is None or actual_size == size, "unexpected file size")
+    require(actual_digest == digest, "reviewed hash mismatch")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -115,7 +129,7 @@ def require_unused_tag(tag, get=anonymous_get):
     for route in ("git/ref/tags/", "releases/tags/"):
         try:
             with get("https://api.github.com/repos/" + REPO + "/" + route + tag):
-                raise ValueError("runtime tag or release already exists")
+                raise ValidationError("runtime tag or release already exists")
         except HTTPError as error:
             try:
                 require(error.code == 404, "could not confirm unused public runtime tag")
@@ -142,18 +156,48 @@ def verified_output(directory, lock):
     for key in ("schemaVersion", "runtimeTag", "platform", "arch", "githubRepo", "containerVersion",
                 "nodeVersion", "dshVersion", "dshSpec", "engineInstallPolicy"):
         require(manifest.get(key) == lock[key], "candidate metadata does not match reviewed lock")
-    require(manifest.get("delivery") == "bundled" and set(manifest["artifacts"]) == set(PAYLOADS),
+    require(manifest.get("delivery") == "bundled"
+            and isinstance(manifest.get("artifacts"), dict)
+            and set(manifest["artifacts"]) == set(PAYLOADS),
             "unexpected candidate manifest")
+    payload_mismatches = []
+    manifest_mismatches = []
     for key, name in PAYLOADS.items():
         entry = lock["artifacts"][key]
-        for field in ("filename", "bytes", "sha256"):
-            require(manifest["artifacts"][key].get(field) == entry[field], "candidate manifest hash differs")
-        exact_file(directory / name, MAX_PAYLOAD, entry["sha256"], entry["bytes"])
+        reported = manifest["artifacts"][key]
+        require(isinstance(reported, dict), "unexpected candidate manifest")
+        require(reported.get("filename") == entry["filename"], "candidate manifest hash differs")
+        actual_size, actual_digest = inspect_regular_file(directory / name, MAX_PAYLOAD)
+        manifest_matches = (
+            type(reported.get("bytes")) is int
+            and reported.get("bytes") == entry["bytes"]
+            and reported.get("sha256") == entry["sha256"]
+        )
+        file_matches = actual_size == entry["bytes"] and actual_digest == entry["sha256"]
+        if not file_matches or not manifest_matches:
+            detail = (
+                f"{key}: actual_bytes={actual_size} expected_bytes={entry['bytes']} "
+                f"actual_sha256={actual_digest} expected_sha256={entry['sha256']}"
+            )
+            if not file_matches:
+                payload_mismatches.append(detail)
+            else:
+                manifest_mismatches.append(detail)
+    if payload_mismatches:
+        raise ValidationError("candidate payload mismatch", payload_mismatches + manifest_mismatches)
+    if manifest_mismatches:
+        raise ValidationError("candidate manifest hash differs", manifest_mismatches)
 
 
-def build(lock, review, runner_temp, base_env):
+def build(lock, review, runner_temp, base_env, on_substage=None):
+    def mark(name):
+        if on_substage is not None:
+            on_substage(name)
+
+    mark("unused-tag")
     require_unused_tag(lock["runtimeTag"])
     # Never load a cache or .npmrc from another job or an external account.
+    mark("staging-check")
     staging = Path("runtime/.staging")
     require(not staging.exists() and not staging.is_symlink(), "expected a fresh isolated checkout")
     alpine = lock["alpineVersion"]
@@ -164,6 +208,7 @@ def build(lock, review, runner_temp, base_env):
         home.mkdir()
         stage_downloads = staging / "dl"
         stage_downloads.mkdir(parents=True, exist_ok=False)
+        mark("acquire-alpine")
         acquire_alpine(alpine, stage_downloads / f"alpine-minirootfs-{alpine}-aarch64.tar.gz",
                        review["alpineArchiveSha256"])
         env = {"PATH": base_env["PATH"], "HOME": str(home), "TMPDIR": str(work), "LC_ALL": "C",
@@ -172,13 +217,55 @@ def build(lock, review, runner_temp, base_env):
                "NPM_CONFIG_CACHE": str(home / "npm"), "CURL_HOME": str(home)}
         # The existing builder uses this preverified Alpine file, the pinned npm lock and npm ci.
         # Do not stream dependency logs, path names or archive contents to this public run.
+        mark("node-version")
         node = subprocess.run(["node", "--version"], env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, check=True, timeout=10)
         require(node.stdout.strip() == "v" + lock["nodeVersion"], "incorrect Node.js version")
+        mark("builder-script")
         subprocess.run(["bash", str(BUILDER), "--full", "--payloads-only", "--fetch", "--out", str(output)],
                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1200)
+        mark("verify-output")
         verified_output(output, lock)
     print("Candidate matches reviewed hashes. No output exported or published.")
+
+
+def format_failure(stage, substage, error):
+    parts = []
+    if substage is not None:
+        parts.append(f"substage={substage}")
+    details = ()
+    if isinstance(error, subprocess.CalledProcessError):
+        parts.append(f"exit={int(error.returncode)}")
+    elif isinstance(error, subprocess.TimeoutExpired):
+        parts.append("error=timeout")
+    elif isinstance(error, subprocess.SubprocessError):
+        parts.append("error=subprocess")
+    elif isinstance(error, ValidationError):
+        parts.append(f"reason={error.reason}")
+        details = error.details
+    elif isinstance(error, json.JSONDecodeError):
+        parts.append("reason=invalid metadata json")
+    elif isinstance(error, ValueError):
+        parts.append("reason=invalid value")
+    elif isinstance(error, HTTPError):
+        parts.append("error=http")
+    elif isinstance(error, OSError):
+        parts.append("error=os")
+    elif isinstance(error, KeyError):
+        parts.append("error=key")
+    elif isinstance(error, TypeError):
+        parts.append("error=type")
+    elif isinstance(error, AttributeError):
+        parts.append("error=attribute")
+    else:
+        parts.append("error=unknown")
+    message = f"Runtime verification stopped at {stage}"
+    if parts:
+        message += f" ({', '.join(parts)})"
+    message += ". Nothing published.\n"
+    if details:
+        message += "".join(line + "\n" for line in details)
+    return message
 
 
 def main():
@@ -186,6 +273,12 @@ def main():
     parser.add_argument("mode", choices=("validate", "preflight", "build"))
     args = parser.parse_args()
     stage = "lock"
+    substage = None
+
+    def set_substage(name):
+        nonlocal substage
+        substage = name
+
     try:
         lock, lock_sha = read_json(LOCK)
         revision = validate_lock(lock)
@@ -207,9 +300,9 @@ def main():
             print("Approved future recipe and committed lock match. No build performed.")
             return
         stage = "ephemeral build"
-        build(lock, review, os.environ["RUNNER_TEMP"], os.environ)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-        parser.exit(1, f"Runtime verification stopped at {stage}. Nothing published.\n")
+        build(lock, review, os.environ["RUNNER_TEMP"], os.environ, on_substage=set_substage)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        parser.exit(1, format_failure(stage, substage, error))
 
 
 if __name__ == "__main__":

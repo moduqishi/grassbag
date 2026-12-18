@@ -214,13 +214,130 @@ class RuntimeValidationTest(unittest.TestCase):
                     make_output(Path(args[-1]), lock)
                     return subprocess.CompletedProcess(args, returncode=0)
 
+                substages = []
                 original_run.side_effect = worker
                 guard.build(lock, review, root, {"PATH": "/usr/bin", "NODE_AUTH_TOKEN": "synthetic",
-                                                 "GITHUB_TOKEN": "synthetic", "MY_FAKE_SECRET": "synthetic"})
+                                                 "GITHUB_TOKEN": "synthetic", "MY_FAKE_SECRET": "synthetic"},
+                            on_substage=substages.append)
+                self.assertEqual(substages, [
+                    "unused-tag", "staging-check", "acquire-alpine",
+                    "node-version", "builder-script", "verify-output",
+                ])
                 self.assertEqual(run.call_count, 2)
                 tag_check.assert_called_once_with("ios-runtime-arm64-r2")
                 fetch.assert_called_once()
                 self.assertFalse(any(root.glob("gb-runtime-ci-*")))
+
+    def test_verified_output_reports_public_payload_diff_without_paths(self):
+        lock = example()[0]
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "secret-dir" / "out"
+            out.parent.mkdir()
+            manifest = make_output(out, lock)
+            changed = b"different engine bytes!"
+            engine_path = out / guard.PAYLOADS["engineInit"]
+            engine_path.write_bytes(changed)
+            manifest["artifacts"]["engineInit"]["bytes"] = len(changed)
+            manifest["artifacts"]["engineInit"]["sha256"] = digest(changed)
+            (out / "runtime-manifest.json").write_text(json.dumps(manifest))
+
+            with self.assertRaises(guard.ValidationError) as ctx:
+                guard.verified_output(out, lock)
+            self.assertEqual(ctx.exception.reason, "candidate payload mismatch")
+            rendered = guard.format_failure("ephemeral build", "verify-output", ctx.exception)
+            self.assertIn("substage=verify-output", rendered)
+            self.assertIn("reason=candidate payload mismatch", rendered)
+            self.assertIn(
+                f"engineInit: actual_bytes={len(changed)} expected_bytes={len(DATA['engineInit'])} "
+                f"actual_sha256={digest(changed)} expected_sha256={digest(DATA['engineInit'])}",
+                rendered,
+            )
+            self.assertNotIn("baseRootfs:", rendered)
+            self.assertNotIn("secret-dir", rendered)
+            self.assertNotIn(str(temp), rendered)
+            self.assertNotIn("ios-engine-init.gbag", rendered)
+
+            # Manifest-only mismatch when actual file bytes still match lock.
+            engine_path.write_bytes(DATA["engineInit"])
+            with self.assertRaises(guard.ValidationError) as manifest_ctx:
+                guard.verified_output(out, lock)
+            self.assertEqual(manifest_ctx.exception.reason, "candidate manifest hash differs")
+
+            # Non-dict manifest artifact entry is rejected cleanly.
+            manifest["artifacts"]["engineInit"] = "not-an-object"
+            (out / "runtime-manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaises(guard.ValidationError) as shape_ctx:
+                guard.verified_output(out, lock)
+            self.assertEqual(shape_ctx.exception.reason, "unexpected candidate manifest")
+
+    def test_format_failure_redacts_commands_paths_env_and_external_bodies(self):
+        secret = "TOP_SECRET_TOKEN_VALUE"
+        secret_path = "/Users/private/secret/path"
+        cpe = subprocess.CalledProcessError(
+            returncode=42,
+            cmd=["bash", secret_path, "--token", secret],
+            output=f"stdout {secret}",
+            stderr=f"stderr {secret_path}",
+        )
+        msg = guard.format_failure("ephemeral build", "builder-script", cpe)
+        self.assertEqual(
+            msg,
+            "Runtime verification stopped at ephemeral build (substage=builder-script, exit=42). Nothing published.\n",
+        )
+
+        http_error = HTTPError(f"https://example.invalid/{secret}", 503, secret_path, None, None)
+        try:
+            for error, expected_token in (
+                (subprocess.TimeoutExpired(cmd=[secret_path], timeout=10, output=secret), "error=timeout"),
+                (ValueError(f"{secret_path}: {secret}"), "reason=invalid value"),
+                (json.JSONDecodeError(secret, secret_path, 0), "reason=invalid metadata json"),
+                (OSError(2, f"missing {secret}", secret_path), "error=os"),
+                (KeyError(secret), "error=key"),
+                (http_error, "error=http"),
+            ):
+                with self.subTest(error=type(error).__name__):
+                    rendered = guard.format_failure("ephemeral build", "acquire-alpine", error)
+                    self.assertIn(expected_token, rendered)
+                    self.assertNotIn(secret, rendered)
+                    self.assertNotIn(secret_path, rendered)
+        finally:
+            http_error.close()
+
+    def test_build_records_failing_substage_for_main_exit_output(self):
+        lock, lock_sha, review, env = example()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            npm_lock = root / "runtime/pins" / f"dsh-{lock['dshVersion']}.package-lock.json"
+            npm_lock.parent.mkdir(parents=True)
+            npm_lock.write_bytes(b"synthetic npm lock")
+            runner_temp = root / "tmp"
+            runner_temp.mkdir()
+
+            def fail_builder(args, **options):
+                if args[0] == "node":
+                    return subprocess.CompletedProcess(args, stdout="v24.24.0\n", returncode=0)
+                raise subprocess.CalledProcessError(17, args, output="secret-out", stderr="secret-err")
+
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", ["runtime_validation.py", "build"]), \
+                 patch.object(guard, "read_json", side_effect=[(lock, lock_sha), (review, "r")]), \
+                 patch.object(guard.subprocess, "check_output", return_value=APPROVED + "\n"), \
+                 patch.dict(guard.os.environ, {**env, "PATH": "/usr/bin", "RUNNER_TEMP": str(runner_temp)}, clear=True), \
+                 patch("runtime_validation.Path", side_effect=lambda s: root / s), \
+                 patch.object(guard, "require_unused_tag"), \
+                 patch.object(guard, "acquire_alpine"), \
+                 patch.object(guard.subprocess, "run", side_effect=fail_builder), \
+                 patch.object(sys, "stderr", stderr):
+                with self.assertRaises(SystemExit) as exited:
+                    guard.main()
+            self.assertEqual(exited.exception.code, 1)
+            output = stderr.getvalue()
+            self.assertEqual(
+                output,
+                "Runtime verification stopped at ephemeral build (substage=builder-script, exit=17). Nothing published.\n",
+            )
+            self.assertNotIn("secret-out", output)
+            self.assertNotIn("secret-err", output)
 
     def test_committed_r2_lock_and_reviewed_recipe_match_exact_hashes(self):
         lock, lock_sha = guard.read_json(guard.LOCK)

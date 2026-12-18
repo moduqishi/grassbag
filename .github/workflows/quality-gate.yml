@@ -1,0 +1,119 @@
+name: Quality Gate
+
+# 轻量级快速质量门禁（目标 3~5 分钟内反馈）：
+#   1. node_and_invariants: 离线仓库不变量守卫 + Node 脚本/桥接/垫片单测 + iOS 运行时离线 Python 校验
+#   2. dart_client:         packages/gbridge-client-dart 静态分析与单元测试
+#   3. flutter_analyze:     app Flutter 静态分析
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
+      - 'LICENSE*'
+      - '.gitignore'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.41.4'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  node_and_invariants:
+    name: Node Tests & Repo Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify repository invariants
+        run: node scripts/verify_repo_invariants.mjs
+
+      - name: Run repository invariants unit tests
+        run: node --test scripts/verify_repo_invariants.test.mjs
+
+      - name: Run release script tests
+        run: npm run test:release
+
+      - name: Run dsh-gbridge tests
+        run: npm run test:bridge
+
+      - name: Run Android & iOS runtime shim tests
+        run: node --test runtime/shims/*.test.mjs runtime/shims/ios/*.test.mjs
+
+      - name: Validate iOS runtime lock metadata
+        run: python3 -B .github/ios-runtime/runtime_validation.py validate
+
+      - name: Run iOS runtime validation offline Python unit tests
+        run: python3 -B -m unittest discover -s .github/ios-runtime -p 'test_*.py'
+
+      - name: Run iOS runtime QA offline Python unit tests
+        run: python3 -B -m unittest discover -s tools/ios-runtime-qa -p 'test_*.py'
+
+  dart_client:
+    name: Dart Client (gbridge-client-dart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter & Dart SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Analyze & test packages/gbridge-client-dart
+        working-directory: packages/gbridge-client-dart
+        run: |
+          dart pub get
+          dart analyze
+          dart test
+
+  flutter_analyze:
+    name: Flutter Analyze (app)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
+
+      - name: Run Flutter pub get & analyze
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze

@@ -4,6 +4,7 @@
   "private": true,
   "description": "GrassBag monorepo tooling & release automation",
   "scripts": {
+    "test:invariants": "node scripts/verify_repo_invariants.mjs",
     "test:release": "node --test scripts/*.test.mjs",
     "test:bridge": "npm --prefix packages/dsh-gbridge test"
   }

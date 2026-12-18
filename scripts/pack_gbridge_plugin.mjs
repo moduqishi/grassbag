@@ -32,6 +32,10 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/plugin-auto-update.js',
   'package/lib/preset-manager.js',
   'package/lib/models-dev.js',
+  'package/lib/miniapp-tools.js',
+  'package/lib/miniapp-validator.js',
+  'package/lib/miniapp-scaffold.js',
+  'package/lib/miniapp-packager.js',
   'package/presets/xiaomajiang/package.json',
   'package/presets/xiaomajiang/cordis.patch.yml',
   'package/presets/xiaomajiang/preset.definition.json',
@@ -39,9 +43,28 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/skills/grassbag-miniapp-builder/SKILL.md',
   'package/locale/zh.json',
   'package/locale/en.json',
-  'package/test/dsh-contract-roundtrip.test.mjs',
-  'package/test/reliability-audit.test.mjs',
 ];
+
+export function validateTarballEntries(rawEntries) {
+  const entries = rawEntries instanceof Set ? rawEntries : new Set(rawEntries);
+  const entryList = [...entries];
+  if (entryList.some((entry) => entry.startsWith('package/test/'))) {
+    const forbiddenTests = entryList.filter((entry) => entry.startsWith('package/test/'));
+    throw new Error(
+      `dsh-gbridge.tgz must not include development test files under package/test/ (found ${forbiddenTests.length}: ${forbiddenTests.slice(0, 5).join(', ')})`,
+    );
+  }
+  for (const reqEntry of REQUIRED_TARBALL_ENTRIES) {
+    if (!entries.has(reqEntry)) {
+      throw new Error(`dsh-gbridge.tgz missing required entry: ${reqEntry}`);
+    }
+  }
+  for (const entry of entries) {
+    if (entry.includes('.DS_Store') || entry.includes('node_modules/')) {
+      throw new Error(`dsh-gbridge.tgz contains disallowed file: ${entry}`);
+    }
+  }
+}
 
 function parseArgs(argv) {
   const options = {};
@@ -84,16 +107,7 @@ export function packGbridgePlugin({
     const generatedPath = path.join(tmpDir, generated);
     const listOut = execFileSync('tar', ['-tzf', generatedPath], { encoding: 'utf8' });
     const entries = new Set(listOut.split(/\r?\n/).filter(Boolean));
-    for (const reqEntry of REQUIRED_TARBALL_ENTRIES) {
-      if (!entries.has(reqEntry)) {
-        throw new Error(`dsh-gbridge.tgz missing required entry: ${reqEntry}`);
-      }
-    }
-    for (const entry of entries) {
-      if (entry.includes('.DS_Store') || entry.includes('node_modules/')) {
-        throw new Error(`dsh-gbridge.tgz contains disallowed file: ${entry}`);
-      }
-    }
+    validateTarballEntries(entries);
 
     let finalOut;
     if (outPath) {

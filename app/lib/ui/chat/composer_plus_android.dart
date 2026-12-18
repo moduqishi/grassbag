@@ -46,11 +46,11 @@ class AndroidComposerPlus extends StatelessWidget {
       foregroundColor: GrassBagTokens.of(context).text,
       padding: EdgeInsets.symmetric(
         horizontal: tile ? 3 : 8,
-        vertical: tile ? 6 : 5,
+        vertical: tile ? 3 : 4,
       ),
       alignment: tile ? Alignment.center : AlignmentDirectional.centerStart,
       visualDensity: VisualDensity.standard,
-      minimumSize: Size(48, tile ? 54 : 48),
+      minimumSize: Size(48, tile ? 52 : 48),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
     );
@@ -81,22 +81,63 @@ class AndroidComposerPlus extends StatelessWidget {
     return a.wrap?.call(control) ?? control;
   }
 
+  Color _accentFor(GrassBagTokens t, AndroidPlusAction a) {
+    if (a.warning) return t.warn;
+    return switch (a.id) {
+      'gallery' => t.isDark ? const Color(0xFF4CA2F2) : const Color(0xFF2B7FC3),
+      'camera' => t.isDark ? const Color(0xFF7B87F5) : const Color(0xFF535EC0),
+      'file' => t.isDark ? const Color(0xFF2DC496) : const Color(0xFF1F9D63),
+      'terminal' => t.isDark ? const Color(0xFF93A3B8) : const Color(0xFF475569),
+      'reference' => t.primary,
+      'command' => t.dusk,
+      'voice' => t.isDark ? const Color(0xFFEA8F5C) : const Color(0xFFC2571A),
+      'permission' => t.isDark ? const Color(0xFF4AC885) : const Color(0xFF1F9D63),
+      'plan' => t.dusk,
+      'preset' => t.primary,
+      'miniapp' => t.primary,
+      'editor' => t.primary,
+      'team' => t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
+      'phone' => t.ok,
+      _ => t.text2,
+    };
+  }
+
   Widget _shortcut(BuildContext context, AndroidPlusAction a) {
     final t = GrassBagTokens.of(context);
+    final accent = _accentFor(t, a);
+    final wellAlpha = a.id == 'more'
+        ? (t.isDark ? 0.08 : 0.055)
+        : (t.isDark ? 0.16 : 0.11);
     return _button(
       context,
       a,
       Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(a.icon, size: 20, color: t.text),
-          const SizedBox(height: 4),
+          Container(
+            width: 31,
+            height: 31,
+            alignment: Alignment.center,
+            decoration: ShapeDecoration(
+              color: accent.withValues(alpha: wellAlpha),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: Icon(a.icon, size: 16.5, color: a.id == 'more' ? t.text2 : accent),
+          ),
+          const SizedBox(height: 3),
           Text(
             a.label,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: TextStyle(color: t.text2, fontSize: 12, height: 1.18),
+            style: TextStyle(
+              color: t.text2,
+              fontSize: 11.2,
+              fontWeight: FontWeight.w500,
+              height: 1.15,
+            ),
           ),
         ],
       ),
@@ -106,37 +147,75 @@ class AndroidComposerPlus extends StatelessWidget {
 
   Widget _row(BuildContext context, AndroidPlusAction a) {
     final t = GrassBagTokens.of(context);
+    final accent = _accentFor(t, a);
     final ink = a.warning ? t.warn : t.text2;
+    final showBadge = a.id != 'back';
     return _button(
       context,
       a,
       Row(
         children: [
-          SizedBox(width: 23, child: Icon(a.icon, size: 17, color: ink)),
-          const SizedBox(width: 8),
+          if (showBadge)
+            Container(
+              width: 28,
+              height: 28,
+              alignment: Alignment.center,
+              decoration: ShapeDecoration(
+                color: accent.withValues(alpha: t.isDark ? 0.18 : 0.11),
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(8.5),
+                ),
+              ),
+              child: Icon(a.icon, size: 14.5, color: accent),
+            )
+          else
+            SizedBox(width: 24, child: Icon(a.icon, size: 16, color: t.text2)),
+          const SizedBox(width: 10),
           Expanded(
             child: LayoutBuilder(
               builder: (context, box) {
                 final heading = Text(
                   a.label,
-                  style: TextStyle(color: t.text, fontSize: 14, height: 1.25),
+                  style: TextStyle(
+                    color: t.text,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    height: 1.25,
+                  ),
                 );
                 if (a.detail == null) return heading;
                 final multiline = a.detail!.contains('\n');
                 final stacked = multiline || box.maxWidth < 200 ||
                     MediaQuery.textScalerOf(context).scale(14) > 20;
-                final value = Text(
+                final valueText = Text(
                   a.detail!,
                   maxLines: multiline ? null : (stacked ? 2 : 1),
                   overflow: multiline ? TextOverflow.visible : TextOverflow.ellipsis,
                   textAlign: stacked ? TextAlign.start : TextAlign.end,
-                  style: TextStyle(color: ink, fontSize: 12.5, height: 1.25),
+                  style: TextStyle(
+                    color: ink,
+                    fontSize: a.warning ? 11.5 : 12.5,
+                    fontWeight: a.warning ? FontWeight.w600 : FontWeight.w500,
+                    height: 1.25,
+                  ),
                 );
+                final value = a.warning && !multiline
+                    ? Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
+                        decoration: ShapeDecoration(
+                          color: t.warnSoft,
+                          shape: RoundedSuperellipseBorder(
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                        child: valueText,
+                      )
+                    : valueText;
                 return stacked
                     ? Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [heading, value],
+                        children: [heading, const SizedBox(height: 2), value],
                       )
                     : Row(
                         children: [
@@ -202,15 +281,15 @@ class AndroidComposerPlus extends StatelessWidget {
         );
         Widget separator() => Divider(
               height: 6,
-              thickness: 0.65,
-              indent: 8,
-              endIndent: 8,
+              thickness: 0.5,
+              indent: 10,
+              endIndent: 10,
               color: t.sep,
             );
         return SingleChildScrollView(
           key: ValueKey(('android-plus-menu', showingTools)),
           primary: false,
-          padding: const EdgeInsets.fromLTRB(12, 7, 12, 7),
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 5),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: showingTools

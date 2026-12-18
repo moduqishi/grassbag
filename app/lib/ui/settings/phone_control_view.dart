@@ -81,6 +81,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
       context,
       title: '安全护栏规则',
       subtitle: '由原生层强制执行，不受免确认策略影响',
+      icon: CupertinoIcons.shield_lefthalf_fill,
       bodyBuilder: (ctx) {
         final t = GrassBagTokens.of(ctx);
         const rules = <(IconData, String, String)>[

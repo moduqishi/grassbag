@@ -6,6 +6,7 @@ import CryptoKit
 import Darwin
 import FlutterMacOS
 import Foundation
+import ImageIO
 import PDFKit
 import Photos
 import Security
@@ -933,6 +934,60 @@ private final class MacLocalPtySession {
   }
 }
 
+// MARK: - Bounded PDF LRU Cache & Safe I/O Helpers
+
+private final class MacPdfDocumentCache<Value> {
+  let capacity: Int
+  private var storage: [String: Value] = [:]
+  private var recencyOrder: [String] = []
+
+  init(capacity: Int) {
+    self.capacity = max(1, capacity)
+  }
+
+  var count: Int {
+    storage.count
+  }
+
+  func put(_ key: String, value: Value) {
+    if storage[key] != nil {
+      recencyOrder.removeAll { $0 == key }
+    }
+    storage[key] = value
+    recencyOrder.append(key)
+    while recencyOrder.count > capacity {
+      let evicted = recencyOrder.removeFirst()
+      storage.removeValue(forKey: evicted)
+    }
+  }
+
+  func get(_ key: String) -> Value? {
+    guard let value = storage[key] else { return nil }
+    if recencyOrder.last != key {
+      recencyOrder.removeAll { $0 == key }
+      recencyOrder.append(key)
+    }
+    return value
+  }
+
+  func remove(_ key: String) {
+    storage.removeValue(forKey: key)
+    recencyOrder.removeAll { $0 == key }
+  }
+
+  func removeAll() {
+    storage.removeAll()
+    recencyOrder.removeAll()
+  }
+}
+
+private enum BoundedFileReadResult {
+  case ok(Data)
+  case tooLarge(size: Int64, maxBytes: Int)
+  case notRegularFile
+  case unreadable(Error?)
+}
+
 // MARK: - Main macOS Native Bridge Plugin
 
 final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDelegate, UNUserNotificationCenterDelegate, CLLocationManagerDelegate {
@@ -954,8 +1009,23 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private var pendingLocationResults: [FlutterResult] = []
   private var locationTimeoutWork: DispatchWorkItem?
 
-  // PDFKit cache
-  private var pdfDocs: [String: PDFDocument] = [:]
+  // PDFKit serial worker queue & bounded LRU cache (off main thread)
+  private static let pdfMaxCachedDocs = 8
+  private static let pdfMinRequestedWidthPx = 120
+  private static let pdfMaxDimensionPx = 4096
+  private static let pdfMaxPixelArea = 16_000_000
+  private let pdfQueue = DispatchQueue(label: "dev.grassbag.mac.pdf", qos: .userInitiated)
+  private let pdfCache = MacPdfDocumentCache<PDFDocument>(capacity: GrassBagMacBridge.pdfMaxCachedDocs)
+
+  // Clipboard & file binary I/O serial queue and size limits (off main thread)
+  private static let clipboardMaxBytes = 32 * 1024 * 1024
+  private static let clipboardMaxRawTiffBytes = 64 * 1024 * 1024
+  private static let clipboardMaxImageDimensionPx = 8192
+  private static let clipboardMaxImagePixelArea = 36_000_000
+  private static let pickerMaxFileBytes = 64 * 1024 * 1024
+  private static let incomingScriptMaxFileBytes = 24 * 1024 * 1024
+  private let clipboardQueue = DispatchQueue(label: "dev.grassbag.mac.clipboard", qos: .userInitiated)
+  private var observersRegistered = false
 
   // Speech & WAV recording & TTS
   private var audioRecorder: AVAudioRecorder?
@@ -998,17 +1068,52 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     ttsSynth.delegate = self
   }
 
+  deinit {
+    removeNotificationObservers()
+    if let ch = methodChannel {
+      gbClearMethodChannel(ch)
+    }
+    if let ech = eventChannel {
+      if Thread.isMainThread {
+        ech.setStreamHandler(nil)
+      } else {
+        DispatchQueue.main.async {
+          ech.setStreamHandler(nil)
+        }
+      }
+    }
+    locationTimeoutWork?.cancel()
+    locationTimeoutWork = nil
+    for (_, sess) in ptySessions {
+      sess.close()
+    }
+    ptySessions.removeAll()
+  }
+
+  private func removeNotificationObservers() {
+    if observersRegistered {
+      NotificationCenter.default.removeObserver(self)
+      observersRegistered = false
+    }
+  }
+
   func attach(to controller: FlutterViewController, window: NSWindow) {
     self.flutterVC = controller
     self.mainWindow = window
     let messenger = controller.engine.binaryMessenger
 
+    if let oldChannel = self.methodChannel {
+      oldChannel.setMethodCallHandler(nil)
+    }
     let mChannel = FlutterMethodChannel(name: "dev.grassbag/native", binaryMessenger: messenger)
     mChannel.setMethodCallHandler { [weak self] call, result in
       self?.handleMethodCall(call, result: result)
     }
     self.methodChannel = mChannel
 
+    if let oldEventChannel = self.eventChannel {
+      oldEventChannel.setStreamHandler(nil)
+    }
     let eChannel = FlutterEventChannel(name: "dev.grassbag/native_events", binaryMessenger: messenger)
     eChannel.setStreamHandler(self)
     self.eventChannel = eChannel
@@ -1024,6 +1129,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
     UNUserNotificationCenter.current().delegate = self
 
+    removeNotificationObservers()
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(onWindowFullScreenChanged(_:)),
@@ -1042,6 +1148,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       name: ProcessInfo.thermalStateDidChangeNotification,
       object: nil
     )
+    observersRegistered = true
   }
 
   func handleIncomingURL(_ url: URL) {
@@ -1057,21 +1164,26 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       let ext = url.pathExtension.lowercased()
       if ["scripting", "zip", "tsx", "ts", "jsx", "js"].contains(ext) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          let accessed = url.startAccessingSecurityScopedResource()
-          defer {
-            if accessed { url.stopAccessingSecurityScopedResource() }
-          }
-          guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 24 * 1024 * 1024 else {
-            return
-          }
-          let payload: [String: Any] = [
-            "kind": "file",
-            "name": url.lastPathComponent,
-            "uri": raw,
-            "bytes": FlutterStandardTypedData(bytes: data),
-          ]
-          DispatchQueue.main.async {
-            self?.enqueueScriptingImport(payload)
+          autoreleasepool {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+              if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            guard case .ok(let data) = Self.readBoundedFileData(
+              at: url,
+              maxBytes: Self.incomingScriptMaxFileBytes
+            ), !data.isEmpty else {
+              return
+            }
+            let payload: [String: Any] = [
+              "kind": "file",
+              "name": url.lastPathComponent,
+              "uri": raw,
+              "bytes": FlutterStandardTypedData(bytes: data),
+            ]
+            DispatchQueue.main.async {
+              self?.enqueueScriptingImport(payload)
+            }
           }
         }
         return
@@ -1240,7 +1352,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     case "device.saveImage":
       saveImageMac(args: args, result: result)
     case "clipboard.readItem":
-      result(readClipboardBinaryMac())
+      readClipboardBinaryMac(result: result)
     case "qr.decodeImage":
       guard let typed = args["bytes"] as? FlutterStandardTypedData else {
         result(nil)
@@ -1255,14 +1367,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         result(["ok": false, "error": "missing_bytes"])
         return
       }
-      result(openPdf(typed.data))
+      openPdfAsync(typed.data, result: result)
     case "pdf.renderPage":
-      result(renderPdfPage(args: args))
+      renderPdfPageAsync(args: args, result: result)
     case "pdf.close":
-      if let docId = args["docId"] as? String {
-        pdfDocs.removeValue(forKey: docId)
-      }
-      result(true)
+      closePdfAsync(docId: args["docId"] as? String, result: result)
 
     // 6. LAN Discovery, Local Mac DSH Auto-Discovery, Host Info & Local IPs
     case "device.localIps":
@@ -1689,11 +1798,56 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   // MARK: - JSON Store
 
+  private static func sanitizeStoreKey(_ raw: String) -> String {
+    var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
+    while safe.contains("..") {
+      safe = safe.replacingOccurrences(of: "..", with: "_")
+    }
+    while safe.hasPrefix(".") {
+      safe.removeFirst()
+    }
+    return safe.isEmpty ? "default" : safe
+  }
+
+  private static func sanitizeFilename(_ raw: String?, fallback: String) -> String {
+    guard let input = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !input.isEmpty else {
+      return fallback
+    }
+    let filteredScalars = input
+      .replacingOccurrences(of: "\\", with: "/")
+      .unicodeScalars
+      .filter { $0.value >= 0x20 && $0.value != 0x7F }
+    let normalized = String(String.UnicodeScalarView(filteredScalars))
+    var base = (normalized as NSString).lastPathComponent
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: ":", with: "_")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if base.isEmpty || base == "." || base == ".." {
+      return fallback
+    }
+    while base.contains("..") {
+      base = base.replacingOccurrences(of: "..", with: "_")
+    }
+    while base.hasPrefix(".") {
+      base.removeFirst()
+    }
+    base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+    if base.isEmpty || base == "." || base == ".." {
+      return fallback
+    }
+    return base
+  }
+
   private func jsonStoreURL(name: String) -> URL {
-    let safe = name.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
-    let dir = appSupportDir().appendingPathComponent("json_store", isDirectory: true)
+    let dir = appSupportDir().appendingPathComponent("json_store", isDirectory: true).standardizedFileURL
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir.appendingPathComponent("\(safe).json")
+    let safe = Self.sanitizeStoreKey(name)
+    let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL
+    let dirPrefix = dir.path.hasSuffix("/") ? dir.path : dir.path + "/"
+    if candidate.path.hasPrefix(dirPrefix) {
+      return candidate
+    }
+    return dir.appendingPathComponent("default.json")
   }
 
   private func readJsonStore(name: String) -> String? {
@@ -1724,6 +1878,81 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return "application/octet-stream"
   }
 
+  private static func readBoundedFileData(at url: URL, maxBytes: Int) -> BoundedFileReadResult {
+    guard maxBytes > 0 else { return .tooLarge(size: 0, maxBytes: maxBytes) }
+    let fm = FileManager.default
+    let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+
+    // 1. Pre-flight metadata check before allocating or reading bytes
+    if let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) {
+      if values.isDirectory == true || values.isRegularFile == false {
+        return .notRegularFile
+      }
+      if let fileSize = values.fileSize, Int64(fileSize) > Int64(maxBytes) {
+        return .tooLarge(size: Int64(fileSize), maxBytes: maxBytes)
+      }
+    } else if let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path) {
+      if let fileType = attrs[.type] as? FileAttributeType, fileType != .typeRegular {
+        return .notRegularFile
+      }
+      if let sizeNum = attrs[.size] as? NSNumber, sizeNum.int64Value > Int64(maxBytes) {
+        return .tooLarge(size: sizeNum.int64Value, maxBytes: maxBytes)
+      }
+    }
+
+    // POSIX stat follows symlinks, rejects FIFOs/devices/directories, and provides exact 64-bit size
+    var st = stat()
+    if stat(resolvedURL.path, &st) == 0 {
+      let modeType = st.st_mode & S_IFMT
+      if modeType != S_IFREG {
+        return .notRegularFile
+      }
+      if Int64(st.st_size) > Int64(maxBytes) {
+        return .tooLarge(size: Int64(st.st_size), maxBytes: maxBytes)
+      }
+    }
+
+    // 2. Bounded streaming read so even growing or virtual files cannot allocate beyond maxBytes + 1
+    do {
+      let handle = try FileHandle(forReadingFrom: resolvedURL)
+      defer { try? handle.close() }
+      var buffer = Data()
+      let chunkSize = 256 * 1024
+      while true {
+        let remaining = (maxBytes + 1) - buffer.count
+        guard remaining > 0 else { break }
+        let toRead = min(chunkSize, remaining)
+        guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+          break
+        }
+        buffer.append(chunk)
+        if buffer.count > maxBytes {
+          return .tooLarge(size: Int64(buffer.count), maxBytes: maxBytes)
+        }
+      }
+      return .ok(buffer)
+    } catch {
+      return .unreadable(error)
+    }
+  }
+
+  private static func encodePngData(from cgImage: CGImage) -> Data? {
+    let mutableData = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+      mutableData as CFMutableData,
+      UTType.png.identifier as CFString,
+      1,
+      nil
+    ) else {
+      return nil
+    }
+    CGImageDestinationAddImage(dest, cgImage, nil)
+    guard CGImageDestinationFinalize(dest) else {
+      return nil
+    }
+    return mutableData as Data
+  }
+
   private func pickFileMac(mime: String, result: @escaping FlutterResult) {
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
@@ -1732,23 +1961,53 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     if mime.hasPrefix("image/") {
       panel.allowedContentTypes = [.image]
     }
-    let handler: (NSApplication.ModalResponse) -> Void = { resp in
+    let handler: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
       guard resp == .OK, let url = panel.url else {
         result(nil)
         return
       }
-      let scoped = url.startAccessingSecurityScopedResource()
-      defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-      do {
-        let data = try Data(contentsOf: url)
-        result([
-          "name": url.lastPathComponent,
-          "mimeType": self.mimeForURL(url),
-          "size": data.count,
-          "bytes": FlutterStandardTypedData(bytes: data),
-        ])
-      } catch {
-        result(["error": "读取文件失败：\(error.localizedDescription)"])
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      self.clipboardQueue.async { [weak self] in
+        autoreleasepool {
+          guard let self = self else {
+            DispatchQueue.main.async { result(nil) }
+            return
+          }
+          let scoped = url.startAccessingSecurityScopedResource()
+          defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+          switch Self.readBoundedFileData(at: url, maxBytes: Self.pickerMaxFileBytes) {
+          case .ok(let data):
+            let payload: [String: Any] = [
+              "name": url.lastPathComponent,
+              "mimeType": self.mimeForURL(url),
+              "size": data.count,
+              "bytes": FlutterStandardTypedData(bytes: data),
+            ]
+            DispatchQueue.main.async { result(payload) }
+          case .tooLarge(let size, let maxBytes):
+            let maxMb = maxBytes / (1024 * 1024)
+            DispatchQueue.main.async {
+              result([
+                "error": "文件体积超过上限（最大 \(maxMb) MB）",
+                "code": "file_too_large",
+                "size": size,
+                "maxBytes": maxBytes,
+              ])
+            }
+          case .notRegularFile:
+            DispatchQueue.main.async {
+              result(["error": "仅支持选择常规文件"])
+            }
+          case .unreadable(let err):
+            let desc = err?.localizedDescription ?? "无法读取所选文件"
+            DispatchQueue.main.async {
+              result(["error": "读取文件失败：\(desc)"])
+            }
+          }
+        }
       }
     }
     if let win = mainWindow {
@@ -1774,9 +2033,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   }
 
   private func saveOrShareFileMac(args: [String: Any], forceSavePanel: Bool, result: @escaping FlutterResult) {
-    let filename = ((args["filename"] as? String)?.isEmpty == false)
-      ? (args["filename"] as? String)!
-      : "export.bin"
+    let filename = Self.sanitizeFilename(args["filename"] as? String, fallback: "export.bin")
     let payloadData: Data
     if let typed = args["bytes"] as? FlutterStandardTypedData {
       payloadData = typed.data
@@ -1788,7 +2045,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
 
     let panel = NSSavePanel()
-    panel.nameFieldStringValue = (filename as NSString).lastPathComponent
+    panel.nameFieldStringValue = filename
     panel.canCreateDirectories = true
     let handler: (NSApplication.ModalResponse) -> Void = { resp in
       guard resp == .OK, let url = panel.url else {
@@ -1814,9 +2071,9 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       result(["ok": false, "error": "missing_bytes"])
       return
     }
-    let filename = (args["filename"] as? String) ?? "grassbag-image.png"
+    let filename = Self.sanitizeFilename(args["filename"] as? String, fallback: "grassbag-image.png")
     let panel = NSSavePanel()
-    panel.nameFieldStringValue = (filename as NSString).lastPathComponent
+    panel.nameFieldStringValue = filename
     panel.canCreateDirectories = true
     panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
     let handler: (NSApplication.ModalResponse) -> Void = { resp in
@@ -1838,38 +2095,146 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     }
   }
 
-  private func readClipboardBinaryMac() -> [String: Any]? {
-    let pb = NSPasteboard.general
-    if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-       let first = urls.first,
-       let data = try? Data(contentsOf: first),
-       data.count <= 32 * 1024 * 1024 {
+  private func readClipboardFilePayload(url: URL, maxBytes: Int) -> [String: Any]? {
+    switch Self.readBoundedFileData(at: url, maxBytes: maxBytes) {
+    case .ok(let data):
+      guard !data.isEmpty else { return nil }
       return [
-        "name": first.lastPathComponent,
-        "mimeType": mimeForURL(first),
+        "name": url.lastPathComponent,
+        "mimeType": mimeForURL(url),
         "size": data.count,
         "bytes": FlutterStandardTypedData(bytes: data),
       ]
+    case .tooLarge(let size, let limit):
+      let maxMb = limit / (1024 * 1024)
+      return [
+        "error": "file_too_large",
+        "message": "剪贴板文件体积超过上限（最大 \(maxMb) MB）",
+        "size": size,
+        "maxBytes": limit,
+      ]
+    case .notRegularFile, .unreadable:
+      return nil
+    }
+  }
+
+  private static func transcodeClipboardTiffToPngPayload(
+    tiffData: Data,
+    maxRawTiffBytes: Int,
+    maxOutputPngBytes: Int
+  ) -> [String: Any]? {
+    guard !tiffData.isEmpty else { return nil }
+    if tiffData.count > maxRawTiffBytes {
+      let maxMb = maxRawTiffBytes / (1024 * 1024)
+      return [
+        "error": "clipboard_too_large",
+        "message": "剪贴板图像原始数据超过上限（最大 \(maxMb) MB）",
+        "size": tiffData.count,
+        "maxBytes": maxRawTiffBytes,
+      ]
+    }
+    guard let source = CGImageSourceCreateWithData(tiffData as CFData, nil) else {
+      return nil
+    }
+    var pixelW = 0
+    var pixelH = 0
+    if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+      pixelW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+      pixelH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+    }
+    let exceedsPixelBudget =
+      pixelW > clipboardMaxImageDimensionPx ||
+      pixelH > clipboardMaxImageDimensionPx ||
+      (pixelW > 0 && pixelH > 0 && Int64(pixelW) * Int64(pixelH) > Int64(clipboardMaxImagePixelArea))
+
+    let cgImage: CGImage?
+    if exceedsPixelBudget {
+      let thumbOpts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: pdfMaxDimensionPx,
+      ]
+      cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+    } else {
+      cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    guard let image = cgImage,
+          let png = encodePngData(from: image),
+          !png.isEmpty else {
+      return nil
+    }
+    if png.count > maxOutputPngBytes {
+      let maxMb = maxOutputPngBytes / (1024 * 1024)
+      return [
+        "error": "clipboard_too_large",
+        "message": "剪贴板图片编码后超过上限（最大 \(maxMb) MB）",
+        "size": png.count,
+        "maxBytes": maxOutputPngBytes,
+      ]
+    }
+    return [
+      "name": "clipboard-\(Int(Date().timeIntervalSince1970)).png",
+      "mimeType": "image/png",
+      "size": png.count,
+      "bytes": FlutterStandardTypedData(bytes: png),
+    ]
+  }
+
+  private func readClipboardBinaryMac(result: @escaping FlutterResult) {
+    // Only touch NSPasteboard on the main thread; move file stat/read and TIFF->PNG transcoding off-main.
+    let pb = NSPasteboard.general
+    if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+       let first = urls.first {
+      clipboardQueue.async { [weak self] in
+        autoreleasepool {
+          guard let self = self else {
+            DispatchQueue.main.async { result(nil) }
+            return
+          }
+          let payload = self.readClipboardFilePayload(url: first, maxBytes: Self.clipboardMaxBytes)
+          DispatchQueue.main.async { result(payload) }
+        }
+      }
+      return
     }
     if let png = pb.data(forType: .png) {
-      return [
+      if png.count > Self.clipboardMaxBytes {
+        let maxMb = Self.clipboardMaxBytes / (1024 * 1024)
+        result([
+          "error": "clipboard_too_large",
+          "message": "剪贴板图片体积超过上限（最大 \(maxMb) MB）",
+          "size": png.count,
+          "maxBytes": Self.clipboardMaxBytes,
+        ])
+        return
+      }
+      guard !png.isEmpty else {
+        result(nil)
+        return
+      }
+      result([
         "name": "clipboard-\(Int(Date().timeIntervalSince1970)).png",
         "mimeType": "image/png",
         "size": png.count,
         "bytes": FlutterStandardTypedData(bytes: png),
-      ]
+      ])
+      return
     }
-    if let tiff = pb.data(forType: .tiff),
-       let rep = NSBitmapImageRep(data: tiff),
-       let png = rep.representation(using: .png, properties: [:]) {
-      return [
-        "name": "clipboard-\(Int(Date().timeIntervalSince1970)).png",
-        "mimeType": "image/png",
-        "size": png.count,
-        "bytes": FlutterStandardTypedData(bytes: png),
-      ]
+    if let tiff = pb.data(forType: .tiff) {
+      clipboardQueue.async {
+        autoreleasepool {
+          let payload = Self.transcodeClipboardTiffToPngPayload(
+            tiffData: tiff,
+            maxRawTiffBytes: Self.clipboardMaxRawTiffBytes,
+            maxOutputPngBytes: Self.clipboardMaxBytes
+          )
+          DispatchQueue.main.async { result(payload) }
+        }
+      }
+      return
     }
-    return nil
+    result(nil)
   }
 
   private func decodeQrFromBytes(_ data: Data, result: @escaping FlutterResult) {
@@ -1892,65 +2257,167 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     try? FileManager.default.removeItem(at: tmp)
   }
 
-  private func openPdf(_ data: Data) -> [String: Any] {
-    guard let doc = PDFDocument(data: data), doc.pageCount > 0 else {
-      return ["ok": false, "error": "无法解析 PDF 文档"]
+  private static func computeClampedPdfRenderSize(
+    pageBounds: CGRect,
+    requestedWidthPx: Int,
+    maxDimensionPx: Int = pdfMaxDimensionPx,
+    maxPixelArea: Int = pdfMaxPixelArea
+  ) -> (width: Int, height: Int) {
+    let safeMaxDim = max(1, maxDimensionPx)
+    let safeMaxArea = max(1, maxPixelArea)
+    let rawW = Double(pageBounds.size.width)
+    let rawH = Double(pageBounds.size.height)
+    let validBox = !pageBounds.isNull && rawW.isFinite && rawH.isFinite && rawW > 1.0 && rawH > 1.0
+    let boxW = validBox ? rawW : 612.0
+    let boxH = validBox ? rawH : 792.0
+    let aspect = boxH / boxW
+
+    let minReqW = min(pdfMinRequestedWidthPx, safeMaxDim)
+    var w = Double(max(minReqW, min(safeMaxDim, requestedWidthPx)))
+    var h = w * aspect
+
+    // 1. Clamp both width and height to maxDimensionPx while preserving aspect ratio
+    let maxSide = max(w, h)
+    if maxSide > Double(safeMaxDim) {
+      let scale = Double(safeMaxDim) / maxSide
+      w *= scale
+      h *= scale
     }
-    let docId = UUID().uuidString
-    pdfDocs[docId] = doc
-    var pages: [[String: Int]] = []
-    for i in 0..<doc.pageCount {
-      let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
-      pages.append([
-        "width": max(1, Int(bounds.width.rounded())),
-        "height": max(1, Int(bounds.height.rounded())),
-      ])
+
+    // 2. Clamp total pixel area to maxPixelArea while preserving aspect ratio
+    let area = w * h
+    if area > Double(safeMaxArea) {
+      let scale = sqrt(Double(safeMaxArea) / area)
+      w *= scale
+      h *= scale
     }
-    return [
-      "ok": true,
-      "docId": docId,
-      "pageCount": doc.pageCount,
-      "pages": pages,
-    ]
+
+    var finalW = max(1, min(safeMaxDim, Int(w.rounded())))
+    var finalH = max(1, min(safeMaxDim, Int(h.rounded())))
+    if Int64(finalW) * Int64(finalH) > Int64(safeMaxArea) {
+      finalW = max(1, min(safeMaxDim, Int(floor(w))))
+      finalH = max(1, min(safeMaxDim, Int(floor(h))))
+    }
+    while Int64(finalW) * Int64(finalH) > Int64(safeMaxArea) {
+      if finalW >= finalH && finalW > 1 {
+        finalW -= 1
+      } else if finalH > 1 {
+        finalH -= 1
+      } else {
+        break
+      }
+    }
+    return (finalW, finalH)
   }
 
-  private func renderPdfPage(args: [String: Any]) -> FlutterStandardTypedData? {
+  private func openPdfAsync(_ data: Data, result: @escaping FlutterResult) {
+    pdfQueue.async { [weak self] in
+      autoreleasepool {
+        guard let self = self else {
+          DispatchQueue.main.async { result(["ok": false, "error": "bridge_unavailable"]) }
+          return
+        }
+        guard !data.isEmpty, let doc = PDFDocument(data: data), doc.pageCount > 0 else {
+          DispatchQueue.main.async { result(["ok": false, "error": "无法解析 PDF 文档"]) }
+          return
+        }
+        let docId = UUID().uuidString
+        self.pdfCache.put(docId, value: doc)
+        var pages: [[String: Int]] = []
+        pages.reserveCapacity(doc.pageCount)
+        for i in 0..<doc.pageCount {
+          let bounds = doc.page(at: i)?.bounds(for: .mediaBox) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+          let rawW = bounds.size.width
+          let rawH = bounds.size.height
+          let validBounds = !bounds.isNull && rawW.isFinite && rawH.isFinite && rawW > 0 && rawH > 0
+          let w = validBounds ? rawW : 612.0
+          let h = validBounds ? rawH : 792.0
+          pages.append([
+            "width": max(1, Int(w.rounded())),
+            "height": max(1, Int(h.rounded())),
+          ])
+        }
+        let payload: [String: Any] = [
+          "ok": true,
+          "docId": docId,
+          "pageCount": doc.pageCount,
+          "pages": pages,
+        ]
+        DispatchQueue.main.async { result(payload) }
+      }
+    }
+  }
+
+  private func renderPdfPageAsync(args: [String: Any], result: @escaping FlutterResult) {
     guard let docId = args["docId"] as? String,
-          let pageIdx = (args["pageIndex"] as? NSNumber)?.intValue,
-          let doc = pdfDocs[docId],
-          let page = doc.page(at: pageIdx) else {
-      return nil
+          let pageIdx = (args["pageIndex"] as? NSNumber)?.intValue else {
+      result(nil)
+      return
     }
-    let targetW = max(120, min(4096, (args["widthPx"] as? NSNumber)?.intValue ?? 1200))
-    let box = page.bounds(for: .mediaBox)
-    let aspect = box.width > 1 ? (box.height / box.width) : 1.414
-    let targetH = max(120, Int((CGFloat(targetW) * aspect).rounded()))
-    guard let rep = NSBitmapImageRep(
-      bitmapDataPlanes: nil,
-      pixelsWide: targetW,
-      pixelsHigh: targetH,
-      bitsPerSample: 8,
-      samplesPerPixel: 4,
-      hasAlpha: true,
-      isPlanar: false,
-      colorSpaceName: .deviceRGB,
-      bytesPerRow: 0,
-      bitsPerPixel: 0
-    ), let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
-      return nil
+    let requestedWidthPx = (args["widthPx"] as? NSNumber)?.intValue ?? 1200
+    pdfQueue.async { [weak self] in
+      autoreleasepool {
+        guard let self = self,
+              let doc = self.pdfCache.get(docId),
+              pageIdx >= 0,
+              pageIdx < doc.pageCount,
+              let page = doc.page(at: pageIdx) else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        let box = page.bounds(for: .mediaBox)
+        let (targetW, targetH) = Self.computeClampedPdfRenderSize(
+          pageBounds: box,
+          requestedWidthPx: requestedWidthPx
+        )
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let cg = CGContext(
+          data: nil,
+          width: targetW,
+          height: targetH,
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: colorSpace,
+          bitmapInfo: bitmapInfo
+        ) else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        cg.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        cg.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        let rawBoxW = box.size.width
+        let rawBoxH = box.size.height
+        let validBox = !box.isNull && rawBoxW.isFinite && rawBoxH.isFinite && rawBoxW > 1.0 && rawBoxH > 1.0
+        let safeBoxW = validBox ? rawBoxW : 612.0
+        let safeBoxH = validBox ? rawBoxH : 792.0
+        let safeMinX = box.minX.isFinite ? box.minX : 0.0
+        let safeMinY = box.minY.isFinite ? box.minY : 0.0
+        let scaleX = CGFloat(targetW) / safeBoxW
+        let scaleY = CGFloat(targetH) / safeBoxH
+        cg.scaleBy(x: scaleX, y: scaleY)
+        cg.translateBy(x: -safeMinX, y: -safeMinY)
+        page.draw(with: .mediaBox, to: cg)
+        guard let cgImage = cg.makeImage(),
+              let png = Self.encodePngData(from: cgImage) else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        let typed = FlutterStandardTypedData(bytes: png)
+        DispatchQueue.main.async { result(typed) }
+      }
     }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = nsCtx
-    let cg = nsCtx.cgContext
-    cg.setFillColor(NSColor.white.cgColor)
-    cg.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-    let scale = CGFloat(targetW) / max(1.0, box.width)
-    cg.scaleBy(x: scale, y: scale)
-    cg.translateBy(x: -box.minX, y: -box.minY)
-    page.draw(with: .mediaBox, to: cg)
-    NSGraphicsContext.restoreGraphicsState()
-    guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
-    return FlutterStandardTypedData(bytes: png)
+  }
+
+  private func closePdfAsync(docId: String?, result: @escaping FlutterResult) {
+    guard let docId = docId, !docId.isEmpty else {
+      result(true)
+      return
+    }
+    pdfQueue.async { [weak self] in
+      self?.pdfCache.remove(docId)
+      DispatchQueue.main.async { result(true) }
+    }
   }
 
   // MARK: - LAN Scan, Bonjour (_grassbag._tcp), Mac Host Info & Local Mac DSH Discovery
@@ -2242,6 +2709,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   }
 
   private func discoverBonjourServicesSync(timeoutSec: TimeInterval = 0.65) -> [(host: String, port: Int, name: String)] {
+    guard !Thread.isMainThread else { return [] }
     final class Collector: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
       let lock = NSLock()
       var resolving: [NetService] = []
@@ -3265,6 +3733,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   }
 
   func shutdownManagedDshSync() {
+    removeNotificationObservers()
+    for (_, sess) in ptySessions {
+      sess.close()
+    }
+    ptySessions.removeAll()
+    pdfQueue.async { [weak self] in
+      self?.pdfCache.removeAll()
+    }
     managedEngineLock.lock()
     stopManagedProcessLockedSync()
     managedEngineLock.unlock()

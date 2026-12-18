@@ -2,12 +2,20 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/native_bridge.dart';
 
 enum MiniAppStateWrite { saved, failed, retired, conflict }
+
+enum _NativeJsonWriteOutcome { saved, failed, unimplemented }
+
+const MethodChannel _kNativeStorageChannel = MethodChannel('dev.grassbag/native');
+
+const int kLargeJsonIsolateThresholdBytes = 32 * 1024;
+const int kWebCacheMaxBytes = 384 * 1024;
 
 Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
 
@@ -37,6 +45,38 @@ Object? _deepCopyJsonValue(Object? value) {
   return value;
 }
 
+Object? _deepCopyMutableJsonValue(Object? value) {
+  if (value == null || value is num || value is bool || value is String) {
+    return value;
+  }
+  if (value is Map) {
+    final copy = <String, dynamic>{};
+    for (final entry in value.entries) {
+      copy[entry.key.toString()] = _deepCopyMutableJsonValue(entry.value);
+    }
+    return copy;
+  }
+  if (value is List) {
+    return <dynamic>[
+      for (final item in value) _deepCopyMutableJsonValue(item),
+    ];
+  }
+  if (value is Set) {
+    return <dynamic>[
+      for (final item in value) _deepCopyMutableJsonValue(item),
+    ];
+  }
+  return value;
+}
+
+Map<String, dynamic> _deepCopyMutableJsonMap(Map<String, dynamic> source) {
+  final copy = <String, dynamic>{};
+  for (final entry in source.entries) {
+    copy[entry.key] = _deepCopyMutableJsonValue(entry.value);
+  }
+  return copy;
+}
+
 Map<String, dynamic> _deepCopyJsonMap(Map<String, dynamic> source) {
   final copy = <String, dynamic>{};
   for (final entry in source.entries) {
@@ -58,18 +98,69 @@ int _estimateNestedComplexity(Map<String, dynamic> map) {
   return score;
 }
 
-bool _canOffloadJsonToIsolate() {
-  if (kIsWeb) return false;
-  final binding = WidgetsBinding.instance;
-  if (binding is! WidgetsFlutterBinding) return false;
-  // Never spawn out-of-band isolates under `TestWidgetsFlutterBinding` / `AutomatedTestWidgetsFlutterBinding`.
-  return !binding.runtimeType.toString().contains('Test');
+int _estimateJsonSerializedSize(Object? value, {int stopAt = kLargeJsonIsolateThresholdBytes + 1}) {
+  var total = 0;
+  void walk(Object? node) {
+    if (total >= stopAt) return;
+    if (node == null) {
+      total += 4;
+      return;
+    }
+    if (node is String) {
+      total += node.length + 2;
+      return;
+    }
+    if (node is num) {
+      total += 8;
+      return;
+    }
+    if (node is bool) {
+      total += 5;
+      return;
+    }
+    if (node is Map) {
+      total += 2;
+      for (final entry in node.entries) {
+        total += entry.key.toString().length + 4;
+        walk(entry.value);
+        if (total >= stopAt) return;
+      }
+      return;
+    }
+    if (node is Iterable) {
+      total += 2;
+      for (final item in node) {
+        total += 1;
+        walk(item);
+        if (total >= stopAt) return;
+      }
+      return;
+    }
+    total += 8;
+  }
+
+  walk(value);
+  return total;
 }
 
+bool _isLiveNativeBinding() {
+  if (kIsWeb) return false;
+  try {
+    final binding = WidgetsBinding.instance;
+    if (binding is! WidgetsFlutterBinding) return false;
+    // Never treat `TestWidgetsFlutterBinding` / `AutomatedTestWidgetsFlutterBinding` as live native.
+    return !binding.runtimeType.toString().contains('Test');
+  } catch (_) {
+    return false;
+  }
+}
+
+bool _canOffloadJsonToIsolate() => _isLiveNativeBinding();
+
 Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
-  // Offload multi-tens-of-KB JSON cache parsing (e.g. multi-MB offline_history_v1.json)
+  // Offload >32 KiB JSON cache parsing (e.g. multi-MB offline_history_v1.json or large mini-apps)
   // onto a background isolate on real native runtimes so Flutter Frame 0/1 stays locked at 120fps!
-  if (raw.length > 32 * 1024 && _canOffloadJsonToIsolate()) {
+  if (raw.length > kLargeJsonIsolateThresholdBytes && _canOffloadJsonToIsolate()) {
     return compute(_decodeJsonTopLevel, raw);
   }
   return jsonDecode(raw);
@@ -78,10 +169,244 @@ Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
 Future<String> _encodeJsonOffUiIfLarge(Map<String, dynamic> value) async {
   // Offload large offline history & startup snapshot serialization off the UI isolate
   // so post-turn persistence never drops 120Hz scroll/animation frames.
-  if (_estimateNestedComplexity(value) >= 24 && _canOffloadJsonToIsolate()) {
+  if (_canOffloadJsonToIsolate() &&
+      (_estimateNestedComplexity(value) >= 24 ||
+          _estimateJsonSerializedSize(value) > kLargeJsonIsolateThresholdBytes)) {
     return compute(_encodeJsonTopLevel, value);
   }
   return jsonEncode(value);
+}
+
+Future<String> _encodeJsonValueOffUiIfLarge(Object? value) async {
+  if (_canOffloadJsonToIsolate() &&
+      _estimateJsonSerializedSize(value) > kLargeJsonIsolateThresholdBytes) {
+    return compute(_encodeJsonTopLevel, value);
+  }
+  return jsonEncode(value);
+}
+
+/// Deterministic 64-bit hex fingerprint using two JS-safe 32-bit FNV-1a passes.
+String _fingerprint64Hex(String input) {
+  final bytes = utf8.encode(input);
+  var h1 = 0x811c9dc5;
+  var h2 = 0x9e3779b9;
+  for (var i = 0; i < bytes.length; i++) {
+    final b = bytes[i];
+    h1 ^= b;
+    h1 = (h1 * 0x01000193) & 0xffffffff;
+    h2 ^= b ^ ((i * 31) & 0xff);
+    h2 = (h2 * 0x01000193) & 0xffffffff;
+  }
+  return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+}
+
+int _timestampOf(Object? node, List<String> keys, int fallback) {
+  if (node is Map) {
+    for (final k in keys) {
+      final v = node[k];
+      if (v is num) return v.toInt();
+      if (v is String) {
+        final parsed = int.tryParse(v);
+        if (parsed != null) return parsed;
+      }
+    }
+  }
+  return fallback;
+}
+
+int _utf8Len(String s) => utf8.encode(s).length;
+
+void _shrinkOversizedStringsInPlace(Object? node, int maxStringChars) {
+  if (node is Map) {
+    final keys = node.keys.toList(growable: false);
+    for (final k in keys) {
+      final v = node[k];
+      if (v is String && v.length > maxStringChars) {
+        node[k] = v.substring(0, maxStringChars);
+      } else if (v is Map || v is List) {
+        _shrinkOversizedStringsInPlace(v, maxStringChars);
+      }
+    }
+  } else if (node is List) {
+    for (var i = 0; i < node.length; i++) {
+      final v = node[i];
+      if (v is String && v.length > maxStringChars) {
+        node[i] = v.substring(0, maxStringChars);
+      } else if (v is Map || v is List) {
+        _shrinkOversizedStringsInPlace(v, maxStringChars);
+      }
+    }
+  }
+}
+
+/// Safely trims `offline_history` to `<= maxBytes` UTF-8 bytes without ever
+/// breaking JSON syntax, keeping the newest host(s), session(s), and turn(s).
+String _trimOfflineHistoryToBudget(Map<String, dynamic> source, String initialEncoded, int maxBytes) {
+  if (_utf8Len(initialEncoded) <= maxBytes) return initialEncoded;
+  final copy = _deepCopyMutableJsonMap(source);
+
+  String encodeNow() => jsonEncode(copy);
+  var encoded = initialEncoded;
+  if (_utf8Len(encoded) <= maxBytes) return encoded;
+
+  // 1) Drop oldest host buckets while more than 1 host exists.
+  if (copy.length > 1) {
+    final hostKeys = copy.keys.toList();
+    final ordered = List<String>.generate(hostKeys.length, (i) => hostKeys[i]);
+    ordered.sort((a, b) {
+      final ta = _timestampOf(copy[a], const ['savedAt', 'updatedAtMs', 'updatedAt'], hostKeys.indexOf(a));
+      final tb = _timestampOf(copy[b], const ['savedAt', 'updatedAtMs', 'updatedAt'], hostKeys.indexOf(b));
+      return ta.compareTo(tb);
+    });
+    for (var i = 0; i < ordered.length - 1; i++) {
+      copy.remove(ordered[i]);
+      encoded = encodeNow();
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+  }
+
+  // 2) Drop oldest sessions across remaining host(s), keeping at least the newest session.
+  for (final hostVal in copy.values) {
+    if (hostVal is! Map) continue;
+    final sessions = hostVal['sessions'];
+    if (sessions is! Map || sessions.length <= 1) continue;
+    final sessKeys = sessions.keys.map((k) => k.toString()).toList();
+    final ordered = List<String>.from(sessKeys);
+    ordered.sort((a, b) {
+      final ta = _timestampOf(sessions[a], const ['updatedAt', 'updatedAtMs', 'savedAt'], sessKeys.indexOf(a));
+      final tb = _timestampOf(sessions[b], const ['updatedAt', 'updatedAtMs', 'savedAt'], sessKeys.indexOf(b));
+      return ta.compareTo(tb);
+    });
+    for (var i = 0; i < ordered.length - 1; i++) {
+      sessions.remove(ordered[i]);
+      encoded = encodeNow();
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+  }
+
+  // 3) Drop oldest turns from remaining session(s), keeping newest turns.
+  for (final hostVal in copy.values) {
+    if (hostVal is! Map) continue;
+    final sessions = hostVal['sessions'];
+    if (sessions is! Map) continue;
+    for (final sessVal in sessions.values) {
+      if (sessVal is! Map) continue;
+      final turns = sessVal['turns'];
+      if (turns is! List || turns.length <= 1) continue;
+      while (turns.length > 1 && _utf8Len(encoded) > maxBytes) {
+        final drop = turns.length > 8 ? turns.length ~/ 2 : 1;
+        turns.removeRange(0, drop.clamp(1, turns.length - 1));
+        encoded = encodeNow();
+      }
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+  }
+
+  // 4) Progressively shorten oversized string payloads (e.g. a single huge turn or custom blob).
+  for (final cap in const <int>[64 * 1024, 16 * 1024, 4 * 1024, 1024, 256, 64]) {
+    _shrinkOversizedStringsInPlace(copy, cap);
+    encoded = encodeNow();
+    if (_utf8Len(encoded) <= maxBytes) return encoded;
+  }
+
+  // 5) Drop oldest top-level keys if still over budget.
+  while (copy.isNotEmpty && _utf8Len(encoded) > maxBytes) {
+    copy.remove(copy.keys.first);
+    encoded = encodeNow();
+  }
+  return _utf8Len(encoded) <= maxBytes ? encoded : '{}';
+}
+
+/// Safely trims `startup_snapshot` to `<= maxBytes` UTF-8 bytes without ever
+/// breaking JSON syntax, keeping the newest host(s) and newest sessions.
+String _trimStartupSnapshotToBudget(Map<String, dynamic> source, String initialEncoded, int maxBytes) {
+  if (_utf8Len(initialEncoded) <= maxBytes) return initialEncoded;
+  final copy = _deepCopyMutableJsonMap(source);
+
+  String encodeNow() => jsonEncode(copy);
+  var encoded = initialEncoded;
+  if (_utf8Len(encoded) <= maxBytes) return encoded;
+
+  // 1) Drop oldest hosts while more than 1 host exists.
+  if (copy.length > 1) {
+    final hostKeys = copy.keys.toList();
+    final ordered = List<String>.generate(hostKeys.length, (i) => hostKeys[i]);
+    ordered.sort((a, b) {
+      final ta = _timestampOf(copy[a], const ['updatedAtMs', 'updatedAt', 'savedAt'], hostKeys.indexOf(a));
+      final tb = _timestampOf(copy[b], const ['updatedAtMs', 'updatedAt', 'savedAt'], hostKeys.indexOf(b));
+      return ta.compareTo(tb);
+    });
+    for (var i = 0; i < ordered.length - 1; i++) {
+      copy.remove(ordered[i]);
+      encoded = encodeNow();
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+  }
+
+  // 2) Trim non-essential large catalog lists (`modelGroups`, then oldest `sessions`, then `workspaces`).
+  for (final hostVal in copy.values) {
+    if (hostVal is! Map) continue;
+    final groups = hostVal['modelGroups'];
+    if (groups is List && groups.isNotEmpty) {
+      while (groups.isNotEmpty && _utf8Len(encoded) > maxBytes) {
+        groups.removeLast();
+        encoded = encodeNow();
+      }
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+
+    final sessions = hostVal['sessions'];
+    if (sessions is List && sessions.length > 1) {
+      while (sessions.length > 1 && _utf8Len(encoded) > maxBytes) {
+        // Prefer removing the item with the oldest timestamp (if present); otherwise drop tail.
+        var oldestIdx = sessions.length - 1;
+        var hasTimestamp = false;
+        var oldestTs = 0x7fffffffffffffff;
+        for (var i = 0; i < sessions.length; i++) {
+          final item = sessions[i];
+          if (item is Map && (item.containsKey('updatedAt') || item.containsKey('updatedAtMs'))) {
+            hasTimestamp = true;
+            final ts = _timestampOf(item, const ['updatedAt', 'updatedAtMs'], i);
+            if (ts < oldestTs) {
+              oldestTs = ts;
+              oldestIdx = i;
+            }
+          }
+        }
+        if (hasTimestamp) {
+          sessions.removeAt(oldestIdx);
+        } else {
+          final keep = (sessions.length / 2).ceil().clamp(1, sessions.length - 1);
+          sessions.removeRange(keep, sessions.length);
+        }
+        encoded = encodeNow();
+      }
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+
+    final workspaces = hostVal['workspaces'];
+    if (workspaces is List && workspaces.length > 1) {
+      while (workspaces.length > 1 && _utf8Len(encoded) > maxBytes) {
+        workspaces.removeLast();
+        encoded = encodeNow();
+      }
+      if (_utf8Len(encoded) <= maxBytes) return encoded;
+    }
+  }
+
+  // 3) Progressively shorten oversized string values.
+  for (final cap in const <int>[64 * 1024, 16 * 1024, 4 * 1024, 1024, 256, 64]) {
+    _shrinkOversizedStringsInPlace(copy, cap);
+    encoded = encodeNow();
+    if (_utf8Len(encoded) <= maxBytes) return encoded;
+  }
+
+  // 4) Drop oldest top-level keys if still over budget.
+  while (copy.isNotEmpty && _utf8Len(encoded) > maxBytes) {
+    copy.remove(copy.keys.first);
+    encoded = encodeNow();
+  }
+  return _utf8Len(encoded) <= maxBytes ? encoded : '{}';
 }
 
 /// Persistent local store backed by `SharedPreferences` for tiny cold-start prefs/hosts
@@ -107,6 +432,41 @@ class GrassBagStorage {
 
   static const _kOfflineHistoryFile = 'offline_history_v1.json';
   static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
+  static const _kMiniAppsIndexFile = 'miniapps_index_v1.json';
+  static const List<String> _kQuotaEvictionOrder = <String>[
+    _kOfflineHistoryKey,
+    _kStartupSnapshotKey,
+    _kDomainKey,
+  ];
+
+  /// Builds a deterministic, collision-resistant shard filename `miniapp_<safeId>.json`
+  /// guaranteed to satisfy Android (`^[A-Za-z0-9._-]+\.json$`, <= 64 chars, no `..`),
+  /// iOS, and macOS native JSON cache filename validation.
+  @visibleForTesting
+  static String miniAppShardFileName(String appId) {
+    final hash16 = _fingerprint64Hex(appId);
+    var safe = appId
+        .replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    if (safe.isEmpty) safe = 'app';
+    // 'miniapp_' (8) + prefix (<=34) + '_' (1) + hash16 (16) + '.json' (5) = <=64 chars.
+    if (safe.length > 34) {
+      safe = safe.substring(0, 34).replaceAll(RegExp(r'_+$'), '');
+      if (safe.isEmpty) safe = 'app';
+    }
+    return 'miniapp_${safe}_$hash16.json';
+  }
+
+  /// Whether the app is currently running on a real native Flutter binding (not Web or widget tests).
+  static bool get isLiveNativeRuntime => _isLiveNativeBinding();
+
+  /// Exposes whether a payload exceeds the 32 KiB isolate-offload threshold for tests.
+  @visibleForTesting
+  static bool exceedsIsolateJsonThreshold(Object? value) {
+    if (value is String) return value.length > kLargeJsonIsolateThresholdBytes;
+    return _estimateJsonSerializedSize(value) > kLargeJsonIsolateThresholdBytes;
+  }
 
   SharedPreferences? _cachedPrefs;
   int _resetEpoch = 0;
@@ -118,6 +478,36 @@ class GrassBagStorage {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Writes a critical key (prefs / hosts / web secrets / mini-apps) to `SharedPreferences`.
+  /// When browser `localStorage` is full (`QuotaExceededError` or `false`), progressively evicts
+  /// non-critical large caches (`offline_history`, `startup_snapshot`, `domain_cache`) and retries.
+  Future<bool> _setCriticalStringWithQuotaRecovery(
+    SharedPreferences prefs,
+    String key,
+    String value,
+  ) async {
+    try {
+      final ok = await prefs.setString(key, value);
+      if (ok) return true;
+    } catch (_) {
+      // Fall through to cache eviction + retry.
+    }
+    for (final cacheKey in _kQuotaEvictionOrder) {
+      if (cacheKey == key) continue;
+      if (!prefs.containsKey(cacheKey)) continue;
+      try {
+        await prefs.remove(cacheKey);
+      } catch (_) {}
+      try {
+        final ok = await prefs.setString(key, value);
+        if (ok) return true;
+      } catch (_) {
+        // Continue evicting remaining non-critical caches.
+      }
+    }
+    return false;
   }
 
   Future<Map<String, dynamic>?> loadPrefs() async {
@@ -136,7 +526,7 @@ class GrassBagStorage {
     final p = await _prefs();
     if (p == null) return;
     try {
-      await p.setString(_kPrefsKey, jsonEncode(data));
+      await _setCriticalStringWithQuotaRecovery(p, _kPrefsKey, jsonEncode(data));
     } catch (_) {}
   }
 
@@ -162,7 +552,7 @@ class GrassBagStorage {
     final p = await _prefs();
     if (p == null) return;
     try {
-      await p.setString(_kHostsKey, jsonEncode(hosts));
+      await _setCriticalStringWithQuotaRecovery(p, _kHostsKey, jsonEncode(hosts));
     } catch (_) {}
   }
 
@@ -332,7 +722,7 @@ class GrassBagStorage {
       try {
         final map = await _loadWebSecretsMap();
         map[key] = value;
-        await p.setString(_kWebSecretsKey, jsonEncode(map));
+        await _setCriticalStringWithQuotaRecovery(p, _kWebSecretsKey, jsonEncode(map));
       } catch (_) {}
     });
   }
@@ -347,7 +737,7 @@ class GrassBagStorage {
           if (map.isEmpty) {
             await p.remove(_kWebSecretsKey);
           } else {
-            await p.setString(_kWebSecretsKey, jsonEncode(map));
+            await _setCriticalStringWithQuotaRecovery(p, _kWebSecretsKey, jsonEncode(map));
           }
         }
       } catch (_) {}
@@ -483,7 +873,8 @@ class GrassBagStorage {
       final p = await _prefs();
       if (p == null || myEpoch != _resetEpoch) return;
       try {
-        await p.setString(_kOfflineHistoryKey, encoded);
+        final bounded = _trimOfflineHistoryToBudget(snapshotCopy, encoded, kWebCacheMaxBytes);
+        await p.setString(_kOfflineHistoryKey, bounded);
       } catch (_) {}
     });
   }
@@ -569,7 +960,8 @@ class GrassBagStorage {
       final p = await _prefs();
       if (p == null || myEpoch != _resetEpoch) return;
       try {
-        await p.setString(_kStartupSnapshotKey, encoded);
+        final bounded = _trimStartupSnapshotToBudget(snapshotCopy, encoded, kWebCacheMaxBytes);
+        await p.setString(_kStartupSnapshotKey, bounded);
       } catch (_) {}
     });
   }
@@ -619,31 +1011,465 @@ class GrassBagStorage {
     return result;
   }
 
-  Future<List<Map<String, dynamic>>> loadCustomMiniApps() async {
-    final p = await _prefs();
-    final raw = p?.getString(_kMiniAppsKey);
-    if (raw == null || raw.isEmpty) return const [];
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        return decoded
-            .whereType<Map>()
-            .map((m) => Map<String, dynamic>.from(m))
-            .toList(growable: false);
+  static Future<void> _miniAppsLock = Future<void>.value();
+  static Zone? _miniAppsLockZone;
+
+  static Future<T> _serializeMiniAppsOp<T>(Future<T> Function() op) {
+    if (!identical(_miniAppsLockZone, Zone.current)) {
+      _miniAppsLockZone = Zone.current;
+      _miniAppsLock = Future<void>.value();
+    }
+    final completer = Completer<T>();
+    _miniAppsLock = _miniAppsLock.then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (e, st) {
+        completer.completeError(e, st);
       }
-      return const [];
+    });
+    return completer.future;
+  }
+
+  // Tracks shards already persisted on native disk so single-app updates only rewrite
+  // the touched shard + lightweight index instead of re-serializing all 20+ installed apps.
+  final Map<String, ({String file, int len, String hash})> _persistedMiniAppShards = {};
+  bool _nativeMiniAppsIndexExists = false;
+
+  bool _useNativeMiniAppStore(GrassBagNativeBridge native) =>
+      native.hasNativeChannel && (native.isPluginVerified || _isLiveNativeBinding());
+
+  Future<_NativeJsonWriteOutcome> _writeNativeCacheJsonDetailed(
+    GrassBagNativeBridge native,
+    String name,
+    String data,
+  ) async {
+    if (_isLiveNativeBinding()) {
+      final ok = await native.writeCacheJson(name, data);
+      return ok ? _NativeJsonWriteOutcome.saved : _NativeJsonWriteOutcome.failed;
+    }
+    try {
+      final res = await _kNativeStorageChannel.invokeMethod<bool>(
+        'storage.writeJson',
+        <String, dynamic>{'name': name, 'data': data},
+      );
+      if (res == true) return _NativeJsonWriteOutcome.saved;
+      if (res == false) return _NativeJsonWriteOutcome.failed;
+      // Headless widget tests that mock unrelated native methods (e.g. `miniapp.pinHome`)
+      // return `null` for unmocked `storage.writeJson`; treat as unimplemented so they
+      // cleanly stay on SharedPreferences without false failures.
+      return _NativeJsonWriteOutcome.unimplemented;
+    } on MissingPluginException {
+      return _NativeJsonWriteOutcome.unimplemented;
+    } on PlatformException {
+      return _NativeJsonWriteOutcome.failed;
     } catch (_) {
-      return const [];
+      return _NativeJsonWriteOutcome.failed;
     }
   }
 
-  Future<void> saveCustomMiniApps(List<Map<String, dynamic>> apps) async {
+  Future<void> _scrubLegacyMiniAppsPrefIfPresent(int epoch) async {
+    if (epoch != _resetEpoch) return;
+    final p = await _prefs();
+    if (epoch == _resetEpoch && p != null && p.containsKey(_kMiniAppsKey)) {
+      try {
+        await p.remove(_kMiniAppsKey);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _saveCustomMiniAppsToPrefs(List<Map<String, dynamic>> apps) async {
     final p = await _prefs();
     if (p == null) throw StateError('无法打开项目存储');
-    final ok = apps.isEmpty
-        ? await p.remove(_kMiniAppsKey)
-        : await p.setString(_kMiniAppsKey, jsonEncode(apps));
+    if (apps.isEmpty) {
+      final ok = await p.remove(_kMiniAppsKey);
+      if (!ok) throw StateError('项目保存失败，请检查可用空间');
+      return;
+    }
+    final encoded = await _encodeJsonValueOffUiIfLarge(apps);
+    final ok = await _setCriticalStringWithQuotaRecovery(p, _kMiniAppsKey, encoded);
     if (!ok) throw StateError('项目保存失败，请检查可用空间');
+  }
+
+  Future<List<Map<String, dynamic>>> loadCustomMiniApps() {
+    final myEpoch = _resetEpoch;
+    return _serializeMiniAppsOp(() async {
+      if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+      final native = GrassBagNativeBridge.instance;
+      if (_useNativeMiniAppStore(native)) {
+        final indexRaw = await native.readCacheJson(_kMiniAppsIndexFile);
+        if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+        if (indexRaw != null) {
+          _nativeMiniAppsIndexExists = true;
+          if (indexRaw.trim().isEmpty) return const <Map<String, dynamic>>[];
+          try {
+            final decodedIndex = await _decodeJsonOffUiIfLarge(indexRaw);
+            if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+            if (decodedIndex is! Map) return const <Map<String, dynamic>>[];
+            final rawIds = decodedIndex['ids'];
+            if (rawIds is! List) return const <Map<String, dynamic>>[];
+            final rawFiles = decodedIndex['files'] is Map
+                ? Map<String, dynamic>.from(decodedIndex['files'] as Map)
+                : const <String, dynamic>{};
+
+            final orderedIds = <String>[];
+            final seen = <String>{};
+            for (final item in rawIds) {
+              final id = item?.toString().trim() ?? '';
+              if (id.isNotEmpty && seen.add(id)) orderedIds.add(id);
+            }
+            if (orderedIds.isEmpty) {
+              _persistedMiniAppShards.clear();
+              await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+              return const <Map<String, dynamic>>[];
+            }
+
+            final shardFiles = <String>[
+              for (final id in orderedIds)
+                (rawFiles[id]?.toString().trim().isNotEmpty == true)
+                    ? rawFiles[id].toString().trim()
+                    : miniAppShardFileName(id),
+            ];
+            final rawShards = await Future.wait<String?>(
+              shardFiles.map(native.readCacheJson),
+            );
+            if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+
+            final parsedApps = <Map<String, dynamic>>[];
+            final nextShards = <String, ({String file, int len, String hash})>{};
+            for (var i = 0; i < orderedIds.length; i++) {
+              final rawShard = rawShards[i];
+              if (rawShard == null || rawShard.isEmpty) continue;
+              try {
+                final decodedShard = await _decodeJsonOffUiIfLarge(rawShard);
+                if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+                if (decodedShard is Map) {
+                  final appMap = Map<String, dynamic>.from(decodedShard);
+                  parsedApps.add(appMap);
+                  nextShards[orderedIds[i]] = (
+                    file: shardFiles[i],
+                    len: rawShard.length,
+                    hash: _fingerprint64Hex(rawShard),
+                  );
+                }
+              } catch (_) {}
+            }
+            _persistedMiniAppShards
+              ..clear()
+              ..addAll(nextShards);
+            await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+            return parsedApps;
+          } catch (_) {
+            // Verified-native guard: when the native index exists but fails to parse,
+            // never fall back to potentially stale SharedPreferences data.
+            return const <Map<String, dynamic>>[];
+          }
+        }
+
+        // If native sharded storage was already established in this process and the read
+        // returned null (e.g. transient native read error), never fall back to stale prefs.
+        if (_nativeMiniAppsIndexExists) {
+          return const <Map<String, dynamic>>[];
+        }
+
+        // One-time transparent migration from legacy single-key `grassbag_mini_apps_v1`.
+        final p = await _prefs();
+        final legacyRaw = p?.getString(_kMiniAppsKey);
+        if (legacyRaw == null || legacyRaw.isEmpty) return const <Map<String, dynamic>>[];
+        try {
+          final decoded = await _decodeJsonOffUiIfLarge(legacyRaw);
+          if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+          if (decoded is! List) return const <Map<String, dynamic>>[];
+          final legacyApps = decoded
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false);
+          if (legacyApps.isEmpty) {
+            await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+            return const <Map<String, dynamic>>[];
+          }
+
+          final ids = <String>[];
+          final filesMap = <String, String>{};
+          final nextShards = <String, ({String file, int len, String hash})>{};
+          final seen = <String>{};
+          var allShardsOk = true;
+          for (final app in legacyApps) {
+            final id = app['id']?.toString().trim() ?? '';
+            if (id.isEmpty || !seen.add(id)) continue;
+            final shardFile = miniAppShardFileName(id);
+            final shardJson = await _encodeJsonValueOffUiIfLarge(app);
+            if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
+            final writeOutcome = await _writeNativeCacheJsonDetailed(native, shardFile, shardJson);
+            if (writeOutcome != _NativeJsonWriteOutcome.saved) {
+              allShardsOk = false;
+              break;
+            }
+            ids.add(id);
+            filesMap[id] = shardFile;
+            nextShards[id] = (
+              file: shardFile,
+              len: shardJson.length,
+              hash: _fingerprint64Hex(shardJson),
+            );
+          }
+
+          if (allShardsOk && myEpoch == _resetEpoch) {
+            final indexJson = jsonEncode(<String, dynamic>{
+              'v': 1,
+              'ids': ids,
+              'files': filesMap,
+            });
+            final indexOutcome =
+                await _writeNativeCacheJsonDetailed(native, _kMiniAppsIndexFile, indexJson);
+            if (indexOutcome == _NativeJsonWriteOutcome.saved && myEpoch == _resetEpoch) {
+              _persistedMiniAppShards
+                ..clear()
+                ..addAll(nextShards);
+              _nativeMiniAppsIndexExists = true;
+              await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+            }
+          }
+          return legacyApps;
+        } catch (_) {
+          return const <Map<String, dynamic>>[];
+        }
+      }
+
+      final p = await _prefs();
+      final raw = p?.getString(_kMiniAppsKey);
+      if (raw == null || raw.isEmpty) return const <Map<String, dynamic>>[];
+      try {
+        final decoded = await _decodeJsonOffUiIfLarge(raw);
+        if (decoded is List) {
+          return decoded
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false);
+        }
+        return const <Map<String, dynamic>>[];
+      } catch (_) {
+        return const <Map<String, dynamic>>[];
+      }
+    });
+  }
+
+  Future<void> saveCustomMiniApps(List<Map<String, dynamic>> apps) {
+    final myEpoch = _resetEpoch;
+    return _serializeMiniAppsOp(() async {
+      if (myEpoch != _resetEpoch) return;
+      final native = GrassBagNativeBridge.instance;
+      if (_useNativeMiniAppStore(native)) {
+        final orderedIds = <String>[];
+        final filesMap = <String, String>{};
+        final nextShards = <String, ({String file, int len, String hash})>{};
+        final seen = <String>{};
+
+        for (final app in apps) {
+          final id = app['id']?.toString().trim() ?? '';
+          if (id.isEmpty || !seen.add(id)) continue;
+          final shardFile = miniAppShardFileName(id);
+          final encoded = await _encodeJsonValueOffUiIfLarge(app);
+          if (myEpoch != _resetEpoch) return;
+          final hash = _fingerprint64Hex(encoded);
+          final prev = _persistedMiniAppShards[id];
+          if (prev == null ||
+              prev.file != shardFile ||
+              prev.len != encoded.length ||
+              prev.hash != hash) {
+            final outcome = await _writeNativeCacheJsonDetailed(native, shardFile, encoded);
+            if (outcome == _NativeJsonWriteOutcome.unimplemented) {
+              await _saveCustomMiniAppsToPrefs(apps);
+              return;
+            }
+            if (outcome != _NativeJsonWriteOutcome.saved) {
+              throw StateError('项目保存失败，请检查可用空间');
+            }
+          }
+          orderedIds.add(id);
+          filesMap[id] = shardFile;
+          nextShards[id] = (file: shardFile, len: encoded.length, hash: hash);
+        }
+
+        final indexJson = jsonEncode(<String, dynamic>{
+          'v': 1,
+          'ids': orderedIds,
+          'files': filesMap,
+        });
+        final indexOutcome =
+            await _writeNativeCacheJsonDetailed(native, _kMiniAppsIndexFile, indexJson);
+        if (indexOutcome == _NativeJsonWriteOutcome.unimplemented) {
+          await _saveCustomMiniAppsToPrefs(apps);
+          return;
+        }
+        if (indexOutcome != _NativeJsonWriteOutcome.saved) {
+          throw StateError('项目保存失败，请检查可用空间');
+        }
+
+        final removedFiles = <String>[
+          for (final entry in _persistedMiniAppShards.entries)
+            if (!nextShards.containsKey(entry.key)) entry.value.file,
+        ];
+        _persistedMiniAppShards
+          ..clear()
+          ..addAll(nextShards);
+        _nativeMiniAppsIndexExists = true;
+        for (final staleFile in removedFiles) {
+          try {
+            await native.deleteCacheJson(staleFile);
+          } catch (_) {}
+        }
+        await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+        return;
+      }
+
+      await _saveCustomMiniAppsToPrefs(apps);
+    });
+  }
+
+  /// Incrementally persists one or more updated/inserted custom mini-apps.
+  /// On native runtimes, ONLY the modified shard(s) and the lightweight index file
+  /// are serialized and written — untouched apps never invoke `toJson()` or `jsonEncode()`.
+  Future<void> upsertCustomMiniAppShards({
+    required Map<String, Map<String, dynamic>> changedAppsJson,
+    required List<String> orderedIds,
+    required List<Map<String, dynamic>> Function() fallbackAllAppsJson,
+  }) {
+    final myEpoch = _resetEpoch;
+    return _serializeMiniAppsOp(() async {
+      if (myEpoch != _resetEpoch) return;
+      final native = GrassBagNativeBridge.instance;
+      if (!_useNativeMiniAppStore(native)) {
+        await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+        return;
+      }
+
+      final toWrite = <String, Map<String, dynamic>>{...changedAppsJson};
+      final missingIds = <String>[
+        for (final id in orderedIds)
+          if (!toWrite.containsKey(id) && !_persistedMiniAppShards.containsKey(id)) id,
+      ];
+      if (missingIds.isNotEmpty) {
+        final missingSet = missingIds.toSet();
+        for (final app in fallbackAllAppsJson()) {
+          final id = app['id']?.toString().trim() ?? '';
+          if (id.isNotEmpty && missingSet.contains(id)) {
+            toWrite[id] = app;
+          }
+        }
+      }
+
+      final updatedShards = Map<String, ({String file, int len, String hash})>.of(
+        _persistedMiniAppShards,
+      );
+      for (final entry in toWrite.entries) {
+        final id = entry.key.trim();
+        if (id.isEmpty) continue;
+        final shardFile = miniAppShardFileName(id);
+        final encoded = await _encodeJsonValueOffUiIfLarge(entry.value);
+        if (myEpoch != _resetEpoch) return;
+        final hash = _fingerprint64Hex(encoded);
+        final outcome = await _writeNativeCacheJsonDetailed(native, shardFile, encoded);
+        if (outcome == _NativeJsonWriteOutcome.unimplemented) {
+          await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+          return;
+        }
+        if (outcome != _NativeJsonWriteOutcome.saved) {
+          throw StateError('项目保存失败，请检查可用空间');
+        }
+        updatedShards[id] = (file: shardFile, len: encoded.length, hash: hash);
+      }
+
+      final cleanIds = <String>[];
+      final seen = <String>{};
+      final filesMap = <String, String>{};
+      for (final rawId in orderedIds) {
+        final id = rawId.trim();
+        if (id.isEmpty || !seen.add(id)) continue;
+        cleanIds.add(id);
+        filesMap[id] = updatedShards[id]?.file ?? miniAppShardFileName(id);
+      }
+
+      final indexJson = jsonEncode(<String, dynamic>{
+        'v': 1,
+        'ids': cleanIds,
+        'files': filesMap,
+      });
+      final indexOutcome =
+          await _writeNativeCacheJsonDetailed(native, _kMiniAppsIndexFile, indexJson);
+      if (indexOutcome == _NativeJsonWriteOutcome.unimplemented) {
+        await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+        return;
+      }
+      if (indexOutcome != _NativeJsonWriteOutcome.saved) {
+        throw StateError('项目保存失败，请检查可用空间');
+      }
+
+      final removedFiles = <String>[
+        for (final entry in _persistedMiniAppShards.entries)
+          if (!seen.contains(entry.key)) entry.value.file,
+      ];
+      _persistedMiniAppShards
+        ..clear()
+        ..addEntries(
+          updatedShards.entries.where((e) => seen.contains(e.key)),
+        );
+      _nativeMiniAppsIndexExists = true;
+      for (final staleFile in removedFiles) {
+        try {
+          await native.deleteCacheJson(staleFile);
+        } catch (_) {}
+      }
+      await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+    });
+  }
+
+  /// Incrementally removes one custom mini-app shard and updates the lightweight index.
+  Future<void> deleteCustomMiniAppShard({
+    required String appId,
+    required List<String> orderedIds,
+    required List<Map<String, dynamic>> Function() fallbackAllAppsJson,
+  }) {
+    final myEpoch = _resetEpoch;
+    return _serializeMiniAppsOp(() async {
+      if (myEpoch != _resetEpoch) return;
+      final native = GrassBagNativeBridge.instance;
+      if (!_useNativeMiniAppStore(native)) {
+        await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+        return;
+      }
+
+      final cleanIds = <String>[];
+      final seen = <String>{};
+      final filesMap = <String, String>{};
+      for (final rawId in orderedIds) {
+        final id = rawId.trim();
+        if (id.isEmpty || id == appId || !seen.add(id)) continue;
+        cleanIds.add(id);
+        filesMap[id] = _persistedMiniAppShards[id]?.file ?? miniAppShardFileName(id);
+      }
+
+      final indexJson = jsonEncode(<String, dynamic>{
+        'v': 1,
+        'ids': cleanIds,
+        'files': filesMap,
+      });
+      final indexOutcome =
+          await _writeNativeCacheJsonDetailed(native, _kMiniAppsIndexFile, indexJson);
+      if (indexOutcome == _NativeJsonWriteOutcome.unimplemented) {
+        await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+        return;
+      }
+      if (indexOutcome != _NativeJsonWriteOutcome.saved) {
+        throw StateError('项目保存失败，请检查可用空间');
+      }
+
+      final targetFile = _persistedMiniAppShards.remove(appId)?.file ?? miniAppShardFileName(appId);
+      _nativeMiniAppsIndexExists = true;
+      try {
+        await native.deleteCacheJson(targetFile);
+      } catch (_) {}
+      await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+    });
   }
 
   // All declarative apps share one preferences key. Serialize the complete
@@ -965,5 +1791,9 @@ class GrassBagStorage {
     _startupSnapshotLock = Future<void>.value();
     _startupLockZone = null;
     _activeStartupOps = 0;
+    _miniAppsLock = Future<void>.value();
+    _miniAppsLockZone = null;
+    _persistedMiniAppShards.clear();
+    _nativeMiniAppsIndexExists = false;
   }
 }

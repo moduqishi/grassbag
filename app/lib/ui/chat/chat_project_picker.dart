@@ -45,7 +45,7 @@ Future<void> showChatProjectPicker(
           builder: (context, data) {
             if (data.hasError) return const Text('读取项目失败，请关闭后重试。');
             if (data.connectionState != ConnectionState.done) {
-              return const Center(child: CupertinoActivityIndicator());
+              return const Center(child: GrassBagActivityIndicator());
             }
             final projects = registry.customApps
                 .where((p) => p.isScripting && !p.importedCopy && !p.builtIn);

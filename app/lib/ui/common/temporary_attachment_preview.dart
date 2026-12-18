@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
+import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import 'archive_preview_utils.dart';
 import 'grassbag_sheets.dart';
@@ -319,7 +320,7 @@ class _TemporaryAttachmentPreviewState
           child: images != null
               ? _buildGallery(images)
               : _loading
-                  ? const Center(child: CupertinoActivityIndicator())
+                  ? const Center(child: GrassBagActivityIndicator())
                   : image != null
                       ? InteractiveViewer(
                           maxScale: 4,

@@ -805,9 +805,9 @@ export default function Demo() {
     await mount(tester, c, const MiniAppsCenterPage());
     await tap(tester, 'AI 创建');
     expect(find.text('Scripting TSX（推荐）'), findsNothing);
-    expect(find.textContaining('当前未连接'), findsOneWidget);
+    expect(find.text('一句话描述想法，AI 自动设计、校验并热预览'), findsOneWidget);
     await tap(tester, '习惯打卡');
-    await tap(tester, '填入主对话输入框');
+    await tap(tester, '交给 AI 开始制作');
     expect(find.textContaining('主对话有未发送的草稿'), findsOneWidget);
     expect(ctrl.getComposerDraftForActiveHost(), '别覆盖原草稿');
     final advanced = find.textContaining('高级设置').first;

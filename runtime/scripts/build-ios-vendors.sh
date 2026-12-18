@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Reproducibly prepare GrassBag iOS Container native vendor dependencies:
 #   1. NodeMobile.xcframework (ios-arm64 + ios-arm64-simulator, Node 24, --jitless + polywasm + node:sqlite)
-#   2. Optional iSH-ARM64 static libraries (skipped by default; opt-in via --with-ish):
+#   2. Optional PEP 730 Python.xcframework + pruned stdlib (skipped by default; opt-in via --with-python):
+#      beeware/Python-Apple-support 3.13-b19 (CPython 3.13.17, PSF License, zero JIT, lazy dlopen)
+#   3. Optional iSH-ARM64 static libraries (skipped by default; opt-in via --with-ish):
 #      OpenMinis/ish-arm64@8a61cd5d3a6e226d6a56cfd556123b8658225f69
 #      - iphoneos/arm64:        libish.a, libish_emu.a, libfakefs.a
 #      - iphonesimulator/arm64: libish.a, libish_emu.a, libfakefs.a
@@ -13,6 +15,8 @@
 #   --install-build-tools      Install missing Homebrew formulas (ninja, meson, lld, libarchive)
 #   --build-node-from-source   Compile NodeMobile.xcframework from pinned Node 24 source (~35 min)
 #   --skip-node                Skip staging NodeMobile.xcframework
+#   --skip-python              Skip staging PEP 730 Python.xcframework + stdlib (default)
+#   --with-python              Opt in to staging PEP 730 Python.xcframework + pruned stdlib (enables GRASSBAG_HAS_PYTHON=1)
 #   --skip-ish                 Skip building iSH-ARM64 static libraries (default, kept for compatibility)
 #   --with-ish                 Opt in to cross-compiling iSH-ARM64 static libraries (enables GRASSBAG_HAS_ISH=1)
 #   --dry-run                  Print resolved build plan (SKIP_NODE/SKIP_ISH/GRASSBAG_HAS_ISH) and exit
@@ -26,12 +30,20 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 STAGING_DIR="$ROOT_DIR/runtime/.staging"
 DL_DIR="$STAGING_DIR/dl"
 VENDOR_DIR="$ROOT_DIR/app/ios/LocalPackages/GrassBagIosContainer/Vendor"
+RESOURCES_DIR="$ROOT_DIR/app/ios/LocalPackages/GrassBagIosContainer/Resources"
 
 # Pinned NodeMobile 24 XCFramework (ios-arm64 + ios-arm64-simulator, V8 jitless + polywasm + sqlite)
 NODEMOBILE_VERSION="24.24.0"
 NODEMOBILE_TAG="nodejs-mobile-24.24.0-5e64b3d8"
 NODEMOBILE_SHA256="f0d6932e6d1037c4923e3c333b00e38ec1821e32c1ff33a1353657db50771716"
 NODEMOBILE_DIRECT_URL="https://github.com/imsai-sh/fish-pocket/releases/download/${NODEMOBILE_TAG}/nodejs-mobile-ios.zip"
+
+# Pinned PEP 730 CPython 3.13.17 iOS XCFramework (BeeWare Python-Apple-support, PSF License, zero JIT)
+PYTHON_VERSION="3.13.17"
+PYTHON_MINOR="3.13"
+PYTHON_SUPPORT_TAG="3.13-b19"
+PYTHON_SUPPORT_SHA256="f1d27dc103e12726381d23e564dca490ebd5ded1ef3d207dce8cdd2deff1dbb7"
+PYTHON_SUPPORT_DIRECT_URL="https://github.com/beeware/Python-Apple-support/releases/download/${PYTHON_SUPPORT_TAG}/Python-3.13-iOS-support.b19.tar.gz"
 
 # Pinned OpenMinis/ish-arm64 commit (ARM64 Asbestos interpreter + fakefs + bind-mount support)
 ISH_REPO="https://github.com/OpenMinis/ish-arm64.git"
@@ -41,6 +53,8 @@ IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
 INSTALL_TOOLS=0
 BUILD_NODE_SOURCE=0
 SKIP_NODE=0
+SKIP_PYTHON=1
+PYTHON_FLAG_EXPLICIT=0
 SKIP_ISH=1
 DRY_RUN=0
 CLEAN=0
@@ -50,12 +64,14 @@ while [[ $# -gt 0 ]]; do
     --install-build-tools) INSTALL_TOOLS=1; shift ;;
     --build-node-from-source) BUILD_NODE_SOURCE=1; shift ;;
     --skip-node) SKIP_NODE=1; shift ;;
+    --skip-python) SKIP_PYTHON=1; PYTHON_FLAG_EXPLICIT=1; shift ;;
+    --with-python) SKIP_PYTHON=0; PYTHON_FLAG_EXPLICIT=1; shift ;;
     --skip-ish) SKIP_ISH=1; shift ;;
     --with-ish) SKIP_ISH=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --clean) CLEAN=1; shift ;;
     -h|--help)
-      sed -n '2,20p' "$0"
+      sed -n '2,25p' "$0"
       exit 0
       ;;
     *)
@@ -71,11 +87,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "GRASSBAG_HAS_ISH=$((1 - SKIP_ISH))"
   echo "BUILD_NODE_SOURCE=${BUILD_NODE_SOURCE}"
   echo "CLEAN=${CLEAN}"
+  if [[ "$PYTHON_FLAG_EXPLICIT" == "1" ]]; then
+    echo "SKIP_PYTHON=${SKIP_PYTHON}"
+    echo "GRASSBAG_HAS_PYTHON=$((1 - SKIP_PYTHON))"
+  fi
   exit 0
 fi
 
 if [[ "$CLEAN" == "1" ]]; then
-  rm -rf "$VENDOR_DIR" "$STAGING_DIR/ios-ish-src" "$STAGING_DIR/ios-ish-host" "$STAGING_DIR/ios-node-build"
+  rm -rf "$VENDOR_DIR" "$RESOURCES_DIR/python-stdlib" "$STAGING_DIR/ios-ish-src" "$STAGING_DIR/ios-ish-host" "$STAGING_DIR/ios-node-build" "$STAGING_DIR/python-unpack"
   echo "[GrassBag iOS Vendors] Cleaned vendor outputs and build intermediates."
   exit 0
 fi
@@ -174,7 +194,68 @@ if [[ "$SKIP_NODE" == "0" ]]; then
 fi
 
 # ==============================================================================
-# 2. Cross-compile OpenMinis/ish-arm64 (iphoneos + iphonesimulator)
+# 2. Optional PEP 730 Python.xcframework + Pruned Stdlib (BeeWare Python-Apple-support)
+# ==============================================================================
+if [[ "$SKIP_PYTHON" == "0" ]]; then
+  PY_OUT="$VENDOR_DIR/Python.xcframework"
+  PY_STDLIB_OUT="$RESOURCES_DIR/python-stdlib"
+  PY_STAMP="$VENDOR_DIR/.python-stamp"
+  if [[ -d "$PY_OUT" && -d "$PY_STDLIB_OUT" && -f "$PY_STAMP" ]] && \
+     [[ "$(cat "$PY_STAMP")" == "${PYTHON_SUPPORT_TAG}:${PYTHON_SUPPORT_SHA256}" ]]; then
+    echo "[GrassBag iOS Vendors] Python.xcframework (${PYTHON_VERSION}, ${PYTHON_SUPPORT_TAG}) already verified."
+  else
+    PY_TARBALL="$DL_DIR/Python-${PYTHON_MINOR}-iOS-support.${PYTHON_SUPPORT_TAG}.tar.gz"
+    download_with_mirrors "$PYTHON_SUPPORT_DIRECT_URL" "$PY_TARBALL" "$PYTHON_SUPPORT_SHA256"
+    PY_EXTRACT="$STAGING_DIR/python-unpack"
+    rm -rf "$PY_EXTRACT" "$PY_OUT" "$PY_STDLIB_OUT"
+    mkdir -p "$PY_EXTRACT" "$RESOURCES_DIR"
+    tar -xzf "$PY_TARBALL" -C "$PY_EXTRACT"
+
+    [[ -d "$PY_EXTRACT/Python.xcframework" ]] || {
+      echo "ERROR: Python.xcframework not found in ${PY_TARBALL}" >&2
+      exit 1
+    }
+
+    # Prune Python stdlib (removes test/, idlelib/, tkinter/, turtledemo/, ensurepip/, lib2to3/,
+    # pydoc_data/, venv/, __pycache__/, *.pyc) to compress uncompressed footprint from ~50 MB -> ~10 MB.
+    STDLIB_SRC="$PY_EXTRACT/Python.xcframework/lib/python${PYTHON_MINOR}"
+    if [[ -d "$STDLIB_SRC" ]]; then
+      cp -R "$STDLIB_SRC" "$PY_STDLIB_OUT"
+      rm -rf \
+        "$PY_STDLIB_OUT/test" \
+        "$PY_STDLIB_OUT/idlelib" \
+        "$PY_STDLIB_OUT/tkinter" \
+        "$PY_STDLIB_OUT/turtledemo" \
+        "$PY_STDLIB_OUT/ensurepip" \
+        "$PY_STDLIB_OUT/lib2to3" \
+        "$PY_STDLIB_OUT/pydoc_data" \
+        "$PY_STDLIB_OUT/venv" \
+        "$PY_STDLIB_OUT/unittest/test" \
+        "$PY_STDLIB_OUT/ctypes/test" \
+        "$PY_STDLIB_OUT/distutils/tests" \
+        "$PY_STDLIB_OUT/sqlite3/test"
+      find "$PY_STDLIB_OUT" -name '__pycache__' -type d -exec rm -rf {} +
+      find "$PY_STDLIB_OUT" -name '*.pyc' -delete
+      # Copy ARM64 device sysconfig & non-test lib-dynload extensions if present
+      if [[ -d "$PY_EXTRACT/Python.xcframework/ios-arm64/lib-arm64/python${PYTHON_MINOR}" ]]; then
+        cp -f "$PY_EXTRACT/Python.xcframework/ios-arm64/lib-arm64/python${PYTHON_MINOR}"/_sysconfigdata*.py "$PY_STDLIB_OUT/" 2>/dev/null || true
+      fi
+    fi
+
+    # Stage clean XCFramework (drop raw lib/ inside XCFramework since pruned stdlib is staged in Resources/python-stdlib)
+    rm -rf "$PY_EXTRACT/Python.xcframework/lib" "$PY_EXTRACT/Python.xcframework/build"
+    mv "$PY_EXTRACT/Python.xcframework" "$PY_OUT"
+    if [[ -f "$PY_EXTRACT/VERSIONS" ]]; then
+      cp "$PY_EXTRACT/VERSIONS" "$VENDOR_DIR/Python-VERSIONS.txt"
+    fi
+    rm -rf "$PY_EXTRACT"
+    echo "${PYTHON_SUPPORT_TAG}:${PYTHON_SUPPORT_SHA256}" > "$PY_STAMP"
+    echo "[GrassBag iOS Vendors] Staged verified PEP 730 Python.xcframework (${PYTHON_VERSION}) + pruned stdlib."
+  fi
+fi
+
+# ==============================================================================
+# 3. Cross-compile OpenMinis/ish-arm64 (iphoneos + iphonesimulator)
 # ==============================================================================
 if [[ "$SKIP_ISH" == "0" ]]; then
   ISH_OUT="$VENDOR_DIR/ish"

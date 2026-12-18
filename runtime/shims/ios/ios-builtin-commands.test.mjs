@@ -418,9 +418,166 @@ test('sandbox security blocks path escape, root deletion, tar traversal, and rep
     assert.match(gccRes.stderr.toString('utf8'), /已支持内建常用命令/);
 
     assert.equal(isBuiltinCommand('jq'), true);
+    assert.equal(isBuiltinCommand('python'), true);
+    assert.equal(isBuiltinCommand('python3'), true);
     assert.equal(isBuiltinCommand('docker'), false);
-    assert.ok(ALL_BUILTIN_COMMANDS.length >= 45);
+    assert.ok(ALL_BUILTIN_COMMANDS.length >= 47);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('python and python3 builtins bridge to /v1/python/exec with pipelines, scripts, timeout, sandbox guard, and degradation', async () => {
+  const tmp = makeTempWorkspace('gb-ios-python-');
+  const scriptPath = path.join(tmp, 'hello.py');
+  fs.writeFileSync(scriptPath, 'import sys\nprint("hi", sys.argv[1])\n', 'utf8');
+
+  const token = 'test-python-rpc-token';
+  const received = [];
+  let mode = 'normal';
+
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      received.push({ url: req.url, body });
+
+      if (mode === 'unavailable') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            available: false,
+            exitCode: 127,
+            stdout: '',
+            stderr: '当前安装包未内嵌原生 Python 3 运行时（Python.xcframework）\n',
+          }),
+        );
+        return;
+      }
+
+      if (mode === 'timeout') {
+        // Delay past client timeout so timeout handling is exercised
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, available: true, exitCode: 0, stdout: '', stderr: '' }));
+          }
+        }, 2500).unref();
+        return;
+      }
+
+      const args = body.args || [];
+      const stdinText = body.stdinBase64 ? Buffer.from(body.stdinBase64, 'base64').toString('utf8') : '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (args[0] === '--version') {
+        res.end(JSON.stringify({ ok: true, available: true, exitCode: 0, stdout: 'Python 3.13.17\n', stderr: '' }));
+      } else if (args[0] === '-m' && args[1] === 'json.tool') {
+        const pretty = `${JSON.stringify(JSON.parse(stdinText), null, 4)}\n`;
+        res.end(JSON.stringify({ ok: true, available: true, exitCode: 0, stdout: pretty, stderr: '' }));
+      } else if (args[0] === '-c') {
+        res.end(JSON.stringify({ ok: true, available: true, exitCode: 0, stdout: `eval:${args[1]}\n`, stderr: '' }));
+      } else {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            available: true,
+            exitCode: 0,
+            stdout: `script:${path.basename(args[0])}:${args[1] || ''}\n`,
+            stderr: '',
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const rpcEnv = {
+      IOS_NATIVE_RPC_PORT: String(port),
+      IOS_NATIVE_RPC_TOKEN: token,
+    };
+
+    // 1. Version & inline -c via python3 and python alias
+    const verRes = await executeIosShellScript('python3 --version && python -c "print(42)"', {
+      cwd: tmp,
+      env: rpcEnv,
+    });
+    assert.equal(verRes.exitCode, 0);
+    assert.equal(verRes.stdout.toString('utf8'), 'Python 3.13.17\neval:print(42)\n');
+
+    // 2. Pipeline: echo '{"a":1}' | python3 -m json.tool
+    const pipeRes = await executeIosShellScript(`echo '{"a":1}' | python3 -m json.tool`, {
+      cwd: tmp,
+      env: rpcEnv,
+    });
+    assert.equal(pipeRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(pipeRes.stdout.toString('utf8')), { a: 1 });
+    assert.match(pipeRes.stdout.toString('utf8'), /"a": 1/);
+
+    // 3. Script execution with resolved sandbox path
+    const scriptRes = await executeIosShellScript('python3 hello.py world', {
+      cwd: tmp,
+      env: rpcEnv,
+    });
+    assert.equal(scriptRes.exitCode, 0);
+    assert.equal(scriptRes.stdout.toString('utf8'), 'script:hello.py:world\n');
+    const lastCall = received.at(-1);
+    assert.equal(lastCall.url, '/v1/python/exec');
+    assert.equal(lastCall.body.cwd, tmp);
+    assert.equal(lastCall.body.args[0], scriptPath);
+
+    // 4. Sandbox guard blocks escaping script path before RPC
+    const countBeforeEscape = received.length;
+    const escapeRes = await executeIosShellScript('python3 /etc/passwd', {
+      cwd: tmp,
+      env: rpcEnv,
+    });
+    assert.equal(escapeRes.exitCode, 1);
+    assert.match(escapeRes.stderr.toString('utf8'), /EACCES|outside sandbox root/);
+    assert.equal(received.length, countBeforeEscape);
+
+    // 5. Graceful degradation when Python.xcframework is not embedded
+    mode = 'unavailable';
+    const unavailRes = await executeIosShellScript('python3 -c "print(1)"', {
+      cwd: tmp,
+      env: rpcEnv,
+    });
+    assert.equal(unavailRes.exitCode, 127);
+    assert.match(unavailRes.stderr.toString('utf8'), /Python\.xcframework/);
+
+    // 6. Timeout protection
+    mode = 'timeout';
+    const timeoutRes = await executeIosShellScript('python3 -c "while True: pass"', {
+      cwd: tmp,
+      env: { ...rpcEnv, GRASSBAG_IOS_PYTHON_TIMEOUT_MS: '150' },
+    });
+    assert.equal(timeoutRes.exitCode, 124);
+    assert.match(timeoutRes.stderr.toString('utf8'), /执行超时/);
+
+    // 7. Graceful degradation when RPC is not configured
+    const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+    const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+    delete process.env.IOS_NATIVE_RPC_PORT;
+    delete process.env.IOS_NATIVE_RPC_TOKEN;
+    try {
+      const noRpcRes = await executeIosShellScript('python3 --version', { cwd: tmp });
+      assert.equal(noRpcRes.exitCode, 127);
+      assert.match(noRpcRes.stderr.toString('utf8'), /未连接原生 Python 3 桥接服务/);
+    } finally {
+      if (prevPort !== undefined) process.env.IOS_NATIVE_RPC_PORT = prevPort;
+      if (prevTok !== undefined) process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
   }
 });

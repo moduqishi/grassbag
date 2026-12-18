@@ -454,7 +454,12 @@ public final class IosLocalHttpServer {
     }
 
     let req = IosLocalHttpRequest(method: method, path: pathOnly, query: queryMap, headers: headers, body: body)
-    let resp = handler(req)
+    let resp: IosLocalHttpResponse
+    if let pythonResp = Self.handlePythonRoute(req, clientFd: fd) {
+      resp = pythonResp
+    } else {
+      resp = handler(req)
+    }
 
     switch resp {
     case let .immediate(status, contentType, outBody):
@@ -514,6 +519,100 @@ public final class IosLocalHttpServer {
         else { return false }
       }
       return true
+    }
+  }
+
+  /// Dynamic Obj-C runtime proxy for `GbPythonBridge` so `IosLocalHttpServer` can serve
+  /// `/v1/python/status` and `/v1/python/exec` without requiring eager linker coupling.
+  @objc private protocol GbPythonBridgeRuntimeProxy: NSObjectProtocol {
+    @objc static func shared() -> AnyObject
+    @objc func statusDictionary() -> NSDictionary
+    @objc func executeRequest(_ request: NSDictionary) -> NSDictionary
+  }
+
+  private static func resolvePythonBridge() -> AnyObject? {
+    guard let cls = NSClassFromString("GbPythonBridge") as? NSObject.Type else {
+      return nil
+    }
+    let sharedSel = NSSelectorFromString("shared")
+    guard cls.responds(to: sharedSel),
+          let unmanaged = cls.perform(sharedSel) else {
+      return nil
+    }
+    return unmanaged.takeUnretainedValue()
+  }
+
+  private static func handlePythonRoute(_ req: IosLocalHttpRequest, clientFd: Int32) -> IosLocalHttpResponse? {
+    switch (req.method, req.path) {
+    case ("GET", "/v1/python/status"), ("POST", "/v1/python/status"):
+      guard let bridge = resolvePythonBridge() else {
+        return .json(200, [
+          "ok": true,
+          "available": false,
+          "initialized": false,
+          "version": "",
+          "frameworkPath": "",
+          "stdlibPath": "",
+          "reason": "当前安装包未内嵌原生 Python 3 运行时（Python.xcframework），如需使用 python3 请开启构建内嵌或连接远程主机。"
+        ])
+      }
+      let statusSel = NSSelectorFromString("statusDictionary")
+      if bridge.responds(to: statusSel),
+         let unmanaged = bridge.perform(statusSel),
+         let dict = unmanaged.takeUnretainedValue() as? [String: Any] {
+        return .json(200, dict)
+      }
+      return .json(500, ["ok": false, "available": false, "error": "python_bridge_status_failed"])
+
+    case ("POST", "/v1/python/exec"):
+      let parsedObj: Any
+      if req.body.isEmpty {
+        parsedObj = [String: Any]()
+      } else if let obj = try? JSONSerialization.jsonObject(with: req.body, options: []) {
+        parsedObj = obj
+      } else {
+        return .json(400, ["ok": false, "error": "invalid_json_body"])
+      }
+      guard let payload = parsedObj as? [String: Any] else {
+        return .json(400, ["ok": false, "error": "json_body_must_be_object"])
+      }
+
+      if let timeoutMs = payload["timeoutMs"] as? NSNumber {
+        let clampedSec = max(Self.defaultSocketTimeoutSec, min(130, Int(ceil(timeoutMs.doubleValue / 1000.0)) + 10))
+        Self.setSocketTimeouts(fd: clientFd, recvSec: Self.defaultSocketTimeoutSec, sendSec: clampedSec)
+      } else {
+        Self.setSocketTimeouts(fd: clientFd, recvSec: Self.defaultSocketTimeoutSec, sendSec: 40)
+      }
+
+      guard let bridge = resolvePythonBridge() else {
+        return .json(200, [
+          "ok": false,
+          "available": false,
+          "exitCode": 127,
+          "stdout": "",
+          "stderr": "当前安装包未内嵌原生 Python 3 运行时（Python.xcframework），如需使用 python3 请开启构建内嵌或连接远程主机。\n",
+          "timedOut": false,
+          "durationMs": 0
+        ])
+      }
+      let execSel = NSSelectorFromString("executeRequest:")
+      if bridge.responds(to: execSel),
+         let unmanaged = bridge.perform(execSel, with: payload as NSDictionary),
+         let dict = unmanaged.takeUnretainedValue() as? [String: Any] {
+        return .json(200, dict)
+      }
+      return .json(500, [
+        "ok": false,
+        "available": false,
+        "exitCode": 1,
+        "stdout": "",
+        "stderr": "python3: 原生桥接调用失败\n",
+        "timedOut": false,
+        "durationMs": 0
+      ])
+
+    default:
+      return nil
     }
   }
 }

@@ -102,11 +102,12 @@ test('ios-ish-subprocess-plugin keeps native rg working and degrades shell/PTY c
     assert.equal(sh.readStdout(0).text.trim(), 'hi\n1');
     assert.equal(rpcHits, 0);
 
-    // 2b. resolveExecutable maps builtin commands to /usr/local/bin/<cmd> in nodemobile-only mode
+    // 2b. resolveExecutable maps builtin commands (including python3) to /usr/local/bin/<cmd> in nodemobile-only mode
     assert.equal(await runtime.resolveExecutable('jq'), '/usr/local/bin/jq');
+    assert.equal(await runtime.resolveExecutable('python3'), '/usr/local/bin/python3');
     assert.equal(await runtime.resolveExecutable('sh'), '/bin/sh');
 
-    // 3. Unsupported heavy native binaries (apk/gcc/python3/docker) fail fast with Chinese message + builtin list and 0 RPC hits
+    // 3. Unsupported heavy native binaries (apk/gcc/docker) fail fast with Chinese message + builtin list and 0 RPC hits
     const apk = runtime.spawn({ argv: ['apk', 'add', 'git'], cwd: tmp });
     const apkRes = await apk.done;
     assert.equal(apkRes.exitCode, 127);
@@ -116,10 +117,10 @@ test('ios-ish-subprocess-plugin keeps native rg working and degrades shell/PTY c
     assert.match(apkErr, /已支持内建常用命令/);
     assert.equal(rpcHits, 0);
 
-    const py = runtime.spawn({ argv: ['/bin/sh', '-c', 'python3 -V'], cwd: tmp });
-    const pyRes = await py.done;
-    assert.equal(pyRes.exitCode, 127);
-    assert.match(py.readStderr(0).text, /未内建命令: python3/);
+    const docker = runtime.spawn({ argv: ['/bin/sh', '-c', 'docker --version'], cwd: tmp });
+    const dockerRes = await docker.done;
+    assert.equal(dockerRes.exitCode, 127);
+    assert.match(docker.readStderr(0).text, /未内建命令: docker/);
     assert.equal(rpcHits, 0);
 
     // 4. PTY terminal fails fast with Chinese message and 0 RPC hits
@@ -129,6 +130,12 @@ test('ios-ish-subprocess-plugin keeps native rg working and degrades shell/PTY c
     assert.ok(termText.includes(EXPECTED_DISABLED_MSG));
     await term.terminate();
     assert.equal(rpcHits, 0);
+
+    // 5. python3 routes through native loopback /v1/python/exec bridge
+    const py = runtime.spawn({ argv: ['/bin/sh', '-c', 'python3 -V'], cwd: tmp });
+    const pyRes = await py.done;
+    assert.equal(pyRes.exitCode, 0);
+    assert.equal(rpcHits, 1);
   } finally {
     hook.deregister();
     restoreEnv();

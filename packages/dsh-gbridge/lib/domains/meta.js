@@ -197,6 +197,8 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     ['changes', true],
     ['gitOps', true],
     ['checkpoints', true],
+    ['checkpointDiff', true],
+    ['checkpointPartialRestore', true],
     ['portPreview', true],
     ['upload', has('fileUploads/upload') || has('session/uploadFileBinary')],
     ['officeToPdf', has('officeKit/render') || has('officeToPdf/render')],
@@ -257,7 +259,13 @@ export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersi
     transport: {
       wsPath: '/gbridge/v1/stream',
       coalesceMs: 16,
+      toolOutputCoalesceMs: 100,
       replayCapacity: 2000,
+    },
+    capabilities: {
+      toolOutputCoalesceMs: 100,
+      checkpointDiff: true,
+      checkpointPartialRestore: true,
     },
     domains: {
       chat: { ok: has('session/list') && has('session/prompt'), features: chatFeatures },

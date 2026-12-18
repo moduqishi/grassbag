@@ -187,10 +187,114 @@ class GbridgeHttpTransport {
     }
   }
 
+  /// Default safety cap for JSON API responses (16 MiB).
+  static const int defaultMaxJsonBytes = 16 * 1024 * 1024;
+
+  /// Default safety cap for binary responses (64 MiB).
+  static const int defaultMaxBytes = 64 * 1024 * 1024;
+
   static void _abortQuietly(JSObject? abortCtrl) {
     try {
       abortCtrl?.callMethod<JSAny?>('abort'.toJS);
     } catch (_) {}
+  }
+
+  static int? _parseContentLength(JSObject response) {
+    try {
+      final headers = response.getProperty<JSObject?>('headers'.toJS);
+      final raw = headers?.callMethod<JSAny?>('get'.toJS, 'content-length'.toJS);
+      if (raw != null && raw.isA<JSString>()) {
+        return int.tryParse((raw as JSString).toDart.trim());
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<Uint8List> _readResponseBytesBounded(
+    JSObject response,
+    JSObject? abortCtrl,
+    DateTime deadline,
+    int maxBytes,
+  ) async {
+    final declared = _parseContentLength(response);
+    if (declared != null && declared > maxBytes) {
+      _abortQuietly(abortCtrl);
+      throw GbridgeException(
+        status: 413,
+        code: 'gbridge/response_too_large',
+        message: 'HTTP response exceeds $maxBytes bytes safety limit',
+      );
+    }
+    JSObject? reader;
+    try {
+      final body = response.getProperty<JSObject?>('body'.toJS);
+      if (body != null) {
+        final getReader = body.getProperty<JSAny?>('getReader'.toJS);
+        if (getReader != null && getReader.isA<JSFunction>()) {
+          reader = body.callMethod<JSObject>('getReader'.toJS);
+        }
+      }
+    } catch (_) {
+      reader = null;
+    }
+    if (reader != null) {
+      final builder = BytesBuilder(copy: false);
+      var total = 0;
+      try {
+        while (true) {
+          final step = await reader
+              .callMethod<JSPromise<JSObject>>('read'.toJS)
+              .toDart
+              .timeout(_remainingFor(deadline));
+          final doneAny = step.getProperty<JSAny?>('done'.toJS);
+          if (doneAny != null && doneAny.isA<JSBoolean>() && (doneAny as JSBoolean).toDart) {
+            break;
+          }
+          final valAny = step.getProperty<JSAny?>('value'.toJS);
+          if (valAny != null && valAny.isA<JSUint8Array>()) {
+            final chunk = (valAny as JSUint8Array).toDart;
+            total += chunk.length;
+            if (total > maxBytes) {
+              try {
+                reader.callMethod<JSAny?>('cancel'.toJS);
+              } catch (_) {}
+              _abortQuietly(abortCtrl);
+              throw GbridgeException(
+                status: 413,
+                code: 'gbridge/response_too_large',
+                message: 'HTTP response exceeds $maxBytes bytes safety limit',
+              );
+            }
+            builder.add(chunk);
+          }
+        }
+        return builder.takeBytes();
+      } on TimeoutException {
+        try {
+          reader.callMethod<JSAny?>('cancel'.toJS);
+        } catch (_) {}
+        _abortQuietly(abortCtrl);
+        rethrow;
+      }
+    }
+    try {
+      final buf = await response
+          .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
+          .toDart
+          .timeout(_remainingFor(deadline));
+      final bytes = buf.toDart.asUint8List();
+      if (bytes.length > maxBytes) {
+        throw GbridgeException(
+          status: 413,
+          code: 'gbridge/response_too_large',
+          message: 'HTTP response exceeds $maxBytes bytes safety limit',
+        );
+      }
+      return bytes;
+    } on TimeoutException {
+      _abortQuietly(abortCtrl);
+      rethrow;
+    }
   }
 
   static Duration _remainingFor(DateTime deadline) {
@@ -295,6 +399,7 @@ class GbridgeHttpTransport {
     String path, {
     Map<String, String>? query,
     Object? body,
+    int maxBytes = defaultMaxJsonBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
     Duration? timeoutOverride,
@@ -344,12 +449,20 @@ class GbridgeHttpTransport {
       } catch (_) {}
       _abortQuietly(fetched.abortCtrl);
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(
+          status: 0,
+          code: 'gbridge/client_closed',
+          message: 'transport is closed',
+        );
+      }
       if (exchanged) {
         return requestJson(
           method,
           path,
           query: query,
           body: body,
+          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
           timeoutOverride: timeoutOverride,
@@ -357,31 +470,33 @@ class GbridgeHttpTransport {
       }
       _throwTextError(401, errBody);
     }
-    String text;
-    try {
-      text = (await response
-              .callMethod<JSPromise<JSString>>('text'.toJS)
-              .toDart
-              .timeout(_remainingFor(fetched.deadline)))
-          .toDart;
-    } on TimeoutException {
-      _abortQuietly(fetched.abortCtrl);
-      rethrow;
-    }
+    final bytes = await _readResponseBytesBounded(
+      response,
+      fetched.abortCtrl,
+      fetched.deadline,
+      maxBytes,
+    );
+    final text = utf8.decode(bytes, allowMalformed: true);
     if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
       const delaysMs = <int>[220, 420, 700, 1100];
       await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
-      if (!_closed) {
-        return requestJson(
-          method,
-          path,
-          query: query,
-          body: body,
-          retryAuth: retryAuth,
-          reloadRetryAttempt: reloadRetryAttempt + 1,
-          timeoutOverride: timeoutOverride,
+      if (_closed) {
+        throw const GbridgeException(
+          status: 0,
+          code: 'gbridge/client_closed',
+          message: 'transport is closed',
         );
       }
+      return requestJson(
+        method,
+        path,
+        query: query,
+        body: body,
+        maxBytes: maxBytes,
+        retryAuth: retryAuth,
+        reloadRetryAttempt: reloadRetryAttempt + 1,
+        timeoutOverride: timeoutOverride,
+      );
     }
 
     if (status >= 400) {
@@ -418,6 +533,7 @@ class GbridgeHttpTransport {
     Map<String, String>? query,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
   }) async {
@@ -464,6 +580,13 @@ class GbridgeHttpTransport {
       } catch (_) {}
       _abortQuietly(fetched.abortCtrl);
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(
+          status: 0,
+          code: 'gbridge/client_closed',
+          message: 'transport is closed',
+        );
+      }
       if (exchanged) {
         return requestBytes(
           method,
@@ -471,6 +594,7 @@ class GbridgeHttpTransport {
           query: query,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
         );
@@ -492,29 +616,260 @@ class GbridgeHttpTransport {
       if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
         const delaysMs = <int>[220, 420, 700, 1100];
         await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
-        if (!_closed) {
-          return requestBytes(
-            method,
-            path,
-            query: query,
-            bodyBytes: bodyBytes,
-            contentType: contentType,
-            retryAuth: retryAuth,
-            reloadRetryAttempt: reloadRetryAttempt + 1,
+        if (_closed) {
+          throw const GbridgeException(
+            status: 0,
+            code: 'gbridge/client_closed',
+            message: 'transport is closed',
           );
         }
+        return requestBytes(
+          method,
+          path,
+          query: query,
+          bodyBytes: bodyBytes,
+          contentType: contentType,
+          maxBytes: maxBytes,
+          retryAuth: retryAuth,
+          reloadRetryAttempt: reloadRetryAttempt + 1,
+        );
       }
       _throwTextError(status, text);
     }
+    return _readResponseBytesBounded(
+      response,
+      fetched.abortCtrl,
+      fetched.deadline,
+      maxBytes,
+    );
+  }
+
+  Future<int> downloadToSink(
+    String method,
+    String path,
+    Sink<List<int>> sink, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    int? maxBytes,
+    Future<void>? cancelSignal,
+    void Function(int received, int? total)? onProgress,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+    bool closeSink = false,
+  }) async {
+    if (_closed) {
+      throw const GbridgeException(
+        status: 0,
+        code: 'gbridge/client_closed',
+        message: 'transport is closed',
+      );
+    }
+    if (endpoint.isUnixSocket) {
+      throw const GbridgeException(
+        status: 503,
+        code: 'gbridge/unix_socket_unsupported_on_web',
+        message: 'Unix Domain Socket is only available on native Android/Desktop hosts.',
+      );
+    }
+
+    var cancelled = false;
+    var finished = false;
+    JSObject? activeAbortCtrl;
+    JSObject? activeReader;
+
+    void triggerCancel() {
+      if (finished || cancelled) return;
+      cancelled = true;
+      try {
+        activeReader?.callMethod<JSAny?>('cancel'.toJS);
+      } catch (_) {}
+      _abortQuietly(activeAbortCtrl);
+    }
+
+    if (cancelSignal != null) {
+      unawaited(cancelSignal.then((_) => triggerCancel(), onError: (_) => triggerCancel()));
+    }
+
+    final uri = endpoint.resolveHttpUri(path, query);
+    final headersObj = JSObject();
+    for (final e in buildAuthHeaders().entries) {
+      headersObj.setProperty(e.key.toJS, e.value.toJS);
+    }
+    final init = JSObject();
+    init.setProperty('method'.toJS, method.toJS);
+    init.setProperty('credentials'.toJS, _credentialsModeFor(uri).toJS);
+    if (bodyBytes != null) {
+      headersObj.setProperty('Content-Type'.toJS, (contentType ?? 'application/octet-stream').toJS);
+      init.setProperty('body'.toJS, bodyBytes.toJS);
+    }
+    init.setProperty('headers'.toJS, headersObj);
+
     try {
-      final buf = await response
-          .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
-          .toDart
-          .timeout(_remainingFor(fetched.deadline));
-      return buf.toDart.asUint8List();
+      final fetched = await _fetchWithAbort(uri, init);
+      activeAbortCtrl = fetched.abortCtrl;
+      if (cancelled) {
+        _abortQuietly(fetched.abortCtrl);
+        throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+      }
+      final response = fetched.response;
+      final status = (response.getProperty<JSNumber>('status'.toJS)).toDartInt;
+      if (status == 401 && retryAuth && (endpoint.token?.isNotEmpty ?? false)) {
+        String errBody = '';
+        try {
+          errBody = (await response
+                  .callMethod<JSPromise<JSString>>('text'.toJS)
+                  .toDart
+                  .timeout(const Duration(seconds: 3)))
+              .toDart;
+        } catch (_) {}
+        _abortQuietly(fetched.abortCtrl);
+        final exchanged = await exchangeAuthToken();
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
+        if (cancelled) {
+          throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+        }
+        if (exchanged) {
+          finished = true;
+          return downloadToSink(
+            method,
+            path,
+            sink,
+            query: query,
+            bodyBytes: bodyBytes,
+            contentType: contentType,
+            maxBytes: maxBytes,
+            cancelSignal: cancelSignal,
+            onProgress: onProgress,
+            retryAuth: false,
+            reloadRetryAttempt: reloadRetryAttempt,
+            closeSink: closeSink,
+          );
+        }
+        _throwTextError(401, errBody);
+      }
+      if (status >= 400) {
+        String text;
+        try {
+          text = (await response
+                  .callMethod<JSPromise<JSString>>('text'.toJS)
+                  .toDart
+                  .timeout(_remainingFor(fetched.deadline)))
+              .toDart;
+        } on TimeoutException {
+          _abortQuietly(fetched.abortCtrl);
+          rethrow;
+        }
+        if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
+          const delaysMs = <int>[220, 420, 700, 1100];
+          await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
+          if (_closed) {
+            throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+          }
+          if (cancelled) {
+            throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+          }
+          finished = true;
+          return downloadToSink(
+            method,
+            path,
+            sink,
+            query: query,
+            bodyBytes: bodyBytes,
+            contentType: contentType,
+            maxBytes: maxBytes,
+            cancelSignal: cancelSignal,
+            onProgress: onProgress,
+            retryAuth: retryAuth,
+            reloadRetryAttempt: reloadRetryAttempt + 1,
+            closeSink: closeSink,
+          );
+        }
+        _throwTextError(status, text);
+      }
+
+      final declared = _parseContentLength(response);
+      if (maxBytes != null && declared != null && declared > maxBytes) {
+        _abortQuietly(fetched.abortCtrl);
+        throw GbridgeException(
+          status: 413,
+          code: 'gbridge/response_too_large',
+          message: 'HTTP response exceeds $maxBytes bytes safety limit',
+        );
+      }
+
+      JSObject? reader;
+      try {
+        final body = response.getProperty<JSObject?>('body'.toJS);
+        if (body != null) {
+          final getReader = body.getProperty<JSAny?>('getReader'.toJS);
+          if (getReader != null && getReader.isA<JSFunction>()) {
+            reader = body.callMethod<JSObject>('getReader'.toJS);
+          }
+        }
+      } catch (_) {
+        reader = null;
+      }
+
+      var received = 0;
+      if (reader != null) {
+        activeReader = reader;
+        while (true) {
+          if (cancelled || _closed) {
+            triggerCancel();
+            throw _closed
+                ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
+                : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+          }
+          final step = await reader
+              .callMethod<JSPromise<JSObject>>('read'.toJS)
+              .toDart
+              .timeout(timeout);
+          final doneAny = step.getProperty<JSAny?>('done'.toJS);
+          if (doneAny != null && doneAny.isA<JSBoolean>() && (doneAny as JSBoolean).toDart) {
+            break;
+          }
+          final valAny = step.getProperty<JSAny?>('value'.toJS);
+          if (valAny != null && valAny.isA<JSUint8Array>()) {
+            final chunk = (valAny as JSUint8Array).toDart;
+            received += chunk.length;
+            if (maxBytes != null && received > maxBytes) {
+              triggerCancel();
+              throw GbridgeException(
+                status: 413,
+                code: 'gbridge/response_too_large',
+                message: 'HTTP response exceeds $maxBytes bytes safety limit',
+              );
+            }
+            sink.add(chunk);
+            onProgress?.call(received, declared);
+          }
+        }
+      } else {
+        final bytes = await _readResponseBytesBounded(
+          response,
+          fetched.abortCtrl,
+          fetched.deadline,
+          maxBytes ?? defaultMaxBytes,
+        );
+        received = bytes.length;
+        sink.add(bytes);
+        onProgress?.call(received, declared ?? received);
+      }
+
+      if (closeSink) {
+        try {
+          sink.close();
+        } catch (_) {}
+      }
+      return received;
     } on TimeoutException {
-      _abortQuietly(fetched.abortCtrl);
+      triggerCancel();
       rethrow;
+    } finally {
+      finished = true;
     }
   }
 
@@ -525,7 +880,9 @@ class GbridgeHttpTransport {
     String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool retryAuth = true,
+    int reloadRetryAttempt = 0,
   }) async {
     if (_closed) {
       throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
@@ -549,6 +906,9 @@ class GbridgeHttpTransport {
     if (status == 401 && retryAuth && (endpoint.token?.isNotEmpty ?? false)) {
       _abortQuietly(fetched.abortCtrl);
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+      }
       if (exchanged) {
         return requestPreview(
           method,
@@ -557,7 +917,9 @@ class GbridgeHttpTransport {
           rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
+          reloadRetryAttempt: reloadRetryAttempt,
         );
       }
     }
@@ -570,14 +932,40 @@ class GbridgeHttpTransport {
       final locVal = headersRes?.callMethod<JSAny?>('get'.toJS, 'x-gbridge-upstream-location'.toJS);
       if (locVal != null && locVal.isA<JSString>()) upstreamLoc = (locVal as JSString).toDart;
     } catch (_) {}
-    final buf = await response
-        .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
-        .toDart
-        .timeout(_remainingFor(fetched.deadline));
+    final bytes = await _readResponseBytesBounded(
+      response,
+      fetched.abortCtrl,
+      fetched.deadline,
+      maxBytes,
+    );
+    if (status == 503 && reloadRetryAttempt < 4) {
+      final previewText = utf8.decode(
+        bytes.length > 512 ? bytes.sublist(0, 512) : bytes,
+        allowMalformed: true,
+      );
+      if (_shouldRetry503Text(previewText, method)) {
+        const delaysMs = <int>[220, 420, 700, 1100];
+        await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
+        return requestPreview(
+          method,
+          path,
+          query: query,
+          rawQuery: rawQuery,
+          bodyBytes: bodyBytes,
+          contentType: contentType,
+          maxBytes: maxBytes,
+          retryAuth: retryAuth,
+          reloadRetryAttempt: reloadRetryAttempt + 1,
+        );
+      }
+    }
     return PreviewHttpResult(
       statusCode: status,
       contentType: ct,
-      bytes: buf.toDart.asUint8List(),
+      bytes: bytes,
       upstreamLocation: upstreamLoc,
     );
   }
@@ -676,6 +1064,7 @@ class GbridgeStreamClient {
     this.wsPath = '/gbridge/v1/stream',
     this.clientId = 'grassbag-web',
     this.coalesceMs = 16,
+    this.toolOutputCoalesceMs = 100,
     this.autoReconnect = true,
   });
 
@@ -683,6 +1072,7 @@ class GbridgeStreamClient {
   final String wsPath;
   final String clientId;
   final int coalesceMs;
+  final int toolOutputCoalesceMs;
   final bool autoReconnect;
 
   final _framesController = StreamController<StreamFrame>.broadcast();
@@ -868,6 +1258,7 @@ class GbridgeStreamClient {
             'v': 1,
             'clientId': clientId,
             'coalesceMs': coalesceMs,
+            'toolOutputCoalesceMs': toolOutputCoalesceMs,
             'channels': _sentHelloChannels.toList(growable: false),
             if (pairCode != null && pairCode.isNotEmpty) 'pairCode': pairCode,
             if (_lastBootId != null) 'lastBootId': _lastBootId,
@@ -913,6 +1304,7 @@ class GbridgeStreamClient {
 
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
       if (epoch != _connEpoch) return info;
+      _transport.clearPairCode();
       _reconnectAttempt = 0;
       _startHeartbeat(info.heartbeatMs);
       return info;

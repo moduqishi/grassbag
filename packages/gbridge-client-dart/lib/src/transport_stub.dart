@@ -15,6 +15,9 @@ class GbridgeHttpTransport {
   }) : _onCookieUpdated = onCookieUpdated,
        _activePairCode = endpoint.pairCode;
 
+  static const int defaultMaxJsonBytes = 16 * 1024 * 1024;
+  static const int defaultMaxBytes = 64 * 1024 * 1024;
+
   final HostEndpoint endpoint;
   void Function(String cookieHeader)? _onCookieUpdated;
   String? _activePairCode;
@@ -53,7 +56,9 @@ class GbridgeHttpTransport {
     String path, {
     Map<String, String>? query,
     Object? body,
+    int maxBytes = defaultMaxJsonBytes,
     bool retryAuth = true,
+    int reloadRetryAttempt = 0,
   }) async {
     throw const GbridgeException(
       status: 503,
@@ -68,6 +73,30 @@ class GbridgeHttpTransport {
     Map<String, String>? query,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+  }) async {
+    throw const GbridgeException(
+      status: 503,
+      code: 'gbridge/web_preview_only',
+      message: 'Direct socket transport is disabled in Flutter Web preview mode.',
+    );
+  }
+
+  Future<int> downloadToSink(
+    String method,
+    String path,
+    Sink<List<int>> sink, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    int? maxBytes,
+    Future<void>? cancelSignal,
+    void Function(int received, int? total)? onProgress,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+    bool closeSink = false,
   }) async {
     throw const GbridgeException(
       status: 503,
@@ -83,7 +112,9 @@ class GbridgeHttpTransport {
     String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool retryAuth = true,
+    int reloadRetryAttempt = 0,
   }) async {
     throw const GbridgeException(
       status: 503,
@@ -101,6 +132,7 @@ class GbridgeStreamClient {
     this.wsPath = '/gbridge/v1/stream',
     this.clientId = 'grassbag-web',
     this.coalesceMs = 16,
+    this.toolOutputCoalesceMs = 100,
     this.autoReconnect = true,
   });
 
@@ -108,6 +140,7 @@ class GbridgeStreamClient {
   final String wsPath;
   final String clientId;
   final int coalesceMs;
+  final int toolOutputCoalesceMs;
   final bool autoReconnect;
 
   final _framesController = StreamController<StreamFrame>.broadcast();

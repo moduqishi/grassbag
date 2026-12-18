@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -53,6 +54,7 @@ class GbridgeClient {
   late final RemoteBootstrapClient _bootstrap;
   VanillaDshAdapter? _vanilla;
   VanillaDshMuxEngine? _vanillaMux;
+  StreamSubscription<WelcomeInfo>? _vanillaWelcomesSub;
 
   GbridgeHttpTransport get transport => _transport;
   GbridgeStreamClient get stream => _stream;
@@ -109,7 +111,8 @@ class GbridgeClient {
       adapter.seedInitialSessions(initialSessionsRaw);
     }
     // Clear micro-caches & transient unsupported-domain flags whenever the mux reconnects!
-    mux.welcomes.listen((_) {
+    _vanillaWelcomesSub?.cancel();
+    _vanillaWelcomesSub = mux.welcomes.listen((_) {
       adapter.invalidateAllCaches(clearUnsupported: true);
     });
     _vanillaMux = mux;
@@ -1534,9 +1537,30 @@ class GbridgeClient {
     );
   }
 
+  Future<WorkspaceCheckpointDiffResult> getWorkspaceCheckpointDiff(
+    String workspaceId,
+    String checkpointId, {
+    String? sessionId,
+  }) async {
+    if (_vanilla != null) {
+      throw const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '工作区代码快照差异预览需要启用 GrassBag 桥接服务',
+      );
+    }
+    final json = await _transport.requestJson(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/${Uri.encodeComponent(checkpointId)}/diff',
+      query: {if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId},
+    );
+    return WorkspaceCheckpointDiffResult.fromJson(json);
+  }
+
   Future<Map<String, dynamic>> restoreWorkspaceCheckpoint(
     String workspaceId, {
     required String checkpointId,
+    List<String>? paths,
     bool skipAutoBackup = false,
     String? sessionId,
   }) {
@@ -1552,6 +1576,7 @@ class GbridgeClient {
       '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/restore',
       body: {
         'id': checkpointId,
+        if (paths != null && paths.isNotEmpty) 'paths': paths,
         if (skipAutoBackup) 'skipAutoBackup': true,
         if (sessionId != null) 'sessionId': sessionId,
       },
@@ -2407,6 +2432,8 @@ class GbridgeClient {
   Future<void> dispose() async {
     // Close HTTP transport immediately so in-flight RPCs abort cleanly on host switch.
     _transport.close(force: true);
+    await _vanillaWelcomesSub?.cancel();
+    _vanillaWelcomesSub = null;
     await _stream.dispose().timeout(
       const Duration(milliseconds: 500),
       onTimeout: () {},

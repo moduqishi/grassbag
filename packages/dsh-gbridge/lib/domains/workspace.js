@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
@@ -1936,6 +1936,83 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
   }
 
+  const MAX_CHECKPOINT_DIFF_FILE_BYTES = 128 * 1024;
+  const MAX_CHECKPOINT_DIFF_TOTAL_BYTES = 1024 * 1024;
+
+  function truncateUtf8ByBytes(str, maxBytes) {
+    if (!str) return { text: '', truncated: false, bytes: 0 };
+    if (maxBytes <= 0) return { text: '', truncated: true, bytes: 0 };
+    const totalBytes = Buffer.byteLength(str, 'utf8');
+    if (totalBytes <= maxBytes) return { text: str, truncated: false, bytes: totalBytes };
+    const buf = Buffer.from(str, 'utf8');
+    let end = maxBytes;
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    const text = buf.subarray(0, end).toString('utf8');
+    return { text, truncated: true, bytes: Buffer.byteLength(text, 'utf8') };
+  }
+
+  function validateCheckpointRestorePaths(gitRoot, rawPaths) {
+    if (!Array.isArray(rawPaths)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'paths must be an array of relative file paths');
+    }
+    const out = [];
+    const seen = new Set();
+    for (const raw of rawPaths) {
+      if (typeof raw !== 'string' || !raw.trim()) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'restore path must be a non-empty relative path');
+      }
+      const trimmed = raw.trim();
+      if (trimmed.includes('\0')) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'restore path must not contain NUL bytes');
+      }
+      if (
+        isAbsolute(trimmed) ||
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('\\') ||
+        trimmed.startsWith('~') ||
+        /^[A-Za-z]:/.test(trimmed)
+      ) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `absolute restore path is forbidden: ${trimmed}`);
+      }
+      const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+      if (segments.length === 0 || segments.some((seg) => seg === '..')) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path traversal is forbidden: ${trimmed}`);
+      }
+      const normalized = segments.filter((seg) => seg !== '.').join('/');
+      if (!normalized || normalized === '.git' || normalized.startsWith('.git/')) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `invalid restore path: ${trimmed}`);
+      }
+      const { realBase, fullPath } = assertContainedWorkspacePath(gitRoot, normalized);
+      const rel = relative(realBase, fullPath).replace(/\\/g, '/');
+      if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || rel === '.git' || rel.startsWith('.git/')) {
+        throw new GbridgeError(403, 'gbridge/path_outside_workspace', `restore path escapes workspace root: ${trimmed}`);
+      }
+      if (!seen.has(rel)) {
+        seen.add(rel);
+        out.push(rel);
+      }
+    }
+    return out;
+  }
+
+  async function readBoundedFileHead(fullPath, maxReadBytes) {
+    const fh = await open(fullPath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(maxReadBytes);
+      let total = 0;
+      while (total < maxReadBytes) {
+        const { bytesRead } = await fh.read(buf, total, maxReadBytes - total, total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      return buf.subarray(0, total);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
   router.get('/workspaces/:id/checkpoints', async (_req, res, { params, searchParams, peer }) => {
     try {
       const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
@@ -1958,6 +2035,195 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 201, { v: 1, checkpoint });
   }, { domain: 'files' });
 
+  router.get('/workspaces/:id/checkpoints/:checkpointId/diff', async (_req, res, { params, searchParams, peer }) => {
+    const targetId = String(params.checkpointId ?? '').trim();
+    if (!targetId) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'checkpoint id is required');
+    }
+    const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
+    const rootOpts = { ...execOpts, cwd: gitRoot, timeout: 10_000 };
+    const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
+    const list = await readCheckpointsManifest(gitMetaDir);
+    const found = list.find((c) => c.id === targetId);
+    if (!found || !found.treeSha) {
+      throw new GbridgeError(404, 'gbridge/checkpoint_not_found', `checkpoint ${targetId} not found`);
+    }
+
+    // Strictly read-only diff against workspace & .git: keep ephemeral index in os.tmpdir().
+    const tmpIdx = join(tmpdir(), `gb-ckpt-diff-idx-${randomUUID().slice(0, 12)}`);
+    const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+    const idxOpts = { ...rootOpts, env: idxEnv };
+
+    try {
+      await runGitAsync(['read-tree', found.treeSha], idxOpts);
+      const [nameStatusRaw, numstatRaw, othersRaw] = await Promise.all([
+        runGitAsync(['-c', 'core.quotepath=false', 'diff', '--name-status', '--no-renames'], idxOpts),
+        runGitAsync(['-c', 'core.quotepath=false', 'diff', '--numstat', '--no-renames'], idxOpts),
+        runGitAsync(['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard'], idxOpts).catch(() => ''),
+      ]);
+
+      const numstatByPath = new Map();
+      for (const line of numstatRaw.split('\n')) {
+        if (!line) continue;
+        const parts = line.split('\t');
+        if (parts.length < 3) continue;
+        const relPath = parts.slice(2).join('\t').replace(/\r$/, '');
+        if (!relPath) continue;
+        const isBinary = parts[0] === '-' && parts[1] === '-';
+        numstatByPath.set(relPath, {
+          additions: isBinary ? 0 : (Number.parseInt(parts[0], 10) || 0),
+          deletions: isBinary ? 0 : (Number.parseInt(parts[1], 10) || 0),
+          binary: isBinary,
+        });
+      }
+
+      const trackedEntries = [];
+      const seenPaths = new Set();
+      for (const line of nameStatusRaw.split('\n')) {
+        if (!line) continue;
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx <= 0) continue;
+        const code = line.slice(0, tabIdx).trim();
+        const relPath = line.slice(tabIdx + 1).replace(/\r$/, '');
+        if (!relPath || seenPaths.has(relPath)) continue;
+        seenPaths.add(relPath);
+        let status = 'modified';
+        if (code.startsWith('D')) status = 'deleted';
+        else if (code.startsWith('A')) status = 'added';
+        else if (code.startsWith('R')) status = 'renamed';
+        trackedEntries.push({ path: relPath, status, addedSinceCheckpoint: false });
+      }
+
+      const addedEntries = [];
+      for (const rawLine of othersRaw.split('\n')) {
+        const relPath = rawLine.replace(/\r$/, '').trim();
+        if (!relPath || seenPaths.has(relPath)) continue;
+        seenPaths.add(relPath);
+        addedEntries.push({ path: relPath, status: 'added', addedSinceCheckpoint: true });
+      }
+
+      let diffByFile = null;
+      if (trackedEntries.length > 0) {
+        try {
+          const combinedRaw = await runGitAsync(
+            ['-c', 'core.quotepath=false', 'diff', '--no-renames'],
+            { ...idxOpts, maxBuffer: 8 * 1024 * 1024 },
+          );
+          diffByFile = splitUnifiedGitDiffByFile(combinedRaw);
+        } catch {
+          diffByFile = null;
+        }
+      }
+
+      const allEntries = [...trackedEntries, ...addedEntries].sort((a, b) => a.path.localeCompare(b.path));
+      const files = [];
+      let remainingTotalBytes = MAX_CHECKPOINT_DIFF_TOTAL_BYTES;
+      let anyTruncated = false;
+      let totalAdditions = 0;
+      let totalDeletions = 0;
+
+      for (const entry of allEntries) {
+        let additions = 0;
+        let deletions = 0;
+        let binary = false;
+        let rawDiff = '';
+        let fileOversized = false;
+
+        if (!entry.addedSinceCheckpoint) {
+          const statInfo = numstatByPath.get(entry.path);
+          if (statInfo) {
+            additions = statInfo.additions;
+            deletions = statInfo.deletions;
+            binary = statInfo.binary;
+          }
+          if (diffByFile !== null) {
+            rawDiff = diffByFile.get(entry.path) ?? '';
+          } else if (remainingTotalBytes > 0) {
+            try {
+              rawDiff = await runGitAsync(
+                ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--', entry.path],
+                { ...idxOpts, maxBuffer: MAX_CHECKPOINT_DIFF_FILE_BYTES * 2 },
+              );
+            } catch {
+              fileOversized = true;
+              rawDiff = `diff --git a/${entry.path} b/${entry.path}\n--- a/${entry.path}\n+++ b/${entry.path}\n... (diff truncated: exceeds per-file limit)`;
+            }
+          } else {
+            fileOversized = true;
+          }
+          if (/Binary files .* differ/.test(rawDiff)) {
+            binary = true;
+          }
+        } else {
+          try {
+            const { fullPath } = assertContainedWorkspacePath(gitRoot, entry.path);
+            const lst = lstatSync(fullPath);
+            if (lst.isSymbolicLink()) {
+              additions = 1;
+              rawDiff = `diff --git a/${entry.path} b/${entry.path}\nnew file mode 120000\n--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1 @@\n+<symlink>`;
+            } else if (lst.isFile()) {
+              const probeLimit = MAX_CHECKPOINT_DIFF_FILE_BYTES + 1;
+              const headBuf = lst.size > 0
+                ? await readBoundedFileHead(fullPath, Math.min(lst.size, probeLimit))
+                : Buffer.alloc(0);
+              if (headBuf.includes(0)) {
+                binary = true;
+                rawDiff = `diff --git a/${entry.path} b/${entry.path}\nBinary files /dev/null and b/${entry.path} differ`;
+              } else {
+                fileOversized = lst.size > MAX_CHECKPOINT_DIFF_FILE_BYTES;
+                const text = headBuf.toString('utf8');
+                const lines = text.length === 0 ? [] : text.split('\n');
+                if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+                additions = lines.length;
+                const header = `diff --git a/${entry.path} b/${entry.path}\nnew file mode 100644\n--- /dev/null\n+++ b/${entry.path}`;
+                rawDiff = lines.length > 0
+                  ? `${header}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`
+                  : header;
+              }
+            }
+          } catch {
+            // File disappeared or unreadable during diff; keep metadata entry cleanly.
+          }
+        }
+
+        const fileBudget = Math.min(MAX_CHECKPOINT_DIFF_FILE_BYTES, remainingTotalBytes);
+        const bounded = truncateUtf8ByBytes(rawDiff.trimEnd(), fileBudget);
+        const fileTruncated = fileOversized || bounded.truncated;
+        if (fileTruncated) anyTruncated = true;
+        remainingTotalBytes = Math.max(0, remainingTotalBytes - bounded.bytes);
+        totalAdditions += additions;
+        totalDeletions += deletions;
+
+        files.push({
+          path: entry.path,
+          status: entry.status,
+          additions,
+          deletions,
+          binary,
+          truncated: fileTruncated,
+          diff: bounded.text,
+        });
+      }
+
+      const joinedRaw = files.map((f) => f.diff).filter(Boolean).join('\n');
+      const finalCombined = truncateUtf8ByBytes(joinedRaw, MAX_CHECKPOINT_DIFF_TOTAL_BYTES);
+      if (finalCombined.truncated) anyTruncated = true;
+
+      sendJson(res, 200, {
+        v: 1,
+        checkpoint: found,
+        checkpointId: found.id,
+        files,
+        diff: finalCombined.text,
+        totalAdditions,
+        totalDeletions,
+        truncated: anyTruncated,
+      });
+    } finally {
+      await unlink(tmpIdx).catch(() => {});
+    }
+  }, { domain: 'files' });
+
   router.post('/workspaces/:id/checkpoints/restore', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req);
     const targetId = String(body.id ?? body.checkpointId ?? '').trim();
@@ -1972,21 +2238,82 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!found || !found.treeSha) {
       throw new GbridgeError(404, 'gbridge/checkpoint_not_found', `checkpoint ${targetId} not found`);
     }
+
+    const hasPathsField = body.paths !== undefined && body.paths !== null;
+    if (hasPathsField && !Array.isArray(body.paths)) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'paths must be an array of relative file paths');
+    }
+    const selectedPaths = hasPathsField && body.paths.length > 0
+      ? validateCheckpointRestorePaths(gitRoot, body.paths)
+      : [];
+    const isPartial = selectedPaths.length > 0;
+
     let backup = null;
     if (body.skipAutoBackup !== true) {
       const dirty = (await runGitAsync(['status', '--porcelain=v1', '-uall'], rootOpts).catch(() => '')).trim();
-      if (dirty) {
-        backup = await createShadowCheckpoint(gitRoot, execOpts, `回滚前自动备份 -> ${found.label}`);
+      if (dirty || isPartial) {
+        const suffix = isPartial ? ` (${selectedPaths.length} 个文件)` : '';
+        backup = await createShadowCheckpoint(gitRoot, execOpts, `回滚前自动备份 -> ${found.label}${suffix}`);
       }
     }
-    // Materialize exact treeSha into working directory and remove files created after that snapshot
+
     const prevTreeFilesRaw = await runGitAsync(['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', found.treeSha], rootOpts);
     const targetFileSet = new Set(prevTreeFilesRaw.split('\n').map((s) => s.trim()).filter(Boolean));
     const currentTrackedAndUntrackedRaw = await runGitAsync(
       ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard'],
       rootOpts,
     ).catch(() => '');
-    for (const relFile of currentTrackedAndUntrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean)) {
+    const currentFiles = currentTrackedAndUntrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean);
+
+    if (isPartial) {
+      const matchesSelected = (relFile) =>
+        selectedPaths.some((sel) => relFile === sel || relFile.startsWith(`${sel}/`));
+      const pathsToCheckout = [];
+      for (const tf of targetFileSet) {
+        if (matchesSelected(tf)) {
+          pathsToCheckout.push(tf);
+        }
+      }
+      // Remove files added after checkpoint that were explicitly selected for rollback.
+      for (const relFile of currentFiles) {
+        if (!targetFileSet.has(relFile) && matchesSelected(relFile)) {
+          const { fullPath } = assertContainedWorkspacePath(gitRoot, relFile);
+          await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      for (const sel of selectedPaths) {
+        if (!targetFileSet.has(sel) && !pathsToCheckout.some((p) => p.startsWith(`${sel}/`))) {
+          const { fullPath } = assertContainedWorkspacePath(gitRoot, sel);
+          if (existsSync(fullPath)) {
+            await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+      if (pathsToCheckout.length > 0) {
+        const tmpIdx = join(gitMetaDir, `gb-restore-idx-${randomUUID().slice(0, 8)}`);
+        const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+        try {
+          await runGitAsync(['read-tree', found.treeSha], { ...rootOpts, env: idxEnv });
+          await runGitAsync(['checkout-index', '-f', '--', ...pathsToCheckout], { ...rootOpts, env: idxEnv });
+        } finally {
+          await unlink(tmpIdx).catch(() => {});
+        }
+      }
+      SAFE_REALPATH_CACHE.clear();
+      sendJson(res, 200, {
+        v: 1,
+        restored: true,
+        partial: true,
+        restoredPaths: selectedPaths,
+        checkpoint: found,
+        autoBackup: backup,
+        backupCheckpointId: backup?.id ?? null,
+      });
+      return;
+    }
+
+    // Full restore: materialize exact treeSha into working directory and remove files created after that snapshot.
+    for (const relFile of currentFiles) {
       if (!targetFileSet.has(relFile)) {
         const { fullPath } = assertContainedWorkspacePath(gitRoot, relFile);
         await rm(fullPath, { recursive: true, force: true }).catch(() => {});
@@ -2001,7 +2328,15 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       await unlink(tmpIdx).catch(() => {});
     }
     SAFE_REALPATH_CACHE.clear();
-    sendJson(res, 200, { v: 1, restored: true, checkpoint: found, autoBackup: backup });
+    sendJson(res, 200, {
+      v: 1,
+      restored: true,
+      partial: false,
+      restoredPaths: [...targetFileSet],
+      checkpoint: found,
+      autoBackup: backup,
+      backupCheckpointId: backup?.id ?? null,
+    });
   }, { domain: 'files' });
 
   router.delete('/workspaces/:id/checkpoints/:checkpointId', async (_req, res, { params, searchParams, peer }) => {

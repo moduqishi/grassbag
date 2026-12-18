@@ -25,6 +25,7 @@
     "!test/domains.test.mjs",
     "!test/workspace-search.test.mjs",
     "!test/patrol_r3_hardening.test.mjs",
+    "!test/stream_throttle_and_checkpoint_diff.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

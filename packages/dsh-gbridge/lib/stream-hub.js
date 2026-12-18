@@ -11,6 +11,9 @@ const DEFAULT_REPLAY_CAPACITY = 2000;
 const DEFAULT_REPLAY_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_DURABLE_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_COALESCE_MS = 16;
+const DEFAULT_TOOL_OUTPUT_COALESCE_MS = 100;
+const MAX_TOOL_OUTPUT_COALESCE_MS = 500;
+const DELTA_FLUSH_MAX_BYTES = 512 * 1024;
 const HEARTBEAT_MS = 20000;
 const MAX_CHANNELS_PER_CLIENT = 64;
 const MAX_WS_CLIENTS = 64;
@@ -19,22 +22,67 @@ const MAX_RESUME_TEXT = 128 * 1024;
 const DEFAULT_UPLINK_MAX_ITEMS = 512;
 const DEFAULT_UPLINK_MAX_BYTES = 1 * 1024 * 1024;
 
+const BULK_DELTA_TYPES = new Set(['job.output', 'tool.output', 'tool.delta', 'term.data']);
+const BULK_CHUNK_TYPES = new Set([
+  'tool-output',
+  'tool.output',
+  'tool_output',
+  'tool-output-delta',
+  'tool.delta',
+  'tool-delta',
+  'tool-output-chunks',
+]);
+const TERMINAL_EVENT_TYPES = new Set([
+  'turn.done',
+  'turn.completed',
+  'turn.cancelled',
+  'turn.error',
+  'job.done',
+  'job.completed',
+  'job.error',
+  'term.exit',
+]);
+
+function isBulkDeltaFrame(frame) {
+  if (!frame || typeof frame !== 'object') return false;
+  if (BULK_DELTA_TYPES.has(frame.type)) return true;
+  if (frame.type === 'turn.delta') {
+    const ch = frame.data?.chunk;
+    if (ch && typeof ch === 'object') {
+      const chType = String(ch.type ?? ch.kind ?? '').toLowerCase();
+      if (BULK_CHUNK_TYPES.has(chType)) return true;
+    }
+  }
+  return false;
+}
+
+function isTerminalEventType(type) {
+  if (typeof type !== 'string' || !type) return false;
+  if (TERMINAL_EVENT_TYPES.has(type)) return true;
+  return type.endsWith('.stream_end') || type.endsWith('.stream_error') || type.endsWith('.unavailable');
+}
+
 function estimateDeltaBytes(data) {
   if (!data || typeof data !== 'object') return 128;
   let n = 128;
   const ch = data.chunk;
   if (typeof ch === 'string') {
-    n += ch.length * 2;
+    n += Buffer.byteLength(ch, 'utf8');
   } else if (ch && typeof ch === 'object') {
-    if (typeof ch.text === 'string') n += ch.text.length * 2;
-    else if (typeof ch.delta === 'string') n += ch.delta.length * 2;
-    else if (typeof ch.argsDelta === 'string') n += ch.argsDelta.length * 2;
-    else if (typeof ch.arguments === 'string') n += ch.arguments.length * 2;
+    if (typeof ch.text === 'string') n += Buffer.byteLength(ch.text, 'utf8');
+    else if (typeof ch.delta === 'string') n += Buffer.byteLength(ch.delta, 'utf8');
+    else if (typeof ch.output === 'string') n += Buffer.byteLength(ch.output, 'utf8');
+    else if (typeof ch.argsDelta === 'string') n += Buffer.byteLength(ch.argsDelta, 'utf8');
+    else if (typeof ch.arguments === 'string') n += Buffer.byteLength(ch.arguments, 'utf8');
     else if (Array.isArray(ch.texts)) {
-      for (const s of ch.texts) if (typeof s === 'string') n += s.length * 2;
+      for (const s of ch.texts) if (typeof s === 'string') n += Buffer.byteLength(s, 'utf8');
     } else {
       n += 256;
     }
+  } else {
+    if (typeof data.delta === 'string') n += Buffer.byteLength(data.delta, 'utf8');
+    if (typeof data.output === 'string') n += Buffer.byteLength(data.output, 'utf8');
+    if (typeof data.text === 'string') n += Buffer.byteLength(data.text, 'utf8');
   }
   return n;
 }
@@ -985,8 +1033,12 @@ export class StreamHub {
       } else if (client.congestedSince) {
         client.congestedSince = 0;
       }
-      if (isDelta && client.coalesceMs > 0) {
-        this._enqueueDelta(client, frame, bytes);
+      const isBulk = isBulkDeltaFrame(frame);
+      const effectiveDelayMs = isBulk
+        ? (typeof client.toolOutputCoalesceMs === 'number' ? client.toolOutputCoalesceMs : client.coalesceMs)
+        : client.coalesceMs;
+      if (isDelta && !isTerminalEventType(type) && effectiveDelayMs > 0) {
+        this._enqueueDelta(client, frame, bytes, { isBulk, delayMs: effectiveDelayMs });
       } else {
         this._flushClientDeltas(client);
         client.ws.sendText(getSerialized());
@@ -1026,9 +1078,14 @@ export class StreamHub {
       peer,
       welcomed: false,
       coalesceMs: DEFAULT_COALESCE_MS,
+      toolOutputCoalesceMs: DEFAULT_TOOL_OUTPUT_COALESCE_MS,
       channels: new Set(['host']),
-      pendingDeltas: new Map(), // `${channel}:${type}` -> merged frame
+      pendingDeltas: new Map(), // fast track: `${channel}:${type}` -> merged frame
+      pendingDeltaBytes: 0,
       coalesceTimer: null,
+      pendingBulkDeltas: new Map(), // bulk track: `${channel}:${type}[:${callId}]` -> merged frame
+      pendingBulkDeltaBytes: 0,
+      bulkCoalesceTimer: null,
       helloTimer: null,
       congestedSince: 0,
       lastAckSeq: 0,
@@ -1123,8 +1180,28 @@ export class StreamHub {
           break;
         }
         client.clientId = typeof msg.clientId === 'string' ? msg.clientId.slice(0, 128) : client.id;
-        if (typeof msg.coalesceMs === 'number' && Number.isFinite(msg.coalesceMs)) {
+        const hasExplicitCoalesce = typeof msg.coalesceMs === 'number' && Number.isFinite(msg.coalesceMs);
+        if (hasExplicitCoalesce) {
           client.coalesceMs = Math.max(0, Math.min(250, Math.round(msg.coalesceMs)));
+        }
+        if (typeof msg.toolOutputCoalesceMs === 'number' && Number.isFinite(msg.toolOutputCoalesceMs)) {
+          const rawBulk = Math.round(msg.toolOutputCoalesceMs);
+          if (rawBulk <= 0) {
+            client.toolOutputCoalesceMs = 0;
+          } else if (rawBulk <= DEFAULT_COALESCE_MS || rawBulk === client.coalesceMs) {
+            client.toolOutputCoalesceMs = Math.min(rawBulk, client.coalesceMs);
+          } else {
+            client.toolOutputCoalesceMs = Math.max(
+              client.coalesceMs,
+              Math.min(MAX_TOOL_OUTPUT_COALESCE_MS, rawBulk),
+            );
+          }
+        } else if (hasExplicitCoalesce) {
+          // Strict backward compatibility: legacy clients specifying coalesceMs without
+          // toolOutputCoalesceMs preserve single-window behavior.
+          client.toolOutputCoalesceMs = client.coalesceMs;
+        } else {
+          client.toolOutputCoalesceMs = DEFAULT_TOOL_OUTPUT_COALESCE_MS;
         }
         const requestedChannels = [];
         if (Array.isArray(msg.channels)) {
@@ -1375,7 +1452,10 @@ export class StreamHub {
   }
 
   _unsubscribeChannel(client, channel) {
-    if (!client.channels.delete(channel)) return;
+    if (!client.channels.has(channel)) return;
+    // Flush any buffered deltas (especially Bulk track tool/job/terminal output) before dropping the channel.
+    this._flushClientDeltas(client);
+    client.channels.delete(channel);
     this._releaseUpstreamStream(channel, client.id);
   }
 
@@ -2151,13 +2231,58 @@ export class StreamHub {
     }
   }
 
-  _enqueueDelta(client, frame, precomputedBytes = undefined) {
-    const key = `${frame.channel}:${frame.type}`;
+  _enqueueDelta(client, frame, precomputedBytes = undefined, { isBulk = false, delayMs = undefined } = {}) {
+    const callSuffix =
+      (frame.type === 'tool.output' || frame.type === 'tool.delta') && frame.data?.callId != null
+        ? `:${String(frame.data.callId)}`
+        : '';
+    const key = `${frame.channel}:${frame.type}${callSuffix}`;
+    const chunkBytes = precomputedBytes !== undefined ? precomputedBytes : estimateDeltaBytes(frame.data);
+    const effectiveDelay = typeof delayMs === 'number' ? delayMs : client.coalesceMs;
+    const useBulkTrack = Boolean(
+      isBulk && effectiveDelay > client.coalesceMs && effectiveDelay > DEFAULT_COALESCE_MS,
+    );
+    if (!client.pendingBulkDeltas) {
+      client.pendingBulkDeltas = new Map();
+    }
+
+    if (useBulkTrack) {
+      // Flush any earlier fast-track deltas or different-key bulk deltas first to keep global seq strictly monotonic.
+      if (client.pendingDeltas.size > 0) {
+        this._flushClientFastDeltas(client);
+      }
+      if (client.pendingBulkDeltas.size > 0 && !client.pendingBulkDeltas.has(key)) {
+        this._flushClientBulkDeltas(client);
+      }
+      const existing = client.pendingBulkDeltas.get(key);
+      if (!existing) {
+        client.pendingBulkDeltas.set(key, { ...frame, batch: [frame.data] });
+      } else {
+        existing.seq = frame.seq;
+        existing.ts = frame.ts;
+        existing.batch.push(frame.data);
+        existing.data = frame.data;
+      }
+      client.pendingBulkDeltaBytes = (client.pendingBulkDeltaBytes || 0) + chunkBytes;
+      if (client.pendingBulkDeltaBytes >= DELTA_FLUSH_MAX_BYTES) {
+        this._flushClientBulkDeltas(client);
+        return;
+      }
+      if (!client.bulkCoalesceTimer) {
+        client.bulkCoalesceTimer = setTimeout(() => this._flushClientBulkDeltas(client), effectiveDelay);
+        client.bulkCoalesceTimer.unref?.();
+      }
+      return;
+    }
+
+    // Fast track: flush any earlier bulk-track deltas or different-key fast deltas first to preserve seq order.
+    if (client.pendingBulkDeltas.size > 0) {
+      this._flushClientBulkDeltas(client);
+    }
     if (client.pendingDeltas.size > 0 && !client.pendingDeltas.has(key)) {
-      this._flushClientDeltas(client);
+      this._flushClientFastDeltas(client);
     }
     const existing = client.pendingDeltas.get(key);
-    const chunkBytes = precomputedBytes !== undefined ? precomputedBytes : estimateDeltaBytes(frame.data);
     if (!existing) {
       client.pendingDeltas.set(key, { ...frame, batch: [frame.data] });
     } else {
@@ -2167,13 +2292,130 @@ export class StreamHub {
       existing.data = frame.data;
     }
     client.pendingDeltaBytes = (client.pendingDeltaBytes || 0) + chunkBytes;
-    if (client.pendingDeltaBytes >= 512 * 1024) {
-      this._flushClientDeltas(client);
+    if (client.pendingDeltaBytes >= DELTA_FLUSH_MAX_BYTES) {
+      this._flushClientFastDeltas(client);
       return;
     }
     if (!client.coalesceTimer) {
-      client.coalesceTimer = setTimeout(() => this._flushClientDeltas(client), client.coalesceMs);
+      client.coalesceTimer = setTimeout(() => this._flushClientFastDeltas(client), effectiveDelay);
       client.coalesceTimer.unref?.();
+    }
+  }
+
+  _sendMergedDelta(client, merged) {
+    if (merged.batch.length === 1) {
+      client.ws.sendJson({
+        op: 'delta',
+        seq: merged.seq,
+        channel: merged.channel,
+        type: merged.type,
+        ts: merged.ts,
+        data: merged.batch[0],
+      });
+      return;
+    }
+    if (merged.type === 'term.data' || merged.type === 'job.output') {
+      const joined = merged.batch.map((b) => b?.chunk || '').join('');
+      client.ws.sendJson({
+        op: 'delta',
+        seq: merged.seq,
+        channel: merged.channel,
+        type: merged.type,
+        ts: merged.ts,
+        data: { ...merged.batch[merged.batch.length - 1], chunk: joined },
+      });
+      return;
+    }
+    if (merged.type === 'tool.output' || merged.type === 'tool.delta') {
+      const last = merged.batch[merged.batch.length - 1];
+      if (merged.batch.every((b) => typeof b?.chunk === 'string')) {
+        client.ws.sendJson({
+          op: 'delta',
+          seq: merged.seq,
+          channel: merged.channel,
+          type: merged.type,
+          ts: merged.ts,
+          data: { ...last, chunk: merged.batch.map((b) => b.chunk).join('') },
+        });
+        return;
+      }
+      if (merged.batch.every((b) => typeof b?.delta === 'string')) {
+        client.ws.sendJson({
+          op: 'delta',
+          seq: merged.seq,
+          channel: merged.channel,
+          type: merged.type,
+          ts: merged.ts,
+          data: { ...last, delta: merged.batch.map((b) => b.delta).join('') },
+        });
+        return;
+      }
+      if (merged.batch.every((b) => typeof b?.output === 'string')) {
+        client.ws.sendJson({
+          op: 'delta',
+          seq: merged.seq,
+          channel: merged.channel,
+          type: merged.type,
+          ts: merged.ts,
+          data: { ...last, output: merged.batch.map((b) => b.output).join('') },
+        });
+        return;
+      }
+      if (merged.batch.every((b) => typeof b?.text === 'string')) {
+        client.ws.sendJson({
+          op: 'delta',
+          seq: merged.seq,
+          channel: merged.channel,
+          type: merged.type,
+          ts: merged.ts,
+          data: { ...last, text: merged.batch.map((b) => b.text).join('') },
+        });
+        return;
+      }
+    }
+    const { chunk: _omittedChunk, ...rest } = merged.batch[merged.batch.length - 1];
+    client.ws.sendJson({
+      op: 'delta',
+      seq: merged.seq,
+      channel: merged.channel,
+      type: merged.type,
+      ts: merged.ts,
+      data: {
+        ...rest,
+        chunks: merged.batch.map((b) => b.chunk ?? b),
+      },
+    });
+  }
+
+  _flushClientFastDeltas(client) {
+    if (client.coalesceTimer) {
+      clearTimeout(client.coalesceTimer);
+      client.coalesceTimer = null;
+    }
+    client.pendingDeltaBytes = 0;
+    if (!client.pendingDeltas || client.pendingDeltas.size === 0) return;
+    const ordered = client.pendingDeltas.size > 1
+      ? [...client.pendingDeltas.values()].sort((a, b) => a.seq - b.seq)
+      : [...client.pendingDeltas.values()];
+    client.pendingDeltas.clear();
+    for (const merged of ordered) {
+      this._sendMergedDelta(client, merged);
+    }
+  }
+
+  _flushClientBulkDeltas(client) {
+    if (client.bulkCoalesceTimer) {
+      clearTimeout(client.bulkCoalesceTimer);
+      client.bulkCoalesceTimer = null;
+    }
+    client.pendingBulkDeltaBytes = 0;
+    if (!client.pendingBulkDeltas || client.pendingBulkDeltas.size === 0) return;
+    const ordered = client.pendingBulkDeltas.size > 1
+      ? [...client.pendingBulkDeltas.values()].sort((a, b) => a.seq - b.seq)
+      : [...client.pendingBulkDeltas.values()];
+    client.pendingBulkDeltas.clear();
+    for (const merged of ordered) {
+      this._sendMergedDelta(client, merged);
     }
   }
 
@@ -2182,54 +2424,46 @@ export class StreamHub {
       clearTimeout(client.coalesceTimer);
       client.coalesceTimer = null;
     }
-    client.pendingDeltaBytes = 0;
-    if (client.pendingDeltas.size === 0) return;
-    const ordered = client.pendingDeltas.size > 1
-      ? [...client.pendingDeltas.values()].sort((a, b) => a.seq - b.seq)
-      : client.pendingDeltas.values();
-    for (const merged of ordered) {
-      if (merged.batch.length === 1) {
-        client.ws.sendJson({
-          op: 'delta',
-          seq: merged.seq,
-          channel: merged.channel,
-          type: merged.type,
-          ts: merged.ts,
-          data: merged.batch[0],
-        });
-      } else if (merged.type === 'term.data' || merged.type === 'job.output') {
-        const joined = merged.batch.map((b) => b.chunk || '').join('');
-        client.ws.sendJson({
-          op: 'delta',
-          seq: merged.seq,
-          channel: merged.channel,
-          type: merged.type,
-          ts: merged.ts,
-          data: { ...merged.batch[merged.batch.length - 1], chunk: joined },
-        });
-      } else {
-        const { chunk: _omittedChunk, ...rest } = merged.batch[merged.batch.length - 1];
-        client.ws.sendJson({
-          op: 'delta',
-          seq: merged.seq,
-          channel: merged.channel,
-          type: merged.type,
-          ts: merged.ts,
-          data: {
-            ...rest,
-            chunks: merged.batch.map((b) => b.chunk ?? b),
-          },
-        });
-      }
+    if (client.bulkCoalesceTimer) {
+      clearTimeout(client.bulkCoalesceTimer);
+      client.bulkCoalesceTimer = null;
     }
-    client.pendingDeltas.clear();
+    client.pendingDeltaBytes = 0;
+    client.pendingBulkDeltaBytes = 0;
+    const hasFast = Boolean(client.pendingDeltas && client.pendingDeltas.size > 0);
+    const hasBulk = Boolean(client.pendingBulkDeltas && client.pendingBulkDeltas.size > 0);
+    if (!hasFast && !hasBulk) return;
+    const all = [];
+    if (hasFast) {
+      for (const item of client.pendingDeltas.values()) all.push(item);
+      client.pendingDeltas.clear();
+    }
+    if (hasBulk) {
+      for (const item of client.pendingBulkDeltas.values()) all.push(item);
+      client.pendingBulkDeltas.clear();
+    }
+    if (all.length > 1) {
+      all.sort((a, b) => a.seq - b.seq);
+    }
+    for (const merged of all) {
+      this._sendMergedDelta(client, merged);
+    }
   }
 
   _detachClient(client) {
     if (!this.clients.delete(client.id)) return;
     if (client.onRevoked) client.peer.signal.removeEventListener('abort', client.onRevoked);
-    if (client.coalesceTimer) clearTimeout(client.coalesceTimer);
+    if (client.coalesceTimer) {
+      clearTimeout(client.coalesceTimer);
+      client.coalesceTimer = null;
+    }
+    if (client.bulkCoalesceTimer) {
+      clearTimeout(client.bulkCoalesceTimer);
+      client.bulkCoalesceTimer = null;
+    }
     if (client.helloTimer) clearTimeout(client.helloTimer);
+    client.pendingDeltas?.clear?.();
+    client.pendingBulkDeltas?.clear?.();
     for (const ch of client.channels) {
       this._releaseUpstreamStream(ch, client.id);
     }
@@ -2333,6 +2567,20 @@ export class StreamHub {
         if (client.coalesceTimer) {
           clearTimeout(client.coalesceTimer);
           client.coalesceTimer = null;
+        }
+      }
+      if (client.pendingBulkDeltas) {
+        for (const [deltaKey, merged] of [...client.pendingBulkDeltas.entries()]) {
+          if (merged?.channel === channel || deltaKey.startsWith(`${channel}:`)) {
+            client.pendingBulkDeltas.delete(deltaKey);
+          }
+        }
+        if (client.pendingBulkDeltas.size === 0) {
+          client.pendingBulkDeltaBytes = 0;
+          if (client.bulkCoalesceTimer) {
+            clearTimeout(client.bulkCoalesceTimer);
+            client.bulkCoalesceTimer = null;
+          }
         }
       }
     }

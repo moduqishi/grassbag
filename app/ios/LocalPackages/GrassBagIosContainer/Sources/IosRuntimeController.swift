@@ -44,6 +44,7 @@ public final class IosRuntimeController {
   private let dnsResolvFile: URL
   private let rpcEnvFile: URL
   private let stateJsonFile: URL
+  private let bootSentinelFile: URL
 
   private var rpcServer: IosLocalHttpServer?
   private let nativeRpcToken: String
@@ -56,6 +57,8 @@ public final class IosRuntimeController {
   private var engineState: String = "stopped"
   private var engineRunning: Bool = false
   private var engineError: String?
+  private var bootCrashGuardTripped: Bool = false
+  private var postBootSentinelClearWorkItem: DispatchWorkItem?
   private var activeSlot: String = "slot-a"
   private var lkgSlot: String = "slot-a"
   private var canRollback: Bool = false
@@ -187,6 +190,7 @@ public final class IosRuntimeController {
     self.dnsResolvFile = runtimeRoot.appendingPathComponent("resolv.conf", isDirectory: false)
     self.rpcEnvFile = runtimeRoot.appendingPathComponent("grassbag-rpc.env", isDirectory: false)
     self.stateJsonFile = runtimeRoot.appendingPathComponent("runtime-state.json", isDirectory: false)
+    self.bootSentinelFile = runtimeRoot.appendingPathComponent(".engine-boot-sentinel.json", isDirectory: false)
 
     self.nativeRpcToken = Self.randomHexToken()
     self.supervisorToken = Self.randomHexToken()
@@ -201,6 +205,7 @@ public final class IosRuntimeController {
     try? mutableRuntimeRoot.setResourceValues(rv)
 
     loadPersistedState()
+    checkPreviousBootCrashSentinel()
     startNetworkMonitor()
     startNativeRpcServer()
 
@@ -368,6 +373,64 @@ public final class IosRuntimeController {
 
   // MARK: - Persistence & Resource Bundle Discovery
 
+  private static let bootCrashGuardMessage =
+    "检测到上次本机引擎启动或初始化期间异常退出，已自动开启安全保护模式并跳过自动拉起。您可安全使用远程主机，或在「本机引擎」设置中手动重试启动。"
+
+  private func checkPreviousBootCrashSentinel() {
+    guard fm.fileExists(atPath: bootSentinelFile.path) else { return }
+    try? fm.removeItem(at: bootSentinelFile)
+    stateLock.lock()
+    bootCrashGuardTripped = true
+    engineState = "error"
+    engineRunning = false
+    bridgeReady = false
+    engineError = Self.bootCrashGuardMessage
+    stateLock.unlock()
+    appendLog("[grassbag-ios] Boot Crash-Loop Guard 已熔断：上次本机引擎在就绪稳定前异常退出，本次跳过自动拉起以保护应用启动")
+  }
+
+  private func writeBootSentinel(slot: String, phase: String) {
+    let payload: [String: Any] = [
+      "phase": phase,
+      "slot": slot,
+      "startedAt": Date().timeIntervalSince1970,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+      try? data.write(to: bootSentinelFile, options: .atomic)
+    }
+  }
+
+  private func clearBootSentinel() {
+    stateLock.lock()
+    let pending = postBootSentinelClearWorkItem
+    postBootSentinelClearWorkItem = nil
+    stateLock.unlock()
+    pending?.cancel()
+    if fm.fileExists(atPath: bootSentinelFile.path) {
+      try? fm.removeItem(at: bootSentinelFile)
+    }
+  }
+
+  private func schedulePostReadyBootSentinelClear(slot: String, delaySeconds: TimeInterval = 10.0) {
+    writeBootSentinel(slot: slot, phase: "post_ready_stabilizing")
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.stateLock.lock()
+      let stillRunning = self.engineRunning
+      self.postBootSentinelClearWorkItem = nil
+      self.stateLock.unlock()
+      if stillRunning, self.fm.fileExists(atPath: self.bootSentinelFile.path) {
+        try? self.fm.removeItem(at: self.bootSentinelFile)
+      }
+    }
+    stateLock.lock()
+    let prev = postBootSentinelClearWorkItem
+    postBootSentinelClearWorkItem = item
+    stateLock.unlock()
+    prev?.cancel()
+    workerQueue.asyncAfter(deadline: .now() + delaySeconds, execute: item)
+  }
+
   private func loadPersistedState() {
     guard let data = try? Data(contentsOf: stateJsonFile),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -511,8 +574,12 @@ public final class IosRuntimeController {
 
   @objc private func onAppDidEnterBackground() {
     stateLock.lock()
+    let isEngineHealthyRunning = engineRunning
     let hasActiveRuntimeWork = engineRunning || bootstrapActive || upgradeInstallActive || activeDownloadTask != nil
     stateLock.unlock()
+    if isEngineHealthyRunning {
+      clearBootSentinel()
+    }
     jobLock.lock()
     let hasActiveJobs = !activeIshJobs.isEmpty
     jobLock.unlock()
@@ -809,6 +876,7 @@ public final class IosRuntimeController {
     let tkComplete = toolkitInventoryComplete
     let thermalLevel = thermalReliefLevel
     let webUiEnabled = localWebUiEnabled
+    let crashGuardTripped = bootCrashGuardTripped
     stateLock.unlock()
 
     let slotOk = isSlotExtracted(curSlot)
@@ -897,6 +965,7 @@ public final class IosRuntimeController {
       "sdkInt": osMajor,
       "thermalReliefLevel": thermalLevel,
       "localWebUiEnabled": webUiEnabled,
+      "bootCrashGuardTripped": crashGuardTripped,
     ]
     if let e = err, !e.isEmpty {
       map["engineError"] = e
@@ -1899,6 +1968,7 @@ public final class IosRuntimeController {
     }
 
     stateLock.lock()
+    bootCrashGuardTripped = false
     engineState = "starting"
     engineError = nil
     let curSlot = activeSlot
@@ -1908,6 +1978,10 @@ public final class IosRuntimeController {
     let fullWebUi = localWebUiEnabled
     stateLock.unlock()
     emitRuntimeState()
+
+    // Write boot sentinel BEFORE dlopen / node_start so any native crash during boot
+    // or immediate post-boot hydration trips the Boot Crash-Loop Guard on next launch.
+    writeBootSentinel(slot: curSlot, phase: "starting")
 
     // 1-2. Ensure Native RPC server & NodeMobile 24 Supervisor thread are running.
     //      iSH-ARM64 Alpine Linux is intentionally NOT booted here (strictly lazy-booted on demand).
@@ -1986,6 +2060,7 @@ public final class IosRuntimeController {
 
     let installedVer = readInstalledDshVersion(slot: curSlot) ?? "0.3.0-rc.2"
     stateLock.lock()
+    bootCrashGuardTripped = false
     engineState = "running"
     engineRunning = true
     bridgeReady = true
@@ -1993,6 +2068,8 @@ public final class IosRuntimeController {
     let finalHttp = bridgeHttpUrl
     let finalWeb = dshWebUrl
     stateLock.unlock()
+
+    schedulePostReadyBootSentinelClear(slot: curSlot, delaySeconds: 10.0)
 
     let readyNote = isIshAvailable ? "iSH 容器按需懒启动" : "轻量化模式，已默认关闭 iSH"
     appendLog("[grassbag-ios] 本机 DSH v\(installedVer) 已就绪（\(readyNote)）(\(finalHttp))")
@@ -2017,6 +2094,7 @@ public final class IosRuntimeController {
   }
 
   private func failEngineStart(_ message: String) {
+    clearBootSentinel()
     stateLock.lock()
     engineState = "error"
     engineRunning = false
@@ -2030,6 +2108,8 @@ public final class IosRuntimeController {
   private func stopEngineSync() -> Bool {
     engineLifecycleLock.lock()
     defer { engineLifecycleLock.unlock() }
+
+    clearBootSentinel()
 
     if GbNodeMobileBridge.shared.isStarted && currentSupervisorPort() > 0 {
       _ = callSupervisor(method: "POST", path: "/v1/worker/stop", body: [:], timeoutSec: 5.0)

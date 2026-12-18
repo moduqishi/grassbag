@@ -16,6 +16,7 @@
  *    - `options.signal` (`AbortSignal`) cancellation
  *    - Bounded iSH concurrency semaphore (default `maxConcurrent = 2`, thermal-throttlable to `1`)
  */
+import './ios-intl-segmenter-shim.mjs';
 import childProcess from 'node:child_process';
 import dns from 'node:dns';
 import { EventEmitter } from 'node:events';

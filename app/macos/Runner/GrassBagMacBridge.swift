@@ -1476,6 +1476,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       name: ProcessInfo.thermalStateDidChangeNotification,
       object: nil
     )
+    if #available(macOS 12.0, *) {
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(onThermalChanged(_:)),
+        name: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+        object: nil
+      )
+    }
     observersRegistered = true
     setupMemoryPressureMonitor()
   }
@@ -1540,6 +1548,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     self.eventSink = events
+    emitEvent("device.power_thermal", data: currentPowerThermalMap())
     return nil
   }
 
@@ -5005,10 +5014,13 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     if #available(macOS 12.0, *) {
       lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     }
+    let reliefLevel = max(level, lowPower ? 1 : 0)
     return [
       "powerSaveMode": lowPower,
       "thermalStatus": level,
+      "thermalReliefLevel": reliefLevel,
       "shouldThrottleGlass": lowPower || level >= 2,
+      "platform": "macos",
     ]
   }
 

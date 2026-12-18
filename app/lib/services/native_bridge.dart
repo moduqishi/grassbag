@@ -1208,10 +1208,13 @@ class GrassBagNativeBridge {
   Future<Map<String, dynamic>> upgradeAbSlot({
     required String version,
     String? remoteUrl,
+    String? expectedSha256,
   }) =>
       _safeInvokeMap('runtime.upgradeAb', {
         'version': version,
         if (remoteUrl != null) 'remoteUrl': remoteUrl,
+        if (expectedSha256 != null && expectedSha256.trim().isNotEmpty)
+          'expectedSha256': expectedSha256.trim().toLowerCase(),
       });
 
   Future<Map<String, dynamic>> rollbackLkg() => _safeInvokeMap('runtime.rollback');
@@ -2309,13 +2312,24 @@ class GrassBagNativeBridge {
     final powerSave = res['powerSaveMode'] == true;
     final thermal = (res['thermalStatus'] as num?)?.toInt() ?? 0;
     final rawLevel = (res['thermalReliefLevel'] as num?)?.toInt();
-    final reliefLevel = (rawLevel ??
-            (thermal >= 4
-                ? 3
-                : (thermal >= 3
-                    ? 2
-                    : ((powerSave || thermal >= 2) ? 1 : 0))))
-        .clamp(0, 3);
+    final platformTag =
+        (res['platform'] ?? res['thermalScale'] ?? '').toString().trim().toLowerCase();
+    final useAppleScale = platformTag == 'ios' ||
+        platformTag == 'macos' ||
+        platformTag == 'apple' ||
+        (platformTag.isEmpty && isAppleNative);
+    final int fallbackLevel;
+    if (useAppleScale) {
+      final byThermal = thermal.clamp(0, 3);
+      fallbackLevel = byThermal >= 1 ? byThermal : (powerSave ? 1 : 0);
+    } else {
+      fallbackLevel = thermal >= 4
+          ? 3
+          : (thermal >= 3
+              ? 2
+              : ((powerSave || thermal >= 2) ? 1 : 0));
+    }
+    final reliefLevel = (rawLevel ?? fallbackLevel).clamp(0, 3);
     final throttle = reliefLevel >= 2 || res['shouldThrottleGlass'] == true;
     return (
       powerSaveMode: powerSave,

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tarfile
 import tempfile
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -149,7 +150,81 @@ def acquire_alpine(version, destination, digest, get=anonymous_get):
     exact_file(destination, 64 * 1024 * 1024, digest)
 
 
-def verified_output(directory, lock):
+def _safe_tool_version(cmd, env=None):
+    try:
+        result = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if result.returncode != 0:
+        return "unknown"
+    first = (result.stdout or "").splitlines()
+    if not first:
+        return "unknown"
+    token = first[0].strip()
+    if token.startswith("Python "):
+        token = token[len("Python "):].strip()
+    if re.fullmatch(r"[0-9A-Za-z._+-]{1,32}", token):
+        return token
+    return "unknown"
+
+
+def summarize_engine_archive(path):
+    """Return a path-free, size-and-count-only summary of engineInit tar.gz contents."""
+    dsh_gbridge_files = 0
+    dsh_gbridge_bytes = 0
+    node_modules_files = 0
+    node_modules_bytes = 0
+    package_json_bytes = None
+    other_files = 0
+    other_bytes = 0
+    hardlinks = 0
+    symlinks = 0
+    total_members = 0
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive:
+                total_members += 1
+                rel = member.name[2:] if member.name.startswith("./") else member.name
+                if member.isreg():
+                    if rel.startswith("dsh-gbridge/"):
+                        dsh_gbridge_files += 1
+                        dsh_gbridge_bytes += member.size
+                    elif rel.startswith("node_modules/"):
+                        node_modules_files += 1
+                        node_modules_bytes += member.size
+                    elif rel == "package.json":
+                        package_json_bytes = member.size
+                    else:
+                        other_files += 1
+                        other_bytes += member.size
+                elif member.islnk():
+                    hardlinks += 1
+                elif member.issym():
+                    symlinks += 1
+    except (tarfile.TarError, OSError, EOFError):
+        return "engineInit_summary: unreadable_archive=true"
+    pkg_repr = "missing" if package_json_bytes is None else str(package_json_bytes)
+    return (
+        f"engineInit_summary: dsh_gbridge_files={dsh_gbridge_files} "
+        f"dsh_gbridge_bytes={dsh_gbridge_bytes} "
+        f"node_modules_files={node_modules_files} "
+        f"node_modules_bytes={node_modules_bytes} "
+        f"package_json_bytes={pkg_repr} "
+        f"other_files={other_files} other_bytes={other_bytes} "
+        f"hardlinks={hardlinks} symlinks={symlinks} "
+        f"total_members={total_members}"
+    )
+
+
+def verified_output(directory, lock, env=None):
     require({item.name for item in directory.iterdir()} == {"runtime-manifest.json", *PAYLOADS.values()},
             "unexpected candidate output files")
     manifest, _ = read_json(directory / "runtime-manifest.json")
@@ -181,6 +256,14 @@ def verified_output(directory, lock):
             )
             if not file_matches:
                 payload_mismatches.append(detail)
+                if key == "engineInit":
+                    payload_mismatches.append(summarize_engine_archive(directory / name))
+                    node_ver = _safe_tool_version(["node", "--version"], env=env)
+                    npm_ver = _safe_tool_version(["npm", "--version"], env=env)
+                    py_ver = _safe_tool_version(["python3", "--version"], env=env)
+                    payload_mismatches.append(
+                        f"engineInit_toolchain: node={node_ver} npm={npm_ver} python3={py_ver}"
+                    )
             else:
                 manifest_mismatches.append(detail)
     if payload_mismatches:
@@ -225,7 +308,7 @@ def build(lock, review, runner_temp, base_env, on_substage=None):
         subprocess.run(["bash", str(BUILDER), "--full", "--payloads-only", "--fetch", "--out", str(output)],
                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1200)
         mark("verify-output")
-        verified_output(output, lock)
+        verified_output(output, lock, env=env)
     print("Candidate matches reviewed hashes. No output exported or published.")
 
 

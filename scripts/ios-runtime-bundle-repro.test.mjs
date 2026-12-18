@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-const SCRIPT_PATH = new URL('../runtime/scripts/build-ios-runtime-bundle.sh', import.meta.url).pathname;
+const SCRIPT_PATH = fileURLToPath(new URL('../runtime/scripts/build-ios-runtime-bundle.sh', import.meta.url));
 
 function sha256Bytes(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');

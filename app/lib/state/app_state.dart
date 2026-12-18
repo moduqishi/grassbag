@@ -8537,6 +8537,118 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return fut;
   }
 
+  static final RegExp _iosFileUrlPathRe = RegExp(
+    r'''file://(?:/(?:Application Support|Group Containers|CoreSimulator|[^\s，。；：、（）()\[\]<>"'])*|[^\s，。；：、（）()\[\]<>"']+)''',
+    caseSensitive: false,
+  );
+  static final RegExp _iosKnownAbsPathRe = RegExp(
+    r'''(?:(?<=^)|(?<=[\s:：,，;；(（\[「"'=]))/(?:private|var|Users|Library|System|Containers|Applications|Volumes|tmp|home|etc|opt|root|data|storage)(?:/(?:Application Support|Group Containers|CoreSimulator|[^\s，。；：、（）()\[\]<>"'])+)*''',
+    caseSensitive: false,
+  );
+  static final RegExp _iosGenericAbsPathRe = RegExp(
+    r'(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._~-]+/)+[A-Za-z0-9._~-]*',
+  );
+  static final RegExp _iosRootSingleSegmentRe = RegExp(
+    r'^/[A-Za-z0-9._~-]+(?=$|[\s，。；：、（）()\[\]])',
+  );
+  static final RegExp _iosWindowsPathRe = RegExp(
+    r'''[A-Za-z]:\\[^\s，。；：、（）()\[\]<>"']+''',
+  );
+  static final RegExp _iosDartFrameRe = RegExp(
+    r'#\d+\s+\S+\s+\([^)]+\)|package:[^\s)]+\.dart:\d+(?::\d+)?',
+  );
+
+  /// Sanitizes native iOS/iPadOS runtime bootstrap error messages before
+  /// surfacing them to the user: strips any absolute local filesystem paths
+  /// (e.g. `/var/mobile/...`, `/Users/...`, `/private/...`, `file://...`) and
+  /// raw stack/exception noise while preserving normalized Chinese error
+  /// classifications (HTTP 404, mirror TLS/network unreachable, insufficient
+  /// disk space, SHA-256 verification failure). Returns `null` when empty or
+  /// nothing readable remains so callers can fall back gracefully.
+  @visibleForTesting
+  static String? sanitizeIosNativeRuntimeError(Object? raw) {
+    if (raw == null) return null;
+    var text = raw is PlatformException ? (raw.message ?? '') : raw.toString();
+    text = text
+        .replaceAll(RegExp(r'[\r\n\t]+'), ' ')
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F-\x9F]'), '')
+        .trim();
+    if (text.isEmpty) return null;
+
+    if (text.startsWith('Exception: ')) {
+      text = text.substring(11).trim();
+    }
+
+    text = text
+        .replaceAll(_iosDartFrameRe, ' ')
+        .replaceAll(_iosFileUrlPathRe, ' ')
+        .replaceAll(_iosKnownAbsPathRe, ' ')
+        .replaceAll(_iosGenericAbsPathRe, ' ')
+        .replaceAll(_iosRootSingleSegmentRe, ' ')
+        .replaceAll(_iosWindowsPathRe, ' ');
+
+    for (var i = 0; i < 2; i++) {
+      text = text
+          .replaceAll(RegExp(r'\(\s*\)'), '')
+          .replaceAll(RegExp(r'（\s*）'), '')
+          .replaceAll(RegExp(r'\[\s*\]'), '')
+          .replaceAll(RegExp(r'「\s*」'), '');
+    }
+
+    text = text
+        .replaceAll(RegExp(r'\s{2,}'), ' ')
+        .replaceAll(RegExp(r'\s+([，。；：！？）\)\]])'), r'$1')
+        .replaceAll(RegExp(r'([（\(\[])\s+'), r'$1')
+        .replaceAll(RegExp(r'[：:]\s*([。，；）\)（\(]|$)'), r'$1')
+        .replaceAll(RegExp(r'^[\s:：,，;；\-—·.。]+'), '')
+        .replaceAll(RegExp(r'[\s:：,，;；\-—·]+$'), '')
+        .trim();
+
+    if (text.isEmpty) return null;
+
+    final lower = text.toLowerCase();
+    if (text.startsWith('/') ||
+        lower.contains('file://') ||
+        lower.contains('/private/') ||
+        lower.contains('/var/') ||
+        lower.contains('/users/') ||
+        lower.contains('/library/') ||
+        lower.contains('/containers/') ||
+        lower.contains('/system/') ||
+        lower.contains('/tmp/') ||
+        lower.startsWith('instance of ') ||
+        lower.contains('null check operator') ||
+        lower.contains('nosuchmethoderror') ||
+        lower.contains('rangeerror') ||
+        lower.contains('typeerror') ||
+        lower.contains('platformexception(')) {
+      return null;
+    }
+
+    if (!RegExp(r'[\u4e00-\u9fffA-Za-z0-9]').hasMatch(text)) {
+      return null;
+    }
+
+    if (text.length > 240) {
+      return '${text.substring(0, 239)}…';
+    }
+    return text;
+  }
+
+  /// Resolves the user-facing iOS/iPadOS bootstrap error message from the IPC
+  /// result error and native runtime `engineError`, falling back to a calm
+  /// default hint when both are empty or stripped down to nothing.
+  @visibleForTesting
+  static String resolveIosBootstrapErrorMessage({
+    Object? primaryError,
+    String? fallbackEngineError,
+    String defaultFallback = '请检查网络和可用空间后重试，也可以连接远程电脑。',
+  }) {
+    return sanitizeIosNativeRuntimeError(primaryError) ??
+        sanitizeIosNativeRuntimeError(fallbackEngineError) ??
+        defaultFallback;
+  }
+
   Future<void> bootstrapLocalRuntime() async {
     final native = GrassBagNativeBridge.instance;
     if (!native.supportsMobileContainer) {
@@ -8573,7 +8685,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         showError(
           '初始化本机运行环境失败',
           error: native.isIosNative
-              ? '请检查网络和可用空间后重试，也可以连接远程电脑。'
+              ? resolveIosBootstrapErrorMessage(
+                  primaryError: res['error'],
+                  fallbackEngineError: state.nativeRuntimeStatus.engineError,
+                )
               : res['error'] ?? '容器部署未完成，请检查网络或存储空间后重试',
         );
       }
@@ -8581,7 +8696,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (sameOwner()) {
         showError(
           '初始化本机运行环境失败',
-          error: native.isIosNative ? '请重试，也可以连接远程电脑。' : e,
+          error: native.isIosNative
+              ? resolveIosBootstrapErrorMessage(
+                  primaryError: e,
+                  fallbackEngineError: state.nativeRuntimeStatus.engineError,
+                  defaultFallback: '请重试，也可以连接远程电脑。',
+                )
+              : e,
         );
       }
     } finally {

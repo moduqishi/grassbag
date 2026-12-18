@@ -10502,9 +10502,10 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
           ? '下载量暂无法确认'
           : '${rt.hasPartialDownload ? '还需' : '预计'}下载约 ${rt.formattedDownloadSize}';
       final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
+      final kernelShortName = ref.read(appProvider).kernel.kernelShortName;
       final detail = cached
           ? '先校验已缓存的安装包。校验失败时会重新下载受影响的文件。'
-          : '本机环境包含 $distro、Node 24 和 DSH。$amount，支持断点续传。';
+          : '本机环境包含 $distro、Node 24 和 $kernelShortName。$amount，支持断点续传。';
       final ok = await showGrassBagConfirmDialog(
         context,
         title: title,
@@ -10580,7 +10581,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
   List<({String label, String? sub, String? url})> _presets(String tag) => [
         (label: '自动择优（推荐）', sub: '下载失败时自动切换线路', url: ''),
         (label: '线路一', sub: null, url: 'https://gh-proxy.com'),
-        (label: '线路二', sub: null, url: 'https://ghfast.top'),
+        (label: '线路二', sub: null, url: 'https://gh-proxy.org'),
         (
           label: 'GitHub 官方直连',
           sub: tag.isNotEmpty

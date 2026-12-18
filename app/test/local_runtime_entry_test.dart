@@ -723,8 +723,8 @@ void main() {
     local.rejectMirror = false;
     await t.tap(find.text('线路二'));
     await _pump(t);
-    expect(local.mirrorUrls, ['https://ghfast.top']);
-    expect(ctrl.state.nativeRuntimeStatus.customRuntimeMirrorUrl, 'https://ghfast.top');
+    expect(local.mirrorUrls, ['https://gh-proxy.org']);
+    expect(ctrl.state.nativeRuntimeStatus.customRuntimeMirrorUrl, 'https://gh-proxy.org');
     expect(local.calls, isEmpty);
     await _close(t);
   });

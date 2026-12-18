@@ -37,6 +37,7 @@ import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.ShizukuRemoteProcess
 import rikka.shizuku.SystemServiceHelper
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.lang.reflect.Method
@@ -122,6 +123,48 @@ object AdbPrivilegeController {
         data class Value<T>(val value: T) : BoundedIpcOutcome<T>
         data object TimedOut : BoundedIpcOutcome<Nothing>
         data class Failed(val error: Throwable) : BoundedIpcOutcome<Nothing>
+    }
+
+    /**
+     * Tracks ownership of Binder-transmitted [ParcelFileDescriptor]s across bounded IPC timeouts.
+     * Once a worker thread claims ownership ([claimForUse]), the caller thread MUST NOT close the
+     * descriptors even after timeout/cancellation; the worker's own `finally` block closes them
+     * via [closeAfterUse] after `Binder.transact()` returns. If the worker never starts (permit
+     * timeout, rejected submission, or cancelled while queued), [closeIfNeverStarted] closes them
+     * atomically and prevents a late-starting worker from touching closed FDs.
+     */
+    internal class OwnedCloseablesGuard(private val closeables: List<Closeable>) {
+        private val state = AtomicInteger(STATE_PENDING)
+
+        fun claimForUse(): Boolean = state.compareAndSet(STATE_PENDING, STATE_IN_FLIGHT)
+
+        fun closeAfterUse() {
+            if (state.getAndSet(STATE_CLOSED) != STATE_CLOSED) {
+                closeAll()
+            }
+        }
+
+        fun closeIfNeverStarted(): Boolean {
+            if (state.compareAndSet(STATE_PENDING, STATE_CLOSED)) {
+                closeAll()
+                return true
+            }
+            return false
+        }
+
+        fun isClosed(): Boolean = state.get() == STATE_CLOSED
+
+        private fun closeAll() {
+            for (c in closeables) {
+                runCatching { c.close() }
+            }
+        }
+
+        companion object {
+            private const val STATE_PENDING = 0
+            private const val STATE_IN_FLIGHT = 1
+            private const val STATE_CLOSED = 2
+        }
     }
 
     private val initialized = AtomicBoolean(false)
@@ -978,9 +1021,13 @@ object AdbPrivilegeController {
             }
         }
 
+        val transactFds = OwnedCloseablesGuard(listOf(inReadPfd, outPipe[1], errPipe[1]))
         val startMs = SystemClock.elapsedRealtime()
         val transactOutcome = try {
             runBoundedShizukuIpc(timeoutMs) {
+                if (!transactFds.claimForUse()) {
+                    return@runBoundedShizukuIpc
+                }
                 val data = Parcel.obtain()
                 val reply = Parcel.obtain()
                 try {
@@ -997,12 +1044,11 @@ object AdbPrivilegeController {
                 } finally {
                     data.recycle()
                     reply.recycle()
+                    transactFds.closeAfterUse()
                 }
             }
         } finally {
-            runCatching { inReadPfd.close() }
-            runCatching { outPipe[1].close() }
-            runCatching { errPipe[1].close() }
+            transactFds.closeIfNeverStarted()
         }
 
         when (transactOutcome) {
@@ -1131,9 +1177,13 @@ object AdbPrivilegeController {
             // Close stdin write-end immediately so child gets clean EOF if it reads from stdin
             runCatching { stdinPipe[1].close() }
 
+            val createFds = OwnedCloseablesGuard(listOf(stdinPipe[0], stdoutPipe[1], stderrPipe[1]))
             val startMs = SystemClock.elapsedRealtime()
             val createOutcome = try {
                 runBoundedShizukuIpc(minOf(timeoutMs, 3_500L)) {
+                    if (!createFds.claimForUse()) {
+                        return@runBoundedShizukuIpc
+                    }
                     val data = Parcel.obtain()
                     val reply = Parcel.obtain()
                     try {
@@ -1154,14 +1204,14 @@ object AdbPrivilegeController {
                     } finally {
                         data.recycle()
                         reply.recycle()
+                        createFds.closeAfterUse()
                     }
                 }
             } finally {
-                // Parent FDs were duplicated across Binder into shizuku_server; close local ends immediately
-                // so EOF propagates as soon as the remote child exits!
-                runCatching { stdinPipe[0].close() }
-                runCatching { stdoutPipe[1].close() }
-                runCatching { stderrPipe[1].close() }
+                // Parent FDs were duplicated across Binder into shizuku_server; close local ends only
+                // if the worker never started (otherwise the worker closes them in its finally block
+                // after Binder.transact() returns so EOF propagates without a cross-thread close race).
+                createFds.closeIfNeverStarted()
             }
 
             when (createOutcome) {

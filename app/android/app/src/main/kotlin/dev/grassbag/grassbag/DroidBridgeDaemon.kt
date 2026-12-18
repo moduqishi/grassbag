@@ -55,22 +55,8 @@ class DroidBridgeDaemon(
     private var ttsReady: Boolean = false
     private var pendingTtsText: String? = null
 
-    private fun resolveContainerHomeFile(rawPath: String): File? {
-        val clean = rawPath.trim()
-        if (clean.isEmpty()) return null
-        return runCatching {
-            val homeDir = File(context.filesDir, "volumes/home").canonicalFile
-            val homePrefix = homeDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
-            val candidate = when {
-                clean == "/root" || clean == "~" -> homeDir
-                clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
-                clean.startsWith("~/") -> File(homeDir, clean.removePrefix("~/"))
-                clean.startsWith("/") -> File(clean)
-                else -> File(File(homeDir, "workspace"), clean)
-            }.canonicalFile
-            if (candidate.canonicalPath.startsWith(homePrefix) && candidate.isFile) candidate else null
-        }.getOrNull()
-    }
+    private fun resolveContainerHomeFile(rawPath: String): File? =
+        resolveContainerHomeFile(File(context.filesDir, "volumes/home"), rawPath)
 
     private fun guessMimeType(file: File): String {
         val ext = file.extension.lowercase()
@@ -409,21 +395,47 @@ class DroidBridgeDaemon(
                 val sub = args.firstOrNull()?.lowercase() ?: "help"
                 if (sub == "install") {
                     val apkPath = args.getOrNull(1).orEmpty()
-                    val apkFile = resolveContainerHomeFile(apkPath)
-                    if (apkFile == null || !apkFile.name.endsWith(".apk", ignoreCase = true)) {
-                        JSONObject().put("ok", false).put("error", "APK file not found under /root: $apkPath")
+                    if (SafetyGate.isEmergencyStopped()) {
+                        val auditTarget = apkPath.trim().ifEmpty { "unknown" }
+                        SafetyGate.recordAudit("droid_pm_install", auditTarget, false, "emergency_stop_active")
+                        JSONObject().put("ok", false).put("error", "blocked by SafetyGate: emergency_stop_active")
                     } else {
-                        val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
-                        val res = runCatching {
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, "application/vnd.android.package-archive")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val apkFile = resolveContainerHomeFile(apkPath)
+                        if (apkFile == null || !apkFile.name.endsWith(".apk", ignoreCase = true)) {
+                            JSONObject().put("ok", false).put("error", "APK file not found under /root: $apkPath")
+                        } else {
+                            val gate = evaluatePmInstallGate(apkFile.name) {
+                                PhoneOverlayController.getInstance(context.applicationContext).confirm(
+                                    title = "确认安装应用安装包",
+                                    actionSummary = "即将唤起系统安装器安装「${apkFile.name}」（来源：$apkPath）",
+                                    appLabel = apkFile.name,
+                                    riskBadge = "应用安装确认",
+                                    allowTurnOption = false,
+                                    timeoutMs = 35_000L
+                                )
                             }
-                            launchCtx.startActivity(intent)
+                            if (!gate.allowed) {
+                                JSONObject().put("ok", false).put("error", gate.reason)
+                            } else {
+                                val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                                val res = runCatching {
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, "application/vnd.android.package-archive")
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    launchCtx.startActivity(intent)
+                                }
+                                if (res.isSuccess) {
+                                    SafetyGate.recordAudit("droid_pm_install", apkFile.name, true, "launched_installer_after_confirm")
+                                    JSONObject().put("ok", true).put("output", "launched installer for ${apkFile.name}")
+                                } else {
+                                    val errMsg = res.exceptionOrNull()?.message ?: "install_launch_failed"
+                                    SafetyGate.recordAudit("droid_pm_install", apkFile.name, false, "install_launch_failed")
+                                    JSONObject().put("ok", false).put("error", errMsg)
+                                }
+                            }
                         }
-                        if (res.isSuccess) JSONObject().put("ok", true).put("output", "launched installer for ${apkFile.name}")
-                        else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "install_launch_failed")
                     }
                 } else {
                     JSONObject().put("ok", false).put("error", "usage: droid-pm install </root/path/to/app.apk>")
@@ -627,6 +639,63 @@ class DroidBridgeDaemon(
                 }
             }
             else -> JSONObject().put("ok", false).put("error", JSONObject().put("message", "unknown droid action: $action"))
+        }
+    }
+
+    internal data class PmInstallGateResult(val allowed: Boolean, val reason: String)
+
+    companion object {
+        private val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
+
+        internal fun resolveContainerHomeFile(homeDirRaw: File, rawPath: String): File? {
+            val clean = rawPath.trim()
+            if (clean.isEmpty() || clean.indexOf('\u0000') >= 0) return null
+            return runCatching {
+                val homeDir = homeDirRaw.canonicalFile
+                val homePrefix = homeDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                val candidate = when {
+                    clean == "/root" || clean == "~" -> homeDir
+                    clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
+                    clean.startsWith("~/") -> File(homeDir, clean.removePrefix("~/"))
+                    clean.startsWith("/") -> File(clean)
+                    else -> File(File(homeDir, "workspace"), clean)
+                }.canonicalFile
+                val candidatePath = candidate.canonicalPath
+                if (!candidatePath.startsWith(homePrefix) || !candidate.isFile) return null
+                val relativePath = candidatePath.removePrefix(homePrefix)
+                val firstSegment = relativePath.substringBefore(File.separatorChar).lowercase(Locale.ROOT)
+                if (firstSegment in BLOCKED_HOME_SECRET_DIRS) return null
+                candidate
+            }.getOrNull()
+        }
+
+        internal fun evaluatePmInstallGate(
+            apkName: String,
+            requestConfirm: () -> PhoneOverlayController.ConfirmDecision
+        ): PmInstallGateResult {
+            if (SafetyGate.isEmergencyStopped()) {
+                SafetyGate.recordAudit("droid_pm_install", apkName, false, "emergency_stop_active")
+                return PmInstallGateResult(false, "blocked by SafetyGate: emergency_stop_active")
+            }
+            val decision = requestConfirm()
+            val approved = decision == PhoneOverlayController.ConfirmDecision.ALLOW_ONCE ||
+                decision == PhoneOverlayController.ConfirmDecision.ALLOW_TURN
+            if (!approved) {
+                val reason = when (decision) {
+                    PhoneOverlayController.ConfirmDecision.DENY -> "user_cancelled_install"
+                    PhoneOverlayController.ConfirmDecision.STOP -> "emergency_stop_triggered"
+                    PhoneOverlayController.ConfirmDecision.TIMEOUT -> "confirm_timeout"
+                    PhoneOverlayController.ConfirmDecision.UNAVAILABLE -> "confirm_overlay_unavailable"
+                    else -> "user_cancelled_install"
+                }
+                SafetyGate.recordAudit("droid_pm_install", apkName, false, reason)
+                return PmInstallGateResult(false, reason)
+            }
+            if (SafetyGate.isEmergencyStopped()) {
+                SafetyGate.recordAudit("droid_pm_install", apkName, false, "emergency_stop_active")
+                return PmInstallGateResult(false, "blocked by SafetyGate: emergency_stop_active")
+            }
+            return PmInstallGateResult(true, "confirmed")
         }
     }
 }

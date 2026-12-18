@@ -123,7 +123,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
         Thread(r, "gb-vdisp-live-touch").apply { isDaemon = true }
     }
 
-    private class PreviewSurface(val surface: Surface) {
+    private class PreviewSurface(val texture: SurfaceTexture, val surface: Surface) {
         private var released = false
         fun release() {
             if (released) return
@@ -944,41 +944,57 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             isOpaque = false
         }
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            // A retiring window can still have TextureView callbacks while its
+            // replacement is already attached, even for the same display ID.
+            private fun isCurrent(st: SurfaceTexture): Boolean =
+                textureView === tv && tv.surfaceTexture === st
+
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                 val id = boundDisplayId
-                if (id <= Display.DEFAULT_DISPLAY || id != displayId) return
+                if (!isCurrent(st) || id <= Display.DEFAULT_DISPLAY || id != displayId ||
+                    ownedSurface?.texture === st
+                ) return
                 st.setDefaultBufferSize(virtualW.coerceAtLeast(320), virtualH.coerceAtLeast(480))
-                val owned = PreviewSurface(Surface(st))
+                val owned = PreviewSurface(st, Surface(st))
                 ownedSurface?.release()
                 ownedSurface = owned
+                framePhase = MonitorFramePhase.WAITING
                 val attached = VirtualDisplayController.attachPreviewSurface(
                     surface = owned.surface,
                     displayId = id,
                     onFrameProven = {
-                        if (ownedSurface === owned && boundDisplayId == id) {
+                        if (isCurrent(st) && ownedSurface === owned && boundDisplayId == id) {
                             markFrameVerified()
                         }
                     }
                 ) { reqW, reqH -> tv.getBitmap(reqW, reqH) }
                 if (!attached) {
+                    ownedSurface = null
+                    owned.release()
                     framePhase = MonitorFramePhase.MISSING
                     refreshChromeState()
                 } else if (VirtualDisplayController.notePreviewFrame(id, owned.surface, 0L)) {
                     markFrameVerified()
+                } else {
+                    refreshChromeState()
                 }
             }
 
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                val cur = ownedSurface
+                if (textureView !== tv) return true
+                val cur = ownedSurface?.takeIf { it.texture === st } ?: return true
                 ownedSurface = null
-                cur?.release()
+                cur.release()
+                framePhase = MonitorFramePhase.WAITING
+                refreshChromeState()
                 return true
             }
 
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                val cur = ownedSurface ?: return
+                if (!isCurrent(st)) return
+                val cur = ownedSurface?.takeIf { it.texture === st } ?: return
                 val id = boundDisplayId
                 if (id > Display.DEFAULT_DISPLAY &&
                     VirtualDisplayController.notePreviewFrame(id, cur.surface, st.timestamp)

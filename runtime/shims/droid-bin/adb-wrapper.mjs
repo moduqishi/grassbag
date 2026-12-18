@@ -47,6 +47,12 @@ function callDroidBridge(action, args = [], timeoutMs = 4000) {
   if (!socketPath || !token) return Promise.resolve(null);
   const body = JSON.stringify({ action, args, stdin: '' });
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const req = request(
       {
         socketPath,
@@ -62,21 +68,25 @@ function callDroidBridge(action, args = [], timeoutMs = 4000) {
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
+        res.on('error', () => done(null));
+        res.on('close', () => {
+          if (!res.complete) done(null);
+        });
         res.on('end', () => {
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-            resolve({ statusCode: res.statusCode || 500, body: parsed });
+            done({ statusCode: res.statusCode || 500, body: parsed });
           } catch {
-            resolve(null);
+            done(null);
           }
         });
       },
     );
     req.on('timeout', () => {
       req.destroy();
-      resolve(null);
+      done(null);
     });
-    req.on('error', () => resolve(null));
+    req.on('error', () => done(null));
     req.end(body);
   });
 }
@@ -122,6 +132,62 @@ function shellQuoteArg(arg) {
   return `'${String(arg).replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Strip standard `adb shell` leading options (`-n`, `-T`, `-t`, `-x`, `-e <escape>`,
+ * attached `-e<escape>`, combined short flags like `-nT`, and `--` separator) so they
+ * are never forwarded verbatim to remote `sh -c`.
+ */
+function stripAdbShellLeadingOptions(args) {
+  let i = 0;
+  while (i < args.length) {
+    const tok = args[i];
+    if (tok === '--') {
+      i += 1;
+      break;
+    }
+    if (tok === '-n' || tok === '-T' || tok === '-t' || tok === '-x') {
+      i += 1;
+      continue;
+    }
+    if (tok === '-e') {
+      i += i + 1 < args.length ? 2 : 1;
+      continue;
+    }
+    if (tok.startsWith('-e') && tok.length > 2) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-') && tok.length > 2 && !tok.startsWith('--')) {
+      const rest = tok.slice(1);
+      let j = 0;
+      let validCombo = true;
+      let consumesNext = false;
+      while (j < rest.length) {
+        const ch = rest[j];
+        if (ch === 'n' || ch === 'T' || ch === 't' || ch === 'x') {
+          j += 1;
+          continue;
+        }
+        if (ch === 'e') {
+          if (j + 1 === rest.length) {
+            consumesNext = true;
+          }
+          j = rest.length;
+          break;
+        }
+        validCombo = false;
+        break;
+      }
+      if (validCombo) {
+        i += consumesNext && i + 1 < args.length ? 2 : 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return args.slice(i);
+}
+
 const rawArgs = process.argv.slice(2);
 const env = {
   ...process.env,
@@ -148,9 +214,14 @@ async function queryShizukuBridgeStatus() {
   return res.body;
 }
 
+const rawExecTimeout = Number.parseInt(process.env.GRASSBAG_ADB_EXEC_TIMEOUT_MS || '', 10);
+const SHIZUKU_EXEC_TIMEOUT_MS =
+  Number.isFinite(rawExecTimeout) && rawExecTimeout > 0 ? rawExecTimeout : 60_000;
+
 async function execViaShizukuBridge(cmdTokens) {
+  if (!Array.isArray(cmdTokens) || cmdTokens.length === 0) return null;
   const cmdString = cmdTokens.length === 1 ? cmdTokens[0] : cmdTokens.map(shellQuoteArg).join(' ');
-  const res = await callDroidBridge('adb_exec', [cmdString], 60_000);
+  const res = await callDroidBridge('adb_exec', [cmdString], SHIZUKU_EXEC_TIMEOUT_MS);
   if (!res || !res.body) return null;
   return res.body;
 }
@@ -229,22 +300,31 @@ if (
         process.stdout.write('shizuku-local\n');
         process.exit(0);
       }
-      if (subcommand === 'shell' && subArgs.length > 0) {
-        const execRes = await execViaShizukuBridge(subArgs);
-        if (execRes) {
-          if (typeof execRes.stdout === 'string' && execRes.stdout.length > 0) {
-            process.stdout.write(execRes.stdout);
-          } else if (typeof execRes.output === 'string' && execRes.output.length > 0) {
-            process.stdout.write(execRes.output);
+      if (subcommand === 'shell') {
+        const shellCmdTokens = stripAdbShellLeadingOptions(subArgs);
+        if (shellCmdTokens.length > 0) {
+          const execRes = await execViaShizukuBridge(shellCmdTokens);
+          if (execRes) {
+            if (typeof execRes.stdout === 'string' && execRes.stdout.length > 0) {
+              process.stdout.write(execRes.stdout);
+            } else if (typeof execRes.output === 'string' && execRes.output.length > 0) {
+              process.stdout.write(execRes.output);
+            }
+            if (typeof execRes.stderr === 'string' && execRes.stderr.length > 0) {
+              process.stderr.write(execRes.stderr);
+            }
+            if (execRes.ok === false && !execRes.stderr && execRes.error) {
+              console.error(String(execRes.error));
+            }
+            const code = Number.isInteger(execRes.exitCode) ? execRes.exitCode : (execRes.ok === false ? 1 : 0);
+            process.exit(code);
           }
-          if (typeof execRes.stderr === 'string' && execRes.stderr.length > 0) {
-            process.stderr.write(execRes.stderr);
+          if (serial === 'shizuku-local') {
+            console.error(
+              'adb: Shizuku 桥接执行超时或连接中断（shizuku-local），请检查 Shizuku 服务状态后重试',
+            );
+            process.exit(1);
           }
-          if (execRes.ok === false && !execRes.stderr && execRes.error) {
-            console.error(String(execRes.error));
-          }
-          const code = Number.isInteger(execRes.exitCode) ? execRes.exitCode : (execRes.ok === false ? 1 : 0);
-          process.exit(code);
         }
       }
     } else if (st?.shizukuAuthorized === true) {
@@ -252,6 +332,11 @@ if (
         st.lastError ||
         'Shizuku 已授权但服务进程无响应（可能被系统后台冻结），请重启 Shizuku 服务或改用无线调试直接配对 (droid-adb pair <port> <code>)';
       console.error(`adb: ${diag}`);
+      process.exit(1);
+    } else if (serial === 'shizuku-local') {
+      console.error(
+        'adb: Shizuku 桥接未就绪或连接中断（shizuku-local），请确认 Shizuku 已启动并授权',
+      );
       process.exit(1);
     }
   }

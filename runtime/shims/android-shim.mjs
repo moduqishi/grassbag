@@ -749,7 +749,12 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
 // 2. Patch fs.promises.rename, fs.rename & fs.renameSync to fall back cleanly & atomically on EXDEV across bind mounts.
 let exdevNonce = 0;
 function makeExdevTempSibling(newPath) {
-  const target = typeof newPath === 'string' ? newPath : fileURLToPath(newPath);
+  const target =
+    typeof newPath === 'string'
+      ? newPath
+      : Buffer.isBuffer(newPath)
+        ? newPath.toString('utf8')
+        : fileURLToPath(newPath);
   const dir = pathDirname(target);
   const base = pathBasename(target);
   exdevNonce = (exdevNonce + 1) & 0x7fffffff;
@@ -763,8 +768,9 @@ fs.promises.rename = async function grassbagSafeRename(oldPath, newPath) {
   } catch (err) {
     if (err && err.code === 'EXDEV') {
       const tmp = makeExdevTempSibling(newPath);
+      const cpSrc = Buffer.isBuffer(oldPath) ? oldPath.toString('utf8') : oldPath;
       try {
-        await fs.promises.cp(oldPath, tmp, { recursive: true, force: true, verbatimSymlinks: true });
+        await fs.promises.cp(cpSrc, tmp, { recursive: true, force: true, verbatimSymlinks: true });
         await origRenameAsync(tmp, newPath);
       } catch (copyErr) {
         try { await fs.promises.rm(tmp, { recursive: true, force: true }); } catch {}
@@ -797,8 +803,9 @@ fs.renameSync = function grassbagSafeRenameSync(oldPath, newPath) {
   } catch (err) {
     if (err && err.code === 'EXDEV') {
       const tmp = makeExdevTempSibling(newPath);
+      const cpSrc = Buffer.isBuffer(oldPath) ? oldPath.toString('utf8') : oldPath;
       try {
-        fs.cpSync(oldPath, tmp, { recursive: true, force: true, verbatimSymlinks: true });
+        fs.cpSync(cpSrc, tmp, { recursive: true, force: true, verbatimSymlinks: true });
         origRenameSync(tmp, newPath);
       } catch (copyErr) {
         try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
@@ -1085,6 +1092,89 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
   } catch {}
 }
 
+const WRITEV_MAX_BATCH = 256;
+
+function collectWritevBatch(buffers, startIdx, startOffset) {
+  const batch = [];
+  let idx = startIdx;
+  let off = startOffset;
+  while (idx < buffers.length && batch.length < WRITEV_MAX_BATCH) {
+    const buf = buffers[idx];
+    if (!buf || buf.byteLength <= off) {
+      idx++;
+      off = 0;
+      continue;
+    }
+    batch.push(off > 0 ? buf.subarray(off) : buf);
+    idx++;
+    off = 0;
+  }
+  return batch;
+}
+
+function advanceWritevCursor(buffers, startIdx, startOffset, bytesWritten) {
+  let idx = startIdx;
+  let off = startOffset;
+  let remaining = bytesWritten;
+  while (idx < buffers.length && remaining > 0) {
+    const buf = buffers[idx];
+    const avail = buf ? buf.byteLength - off : 0;
+    if (avail <= 0) {
+      idx++;
+      off = 0;
+      continue;
+    }
+    if (remaining >= avail) {
+      remaining -= avail;
+      idx++;
+      off = 0;
+    } else {
+      off += remaining;
+      remaining = 0;
+    }
+  }
+  while (idx < buffers.length && (!buffers[idx] || buffers[idx].byteLength <= off)) {
+    idx++;
+    off = 0;
+  }
+  return { idx, off };
+}
+
+function writeAllBuffersSync(fd, buffers) {
+  let idx = 0;
+  let off = 0;
+  let totalWritten = 0;
+  while (idx < buffers.length) {
+    const batch = collectWritevBatch(buffers, idx, off);
+    if (batch.length === 0) break;
+    const written = fs.writevSync(fd, batch);
+    if (!Number.isFinite(written) || written <= 0) {
+      throw new Error(`writevSync made no progress (written=${written})`);
+    }
+    totalWritten += written;
+    ({ idx, off } = advanceWritevCursor(buffers, idx, off, written));
+  }
+  return totalWritten;
+}
+
+async function writeAllBuffersAsync(fh, buffers) {
+  let idx = 0;
+  let off = 0;
+  let totalWritten = 0;
+  while (idx < buffers.length) {
+    const batch = collectWritevBatch(buffers, idx, off);
+    if (batch.length === 0) break;
+    const res = await fh.writev(batch);
+    const written = typeof res === 'number' ? res : res?.bytesWritten;
+    if (!Number.isFinite(written) || written <= 0) {
+      throw new Error(`FileHandle.writev made no progress (written=${written})`);
+    }
+    totalWritten += written;
+    ({ idx, off } = advanceWritevCursor(buffers, idx, off, written));
+  }
+  return totalWritten;
+}
+
 function finalizeBootSnapshot(collectedManifests) {
   let pendingWrite = null;
   if (bootSnapshotActive && !bootSnapshotLoaded && bootSnapshotPath && bootSnapshotKey && recModules && recModules.size > 0) {
@@ -1153,10 +1243,15 @@ function finalizeBootSnapshot(collectedManifests) {
         if (process.env.GBRIDGE_BOOT_SNAPSHOT_SYNC_FLUSH === '1') {
           fs.mkdirSync(pathDirname(pendingWrite.path), { recursive: true });
           const fd = fs.openSync(tmpPath, 'w');
+          let writeOk = false;
           try {
-            fs.writevSync(fd, buffers);
+            writeAllBuffersSync(fd, buffers);
+            writeOk = true;
           } finally {
-            fs.closeSync(fd);
+            try { fs.closeSync(fd); } catch {}
+            if (!writeOk) {
+              try { fs.unlinkSync(tmpPath); } catch {}
+            }
           }
           fs.renameSync(tmpPath, pendingWrite.path);
         } else {
@@ -1164,10 +1259,7 @@ function finalizeBootSnapshot(collectedManifests) {
             .then(async () => {
               const fh = await fs.promises.open(tmpPath, 'w');
               try {
-                // Write in vectored batches (avoids 32MB Buffer.concat spike and IOV_MAX limits).
-                for (let i = 0; i < buffers.length; i += 256) {
-                  await fh.writev(buffers.slice(i, i + 256));
-                }
+                await writeAllBuffersAsync(fh, buffers);
               } finally {
                 await fh.close();
               }
@@ -1635,3 +1727,5 @@ try {
 } catch {
   // Best-effort sync for ESM named imports.
 }
+
+export { makeExdevTempSibling, writeAllBuffersAsync, writeAllBuffersSync };

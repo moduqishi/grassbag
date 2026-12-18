@@ -2213,7 +2213,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   Widget _buildScriptingRunner(BuildContext context, GrassBagAppState appState) {
     final engine = _scriptingEngine;
     if (engine == null) {
-      return const Center(child: CupertinoActivityIndicator());
+      return const Center(child: GrassBagActivityIndicator());
     }
 
     return ListenableBuilder(
@@ -2842,7 +2842,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                               return Center(
                                 child: Semantics(
                                   label: '正在读取小程序数据',
-                                  child: const CupertinoActivityIndicator(radius: 13),
+                                  child: const GrassBagActivityIndicator(radius: 13),
                                 ),
                               );
                             }

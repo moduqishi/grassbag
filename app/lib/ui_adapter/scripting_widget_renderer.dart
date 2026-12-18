@@ -2624,7 +2624,7 @@ class _ScNodeWidget extends StatelessWidget {
               height: h,
               color: t.fill2,
               alignment: Alignment.center,
-              child: CupertinoActivityIndicator(color: t.text3),
+              child: GrassBagActivityIndicator(color: t.text3),
             );
           },
           errorBuilder: (_, __, ___) => _imageFallbackBox(t, w, h),
@@ -3632,7 +3632,7 @@ class _ScNodeWidget extends StatelessWidget {
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          CupertinoActivityIndicator(color: tint ?? t.primary),
+          GrassBagActivityIndicator(color: tint ?? t.primary),
           if (label.isNotEmpty) ...[
             const SizedBox(width: 8),
             Text(label, style: TextStyle(fontSize: 13.5, color: t.text2)),

@@ -1614,10 +1614,10 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
                     shadows: [
                       BoxShadow(
                         color: t.isDark
-                            ? Colors.black.withValues(alpha: 0.22)
-                            : const Color(0x0B000000),
-                        blurRadius: 14,
-                        offset: const Offset(0, 4),
+                            ? Colors.black.withValues(alpha: 0.18)
+                            : const Color(0x060E223A),
+                        blurRadius: 16,
+                        offset: const Offset(0, 2),
                       ),
                     ],
                   ),
@@ -4027,6 +4027,7 @@ class _GrassBagScrollableSolidSegmentedControlState
   late final SingleSpringController _leftSpring;
   late final SingleSpringController _widthSpring;
   bool _hasMeasured = false;
+  bool _canScrollLeft = false;
   bool _canScrollRight = false;
 
   @override
@@ -4063,9 +4064,13 @@ class _GrassBagScrollableSolidSegmentedControlState
   void _updateScrollAffordance() {
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    final next = pos.maxScrollExtent > 2.0 && pos.pixels < pos.maxScrollExtent - 2.0;
-    if (next != _canScrollRight && mounted) {
-      setState(() => _canScrollRight = next);
+    final nextLeft = pos.maxScrollExtent > 2.0 && pos.pixels > 2.0;
+    final nextRight = pos.maxScrollExtent > 2.0 && pos.pixels < pos.maxScrollExtent - 2.0;
+    if ((nextLeft != _canScrollLeft || nextRight != _canScrollRight) && mounted) {
+      setState(() {
+        _canScrollLeft = nextLeft;
+        _canScrollRight = nextRight;
+      });
     }
   }
 
@@ -4119,140 +4124,154 @@ class _GrassBagScrollableSolidSegmentedControlState
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final pillRadius = (widget.height - 5) / 2;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Container(
-        height: widget.height,
-        padding: const EdgeInsets.all(2.5),
-        decoration: BoxDecoration(
-          color: widget.bgColor,
-          borderRadius: BorderRadius.circular(widget.height / 2),
-        ),
-        child: Stack(
-          children: [
-            SingleChildScrollView(
-              controller: _scrollCtrl,
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: Stack(
-                key: _rowKey,
-                children: [
-                  if (_hasMeasured)
-                    ListenableBuilder(
-                      listenable: Listenable.merge([_leftSpring, _widthSpring]),
-                      builder: (_, __) => Positioned(
-                        left: _leftSpring.value,
-                        top: 0,
-                        bottom: 0,
-                        width: math.max(0.0, _widthSpring.value),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: widget.indicatorColor,
-                            borderRadius: BorderRadius.circular(pillRadius),
-                            border: t.isDark
-                                ? Border.all(
-                                    color: Colors.white.withValues(alpha: 0.14),
-                                    width: 0.55,
-                                  )
-                                : null,
-                            boxShadow: t.isDark
-                                ? const [
-                                    BoxShadow(
-                                      color: Color(0x22000000),
-                                      blurRadius: 6,
-                                      offset: Offset(0, 1.5),
-                                    ),
-                                  ]
-                                : const [
-                                    BoxShadow(
-                                      color: Color(0x14000000),
-                                      blurRadius: 6,
-                                      offset: Offset(0, 1.5),
-                                    ),
-                                  ],
-                          ),
-                        ),
-                      ),
+    final trackColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.085)
+        : Colors.white.withValues(alpha: 0.50);
+    final trackBorder = t.isDark
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.white.withValues(alpha: 0.80);
+    final activePillColor = t.isDark
+        ? Colors.white.withValues(alpha: 0.20)
+        : Colors.white.withValues(alpha: 0.94);
+
+    final scrollView = SingleChildScrollView(
+      controller: _scrollCtrl,
+      scrollDirection: Axis.horizontal,
+      physics: const BouncingScrollPhysics(),
+      child: Stack(
+        key: _rowKey,
+        children: [
+          if (_hasMeasured)
+            ListenableBuilder(
+              listenable: Listenable.merge([_leftSpring, _widthSpring]),
+              builder: (_, __) => Positioned(
+                left: _leftSpring.value,
+                top: 0,
+                bottom: 0,
+                width: math.max(0.0, _widthSpring.value),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: activePillColor,
+                    borderRadius: BorderRadius.circular(pillRadius),
+                    border: Border.all(
+                      color: t.isDark
+                          ? Colors.white.withValues(alpha: 0.22)
+                          : Colors.white.withValues(alpha: 0.96),
+                      width: 0.5,
                     ),
-                  Row(
-                    children: [
-                      for (var i = 0; i < widget.labels.length; i++)
-                        Builder(
-                          builder: (itemContext) {
-                            final tp = TextPainter(
-                              text: TextSpan(
-                                text: widget.labels[i],
-                                style: widget.selectedStyle,
-                              ),
-                              maxLines: 1,
-                              textDirection: Directionality.of(itemContext),
-                              textScaler: MediaQuery.textScalerOf(itemContext),
-                            )..layout();
-                            final boldWidth = tp.width.ceilToDouble();
-                            tp.dispose();
-                            return Semantics(
-                              button: true,
-                              selected: i == widget.selectedIndex,
-                              label: widget.labels[i],
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () => widget.onSelected(i),
-                                child: Container(
-                                  key: _itemKeys[i],
-                                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                                  alignment: Alignment.center,
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(minWidth: boldWidth),
-                                    child: Center(
-                                      widthFactor: 1.0,
-                                      child: Text(
-                                        widget.labels[i],
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: i == widget.selectedIndex
-                                            ? widget.selectedStyle
-                                            : widget.unselectedStyle,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            Positioned(
-              right: 0,
-              top: 0,
-              bottom: 0,
-              width: 22,
-              child: IgnorePointer(
-                child: AnimatedOpacity(
-                  duration: GrassBagMotion.duration(context, GrassBagMotion.microDuration),
-                  opacity: _canScrollRight ? 1.0 : 0.0,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.horizontal(
-                        right: Radius.circular(pillRadius),
-                      ),
-                      gradient: LinearGradient(
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                        colors: [
-                          widget.bgColor.withValues(alpha: 0.0),
-                          widget.bgColor.withValues(alpha: t.isDark ? 0.82 : 0.86),
-                        ],
-                      ),
-                    ),
+                    boxShadow: t.isDark
+                        ? const [
+                            BoxShadow(
+                              color: Color(0x16000000),
+                              blurRadius: 5,
+                              offset: Offset(0, 1),
+                            ),
+                          ]
+                        : const [
+                            BoxShadow(
+                              color: Color(0x0A0E223A),
+                              blurRadius: 6,
+                              offset: Offset(0, 1),
+                            ),
+                          ],
                   ),
                 ),
               ),
             ),
-          ],
+          Row(
+            children: [
+              for (var i = 0; i < widget.labels.length; i++)
+                Builder(
+                  builder: (itemContext) {
+                    final tp = TextPainter(
+                      text: TextSpan(
+                        text: widget.labels[i],
+                        style: widget.selectedStyle,
+                      ),
+                      maxLines: 1,
+                      textDirection: Directionality.of(itemContext),
+                      textScaler: MediaQuery.textScalerOf(itemContext),
+                    )..layout();
+                    final boldWidth = tp.width.ceilToDouble();
+                    tp.dispose();
+                    return Semantics(
+                      button: true,
+                      selected: i == widget.selectedIndex,
+                      label: widget.labels[i],
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => widget.onSelected(i),
+                        child: Container(
+                          key: _itemKeys[i],
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          alignment: Alignment.center,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(minWidth: boldWidth),
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Text(
+                                widget.labels[i],
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: i == widget.selectedIndex
+                                    ? widget.selectedStyle
+                                    : widget.unselectedStyle,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    final maskedScrollView = (_canScrollLeft || _canScrollRight)
+        ? ShaderMask(
+            blendMode: BlendMode.dstIn,
+            shaderCallback: (bounds) {
+              final w = bounds.width <= 1.0 ? 1.0 : bounds.width;
+              final fadeFrac = (20.0 / w).clamp(0.02, 0.16);
+              return LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  _canScrollLeft ? Colors.transparent : Colors.white,
+                  Colors.white,
+                  Colors.white,
+                  _canScrollRight ? Colors.transparent : Colors.white,
+                ],
+                stops: [
+                  0.0,
+                  _canScrollLeft ? fadeFrac : 0.0,
+                  _canScrollRight ? (1.0 - fadeFrac) : 1.0,
+                  1.0,
+                ],
+              ).createShader(bounds);
+            },
+            child: scrollView,
+          )
+        : scrollView;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: trackColor,
+          borderRadius: BorderRadius.circular(widget.height / 2),
+          border: Border.all(color: trackBorder, width: 0.5),
+        ),
+        child: Container(
+          height: widget.height,
+          padding: const EdgeInsets.all(2.5),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(pillRadius),
+            child: maskedScrollView,
+          ),
         ),
       ),
     );

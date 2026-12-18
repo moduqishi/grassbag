@@ -180,15 +180,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (isTemp) ...[
-                  Container(
+                  GrassBagFresnelGlassSurface(
+                    borderRadius: 14,
+                    elevated: false,
+                    paintTopSheen: true,
+                    tintColor: t.isDark
+                        ? t.primary.withValues(alpha: 0.14)
+                        : Color.lerp(Colors.white, t.primary, 0.08)!.withValues(alpha: 0.72),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                    decoration: BoxDecoration(
-                      color: t.primarySoft,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
-                      ),
-                    ),
                     child: Row(
                       children: [
                         Icon(
@@ -791,25 +790,21 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             Row(
               children: [
                 Expanded(
-                  child: GrassBagSecondaryGlassButton(
+                  child: _LiquidGlassActionPill(
                     label: '导出 Markdown',
                     icon: CupertinoIcons.doc_text,
                     height: 36,
                     accentForeground: true,
-                    tier: state.glassTier,
-                    insideGlass: true,
                     onTap: () => _showQuickExportAndShareSheet(context),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: GrassBagSecondaryGlassButton(
+                  child: _LiquidGlassActionPill(
                     label: '结束临时聊天',
                     icon: CupertinoIcons.trash,
                     height: 36,
                     destructive: true,
-                    tier: state.glassTier,
-                    insideGlass: true,
                     onTap: () async {
                       if (!state.isEmptyChat) {
                         final ok = await showGrassBagConfirmDialog(
@@ -834,12 +829,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             Row(
               children: [
                 Expanded(
-                  child: GrassBagSecondaryGlassButton(
+                  child: _LiquidGlassActionPill(
                     label: '重命名对话',
                     icon: CupertinoIcons.pencil,
                     height: 34,
-                    tier: state.glassTier,
-                    insideGlass: true,
                     onTap: () {
                       final active = ref.read(appProvider).activeSession;
                       if (active != null) {
@@ -850,12 +843,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: GrassBagSecondaryGlassButton(
+                  child: _LiquidGlassActionPill(
                     label: _forking ? '分支中…' : '分支副本',
                     icon: CupertinoIcons.arrow_branch,
                     height: 34,
-                    tier: state.glassTier,
-                    insideGlass: true,
                     enabled: !state.isStreaming && !_forking,
                     onTap: (state.isStreaming || _forking)
                         ? null
@@ -875,13 +866,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: GrassBagSecondaryGlassButton(
+                  child: _LiquidGlassActionPill(
                     label: '导出 MD',
                     icon: CupertinoIcons.doc_text,
                     height: 34,
                     accentForeground: true,
-                    tier: state.glassTier,
-                    insideGlass: true,
                     onTap: () => _showQuickExportAndShareSheet(context),
                   ),
                 ),
@@ -5394,6 +5383,114 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   }
 }
 
+/// Unified Apple iOS 26/27 Liquid Glass action pill used in the Workbench action row.
+/// Keeps identical optical translucency, 0.5px 135° Fresnel specular highlight rim, and
+/// capsule geometry across neutral, accent (`导出 MD` / `导出 Markdown`), and destructive actions.
+class _LiquidGlassActionPill extends StatelessWidget {
+  const _LiquidGlassActionPill({
+    required this.label,
+    required this.onTap,
+    this.icon,
+    this.height = 34,
+    this.accentForeground = false,
+    this.destructive = false,
+    this.enabled = true,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final double height;
+  final bool accentForeground;
+  final bool destructive;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final active = enabled && onTap != null;
+    final compact = height <= 34;
+    final fg = destructive
+        ? (t.isDark ? const Color(0xFFFF8F8B) : t.err)
+        : (accentForeground ? (t.isDark ? t.primaryHi : t.primary) : t.text);
+    final Color surfaceTint;
+    if (destructive) {
+      surfaceTint = t.isDark
+          ? Color.lerp(Colors.white, t.err, 0.36)!.withValues(alpha: 0.14)
+          : Color.lerp(Colors.white, t.err, 0.10)!.withValues(alpha: 0.68);
+    } else if (accentForeground) {
+      surfaceTint = t.isDark
+          ? Color.lerp(Colors.white, t.primary, 0.34)!.withValues(alpha: 0.16)
+          : Color.lerp(Colors.white, t.primary, 0.11)!.withValues(alpha: 0.72);
+    } else {
+      surfaceTint = t.isDark
+          ? Colors.white.withValues(alpha: 0.085)
+          : Colors.white.withValues(alpha: 0.66);
+    }
+    final clampedScaler = compact
+        ? MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.2)
+        : null;
+
+    return Semantics(
+      button: true,
+      enabled: active,
+      label: label,
+      child: Opacity(
+        opacity: active ? 1.0 : 0.48,
+        child: GrassBagSpringTap(
+          enabled: active,
+          enablePointerGlow: false,
+          haptic: false,
+          pressedScale: 0.97,
+          onTap: () {
+            if (!active) return;
+            if (destructive) {
+              GrassBagHaptics.destructive();
+            } else {
+              GrassBagHaptics.selection();
+            }
+            onTap?.call();
+          },
+          child: GrassBagFresnelGlassSurface(
+            isPill: true,
+            elevated: false,
+            interactive: active,
+            paintTopSheen: true,
+            height: height,
+            alignment: Alignment.center,
+            padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 12),
+            tintColor: surfaceTint,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: compact ? 14 : 15.5, color: fg),
+                  SizedBox(width: compact ? 4.5 : 6),
+                ],
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: clampedScaler,
+                    style: TextStyle(
+                      fontSize: compact ? 12.2 : 13.2,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.15,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Isolated 4Hz telemetry header card so streaming speed/token updates NEVER rebuild
 /// the active Files / Diffs / Terminal / Progress / Subagents workbench tabs below.
 class _WorkbenchTelemetryCard extends ConsumerWidget {
@@ -5448,17 +5545,24 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
         ? t.err
         : (slice.contextPct >= 65 ? t.warn : t.primary);
 
+    final glassSurfaceTint = t.isDark
+        ? Colors.white.withValues(alpha: 0.085)
+        : Colors.white.withValues(alpha: 0.72);
+
     if (!isTimelineTab) {
-      // Compact 1-line summary header on Files / Diffs / Terminal / Progress / Subagents tabs
-      // so the Tab Bar and primary workspace content stay high above the fold without a 230dp wall!
+      // Compact 1-line Apple Liquid Glass header platter: high-translucency glass + 0.5px
+      // 135° Fresnel specular highlight rim + top sheen, zero heavy/muddy drop shadow.
       return GrassBagSpringTap(
         enablePointerGlow: false,
         haptic: true,
         pressedScale: 0.99,
         onTap: onOpenTimeline,
-        child: GrassBagCard(
-          borderRadius: 18,
+        child: GrassBagFresnelGlassSurface(
+          borderRadius: 19,
+          elevated: false,
           interactive: true,
+          paintTopSheen: true,
+          tintColor: glassSurfaceTint,
           padding: const EdgeInsets.fromLTRB(13, 10, 12, 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -5526,9 +5630,12 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
       haptic: true,
       pressedScale: 0.99,
       onTap: onOpenTimeline,
-      child: GrassBagCard(
+      child: GrassBagFresnelGlassSurface(
         borderRadius: 24,
+        elevated: false,
         interactive: !isTimelineTab,
+        paintTopSheen: true,
+        tintColor: glassSurfaceTint,
         padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,

@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>页面未找到 · GrassBag</title>
+  <link rel="icon" type="image/svg+xml" href="/grassbag/assets/grassbag-app-icon.svg">
+  <link rel="icon" type="image/png" href="/grassbag/assets/app-icon-256.png">
+  <style>
+    :root {
+      --bg: #07090e;
+      --surface: rgba(22, 27, 38, 0.72);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f5f7fb;
+      --muted: #9da8bc;
+      --accent: #4ba8f0;
+      --accent-text: #061320;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f5f8fc;
+        --surface: rgba(255, 255, 255, 0.82);
+        --border: rgba(15, 32, 56, 0.10);
+        --text: #0d1624;
+        --muted: #4b5d76;
+        --accent: #1d63b8;
+        --accent-text: #ffffff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background:
+        radial-gradient(60% 50% at 20% 20%, rgba(75, 168, 240, 0.16), transparent 70%),
+        radial-gradient(50% 45% at 82% 78%, rgba(129, 140, 248, 0.14), transparent 70%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      width: min(460px, 100%);
+      padding: 36px 32px;
+      border-radius: 28px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      text-align: center;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
+    }
+    .code {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      color: var(--accent);
+      margin: 0 0 10px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 26px;
+      letter-spacing: -0.02em;
+    }
+    p {
+      margin: 0 0 26px;
+      font-size: 15px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+    .actions {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    a {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 20px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+    a:hover { transform: translateY(-1px); }
+    .primary {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+    .secondary {
+      border: 1px solid var(--border);
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.04);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <p class="code">404 · NOT FOUND</p>
+    <h1>未找到该页面</h1>
+    <p>你访问的路径不存在或已迁移。可以返回 GrassBag 官方介绍页，或直接启动 Web 在线体验。</p>
+    <div class="actions">
+      <a class="primary" href="/grassbag/">返回 GrassBag 官网</a>
+      <a class="secondary" href="/grassbag/app/">启动在线体验 →</a>
+    </div>
+  </main>
+</body>
+</html>

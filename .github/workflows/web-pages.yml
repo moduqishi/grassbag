@@ -5,13 +5,20 @@ on:
     branches:
       - main
     paths:
+      - 'site/**'
       - 'app/lib/**'
+      - 'app/shaders/**'
       - 'app/web/**'
       - 'app/assets/**'
       - 'app/pubspec.*'
       - 'packages/gbridge-client-dart/**'
       - 'scripts/prepare_web_pages_fonts.mjs'
+      - 'scripts/generate_pages_release_manifest.mjs'
+      - 'scripts/verify_web_pages_site.mjs'
       - '.github/workflows/web-pages.yml'
+  release:
+    types:
+      - published
   workflow_dispatch:
 
 permissions:
@@ -29,7 +36,7 @@ env:
 
 jobs:
   build:
-    name: Build Flutter Web (GitHub Pages)
+    name: Build Showcase Site & Flutter Web (GitHub Pages)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -63,21 +70,34 @@ jobs:
           path: ${{ runner.temp }}/grassbag-web-fonts-cache
           key: noto-sans-sc-vf-523d033d-v1
 
-      - name: Build Flutter Web release (local SkWasm + CanvasKit GPU, zero gstatic CDN)
+      - name: Build Flutter Web release for /grassbag/app/ (local SkWasm + CanvasKit GPU, zero gstatic CDN)
         working-directory: app
         run: |
           flutter pub get
-          flutter build web --release --base-href /grassbag/ --no-web-resources-cdn --wasm
+          flutter build web --release --base-href /grassbag/app/ --no-web-resources-cdn --wasm
 
       - name: Inject self-hosted CJK WOFF2 font and verify local CanvasKit bundle
         env:
           GRASSBAG_WEB_FONT_CACHE_DIR: ${{ runner.temp }}/grassbag-web-fonts-cache
         run: node scripts/prepare_web_pages_fonts.mjs --web-dir app/build/web
 
-      - name: Prepare GitHub Pages static bundle
+      - name: Assemble dual-layer GitHub Pages bundle (root showcase + /app/ online experience)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          cp app/build/web/index.html app/build/web/404.html
-          touch app/build/web/.nojekyll
+          rm -rf dist
+          mkdir -p dist/app
+          cp -R site/. dist/
+          node scripts/generate_pages_release_manifest.mjs \
+            --out dist/data/latest-release.json \
+            --fallback site/data/latest-release.json
+          cp -R app/build/web/. dist/app/
+          cp dist/app/index.html dist/app/404.html
+          touch dist/.nojekyll
+
+      - name: Verify showcase site, release manifest, and /app/ bundle invariants
+        run: node scripts/verify_web_pages_site.mjs --site-dir site --dist dist
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -85,7 +105,7 @@ jobs:
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: app/build/web
+          path: dist
 
   deploy:
     name: Deploy to GitHub Pages

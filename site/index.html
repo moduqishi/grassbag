@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#030508" id="meta-theme-color">
+  <meta name="description" content="GrassBag — 跨平台 Apple iOS 27 液态玻璃 AI 工作台。手机内置本机 Ubuntu / Alpine DSH 容器、Pocket IDE 双行号 Diff 与全文检索、多轮插话队列与 Subagent 拓扑、AI 生成独立小程序、Android 跨应用操控，以及零连接拦截 Web 在线体验。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="GrassBag — 随身 AI，如水如镜。">
+  <meta property="og:description" content="把完整本机开发环境、Pocket IDE、AI 小程序工坊与跨应用手机操控装进口袋。">
+  <title>GrassBag — 随身 AI，如水如镜。</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/grassbag-app-icon.svg">
+  <link rel="icon" type="image/png" href="./assets/app-icon-256.png">
+  <link rel="apple-touch-icon" href="./assets/app-icon-256.png">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var urlTheme = params.get('theme');
+        var saved = window.localStorage.getItem('grassbag-site-theme');
+        var theme = 'dark';
+        if (urlTheme === 'light' || urlTheme === 'dark') {
+          theme = urlTheme;
+        } else if (saved === 'light' || saved === 'dark') {
+          theme = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          theme = 'light';
+        }
+        document.documentElement.setAttribute('data-theme', theme);
+        var meta = document.getElementById('meta-theme-color');
+        if (meta) {
+          meta.setAttribute('content', theme === 'light' ? '#F6F8FC' : '#030508');
+        }
+      } catch (_) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Full-screen Real-Time WebGL2 GLSL Liquid Optical Caustics Canvas -->
+  <canvas id="webgl-liquid-stage" class="webgl-liquid-stage" aria-hidden="true"></canvas>
+
+  <!-- Ultra-thin 50px Commercial Global Navigation -->
+  <header class="gb-nav">
+    <div class="gb-nav-inner">
+      <a class="gb-brand" href="#top" aria-label="GrassBag 首页">
+        <span class="gb-brand-mark">
+          <img src="./assets/grassbag-app-icon.svg" alt="GrassBag" width="24" height="24">
+        </span>
+        <span class="gb-brand-name">GrassBag</span>
+      </a>
+
+      <nav class="gb-nav-links" aria-label="主导航">
+        <a href="#optics">液态玻璃</a>
+        <a href="#features">核心能力</a>
+        <a href="#miniapp">小程序工坊</a>
+        <a href="#download">全平台下载</a>
+      </nav>
+
+      <div class="gb-nav-actions">
+        <a
+          class="gb-icon-btn"
+          href="https://github.com/moduqishi/grassbag"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="GitHub 仓库"
+          title="GitHub"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.35 9.35 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z"/>
+          </svg>
+        </a>
+        <button
+          id="theme-toggle"
+          type="button"
+          class="gb-icon-btn"
+          aria-label="切换深浅外观"
+          title="切换外观"
+        >
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2.5v2M12 19.5v2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M2.5 12h2M19.5 12h2M5.2 18.8l1.4-1.4M17.4 6.6l1.4-1.4"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.2 14.4A8.2 8.2 0 0 1 9.6 3.8a8.4 8.4 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
+        <a class="gb-nav-cta" href="./app/">在线体验</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="page-content">
+    <!-- ================================================================
+         ACT 1: THEATRICAL WEBGL2 HERO + 3D REAL-SCREEN HARDWARE TRIO
+         ================================================================ -->
+    <section id="hero" class="hero-track" aria-labelledby="hero-heading">
+      <div class="hero-sticky">
+        <div class="hero-editorial" id="hero-editorial">
+          <div class="hero-app-icon">
+            <img src="./assets/app-icon-256.png" alt="GrassBag 官方应用图标" width="64" height="64">
+          </div>
+
+          <h1 id="hero-heading" class="hero-title">随身 AI，如水如镜。</h1>
+          <p class="hero-subtitle">
+            把完整本机 Ubuntu / Alpine 开发环境、Pocket IDE、AI 小程序工坊与跨应用手机操控装进口袋。
+          </p>
+
+          <div class="hero-actions">
+            <a id="hero-download-btn" class="cta-primary magnetic" href="#download">
+              <span id="hero-download-label">下载最新版</span>
+              <span class="cta-ver" data-release-tag>v2.2.2</span>
+            </a>
+            <a class="cta-glass magnetic" href="./app/">
+              <span>立即在线体验</span>
+              <span class="cta-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- 3D Camera Push-In Stage with 100% REAL GrassBag App Screenshots -->
+        <div class="hero-trio-wrap" id="hero-trio-wrap">
+          <div class="hero-trio" id="hero-trio">
+            <div class="trio-glint" id="trio-glint" aria-hidden="true"></div>
+
+            <!-- Left Foreground iPhone: Real Active Liquid-Glass Chat UI -->
+            <figure class="hw-device hw-phone trio-left" id="trio-left">
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/chat-hero-dark.webp"
+                    data-dark-src="./assets/screens/chat-hero-dark.webp"
+                    data-light-src="./assets/screens/chat-hero-light.webp"
+                    alt="GrassBag 真实活跃对话液态玻璃界面：顶部与底部悬浮输入胶囊自然透出下方代码块光晕"
+                    width="760"
+                    height="1650"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <!-- Center Hero iPad / Desktop Split-View: Real Code + Conversation -->
+            <figure class="hw-device hw-tablet trio-center" id="trio-center">
+              <div class="hw-bezel tablet-bezel">
+                <div class="hw-screen tablet-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/workspace-ipad-dark.webp"
+                    alt="GrassBag 真实宽屏分栏界面：左侧多步工具执行与错误恢复，右侧行号零漂移 Dart 与 TypeScript 代码"
+                    width="1440"
+                    height="1005"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <!-- Right Foreground iPhone: Real Standalone Mini-App with Floating Glass Nav & Droplet TabBar -->
+            <figure class="hw-device hw-phone trio-right" id="trio-right">
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/miniapp-standalone-dark.webp"
+                    data-dark-src="./assets/screens/miniapp-standalone-dark.webp"
+                    data-light-src="./assets/screens/miniapp-standalone-light.webp"
+                    alt="GrassBag 真实独立小程序运行态：悬浮晶透顶栏与水滴透镜底部 TabBar"
+                    width="760"
+                    height="1669"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 2: REAL LIQUID GLASS OPTICS — 3D Z-EXPLOSION + OPTICAL LOUPE
+         ================================================================ -->
+    <section id="optics" class="optics-section" aria-labelledby="optics-heading">
+      <div class="section-inner">
+        <div class="optics-grid">
+          <!-- Left: Editorial Depth + 3D Scroll-Exploded Optical Layer Architecture -->
+          <div class="optics-copy">
+            <h2 id="optics-heading" class="section-headline">真光学折射，<br>四端同源。</h2>
+            <p class="section-lead">
+              不是贴一层半透明灰膜，而是从物理折射率出发。iOS 与 macOS 桥接原生 SwiftUI 材质，Android 启用硬件真模糊与贴圆角流光，Web 端运行自研 WebGL2 曲边折射着色器——同一套 Apple iOS 27 级光学语言，在四端丝滑呈现。
+            </p>
+
+            <!-- 3D Scroll-Exploded Optical Stack (separates along Z-axis on scroll) -->
+            <div class="exploded-stack" id="exploded-stack" aria-label="液态玻璃三层光学结构拆解">
+              <div class="ex-layer ex-layer-3">
+                <div class="ex-layer-top">
+                  <strong>前景交互与 Fresnel 高光边</strong>
+                  <span>0.5px 边缘色散 · 自适应明暗对比</span>
+                </div>
+              </div>
+              <div class="ex-layer ex-layer-2">
+                <div class="ex-layer-top">
+                  <strong>真实曲边光学折射透镜层</strong>
+                  <span>边缘光线弯曲 · 14pt 柔焦透底</span>
+                </div>
+                <img
+                  class="ex-refract-strip"
+                  src="./assets/screens/liquid-glass-refraction.webp"
+                  alt="GrassBag WebGL2 真实曲边光学折射实拍：背后极光与网格穿过液态玻璃边缘时发生真实折射弯曲"
+                  width="1100"
+                  height="443"
+                  loading="lazy"
+                >
+              </div>
+              <div class="ex-layer ex-layer-1">
+                <div class="ex-layer-top">
+                  <strong>动态内容与代码流底画布</strong>
+                  <span>消息、图表与代码在玻璃下 60fps 滑过</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Interactive 2.2x Liquid Glass Detail Loupe over REAL App UI -->
+          <div class="optics-loupe-col">
+            <div class="loupe-tabs" role="tablist" aria-label="选择放大检视的真实界面">
+              <button type="button" class="loupe-tab is-active" data-loupe-src-dark="./assets/screens/miniapp-standalone-dark.webp" data-loupe-src-light="./assets/screens/miniapp-standalone-light.webp" data-loupe-x="28" data-loupe-y="88">
+                水滴透镜 TabBar
+              </button>
+              <button type="button" class="loupe-tab" data-loupe-src-dark="./assets/screens/chat-hero-dark.webp" data-loupe-src-light="./assets/screens/chat-hero-light.webp" data-loupe-x="50" data-loupe-y="84">
+                透底液态输入栏
+              </button>
+              <button type="button" class="loupe-tab" data-loupe-src-dark="./assets/screens/pocket-ide-diff.webp" data-loupe-src-light="./assets/screens/pocket-ide-diff.webp" data-loupe-x="36" data-loupe-y="44">
+                双行号 Diff 沟槽
+              </button>
+            </div>
+
+            <div class="loupe-stage-wrap">
+              <div class="hw-device hw-phone loupe-phone">
+                <div class="hw-bezel phone-bezel">
+                  <div class="hw-screen phone-screen loupe-surface" id="optics-loupe-surface" data-loupe-zoom="2.25">
+                    <img
+                      id="optics-loupe-img"
+                      class="real-ui-img"
+                      src="./assets/screens/miniapp-standalone-dark.webp"
+                      data-dark-src="./assets/screens/miniapp-standalone-dark.webp"
+                      data-light-src="./assets/screens/miniapp-standalone-light.webp"
+                      alt="可交互光学放大镜检视 GrassBag 真实界面像素级细节"
+                      width="760"
+                      height="1669"
+                    >
+                    <!-- Real 2.25x Optical Magnifier Lens -->
+                    <div class="detail-loupe" id="optics-loupe" aria-hidden="true">
+                      <div class="loupe-zoom-img"></div>
+                      <div class="loupe-rim"></div>
+                      <div class="loupe-crosshair"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p class="loupe-caption">移动光标或轻触画面，以 2.25× 液态玻璃光学镜检视真实像素细节</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 3: DEEP-DIVE REAL-UI CAPABILITY SHOWCASES (6 HARDCORE PILLARS)
+         ================================================================ -->
+    <div id="features" class="chapters-flow">
+      <!-- SHOWCASE 1: Local Linux Container in Pocket (No Root / No Jailbreak) -->
+      <section class="feature-band" aria-labelledby="feat-container-heading">
+        <div class="section-inner band-grid">
+          <div class="band-visual dual-visual">
+            <figure class="hw-device hw-phone float-primary" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/onboarding-local-dark.webp"
+                    data-dark-src="./assets/screens/onboarding-local-dark.webp"
+                    data-light-src="./assets/screens/onboarding-local-light.webp"
+                    alt="GrassBag 真实引导页：本机运行环境、直连电脑与服务器、终端与手机操控"
+                    width="760"
+                    height="1645"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <figure class="hw-device hw-panel float-secondary" data-tilt-card>
+              <div class="hw-bezel panel-bezel">
+                <div class="hw-screen panel-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/command-palette.webp"
+                    alt="GrassBag 真实桌面端 ⌘K 全局快捷命令面板与临时无痕聊天隔离"
+                    width="1200"
+                    height="1044"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+
+          <div class="band-copy">
+            <h2 id="feat-container-heading" class="section-headline">手机里，直接装进完整本机开发环境。</h2>
+            <p class="section-lead">
+              无需越狱、无需 Root、不依赖电脑开机。Android 版直接内置完整 ARM64 Ubuntu + Node + DeepSeek Harness 本机容器，iOS 17+ 同样支持双层本机容器——在地铁上改代码、跑测试、查 Diff，一切都在本地真实运行。
+            </p>
+            <dl class="detail-specs">
+              <div>
+                <dt>本机离线就绪</dt>
+                <dd>支持国内镜像与断点续传按需部署，断网照常查阅会话与工作区，联网自动无感续传。</dd>
+              </div>
+              <div>
+                <dt>扫码秒连电脑</dt>
+                <dd>已有 Mac / Linux 项目？局域网自动发现或扫码配对 DSH，配合 ⌘K 命令面板跨端无缝接力。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- SHOWCASE 2: Multi-turn Queue Steer + Subagent Live Topology Tree -->
+      <section class="feature-band band-alt" aria-labelledby="feat-orch-heading">
+        <div class="section-inner band-grid band-reverse">
+          <div class="band-visual twin-phones">
+            <figure class="hw-device hw-phone phone-back" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/queue-composer.webp"
+                    alt="GrassBag 真实多轮队列编排条：37pt 液态微胶囊支持 1/3 到 2/3 上下切换、插话优先与展开重排"
+                    width="760"
+                    height="1650"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <figure class="hw-device hw-phone phone-front" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/subagent-topology.webp"
+                    alt="GrassBag 真实 Subagent 实时拓扑树：1px 圆角分支连线与单卡 3 行等宽实时日志尾窗"
+                    width="760"
+                    height="1652"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+
+          <div class="band-copy">
+            <h2 id="feat-orch-heading" class="section-headline">流式输出不停顿，<br>子代理并行协同。</h2>
+            <p class="section-lead">
+              灵感来了不必苦等上一轮回复结束。在 37pt 悬浮液态编排条上随时插话纠偏或排队待发，上下拨动切换多条指令；同时展开实时子代理拓扑树，在手机上像指挥整支工程团队一样驾驭复杂任务。
+            </p>
+            <dl class="detail-specs">
+              <div>
+                <dt>随时插话与待发编排</dt>
+                <dd>支持「⚡ 立即插话」与「本轮后排队」双模式，一键展开重排顺序或撤回至草稿箱。</dd>
+              </div>
+              <div>
+                <dt>3 行等宽实时尾窗</dt>
+                <dd>1px 圆角分支连线清晰呈现主从派生关系，每张子代理卡片实时滚动最新 3 行执行日志，随时补充指令或单独中断。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- SHOWCASE 3: Pocket IDE — Dual-Line-Number Unified Diff + Full-Workspace Regex Search -->
+      <section class="feature-band" aria-labelledby="feat-ide-heading">
+        <div class="section-inner band-grid">
+          <div class="band-visual twin-phones">
+            <figure class="hw-device hw-phone phone-front" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen loupe-surface" id="diff-loupe-surface" data-loupe-zoom="2.1">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/pocket-ide-diff.webp"
+                    alt="GrassBag 真实 Pocket IDE 工作区：双行号沟槽 Unified Diff 审阅与纯 Alpha 渐隐面包屑"
+                    width="760"
+                    height="1648"
+                    loading="lazy"
+                  >
+                  <div class="detail-loupe" id="diff-loupe" aria-hidden="true">
+                    <div class="loupe-zoom-img"></div>
+                    <div class="loupe-rim"></div>
+                    <div class="loupe-crosshair"></div>
+                  </div>
+                </div>
+              </div>
+            </figure>
+
+            <figure class="hw-device hw-phone phone-back" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/pocket-ide-search.webp"
+                    alt="GrassBag 真实移动端全工作区代码搜索：支持正则、大小写与 Glob 过滤，28ms 返回 120+ 命中"
+                    width="760"
+                    height="1650"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+
+          <div class="band-copy">
+            <h2 id="feat-ide-heading" class="section-headline">随身 Pocket IDE，<br>真写代码、真审 Diff。</h2>
+            <p class="section-lead">
+              专为小屏精工雕琢的移动代码工作区。双行号沟槽 Unified Diff 让每一处增删清晰可辨，还能一键「引用补丁」发回对话追问；配合全工作区正则与 Glob 毫秒级检索，把完整的工程掌控力装进单手操作。
+            </p>
+            <dl class="detail-specs">
+              <div>
+                <dt>双行号沟槽 Unified Diff</dt>
+                <dd>新旧行号严格对齐零漂移，支持未暂存 / 已暂存筛选、引用补丁继续对话与全屏沉浸阅读。</dd>
+              </div>
+              <div>
+                <dt>毫秒级正则与 Glob 检索</dt>
+                <dd>支持 <code>Aa</code> 大小写、<code>.*</code> 正则与 <code>app/lib/**/*.dart</code> 路径过滤，28ms 定位百处命中。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- SHOWCASE 4: AI Mini-App Studio v3 -->
+      <section id="miniapp" class="feature-band band-alt" aria-labelledby="feat-miniapp-heading">
+        <div class="section-inner band-grid band-reverse">
+          <div class="band-visual twin-phones">
+            <figure class="hw-device hw-phone phone-back" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/miniapp-ai-builder.webp"
+                    alt="GrassBag 真实 AI 小程序创建流：一句话描述想法、5 大风格微缩卡与 6 枚 Apple HIG 自定义色点"
+                    width="760"
+                    height="1666"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <figure class="hw-device hw-phone phone-front" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/miniapp-standalone-dark.webp"
+                    data-dark-src="./assets/screens/miniapp-standalone-dark.webp"
+                    data-light-src="./assets/screens/miniapp-standalone-light.webp"
+                    alt="GrassBag 真实独立 App 级小程序运行态：悬浮液态玻璃顶栏与晶透水滴透镜 TabBar"
+                    width="760"
+                    height="1669"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+
+          <div class="band-copy">
+            <h2 id="feat-miniapp-heading" class="section-headline">说一句话，<br>长出一款独立 App。</h2>
+            <p class="section-lead">
+              描述你想做的效率工具、习惯打卡或专注周报，选择喜欢的材质风格——AI 自动设计、静态校验并热预览。运行即进入无套壳独立 App 视界：悬浮液态玻璃顶栏、水滴透镜底栏与 0.95 景深弹出层，宛如原生精装应用。
+            </p>
+            <dl class="detail-specs">
+              <div>
+                <dt>3 步极简 AI 生成流</dt>
+                <dd>内置 5 套精致外观预设与 6 枚 Apple HIG 自定义点缀色，一键勾选「生成主对话 AI 技能」让小程序反向赋能对话。</dd>
+              </div>
+              <div>
+                <dt>离线静态校验与沙箱护栏</dt>
+                <dd>支持导入 <code>.scripting</code> / TSX 源码并在审阅后运行，文件与网络权限按需显式授权，绝不静默越权。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- SHOWCASE 5: Android Cross-App AI Phone Control -->
+      <section class="feature-band" aria-labelledby="feat-control-heading">
+        <div class="section-inner band-grid">
+          <div class="band-visual twin-phones">
+            <figure class="hw-device hw-phone phone-front" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/phone-control-glow.webp"
+                    alt="GrassBag 真实 Android 跨应用操控：贴合物理圆角的有机极光边缘光晕与顶部 38dp 液态玻璃悬浮胶囊"
+                    width="760"
+                    height="1674"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+
+            <figure class="hw-device hw-phone phone-back" data-tilt-card>
+              <div class="hw-bezel phone-bezel">
+                <div class="hw-screen phone-screen">
+                  <img
+                    class="real-ui-img"
+                    src="./assets/screens/phone-control-keyboard.webp"
+                    alt="GrassBag 真实 Android 跨应用操控键盘补充：单行贴键盘顶边、零暗幕不遮挡上半屏画面"
+                    width="760"
+                    height="1674"
+                    loading="lazy"
+                  >
+                </div>
+              </div>
+            </figure>
+          </div>
+
+          <div class="band-copy">
+            <h2 id="feat-control-heading" class="section-headline">AI 接管屏幕，<br>你随时轻声补充。</h2>
+            <p class="section-lead">
+              在 Android 上按需授权 AI 跨应用理解并操作手机屏幕。细腻的有机液光沿着屏幕物理圆角柔和流动，顶部 38dp 液态玻璃悬浮胶囊实时播报进度；点按键盘图标即可唤出零暗幕单行输入，发送后自动收起并继续执行。
+            </p>
+            <dl class="detail-specs">
+              <div>
+                <dt>贴圆角有机液光</dt>
+                <dd>顺滑贴合手机屏幕 R 角的柔和光晕提示受控状态，不喧宾夺主，随时一键暂停接管。</dd>
+              </div>
+              <div>
+                <dt>零遮挡即时插话</dt>
+                <dd>单行输入框贴合键盘顶边弹出，无全屏遮罩暗幕，看着下方页面实时补充「帮我改选顺丰包邮」或「放驿站即可」。</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================
+         ACT 4: COMMERCIAL ACQUISITION & INSTANT WEB EXPERIENCE
+         ================================================================ -->
+    <section id="download" class="download-section" aria-labelledby="download-heading">
+      <div class="section-inner">
+        <div class="download-head">
+          <h2 id="download-heading" class="download-title">现在，握在手里。</h2>
+          <p class="download-sub">
+            <span id="release-name">GrassBag v2.2.2</span>
+            <span class="sep" aria-hidden="true">·</span>
+            <span id="release-date">2026-12-19</span>
+            <span class="sep" aria-hidden="true">·</span>
+            <span>开源免费 · 全平台原生</span>
+          </p>
+        </div>
+
+        <div class="platform-grid">
+          <!-- Android -->
+          <article class="platform-card" data-platform="android" data-reactive-card>
+            <div class="plat-head">
+              <div class="plat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 11.5a7 7 0 0 1 14 0v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6Z"/>
+                  <path d="M8.5 5.8 7 3.5M15.5 5.8 17 3.5M5 12h14"/>
+                  <circle cx="9.5" cy="9.5" r="0.8" fill="currentColor" stroke="none"/>
+                  <circle cx="14.5" cy="9.5" r="0.8" fill="currentColor" stroke="none"/>
+                </svg>
+              </div>
+              <span class="plat-rec" hidden>当前设备推荐</span>
+            </div>
+            <h3>Android</h3>
+            <p class="plat-spec">
+              ARM64 APK · <strong data-field="android-size">44.6 MB</strong><br>
+              Android 8.0 及以上，内置 Ubuntu 容器与 AI 跨应用操控。
+            </p>
+            <div class="plat-actions">
+              <a
+                class="plat-btn magnetic"
+                data-field="android-url"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-arm64-v8a.apk"
+                rel="noopener noreferrer"
+              >
+                下载 Android 版
+              </a>
+              <button type="button" class="plat-sha" data-copy-sha="android">复制 SHA-256</button>
+            </div>
+          </article>
+
+          <!-- macOS -->
+          <article class="platform-card" data-platform="macos" data-reactive-card>
+            <div class="plat-head">
+              <div class="plat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4.5" width="18" height="12.5" rx="2.5"/>
+                  <path d="M2 19.5h20"/>
+                </svg>
+              </div>
+              <span class="plat-rec" hidden>当前设备推荐</span>
+            </div>
+            <h3>macOS</h3>
+            <p class="plat-spec">
+              Apple Silicon · <strong data-field="macos-size">16.1 MB</strong><br>
+              macOS 12 及以上，原生 Swift 液态玻璃桌面多窗口工作区。
+            </p>
+            <div class="plat-actions">
+              <a
+                class="plat-btn magnetic"
+                data-field="macos-url"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-macos-arm64.zip"
+                rel="noopener noreferrer"
+              >
+                下载 macOS 版
+              </a>
+              <button type="button" class="plat-sha" data-copy-sha="macos">复制 SHA-256</button>
+            </div>
+          </article>
+
+          <!-- iOS & iPadOS -->
+          <article class="platform-card" data-platform="ios" data-reactive-card>
+            <div class="plat-head">
+              <div class="plat-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="6.5" y="2.8" width="11" height="18.4" rx="2.6"/>
+                  <path d="M10.5 5.6h3M11.2 18.2h1.6"/>
+                </svg>
+              </div>
+              <span class="plat-rec" hidden>当前设备推荐</span>
+            </div>
+            <h3>iOS &amp; iPadOS</h3>
+            <p class="plat-spec">
+              未签名 IPA · <strong data-field="ios-size">34.1 MB</strong><br>
+              iOS 15+ 远程连接或 17+ 本机容器，支持 AltStore / SideStore 自签。
+            </p>
+            <div class="plat-actions">
+              <a
+                class="plat-btn magnetic"
+                data-field="ios-url"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-ios-ipados-unsigned.ipa"
+                rel="noopener noreferrer"
+              >
+                下载 IPA
+              </a>
+              <button type="button" class="plat-sha" data-copy-sha="ios">复制 SHA-256</button>
+            </div>
+          </article>
+        </div>
+
+        <!-- Companion Links -->
+        <div class="download-extras">
+          <a
+            data-field="gbridge-url"
+            href="https://github.com/moduqishi/grassbag/releases/download/v2.2.2/dsh-gbridge.tgz"
+            rel="noopener noreferrer"
+          >
+            DSH GBridge 电脑端插件 (<span data-field="gbridge-size">426 KB</span>)
+          </a>
+          <span class="sep" aria-hidden="true">·</span>
+          <button type="button" id="copy-gbridge-cmd" class="text-link-btn">复制插件安装命令</button>
+          <span class="sep" aria-hidden="true">·</span>
+          <a
+            data-field="checksums-url"
+            href="https://github.com/moduqishi/grassbag/releases/download/v2.2.2/SHA256SUMS.txt"
+            rel="noopener noreferrer"
+          >
+            SHA-256 校验码
+          </a>
+          <span class="sep" aria-hidden="true">·</span>
+          <a
+            data-field="releases-url"
+            href="https://github.com/moduqishi/grassbag/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            查看全部发布版本 ↗
+          </a>
+        </div>
+
+        <!-- Grand Finale Online Experience Banner -->
+        <div id="experience" class="finale-monolith" data-reactive-card>
+          <div class="finale-glow" aria-hidden="true"></div>
+          <div class="finale-inner">
+            <h2>不想安装？在浏览器里，现在就试。</h2>
+            <p>
+              完整 WebGL2 曲边折射液态玻璃引擎与自托管中文字体，二次进入 149ms 秒开；不做任何连接拦截，打开即可自由体验或接入你的主机。
+            </p>
+            <a class="cta-primary cta-xl magnetic" href="./app/">
+              <span>启动 GrassBag 在线体验</span>
+              <span class="cta-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="gb-footer">
+    <div class="gb-footer-inner">
+      <div class="gb-footer-left">
+        <img src="./assets/grassbag-app-icon.svg" alt="GrassBag" width="20" height="20">
+        <strong>GrassBag</strong>
+        <span class="sep" aria-hidden="true">·</span>
+        <span data-release-tag>v2.2.2</span>
+      </div>
+
+      <div class="gb-footer-links">
+        <a href="./app/">在线体验</a>
+        <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/moduqishi/grassbag/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        <a href="https://github.com/moduqishi/grassbag/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT 许可</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="site-toast" class="site-toast" role="status" aria-live="polite" aria-hidden="true"></div>
+  <script src="./app.js" defer></script>
+</body>
+</html>

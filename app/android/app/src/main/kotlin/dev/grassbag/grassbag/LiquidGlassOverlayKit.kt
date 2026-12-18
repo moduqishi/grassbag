@@ -9,11 +9,13 @@ import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -23,6 +25,8 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.graphics.ColorUtils
+import androidx.core.graphics.toColorInt
+import androidx.core.graphics.withSave
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -124,7 +128,7 @@ internal object LiquidGlassOverlayKit {
         val isDark = if (followSystem) sysNight else (sp?.getBoolean("isDark", sysNight) ?: sysNight)
         val intensity = (sp?.getInt("glassIntensity", 1) ?: 1).coerceIn(0, 2)
 
-        val defaultAccent = Color.parseColor(if (isDark) "#27C2BA" else "#0D8A86")
+        val defaultAccent = (if (isDark) "#27C2BA" else "#0D8A86").toColorInt()
         val rawAccent = sp?.let {
             when {
                 it.contains("accentPrimary") -> it.getInt("accentPrimary", defaultAccent)
@@ -134,14 +138,14 @@ internal object LiquidGlassOverlayKit {
         } ?: defaultAccent
         val accent = ColorUtils.setAlphaComponent(rawAccent, 0xFF)
 
-        val emerald = Color.parseColor(if (isDark) "#34C792" else "#14865E")
-        val amber = Color.parseColor(if (isDark) "#F2AE49" else "#C87A14")
-        val violet = Color.parseColor(if (isDark) "#9B94FA" else "#5C54D4")
-        val rose = Color.parseColor(if (isDark) "#F26B7A" else "#C93B4B")
+        val emerald = (if (isDark) "#34C792" else "#14865E").toColorInt()
+        val amber = (if (isDark) "#F2AE49" else "#C87A14").toColorInt()
+        val violet = (if (isDark) "#9B94FA" else "#5C54D4").toColorInt()
+        val rose = (if (isDark) "#F26B7A" else "#C93B4B").toColorInt()
 
-        val inkPrimary = Color.parseColor(if (isDark) "#F5F9FC" else "#0F1D26")
-        val inkSecondary = Color.parseColor(if (isDark) "#B2C2CF" else "#495E6D")
-        val inkTertiary = Color.parseColor(if (isDark) "#7C90A0" else "#748999")
+        val inkPrimary = (if (isDark) "#F5F9FC" else "#0F1D26").toColorInt()
+        val inkSecondary = (if (isDark) "#B2C2CF" else "#495E6D").toColorInt()
+        val inkTertiary = (if (isDark) "#7C90A0" else "#748999").toColorInt()
 
         // Calibrated self-contained translucent Liquid Glass alpha: delivers a crisp frosted glass
         // look with WCAG AAA legibility over pure white or pure black apps without using window-level
@@ -156,8 +160,8 @@ internal object LiquidGlassOverlayKit {
         }
         val alphaBottom = (alphaTop + 8).coerceAtMost(250)
 
-        val baseTop = if (isDark) Color.parseColor("#182530") else Color.parseColor("#FFFFFF")
-        val baseBottom = if (isDark) Color.parseColor("#0F1820") else Color.parseColor("#EEF4F8")
+        val baseTop = (if (isDark) "#182530" else "#FFFFFF").toColorInt()
+        val baseBottom = (if (isDark) "#0F1820" else "#EEF4F8").toColorInt()
 
         val surfaceFillTop = ColorUtils.setAlphaComponent(baseTop, alphaTop)
         val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
@@ -316,15 +320,31 @@ internal object LiquidGlassOverlayKit {
      * 135° directional paraxial specular rim bevel, status aura tint, and optional progressive
      * hold-to-stop luminous ring (used on docked orbs).
      */
-    class LiquidGlassSurfaceView(
+    class LiquidGlassSurfaceView private constructor(
         context: Context,
+        attrs: AttributeSet?,
+        defStyleAttr: Int,
         palette: GlassPalette,
         cornerRadiusPx: Float
-    ) : FrameLayout(context) {
+    ) : FrameLayout(context, attrs, defStyleAttr) {
+
+        @JvmOverloads
+        constructor(
+            context: Context,
+            attrs: AttributeSet? = null,
+            defStyleAttr: Int = 0
+        ) : this(context, attrs, defStyleAttr, readPalette(context), dpF(context, 24f))
+
+        constructor(
+            context: Context,
+            palette: GlassPalette,
+            cornerRadiusPx: Float
+        ) : this(context, null, 0, palette, cornerRadiusPx)
 
         var palette: GlassPalette = palette
             set(value) {
                 field = value
+                rebuildShaders(width.toFloat(), height.toFloat())
                 invalidate()
             }
 
@@ -341,6 +361,7 @@ internal object LiquidGlassOverlayKit {
             set(value) {
                 if (field != value) {
                     field = value
+                    rebuildShaders(width.toFloat(), height.toFloat())
                     invalidate()
                 }
             }
@@ -350,6 +371,7 @@ internal object LiquidGlassOverlayKit {
                 val c = value.coerceIn(0f, 1.5f)
                 if (field != c) {
                     field = c
+                    rebuildShaders(width.toFloat(), height.toFloat())
                     invalidate()
                 }
             }
@@ -379,6 +401,10 @@ internal object LiquidGlassOverlayKit {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
         }
+        private var fallbackFillShader: LinearGradient? = null
+        private var fallbackAuraShader: RadialGradient? = null
+        private var rimShader: LinearGradient? = null
+        private var innerSheenShader: LinearGradient? = null
 
         private val agslShader: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(AGSL_LIQUID_GLASS_PLATE) }.getOrNull()
@@ -399,8 +425,56 @@ internal object LiquidGlassOverlayKit {
             }
         }
 
+        private fun rebuildShaders(w: Float, h: Float) {
+            if (w <= 1f || h <= 1f) {
+                fallbackFillShader = null
+                fallbackAuraShader = null
+                rimShader = null
+                innerSheenShader = null
+                return
+            }
+            val auraColor = palette.statusColor(auraTone)
+            fallbackFillShader = LinearGradient(
+                0f, 0f, 0f, h,
+                palette.surfaceFillTop,
+                palette.surfaceFillBottom,
+                Shader.TileMode.CLAMP
+            )
+            fallbackAuraShader = if (auraStrength > 0.02f) {
+                val auraAlpha = ((if (palette.isDark) 44 else 28) * auraStrength).roundToInt().coerceIn(0, 90)
+                RadialGradient(
+                    min(w * 0.2f, dpF(context, 36f)),
+                    h * 0.5f,
+                    min(w, dpF(context, 150f)).coerceAtLeast(24f),
+                    ColorUtils.setAlphaComponent(auraColor, auraAlpha),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
+            } else {
+                null
+            }
+            val auraTint = ColorUtils.blendARGB(
+                palette.rimHighlight,
+                auraColor,
+                if (palette.isDark) 0.24f else 0.14f
+            )
+            rimShader = LinearGradient(
+                0f, 0f, w, h,
+                intArrayOf(auraTint, palette.rimMid, palette.rimShade),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            innerSheenShader = LinearGradient(
+                0f, 0f, 0f, h * 0.55f,
+                ColorUtils.setAlphaComponent(Color.WHITE, if (palette.isDark) 34 else 110),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
+            rebuildShaders(w.toFloat(), h.toFloat())
             invalidateOutline()
         }
 
@@ -434,24 +508,12 @@ internal object LiquidGlassOverlayKit {
             }
 
             if (!drewShader) {
-                fillPaint.shader = LinearGradient(
-                    0f, 0f, 0f, h,
-                    palette.surfaceFillTop,
-                    palette.surfaceFillBottom,
-                    Shader.TileMode.CLAMP
-                )
+                fillPaint.shader = fallbackFillShader
                 canvas.drawRoundRect(plateRect, r, r, fillPaint)
 
-                if (auraStrength > 0.02f) {
-                    val auraAlpha = ((if (palette.isDark) 44 else 28) * auraStrength).roundToInt().coerceIn(0, 90)
-                    auraPaint.shader = android.graphics.RadialGradient(
-                        min(w * 0.2f, dpF(context, 36f)),
-                        h * 0.5f,
-                        min(w, dpF(context, 150f)).coerceAtLeast(24f),
-                        ColorUtils.setAlphaComponent(auraColor, auraAlpha),
-                        Color.TRANSPARENT,
-                        Shader.TileMode.CLAMP
-                    )
+                val cachedAura = fallbackAuraShader
+                if (cachedAura != null) {
+                    auraPaint.shader = cachedAura
                     canvas.drawRoundRect(plateRect, r, r, auraPaint)
                 }
             }
@@ -468,30 +530,15 @@ internal object LiquidGlassOverlayKit {
             rimRect.set(inset, inset, w - inset, h - inset)
 
             // 135° directional paraxial specular bevel (top-left bright specular -> mid neutral -> bottom-right shade)
-            val auraTint = ColorUtils.blendARGB(
-                palette.rimHighlight,
-                palette.statusColor(auraTone),
-                if (palette.isDark) 0.24f else 0.14f
-            )
             rimPaint.strokeWidth = strokeW
-            rimPaint.shader = LinearGradient(
-                0f, 0f, w, h,
-                intArrayOf(auraTint, palette.rimMid, palette.rimShade),
-                floatArrayOf(0f, 0.52f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            rimPaint.shader = rimShader
             canvas.drawRoundRect(rimRect, r, r, rimPaint)
 
             // Subtle inner top specular hairline for optical depth
             val innerInset = strokeW + dpF(context, 0.6f)
             val innerR = (r - dpF(context, 0.6f)).coerceAtLeast(0f)
             innerSheenPaint.strokeWidth = dpF(context, 0.7f)
-            innerSheenPaint.shader = LinearGradient(
-                0f, 0f, 0f, h * 0.55f,
-                ColorUtils.setAlphaComponent(Color.WHITE, if (palette.isDark) 34 else 110),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
+            innerSheenPaint.shader = innerSheenShader
             canvas.drawRoundRect(
                 innerInset,
                 innerInset,
@@ -528,13 +575,30 @@ internal object LiquidGlassOverlayKit {
      * Concentric circular Liquid Glass action disc (`36dp` visual disc centered inside a generous
      * `44-48dp` touch target) with crisp custom vector glyph rendering and spring press feedback.
      */
-    class ConcentricDiscButton(
+    class ConcentricDiscButton private constructor(
         context: Context,
+        attrs: AttributeSet?,
+        defStyleAttr: Int,
         palette: GlassPalette,
         glyph: Glyph,
-        isDestructive: Boolean = false,
-        discDiameterDp: Float = 36f
-    ) : View(context) {
+        isDestructive: Boolean,
+        discDiameterDp: Float
+    ) : View(context, attrs, defStyleAttr) {
+
+        @JvmOverloads
+        constructor(
+            context: Context,
+            attrs: AttributeSet? = null,
+            defStyleAttr: Int = 0
+        ) : this(context, attrs, defStyleAttr, readPalette(context), Glyph.MORE, false, 36f)
+
+        constructor(
+            context: Context,
+            palette: GlassPalette,
+            glyph: Glyph,
+            isDestructive: Boolean = false,
+            discDiameterDp: Float = 36f
+        ) : this(context, null, 0, palette, glyph, isDestructive, discDiameterDp)
 
         var palette: GlassPalette = palette
             set(value) {
@@ -671,10 +735,24 @@ internal object LiquidGlassOverlayKit {
      * the Edge-Docked Liquid Glass Orb. Supports real target App Icons (`Drawable` / `Bitmap`)
      * framed in a jewel-like squircle with an animated status ring.
      */
-    class StateMedallionView(
+    class StateMedallionView private constructor(
         context: Context,
+        attrs: AttributeSet?,
+        defStyleAttr: Int,
         palette: GlassPalette
-    ) : View(context) {
+    ) : View(context, attrs, defStyleAttr) {
+
+        @JvmOverloads
+        constructor(
+            context: Context,
+            attrs: AttributeSet? = null,
+            defStyleAttr: Int = 0
+        ) : this(context, attrs, defStyleAttr, readPalette(context))
+
+        constructor(
+            context: Context,
+            palette: GlassPalette
+        ) : this(context, null, 0, palette)
 
         var palette: GlassPalette = palette
             set(value) {
@@ -742,18 +820,18 @@ internal object LiquidGlassOverlayKit {
                 val inset = dpF(context, 3.2f)
                 val ir = (r - inset).coerceAtLeast(4f)
                 iconRect.set(cx - ir, cy - ir, cx + ir, cy + ir)
-                canvas.save()
-                iconClipPath.reset()
-                iconClipPath.addCircle(cx, cy, ir, Path.Direction.CW)
-                canvas.clipPath(iconClipPath)
-                icon.setBounds(
-                    iconRect.left.roundToInt(),
-                    iconRect.top.roundToInt(),
-                    iconRect.right.roundToInt(),
-                    iconRect.bottom.roundToInt()
-                )
-                icon.draw(canvas)
-                canvas.restore()
+                canvas.withSave {
+                    iconClipPath.reset()
+                    iconClipPath.addCircle(cx, cy, ir, Path.Direction.CW)
+                    clipPath(iconClipPath)
+                    icon.setBounds(
+                        iconRect.left.roundToInt(),
+                        iconRect.top.roundToInt(),
+                        iconRect.right.roundToInt(),
+                        iconRect.bottom.roundToInt()
+                    )
+                    icon.draw(this)
+                }
 
                 // Rotating / breathing luminous arc around the app icon
                 ringPaint.strokeWidth = dpF(context, 1.8f)

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.AtomicFile
 import android.widget.RemoteViews
+import androidx.core.net.toUri
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -87,7 +88,7 @@ internal object MiniAppCards {
         // A mutable *explicit, one-shot* callback is required for the framework to
         // attach the new widget ID. The ledger seals every other field, including title.
         val callback = Intent(activity, MiniAppWidgetProvider::class.java)
-            .setAction(PINNED).setData(Uri.parse("gbcard:pin/$nonce"))
+            .setAction(PINNED).setData("gbcard:pin/$nonce".toUri())
             .putExtra("nonce", nonce).putExtra("key", card.key).putExtra("label", card.label)
             .putExtra("value", card.value).putExtra("goal", card.goal)
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
@@ -194,7 +195,7 @@ internal object MiniAppCards {
             RemoteViews(c.packageName, R.layout.progress_card_empty)
         } else {
             val intent = Intent(c, MiniAppHomeActivity::class.java)
-                .setAction(OPEN).setData(Uri.parse("gbcard:open/$id/${slot.nonce}"))
+                .setAction(OPEN).setData("gbcard:open/$id/${slot.nonce}".toUri())
                 .putExtra(ID, id)
             val tap = PendingIntent.getActivity(c, id, intent, PendingIntent.FLAG_IMMUTABLE)
             views(c, slot.card).apply { setOnClickPendingIntent(R.id.card_root, tap) }

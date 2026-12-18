@@ -29,6 +29,8 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import androidx.core.graphics.scale
+import androidx.core.util.size
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -167,12 +169,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.R)
     private fun resolveEventDisplayIdApi30(ev: AccessibilityEvent): Int? {
         val all = runCatching { windowsOnAllDisplays }.getOrNull() ?: return null
-        if (all.size() == 1 && all.keyAt(0) == Display.DEFAULT_DISPLAY) {
+        if (all.size == 1 && all.keyAt(0) == Display.DEFAULT_DISPLAY) {
             return Display.DEFAULT_DISPLAY
         }
         val winId = ev.windowId
         if (winId >= 0) {
-            for (i in 0 until all.size()) {
+            for (i in 0 until all.size) {
                 val windows = all.valueAt(i) ?: continue
                 if (windows.any { it.id == winId }) {
                     return all.keyAt(i)
@@ -412,6 +414,15 @@ class GrassBagAccessibilityService : AccessibilityService() {
      * Brings GrassBag's MainActivity cleanly back to the foreground from the AccessibilityService
      * context (sanctioned OS exemption for Android 10-16 Background Activity Launch restrictions).
      */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun backgroundActivityStartAllowMode(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+        } else {
+            @Suppress("DEPRECATION")
+            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+        }
+
     fun bringGrassBagToFront(preferPendingIntent: Boolean = false): Boolean {
         val intent = Intent(this, MainActivity::class.java).apply {
             action = Intent.ACTION_MAIN
@@ -433,9 +444,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
         return runCatching {
             val creatorOpts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 ActivityOptions.makeBasic()
-                    .setPendingIntentCreatorBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
+                    .setPendingIntentCreatorBackgroundActivityStartMode(backgroundActivityStartAllowMode())
                     .toBundle()
             } else {
                 null
@@ -449,9 +458,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val opts = ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
+                    .setPendingIntentBackgroundActivityStartMode(backgroundActivityStartAllowMode())
                     .toBundle()
                 pi.send(this, 0, null, null, null, null, opts)
             } else {
@@ -578,8 +585,16 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun copyNodeCompat(node: AccessibilityNodeInfo): AccessibilityNodeInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AccessibilityNodeInfo(node)
+        } else {
+            @Suppress("DEPRECATION")
+            AccessibilityNodeInfo.obtain(node)
+        }
+
     private fun nodeHintCompat(node: AccessibilityNodeInfo): String? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString() else null
+        node.hintText?.toString()
 
     private fun isNodeOrAncestorsSensitive(node: AccessibilityNodeInfo?): Boolean {
         var cur = node
@@ -858,7 +873,14 @@ class GrassBagAccessibilityService : AccessibilityService() {
                             rect.left < sw &&
                             rect.top < sh
                         if (onScreen) {
-                            val checked = runCatching { node.isChecked }.getOrDefault(false)
+                            val checked = runCatching {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                                    node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    node.isChecked
+                                }
+                            }.getOrDefault(false)
                             val selected = runCatching { node.isSelected }.getOrDefault(false)
                             val focused = runCatching { node.isFocused }.getOrDefault(false)
                             val enabled = runCatching { node.isEnabled }.getOrDefault(true)
@@ -1151,7 +1173,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
                                     try {
                                         scaled = if (soft.width > maxWidth && maxWidth > 120) {
                                             val targetH = (soft.height.toFloat() * maxWidth / soft.width).toInt().coerceAtLeast(1)
-                                            Bitmap.createScaledBitmap(soft, maxWidth, targetH, true)
+                                            soft.scale(maxWidth, targetH)
                                         } else {
                                             soft
                                         }
@@ -1445,7 +1467,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     val score = if (vidMatch) d * 0.25f else d
                     if (score < bestDist && d < 160f) {
                         if (best != null && best !== root) recycleCompat(best)
-                        best = AccessibilityNodeInfo.obtain(node)
+                        best = copyNodeCompat(node)
                         bestDist = score
                     }
                 }

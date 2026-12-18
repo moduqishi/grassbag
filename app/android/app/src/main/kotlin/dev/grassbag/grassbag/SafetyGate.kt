@@ -2,6 +2,7 @@ package dev.grassbag.grassbag
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
@@ -236,7 +237,7 @@ object SafetyGate {
             policy.set(tier)
         }
         if (tier != PolicyTier.ALLOW_TURN) {
-            prefs?.edit()?.putString("policy", tier.name)?.apply()
+            prefs?.edit { putString("policy", tier.name) }
         }
         record("policy", tier.name, true, "policy_updated")
         return true
@@ -244,35 +245,35 @@ object SafetyGate {
 
     fun setConfirmHighRisk(enabled: Boolean) {
         confirmHighRisk.set(enabled)
-        prefs?.edit()?.putBoolean("confirmHighRisk", enabled)?.apply()
+        prefs?.edit { putBoolean("confirmHighRisk", enabled) }
     }
 
     fun isConfirmHighRisk(): Boolean = confirmHighRisk.get()
 
     fun setAutoReturnEnabled(enabled: Boolean) {
         autoReturnOnComplete.set(enabled)
-        prefs?.edit()?.putBoolean("autoReturnOnComplete", enabled)?.apply()
+        prefs?.edit { putBoolean("autoReturnOnComplete", enabled) }
     }
 
     fun isAutoReturnEnabled(): Boolean = autoReturnOnComplete.get()
 
     fun setShowEdgeAurora(enabled: Boolean) {
         showEdgeAurora.set(enabled)
-        prefs?.edit()?.putBoolean("showEdgeAurora", enabled)?.apply()
+        prefs?.edit { putBoolean("showEdgeAurora", enabled) }
     }
 
     fun isShowEdgeAurora(): Boolean = showEdgeAurora.get()
 
     fun setShowGestureFx(enabled: Boolean) {
         showGestureFx.set(enabled)
-        prefs?.edit()?.putBoolean("showGestureFx", enabled)?.apply()
+        prefs?.edit { putBoolean("showGestureFx", enabled) }
     }
 
     fun isShowGestureFx(): Boolean = showGestureFx.get()
 
     fun setVirtualDisplayEnabled(enabled: Boolean) {
         virtualDisplayEnabled.set(enabled)
-        prefs?.edit()?.putBoolean("virtualDisplayEnabled", enabled)?.apply()
+        prefs?.edit { putBoolean("virtualDisplayEnabled", enabled) }
         record("virtual_display_pref", if (enabled) "enabled" else "disabled", true, "pref_updated")
     }
 

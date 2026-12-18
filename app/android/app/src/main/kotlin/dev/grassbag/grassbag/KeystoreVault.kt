@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.app.Application
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -7,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Base64
 import android.util.Log
+import androidx.core.content.edit
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -18,8 +20,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-class KeystoreVault(ctx: Context) {
-    private val appCtx = ctx.applicationContext
+class KeystoreVault private constructor(private val appCtx: Application) {
     private val store by lazy { appCtx.getSharedPreferences("gb_vault_v1", Context.MODE_PRIVATE) }
     private val rng by lazy { SecureRandom() }
     @Volatile
@@ -130,7 +131,7 @@ class KeystoreVault(ctx: Context) {
                 encryptWith(loadOrCreateFallbackKey())
             }
         }
-        store.edit().putString(k, Base64.encodeToString(blob, Base64.NO_WRAP)).apply()
+        store.edit { putString(k, Base64.encodeToString(blob, Base64.NO_WRAP)) }
     }
 
     fun getSecret(k: String): String? {
@@ -183,7 +184,7 @@ class KeystoreVault(ctx: Context) {
     }
 
     fun deleteSecret(k: String) {
-        store.edit().remove(k).apply()
+        store.edit { remove(k) }
     }
 
     /**
@@ -269,7 +270,10 @@ class KeystoreVault(ctx: Context) {
 
         fun getInstance(ctx: Context): KeystoreVault {
             return instance ?: synchronized(this) {
-                instance ?: KeystoreVault(ctx.applicationContext).also { instance = it }
+                val app = (ctx.applicationContext as? Application)
+                    ?: (ctx as? Application)
+                    ?: error("KeystoreVault requires an Application context")
+                instance ?: KeystoreVault(app).also { instance = it }
             }
         }
     }

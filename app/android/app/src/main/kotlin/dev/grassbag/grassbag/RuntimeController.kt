@@ -1,6 +1,7 @@
 package dev.grassbag.grassbag
 
 import android.app.ActivityManager
+import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.os.SystemClock
+import android.os.storage.StorageManager
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
@@ -147,7 +149,12 @@ class RemoteHttpAssetSource(private val rootUrl: String) : RuntimeAssetSource {
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
             }
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (e: Throwable) {
+                runCatching { conn.disconnect() }
+                throw e
+            }
             if (code in 301..303 || code == 307 || code == 308) {
                 val loc = conn.getHeaderField("Location")?.trim().orEmpty()
                 runCatching { conn.disconnect() }
@@ -245,7 +252,7 @@ class RemoteHttpAssetSource(private val rootUrl: String) : RuntimeAssetSource {
 }
 
 class RuntimeController private constructor(
-    private val ctx: Context,
+    private val ctx: Application,
     private val vault: KeystoreVault
 ) {
     private data class ShellSession(
@@ -530,7 +537,7 @@ class RuntimeController private constructor(
 
     private fun tryReserveAutoRestartSlot(): Boolean = synchronized(autoRestartLock) {
         val now = SystemClock.elapsedRealtime()
-        while (recentAutoRestartMs.isNotEmpty() && now - recentAutoRestartMs.first > 5 * 60 * 1000L) {
+        while (recentAutoRestartMs.isNotEmpty() && now - recentAutoRestartMs.first() > 5 * 60 * 1000L) {
             recentAutoRestartMs.removeFirst()
         }
         if (recentAutoRestartMs.size >= 3) {
@@ -743,7 +750,7 @@ class RuntimeController private constructor(
             val key = "$proxyUrl|$noProxy|$reason"
             lastNetGenKey = key
             val target = File(runRoot, "net-gen")
-            val tmp = File(runRoot, "net-gen.tmp.${Thread.currentThread().id}")
+            val tmp = File(runRoot, "net-gen.tmp.${android.os.Process.myTid()}")
             tmp.writeText(payload, Charsets.UTF_8)
             runCatching { Os.chmod(tmp.absolutePath, 0x180) }
             runCatching { Os.rename(tmp.absolutePath, target.absolutePath) }.onFailure {
@@ -754,11 +761,10 @@ class RuntimeController private constructor(
     }
 
     private fun registerNetworkDnsWatcher() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         if (!networkCallbackRegistered.compareAndSet(false, true)) return
         runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val initialActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.activeNetwork?.networkHandle else null
+            val initialActive = cm.activeNetwork?.networkHandle
             if (initialActive != null) {
                 lastObservedNetHandle = initialActive
             }
@@ -772,12 +778,10 @@ class RuntimeController private constructor(
             }
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
+                    val handle = network.networkHandle
                     val prevHandle = lastObservedNetHandle
-                    val switched = prevHandle != null && handle != null && prevHandle != handle
-                    if (handle != null) {
-                        lastObservedNetHandle = handle
-                    }
+                    val switched = prevHandle != null && prevHandle != handle
+                    lastObservedNetHandle = handle
                     // If app started offline (prevHandle == -1L from onLost or null when offline),
                     // treat first online network arrival as a real handoff!
                     val recoveredFromOffline = prevHandle == -1L
@@ -792,8 +796,8 @@ class RuntimeController private constructor(
                 }
 
                 override fun onLost(network: Network) {
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
-                    if (handle == null || lastObservedNetHandle == handle) {
+                    val handle = network.networkHandle
+                    if (lastObservedNetHandle == handle) {
                         lastObservedNetHandle = -1L
                     }
                     cachedDnsAtMs = 0L
@@ -803,12 +807,10 @@ class RuntimeController private constructor(
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
+                    val handle = network.networkHandle
                     val prevHandle = lastObservedNetHandle
-                    val switched = prevHandle != null && handle != null && prevHandle != handle
-                    if (handle != null) {
-                        lastObservedNetHandle = handle
-                    }
+                    val switched = prevHandle != null && prevHandle != handle
+                    lastObservedNetHandle = handle
                     worker.execute {
                         // Reuse the `linkProperties` argument directly (0 extra ConnectivityManager Binder IPC!).
                         val dnsChanged = refreshContainerDnsFromLinkProperties(linkProperties)
@@ -928,14 +930,10 @@ class RuntimeController private constructor(
         if (!forceFresh && cached != null && now - cachedDnsAtMs < 3_000L) {
             return cached
         }
-        val sysAddrs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching {
-                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
-            }.getOrNull()
-        } else {
-            null
-        }
+        val sysAddrs = runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
+        }.getOrNull()
         val resolved = buildPrioritizedDnsList(sysAddrs)
         cachedDnsServers = resolved
         cachedDnsAtMs = now
@@ -943,7 +941,6 @@ class RuntimeController private constructor(
     }
 
     private fun resolveSystemProxyInfo(): Pair<String, String>? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
         return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
             val proxy = cm.defaultProxy ?: return null
@@ -980,7 +977,7 @@ class RuntimeController private constructor(
                 if (curResolv != wantResolv) {
                     changed = true
                     lastResolvWriteKey = wantResolv
-                    val tmp = File(etcDir, "resolv.conf.tmp.${Thread.currentThread().id}")
+                    val tmp = File(etcDir, "resolv.conf.tmp.${android.os.Process.myTid()}")
                     tmp.writeText(wantResolv)
                     runCatching { Os.rename(tmp.absolutePath, resolv.absolutePath) }.onFailure {
                         runCatching { Os.remove(resolv.absolutePath) }
@@ -1006,7 +1003,7 @@ class RuntimeController private constructor(
                 val curResolv = runCatching { if (resolv.isFile) resolv.readText() else null }.getOrNull()
                 if (curResolv != wantResolv) {
                     lastResolvWriteKey = wantResolv
-                    val tmp = File(etcDir, "resolv.conf.tmp.${Thread.currentThread().id}")
+                    val tmp = File(etcDir, "resolv.conf.tmp.${android.os.Process.myTid()}")
                     tmp.writeText(wantResolv)
                     runCatching { Os.rename(tmp.absolutePath, resolv.absolutePath) }.onFailure {
                         runCatching { Os.remove(resolv.absolutePath) }
@@ -1516,12 +1513,7 @@ class RuntimeController private constructor(
             }
             return probeLocalCapabilities() != null
         }
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) p.isAlive else {
-                p.exitValue()
-                false
-            }
-        }.getOrDefault(true)
+        return runCatching { p.isAlive }.getOrDefault(true)
     }
 
     private fun startAdoptedPidMonitor(recordedPid: Int) {
@@ -2592,11 +2584,7 @@ class RuntimeController private constructor(
                     resumeFrom = 0L
                 }
 
-                val contentLen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    conn.contentLengthLong
-                } else {
-                    conn.contentLength.toLong()
-                }
+                val contentLen = conn.contentLengthLong
                 if (expectedBytes > 0L && contentLen > 0L && (resumeFrom + contentLen) != expectedBytes) {
                     throw java.io.IOException("下载源返回大小异常（${resumeFrom + contentLen} / $expectedBytes 字节）")
                 }
@@ -2609,7 +2597,7 @@ class RuntimeController private constructor(
                 if (!appendMode && partFile.isFile && partFile.length() > 0L) {
                     // A full response may disconnect, be cancelled, or fail verification.
                     // Never truncate the original .part while trying a different representation.
-                    if (totalBytes > 0L && runtimeDownloadsDir.usableSpace < totalBytes) {
+                    if (totalBytes > 0L && availableBytesForDir(runtimeDownloadsDir) < totalBytes) {
                         throw java.io.IOException("存储空间不足，无法暂存完整下载（原断点已保留）")
                     }
                     writeFile = restartFile
@@ -2836,16 +2824,23 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun availableBytesForDir(dir: File): Long {
+        val sm = ctx.getSystemService(StorageManager::class.java)
+        if (sm != null) {
+            runCatching {
+                return sm.getAllocatableBytes(sm.getUuidForPath(dir))
+            }
+        }
+        return runCatching { StatFs(dir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+    }
+
     private fun isCompileCacheEmpty(cacheDir: File): Boolean {
         if (!cacheDir.isDirectory) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return runCatching {
-                java.nio.file.Files.newDirectoryStream(cacheDir.toPath()).use { ds ->
-                    !ds.iterator().hasNext()
-                }
-            }.getOrDefault(true)
-        }
-        return cacheDir.list()?.isEmpty() != false
+        return runCatching {
+            java.nio.file.Files.newDirectoryStream(cacheDir.toPath()).use { ds ->
+                !ds.iterator().hasNext()
+            }
+        }.getOrDefault(true)
     }
 
     private data class LocalBridgeVersionProbe(
@@ -3202,8 +3197,8 @@ class RuntimeController private constructor(
                         }
                         check(baseArt != null && engineArt != null) { "初始化清单缺少容器底包或 DSH 引擎包" }
 
-                        val rootfsIsBundled = baseArt != null && bundled.hasAsset(baseArt.optString("asset", ""))
-                        val engineIsBundled = engineArt != null && bundled.hasAsset(engineArt.optString("asset", ""))
+                        val rootfsIsBundled = bundled.hasAsset(baseArt.optString("asset", ""))
+                        val engineIsBundled = bundled.hasAsset(engineArt.optString("asset", ""))
                         val needsRemoteDownload =
                             (needRootfsCheck && !rootfsIsBundled) || (needEngineCheck && !engineIsBundled)
 
@@ -3290,7 +3285,7 @@ class RuntimeController private constructor(
                         // Fast path: when BOTH payloads are bundled offline in APK, extract in parallel across 2 CPU cores.
                         // Lean APK path: sequentially download (resumable HTTP Range + mirror failover + SHA-256)
                         // -> extract -> immediately delete archive to minimize peak storage and allow clean resume!
-                        if (needRootfsCheck && needEngineCheck && rootfsIsBundled && engineIsBundled && baseArt != null && engineArt != null) {
+                        if (needRootfsCheck && needEngineCheck && rootfsIsBundled && engineIsBundled) {
                             val rootfsTotal = baseArt.optLong("bytes", 75_000_000L).coerceAtLeast(1L)
                             val engineTotal = engineArt.optLong("bytes", 112_000_000L).coerceAtLeast(1L)
                             val combinedTotal = rootfsTotal + engineTotal
@@ -3883,13 +3878,7 @@ class RuntimeController private constructor(
         }
         runCatching { proc.destroy() }
         if (graceMs > 0L) {
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    proc.waitFor(graceMs, TimeUnit.MILLISECONDS)
-                } else {
-                    Thread.sleep(graceMs)
-                }
-            }
+            runCatching { proc.waitFor(graceMs, TimeUnit.MILLISECONDS) }
         }
         if (canKillGroup) {
             runCatching { Os.kill(-targetPgid, 9) }
@@ -3967,17 +3956,9 @@ class RuntimeController private constructor(
                     if (procPid > 1) killProcessGroupSafe(procPid)
                 }
                 runCatching { proc.destroy() }
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        proc.waitFor(1200, TimeUnit.MILLISECONDS)
-                    }
-                }
+                runCatching { proc.waitFor(1200, TimeUnit.MILLISECONDS) }
                 runCatching { proc.destroyForcibly() }
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        proc.waitFor(500, TimeUnit.MILLISECONDS)
-                    }
-                }
+                runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }
                 // Close stdout pipe so any blocked log reader thread exits immediately even if a grandchild held fd 1/2.
                 runCatching { proc.inputStream.close() }
                 extractProcessPid(proc)?.let { procPid ->
@@ -4089,7 +4070,8 @@ class RuntimeController private constructor(
             }
             resolved
         }
-        val mountSdcard = meta.optBoolean("sdcardMounted", false) && canOpenDirForBind("/sdcard")
+        val hostExternalStorage = Environment.getExternalStorageDirectory().absolutePath
+        val mountSdcard = meta.optBoolean("sdcardMounted", false) && canOpenDirForBind(hostExternalStorage)
 
         val executorTag: String
         val pb: ProcessBuilder
@@ -4117,7 +4099,7 @@ class RuntimeController private constructor(
                 args.addAll(listOf("-b", "/dev/pts:/dev/pts"))
             }
             if (mountSdcard) {
-                args.addAll(listOf("-b", "/sdcard:/sdcard"))
+                args.addAll(listOf("-b", "$hostExternalStorage:/sdcard"))
             }
             args.add("--")
             args.addAll(commandArgs)
@@ -4153,7 +4135,7 @@ class RuntimeController private constructor(
                 args.addAll(listOf("-b", "/dev/pts"))
             }
             if (mountSdcard) {
-                args.addAll(listOf("-b", "/sdcard:/sdcard"))
+                args.addAll(listOf("-b", "$hostExternalStorage:/sdcard"))
             }
             // Strip Android Bionic LD_LIBRARY_PATH inside PRoot guest so Ubuntu glibc binaries never load host .so files!
             if (File(ubuntuRoot, "usr/bin/env").exists()) {
@@ -5944,12 +5926,7 @@ class RuntimeController private constructor(
         }
         val ok = runCatching {
             val probe = spawnProcess(buildProotProcess(listOf("/usr/bin/script", "-qfc", "true", "/dev/null"), "/root").first)
-            val finished = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                probe.waitFor(3, TimeUnit.SECONDS)
-            } else {
-                probe.waitFor()
-                true
-            }
+            val finished = probe.waitFor(3, TimeUnit.SECONDS)
             if (!finished) {
                 probe.destroyForcibly()
                 false
@@ -6499,11 +6476,9 @@ class RuntimeController private constructor(
 
     fun dispose() {
         networkCallback?.let { cb ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching {
-                    val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    cm?.unregisterNetworkCallback(cb)
-                }
+            runCatching {
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
             }
         }
         networkCallback = null
@@ -6644,7 +6619,10 @@ class RuntimeController private constructor(
 
         fun getInstance(appContext: Context, vault: KeystoreVault): RuntimeController {
             return instance ?: synchronized(this) {
-                instance ?: RuntimeController(appContext.applicationContext, vault).also { instance = it }
+                val app = (appContext.applicationContext as? Application)
+                    ?: (appContext as? Application)
+                    ?: error("RuntimeController requires an Application context")
+                instance ?: RuntimeController(app, vault).also { instance = it }
             }
         }
 

@@ -25,6 +25,7 @@ import android.view.Display
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -326,7 +327,7 @@ class DroidBridgeDaemon(
                         if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened ${fileObj.name}")
                         else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_file_failed")
                     } else if (target.startsWith("http://") || target.startsWith("https://")) {
-                        val uri = Uri.parse(target)
+                        val uri = target.toUri()
                         val resolvedPkg = context.packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, uri), 0)?.activityInfo?.packageName
                         if (SafetyGate.isPackageBlocked(resolvedPkg)) {
                             JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
@@ -460,12 +461,7 @@ class DroidBridgeDaemon(
                     @Suppress("DEPRECATION")
                     context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
-                } else {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(ms)
-                }
+                vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
                 JSONObject().put("ok", true).put("output", "vibrated ${ms}ms")
             }
             "tts" -> {

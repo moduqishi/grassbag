@@ -2,6 +2,7 @@ package dev.grassbag.grassbag
 
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,6 +22,8 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.WindowManager
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
@@ -73,7 +76,7 @@ object VirtualDisplayController {
     private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
 
     @Volatile
-    private var appCtx: Context? = null
+    private var appCtx: Application? = null
 
     // Non-null only for the isolated local Presentation QA fixture; production app sessions
     // host the VirtualDisplay inside PrivilegedVirtualDisplayCore (UID 2000 / UID 0).
@@ -124,6 +127,7 @@ object VirtualDisplayController {
     private var lifecycleManager: DisplayManager? = null
     private var lifecycleListener: DisplayManager.DisplayListener? = null
 
+    @ConsistentCopyVisibility
     data class FrameTicket internal constructor(val displayId: Int, val epoch: Long, val previewEpoch: Long) {
         internal val controls = MainHudPauseGeneration.shared.sample { false }
     }
@@ -535,7 +539,7 @@ object VirtualDisplayController {
         densityDpi: Int? = null
     ): StartResult {
         val ctx = context.applicationContext
-        appCtx = ctx
+        (ctx as? Application)?.let { appCtx = it }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             lastError = "虚拟屏隔离模式需要 Android 11 及以上系统"
             return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "unsupported", lastError)
@@ -824,7 +828,7 @@ object VirtualDisplayController {
                 val rowStride = plane.rowStride
                 val rowPadding = rowStride - pixelStride * w
                 val rawW = w + rowPadding / pixelStride
-                val bmp = Bitmap.createBitmap(rawW, h, Bitmap.Config.ARGB_8888)
+                val bmp = createBitmap(rawW, h)
                 bmp.copyPixelsFromBuffer(plane.buffer)
                 val cropped = if (rawW != w) {
                     Bitmap.createBitmap(bmp, 0, 0, w, h).also { bmp.recycle() }
@@ -1703,7 +1707,7 @@ object VirtualDisplayController {
             fun copyOffscreenFrame(): Bitmap? = synchronized(lastFrameLock) {
                 if (!frameEpoch.matches(sourceEpoch) || attachedSurface !== surface || imageReader?.surface !== surface) return@synchronized null
                 val latest = lastFrameBitmap?.takeUnless { it.isRecycled } ?: return@synchronized null
-                if (latest.width > targetW) Bitmap.createScaledBitmap(latest, targetW, targetH, true)
+                if (latest.width > targetW) latest.scale(targetW, targetH)
                 else latest.copy(Bitmap.Config.RGB_565, false)
             }
             copyOffscreenFrame() ?: run {

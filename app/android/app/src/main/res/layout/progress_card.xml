@@ -1,10 +1,15 @@
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/card_root" android:layout_width="match_parent" android:layout_height="match_parent"
-    android:orientation="vertical" android:gravity="center_vertical"
     android:paddingHorizontal="18dp" android:paddingTop="4dp" android:paddingBottom="8dp"
     android:background="@drawable/progress_card_surface">
+    <ProgressBar
+        android:id="@+id/card_meter" style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="5dp"
+        android:layout_alignParentBottom="true" android:layout_marginBottom="2dp"
+        android:progressDrawable="@drawable/progress_card_meter" android:importantForAccessibility="no" />
     <LinearLayout
-        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:layout_alignParentTop="true" android:layout_above="@id/card_meter"
         android:orientation="horizontal" android:baselineAligned="false">
         <TextView
             android:id="@+id/card_label" android:layout_width="0dp" android:layout_weight="3"
@@ -22,8 +27,4 @@
             android:autoSizeMaxTextSize="24sp" android:autoSizeStepGranularity="1sp"
             android:textColor="#FFFFFF" android:importantForAccessibility="no" />
     </LinearLayout>
-    <ProgressBar
-        android:id="@+id/card_meter" style="?android:attr/progressBarStyleHorizontal"
-        android:layout_width="match_parent" android:layout_height="5dp" android:layout_marginBottom="2dp"
-        android:progressDrawable="@drawable/progress_card_meter" android:importantForAccessibility="no" />
-</LinearLayout>
+</RelativeLayout>

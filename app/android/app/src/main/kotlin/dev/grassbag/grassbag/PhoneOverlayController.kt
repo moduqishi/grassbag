@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -44,6 +45,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -272,13 +274,12 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
     private fun savePlacement() {
         runCatching {
-            appContext.getSharedPreferences(PREFS_OVERLAY, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_ANCHOR, capsuleAnchor.name)
-                .putFloat(KEY_Y_FRACTION, capsuleBottomYFraction)
-                .putString(KEY_ORB_SIDE, orbSide.name)
-                .putInt(KEY_ORB_TOP_Y, orbTopYPx)
-                .apply()
+            appContext.getSharedPreferences(PREFS_OVERLAY, Context.MODE_PRIVATE).edit {
+                putString(KEY_ANCHOR, capsuleAnchor.name)
+                putFloat(KEY_Y_FRACTION, capsuleBottomYFraction)
+                putString(KEY_ORB_SIDE, orbSide.name)
+                putInt(KEY_ORB_TOP_Y, orbTopYPx)
+            }
         }
     }
 
@@ -302,13 +303,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         if (Settings.canDrawOverlays(appContext)) {
             val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             if (wm != null) {
-                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                }
-                return OverlayHost(appContext, wm, type)
+                return OverlayHost(appContext, wm, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
             }
         }
         return null
@@ -463,10 +458,14 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val allowMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                    android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                }
                 val opts = android.app.ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
+                    .setPendingIntentBackgroundActivityStartMode(allowMode)
                     .toBundle()
                 pi.send(appContext, 0, null, null, null, null, opts)
             } else {
@@ -2833,6 +2832,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
+            pathEffect = DashPathEffect(floatArrayOf(18f, 0f), 0f)
         }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -2841,9 +2841,44 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private val auroraRect = RectF()
         private val pillRect = RectF()
         private val swipePath = Path()
+        private val trailMatrix = Matrix()
+        private val trailMatrixValues = FloatArray(9).apply { this[8] = 1f }
+        private var trailShader: LinearGradient = buildTrailShader(palette.accent)
+        private var auroraShaders: Array<LinearGradient>? = null
+
+        private fun buildTrailShader(accent: Int): LinearGradient = LinearGradient(
+            0f,
+            0f,
+            1f,
+            0f,
+            ColorUtils.setAlphaComponent(accent, 30),
+            ColorUtils.setAlphaComponent(accent, 210),
+            Shader.TileMode.CLAMP
+        )
+
+        private fun rebuildAuroraShaders(w: Float, h: Float) {
+            if (w <= 1f || h <= 1f) {
+                auroraShaders = null
+                return
+            }
+            val steps = 32
+            auroraShaders = Array(steps) { idx ->
+                val breath = idx.toFloat() / (steps - 1).toFloat()
+                val c1 = ColorUtils.setAlphaComponent(palette.accent, (36 + 44 * breath).roundToInt())
+                val c2 = ColorUtils.setAlphaComponent(palette.emerald, (20 + 30 * (1f - breath)).roundToInt())
+                LinearGradient(0f, 0f, w, h, c1, c2, Shader.TileMode.CLAMP)
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            rebuildAuroraShaders(w.toFloat(), h.toFloat())
+        }
 
         fun updatePalette(next: LiquidGlassOverlayKit.GlassPalette) {
             palette = next
+            trailShader = buildTrailShader(next.accent)
+            rebuildAuroraShaders(width.toFloat(), height.toFloat())
             invalidate()
         }
 
@@ -2898,10 +2933,12 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 val r = LiquidGlassOverlayKit.dpF(context, 32f)
                 auroraRect.set(half, half, w - half, h - half)
                 auroraPaint.strokeWidth = stroke
-                val c1 = ColorUtils.setAlphaComponent(palette.accent, (36 + 44 * breath).roundToInt())
-                val c2 = ColorUtils.setAlphaComponent(palette.emerald, (20 + 30 * (1f - breath)).roundToInt())
-                auroraPaint.shader = LinearGradient(0f, 0f, w, h, c1, c2, Shader.TileMode.CLAMP)
-                canvas.drawRoundRect(auroraRect, r, r, auroraPaint)
+                val shaders = auroraShaders
+                if (shaders != null && shaders.isNotEmpty()) {
+                    val idx = (breath * (shaders.size - 1)).roundToInt().coerceIn(0, shaders.lastIndex)
+                    auroraPaint.shader = shaders[idx]
+                    canvas.drawRoundRect(auroraRect, r, r, auroraPaint)
+                }
                 needsNextFrame = true
             }
 
@@ -2956,21 +2993,25 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 val hx = s.x1 + (s.x2 - s.x1) * head
                 val hy = s.y1 + (s.y2 - s.y1) * head
 
-                trailPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 4.5f)
-                trailPaint.pathEffect = DashPathEffect(floatArrayOf(18f, 0f), 0f)
-                trailPaint.shader = LinearGradient(
-                    s.x1,
-                    s.y1,
-                    hx,
-                    hy,
-                    ColorUtils.setAlphaComponent(palette.accent, (30 * fade).roundToInt()),
-                    ColorUtils.setAlphaComponent(palette.accent, (210 * fade).roundToInt()),
-                    Shader.TileMode.CLAMP
-                )
-                swipePath.reset()
-                swipePath.moveTo(s.x1, s.y1)
-                swipePath.lineTo(hx, hy)
-                canvas.drawPath(swipePath, trailPaint)
+                val dx = hx - s.x1
+                val dy = hy - s.y1
+                if (dx != 0f || dy != 0f) {
+                    trailPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 4.5f)
+                    trailPaint.alpha = (255 * fade).roundToInt().coerceIn(0, 255)
+                    trailMatrixValues[0] = dx
+                    trailMatrixValues[1] = -dy
+                    trailMatrixValues[2] = s.x1
+                    trailMatrixValues[3] = dy
+                    trailMatrixValues[4] = dx
+                    trailMatrixValues[5] = s.y1
+                    trailMatrix.setValues(trailMatrixValues)
+                    trailShader.setLocalMatrix(trailMatrix)
+                    trailPaint.shader = trailShader
+                    swipePath.reset()
+                    swipePath.moveTo(s.x1, s.y1)
+                    swipePath.lineTo(hx, hy)
+                    canvas.drawPath(swipePath, trailPaint)
+                }
 
                 fxPaint.style = Paint.Style.FILL
                 fxPaint.shader = null

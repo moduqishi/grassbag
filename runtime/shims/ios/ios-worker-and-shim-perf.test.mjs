@@ -12,13 +12,17 @@ import {
   SLIM_DISABLED_IOS_PLUGINS,
   buildIosCordisPatchYaml,
   getIosDisabledPlugins,
+  handleWorkerControlMessage,
   isIosFullWebUiEnabled,
 } from './ios-engine-worker.mjs';
 
 import {
+  DEFAULT_RG_MAX_FILE_BYTES,
+  RG_FILE_CONCURRENCY,
   getIshConcurrencyState,
   getIshMaxConcurrency,
   isNativeRgCommand,
+  parseRipgrepArgs,
   setIshMaxConcurrency,
 } from './ios-shim.mjs';
 
@@ -519,4 +523,231 @@ test('GbIshBridge.m and GbNodeMobileBridge.m enforce native concurrency, memory 
   assert.match(nodeBridgeSrc, /@"--max-old-space-size=128"/);
   assert.match(nodeBridgeSrc, /@"--expose-gc"/);
   assert.doesNotMatch(nodeBridgeSrc, /--max-old-space-size=768/);
+});
+
+test('ios-shim parseRipgrepArgs supports attached short flags, -v/--invert-match, and 4 MiB / concurrency 4 defaults', async () => {
+  assert.equal(DEFAULT_RG_MAX_FILE_BYTES, 4 * 1024 * 1024);
+  assert.equal(RG_FILE_CONCURRENCY, 4);
+
+  const parsed1 = parseRipgrepArgs(['-m5', '-eFOO', '-tjs', '-A2', 'src']);
+  assert.equal(parsed1.maxCount, 5);
+  assert.deepEqual(parsed1.patterns, ['FOO']);
+  assert.deepEqual(parsed1.includeTypes, ['js']);
+  assert.deepEqual(parsed1.paths, ['src']);
+
+  const parsed2 = parseRipgrepArgs(['-inm3', '-Tmd', '-v', '-nA2', '-B1', '-C3', 'bar']);
+  assert.equal(parsed2.caseMode, 'insensitive');
+  assert.equal(parsed2.lineNumber, true);
+  assert.equal(parsed2.maxCount, 3);
+  assert.deepEqual(parsed2.excludeTypes, ['md']);
+  assert.equal(parsed2.invertMatch, true);
+  assert.deepEqual(parsed2.patterns, ['bar']);
+
+  const parsed3 = parseRipgrepArgs(['--invert-match', '--max-filesize=10M', '-e-dash']);
+  assert.equal(parsed3.invertMatch, true);
+  assert.equal(parsed3.maxFileSizeBytes, 10 * 1024 * 1024);
+  assert.deepEqual(parsed3.patterns, ['-dash']);
+
+  const parsed4 = parseRipgrepArgs(['-nA', '2', 'needle', 'dir']);
+  assert.equal(parsed4.lineNumber, true);
+  assert.deepEqual(parsed4.patterns, ['needle']);
+  assert.deepEqual(parsed4.paths, ['dir']);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-rg-flags-'));
+  try {
+    fs.writeFileSync(path.join(tmp, 'a.js'), 'alpha\nbeta foo\ngamma\nfoo two\n', 'utf8');
+    fs.writeFileSync(path.join(tmp, 'b.txt'), 'foo text\n', 'utf8');
+
+    const resAttached = await execFilePromise('rg', ['-n', '-m1', '-eFOO', '-i', '-tjs', '-A2'], { cwd: tmp });
+    assert.equal(resAttached.err, null);
+    assert.equal(resAttached.stdout.trim(), 'a.js:2:beta foo');
+
+    const resInvert = await execFilePromise('rg', ['-nv', 'foo', 'a.js'], { cwd: tmp });
+    assert.equal(resInvert.err, null);
+    assert.equal(resInvert.stdout.trim(), '1:alpha\n3:gamma');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-engine-worker handleWorkerControlMessage handles gc, thermal, and shutdown', () => {
+  const replies = [];
+  const concurrencyCalls = [];
+  const fakeEnv = {};
+  let exitedCode = null;
+  let gcCount = 0;
+
+  // gc when exposed
+  assert.equal(
+    handleWorkerControlMessage(
+      { type: 'gc', reason: 'pressure', requestId: 'req-1' },
+      {
+        postMessage: (m) => replies.push(m),
+        gcFn: () => () => {
+          gcCount += 1;
+        },
+        memoryUsageFn: () => ({ rss: 1234 }),
+      },
+    ),
+    true,
+  );
+  assert.equal(gcCount, 1);
+  assert.deepEqual(replies.pop(), {
+    type: 'gc_result',
+    requestId: 'req-1',
+    reason: 'pressure',
+    invoked: true,
+    memoryUsage: { rss: 1234 },
+  });
+
+  // gc when unavailable
+  handleWorkerControlMessage(
+    { type: 'gc', reason: 'pressure', requestId: 'req-2' },
+    {
+      postMessage: (m) => replies.push(m),
+      gcFn: () => undefined,
+      memoryUsageFn: () => ({ rss: 5678 }),
+    },
+  );
+  assert.equal(replies.pop().invoked, false);
+
+  // thermal throttle >= 2 -> 1, < 2 -> null (and updates GB_IOS_THERMAL_THROTTLE)
+  handleWorkerControlMessage(
+    { type: 'thermal', level: 2 },
+    {
+      postMessage: (m) => replies.push(m),
+      setIshMaxConcurrencyFn: (v) => {
+        concurrencyCalls.push(v);
+        return v ?? 2;
+      },
+      env: fakeEnv,
+    },
+  );
+  assert.equal(fakeEnv.GB_IOS_THERMAL_THROTTLE, '1');
+  assert.deepEqual(replies.pop(), { type: 'thermal_result', level: 2, maxConcurrent: 1 });
+
+  handleWorkerControlMessage(
+    { type: 'thermal', level: 0 },
+    {
+      postMessage: (m) => replies.push(m),
+      setIshMaxConcurrencyFn: (v) => {
+        concurrencyCalls.push(v);
+        return v ?? 2;
+      },
+      env: fakeEnv,
+    },
+  );
+  assert.equal(fakeEnv.GB_IOS_THERMAL_THROTTLE, '0');
+  assert.deepEqual(replies.pop(), { type: 'thermal_result', level: 0, maxConcurrent: 2 });
+  assert.deepEqual(concurrencyCalls, [1, null]);
+
+  // shutdown
+  handleWorkerControlMessage(
+    { type: 'shutdown' },
+    {
+      exitFn: (c) => {
+        exitedCode = c;
+      },
+    },
+  );
+  assert.equal(exitedCode, 0);
+});
+
+test('ios-ish-subprocess-plugin reuses native rg fast path and iSH concurrency semaphore', async () => {
+  const { registerHooks } = await import('node:module');
+  const stubUrl =
+    'data:text/javascript,' +
+    encodeURIComponent(
+      'export class SubprocessExecutableNotFoundError extends Error {}\n' +
+        'export class SubprocessRuntime { constructor(ctx) { this.ctx = ctx; } }\n' +
+        'export function scrubbedParentEnv() { return { PATH: "/usr/bin:/bin" }; }\n',
+    );
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@deepseek-ai/dsh-subprocess') {
+        return { url: stubUrl, format: 'module', shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let rpcHits = 0;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      const json = JSON.parse(body || '{}');
+      if (req.url === '/v1/ish/exec-stream') {
+        rpcHits += 1;
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson', Connection: 'close' });
+        setTimeout(() => {
+          inFlight -= 1;
+          const label = json.argv?.[1] || 'ok';
+          res.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from(`${label}\n`).toString('base64') })}\n`);
+          res.write(`${JSON.stringify({ type: 'exit', exitCode: 0, signal: null })}\n`);
+          res.end();
+        }, 45);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-subproc-plugin-'));
+  const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    fs.writeFileSync(path.join(tmp, 'sample.txt'), 'hello plugin\nworld\n', 'utf8');
+    process.env.IOS_NATIVE_RPC_PORT = String(port);
+    process.env.IOS_NATIVE_RPC_TOKEN = 'subproc-test-token';
+
+    const { GrassBagIosIshSubprocessRuntime } = await import(`./ios-ish-subprocess-plugin.mjs?t=${Date.now()}`);
+    const runtime = new GrassBagIosIshSubprocessRuntime({ effect() {} });
+
+    // 1. rg must hit native fast path with 0 iSH RPC hits
+    const rgHandle = runtime.spawn({
+      argv: ['rg', '-n', 'hello', 'sample.txt'],
+      cwd: tmp,
+    });
+    const rgOutcome = await rgHandle.done;
+    assert.equal(rgOutcome.exitCode, 0);
+    assert.equal(rgHandle.readStdout(0).text.trim(), '1:hello plugin');
+    assert.equal(rpcHits, 0, 'subprocess plugin rg must not hit iSH RPC');
+
+    // 2. Non-rg commands share acquireIshSlot semaphore (maxConcurrent = 1)
+    setIshMaxConcurrency(1);
+    const ac = new AbortController();
+    const h1 = runtime.spawn({ argv: ['/bin/echo', 'one'], cwd: tmp });
+    const h2 = runtime.spawn({ argv: ['/bin/echo', 'two-cancel'], cwd: tmp, signal: ac.signal });
+    const h3 = runtime.spawn({ argv: ['/bin/echo', 'three'], cwd: tmp });
+    setTimeout(() => ac.abort(), 12);
+    const [o1, o2, o3] = await Promise.all([h1.done, h2.done, h3.done]);
+    assert.equal(maxInFlight, 1);
+    assert.equal(o1.exitCode, 0);
+    assert.equal(h1.readStdout(0).text.trim(), 'one');
+    assert.equal(o2.exitCode, null);
+    assert.equal(o2.signal, 'SIGTERM');
+    assert.equal(o3.exitCode, 0);
+    assert.equal(h3.readStdout(0).text.trim(), 'three');
+    assert.equal(rpcHits, 2, 'canceled queued subprocess must never hit iSH RPC');
+    assert.deepEqual(getIshConcurrencyState(), { active: 0, queued: 0, maxConcurrent: 1 });
+  } finally {
+    setIshMaxConcurrency(null);
+    hook.deregister();
+    if (prevPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevPort;
+    if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

@@ -20,6 +20,11 @@ import {
 import { postNativeJson, spawnIshCommand } from './ios-ish-rpc.mjs';
 import { buildGuestEnvironment, hostPathToGuest } from './ios-path-map.mjs';
 import { IOS_CONFINE_MARKER } from './ios-sandbox-plugin.mjs';
+import {
+  acquireIshSlot,
+  createNativeRgChildProcess,
+  isNativeRgCommand,
+} from './ios-shim.mjs';
 
 class TailCollector {
   chunks = [];
@@ -159,8 +164,47 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
     const startedAt = Date.now();
 
     const done = (async () => {
+      let releaseSlot = null;
       try {
         const stdinBuf = await stdin.textPromise;
+        if (abort.signal.aborted) {
+          return { exitCode: null, signal: 'SIGTERM' };
+        }
+        if (isNativeRgCommand(argv[0])) {
+          const child = createNativeRgChildProcess(argv.slice(1).map(String), {
+            cwd: spec.cwd || process.cwd(),
+            env,
+            signal: abort.signal,
+          });
+          remoteHandle = {
+            kill: (sig = 'SIGTERM') => child.kill(sig),
+          };
+          child.stdout.on('data', (chunk) => out.write(chunk));
+          child.stderr.on('data', (chunk) => err.write(chunk));
+          if (stdinBuf && stdinBuf.length > 0) {
+            child.stdin.end(stdinBuf);
+          } else {
+            child.stdin.end();
+          }
+          return await new Promise((resolve) => {
+            let finished = false;
+            const complete = (code, sig) => {
+              if (finished) return;
+              finished = true;
+              resolve({ exitCode: code ?? null, signal: sig ?? null });
+            };
+            child.once('close', (code, sig) => complete(code, sig));
+            child.once('error', () => complete(1, null));
+          });
+        }
+        try {
+          releaseSlot = await acquireIshSlot(abort.signal);
+        } catch {
+          return { exitCode: null, signal: 'SIGTERM' };
+        }
+        if (abort.signal.aborted) {
+          return { exitCode: null, signal: 'SIGTERM' };
+        }
         remoteHandle = spawnIshCommand({
           argv,
           cwd: spec.cwd || process.cwd(),
@@ -172,6 +216,7 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         });
         return await remoteHandle.done;
       } finally {
+        releaseSlot?.();
         spec.signal?.removeEventListener('abort', onParentAbort);
         out.end();
         err.end();

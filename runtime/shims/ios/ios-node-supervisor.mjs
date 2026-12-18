@@ -13,6 +13,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import v8 from 'node:v8';
 import { Worker } from 'node:worker_threads';
 import { installDshIntoSlot } from './ios-dsh-slot-installer.mjs';
 
@@ -251,6 +252,24 @@ async function startEngineWorker(cfg) {
   const compileCacheDir = path.join(cfg.homeDir, '.cache', 'v8-compile-cache');
   fs.mkdirSync(compileCacheDir, { recursive: true });
 
+  const hasThermalLevel =
+    cfg &&
+    cfg.thermalReliefLevel !== undefined &&
+    cfg.thermalReliefLevel !== null &&
+    cfg.thermalReliefLevel !== '' &&
+    Number.isFinite(Number(cfg.thermalReliefLevel));
+  const initialThermalLevel = hasThermalLevel
+    ? Math.max(0, Math.min(3, Math.floor(Number(cfg.thermalReliefLevel))))
+    : null;
+  const initialThermalThrottle =
+    initialThermalLevel !== null
+      ? initialThermalLevel >= 2
+        ? '1'
+        : '0'
+      : process.env.GB_IOS_THERMAL_THROTTLE === '1'
+        ? '1'
+        : '0';
+
   const workerEnv = {
     ...process.env,
     HOME: cfg.homeDir,
@@ -261,6 +280,7 @@ async function startEngineWorker(cfg) {
     GRASSBAG_IOS_SHARED_TMP: cfg.sharedTmpDir || process.env.TMPDIR,
     GRASSBAG_IOS_ENGINE_DIR: cfg.engineDir,
     NODE_COMPILE_CACHE: compileCacheDir,
+    GB_IOS_THERMAL_THROTTLE: initialThermalThrottle,
     GBRIDGE_TOKEN: cfg.bridgeToken,
     GBRIDGE_LAN_ENABLED: '1',
     GBRIDGE_LAN_HOST: '127.0.0.1',
@@ -286,6 +306,16 @@ async function startEngineWorker(cfg) {
 
   const resourceLimits = resolveWorkerResourceLimits({ env: process.env, cfg });
 
+  // `--expose-gc` is a process-wide V8 flag in Node.js; passing it inside Worker `execArgv`
+  // throws `ERR_WORKER_INVALID_EXEC_ARGV`. `GbNodeMobileBridge.m` already passes `--expose-gc`
+  // to the host process (which Workers inherit automatically). Enable it via `v8.setFlagsFromString`
+  // only when the parent isolate doesn't already expose `globalThis.gc`.
+  if (typeof globalThis.gc !== 'function') {
+    try {
+      v8.setFlagsFromString('--expose_gc');
+    } catch {}
+  }
+
   const w = new Worker(workerEntry, {
     workerData: cfg,
     env: workerEnv,
@@ -302,6 +332,7 @@ async function startEngineWorker(cfg) {
     startedAt: Date.now(),
     port: cfg.bridgePort || 13180,
     dshWebUrl: '',
+    thermalLevel: initialThermalLevel ?? 0,
     resourceLimits,
   };
 
@@ -487,12 +518,111 @@ function readJsonBody(req) {
   });
 }
 
+function requestWorkerGc(worker, reason, timeoutMs = 1_500) {
+  if (!worker || typeof worker.postMessage !== 'function') {
+    return Promise.resolve({
+      workerNotified: false,
+      workerGcInvoked: false,
+      workerGcAcked: false,
+      workerMemoryUsage: null,
+    });
+  }
+  const canListen =
+    typeof worker.on === 'function' &&
+    (typeof worker.off === 'function' || typeof worker.removeListener === 'function');
+  if (!canListen) {
+    try {
+      worker.postMessage({ type: 'gc', reason });
+      return Promise.resolve({
+        workerNotified: true,
+        workerGcInvoked: false,
+        workerGcAcked: false,
+        workerMemoryUsage: null,
+      });
+    } catch {
+      return Promise.resolve({
+        workerNotified: false,
+        workerGcInvoked: false,
+        workerGcAcked: false,
+        workerMemoryUsage: null,
+      });
+    }
+  }
+
+  const requestId = crypto.randomUUID();
+  const detach = (event, fn) => {
+    if (typeof worker.off === 'function') worker.off(event, fn);
+    else worker.removeListener(event, fn);
+  };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      detach('message', onMessage);
+      detach('exit', onExit);
+      resolve(result);
+    };
+    const onMessage = (msg) => {
+      if (!msg || msg.type !== 'gc_result') return;
+      if (msg.requestId !== requestId && msg.requestId !== null && msg.requestId !== undefined) {
+        return;
+      }
+      finish({
+        workerNotified: true,
+        workerGcInvoked: Boolean(msg.invoked),
+        workerGcAcked: true,
+        workerMemoryUsage: msg.memoryUsage ?? null,
+        ...(msg.error ? { workerGcError: String(msg.error) } : {}),
+      });
+    };
+    const onExit = () => {
+      finish({
+        workerNotified: true,
+        workerGcInvoked: false,
+        workerGcAcked: false,
+        workerMemoryUsage: null,
+      });
+    };
+
+    worker.on('message', onMessage);
+    worker.on('exit', onExit);
+    timer = setTimeout(() => {
+      finish({
+        workerNotified: true,
+        workerGcInvoked: false,
+        workerGcAcked: false,
+        workerMemoryUsage: null,
+      });
+    }, Math.max(50, Math.floor(Number(timeoutMs) || 1_500)));
+    timer.unref?.();
+
+    try {
+      worker.postMessage({ type: 'gc', reason, requestId });
+    } catch {
+      finish({
+        workerNotified: false,
+        workerGcInvoked: false,
+        workerGcAcked: false,
+        workerMemoryUsage: null,
+      });
+    }
+  });
+}
+
 export function createSupervisorServer(
   expectedToken = supervisorToken,
   {
     installDsh = installDshIntoSlot,
     onEvent = notifySwiftEvent,
     getActiveWorker = () => activeWorker,
+    gcTimeoutMs = 1_500,
   } = {},
 ) {
   let activeInstall = null;
@@ -644,20 +774,50 @@ export function createSupervisorServer(
             supervisorGcInvoked = true;
           } catch {}
         }
+        const worker = getActiveWorker();
+        const workerGc = await requestWorkerGc(worker, reason, gcTimeoutMs);
+        sendJson(200, {
+          ok: true,
+          reason,
+          supervisorGcInvoked,
+          workerNotified: workerGc.workerNotified,
+          workerGcInvoked: workerGc.workerGcInvoked,
+          workerGcAcked: workerGc.workerGcAcked,
+          workerMemoryUsage: workerGc.workerMemoryUsage,
+          ...(workerGc.workerGcError ? { workerGcError: workerGc.workerGcError } : {}),
+          memoryUsage: process.memoryUsage(),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/thermal') {
+        const body = await readJsonBody(req);
+        const rawInput = body?.level;
+        const rawLevel =
+          rawInput === undefined || rawInput === null || rawInput === '' || typeof rawInput === 'boolean'
+            ? NaN
+            : Number(rawInput);
+        if (!Number.isFinite(rawLevel)) {
+          sendJson(400, { ok: false, error: 'invalid_thermal_level' });
+          return;
+        }
+        const level = Math.max(0, Math.min(3, Math.floor(rawLevel)));
+        if (workerMeta && getActiveWorker() === activeWorker) {
+          workerMeta.thermalLevel = level;
+        }
         let workerNotified = false;
         const worker = getActiveWorker();
         if (worker && typeof worker.postMessage === 'function') {
           try {
-            worker.postMessage({ type: 'gc', reason });
+            worker.postMessage({ type: 'thermal', level });
             workerNotified = true;
           } catch {}
         }
         sendJson(200, {
           ok: true,
-          reason,
-          supervisorGcInvoked,
+          level,
+          throttled: level >= 2,
           workerNotified,
-          memoryUsage: process.memoryUsage(),
         });
         return;
       }

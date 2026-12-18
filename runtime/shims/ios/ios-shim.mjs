@@ -220,8 +220,8 @@ if (typeof registerHooks === 'function') {
 // 4. Native ARM64 NodeMobile Ripgrep (`rg`) Fast Path (0% iSH, 0% wget loopback)
 // ============================================================================
 const DEFAULT_IGNORED_DIRS = new Set(['.git', 'node_modules']);
-const DEFAULT_RG_MAX_FILE_BYTES = 8 * 1024 * 1024; // 8 MiB
-const RG_FILE_CONCURRENCY = 8;
+export const DEFAULT_RG_MAX_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const RG_FILE_CONCURRENCY = 4;
 
 const RG_TYPE_EXTENSIONS = new Map([
   ['js', ['.js', '.mjs', '.cjs', '.jsx']],
@@ -361,13 +361,14 @@ function compileRipgrepGlob(rawPattern, caseInsensitive = false) {
   };
 }
 
-function parseRipgrepArgs(rawArgs) {
+export function parseRipgrepArgs(rawArgs) {
   const opts = {
     version: false,
     filesOnly: false,
     filesWithMatches: false,
     countOnly: false,
     quiet: false,
+    invertMatch: false,
     lineNumber: null,
     withFilename: null,
     column: false,
@@ -415,6 +416,8 @@ function parseRipgrepArgs(rawArgs) {
     '--ignore-file',
   ]);
 
+  const shortSkipValueFlags = new Set(['j', 'E', 'A', 'B', 'C', 'r', 'M']);
+
   let positionalOnly = false;
   const positionals = [];
 
@@ -422,6 +425,9 @@ function parseRipgrepArgs(rawArgs) {
     switch (ch) {
       case 'V':
         opts.version = true;
+        break;
+      case 'v':
+        opts.invertMatch = true;
         break;
       case 'n':
         opts.lineNumber = true;
@@ -501,6 +507,10 @@ function parseRipgrepArgs(rawArgs) {
     }
     if (arg === '--quiet') {
       opts.quiet = true;
+      continue;
+    }
+    if (arg === '--invert-match') {
+      opts.invertMatch = true;
       continue;
     }
     if (arg === '--line-number') {
@@ -672,7 +682,46 @@ function parseRipgrepArgs(rawArgs) {
     }
     if (arg.startsWith('-') && arg.length > 1) {
       for (let j = 1; j < arg.length; j += 1) {
-        applyShortFlag(arg[j]);
+        const ch = arg[j];
+        const rest = arg.slice(j + 1);
+        const takeValue = () => {
+          if (rest.length > 0) return rest;
+          if (i + 1 < rawArgs.length) return String(rawArgs[++i]);
+          return null;
+        };
+        if (ch === 'g') {
+          const val = takeValue();
+          if (val !== null) opts.globs.push(compileRipgrepGlob(val, false));
+          break;
+        }
+        if (ch === 'e') {
+          const val = takeValue();
+          if (val !== null) opts.patterns.push(val);
+          break;
+        }
+        if (ch === 'm') {
+          const val = takeValue();
+          if (val !== null) {
+            const parsed = Number.parseInt(val, 10);
+            if (Number.isFinite(parsed) && parsed > 0) opts.maxCount = parsed;
+          }
+          break;
+        }
+        if (ch === 't') {
+          const val = takeValue();
+          if (val !== null) opts.includeTypes.push(val.toLowerCase());
+          break;
+        }
+        if (ch === 'T') {
+          const val = takeValue();
+          if (val !== null) opts.excludeTypes.push(val.toLowerCase());
+          break;
+        }
+        if (shortSkipValueFlags.has(ch)) {
+          takeValue();
+          break;
+        }
+        applyShortFlag(ch);
       }
       continue;
     }
@@ -1021,7 +1070,8 @@ export function createNativeRgChildProcess(args, options = {}) {
           const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
 
           regexPair.testRe.lastIndex = 0;
-          if (regexPair.testRe.test(line)) {
+          const rawMatched = regexPair.testRe.test(line);
+          if (parsed.invertMatch ? !rawMatched : rawMatched) {
             fileMatches += 1;
             totalMatches += 1;
 
@@ -1203,7 +1253,7 @@ export function getIshConcurrencyState() {
   };
 }
 
-function acquireIshSlot(signal) {
+export function acquireIshSlot(signal) {
   if (signal?.aborted) {
     return Promise.reject(createAbortError());
   }

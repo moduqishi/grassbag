@@ -444,6 +444,59 @@ class GrassBagComposerTextController extends TextEditingController {
     }
   }
 
+  /// Clears cached inline token metadata.
+  ///
+  /// When [retainActiveInText] is `false` (default), clears all stored tokens and resets
+  /// sentinel allocation so private paths from Temporary Chat or another host never linger.
+  /// When [retainActiveInText] is `true`, prunes only tokens not present in [text].
+  void clearInlineTokens({bool retainActiveInText = false}) {
+    if (!retainActiveInText || value.text.isEmpty) {
+      _tokensByCodeUnit.clear();
+      _codeUnitsByKey.clear();
+      _nextCodeUnit = kTokenBaseCodeUnit;
+      return;
+    }
+    final live = <int>{};
+    final raw = value.text;
+    for (var i = 0; i < raw.length; i++) {
+      final cu = raw.codeUnitAt(i);
+      if (isInlineTokenCodeUnit(cu)) live.add(cu);
+    }
+    if (live.isEmpty) {
+      _tokensByCodeUnit.clear();
+      _codeUnitsByKey.clear();
+      _nextCodeUnit = kTokenBaseCodeUnit;
+      return;
+    }
+    _tokensByCodeUnit.removeWhere((cu, _) => !live.contains(cu));
+    _codeUnitsByKey
+      ..clear()
+      ..addEntries(
+        _tokensByCodeUnit.entries.map((e) => MapEntry(e.value.canonicalKey, e.key)),
+      );
+  }
+
+  /// Clears cached session title labels so cross-host or temporary-chat labels never accumulate.
+  void clearSessionLabels() {
+    _knownSessionLabels.clear();
+  }
+
+  @visibleForTesting
+  int get debugInlineTokenCount => _tokensByCodeUnit.length;
+
+  @visibleForTesting
+  int get debugCodeUnitKeyCount => _codeUnitsByKey.length;
+
+  @visibleForTesting
+  int get debugKnownSessionLabelCount => _knownSessionLabels.length;
+
+  @visibleForTesting
+  bool debugHasStoredTokenPath(String path) =>
+      _tokensByCodeUnit.values.any((t) => t.canonicalPath == path || t.cleanFilePath == path);
+
+  @visibleForTesting
+  String? debugKnownSessionLabel(String sessionId) => _knownSessionLabels[sessionId];
+
   int registerInlineToken(ComposerInlineToken token) {
     if (token.isSession && token.label != null && token.label!.trim().isNotEmpty) {
       rememberSessionLabel(token.cleanFilePath, token.label!);
@@ -4150,9 +4203,38 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _finishDraftSync();
   }
 
-  void _setControllerDraftSafely(String draft) {
+  void _setControllerDraftSafely(
+    String draft, {
+    bool resetTokens = false,
+    bool resetSessionLabels = false,
+  }) {
     _finishDraftSync();
-    if (_serializedDraftText() == draft && widget.controller.text.isEmpty == draft.isEmpty) {
+    if (resetSessionLabels) {
+      _tokenController?.clearSessionLabels();
+    }
+    if (resetTokens) {
+      _tokenController?.clearInlineTokens();
+      if (draft.isEmpty && widget.controller.text.isEmpty) {
+        var refsPruned = false;
+        if (_pickedReferences.isNotEmpty) {
+          final beforeLen = _pickedReferences.length;
+          _pickedReferences.removeWhere((r) => !_isDetachedReference(r));
+          refsPruned = _pickedReferences.length != beforeLen;
+        }
+        if (_hasText || refsPruned || _pastedCodeOfferRange != null) {
+          if (mounted) {
+            setState(() {
+              _hasText = false;
+              _pastedCodeOfferRange = null;
+            });
+          } else {
+            _hasText = false;
+            _pastedCodeOfferRange = null;
+          }
+        }
+        return;
+      }
+    } else if (_serializedDraftText() == draft && widget.controller.text.isEmpty == draft.isEmpty) {
       return;
     }
     _suppressDraftSync = true;
@@ -5032,7 +5114,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     });
   }
 
-  void _resetTransientComposerUi() {
+  void _resetTransientComposerUi({bool clearSessionLabels = false}) {
     _releaseRestoredQueue();
     final ctrl = ref.read(appProvider.notifier);
     final scope = ctrl.activeDraftScope;
@@ -5061,6 +5143,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _loadingRefs = false;
     _compactNudgeDismissed = false;
     _takeoverCollapsed = false;
+    _awaitingEditAttachments = false;
+    final wasPlusOpen = _plusOpen;
+    _plusOpen = false;
+    if (widget.plusOpenNotifier?.value == true) {
+      widget.plusOpenNotifier!.value = false;
+    }
+    if (wasPlusOpen) {
+      widget.onPlusOpenChanged?.call(false);
+    }
+    _tokenController?.clearInlineTokens(retainActiveInText: true);
+    if (clearSessionLabels) {
+      _tokenController?.clearSessionLabels();
+    }
     _undoCtrl.value = UndoHistoryValue.empty;
     if (widget.editingContextNotifier?.value != null) {
       widget.editingContextNotifier!.value = null;
@@ -5486,6 +5581,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _lastQueueEditorText = null;
     setState(() => _submitting = false);
     if (sent) {
+      _tokenController?.clearInlineTokens(retainActiveInText: true);
       // A later choice can have the same filename. Retire only the
       // reference objects included in this POST, not a new selection.
       if (submittingQueue) {
@@ -5581,9 +5677,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
       if (prev != null && prev != next) {
         _flushPendingDraftToOutgoingScope();
+        final curSnap = ref.read(appProvider);
         _draftScopeHostId = next;
-        _draftScopeSessionId = ref.read(appProvider).activeSessionId;
-        _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
+        _draftScopeSessionId = curSnap.activeSessionId;
+        _draftScopeWasTemporary = curSnap.isTemporaryChat;
+        _setControllerDraftSafely(
+          ref.read(appProvider.notifier).getComposerDraftForActiveHost(),
+          resetTokens: true,
+          resetSessionLabels: true,
+        );
+        _resetTransientComposerUi();
+      }
+    });
+    ref.listen<bool>(appProvider.select((s) => s.isTemporaryChat), (prev, next) {
+      if (prev != null && prev != next) {
+        _flushPendingDraftToOutgoingScope();
+        final curSnap = ref.read(appProvider);
+        _draftScopeHostId = curSnap.activeHostId;
+        _draftScopeSessionId = curSnap.activeSessionId;
+        _draftScopeWasTemporary = next;
+        _setControllerDraftSafely(
+          ref.read(appProvider.notifier).getComposerDraftForActiveHost(),
+          resetTokens: true,
+          resetSessionLabels: !next,
+        );
         _resetTransientComposerUi();
       }
     });
@@ -5612,7 +5729,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           _flushPendingDraftToOutgoingScope();
           _draftScopeHostId = curHostId;
           _draftScopeSessionId = next;
-          _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
+          _draftScopeWasTemporary = curSnap.isTemporaryChat;
+          _setControllerDraftSafely(
+            ref.read(appProvider.notifier).getComposerDraftForActiveHost(),
+            resetTokens: true,
+          );
           _resetTransientComposerUi();
         } else {
           _draftScopeSessionId = next;
@@ -5630,8 +5751,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         // New chat -> private chat can leave both host and session IDs
         // unchanged. Finish any old edit before hydrating the new buffer.
         _flushPendingDraftToOutgoingScope();
-        _lastSeenRenderGen = ref.read(appProvider).sessionRenderGen;
-        _setControllerDraftSafely(ref.read(appProvider.notifier).getComposerDraftForActiveHost());
+        final curSnap = ref.read(appProvider);
+        _lastSeenRenderGen = curSnap.sessionRenderGen;
+        _draftScopeWasTemporary = curSnap.isTemporaryChat;
+        _setControllerDraftSafely(
+          ref.read(appProvider.notifier).getComposerDraftForActiveHost(),
+          resetTokens: true,
+        );
         _resetTransientComposerUi();
       }
     });
@@ -11597,26 +11723,83 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
   final Map<String, String> _stashedCustomById = {};
   final Map<String, FocusNode> _focusNodes = {};
   final Map<String, GlobalKey> _questionKeys = {};
+  final List<TextEditingController> _pendingDisposeCtrls = [];
+  final List<FocusNode> _pendingDisposeFocusNodes = [];
+  bool _disposeScheduled = false;
   final ScrollController _scrollCtrl = ScrollController();
 
   GlobalKey _keyForQuestion(String id) =>
       _questionKeys.putIfAbsent(id, () => GlobalKey());
   final ValueNotifier<int> _answerVersion = ValueNotifier<int>(0);
-  late final DateTime _mountedAt = DateTime.now();
+  DateTime _mountedAt = DateTime.now();
   bool _submitting = false;
+
+  void _hydrateInitialDraft() {
+    final draft = widget.initialDraft;
+    if (draft == null) return;
+    for (final entry in draft.selected.entries) {
+      _selectedById[entry.key] = Set<String>.of(entry.value);
+    }
+    for (final entry in draft.custom.entries) {
+      if (entry.value.isNotEmpty) {
+        _customCtrls[entry.key] = TextEditingController(text: entry.value);
+      }
+    }
+  }
+
+  void _disposePendingResources() {
+    _disposeScheduled = false;
+    for (final c in _pendingDisposeCtrls) {
+      c.dispose();
+    }
+    _pendingDisposeCtrls.clear();
+    for (final f in _pendingDisposeFocusNodes) {
+      f.dispose();
+    }
+    _pendingDisposeFocusNodes.clear();
+  }
+
+  void _schedulePendingDisposal() {
+    if (_disposeScheduled) return;
+    _disposeScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _disposePendingResources();
+    });
+  }
 
   @override
   void initState() {
     super.initState();
-    final draft = widget.initialDraft;
-    if (draft != null) {
-      for (final entry in draft.selected.entries) {
-        _selectedById[entry.key] = Set<String>.of(entry.value);
+    _hydrateInitialDraft();
+  }
+
+  @override
+  void didUpdateWidget(covariant _UserQuestionTakeoverCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.question.interactionId != widget.question.interactionId) {
+      if (_customCtrls.isNotEmpty) {
+        _pendingDisposeCtrls.addAll(_customCtrls.values);
+        _customCtrls.clear();
       }
-      for (final entry in draft.custom.entries) {
-        if (entry.value.isNotEmpty) {
-          _customCtrls[entry.key] = TextEditingController(text: entry.value);
+      if (_focusNodes.isNotEmpty) {
+        for (final node in _focusNodes.values) {
+          if (node.hasFocus) node.unfocus();
         }
+        _pendingDisposeFocusNodes.addAll(_focusNodes.values);
+        _focusNodes.clear();
+      }
+      if (_pendingDisposeCtrls.isNotEmpty || _pendingDisposeFocusNodes.isNotEmpty) {
+        _schedulePendingDisposal();
+      }
+      _selectedById.clear();
+      _stashedCustomById.clear();
+      _questionKeys.clear();
+      _submitting = false;
+      _mountedAt = DateTime.now();
+      _hydrateInitialDraft();
+      _answerVersion.value++;
+      if (_scrollCtrl.hasClients) {
+        _scrollCtrl.jumpTo(0.0);
       }
     }
   }
@@ -11642,9 +11825,10 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
     if (!widget.deferred && DateTime.now().difference(_mountedAt).inMilliseconds < 260) {
       return;
     }
+    final interactionId = widget.question.interactionId;
     setState(() => _submitting = true);
     final ok = await widget.onCancel();
-    if (mounted && !ok) {
+    if (mounted && !ok && widget.question.interactionId == interactionId) {
       setState(() => _submitting = false);
     }
   }
@@ -11676,6 +11860,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
 
   @override
   void dispose() {
+    _disposePendingResources();
     _scrollCtrl.dispose();
     _answerVersion.dispose();
     for (final c in _customCtrls.values) {
@@ -11704,6 +11889,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
 
   Future<void> _confirm() async {
     if (!_canSubmit) return;
+    final interactionId = widget.question.interactionId;
     setState(() => _submitting = true);
     final answers = <Map<String, dynamic>>[];
     for (final q in _items) {
@@ -11716,7 +11902,7 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
       });
     }
     final ok = await widget.onSubmit({'answers': answers});
-    if (mounted && !ok) {
+    if (mounted && !ok && widget.question.interactionId == interactionId) {
       setState(() => _submitting = false);
     }
   }
@@ -13706,4 +13892,76 @@ class _FullscreenQuickReferenceSheetBodyState
       ],
     );
   }
+}
+
+@visibleForTesting
+bool debugComposerPlusOpenOf(State<ChatComposerDock> state) =>
+    (state as _ChatComposerDockState)._plusOpen;
+
+@visibleForTesting
+bool debugComposerAwaitingEditAttachmentsOf(State<ChatComposerDock> state) =>
+    (state as _ChatComposerDockState)._awaitingEditAttachments;
+
+@visibleForTesting
+void debugSetComposerTransientFlagsForTest(
+  State<ChatComposerDock> state, {
+  bool? plusOpen,
+  bool? awaitingEditAttachments,
+}) {
+  final s = state as _ChatComposerDockState;
+  if (plusOpen != null) {
+    s._setPlusOpen(plusOpen);
+  }
+  if (awaitingEditAttachments != null) {
+    s._awaitingEditAttachments = awaitingEditAttachments;
+  }
+}
+
+@visibleForTesting
+Widget buildUserQuestionTakeoverCardForTest({
+  Key? key,
+  required ActiveUserQuestion question,
+  bool deferred = false,
+  ({Map<String, Set<String>> selected, Map<String, String> custom})? initialDraft,
+  ValueChanged<({Map<String, Set<String>> selected, Map<String, String> custom})>? onDraftChanged,
+  double maxHeight = 420,
+  GrassBagGlassTier tier = GrassBagGlassTier.frosted,
+  required Future<bool> Function(Object) onSubmit,
+  required Future<bool> Function() onCancel,
+}) {
+  return _UserQuestionTakeoverCard(
+    key: key,
+    question: question,
+    deferred: deferred,
+    initialDraft: initialDraft,
+    onDraftChanged: onDraftChanged,
+    maxHeight: maxHeight,
+    tier: tier,
+    onSubmit: onSubmit,
+    onCancel: onCancel,
+  );
+}
+
+@visibleForTesting
+({
+  Map<String, Set<String>> selectedById,
+  Map<String, String> customTextById,
+  Map<String, String> stashedCustomById,
+  int pendingDisposeCtrlCount,
+  int pendingDisposeFocusCount,
+  bool submitting,
+}) debugInspectUserQuestionCardState(State state) {
+  final s = state as _UserQuestionTakeoverCardState;
+  return (
+    selectedById: {
+      for (final e in s._selectedById.entries) e.key: Set<String>.of(e.value),
+    },
+    customTextById: {
+      for (final e in s._customCtrls.entries) e.key: e.value.text,
+    },
+    stashedCustomById: Map<String, String>.of(s._stashedCustomById),
+    pendingDisposeCtrlCount: s._pendingDisposeCtrls.length,
+    pendingDisposeFocusCount: s._pendingDisposeFocusNodes.length,
+    submitting: s._submitting,
+  );
 }

@@ -10,6 +10,7 @@ on:
       - 'app/assets/**'
       - 'app/pubspec.*'
       - 'packages/gbridge-client-dart/**'
+      - 'scripts/prepare_web_pages_fonts.mjs'
       - '.github/workflows/web-pages.yml'
   workflow_dispatch:
 
@@ -37,6 +38,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Set up Flutter SDK
         uses: subosito/flutter-action@v2
         with:
@@ -45,11 +51,28 @@ jobs:
           cache: true
           pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
 
-      - name: Build Flutter Web release
+      - name: Set up fontTools for self-hosted CJK WOFF2 subsetting
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fonttools-venv"
+          "$RUNNER_TEMP/fonttools-venv/bin/pip" install --quiet fonttools brotli
+          echo "$RUNNER_TEMP/fonttools-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Noto Sans SC source font
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/grassbag-web-fonts-cache
+          key: noto-sans-sc-vf-523d033d-v1
+
+      - name: Build Flutter Web release (local SkWasm + CanvasKit GPU, zero gstatic CDN)
         working-directory: app
         run: |
           flutter pub get
-          flutter build web --release --base-href /grassbag/
+          flutter build web --release --base-href /grassbag/ --no-web-resources-cdn --wasm
+
+      - name: Inject self-hosted CJK WOFF2 font and verify local CanvasKit bundle
+        env:
+          GRASSBAG_WEB_FONT_CACHE_DIR: ${{ runner.temp }}/grassbag-web-fonts-cache
+        run: node scripts/prepare_web_pages_fonts.mjs --web-dir app/build/web
 
       - name: Prepare GitHub Pages static bundle
         run: |

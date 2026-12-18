@@ -212,7 +212,7 @@ Navigation.present(<App />);
         expect(find.textContaining('seg=1'), findsOneWidget);
 
         // TextField updates Observable live
-        await tester.enterText(find.byType(CupertinoTextField).first, 'HelloiOS');
+        await tester.enterText(find.byType(TextField).first, 'HelloiOS');
         await tester.pump(const Duration(milliseconds: 120));
         expect(find.textContaining('name=HelloiOS'), findsOneWidget);
       },

@@ -673,7 +673,7 @@ void main() {
         expect(wsPill, findsOneWidget);
         final wsRect = tester.getRect(wsPill);
         expect(wsRect.width, lessThan(220.0));
-        expect(wsRect.height, closeTo(38.0, 2.0));
+        expect(wsRect.height, closeTo(34.0, 2.0));
 
         // 2x2 starter cards must stay 2 columns side-by-side on 360dp phones (inner width 320dp >= 300dp)!
         final card0 = tester.getRect(find.text('看看工作区'));

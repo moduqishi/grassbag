@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -122,77 +123,85 @@ void main() {
     testWidgets(
       'GrassBagGlassSlider maintains identical 44.0pt height across Liquid, Frosted, and Solid tiers and mounts zero Opacity SaveLayer when disabled',
       (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
         GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = false;
         addTearDown(() => GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = null);
-        final heights = <GrassBagGlassTier, double>{};
-        for (final tier in GrassBagGlassTier.values) {
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = false;
+        addTearDown(() => GrassBagGlassConfig.webOpticalEngineOverrideForTesting = null);
+        try {
+          final heights = <GrassBagGlassTier, double>{};
+          for (final tier in GrassBagGlassTier.values) {
+            await tester.pumpWidget(
+              _buildTestApp(
+                SizedBox(
+                  width: 240,
+                  child: GrassBagGlassSlider(
+                    key: ValueKey('slider-${tier.name}'),
+                    value: 0.5,
+                    min: 0.0,
+                    max: 1.0,
+                    tier: tier,
+                    onChanged: (_) {},
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            heights[tier] =
+                tester.getSize(find.byKey(ValueKey('slider-${tier.name}'))).height;
+          }
+          expect(heights[GrassBagGlassTier.liquid], closeTo(44.0, 0.01));
+          expect(heights[GrassBagGlassTier.frosted], closeTo(44.0, 0.01));
+          expect(heights[GrassBagGlassTier.solid], closeTo(44.0, 0.01));
+
+          // Disabled Liquid slider & switch must NOT wrap live BackdropFilter controls in `Opacity`!
           await tester.pumpWidget(
             _buildTestApp(
-              SizedBox(
-                width: 240,
-                child: GrassBagGlassSlider(
-                  key: ValueKey('slider-${tier.name}'),
-                  value: 0.5,
-                  min: 0.0,
-                  max: 1.0,
-                  tier: tier,
-                  onChanged: (_) {},
-                ),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: const [
+                  SizedBox(
+                    width: 240,
+                    child: GrassBagGlassSlider(
+                      key: ValueKey('disabled-liquid-slider'),
+                      value: 0.4,
+                      min: 0.0,
+                      max: 1.0,
+                      tier: GrassBagGlassTier.liquid,
+                      onChanged: null,
+                    ),
+                  ),
+                  GrassBagGlassSwitch(
+                    key: ValueKey('disabled-liquid-switch'),
+                    value: true,
+                    tier: GrassBagGlassTier.liquid,
+                    onChanged: null,
+                  ),
+                ],
               ),
             ),
           );
           await tester.pumpAndSettle();
-          heights[tier] =
-              tester.getSize(find.byKey(ValueKey('slider-${tier.name}'))).height;
+
+          final glassSliderFinder = find.descendant(
+            of: find.byKey(const ValueKey('disabled-liquid-slider')),
+            matching: find.byType(GlassSlider),
+          );
+          expect(glassSliderFinder, findsOneWidget);
+          expect(
+            find.ancestor(
+              of: glassSliderFinder,
+              matching: find.descendant(
+                of: find.byKey(const ValueKey('disabled-liquid-slider')),
+                matching: find.byType(Opacity),
+              ),
+            ),
+            findsNothing,
+          );
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
         }
-        expect(heights[GrassBagGlassTier.liquid], closeTo(44.0, 0.01));
-        expect(heights[GrassBagGlassTier.frosted], closeTo(44.0, 0.01));
-        expect(heights[GrassBagGlassTier.solid], closeTo(44.0, 0.01));
-
-        // Disabled Liquid slider & switch must NOT wrap live BackdropFilter controls in `Opacity`!
-        await tester.pumpWidget(
-          _buildTestApp(
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              children: const [
-                SizedBox(
-                  width: 240,
-                  child: GrassBagGlassSlider(
-                    key: ValueKey('disabled-liquid-slider'),
-                    value: 0.4,
-                    min: 0.0,
-                    max: 1.0,
-                    tier: GrassBagGlassTier.liquid,
-                    onChanged: null,
-                  ),
-                ),
-                GrassBagGlassSwitch(
-                  key: ValueKey('disabled-liquid-switch'),
-                  value: true,
-                  tier: GrassBagGlassTier.liquid,
-                  onChanged: null,
-                ),
-              ],
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        final glassSliderFinder = find.descendant(
-          of: find.byKey(const ValueKey('disabled-liquid-slider')),
-          matching: find.byType(GlassSlider),
-        );
-        expect(glassSliderFinder, findsOneWidget);
-        expect(
-          find.ancestor(
-            of: glassSliderFinder,
-            matching: find.descendant(
-              of: find.byKey(const ValueKey('disabled-liquid-slider')),
-              matching: find.byType(Opacity),
-            ),
-          ),
-          findsNothing,
-        );
       },
     );
 

@@ -500,23 +500,23 @@
   function renderTakeover() {
     if (takeoverBtn) {
       takeoverBtn.dataset.manual = String(manual);
-      takeoverBtn.textContent = manual ? '交回自动执行' : '一键接管';
+      takeoverBtn.textContent = manual ? '交回执行' : '立即接管';
     }
     if (shellEl) shellEl.dataset.manual = String(manual);
     if (vdispPill) vdispPill.dataset.manual = String(manual);
     if (vdispViewport) vdispViewport.dataset.manual = String(manual);
-    if (capText) capText.textContent = manual ? '已人工接管 · 可自由操作' : '自动操作中 · 第 2/4 步';
+    if (capText) capText.textContent = manual ? '人工接管中 · 自主操作' : '自动执行中 · 2/4 步';
     if (vdispModeLabel) {
       vdispModeLabel.textContent = manual
-        ? '你正在亲自操作'
+        ? '当前由你亲自操作'
         : bgVirtual
           ? '后台虚拟屏运行中'
           : '前台胶囊控制中';
     }
     if (vdispTip) {
       vdispTip.textContent = manual
-        ? '已交给你完全控制，核对完成后点左侧即可交回继续执行。'
-        : '点一下即可人工接手，处理完随时交回继续跑。';
+        ? '控制权已交还于你，核对完成后点左侧交回继续执行。'
+        : '点按即刻接管，核对后随时交回。';
     }
   }
 
@@ -539,12 +539,12 @@
       vcConfirmBtn.textContent = '已确认';
       vcConfirmBtn.disabled = true;
       vcConfirmBtn.style.background = '#0f7a52';
-      if (capText) capText.textContent = '正在收尾 · 第 4/4 步';
+      if (capText) capText.textContent = '正在收尾 · 4/4 步';
     });
   }
   if (suppBtn && suppInput) {
     suppBtn.addEventListener('click', () => {
-      const note = suppInput.value.trim() || '顺便挑次日达的';
+      const note = suppInput.value.trim() || '优先选择次日达';
       if (capText) capText.textContent = `已补充：「${note.slice(0, 10)}」`;
       suppInput.value = '';
     });
@@ -587,7 +587,7 @@
       name: 'iOS / iPadOS',
       format: 'IPA',
       btnLabel: '下载 iOS / iPadOS 版',
-      note: '15+ 远程 · 17+ 本机引擎',
+      note: '15+ 远程协同 · 17+ 本机引擎',
       sizeLabel: '34.2 MB',
       downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa',
     },

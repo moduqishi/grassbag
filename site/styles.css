@@ -813,6 +813,7 @@ main {
 
 .clutter-heading-wrap {
   text-align: center;
+  width: min(780px, 100%);
   max-width: 780px;
   position: relative;
   z-index: 8;
@@ -3267,6 +3268,10 @@ main {
 
   .hero-title {
     font-size: 36px;
+  }
+
+  .dl-title {
+    font-size: clamp(30px, 8.2vw, 38px);
   }
 
   .hero-sub {

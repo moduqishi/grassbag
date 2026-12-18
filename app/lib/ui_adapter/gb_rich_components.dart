@@ -8,8 +8,10 @@ import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
 import '../theme/grassbag_glass.dart';
+import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
+import 'mini_app_theme.dart';
 
 /// Signals that descendant controls are already placed inside an iOS grouped section/card
 /// container so rows (`GbDisclosureGroup`, `GbPickerControl`, etc.) omit redundant nested
@@ -64,7 +66,7 @@ class GbAppleHigStepper extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final enabled = onChanged != null;
     final canDec = enabled && value - step >= min - 1e-9;
     final canInc = enabled && value + step <= max + 1e-9;
@@ -73,9 +75,16 @@ class GbAppleHigStepper extends StatelessWidget {
       return Container(
         height: 32,
         decoration: ShapeDecoration(
-          color: t.isDark ? const Color(0x3D767680) : const Color(0x1F767680),
+          color: style.miniTheme != null
+              ? style.surfaceSecondary
+              : (style.isDark
+                  ? const Color(0x3D767680)
+                  : const Color(0x1F767680)),
           shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(9),
+            borderRadius: BorderRadius.circular(style.scaleRadius(9)),
+            side: style.surfaceStyle == MiniAppSurfaceStyle.outlined
+                ? BorderSide(color: style.border, width: style.borderWidth)
+                : BorderSide.none,
           ),
         ),
         clipBehavior: Clip.antiAlias,
@@ -93,9 +102,7 @@ class GbAppleHigStepper extends StatelessWidget {
             Container(
               width: 0.5,
               height: 18,
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.black.withValues(alpha: 0.14),
+              color: style.borderStrong.withValues(alpha: 0.55),
             ),
             _StepperHalfButton(
               icon: CupertinoIcons.plus,
@@ -116,11 +123,11 @@ class GbAppleHigStepper extends StatelessWidget {
         children: [
           Text(
             _formatNum(value),
-            style: TextStyle(
+            style: style.textStyle(
               fontSize: 15,
               fontWeight: FontWeight.w500,
               fontFeatures: const [FontFeature.tabularFigures()],
-              color: t.text,
+              color: style.text,
             ),
           ),
           const SizedBox(width: 10),
@@ -138,17 +145,21 @@ class GbAppleHigStepper extends StatelessWidget {
               label!,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w400, color: t.text),
+              style: style.textStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w400,
+                color: style.text,
+              ),
             ),
           ),
           const SizedBox(width: 8),
           Text(
             _formatNum(value),
-            style: TextStyle(
+            style: style.textStyle(
               fontSize: 15,
               fontWeight: FontWeight.w500,
               fontFeatures: const [FontFeature.tabularFigures()],
-              color: t.text2,
+              color: style.textSecondary,
             ),
           ),
           const SizedBox(width: 10),
@@ -219,15 +230,15 @@ class _StepperHalfButtonState extends State<_StepperHalfButton> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final bgColor = !widget.enabled
         ? Colors.transparent
         : (_pressed
-            ? (t.isDark
+            ? (style.isDark
                 ? Colors.white.withValues(alpha: 0.18)
                 : Colors.black.withValues(alpha: 0.12))
             : (_hovered
-                ? (t.isDark
+                ? (style.isDark
                     ? Colors.white.withValues(alpha: 0.08)
                     : Colors.black.withValues(alpha: 0.05))
                 : Colors.transparent));
@@ -273,7 +284,9 @@ class _StepperHalfButtonState extends State<_StepperHalfButton> {
               child: Icon(
                 widget.icon,
                 size: 16,
-                color: widget.enabled ? t.text : t.text3.withValues(alpha: 0.34),
+                color: widget.enabled
+                    ? style.text
+                    : style.textMuted.withValues(alpha: 0.34),
               ),
             ),
           ),
@@ -315,10 +328,10 @@ class GbCircularGauge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final span = max > min ? (max - min) : 1.0;
     final ratio = ((value - min) / span).clamp(0.0, 1.0);
-    final accent = color ?? t.primary;
+    final accent = color ?? style.primary;
     final valText = currentValueLabel ??
         (value == value.roundToDouble() ? '${value.round()}' : value.toStringAsFixed(1));
 
@@ -335,12 +348,16 @@ class GbCircularGauge extends StatelessWidget {
                     label!,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+                    style: style.textStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: style.text,
+                    ),
                   ),
                 ),
               Text(
                 valText,
-                style: TextStyle(
+                style: style.textStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w700,
                   fontFeatures: const [FontFeature.tabularFigures()],
@@ -357,7 +374,7 @@ class GbCircularGauge extends StatelessWidget {
             builder: (_, animRatio, __) => GrassBagProgressBar(
               value: animRatio,
               height: 7.5,
-              trackColor: t.fill2,
+              trackColor: style.surfaceSecondary,
               color: accent,
             ),
           ),
@@ -366,9 +383,15 @@ class GbCircularGauge extends StatelessWidget {
             const SizedBox(height: 4),
             Row(
               children: [
-                Text(minLabel ?? '', style: TextStyle(fontSize: 10.5, color: t.text3)),
+                Text(
+                  minLabel ?? '',
+                  style: style.textStyle(fontSize: 10.5, color: style.textMuted),
+                ),
                 const Spacer(),
-                Text(maxLabel ?? '', style: TextStyle(fontSize: 10.5, color: t.text3)),
+                Text(
+                  maxLabel ?? '',
+                  style: style.textStyle(fontSize: 10.5, color: style.textMuted),
+                ),
               ],
             ),
           ],
@@ -389,7 +412,7 @@ class GbCircularGauge extends StatelessWidget {
             builder: (_, animRatio, child) => CustomPaint(
               painter: _GaugeArcPainter(
                 ratio: animRatio,
-                trackColor: t.isDark
+                trackColor: style.isDark
                     ? Colors.white.withValues(alpha: 0.13)
                     : Colors.black.withValues(alpha: 0.08),
                 fillColor: accent,
@@ -405,12 +428,12 @@ class GbCircularGauge extends StatelessWidget {
                     valText,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
+                    style: style.textStyle(
                       fontSize: (size * 0.23).clamp(12.0, 22.0),
                       fontWeight: FontWeight.w700,
                       letterSpacing: -0.4,
                       fontFeatures: const [FontFeature.tabularFigures()],
-                      color: t.text,
+                      color: style.text,
                     ),
                   ),
                   if (label != null && label!.isNotEmpty && size >= 68)
@@ -420,10 +443,10 @@ class GbCircularGauge extends StatelessWidget {
                         label!,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
+                        style: style.textStyle(
                           fontSize: (size * 0.13).clamp(9.0, 11.5),
                           fontWeight: FontWeight.w500,
-                          color: t.text3,
+                          color: style.textMuted,
                         ),
                       ),
                     ),
@@ -438,7 +461,7 @@ class GbCircularGauge extends StatelessWidget {
             label!,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: t.text2),
+            style: style.textStyle(fontSize: 11, color: style.textSecondary),
           ),
         ],
         if ((minLabel != null && minLabel!.isNotEmpty) ||
@@ -453,20 +476,20 @@ class GbCircularGauge extends StatelessWidget {
                 children: [
                   Text(
                     minLabel ?? '',
-                    style: TextStyle(
+                    style: style.textStyle(
                       fontSize: 9.5,
                       fontWeight: FontWeight.w600,
                       fontFeatures: const [FontFeature.tabularFigures()],
-                      color: t.text3,
+                      color: style.textMuted,
                     ),
                   ),
                   Text(
                     maxLabel ?? '',
-                    style: TextStyle(
+                    style: style.textStyle(
                       fontSize: 9.5,
                       fontWeight: FontWeight.w600,
                       fontFeatures: const [FontFeature.tabularFigures()],
-                      color: t.text3,
+                      color: style.textMuted,
                     ),
                   ),
                 ],
@@ -667,7 +690,12 @@ class GbPickerControl extends StatelessWidget {
             for (final o in options)
               GrassBagListTile(
                 leading: o.icon != null
-                    ? GrassBagSquircleIcon(icon: o.icon!, color: t.primary, size: 30, iconSize: 14)
+                    ? GrassBagFrostedIconBadge(
+                        icon: o.icon!,
+                        accent: t.primary,
+                        size: 30,
+                        iconSize: 14,
+                      )
                     : null,
                 title: Text(o.label),
                 subtitle: o.subtitle != null && o.subtitle!.isNotEmpty ? Text(o.subtitle!) : null,
@@ -689,7 +717,7 @@ class GbPickerControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (options.isEmpty) return const SizedBox.shrink();
-    final t = GrassBagTokens.of(context);
+    final iosStyle = GrassBagIos27Style.of(context);
     final selectedIdx = options.indexWhere((o) => o.value == selectedValue);
     final activeOpt = selectedIdx >= 0 ? options[selectedIdx] : options.first;
     final inCard = GbGroupedCardScope.isInside(context);
@@ -699,7 +727,7 @@ class GbPickerControl extends StatelessWidget {
         height: 160,
         child: CupertinoTheme(
           data: CupertinoThemeData(
-            brightness: t.isDark ? Brightness.dark : Brightness.light,
+            brightness: iosStyle.isDark ? Brightness.dark : Brightness.light,
           ),
           child: CupertinoPicker(
             scrollController: FixedExtentScrollController(
@@ -717,7 +745,10 @@ class GbPickerControl extends StatelessWidget {
             children: [
               for (final o in options)
                 Center(
-                  child: Text(o.label, style: TextStyle(fontSize: 16, color: t.text)),
+                  child: Text(
+                    o.label,
+                    style: iosStyle.textStyle(fontSize: 16, color: iosStyle.text),
+                  ),
                 ),
             ],
           ),
@@ -726,13 +757,30 @@ class GbPickerControl extends StatelessWidget {
     }
 
     if (style == 'inline') {
-      final rows = [
-        for (final o in options)
+      final rows = <Widget>[];
+      for (var i = 0; i < options.length; i++) {
+        final o = options[i];
+        rows.add(
           GrassBagListTile(
-            title: Text(o.label),
-            subtitle: o.subtitle != null ? Text(o.subtitle!) : null,
+            title: Text(
+              o.label,
+              style: iosStyle.textStyle(fontSize: 14.8, color: iosStyle.text),
+            ),
+            subtitle: o.subtitle != null
+                ? Text(
+                    o.subtitle!,
+                    style: iosStyle.textStyle(
+                      fontSize: 12.2,
+                      color: iosStyle.textMuted,
+                    ),
+                  )
+                : null,
             trailing: o.value == activeOpt.value
-                ? Icon(CupertinoIcons.checkmark, size: 17, color: t.primary)
+                ? Icon(
+                    CupertinoIcons.checkmark,
+                    size: 17,
+                    color: iosStyle.primary,
+                  )
                 : null,
             onTap: onChanged != null
                 ? () {
@@ -741,7 +789,19 @@ class GbPickerControl extends StatelessWidget {
                   }
                 : null,
           ),
-      ];
+        );
+        if (!inCard && i + 1 < options.length) {
+          rows.add(
+            Divider(
+              height: 0.5,
+              thickness: 0.5,
+              indent: 14,
+              endIndent: 14,
+              color: iosStyle.border,
+            ),
+          );
+        }
+      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -751,7 +811,11 @@ class GbPickerControl extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 6, left: 2),
               child: Text(
                 title!,
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text2),
+                style: iosStyle.textStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: iosStyle.textSecondary,
+                ),
               ),
             ),
           if (inCard)
@@ -761,7 +825,17 @@ class GbPickerControl extends StatelessWidget {
               children: rows,
             )
           else
-            GrassBagGroupedSection(children: rows),
+            GrassBagNeutralGlassCard(
+              borderRadius: iosStyle.scaleRadius(18),
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: GbGroupedCardScope(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: rows,
+                ),
+              ),
+            ),
         ],
       );
     }
@@ -774,7 +848,7 @@ class GbPickerControl extends StatelessWidget {
         title?.isNotEmpty == true ? title! : '选择',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 15, color: t.text),
+        style: iosStyle.textStyle(fontSize: 15, color: iosStyle.text),
       ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -785,11 +859,19 @@ class GbPickerControl extends StatelessWidget {
               activeOpt.label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w400, color: t.text2),
+              style: iosStyle.textStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w400,
+                color: iosStyle.textSecondary,
+              ),
             ),
           ),
           const SizedBox(width: 4),
-          Icon(CupertinoIcons.chevron_up_chevron_down, size: 13, color: t.text3),
+          Icon(
+            CupertinoIcons.chevron_up_chevron_down,
+            size: 13,
+            color: iosStyle.textMuted,
+          ),
         ],
       ),
       onTap: onChanged != null ? () => unawaited(_openPicker(context)) : null,
@@ -875,7 +957,12 @@ class GbDatePickerControl extends StatelessWidget {
     );
   }
 
-  Widget _buildPill(BuildContext context, GrassBagTokens t, String label, VoidCallback? onTap) {
+  Widget _buildPill(
+    BuildContext context,
+    GrassBagIos27Style style,
+    String label,
+    VoidCallback? onTap,
+  ) {
     return MouseRegion(
       cursor: onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: GestureDetector(
@@ -884,16 +971,25 @@ class GbDatePickerControl extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: ShapeDecoration(
-            color: t.isDark ? const Color(0x3D767680) : const Color(0x1A767680),
-            shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(8.5)),
+            color: style.miniTheme != null
+                ? style.surfaceSecondary
+                : (style.isDark
+                    ? const Color(0x3D767680)
+                    : const Color(0x1A767680)),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(style.scaleRadius(8.5)),
+              side: style.surfaceStyle == MiniAppSurfaceStyle.outlined
+                  ? BorderSide(color: style.border, width: style.borderWidth)
+                  : BorderSide.none,
+            ),
           ),
           child: Text(
             label,
-            style: TextStyle(
+            style: style.textStyle(
               fontSize: 14.5,
               fontWeight: FontWeight.w500,
               fontFeatures: const [FontFeature.tabularFigures()],
-              color: t.text,
+              color: style.text,
             ),
           ),
         ),
@@ -903,7 +999,7 @@ class GbDatePickerControl extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final normMode = mode.toLowerCase();
     final isDateTime = normMode == 'datetime' || normMode == 'dateandtime';
     final isTimeOnly = normMode == 'time' || normMode == 'hourandminute';
@@ -917,7 +1013,7 @@ class GbDatePickerControl extends StatelessWidget {
         title?.isNotEmpty == true ? title! : '日期',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 15, color: t.text),
+        style: style.textStyle(fontSize: 15, color: style.text),
       ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -925,7 +1021,7 @@ class GbDatePickerControl extends StatelessWidget {
           if (!isTimeOnly)
             _buildPill(
               context,
-              t,
+              style,
               _formatDate(),
               onChanged != null
                   ? () => unawaited(_openSheet(context, overrideMode: CupertinoDatePickerMode.date))
@@ -935,7 +1031,7 @@ class GbDatePickerControl extends StatelessWidget {
           if (isTimeOnly || isDateTime)
             _buildPill(
               context,
-              t,
+              style,
               _formatTime(),
               onChanged != null
                   ? () => unawaited(_openSheet(context, overrideMode: CupertinoDatePickerMode.time))
@@ -1155,8 +1251,8 @@ class GbColorPickerControl extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final current = parseHex(hexColor, fallback: t.primary);
+    final style = GrassBagIos27Style.of(context);
+    final current = parseHex(hexColor, fallback: style.primary);
     final inCard = GbGroupedCardScope.isInside(context);
     return GrassBagListTile(
       contentPadding: inCard
@@ -1164,7 +1260,7 @@ class GbColorPickerControl extends StatelessWidget {
           : const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
       title: Text(
         title?.isNotEmpty == true ? title! : '颜色',
-        style: TextStyle(fontSize: 15, color: t.text),
+        style: style.textStyle(fontSize: 15, color: style.text),
       ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1175,7 +1271,7 @@ class GbColorPickerControl extends StatelessWidget {
               fontSize: 12,
               fontFamily: 'SF Mono',
               fontFamilyFallback: const ['Menlo', 'monospace'],
-              color: t.text3,
+              color: style.textMuted,
             ),
           ),
           const SizedBox(width: 9),
@@ -1202,7 +1298,7 @@ class GbColorPickerControl extends StatelessWidget {
             child: Container(
               padding: const EdgeInsets.all(2.2),
               decoration: BoxDecoration(
-                color: t.cardSolid,
+                color: style.surfaceSolid,
                 shape: BoxShape.circle,
               ),
               child: DecoratedBox(
@@ -1345,7 +1441,7 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final expanded = _isExpanded;
     final inCard = GbGroupedCardScope.isInside(context);
     final body = Column(
@@ -1367,8 +1463,13 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
               child: Row(
                 children: [
                   if (widget.icon != null) ...[
-                    Icon(widget.icon, size: 18, color: t.primary),
-                    const SizedBox(width: 9),
+                    GrassBagFrostedIconBadge(
+                      icon: widget.icon!,
+                      accent: style.primary,
+                      size: 30,
+                      iconSize: 15,
+                    ),
+                    const SizedBox(width: 10),
                   ],
                   Expanded(
                     child: widget.labelWidget ??
@@ -1378,16 +1479,19 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
                           children: [
                             Text(
                               widget.title,
-                              style: TextStyle(
+                              style: style.textStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w500,
-                                color: t.text,
+                                color: style.text,
                               ),
                             ),
                             if (widget.subtitle != null && widget.subtitle!.isNotEmpty)
                               Text(
                                 widget.subtitle!,
-                                style: TextStyle(fontSize: 12, color: t.text3),
+                                style: style.textStyle(
+                                  fontSize: 12,
+                                  color: style.textMuted,
+                                ),
                               ),
                           ],
                         ),
@@ -1399,7 +1503,7 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
                     child: Icon(
                       CupertinoIcons.chevron_right,
                       size: 14,
-                      color: expanded ? t.primary : t.text3,
+                      color: expanded ? style.primary : style.textMuted,
                     ),
                   ),
                 ],
@@ -1419,7 +1523,11 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
                     children: [
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Divider(height: 0.5, thickness: 0.5, color: t.sep),
+                        child: Divider(
+                          height: 0.5,
+                          thickness: 0.5,
+                          color: style.border,
+                        ),
                       ),
                       Padding(
                         padding: const EdgeInsets.only(bottom: 4),
@@ -1433,8 +1541,8 @@ class _GbDisclosureGroupState extends State<GbDisclosureGroup> {
       ],
     );
     if (inCard) return body;
-    return GrassBagCard(
-      borderRadius: 18,
+    return GrassBagNeutralGlassCard(
+      borderRadius: style.scaleRadius(18),
       padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
       child: GbGroupedCardScope(child: body),
     );
@@ -1509,7 +1617,8 @@ class _GbSearchBarState extends State<GbSearchBar> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
+    final isOutlined = style.surfaceStyle == MiniAppSurfaceStyle.outlined;
     return Row(
       children: [
         Expanded(
@@ -1518,12 +1627,18 @@ class _GbSearchBarState extends State<GbSearchBar> {
             height: 36,
             padding: const EdgeInsets.only(left: 11, right: 4),
             decoration: ShapeDecoration(
-              color: t.isDark ? const Color(0x36767680) : const Color(0x1A767680),
+              color: style.miniTheme != null
+                  ? (isOutlined ? style.surfaceSolid : style.surfaceSecondary)
+                  : (style.isDark
+                      ? const Color(0x36767680)
+                      : const Color(0x1A767680)),
               shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(11),
+                borderRadius: BorderRadius.circular(style.scaleRadius(11)),
                 side: BorderSide(
-                  color: _focused ? t.primary.withValues(alpha: 0.55) : Colors.transparent,
-                  width: 1.1,
+                  color: _focused
+                      ? style.primary.withValues(alpha: 0.55)
+                      : (isOutlined ? style.border : Colors.transparent),
+                  width: _focused ? 1.1 : style.borderWidth,
                 ),
               ),
             ),
@@ -1532,7 +1647,7 @@ class _GbSearchBarState extends State<GbSearchBar> {
                 Icon(
                   CupertinoIcons.search,
                   size: 16,
-                  color: _focused ? t.primary : t.text3,
+                  color: _focused ? style.primary : style.textMuted,
                 ),
                 const SizedBox(width: 6),
                 Expanded(
@@ -1542,10 +1657,18 @@ class _GbSearchBarState extends State<GbSearchBar> {
                     onChanged: widget.onChanged,
                     onSubmitted: widget.onSubmitted,
                     textInputAction: TextInputAction.search,
-                    style: TextStyle(fontSize: 15, color: t.text, letterSpacing: -0.15),
+                    style: style.textStyle(
+                      fontSize: 15,
+                      color: style.text,
+                      letterSpacing: -0.15,
+                    ),
                     decoration: InputDecoration.collapsed(
                       hintText: widget.placeholder,
-                      hintStyle: TextStyle(fontSize: 15, color: t.text3, letterSpacing: -0.15),
+                      hintStyle: style.textStyle(
+                        fontSize: 15,
+                        color: style.textMuted,
+                        letterSpacing: -0.15,
+                      ),
                     ),
                   ),
                 ),
@@ -1563,7 +1686,11 @@ class _GbSearchBarState extends State<GbSearchBar> {
                         width: 28,
                         height: 28,
                         child: Center(
-                          child: Icon(CupertinoIcons.xmark_circle_fill, size: 16, color: t.text3),
+                          child: Icon(
+                            CupertinoIcons.xmark_circle_fill,
+                            size: 16,
+                            color: style.textMuted,
+                          ),
                         ),
                       ),
                     ),
@@ -1592,10 +1719,10 @@ class _GbSearchBarState extends State<GbSearchBar> {
                         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
                         child: Text(
                           '取消',
-                          style: TextStyle(
+                          style: style.textStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w500,
-                            color: t.primary,
+                            color: style.primary,
                           ),
                         ),
                       ),
@@ -1629,7 +1756,7 @@ class GbSparklineChart extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     if (values.isEmpty) return SizedBox(height: height);
     return SizedBox(
       height: height,
@@ -1637,7 +1764,7 @@ class GbSparklineChart extends StatelessWidget {
       child: CustomPaint(
         painter: _SparklinePainter(
           values: values,
-          color: color ?? t.primary,
+          color: color ?? style.primary,
           filled: filled,
         ),
       ),
@@ -1771,15 +1898,16 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final data = widget.data;
     if (data.isEmpty) return const SizedBox.shrink();
-    final baseColor = widget.accent ?? t.primary;
+    final baseColor = widget.accent ?? style.primary;
     final normKind = widget.kind.trim().toLowerCase();
     final activeIdx = (_selectedIdx != null && _selectedIdx! < data.length) ? _selectedIdx : null;
     final totalSum = data.fold<double>(0.0, (sum, d) => sum + d.value.abs());
     final inCard = GbGroupedCardScope.isInside(context);
-    final defaultFontFamily = DefaultTextStyle.of(context).style.fontFamily;
+    final defaultFontFamily =
+        style.fontFamily ?? DefaultTextStyle.of(context).style.fontFamily;
 
     final chartBody = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1794,7 +1922,11 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                       widget.title!,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                      style: style.textStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: style.text,
+                      ),
                     ),
                   )
                 else
@@ -1803,14 +1935,15 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                     decoration: ShapeDecoration(
-                      color: (data[activeIdx].color ?? baseColor).withValues(alpha: t.isDark ? 0.24 : 0.14),
+                      color: (data[activeIdx].color ?? baseColor)
+                          .withValues(alpha: style.isDark ? 0.24 : 0.14),
                       shape: const StadiumBorder(),
                     ),
                     child: Text(
                       (normKind == 'pie' || normKind == 'donut') && totalSum > 0
                           ? '${data[activeIdx].label} · ${_fmt(data[activeIdx].value)} (${(data[activeIdx].value.abs() / totalSum * 100).toStringAsFixed(1)}%)'
                           : '${data[activeIdx].label} · ${_fmt(data[activeIdx].value)}',
-                      style: TextStyle(
+                      style: style.textStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                         fontFeatures: const [FontFeature.tabularFigures()],
@@ -1837,7 +1970,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                             data: data,
                             palette: GbMiniChartView._palette,
                             donut: normKind == 'donut',
-                            holeColor: t.cardSolid,
+                            holeColor: style.surfaceSolid,
                             selectedIndex: activeIdx,
                           ),
                         ),
@@ -1852,7 +1985,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                 activeIdx != null ? _fmt(data[activeIdx].value) : _fmt(totalSum),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
+                                style: style.textStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w700,
                                   letterSpacing: -0.3,
@@ -1861,14 +1994,17 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                       ? (data[activeIdx].color ??
                                           GbMiniChartView._palette[
                                               activeIdx % GbMiniChartView._palette.length])
-                                      : t.text,
+                                      : style.text,
                                 ),
                               ),
                               Text(
                                 activeIdx != null ? data[activeIdx].label : '总计',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 9.5, color: t.text3),
+                                style: style.textStyle(
+                                  fontSize: 9.5,
+                                  color: style.textMuted,
+                                ),
                               ),
                             ],
                           ),
@@ -1892,7 +2028,9 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                               duration: const Duration(milliseconds: 140),
                               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
                               decoration: BoxDecoration(
-                                color: activeIdx == i ? t.fill2 : Colors.transparent,
+                                color: activeIdx == i
+                                    ? style.surfaceSecondary
+                                    : Colors.transparent,
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Row(
@@ -1901,7 +2039,8 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                     width: activeIdx == i ? 10 : 8.5,
                                     height: activeIdx == i ? 10 : 8.5,
                                     decoration: BoxDecoration(
-                                      color: data[i].color ?? GbMiniChartView._palette[i % GbMiniChartView._palette.length],
+                                      color: data[i].color ??
+                                          GbMiniChartView._palette[i % GbMiniChartView._palette.length],
                                       shape: BoxShape.circle,
                                     ),
                                   ),
@@ -1911,20 +2050,20 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                       data[i].label,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
+                                      style: style.textStyle(
                                         fontSize: 12,
                                         fontWeight: activeIdx == i ? FontWeight.w600 : FontWeight.w400,
-                                        color: activeIdx == i ? t.text : t.text2,
+                                        color: activeIdx == i ? style.text : style.textSecondary,
                                       ),
                                     ),
                                   ),
                                   Text(
                                     _fmt(data[i].value),
-                                    style: TextStyle(
+                                    style: style.textStyle(
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
                                       fontFeatures: const [FontFeature.tabularFigures()],
-                                      color: t.text,
+                                      color: style.text,
                                     ),
                                   ),
                                 ],
@@ -1959,10 +2098,10 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                       painter: _SeriesChartPainter(
                         data: data,
                         color: baseColor,
-                        gridColor: t.sep.withValues(alpha: 0.55),
-                        axisLabelColor: t.text3,
+                        gridColor: style.border.withValues(alpha: 0.75),
+                        axisLabelColor: style.textMuted,
                         fontFamily: defaultFontFamily,
-                        ruleColor: t.warn,
+                        ruleColor: style.warn,
                         kind: normKind,
                         selectedIndex: activeIdx,
                         ruleValue: widget.ruleValue,
@@ -1983,10 +2122,10 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                       data[i].label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
+                      style: style.textStyle(
                         fontSize: 10.5,
                         fontWeight: activeIdx == i ? FontWeight.w700 : FontWeight.w400,
-                        color: activeIdx == i ? baseColor : t.text3,
+                        color: activeIdx == i ? baseColor : style.textMuted,
                       ),
                     ),
                   ),
@@ -2017,7 +2156,11 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             for (var g = 0; g < 3; g++)
-                              Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.45)),
+                              Divider(
+                                height: 1,
+                                thickness: 0.5,
+                                color: style.border.withValues(alpha: 0.65),
+                              ),
                           ],
                         ),
                       ),
@@ -2040,13 +2183,13 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                           _fmt(data[i].value),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
+                                          style: style.textStyle(
                                             fontSize: 10.5,
                                             fontWeight: activeIdx == i ? FontWeight.w800 : FontWeight.w600,
                                             fontFeatures: const [FontFeature.tabularFigures()],
                                             color: activeIdx == i
                                                 ? (data[i].color ?? baseColor)
-                                                : t.text2,
+                                                : style.textSecondary,
                                           ),
                                         ),
                                         const SizedBox(height: 4),
@@ -2078,9 +2221,11 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                                             barColor,
                                                           ],
                                                         ),
-                                                        borderRadius: const BorderRadius.vertical(
-                                                          top: Radius.circular(6.5),
-                                                          bottom: Radius.circular(2.5),
+                                                        borderRadius: BorderRadius.vertical(
+                                                          top: Radius.circular(
+                                                            style.scaleRadius(6.5, min: 3.0, max: 10.0),
+                                                          ),
+                                                          bottom: const Radius.circular(2.5),
                                                         ),
                                                       ),
                                                     ),
@@ -2095,10 +2240,10 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                           data[i].label,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
+                                          style: style.textStyle(
                                             fontSize: 10.5,
                                             fontWeight: activeIdx == i ? FontWeight.w700 : FontWeight.w400,
-                                            color: activeIdx == i ? t.text : t.text3,
+                                            color: activeIdx == i ? style.text : style.textMuted,
                                           ),
                                         ),
                                       ],
@@ -2120,7 +2265,7 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                 Expanded(
                                   child: Container(
                                     height: 1.3,
-                                    color: t.warn.withValues(alpha: 0.85),
+                                    color: style.warn.withValues(alpha: 0.85),
                                   ),
                                 ),
                                 if (widget.ruleLabel != null && widget.ruleLabel!.isNotEmpty)
@@ -2128,19 +2273,19 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
                                     margin: const EdgeInsets.only(left: 4),
                                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                     decoration: BoxDecoration(
-                                      color: t.cardSolid.withValues(alpha: 0.94),
+                                      color: style.surfaceSolid.withValues(alpha: 0.94),
                                       borderRadius: BorderRadius.circular(6),
                                       border: Border.all(
-                                        color: t.warn.withValues(alpha: 0.65),
+                                        color: style.warn.withValues(alpha: 0.65),
                                         width: 0.7,
                                       ),
                                     ),
                                     child: Text(
                                       widget.ruleLabel!,
-                                      style: TextStyle(
+                                      style: style.textStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.w700,
-                                        color: t.warn,
+                                        color: style.warn,
                                       ),
                                     ),
                                   ),
@@ -2162,8 +2307,8 @@ class _GbMiniChartViewState extends State<GbMiniChartView> {
         child: chartBody,
       );
     }
-    return GrassBagCard(
-      borderRadius: 18,
+    return GrassBagNeutralGlassCard(
+      borderRadius: style.scaleRadius(18),
       padding: const EdgeInsets.all(14),
       child: chartBody,
     );
@@ -2402,7 +2547,7 @@ class GbTimelineView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     if (entries.isEmpty) return const SizedBox.shrink();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2422,7 +2567,8 @@ class GbTimelineView extends StatelessWidget {
                         width: 10,
                         height: 10,
                         decoration: BoxDecoration(
-                          color: entries[i].color ?? (entries[i].completed ? t.ok : t.primary),
+                          color: entries[i].color ??
+                              (entries[i].completed ? style.ok : style.primary),
                           shape: BoxShape.circle,
                         ),
                       ),
@@ -2431,7 +2577,7 @@ class GbTimelineView extends StatelessWidget {
                           child: Container(
                             width: 1.5,
                             margin: const EdgeInsets.symmetric(vertical: 3),
-                            color: t.sep,
+                            color: style.borderStrong.withValues(alpha: 0.55),
                           ),
                         ),
                     ],
@@ -2450,20 +2596,20 @@ class GbTimelineView extends StatelessWidget {
                             Expanded(
                               child: Text(
                                 entries[i].title,
-                                style: TextStyle(
+                                style: style.textStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w600,
-                                  color: t.text,
+                                  color: style.text,
                                 ),
                               ),
                             ),
                             if (entries[i].timestamp != null && entries[i].timestamp!.isNotEmpty)
                               Text(
                                 entries[i].timestamp!,
-                                style: TextStyle(
+                                style: style.textStyle(
                                   fontSize: 11,
                                   fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: t.text3,
+                                  color: style.textMuted,
                                 ),
                               ),
                           ],
@@ -2472,7 +2618,11 @@ class GbTimelineView extends StatelessWidget {
                           const SizedBox(height: 2),
                           Text(
                             entries[i].subtitle!,
-                            style: TextStyle(fontSize: 12.2, height: 1.4, color: t.text2),
+                            style: style.textStyle(
+                              fontSize: 12.2,
+                              height: style.bodyLineHeight,
+                              color: style.textSecondary,
+                            ),
                           ),
                         ],
                       ],
@@ -2505,8 +2655,9 @@ class GbAvatarBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final bg = color ?? t.primary;
+    final style = GrassBagIos27Style.of(context);
+    final bg = color ?? style.primary;
+    final fg = style.isDark ? Color.lerp(bg, Colors.white, 0.24)! : bg;
     final cleanLabel = label.trim();
     final initials = cleanLabel.isEmpty
         ? 'GB'
@@ -2523,9 +2674,12 @@ class GbAvatarBadge extends StatelessWidget {
             width: size,
             height: size,
             decoration: BoxDecoration(
-              color: bg.withValues(alpha: t.isDark ? 0.28 : 0.16),
+              color: bg.withValues(alpha: style.isDark ? 0.18 : 0.11),
               shape: BoxShape.circle,
-              border: Border.all(color: bg.withValues(alpha: 0.4), width: 1),
+              border: Border.all(
+                color: bg.withValues(alpha: style.isDark ? 0.28 : 0.20),
+                width: style.borderWidth,
+              ),
             ),
             clipBehavior: Clip.antiAlias,
             child: (imageUrl != null && imageUrl!.trim().isNotEmpty)
@@ -2535,10 +2689,10 @@ class GbAvatarBadge extends StatelessWidget {
                     errorBuilder: (_, __, ___) => Center(
                       child: Text(
                         initials,
-                        style: TextStyle(
+                        style: style.textStyle(
                           fontSize: size * 0.36,
                           fontWeight: FontWeight.w700,
-                          color: bg,
+                          color: fg,
                         ),
                       ),
                     ),
@@ -2546,10 +2700,10 @@ class GbAvatarBadge extends StatelessWidget {
                 : Center(
                     child: Text(
                       initials,
-                      style: TextStyle(
+                      style: style.textStyle(
                         fontSize: size * 0.36,
                         fontWeight: FontWeight.w700,
-                        color: bg,
+                        color: fg,
                       ),
                     ),
                   ),
@@ -2562,9 +2716,9 @@ class GbAvatarBadge extends StatelessWidget {
                 width: (size * 0.28).clamp(8.0, 14.0),
                 height: (size * 0.28).clamp(8.0, 14.0),
                 decoration: BoxDecoration(
-                  color: t.ok,
+                  color: style.ok,
                   shape: BoxShape.circle,
-                  border: Border.all(color: t.cardSolid, width: 1.8),
+                  border: Border.all(color: style.surfaceSolid, width: 1.8),
                 ),
               ),
             ),
@@ -2605,11 +2759,11 @@ class GbVectorShape extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final fill = fillGradient == null ? (fillColor ?? t.primary) : null;
+    final style = GrassBagIos27Style.of(context);
+    final fill = fillGradient == null ? (fillColor ?? style.primary) : null;
     final norm = kind.trim().toLowerCase();
     final side = strokeWidth > 0
-        ? BorderSide(color: strokeColor ?? t.sep, width: strokeWidth)
+        ? BorderSide(color: strokeColor ?? style.border, width: strokeWidth)
         : BorderSide.none;
     final ShapeBorder shape = switch (norm) {
       'circle' => CircleBorder(side: side),
@@ -2672,12 +2826,24 @@ class _GbCodeBlockViewState extends State<GbCodeBlockView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
+    final t = style.tokens;
+    final codeBg = style.miniTheme != null
+        ? style.surfaceSecondary
+        : t.codeBg;
+    final codeBar = style.miniTheme != null
+        ? Color.alphaBlend(
+            style.border.withValues(alpha: style.isDark ? 0.35 : 0.45),
+            style.surfaceSolid,
+          )
+        : t.codeBar;
     return Container(
-      decoration: BoxDecoration(
-        color: t.codeBg,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: t.sep, width: 0.6),
+      decoration: ShapeDecoration(
+        color: codeBg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(style.scaleRadius(14)),
+          side: BorderSide(color: style.border, width: style.borderWidth),
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -2686,7 +2852,7 @@ class _GbCodeBlockViewState extends State<GbCodeBlockView> {
         children: [
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-            color: t.codeBar,
+            color: codeBar,
             child: Row(
               children: [
                 Text(
@@ -2696,7 +2862,7 @@ class _GbCodeBlockViewState extends State<GbCodeBlockView> {
                     fontWeight: FontWeight.w600,
                     fontFamily: 'SF Mono',
                     fontFamilyFallback: const ['Menlo', 'monospace'],
-                    color: t.text3,
+                    color: style.textMuted,
                   ),
                 ),
                 const Spacer(),
@@ -2716,15 +2882,15 @@ class _GbCodeBlockViewState extends State<GbCodeBlockView> {
                       Icon(
                         _copied ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
                         size: 12,
-                        color: _copied ? t.ok : t.text2,
+                        color: _copied ? style.ok : style.textSecondary,
                       ),
                       const SizedBox(width: 4),
                       Text(
                         _copied ? '已复制' : '复制',
-                        style: TextStyle(
+                        style: style.textStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
-                          color: _copied ? t.ok : t.text2,
+                          color: _copied ? style.ok : style.textSecondary,
                         ),
                       ),
                     ],
@@ -2743,7 +2909,7 @@ class _GbCodeBlockViewState extends State<GbCodeBlockView> {
                 height: 1.5,
                 fontFamily: 'SF Mono',
                 fontFamilyFallback: const ['Menlo', 'monospace'],
-                color: t.text,
+                color: style.text,
               ),
             ),
           ),
@@ -2783,16 +2949,18 @@ class _GbTtsAudioBarState extends State<GbTtsAudioBar> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GrassBagCard(
-      borderRadius: 16,
+    final style = GrassBagIos27Style.of(context);
+    return GrassBagNeutralGlassCard(
+      borderRadius: style.scaleRadius(16),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       child: Row(
         children: [
-          GrassBagSquircleIcon(
-            icon: _speaking ? CupertinoIcons.stop_fill : CupertinoIcons.speaker_2_fill,
-            color: _speaking ? t.err : t.primary,
-            size: 34,
+          GrassBagFrostedIconBadge(
+            icon: _speaking
+                ? CupertinoIcons.stop_fill
+                : CupertinoIcons.speaker_2_fill,
+            accent: _speaking ? style.error : style.primary,
+            size: 36,
             iconSize: 16,
           ),
           const SizedBox(width: 10),
@@ -2805,22 +2973,31 @@ class _GbTtsAudioBarState extends State<GbTtsAudioBar> {
                   widget.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                  style: style.textStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: style.text,
+                  ),
                 ),
                 Text(
                   widget.text,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: t.text3),
+                  style: style.textStyle(
+                    fontSize: 11.5,
+                    color: style.textMuted,
+                  ),
                 ),
               ],
             ),
           ),
           const SizedBox(width: 8),
-          GrassBagSecondaryGlassButton(
+          GrassBagIos27ActionButton(
             label: _speaking ? '停止' : '朗读',
             height: 32,
-            tier: resolveAmbientGlassTier(context),
+            variant: _speaking
+                ? GrassBagIos27ButtonStyle.destructive
+                : GrassBagIos27ButtonStyle.secondary,
             onTap: _toggle,
           ),
         ],
@@ -3142,7 +3319,7 @@ class GbQrCodeView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final matrix = data.isEmpty ? null : GbQrEncoder.encodeMatrix(data);
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -3151,13 +3328,21 @@ class GbQrCodeView extends StatelessWidget {
           width: size,
           height: size,
           padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: backgroundColor,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: t.sep, width: 0.6),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(style.scaleRadius(16)),
+              side: BorderSide(color: style.border, width: style.borderWidth),
+            ),
           ),
           child: matrix == null
-              ? Center(child: Icon(CupertinoIcons.qrcode, size: size * 0.4, color: t.text3))
+              ? Center(
+                  child: Icon(
+                    CupertinoIcons.qrcode,
+                    size: size * 0.4,
+                    color: style.textMuted,
+                  ),
+                )
               : CustomPaint(
                   painter: _QrMatrixPainter(matrix: matrix, color: foregroundColor),
                 ),
@@ -3169,7 +3354,7 @@ class GbQrCodeView extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11.5, color: t.text3),
+            style: style.textStyle(fontSize: 11.5, color: style.textMuted),
           ),
         ],
       ],
@@ -3231,22 +3416,25 @@ class GbCanvasView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(cornerRadius),
+    final style = GrassBagIos27Style.of(context);
+    final resolvedR = style.scaleRadius(cornerRadius);
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(resolvedR),
       child: Container(
         width: width ?? double.infinity,
         height: height,
-        decoration: BoxDecoration(
-          color: backgroundColor ?? t.cardSolid,
-          borderRadius: BorderRadius.circular(cornerRadius),
-          border: Border.all(color: t.sep, width: 0.6),
+        decoration: ShapeDecoration(
+          color: backgroundColor ?? style.surfaceSolid,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(resolvedR),
+            side: BorderSide(color: style.border, width: style.borderWidth),
+          ),
         ),
         child: CustomPaint(
           painter: _GbCanvasPainter(
             commands: commands,
-            defaultColor: t.primary,
-            defaultTextColor: t.text,
+            defaultColor: style.primary,
+            defaultTextColor: style.text,
           ),
         ),
       ),
@@ -3499,7 +3687,7 @@ class _GbDataTableViewState extends State<GbDataTableView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     if (widget.columns.isEmpty) return const SizedBox.shrink();
     final rows = _sortedRows;
 
@@ -3519,8 +3707,9 @@ class _GbDataTableViewState extends State<GbDataTableView> {
     }
 
     final inCard = GbGroupedCardScope.isInside(context);
-    final innerTable = ClipRRect(
-      borderRadius: BorderRadius.circular(inCard ? 12 : 16),
+    final tableRadius = style.scaleRadius(inCard ? 12 : 16);
+    final innerTable = ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(tableRadius),
       child: LayoutBuilder(
         builder: (_, box) {
             final minNeededW = widget.columns.fold<double>(
@@ -3536,9 +3725,9 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    color: t.isDark
-                        ? Colors.white.withValues(alpha: 0.055)
-                        : Colors.black.withValues(alpha: 0.032),
+                    color: style.surfaceSecondary.withValues(
+                      alpha: style.isDark ? 0.55 : 0.70,
+                    ),
                     child: Row(
                       children: [
                         for (final col in widget.columns)
@@ -3570,10 +3759,12 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                                         col.title,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
+                                        style: style.textStyle(
                                           fontSize: 12,
                                           fontWeight: FontWeight.w600,
-                                          color: _sortKey == col.key ? t.primary : t.text2,
+                                          color: _sortKey == col.key
+                                              ? style.primary
+                                              : style.textSecondary,
                                         ),
                                       ),
                                     ),
@@ -3584,7 +3775,7 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                                             ? CupertinoIcons.chevron_up
                                             : CupertinoIcons.chevron_down,
                                         size: 10.5,
-                                        color: t.primary,
+                                        color: style.primary,
                                       ),
                                     ],
                                   ],
@@ -3597,14 +3788,17 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                       ],
                     ),
                   ),
-                  Divider(height: 0.5, thickness: 0.5, color: t.sep),
+                  Divider(height: 0.5, thickness: 0.5, color: style.border),
                   if (rows.isEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 22),
                       child: Center(
                         child: Text(
                           widget.emptyText,
-                          style: TextStyle(fontSize: 13, color: t.text3),
+                          style: style.textStyle(
+                            fontSize: 13,
+                            color: style.textMuted,
+                          ),
                         ),
                       ),
                     )
@@ -3614,7 +3808,7 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                         Divider(
                           height: 0.5,
                           thickness: 0.5,
-                          color: t.sep.withValues(alpha: 0.65),
+                          color: style.border.withValues(alpha: 0.75),
                         ),
                       MouseRegion(
                         cursor: widget.onRowTap != null
@@ -3630,7 +3824,7 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                               : null,
                           child: Container(
                             color: widget.striped && rIdx.isOdd
-                                ? (t.isDark
+                                ? (style.isDark
                                     ? Colors.white.withValues(alpha: 0.028)
                                     : Colors.black.withValues(alpha: 0.018))
                                 : Colors.transparent,
@@ -3643,10 +3837,10 @@ class _GbDataTableViewState extends State<GbDataTableView> {
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                       textAlign: col.align,
-                                      style: TextStyle(
+                                      style: style.textStyle(
                                         fontSize: 13,
                                         fontFeatures: const [FontFeature.tabularFigures()],
-                                        color: t.text,
+                                        color: style.text,
                                       ),
                                     ),
                                     col,
@@ -3661,25 +3855,33 @@ class _GbDataTableViewState extends State<GbDataTableView> {
               ),
             );
             if (!needsHScroll) return tableContent;
-            return SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: tableContent,
+            return GrassBagEdgeFadeMask(
+              fadeEnd: true,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: tableContent,
+              ),
             );
           },
         ),
       );
     if (inCard) {
       return Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: t.sep.withValues(alpha: 0.55), width: 0.5),
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(tableRadius),
+            side: BorderSide(
+              color: style.border.withValues(alpha: 0.75),
+              width: style.borderWidth,
+            ),
+          ),
         ),
         child: innerTable,
       );
     }
-    return GrassBagCard(
-      borderRadius: 16,
+    return GrassBagNeutralGlassCard(
+      borderRadius: tableRadius,
       padding: EdgeInsets.zero,
       child: innerTable,
     );
@@ -3716,34 +3918,28 @@ class GbLiveActivityCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final accentColor = accent ?? t.primary;
+    final style = GrassBagIos27Style.of(context);
+    final accentColor = accent ?? style.primary;
+    final darkAccentFg = Color.lerp(accentColor, Colors.white, 0.24)!;
 
     if (compact) {
       return Center(
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8.5),
           decoration: ShapeDecoration(
-            color: const Color(0xFF000000),
+            color: const Color(0xFF0E131D),
             shape: StadiumBorder(
-              side: BorderSide(color: Colors.white.withValues(alpha: 0.14), width: 0.7),
+              side: BorderSide(color: Colors.white.withValues(alpha: 0.14), width: 0.5),
             ),
-            shadows: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.36),
-                blurRadius: 18,
-                offset: const Offset(0, 7),
-              ),
-            ],
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 15.5, color: accentColor),
+              Icon(icon, size: 15.5, color: darkAccentFg),
               const SizedBox(width: 8),
               Text(
                 leadingText?.isNotEmpty == true ? leadingText! : title,
-                style: const TextStyle(
+                style: style.textStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                   letterSpacing: -0.15,
@@ -3754,11 +3950,11 @@ class GbLiveActivityCard extends StatelessWidget {
                 const SizedBox(width: 18),
                 Text(
                   trailingText!,
-                  style: TextStyle(
+                  style: style.textStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
                     fontFeatures: const [FontFeature.tabularFigures()],
-                    color: accentColor,
+                    color: darkAccentFg,
                   ),
                 ),
               ],
@@ -3770,17 +3966,12 @@ class GbLiveActivityCard extends StatelessWidget {
 
     return Container(
       padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0E1117),
-        borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 0.8),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.24),
-            blurRadius: 18,
-            offset: const Offset(0, 8),
-          ),
-        ],
+      decoration: ShapeDecoration(
+        color: const Color(0xFF141B27),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(style.scaleRadius(24)),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.12), width: 0.5),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3789,13 +3980,20 @@ class GbLiveActivityCard extends StatelessWidget {
           Row(
             children: [
               Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: accentColor.withValues(alpha: 0.22),
-                  borderRadius: BorderRadius.circular(11),
+                width: 36,
+                height: 36,
+                alignment: Alignment.center,
+                decoration: ShapeDecoration(
+                  color: accentColor.withValues(alpha: 0.16),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(style.scaleRadius(11)),
+                    side: BorderSide(
+                      color: accentColor.withValues(alpha: 0.24),
+                      width: 0.5,
+                    ),
+                  ),
                 ),
-                child: Icon(icon, size: 18, color: accentColor),
+                child: Icon(icon, size: 17, color: darkAccentFg),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -3807,7 +4005,7 @@ class GbLiveActivityCard extends StatelessWidget {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: style.textStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.w700,
                         color: Colors.white,
@@ -3818,7 +4016,7 @@ class GbLiveActivityCard extends StatelessWidget {
                         subtitle!,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
+                        style: style.textStyle(
                           fontSize: 11.5,
                           color: Colors.white.withValues(alpha: 0.65),
                         ),
@@ -3829,23 +4027,32 @@ class GbLiveActivityCard extends StatelessWidget {
               if (trailingText != null && trailingText!.isNotEmpty)
                 Text(
                   trailingText!,
-                  style: TextStyle(
+                  style: style.textStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
                     fontFeatures: const [FontFeature.tabularFigures()],
-                    color: accentColor,
+                    color: darkAccentFg,
                   ),
                 )
               else if (badge != null && badge!.isNotEmpty)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: ShapeDecoration(
-                    color: accentColor.withValues(alpha: 0.22),
-                    shape: const StadiumBorder(),
+                    color: accentColor.withValues(alpha: 0.18),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: accentColor.withValues(alpha: 0.28),
+                        width: 0.5,
+                      ),
+                    ),
                   ),
                   child: Text(
                     badge!,
-                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: accentColor),
+                    style: style.textStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: darkAccentFg,
+                    ),
                   ),
                 ),
             ],
@@ -3860,7 +4067,7 @@ class GbLiveActivityCard extends StatelessWidget {
                 value: v,
                 height: 6,
                 trackColor: Colors.white.withValues(alpha: 0.14),
-                color: accentColor,
+                color: darkAccentFg,
               ),
             ),
           ],
@@ -3868,7 +4075,10 @@ class GbLiveActivityCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               leadingText!,
-              style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.72)),
+              style: style.textStyle(
+                fontSize: 11.5,
+                color: Colors.white.withValues(alpha: 0.72),
+              ),
             ),
           ],
         ],
@@ -4044,8 +4254,13 @@ class _GbCountdownTimerTextState extends State<GbCountdownTimerText> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final baseStyle = widget.style ?? TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: t.text);
+    final style = GrassBagIos27Style.of(context);
+    final baseStyle = widget.style ??
+        style.textStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+          color: style.text,
+        );
     return Text(
       _format(),
       style: baseStyle.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
@@ -4075,8 +4290,8 @@ class GbRatingStars extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    final starColor = color ?? const Color(0xFFFFCC00);
+    final style = GrassBagIos27Style.of(context);
+    final starColor = color ?? style.warn;
     final count = max.clamp(1, 10);
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -4097,7 +4312,9 @@ class GbRatingStars extends StatelessWidget {
                 child: Icon(
                   i <= value ? CupertinoIcons.star_fill : CupertinoIcons.star,
                   size: size,
-                  color: i <= value ? starColor : t.text3.withValues(alpha: 0.45),
+                  color: i <= value
+                      ? starColor
+                      : style.textMuted.withValues(alpha: 0.45),
                 ),
               ),
             ),

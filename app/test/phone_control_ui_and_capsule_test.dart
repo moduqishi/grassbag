@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_ios27_primitives.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/settings/phone_control_view.dart';
@@ -567,14 +568,23 @@ void main() {
                                 isDark: false,
                                 child: Container(
                                   color: const Color(0xFFF2F6FB),
-                                  child: Column(
+                                  child: Stack(
                                     children: [
-                                      const _FakeIosAppBar(title: '操控手机'),
-                                      Expanded(
+                                      const Positioned.fill(
                                         child: SingleChildScrollView(
-                                          physics: const NeverScrollableScrollPhysics(),
-                                          padding: const EdgeInsets.fromLTRB(14, 6, 14, 18),
-                                          child: const PhoneControlView(isAndroidOverride: true),
+                                          physics: NeverScrollableScrollPhysics(),
+                                          padding: EdgeInsets.fromLTRB(14, 72, 14, 18),
+                                          child: PhoneControlView(isAndroidOverride: true),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        top: 0,
+                                        left: 0,
+                                        right: 0,
+                                        child: GrassBagUnifiedHeader(
+                                          title: '操控手机',
+                                          tier: GrassBagGlassTier.frosted,
+                                          onBack: () {},
                                         ),
                                       ),
                                     ],

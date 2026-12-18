@@ -148,51 +148,52 @@ internal object LiquidGlassOverlayKit {
         val inkSecondary = (if (isDark) "#B2C2CF" else "#495E6D").toColorInt()
         val inkTertiary = (if (isDark) "#7C90A0" else "#748999").toColorInt()
 
-        // Calibrated self-contained translucent iOS 27 Liquid Glass alpha: airy deep-ocean / pearl
-        // frosted glass with crisp WCAG AAA legibility over white or black apps, never using
-        // window-level `FLAG_BLUR_BEHIND` (which blurs the full screen on Android 12+ OEMs).
+        // Calibrated translucent iOS 27 Liquid Glass fallback alpha (when hardware blur is unavailable);
+        // when Android 12+ real clipped window background blur is active, LiquidGlassSurfaceView
+        // automatically opens up translucency further so live blurred content glows right through!
         val alphaTop = when {
-            isDark && intensity == 0 -> 226
-            isDark && intensity == 1 -> 208
-            isDark -> 196
-            intensity == 0 -> 236
-            intensity == 1 -> 222
-            else -> 210
+            isDark && intensity == 0 -> 196
+            isDark && intensity == 1 -> 182
+            isDark -> 168
+            intensity == 0 -> 216
+            intensity == 1 -> 200
+            else -> 184
         }
-        val alphaBottom = (alphaTop + 8).coerceAtMost(242)
+        val alphaBottom = (alphaTop + 8).coerceAtMost(224)
 
-        val baseTop = (if (isDark) "#131D29" else "#FBFDFF").toColorInt()
-        val baseBottom = (if (isDark) "#0B121B" else "#EEF4FA").toColorInt()
+        val baseTop = (if (isDark) "#0E131D" else "#FBFDFF").toColorInt()
+        val baseBottom = (if (isDark) "#090D15" else "#EDF4FB").toColorInt()
 
         val surfaceFillTop = ColorUtils.setAlphaComponent(baseTop, alphaTop)
         val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
 
         val innerPillFill = if (isDark) {
-            Color.argb(30, 255, 255, 255)
+            Color.argb(34, 255, 255, 255)
         } else {
-            Color.argb(18, 13, 38, 56)
+            Color.argb(18, 12, 32, 52)
         }
         val innerPillStroke = if (isDark) {
-            Color.argb(46, 255, 255, 255)
+            Color.argb(42, 255, 255, 255)
         } else {
-            Color.argb(26, 15, 29, 38)
+            Color.argb(24, 15, 29, 38)
         }
 
-        // Restrained uniform iOS 27 hairline border tokens (zero harsh 45° diagonal plastic glare)
+        // Apple iOS 27 specular glass rim tokens: delicate top skylight catch tapering cleanly
+        // into whisper-thin translucent side/bottom edge (zero harsh white box, zero 45° slash)
         val rimHighlight = if (isDark) {
-            Color.argb(66, 240, 248, 255)
+            Color.argb(88, 245, 250, 255)
         } else {
-            Color.argb(215, 255, 255, 255)
+            Color.argb(235, 255, 255, 255)
         }
         val rimMid = if (isDark) {
-            Color.argb(40, 220, 236, 250)
+            Color.argb(36, 224, 238, 255)
         } else {
-            Color.argb(32, 14, 30, 50)
+            Color.argb(36, 14, 30, 50)
         }
         val rimShade = if (isDark) {
-            Color.argb(28, 210, 228, 245)
+            Color.argb(26, 210, 228, 248)
         } else {
-            Color.argb(40, 14, 30, 50)
+            Color.argb(46, 14, 30, 50)
         }
         val hairlineDivider = if (isDark) {
             Color.argb(30, 230, 244, 255)
@@ -295,12 +296,14 @@ internal object LiquidGlassOverlayKit {
             // Restrained ambient status mist near left indicator (zero diagonal reflection slash)
             float2 auraOrigin = float2(min(uSize.x * 0.14, 26.0), uSize.y * 0.5);
             float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 140.0), 42.0);
-            float auraFalloff = exp(-auraDist * 2.4) * uAuraStrength;
-            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.14)));
+            float auraFalloff = exp(-auraDist * 2.6) * uAuraStrength;
+            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.12)));
 
-            // Ultra-subtle even vertical frosted depth (no 45°/135° diagonal glare)
-            float topMist = (1.0 - smoothstep(0.0, 0.36, v)) * (uIsDark > 0.5 ? 0.032 : 0.065);
-            body.rgb += half(topMist);
+            // Curved upper optical meniscus skylight (pure vertical, zero 45° diagonal glare)
+            float topMeniscus = (1.0 - smoothstep(0.0, 0.28, v)) * (uIsDark > 0.5 ? 0.055 : 0.11);
+            // Delicate refractive inner glass rim catching ambient light near the outer 3px edge
+            float innerEdgeRefract = smoothstep(-3.8, -0.6, d) * (1.0 - smoothstep(0.35, 1.0, v)) * (uIsDark > 0.5 ? 0.075 : 0.14);
+            body.rgb += half(topMeniscus + innerEdgeRefract);
 
             return half4(body.rgb * half(edgeCoverage), body.a * half(edgeCoverage));
         }
@@ -367,6 +370,32 @@ internal object LiquidGlassOverlayKit {
                 }
             }
 
+        /**
+         * True when Android 12+ (`API 31+`) clipped hardware background blur
+         * (`Window.setBackgroundBlurRadius`) is actively blurring the live screen behind this
+         * rounded surface. Opens glass fill translucency so blurred content refracts naturally.
+         */
+        var hardwareBlurActive: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    rebuildShaders(width.toFloat(), height.toFloat())
+                    invalidate()
+                }
+            }
+
+        private fun resolvedSurfaceTopColor(): Int {
+            if (!hardwareBlurActive) return palette.surfaceFillTop
+            val targetAlpha = if (palette.isDark) 142 else 166
+            return ColorUtils.setAlphaComponent(palette.surfaceFillTop, targetAlpha)
+        }
+
+        private fun resolvedSurfaceBottomColor(): Int {
+            if (!hardwareBlurActive) return palette.surfaceFillBottom
+            val targetAlpha = if (palette.isDark) 158 else 182
+            return ColorUtils.setAlphaComponent(palette.surfaceFillBottom, targetAlpha)
+        }
+
         /** `0f..1f` progressive Brick-Rose hold-to-stop ring drawn concentrically inside the rim. */
         var holdStopProgress: Float = 0f
             set(value) {
@@ -427,8 +456,8 @@ internal object LiquidGlassOverlayKit {
             val auraColor = palette.statusColor(auraTone)
             fallbackFillShader = LinearGradient(
                 0f, 0f, 0f, h,
-                palette.surfaceFillTop,
-                palette.surfaceFillBottom,
+                resolvedSurfaceTopColor(),
+                resolvedSurfaceBottomColor(),
                 Shader.TileMode.CLAMP
             )
             fallbackAuraShader = if (auraStrength > 0.02f) {
@@ -483,8 +512,8 @@ internal object LiquidGlassOverlayKit {
                 drewShader = runCatching {
                     shader.setFloatUniform("uSize", w, h)
                     shader.setFloatUniform("uRadius", r)
-                    setHalf4Color(shader, "uTopColor", palette.surfaceFillTop)
-                    setHalf4Color(shader, "uBottomColor", palette.surfaceFillBottom)
+                    setHalf4Color(shader, "uTopColor", resolvedSurfaceTopColor())
+                    setHalf4Color(shader, "uBottomColor", resolvedSurfaceBottomColor())
                     setHalf4Color(shader, "uAuraColor", auraColor)
                     shader.setFloatUniform("uAuraStrength", auraStrength)
                     shader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
@@ -602,6 +631,14 @@ internal object LiquidGlassOverlayKit {
                 }
             }
 
+        var isPrimarySolid: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
         var highlightColorOverride: Int? = null
             set(value) {
                 if (field != value) {
@@ -663,6 +700,10 @@ internal object LiquidGlassOverlayKit {
             }
 
             val fillColor = when {
+                isPrimarySolid -> ColorUtils.setAlphaComponent(
+                    highlightColorOverride ?: palette.accent,
+                    if (pressedVisual) 215 else 245
+                )
                 isDestructive -> ColorUtils.setAlphaComponent(
                     palette.rose,
                     if (pressedVisual) 68 else if (palette.isDark) 48 else 34
@@ -679,6 +720,7 @@ internal object LiquidGlassOverlayKit {
             }
 
             val strokeColor = when {
+                isPrimarySolid -> ColorUtils.setAlphaComponent(Color.WHITE, 96)
                 isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 130 else 96)
                 isHighlighted || highlightColorOverride != null ->
                     ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 132 else 98)
@@ -693,6 +735,7 @@ internal object LiquidGlassOverlayKit {
             canvas.drawCircle(cx, cy, radius - strokePaint.strokeWidth * 0.5f, strokePaint)
 
             val iconColor = when {
+                isPrimarySolid -> Color.WHITE
                 isDestructive -> palette.rose
                 highlightColorOverride != null -> highlightColorOverride!!
                 isHighlighted -> palette.amber
@@ -754,6 +797,19 @@ internal object LiquidGlassOverlayKit {
 
         var medallionDiameterDp: Float = 34f
 
+        /**
+         * When true, renders a minimal Apple Intelligence luminous breathing dot (pure soft radial
+         * glow + crisp pearl-tinted core, zero heavy outer circle or orbiting dot) for the ultra-sleek
+         * 38dp floating capsule. Defaults to `false` so docked orbs and existing callers keep full emblem.
+         */
+        var minimalDotMode: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -771,6 +827,32 @@ internal object LiquidGlassOverlayKit {
 
             val statusCol = palette.statusColor(tone)
             val breath = 0.5f + 0.5f * sin(pulsePhase * Math.PI.toFloat() * 2f)
+
+            if (minimalDotMode) {
+                // Ultra-clean Apple Intelligence breathing beacon (no clunky ring or double-dot)
+                val coreR = dpF(context, 4.1f + 0.55f * breath)
+                val haloR = dpF(context, 8.2f + 2.0f * breath)
+                bgPaint.shader = RadialGradient(
+                    cx,
+                    cy,
+                    haloR,
+                    intArrayOf(
+                        ColorUtils.setAlphaComponent(statusCol, (115 + 55 * breath).roundToInt()),
+                        ColorUtils.setAlphaComponent(statusCol, (34 + 24 * breath).roundToInt()),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.52f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, haloR, bgPaint)
+                bgPaint.shader = null
+                bgPaint.color = statusCol
+                canvas.drawCircle(cx, cy, coreR, bgPaint)
+                // Tiny pearlescent specular pinpoint at top-center of core dot
+                bgPaint.color = Color.argb(170, 255, 255, 255)
+                canvas.drawCircle(cx - coreR * 0.18f, cy - coreR * 0.24f, coreR * 0.34f, bgPaint)
+                return
+            }
 
             // Outer breathing halo when actively executing or waiting
             if (tone == StatusTone.ACTIVE || tone == StatusTone.TAKEOVER || tone == StatusTone.WAITING) {

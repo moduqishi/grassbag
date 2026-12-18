@@ -4,9 +4,12 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.view.ContextThemeWrapper
+import android.view.Window
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -122,8 +125,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
         // Sleek iOS 27 Dynamic-Island-inspired compact capsule docked at the top safe edge.
         private const val CAPSULE_HEIGHT_DP = 38f
         private const val CAPSULE_RADIUS_DP = 19f
-        private const val INPUT_DOCK_MIN_HEIGHT_DP = 48f
-        private const val INPUT_DOCK_RADIUS_DP = 24f
+        private const val INPUT_DOCK_MIN_HEIGHT_DP = 50f
+        private const val INPUT_DOCK_RADIUS_DP = 25f
+        private const val HARDWARE_BLUR_RADIUS_DP = 28f
         private const val ORB_SIZE_DP = 40f
         private const val SCREEN_MARGIN_DP = 10f
         private const val TOP_DOCK_MARGIN_DP = 6f
@@ -221,6 +225,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
     // Live views & window handles (accessed on main thread)
     private var palette: LiquidGlassOverlayKit.GlassPalette = LiquidGlassOverlayKit.readPalette(appContext)
     private var hudWindowManager: WindowManager? = null
+    private var hudDialog: Dialog? = null
+    private var hudWindowBgDrawable: GradientDrawable? = null
+    private var hudHardwareBlurActive: Boolean = false
     private var hudLayoutParams: WindowManager.LayoutParams? = null
     private var hudRootSurface: LiquidGlassOverlayKit.LiquidGlassSurfaceView? = null
     private var hudContentColumn: LinearLayout? = null
@@ -638,8 +645,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private fun applyHideForGestureOnMain(hide: Boolean): Boolean {
         if (hiddenForGesture == hide) return false
         hiddenForGesture = hide
-        hudRootSurface?.let { v ->
-            v.visibility = if (hide || hiddenForScreenshot) View.INVISIBLE else View.VISIBLE
+        if (hudRootSurface != null) {
+            applyHudVisualVisibility(hidden = hide || hiddenForScreenshot)
             updateHudTouchableFlags()
             return true
         }
@@ -698,8 +705,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
         if (hiddenForScreenshot == hide) return false
         hiddenForScreenshot = hide
         var touched = false
-        hudRootSurface?.let { v ->
-            v.visibility = if (hide || hiddenForGesture) View.INVISIBLE else View.VISIBLE
+        if (hudRootSurface != null) {
+            applyHudVisualVisibility(hidden = hide || hiddenForGesture)
             touched = true
         }
         fxCanvasView?.let { v ->
@@ -710,6 +717,48 @@ class PhoneOverlayController private constructor(private val appContext: Context
             ensurePulseLoopRunning()
         }
         return touched
+    }
+
+    private fun applyHudVisualVisibility(hidden: Boolean) {
+        val vis = if (hidden) View.INVISIBLE else View.VISIBLE
+        hudRootSurface?.visibility = vis
+        hudDialog?.window?.let { win ->
+            win.decorView.visibility = vis
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hudHardwareBlurActive) {
+                runCatching {
+                    win.setBackgroundBlurRadius(if (hidden) 0 else dp(HARDWARE_BLUR_RADIUS_DP))
+                }
+            }
+        }
+    }
+
+    private fun applyHudCornerRadius(radiusPx: Float) {
+        hudRootSurface?.cornerRadiusPx = radiusPx
+        hudWindowBgDrawable?.cornerRadius = radiusPx
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hudHardwareBlurActive) {
+            val hidden = hiddenForScreenshot || hiddenForGesture
+            runCatching {
+                hudDialog?.window?.setBackgroundBlurRadius(if (hidden) 0 else dp(HARDWARE_BLUR_RADIUS_DP))
+            }
+        }
+    }
+
+    private fun applyHudWindowLayout(lp: WindowManager.LayoutParams) {
+        val dlg = hudDialog
+        if (dlg != null) {
+            runCatching {
+                val win = dlg.window
+                if (win != null) {
+                    LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
+                    win.attributes = lp
+                }
+            }
+            return
+        }
+        val wm = hudWindowManager ?: return
+        val surface = hudRootSurface ?: return
+        LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
+        runCatching { wm.updateViewLayout(surface, lp) }
     }
 
     fun hideHud() {
@@ -1019,8 +1068,83 @@ class PhoneOverlayController private constructor(private val appContext: Context
         refreshHudControlsState()
         computeAndApplyHudLayoutParams(lp, metrics, forceExactWidth = true)
 
-        runCatching {
-            host.wm.addView(surface, lp)
+        val reportedBlurEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { host.wm.isCrossWindowBlurEnabled }.getOrDefault(false)
+
+        var mountedViaDialog = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            mountedViaDialog = runCatching {
+                val themedCtx = ContextThemeWrapper(host.context, android.R.style.Theme_Translucent_NoTitleBar)
+                val bgDrawable = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(Color.TRANSPARENT)
+                    cornerRadius = surface.cornerRadiusPx
+                }
+                val dlg = object : Dialog(themedCtx, android.R.style.Theme_Translucent_NoTitleBar) {
+                    override fun onTouchEvent(event: MotionEvent): Boolean {
+                        if (inputController.isInputOpen && event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                            dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
+                            return true
+                        }
+                        return super.onTouchEvent(event)
+                    }
+                }
+                dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                dlg.setCancelable(false)
+                dlg.setCanceledOnTouchOutside(false)
+                // Install content view FIRST so PhoneWindow creates mDecor before setBackgroundBlurRadius!
+                dlg.setContentView(
+                    surface,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                val win = dlg.window ?: error("Dialog window unavailable")
+                win.setType(host.windowType)
+                win.setDimAmount(0f)
+                win.clearFlags(
+                    WindowManager.LayoutParams.FLAG_DIM_BEHIND or
+                        WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                )
+                win.setBackgroundDrawable(bgDrawable)
+                win.setBackgroundBlurRadius(
+                    if (hiddenForScreenshot || hiddenForGesture) 0 else dp(HARDWARE_BLUR_RADIUS_DP)
+                )
+                surface.elevation = 0f
+                surface.hardwareBlurActive = true
+                win.attributes = lp
+                dlg.show()
+                win.attributes = lp
+                hudDialog = dlg
+                hudWindowBgDrawable = bgDrawable
+                hudHardwareBlurActive = true
+                Log.i(TAG, "Mounted Liquid Glass HUD via API 31+ hardware-blur Dialog (reportedCrossWindowBlur=$reportedBlurEnabled)")
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "Hardware-blur Dialog overlay fallback to WindowManager: ${err.message}")
+                (surface.parent as? android.view.ViewGroup)?.removeView(surface)
+                surface.hardwareBlurActive = false
+                hudDialog = null
+                hudWindowBgDrawable = null
+                hudHardwareBlurActive = false
+            }.getOrDefault(false)
+        }
+
+        val mountedOk = if (mountedViaDialog) {
+            true
+        } else {
+            surface.hardwareBlurActive = false
+            hudHardwareBlurActive = false
+            runCatching {
+                host.wm.addView(surface, lp)
+                true
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to add Liquid Glass Capsule window: ${err.message}")
+            }.getOrDefault(false)
+        }
+
+        if (mountedOk) {
             hudWindowManager = host.wm
             hudLayoutParams = lp
             hudAttached = true
@@ -1036,8 +1160,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 .setInterpolator(OvershootInterpolator(0.9f))
                 .start()
             ensurePulseLoopRunning()
-        }.onFailure { err ->
-            Log.e(TAG, "Failed to add Liquid Glass Capsule window: ${err.message}")
+        } else {
             hudRootSurface = null
             hudAttached = false
         }
@@ -1051,14 +1174,11 @@ class PhoneOverlayController private constructor(private val appContext: Context
     }
 
     private fun updateHudTouchableFlags() {
-        val wm = hudWindowManager ?: return
-        val surface = hudRootSurface ?: return
         val lp = hudLayoutParams ?: return
         val nextFlags = baseHudWindowFlags()
         if (lp.flags != nextFlags) {
             lp.flags = nextFlags
-            LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
-            runCatching { wm.updateViewLayout(surface, lp) }
+            applyHudWindowLayout(lp)
         }
     }
 
@@ -1295,16 +1415,17 @@ class PhoneOverlayController private constructor(private val appContext: Context
         inputEditText = edit
         row.addView(edit)
 
-        // Compact primary Send button (32dp disc inside 38x38dp touch target)
+        // Compact primary Send button (32dp glowing accent disc with crisp white upward arrow)
         val sendBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
             glyph = LiquidGlassOverlayKit.Glyph.SEND,
             isDestructive = false,
-            discDiameterDp = 30f
+            discDiameterDp = 32f
         ).apply {
+            isPrimarySolid = true
             highlightColorOverride = palette.accent
-            layoutParams = LinearLayout.LayoutParams(dp(36f), dp(36f))
+            layoutParams = LinearLayout.LayoutParams(dp(38f), dp(38f))
             contentDescription = "发送补充要求"
             setOnClickListener {
                 LiquidGlassOverlayKit.performTickHaptic(this)
@@ -1363,10 +1484,13 @@ class PhoneOverlayController private constructor(private val appContext: Context
             setPadding(dp(4f), 0, dp(4f), 0)
         }
 
-        // Left: Compact Breathing State/App Medallion (`26dp` inside `34x38dp` target -> tap folds to Edge Orb; drag moves Capsule)
+        // Left: Minimal Apple Intelligence luminous breathing dot (`tap` folds to Edge Orb; `drag` moves Capsule)
         val medallion = LiquidGlassOverlayKit.StateMedallionView(ctx, palette).apply {
-            medallionDiameterDp = 26f
-            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(CAPSULE_HEIGHT_DP))
+            minimalDotMode = true
+            medallionDiameterDp = 18f
+            layoutParams = LinearLayout.LayoutParams(dp(26f), dp(CAPSULE_HEIGHT_DP)).apply {
+                marginStart = dp(4f)
+            }
             contentDescription = "收起为侧边小标签"
         }
         attachCapsuleDragOrClickGesture(medallion) {
@@ -1376,18 +1500,18 @@ class PhoneOverlayController private constructor(private val appContext: Context
         capsuleMedallion = medallion
         row.addView(medallion)
 
-        // Middle: Crisp Single-line Status Label + Micro Chevron (`tap` toggles Capsule <-> Control Card; `drag` moves Capsule)
+        // Middle: Crisp Single-line Status Label (`tap` toggles Capsule <-> Control Card; `drag` moves Capsule)
         val centerBox = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            setPadding(dp(3f), 0, dp(4f), 0)
+            setPadding(dp(2f), 0, dp(6f), 0)
         }
 
         val actionTv = TextView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(palette.inkPrimary)
@@ -1396,9 +1520,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
         centerBox.addView(actionTv)
 
         val chevron = ChevronIndicatorView(ctx, palette).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply {
-                marginStart = dp(3f)
+            layoutParams = LinearLayout.LayoutParams(dp(11f), dp(11f)).apply {
+                marginStart = dp(4f)
             }
+            visibility = View.GONE
         }
         capsuleChevronView = chevron
         centerBox.addView(chevron)
@@ -1414,15 +1539,15 @@ class PhoneOverlayController private constructor(private val appContext: Context
         capsuleCenterBox = centerBox
         row.addView(centerBox)
 
-        // Right Control 1: Sleek Keyboard / Supplement Instruction Button (`28dp` inside `35x38dp` target)
+        // Right Control 1: Sleek Keyboard / Supplement Instruction Button (`26dp` inside `32x38dp` target)
         val kbBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
             glyph = LiquidGlassOverlayKit.Glyph.KEYBOARD,
             isDestructive = false,
-            discDiameterDp = 28f
+            discDiameterDp = 26f
         ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(35f), dp(CAPSULE_HEIGHT_DP))
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(CAPSULE_HEIGHT_DP))
             contentDescription = "打开键盘补充要求"
             setOnClickListener {
                 LiquidGlassOverlayKit.performTickHaptic(this)
@@ -1432,15 +1557,17 @@ class PhoneOverlayController private constructor(private val appContext: Context
         capsuleKeyboardBtn = kbBtn
         row.addView(kbBtn)
 
-        // Right Control 2 (ALWAYS Rightmost!): Restrained Brick-Rose Stop Disc (`28dp` inside `35x38dp` target)
+        // Right Control 2 (ALWAYS Rightmost!): Restrained Brick-Rose Stop Disc (`26dp` inside `32x38dp` target)
         val stopBtn = LiquidGlassOverlayKit.ConcentricDiscButton(
             context = ctx,
             palette = palette,
             glyph = LiquidGlassOverlayKit.Glyph.STOP,
             isDestructive = true,
-            discDiameterDp = 28f
+            discDiameterDp = 26f
         ).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(35f), dp(CAPSULE_HEIGHT_DP))
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(CAPSULE_HEIGHT_DP)).apply {
+                marginEnd = dp(2f)
+            }
             contentDescription = "立即停止操控"
             setOnClickListener {
                 triggerEmergencyStopFromOverlay(this)
@@ -1499,7 +1626,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         lp.softInputMode = plan.softInputMode
         LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
         computeAndApplyHudLayoutParams(lp, metrics, forceExactWidth = true)
-        runCatching { wm.updateViewLayout(surface, lp) }
+        applyHudWindowLayout(lp)
         updateEdgeGlowMode()
 
         // Smooth tactile pop-in right above the soft keyboard
@@ -1515,12 +1642,44 @@ class PhoneOverlayController private constructor(private val appContext: Context
         val edit = inputEditText ?: return
         edit.setText("")
         edit.requestFocus()
-        edit.post {
-            if (!hudAttached || !inputController.isInputOpen) return@post
+        showSoftKeyboardReliably(edit, surface)
+    }
+
+    private fun showSoftKeyboardReliably(edit: EditText, surface: View) {
+        fun triggerIme() {
+            if (!hudAttached || !inputController.isInputOpen) return
+            edit.requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { edit.windowInsetsController?.show(WindowInsets.Type.ime()) }
+            }
             runCatching {
                 val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
             }
+        }
+
+        if (surface.hasWindowFocus()) {
+            edit.post { triggerIme() }
+        } else {
+            val vto = surface.viewTreeObserver
+            val focusListener = object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+                override fun onWindowFocusChanged(hasFocus: Boolean) {
+                    if (hasFocus) {
+                        runCatching {
+                            if (vto.isAlive) vto.removeOnWindowFocusChangeListener(this)
+                        }
+                        edit.post { triggerIme() }
+                    }
+                }
+            }
+            runCatching { vto.addOnWindowFocusChangeListener(focusListener) }
+            // Deterministic fallback in case window focus already transitioned asynchronously.
+            mainHandler.postDelayed({
+                runCatching {
+                    if (vto.isAlive) vto.removeOnWindowFocusChangeListener(focusListener)
+                }
+                triggerIme()
+            }, 140L)
         }
     }
 
@@ -1578,19 +1737,24 @@ class PhoneOverlayController private constructor(private val appContext: Context
             applyFormVisibilityImmediate(hudForm)
             refreshHudControlsState()
             computeAndApplyHudLayoutParams(lp, readScreenMetrics(wm), forceExactWidth = true)
-            runCatching { wm.updateViewLayout(surface, lp) }
+            applyHudWindowLayout(lp)
         }
 
         // Step 3: Release suspension latch & emit onSupplementInputStateChanged(active = false)
         if (plan.resumePhoneAutomation) {
             SafetyGate.setSupplementInputActive(false)
         }
-        updateEdgeGlowMode()
 
-        // Step 4: Show brief confirmation feedback and dispatch supplement instruction AFTER
-        // IME dismissal animation finishes so AI's next screenshot/tap sees 0% keyboard obstruction!
+        // Step 4: Trigger brief Emerald Shimmer Pulse + confirmation feedback, and dispatch
+        // supplement instruction AFTER IME dismissal animation completes so AI sees 0% keyboard!
         val dispatchText = plan.dispatchText
         if (dispatchText != null) {
+            if (SafetyGate.isShowEdgeAurora()) {
+                ensureOrUpdateFxLayer(forTransientFx = true)
+                fxCanvasView?.setGlowMode(EdgeGlowStateEngine.GlowMode.SUPPLEMENT_SENT_PULSE)
+            } else {
+                updateEdgeGlowMode()
+            }
             showSupplementFeedback("✓ 已补充给 AI")
             val activeSessionId = SafetyGate.activePhoneSessionIds().firstOrNull()
             val timestampMs = System.currentTimeMillis()
@@ -1604,6 +1768,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
                     runCatching { listener(event) }
                 }
             }, plan.dispatchDelayMs.coerceAtLeast(0L))
+        } else {
+            updateEdgeGlowMode()
         }
     }
 
@@ -1669,7 +1835,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                         val maxTopY = (metrics.height - metrics.safeBottom - dp(SCREEN_MARGIN_DP) - boxH)
                             .coerceAtLeast(minTopY)
                         lp.y = (startBottomOffset + dy.roundToInt()).coerceIn(minTopY, maxTopY)
-                        runCatching { wm.updateViewLayout(surface, lp) }
+                        applyHudWindowLayout(lp)
                         publishHudBoundsFromParams(lp, metrics, surface.width, surface.height)
                     }
                     true
@@ -1791,7 +1957,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                             metrics.safeTop + dp(ORB_MARGIN_DP),
                             (metrics.height - metrics.safeBottom - orbPx - dp(ORB_MARGIN_DP)).coerceAtLeast(metrics.safeTop)
                         )
-                        runCatching { wm.updateViewLayout(surface, lp) }
+                        applyHudWindowLayout(lp)
                         publishHudBoundsFromParams(lp, metrics, orbPx, orbPx)
                     }
                     true
@@ -1949,7 +2115,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         applyFormVisibilityImmediate(targetForm)
         refreshHudControlsState()
         computeAndApplyHudLayoutParams(lp, metrics, forceExactWidth = prevForm == PhoneOverlayGeometry.HudForm.ORB)
-        runCatching { wm.updateViewLayout(surface, lp) }
+        applyHudWindowLayout(lp)
         updateOrbSystemGestureExclusion(surface)
 
         // Subtle tactile scale spring on morph
@@ -1973,7 +2139,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 inputDockRow?.visibility = View.GONE
                 orbMedallion?.visibility = View.GONE
                 capsuleChevronView?.expanded = false
-                hudRootSurface?.cornerRadiusPx = dpF(CAPSULE_RADIUS_DP)
+                capsuleChevronView?.visibility = View.GONE
+                applyHudCornerRadius(dpF(CAPSULE_RADIUS_DP))
             }
             PhoneOverlayGeometry.HudForm.CARD -> {
                 hudContentColumn?.visibility = View.VISIBLE
@@ -1982,7 +2149,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 inputDockRow?.visibility = View.GONE
                 orbMedallion?.visibility = View.GONE
                 capsuleChevronView?.expanded = true
-                hudRootSurface?.cornerRadiusPx = dpF(22f)
+                capsuleChevronView?.visibility = View.VISIBLE
+                applyHudCornerRadius(dpF(22f))
             }
             PhoneOverlayGeometry.HudForm.INPUT -> {
                 hudContentColumn?.visibility = View.VISIBLE
@@ -1990,12 +2158,12 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 capsuleRow?.visibility = View.GONE
                 inputDockRow?.visibility = View.VISIBLE
                 orbMedallion?.visibility = View.GONE
-                hudRootSurface?.cornerRadiusPx = dpF(INPUT_DOCK_RADIUS_DP)
+                applyHudCornerRadius(dpF(INPUT_DOCK_RADIUS_DP))
             }
             PhoneOverlayGeometry.HudForm.ORB -> {
                 hudContentColumn?.visibility = View.GONE
                 orbMedallion?.visibility = View.VISIBLE
-                hudRootSurface?.cornerRadiusPx = dpF(ORB_SIZE_DP / 2f)
+                applyHudCornerRadius(dpF(ORB_SIZE_DP / 2f))
             }
         }
     }
@@ -2157,9 +2325,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
         val textW = paint?.measureText(textStr)?.roundToInt() ?: dp(96f)
         val terminal = activeStatusTone == LiquidGlassOverlayKit.StatusTone.COMPLETED ||
             activeStatusTone == LiquidGlassOverlayKit.StatusTone.STOPPED
-        val controlsW = if (terminal) dp(64f) else dp(134f)
-        val maxW = min(dp(332f), (metrics.width - dp(24f)).coerceAtLeast(dp(192f)))
-        return (textW + controlsW).coerceIn(dp(192f), maxW)
+        val controlsW = if (terminal) dp(52f) else dp(112f)
+        val maxW = min(dp(324f), (metrics.width - dp(24f)).coerceAtLeast(dp(176f)))
+        return (textW + controlsW).coerceIn(dp(176f), maxW)
     }
 
     private fun computeAndApplyHudLayoutParams(
@@ -2169,6 +2337,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
     ) {
         when (hudForm) {
             PhoneOverlayGeometry.HudForm.ORB -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lp.fitInsetsTypes = 0
+                }
                 val orbPx = dp(ORB_SIZE_DP)
                 lp.gravity = Gravity.TOP or Gravity.START
                 lp.width = orbPx
@@ -2202,20 +2373,30 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 publishHudBoundsFromParams(lp, metrics, orbPx, orbPx)
             }
             PhoneOverlayGeometry.HudForm.INPUT -> {
-                // Single-line compact liquid glass bar pinned flush above the soft keyboard
-                // (SOFT_INPUT_ADJUST_RESIZE keeps it right on top of the IME with ZERO scrim!).
-                val dockW = min(dp(380f), (metrics.width - dp(20f)).coerceAtLeast(dp(260f)))
+                // Single-line compact liquid glass bar pinned flush above the soft keyboard.
+                // On Android 11+ (API 30+), explicitly include WindowInsets.Type.ime() in fitInsetsTypes
+                // so WindowManager lifts this Gravity.BOTTOM dock cleanly 10dp above the IME with ZERO scrim!
+                val dockW = min(dp(376f), (metrics.width - dp(22f)).coerceAtLeast(dp(260f)))
                 lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 lp.width = dockW
                 lp.height = WindowManager.LayoutParams.WRAP_CONTENT
                 lp.x = 0
                 lp.y = dp(10f)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lp.fitInsetsTypes = WindowInsets.Type.statusBars() or
+                        WindowInsets.Type.navigationBars() or
+                        WindowInsets.Type.ime()
+                    lp.isFitInsetsIgnoringVisibility = false
+                }
                 val approxH = dp(INPUT_DOCK_MIN_HEIGHT_DP)
                 val left = ((metrics.width - dockW) / 2).coerceAtLeast(0)
                 val top = (metrics.height - lp.y - approxH).coerceAtLeast(metrics.safeTop)
                 hudScreenBoundsRef.set(Rect(left, top, left + dockW, top + approxH))
             }
             PhoneOverlayGeometry.HudForm.CAPSULE, PhoneOverlayGeometry.HudForm.CARD -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lp.fitInsetsTypes = 0
+                }
                 lp.gravity = Gravity.TOP or Gravity.START
                 val cardW = min(dp(336f), (metrics.width - dp(24f)).coerceAtLeast(dp(240f)))
                 val targetW = if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
@@ -2287,7 +2468,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
         if (!animate || startGravity != lp.gravity || (startX == endX && startY == endY && startW == endW)) {
             hudPositionAnimator?.cancel()
-            runCatching { wm.updateViewLayout(surface, lp) }
+            applyHudWindowLayout(lp)
             updateOrbSystemGestureExclusion(surface)
             return
         }
@@ -2304,7 +2485,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 if (startW > 0 && endW > 0 && startW != endW) {
                     lp.width = (startW + (endW - startW) * f).roundToInt()
                 }
-                runCatching { wm.updateViewLayout(surface, lp) }
+                applyHudWindowLayout(lp)
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -2312,7 +2493,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                     lp.x = endX
                     lp.y = endY
                     lp.width = endW
-                    runCatching { wm.updateViewLayout(surface, lp) }
+                    applyHudWindowLayout(lp)
                     updateOrbSystemGestureExclusion(surface)
                 }
             })
@@ -2478,10 +2659,14 @@ class PhoneOverlayController private constructor(private val appContext: Context
         hudPositionAnimator = null
         stopHoldStopProgressTicker(hudRootSurface)
         val wm = hudWindowManager
+        val dlg = hudDialog
         val v = hudRootSurface
         hudAttached = false
         hiddenForGesture = false
         hudWindowManager = null
+        hudDialog = null
+        hudWindowBgDrawable = null
+        hudHardwareBlurActive = false
         hudLayoutParams = null
         hudRootSurface = null
         hudContentColumn = null
@@ -2502,7 +2687,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
         orbMedallion = null
         hudScreenBoundsRef.set(null)
         LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot = null
-        if (wm != null && v != null) {
+        if (dlg != null) {
+            v?.animate()?.cancel()
+            runCatching { dlg.dismiss() }
+        } else if (wm != null && v != null) {
             v.animate().cancel()
             runCatching { wm.removeViewImmediate(v) }.recoverCatching { wm.removeView(v) }
         }
@@ -3155,6 +3343,69 @@ class PhoneOverlayController private constructor(private val appContext: Context
     }
 
     /**
+     * Debug-only interactive overlay showcase helper used during real-device QA verification
+     * (never reachable in release builds).
+     */
+    internal fun showDebugShowcase(
+        mode: String,
+        actionLabel: String? = null,
+        prefillText: String? = null
+    ) {
+        mainHandler.post {
+            when (mode.lowercase()) {
+                "dismiss" -> dismissAll()
+                "capsule" -> {
+                    showOrUpdateHud(
+                        actionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "正在点击「加入购物车」",
+                        appLabel = "商品详情",
+                        incrementStep = true,
+                        appPackage = null,
+                        toolName = "debug_showcase"
+                    )
+                }
+                "keyboard" -> {
+                    if (!hudAttached) {
+                        showOrUpdateHud(
+                            actionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "正在操作 · 等待补充要求",
+                            appLabel = "商品详情",
+                            incrementStep = true,
+                            appPackage = null,
+                            toolName = "debug_showcase"
+                        )
+                    }
+                    mainHandler.postDelayed({
+                        openSupplementInputOnMain()
+                        if (!prefillText.isNullOrBlank()) {
+                            inputEditText?.postDelayed({
+                                inputEditText?.setText(prefillText)
+                                inputEditText?.setSelection(prefillText.length)
+                            }, 180L)
+                        }
+                    }, 120L)
+                }
+                "sent" -> {
+                    if (inputController.isInputOpen) {
+                        dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.CLOSE_BUTTON)
+                    } else if (!hudAttached) {
+                        showOrUpdateHud(
+                            actionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "正在继续操作",
+                            appLabel = "商品详情",
+                            incrementStep = true,
+                            appPackage = null,
+                            toolName = "debug_showcase"
+                        )
+                    }
+                    if (SafetyGate.isShowEdgeAurora()) {
+                        ensureOrUpdateFxLayer(forTransientFx = true)
+                        fxCanvasView?.setGlowMode(EdgeGlowStateEngine.GlowMode.SUPPLEMENT_SENT_PULSE)
+                    }
+                    showSupplementFeedback("✓ 已补充给 AI", durationMs = 3_500L)
+                }
+            }
+        }
+    }
+
+    /**
      * Interactive Settings showcase ("预览胶囊浮窗" / "演示触控轨迹与胶囊动效") allowing users
      * to test Capsule dragging, upward Card expansion, folding into the Edge Orb, and live gesture FX.
      */
@@ -3364,11 +3615,17 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private var typeUntilMs: Long = 0L
         private var flashUntilMs: Long = 0L
 
-        // Dual-layer Apple Intelligence organic aurora paints (wide feathered inner glow + delicate outer rim)
+        // Triple-layer Apple Intelligence organic silk paints:
+        // 1) Restrained 10-14dp tight inner feather bloom (never muddies center app content)
+        // 2) Delicate 2.4-3.0dp crystalline silk filament hugging physical rounded corners
+        // 3) Razor-fine 1.3dp moving pearl-white specular glint riding along the chamfer
         private val innerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
         private val outerRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
         private val fxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -3389,11 +3646,14 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private val pillRect = RectF()
         private val swipePath = Path()
         private val sweepMatrix = Matrix()
+        private val glintMatrix = Matrix()
         private val trailMatrix = Matrix()
         private val trailMatrixValues = FloatArray(9).apply { this[8] = 1f }
         private var trailShader: LinearGradient = buildTrailShader(palette.accent)
         private var cachedSweepShader: SweepGradient? = null
         private var cachedSweepColorsHash: Int = 0
+        private var cachedGlintShader: SweepGradient? = null
+        private var cachedGlintColorsHash: Int = 0
         private var cachedInnerBlurPx: Float = -1f
         private var cachedOuterBlurPx: Float = -1f
         private var animatorScaleZero: Boolean = readReduceMotion()
@@ -3480,16 +3740,19 @@ class PhoneOverlayController private constructor(private val appContext: Context
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             cachedSweepShader = null
+            cachedGlintShader = null
             refreshPhysicalCornerRadii(rootWindowInsets)
         }
 
         override fun onDetachedFromWindow() {
             glowController.setMode(EdgeGlowStateEngine.GlowMode.IDLE, SystemClock.uptimeMillis())
             cachedSweepShader = null
+            cachedGlintShader = null
             innerGlowPaint.shader = null
             innerGlowPaint.maskFilter = null
             outerRimPaint.shader = null
             outerRimPaint.maskFilter = null
+            glintPaint.shader = null
             taps.clear()
             swipes.clear()
             super.onDetachedFromWindow()
@@ -3551,6 +3814,18 @@ class PhoneOverlayController private constructor(private val appContext: Context
             return created
         }
 
+        private fun ensureGlintShader(w: Float, h: Float, spec: EdgeGlowStateEngine.FrameSpec): SweepGradient {
+            val hash = spec.glintColors.contentHashCode()
+            val existing = cachedGlintShader
+            if (existing != null && hash == cachedGlintColorsHash) {
+                return existing
+            }
+            val created = SweepGradient(w * 0.5f, h * 0.5f, spec.glintColors, spec.glintPositions)
+            cachedGlintShader = created
+            cachedGlintColorsHash = hash
+            return created
+        }
+
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
@@ -3558,22 +3833,26 @@ class PhoneOverlayController private constructor(private val appContext: Context
             val now = SystemClock.uptimeMillis()
             var needsNextFrame = false
 
-            // 1. Apple Intelligence / iOS 27 dual-layer organic rounded-corner screen aurora
+            // 1. Apple Intelligence v2 triple-layer physical-corner liquid silk edge aura
             val spec = glowController.evaluate(now, reduceMotion = animatorScaleZero)
             if (spec.visible) {
                 val shader = ensureSweepShader(w, h, spec)
                 sweepMatrix.setRotate(spec.rotationDegrees, w * 0.5f, h * 0.5f)
                 shader.setLocalMatrix(sweepMatrix)
 
+                val glintShader = ensureGlintShader(w, h, spec)
+                glintMatrix.setRotate(spec.glintRotationDegrees, w * 0.5f, h * 0.5f)
+                glintShader.setLocalMatrix(glintMatrix)
+
                 val featherPx = LiquidGlassOverlayKit.dpF(context, spec.innerFeatherDp)
                 val rimStrokePx = LiquidGlassOverlayKit.dpF(context, spec.outerRimDp)
 
-                val innerBlur = (featherPx * 0.68f).coerceAtLeast(2f)
+                val innerBlur = (featherPx * 0.65f).coerceAtLeast(2f)
                 if (cachedInnerBlurPx != innerBlur) {
                     cachedInnerBlurPx = innerBlur
                     innerGlowPaint.maskFilter = BlurMaskFilter(innerBlur, BlurMaskFilter.Blur.NORMAL)
                 }
-                val outerBlur = LiquidGlassOverlayKit.dpF(context, 1.4f).coerceAtLeast(1f)
+                val outerBlur = LiquidGlassOverlayKit.dpF(context, 1.15f).coerceAtLeast(1f)
                 if (cachedOuterBlurPx != outerBlur) {
                     cachedOuterBlurPx = outerBlur
                     outerRimPaint.maskFilter = BlurMaskFilter(outerBlur, BlurMaskFilter.Blur.NORMAL)
@@ -3582,17 +3861,25 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 canvas.save()
                 canvas.clipPath(clipPath)
 
-                // Layer A: Wide ultra-soft feathered inner glow (low opacity 0.18-0.32, never muddies center UI)
+                // Layer A: Tight 10-14dp feather bloom (never muddies center app UI)
                 innerGlowPaint.shader = shader
-                innerGlowPaint.strokeWidth = featherPx * 0.92f
+                innerGlowPaint.strokeWidth = featherPx * 0.82f
                 innerGlowPaint.alpha = (spec.innerAlpha * 255f).roundToInt().coerceIn(0, 255)
                 canvas.drawPath(innerGlowPath, innerGlowPaint)
 
-                // Layer B: Delicate luminous outer edge rim hugging device physical rounded corners
+                // Layer B: Delicate crystalline silk core filament hugging device physical corners
                 outerRimPaint.shader = shader
                 outerRimPaint.strokeWidth = rimStrokePx
                 outerRimPaint.alpha = (spec.outerAlpha * 255f).roundToInt().coerceIn(0, 255)
                 canvas.drawPath(outerRimPath, outerRimPaint)
+
+                // Layer C: Razor-fine specular pearl glint gliding gracefully around rounded corners
+                if (spec.glintAlpha > 0.02f) {
+                    glintPaint.shader = glintShader
+                    glintPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 1.3f)
+                    glintPaint.alpha = (spec.glintAlpha * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawPath(outerRimPath, glintPaint)
+                }
 
                 canvas.restore()
 

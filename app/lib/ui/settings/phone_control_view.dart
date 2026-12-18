@@ -1244,8 +1244,8 @@ class _InlineStatusPill extends StatelessWidget {
   }
 }
 
-/// Miniature visual showcase strip showing the Apple Intelligence rounded-corner organic edge
-/// aurora and the top-safe-zone slim liquid glass capsule (with keyboard supplement button).
+/// Miniature visual showcase strip showing the v2 Apple Intelligence physical-corner silk edge
+/// glow and top-safe-zone real-blur liquid glass capsule (with keyboard supplement button).
 class _OverlayLivePreviewStrip extends StatelessWidget {
   const _OverlayLivePreviewStrip({
     required this.glowEnabled,
@@ -1265,15 +1265,16 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
     final isDark = style.isDark;
-    final canvasBg = isDark ? const Color(0xFF0C131D) : const Color(0xFFF3F7FC);
+    final viewportTop = isDark ? const Color(0xFF0A1018) : const Color(0xFF101724);
+    final viewportBottom = isDark ? const Color(0xFF101824) : const Color(0xFF182233);
 
     return GrassBagSpringTap(
       onTap: onPreviewTap,
       pressedScale: 0.985,
-      borderRadius: 18,
+      borderRadius: 20,
       enablePointerGlow: false,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(20),
         child: CustomPaint(
           foregroundPainter: glowEnabled
               ? _MiniEdgeAuroraPainter(
@@ -1282,33 +1283,33 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                 )
               : null,
           child: Container(
-            height: 76,
+            height: 84,
             decoration: BoxDecoration(
-              color: canvasBg,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: style.border,
-                width: 0.5,
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [viewportTop, viewportBottom],
               ),
+              borderRadius: BorderRadius.circular(20),
             ),
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                // Top-safe-zone slim liquid glass capsule preview (34dp scale)
+                // Top-safe-zone translucent smoked Liquid Glass capsule preview
                 Center(
                   child: Container(
-                    height: 32,
-                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                    height: 34,
+                    padding: const EdgeInsets.fromLTRB(6, 0, 5, 0),
                     decoration: ShapeDecoration(
-                      color: isDark
-                          ? const Color(0xCC121C28)
-                          : const Color(0xD9FFFFFF),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0xB8182436), Color(0xCC0D1522)],
+                      ),
                       shape: StadiumBorder(
                         side: BorderSide(
-                          color: isDark
-                              ? Colors.white.withValues(alpha: 0.16)
-                              : const Color(0x1C0E1E32),
+                          color: Colors.white.withValues(alpha: 0.22),
                           width: 0.65,
                         ),
                       ),
@@ -1317,13 +1318,29 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                          width: 8,
-                          height: 8,
+                          width: 22,
+                          height: 22,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: isStopped
-                                ? style.error
-                                : (isListening ? style.warn : const Color(0xFF64B5F6)),
+                            color: (isStopped
+                                    ? const Color(0xFFF47C84)
+                                    : (isListening
+                                        ? const Color(0xFFF6D396)
+                                        : const Color(0xFF8AC7FF)))
+                                .withValues(alpha: 0.20),
+                          ),
+                          alignment: Alignment.center,
+                          child: Container(
+                            width: 7.5,
+                            height: 7.5,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: isStopped
+                                  ? const Color(0xFFF47C84)
+                                  : (isListening
+                                      ? const Color(0xFFF6D396)
+                                      : const Color(0xFF8AC7FF)),
+                            ),
                           ),
                         ),
                         const SizedBox(width: 7),
@@ -1333,40 +1350,46 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: style.textStyle(
-                              fontSize: 11.2,
+                              fontSize: 11.4,
                               fontWeight: FontWeight.w600,
-                              color: style.text,
+                              color: const Color(0xFFF4F8FC),
                             ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Container(
-                          width: 21,
-                          height: 21,
+                          width: 23,
+                          height: 23,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: isDark
-                                ? Colors.white.withValues(alpha: 0.10)
-                                : const Color(0x120E1E32),
+                            color: Colors.white.withValues(alpha: 0.12),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.16),
+                              width: 0.5,
+                            ),
                           ),
-                          child: Icon(
+                          child: const Icon(
                             CupertinoIcons.keyboard,
                             size: 11.5,
-                            color: style.text,
+                            color: Color(0xFFF4F8FC),
                           ),
                         ),
                         const SizedBox(width: 4),
                         Container(
-                          width: 21,
-                          height: 21,
+                          width: 23,
+                          height: 23,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: style.error.withValues(alpha: isDark ? 0.22 : 0.14),
+                            color: const Color(0xFFF47C84).withValues(alpha: 0.22),
+                            border: Border.all(
+                              color: const Color(0xFFF47C84).withValues(alpha: 0.36),
+                              width: 0.5,
+                            ),
                           ),
-                          child: Icon(
+                          child: const Icon(
                             CupertinoIcons.stop_fill,
                             size: 9.5,
-                            color: style.error,
+                            color: Color(0xFFF47C84),
                           ),
                         ),
                       ],
@@ -1379,13 +1402,13 @@ class _OverlayLivePreviewStrip extends StatelessWidget {
                   children: [
                     Text(
                       glowEnabled
-                          ? '贴圆角有机极光 · 顶部纤薄悬浮胶囊 · 随时键盘补充'
-                          : '已关闭边缘流光 · 顶部纤薄悬浮胶囊已就绪',
+                          ? '贴物理圆角液态丝光 · 真实背景模糊悬浮胶囊 · 轻点预览'
+                          : '已关闭边缘流光 · 顶部硬件模糊液态玻璃胶囊已就绪',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: style.textStyle(
                         fontSize: 10.5,
-                        color: style.textMuted,
+                        color: const Color(0xFFA3B4C8),
                       ),
                     ),
                   ],
@@ -1411,54 +1434,60 @@ class _MiniEdgeAuroraPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final rrect = RRect.fromRectAndRadius(rect.deflate(1.0), const Radius.circular(17.5));
+    final rrect = RRect.fromRectAndRadius(rect.deflate(1.0), const Radius.circular(19.0));
     final colors = isStopped
         ? const [
-            Color(0xFFF47B7B),
-            Color(0xFFFCA5A5),
-            Color(0xFFE86674),
-            Color(0xFFFFE4E6),
-            Color(0xFFF47B7B),
+            Color(0x40F48B82),
+            Color(0xE8F59B7E),
+            Color(0xFFFFF0EE),
+            Color(0xDCF47C84),
+            Color(0x44F59B7E),
+            Color(0xE0F8B4A8),
+            Color(0x40F48B82),
           ]
         : (isListening
             ? const [
-                Color(0xFFF4C57A),
-                Color(0xFFFCE7C2),
-                Color(0xFFF0A68A),
-                Color(0xFFFFF8EE),
-                Color(0xFFF4C57A),
+                Color(0x40F4D098),
+                Color(0xE8F6D396),
+                Color(0xFFFFFAF0),
+                Color(0xDCF0B98C),
+                Color(0x44F7DFBE),
+                Color(0xE4F9E3BA),
+                Color(0x40F4D098),
               ]
             : const [
-                Color(0xFF64B5F6),
-                Color(0xFF9B8AFB),
-                Color(0xFF5EEAD4),
-                Color(0xFFF2F7FF),
-                Color(0xFF64B5F6),
+                Color(0x4488C8FF),
+                Color(0xEB8AC7FF),
+                Color(0xFFF6FAFF),
+                Color(0xD8B4A6FF),
+                Color(0x469AD4FF),
+                Color(0xE47CE8DC),
+                Color(0x4488C8FF),
               ]);
     final shader = SweepGradient(
       colors: colors,
-      stops: const [0.0, 0.28, 0.56, 0.80, 1.0],
+      stops: const [0.0, 0.16, 0.30, 0.50, 0.66, 0.84, 1.0],
       transform: const GradientRotation(math.pi * 0.15),
     ).createShader(rect);
 
     canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(rect, const Radius.circular(18)));
+    canvas.clipRRect(RRect.fromRectAndRadius(rect, const Radius.circular(20)));
 
-    // Soft feathered inner aura
+    // Tight delicate inner feather (never muddies center preview)
     final innerPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 9.0
+      ..strokeWidth = 6.5
       ..shader = shader
-      ..color = Colors.white.withValues(alpha: 0.24)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7.0);
+      ..color = Colors.white.withValues(alpha: 0.18)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.5);
     canvas.drawRRect(rrect, innerPaint);
 
-    // Delicate flowing outer edge rim
+    // Razor-fine crystalline outer silk filament
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0
+      ..strokeWidth = 1.9
       ..shader = shader
-      ..color = Colors.white.withValues(alpha: 0.78);
+      ..color = Colors.white.withValues(alpha: 0.88);
     canvas.drawRRect(rrect, rimPaint);
 
     canvas.restore();

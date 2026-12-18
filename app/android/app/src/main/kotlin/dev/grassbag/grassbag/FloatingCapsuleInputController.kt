@@ -48,12 +48,13 @@ internal object OverlayFocusPolicy {
      * - Removes `FLAG_NOT_FOCUSABLE` so the single-line EditText receives IME input & `KEYCODE_BACK`.
      * - Keeps `FLAG_NOT_TOUCH_MODAL | FLAG_WATCH_OUTSIDE_TOUCH` so tapping outside immediately
      *   dismisses the keyboard & input bar without blocking the upper viewport.
+     * - Excludes `FLAG_LAYOUT_IN_SCREEN` so Android 11+ `WindowInsets.Type.ime()` cleanly lifts
+     *   the `Gravity.BOTTOM` dock flush above the soft keyboard (never hidden behind IME!).
      * - NEVER sets `FLAG_DIM_BEHIND`, `FLAG_BLUR_BEHIND`, or `FLAG_NOT_TOUCHABLE`.
      */
     fun inputDockFlags(): Int =
         FLAG_NOT_TOUCH_MODAL or
-            FLAG_WATCH_OUTSIDE_TOUCH or
-            FLAG_LAYOUT_IN_SCREEN
+            FLAG_WATCH_OUTSIDE_TOUCH
 
     fun inputSoftInputMode(): Int = SOFT_INPUT_ADJUST_RESIZE or SOFT_INPUT_STATE_ALWAYS_VISIBLE
 
@@ -62,10 +63,10 @@ internal object OverlayFocusPolicy {
     /** Removes `FLAG_NOT_FOCUSABLE` safely from an existing flag mask. */
     fun enterInputFlags(currentFlags: Int): Int =
         ((currentFlags and FLAG_NOT_FOCUSABLE.inv()) and FLAG_NOT_TOUCHABLE.inv()
+            and FLAG_LAYOUT_IN_SCREEN.inv() and FLAG_LAYOUT_NO_LIMITS.inv()
             and FLAG_DIM_BEHIND.inv() and FLAG_BLUR_BEHIND.inv()) or
             FLAG_NOT_TOUCH_MODAL or
-            FLAG_WATCH_OUTSIDE_TOUCH or
-            FLAG_LAYOUT_IN_SCREEN
+            FLAG_WATCH_OUTSIDE_TOUCH
 
     /** Restores `FLAG_NOT_FOCUSABLE` safely and drops `FLAG_WATCH_OUTSIDE_TOUCH`. */
     fun exitInputFlags(currentFlags: Int, injectingGesture: Boolean = false): Int {

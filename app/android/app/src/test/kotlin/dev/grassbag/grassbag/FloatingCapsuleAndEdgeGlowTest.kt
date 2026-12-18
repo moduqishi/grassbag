@@ -42,6 +42,8 @@ class FloatingCapsuleAndEdgeGlowTest {
 
         val inputFlags = OverlayFocusPolicy.enterInputFlags(compact)
         assertEquals(0, inputFlags and OverlayFocusPolicy.FLAG_NOT_FOCUSABLE)
+        assertEquals(0, inputFlags and OverlayFocusPolicy.FLAG_LAYOUT_IN_SCREEN)
+        assertEquals(0, inputFlags and OverlayFocusPolicy.FLAG_LAYOUT_NO_LIMITS)
         assertTrue((inputFlags and OverlayFocusPolicy.FLAG_NOT_TOUCH_MODAL) != 0)
         assertTrue((inputFlags and OverlayFocusPolicy.FLAG_WATCH_OUTSIDE_TOUCH) != 0)
         assertEquals(0, inputFlags and OverlayFocusPolicy.FLAG_DIM_BEHIND)
@@ -303,14 +305,28 @@ class FloatingCapsuleAndEdgeGlowTest {
         val frame = ctrl.evaluate(nowMs = 2_400L, reduceMotion = false)
         assertTrue(frame.visible)
         assertTrue(frame.shouldContinueAnimating)
-        assertTrue(frame.innerAlpha in 0.14f..0.34f)
-        assertTrue(frame.innerFeatherDp in 18f..26f)
+        // v2 tight glass-chamfer proportions: innerFeather 10-14dp, innerAlpha <= 0.24
+        assertTrue(frame.innerAlpha in 0.10f..0.24f)
+        assertTrue(frame.innerFeatherDp in 10f..14f)
+        assertTrue(frame.glintAlpha > 0.3f)
 
         // Reduced motion -> static ambient glow (no animation churn)
         val staticFrame = ctrl.evaluate(nowMs = 2_400L, reduceMotion = true)
         assertTrue(staticFrame.visible)
         assertFalse(staticFrame.shouldContinueAnimating)
         assertEquals(24f, staticFrame.rotationDegrees, 0.01f)
+
+        // Supplement-sent emerald shimmer pulse transitions cleanly back to RUNNING
+        ctrl.setMode(EdgeGlowStateEngine.GlowMode.SUPPLEMENT_SENT_PULSE, nowMs = 2_500L)
+        val pulseFrame = ctrl.evaluate(nowMs = 2_800L, reduceMotion = false)
+        assertTrue(pulseFrame.visible)
+        assertEquals(EdgeGlowStateEngine.GlowMode.SUPPLEMENT_SENT_PULSE, pulseFrame.mode)
+        val afterPulse = ctrl.evaluate(
+            nowMs = 2_500L + EdgeGlowStateEngine.SUPPLEMENT_PULSE_DURATION_MS + 20L,
+            reduceMotion = false
+        )
+        assertTrue(afterPulse.visible)
+        assertEquals(EdgeGlowStateEngine.GlowMode.RUNNING, afterPulse.mode)
 
         // Completed transient glow blooms then fades cleanly back to IDLE
         ctrl.setMode(EdgeGlowStateEngine.GlowMode.COMPLETED, nowMs = 3_000L)

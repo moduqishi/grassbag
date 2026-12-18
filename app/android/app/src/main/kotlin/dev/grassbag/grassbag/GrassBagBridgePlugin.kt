@@ -562,6 +562,27 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     fun handleNotificationIntent(intent: Intent?) {
         if (intent == null) return
         val act = intent.action ?: ""
+        val isDebuggable =
+            (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && act == "dev.grassbag.grassbag.DEBUG_PHONE_OVERLAY_DEMO") {
+            val demoMode = intent.getStringExtra("mode")?.trim().orEmpty().ifEmpty { "capsule" }
+            val actionLabel = intent.getStringExtra("action")?.trim()
+            val prefill = intent.getStringExtra("prefill")?.trim()
+            val moveBack = intent.getBooleanExtra("move_back", false)
+            intent.action = Intent.ACTION_MAIN
+            val appCtx = activity.applicationContext
+            if (moveBack) {
+                activity.moveTaskToBack(true)
+                mainHandler.postDelayed({
+                    PhoneOverlayController.getInstance(appCtx)
+                        .showDebugShowcase(demoMode, actionLabel, prefill)
+                }, 420L)
+            } else {
+                PhoneOverlayController.getInstance(appCtx)
+                    .showDebugShowcase(demoMode, actionLabel, prefill)
+            }
+            return
+        }
         if (act == MiniAppHome.WAKE) {
             // Clear action so configuration changes or warm resumes never replay a consumed wake intent.
             intent.action = Intent.ACTION_MAIN

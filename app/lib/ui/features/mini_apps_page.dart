@@ -9,11 +9,269 @@ import '../../data/grassbag_storage.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/mini_app_launch_route.dart';
+import '../../ui_adapter/mini_app_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import 'mini_app_review.dart';
 import 'mini_app_studio_ide.dart';
+
+/// Form-factor descriptor shown in Step 1 of the AI Mini-App Creation flow.
+@immutable
+class MiniAppFormFactorOption {
+  const MiniAppFormFactorOption({
+    required this.id,
+    required this.label,
+    required this.icon,
+    required this.promptHint,
+  });
+
+  final String id;
+  final String label;
+  final IconData icon;
+  final String promptHint;
+}
+
+/// Supported form-factor options for [MiniAppCreationBrief.formFactor].
+const List<MiniAppFormFactorOption> kMiniAppFormFactorOptions =
+    <MiniAppFormFactorOption>[
+  MiniAppFormFactorOption(
+    id: 'auto',
+    label: '自动判断',
+    icon: CupertinoIcons.sparkles,
+    promptHint: '根据需求自动选择最贴合场景的页面结构与导航方式',
+  ),
+  MiniAppFormFactorOption(
+    id: 'singleTool',
+    label: '单页效率工具',
+    icon: CupertinoIcons.hammer,
+    promptHint: '聚焦单页核心操作，即开即用、一步完成任务',
+  ),
+  MiniAppFormFactorOption(
+    id: 'multiTabApp',
+    label: '多 Tab 独立应用',
+    icon: CupertinoIcons.square_grid_2x2,
+    promptHint: '提供清晰的底部多 Tab 导航，像独立 App 一样分区管理内容与统计',
+  ),
+  MiniAppFormFactorOption(
+    id: 'dashboard',
+    label: '数据看板',
+    icon: CupertinoIcons.chart_bar_alt_fill,
+    promptHint: '以关键指标卡、趋势统计与可筛选明细列表为主视图',
+  ),
+  MiniAppFormFactorOption(
+    id: 'contentNotes',
+    label: '内容记录',
+    icon: CupertinoIcons.doc_text,
+    promptHint: '以清晰可读的条目流、标签归类与离线持久化记录为主体验',
+  ),
+];
+
+/// Immutable structured brief produced by the 3-step AI Mini-App Creation flow.
+///
+/// Keeps user intent, form factor, visual theme preset, optional accent color,
+/// style notes, and minimal-privilege AI capability toggles strongly typed so
+/// every kernel receives a clean, deterministic creation prompt with zero
+/// hardcoded kernel names.
+@immutable
+class MiniAppCreationBrief {
+  const MiniAppCreationBrief({
+    this.goal = '',
+    this.formFactor = 'auto',
+    this.themePreset = MiniAppThemePreset.liquidGlass,
+    this.accentColor,
+    this.customStyleNote = '',
+    this.exposeAiSkill = false,
+    this.enableInAppAi = false,
+    this.acceptance = '',
+    this.preferScripting = true,
+  });
+
+  /// One-sentence user goal describing what the Mini-App should do.
+  final String goal;
+
+  /// Target application structure: `'auto'`, `'singleTool'`, `'multiTabApp'`,
+  /// `'dashboard'`, or `'contentNotes'`.
+  final String formFactor;
+
+  /// Selected visual style preset (defaults to [MiniAppThemePreset.liquidGlass]).
+  final MiniAppThemePreset themePreset;
+
+  /// Optional theme accent color (Apple HIG swatch id like `'emerald'` or CSS hex).
+  final String? accentColor;
+
+  /// Optional natural-language style guidance when [themePreset] is `custom`.
+  final String customStyleNote;
+
+  /// Whether to register main-chat callable AI skills (default `false` — minimal privilege).
+  final bool exposeAiSkill;
+
+  /// Whether to use embedded in-app `GrassBag.ai` capabilities (default `false` — minimal privilege).
+  final bool enableInAppAi;
+
+  /// Optional acceptance criteria provided in advanced settings.
+  final String acceptance;
+
+  /// Whether to target Scripting TSX (`true`, default) or declarative JSON (`false`).
+  final bool preferScripting;
+
+  MiniAppCreationBrief copyWith({
+    String? goal,
+    String? formFactor,
+    MiniAppThemePreset? themePreset,
+    String? accentColor,
+    bool clearAccentColor = false,
+    String? customStyleNote,
+    bool? exposeAiSkill,
+    bool? enableInAppAi,
+    String? acceptance,
+    bool? preferScripting,
+  }) {
+    return MiniAppCreationBrief(
+      goal: goal ?? this.goal,
+      formFactor: formFactor ?? this.formFactor,
+      themePreset: themePreset ?? this.themePreset,
+      accentColor: clearAccentColor ? null : (accentColor ?? this.accentColor),
+      customStyleNote: customStyleNote ?? this.customStyleNote,
+      exposeAiSkill: exposeAiSkill ?? this.exposeAiSkill,
+      enableInAppAi: enableInAppAi ?? this.enableInAppAi,
+      acceptance: acceptance ?? this.acceptance,
+      preferScripting: preferScripting ?? this.preferScripting,
+    );
+  }
+
+  static MiniAppFormFactorOption _resolveFormFactor(String id) {
+    for (final opt in kMiniAppFormFactorOptions) {
+      if (opt.id == id) return opt;
+    }
+    return kMiniAppFormFactorOptions.first;
+  }
+
+  static String _presetDisplayName(MiniAppThemePreset preset) => switch (preset) {
+        MiniAppThemePreset.liquidGlass => 'iOS 27 液态玻璃',
+        MiniAppThemePreset.minimalFlat => '极简平面',
+        MiniAppThemePreset.editorial => '暖纸杂志',
+        MiniAppThemePreset.solidNative => '经典实色',
+        MiniAppThemePreset.custom => '自定义',
+      };
+
+  /// Generates a clear, structured AI creation prompt parameterized by the
+  /// active kernel's [kernelName] and [supportsRpcTools] capability flag.
+  String toPrompt({
+    required String kernelName,
+    required bool supportsRpcTools,
+  }) {
+    final sb = StringBuffer();
+    final cleanGoal = goal.trim();
+    final cleanKernel = kernelName.trim().isNotEmpty ? kernelName.trim() : '当前内核';
+    final formOpt = _resolveFormFactor(formFactor);
+    final cleanAccent = accentColor?.trim();
+    final hasAccent = cleanAccent != null && cleanAccent.isNotEmpty;
+    final cleanStyleNote = customStyleNote.trim();
+    final cleanAcceptance = acceptance.trim();
+    final modeLabel = preferScripting
+        ? 'Scripting TSX 原生小程序'
+        : 'GbUiProtocol v$kGbUiProtocolVersion 声明式 JSON 小程序';
+
+    sb.writeln('请帮我创建一个 $modeLabel：');
+    sb.writeln(cleanGoal.isNotEmpty ? cleanGoal : '请设计并实现一个精致实用的原生小程序');
+    sb.writeln();
+
+    sb.writeln('## 应用形态与外观设计');
+    sb.writeln('- 应用形态：${formOpt.label}（`formFactor: "${formOpt.id}"`）—— ${formOpt.promptHint}。');
+    sb.writeln(
+      '- 外观预设：`${themePreset.name}`（${_presetDisplayName(themePreset)}），请在 `script.json` 的 `"theme"` 中声明 `"preset": "${themePreset.name}"`。',
+    );
+    if (hasAccent) {
+      final swatch = findMiniAppAccentSwatch(cleanAccent);
+      final swatchDesc = swatch != null ? '（${swatch.label}）' : '';
+      sb.writeln(
+        '- 主题强调色：`"accentColor": "$cleanAccent"`$swatchDesc，请将其配置到 `theme.accentColor` 并在关键操作与徽章中克制点缀。',
+      );
+    } else {
+      sb.writeln('- 主题强调色：随预设默认配色，保持主画布纯净中性，避免整屏着色污染。');
+    }
+    if (cleanStyleNote.isNotEmpty) {
+      sb.writeln('- 风格补充描述：$cleanStyleNote');
+    }
+    sb.writeln(
+      '- 设计基线：默认遵循 Apple iOS 27 独立 App 规范（纯净中性画布、轻透液态玻璃/匹配预设质感、克制留白、清晰层级、支持浅/深色与大字号，避免硬框堆叠或 45° 反光装饰）。',
+    );
+    sb.writeln();
+
+    sb.writeln('## 能力边界与最小权限');
+    if (preferScripting && exposeAiSkill) {
+      sb.writeln(
+        '- 主对话 AI 技能：启用（`exposeAiSkill: true`）。请在 `script.json` 的 `"skills"` 注册 1~2 个高价值技能并在 `skills.ts` 导出对应 async 处理函数（共享同一份 `Storage`），仅注册不自动授权。',
+      );
+    } else {
+      sb.writeln('- 主对话 AI 技能：关闭（最小权限：不要创建或注册 AI 技能）。');
+    }
+    if (preferScripting && enableInAppAi) {
+      sb.writeln(
+        '- 应用内嵌 AI：启用（`enableInAppAi: true`）。可在核心场景按需调用 `GrassBag.ai` 辅助解析或生成，并清晰展示加载与失败回退。',
+      );
+    } else {
+      sb.writeln('- 应用内嵌 AI：关闭（最小权限：不要调用应用内嵌 AI 接口）。');
+    }
+    sb.writeln('- 最小权限守卫：不要引入未要求的网络请求、系统权限或真实个人数据；离线重开保留本地状态。');
+    sb.writeln(
+      '- 验收标准：${cleanAcceptance.isNotEmpty ? cleanAcceptance : "首屏清晰、空状态有引导、完成一次核心操作后退出重开数据仍完整。"}',
+    );
+    sb.writeln();
+
+    if (!preferScripting) {
+      sb.writeln('## 交付方式（$cleanKernel）');
+      sb.writeln(
+        '- 仅输出合法的 GbUiProtocol v$kGbUiProtocolVersion 声明式 JSON 配置，供我在工坊检查和导入。不要调用 TSX 构建工具。',
+      );
+      return sb.toString().trim();
+    }
+
+    if (supportsRpcTools) {
+      sb.writeln('## 校验与热预览流程（$cleanKernel · 支持实时连接）');
+      sb.writeln('- 先用三句话列出首屏布局、核心操作与本地数据结构，再生成完整多文件工程与可执行 `runTests()`。');
+      sb.writeln(
+        '- 先通过 `miniapp_list` 确认设备工具就绪，再用 `miniapp_build`（`previewOnly: true`）执行离线校验与热预览；修复所有自测问题后，经设备确认再提交保存（不要跳过校验或直接发布）。',
+      );
+    } else {
+      sb.writeln('## 离线草案交付（$cleanKernel · 不支持实时连接）');
+      sb.writeln(
+        '- 当前运行内核（$cleanKernel）不支持实时工具连接，请不要调用设备写入工具；请直接输出完整、可离线校验的 `gb-miniapp-patch` JSON 草案（包含 `script.json`、`index.tsx` 与 `runTests()`），由我审阅后手动导入工坊。',
+      );
+    }
+    return sb.toString().trim();
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MiniAppCreationBrief &&
+          goal == other.goal &&
+          formFactor == other.formFactor &&
+          themePreset == other.themePreset &&
+          accentColor == other.accentColor &&
+          customStyleNote == other.customStyleNote &&
+          exposeAiSkill == other.exposeAiSkill &&
+          enableInAppAi == other.enableInAppAi &&
+          acceptance == other.acceptance &&
+          preferScripting == other.preferScripting;
+
+  @override
+  int get hashCode => Object.hash(
+        goal,
+        formFactor,
+        themePreset,
+        accentColor,
+        customStyleNote,
+        exposeAiSkill,
+        enableInAppAi,
+        acceptance,
+        preferScripting,
+      );
+}
 
 /// Native Mini-Apps & iOS Scripting Compatible App Center powered by GrassBag's UI Adapter Layer.
 ///
@@ -68,7 +326,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       unawaited(_openEditor(pkg, replaceCurrent: replaceCurrent));
       return;
     }
-    final route = GrassBagPageRoute<void>(
+    final route = GrassBagMiniAppRoute<void>(
       builder: (_) => GbMiniAppHostRunner(
         package: pkg,
         installedOnly: true,
@@ -348,308 +606,62 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   }
 
   Future<void> _showAiBuilderSheet() async {
-    if (ref.read(appProvider).isTemporaryChat) {
-      ref.read(appProvider.notifier).showToast('请在普通对话中构建小程序，临时聊天不会保存项目', tone: ToastTone.info);
-      return;
-    }
-    final ideaCtrl = TextEditingController();
-    final acceptanceCtrl = TextEditingController();
     final appCtrl = ref.read(appProvider.notifier);
     final appState = ref.read(appProvider);
-    final connected = appState.connectionPhase == ConnectionPhase.connected;
+    final kernel = appState.kernel;
+    final supportsRpcTools = kernel.capabilities.miniAppRpcTools;
+    final kernelName = kernel.descriptor.effectiveShortName;
     final presets = appState.presets;
-    var selectedPresetId = appState.activePresetId.isNotEmpty
+    final defaultPresetId = appState.activePresetId.isNotEmpty
         ? appState.activePresetId
         : (presets.isNotEmpty ? presets.first.id : 'standard');
-    var modeIndex = 0; // 0 = Scripting TSX, 1 = 声明式 JSON
-    var includeAiSkill = false;
-    var advanced = false;
-    var sending = false;
-    String? problem;
-    var access = appCtrl.checkMiniAppTools();
-    const starterIdeas = <({String label, String prompt, String check})>[
-      (
-        label: '智能记账本',
-        check: '新增 20 元支出再撤销，分类和月合计都要同步更新。',
-        prompt: '做一个离线记账本：快速记录收支，按月查看分类统计，重开后记录还在。',
-      ),
-      (
-        label: '习惯打卡',
-        check: '同一天重复打卡不会多算，撤销后统计能回退。',
-        prompt: '做一个每日习惯打卡小程序，能看到连续天数、每周进度和最近的记录。',
-      ),
-      (
-        label: '番茄专注',
-        check: '暂停再继续不丢剩余时间，完成一次后只记一条。',
-        prompt: '做一个 Liquid Glass 风格番茄专注计时器：支持自定义专注时长、历史记录统计与休息提醒',
-      ),
-      (
-        label: '倒数日看板',
-        check: '新增、置顶再编辑，重开后顺序和日期仍正确。',
-        prompt: '做一个重要日子倒数日小程序：支持分类标签、置顶高亮卡片、新增/编辑/删除与百分比进度',
-      ),
-    ];
 
     await showGrassBagSheet<void>(
       context,
-      title: '用 AI 构建小程序',
-      subtitle: '写下需求，回到对话制作。保存后可直接打开。',
+      title: '用 AI 创建小程序',
+      subtitle: supportsRpcTools
+          ? '一句话描述想法，AI 自动设计、校验并热预览'
+          : '当前内核不支持实时连接，将为你生成离线草案',
       icon: CupertinoIcons.sparkles,
       bodyBuilder: (sheetCtx) {
-        final t = GrassBagTokens.of(sheetCtx);
-        final tier = ref.read(appProvider).glassTier;
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            final preferScripting = modeIndex == 0;
-            String selectedPresetName = selectedPresetId;
-            for (final p in presets) {
-              if (p.id == selectedPresetId) {
-                selectedPresetName = p.name;
-                break;
-              }
+        return MiniAppAiBuilderSheetContent(
+          presets: presets,
+          initialPresetId: defaultPresetId,
+          isTemporaryChat: appState.isTemporaryChat,
+          supportsRpcTools: supportsRpcTools,
+          kernelName: kernelName,
+          glassTier: appState.glassTier,
+          hasExistingDraft: () => appCtrl.getComposerDraftForActiveHost().trim().isNotEmpty,
+          onCopyPrompt: (prompt) async {
+            await Clipboard.setData(ClipboardData(text: prompt));
+          },
+          onSubmitBrief: (brief, prompt, presetId) async {
+            var accepted = false;
+            try {
+              accepted = await appCtrl.handOffMiniAppToMainChat(
+                prompt: prompt,
+                presetId: presetId,
+                autoSend: false,
+              );
+            } catch (_) {
+              accepted = false;
             }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const SizedBox(height: 10),
-                SizedBox(
-                  height: 32,
-                  child: _MiniAppsEdgeFadeMask(
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.only(right: 12),
-                      itemCount: starterIdeas.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 6),
-                      itemBuilder: (_, idx) {
-                        final ideaItem = starterIdeas[idx];
-                        return GrassBagFilterChip(
-                          label: ideaItem.label,
-                          icon: CupertinoIcons.sparkles,
-                          selected: ideaCtrl.text.trim() == ideaItem.prompt,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                          fontSize: 11.5,
-                          onTap: () {
-                            ideaCtrl.text = ideaItem.prompt;
-                            acceptanceCtrl.text = ideaItem.check;
-                            setSheetState(() {});
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                GrassBagSheetSection(
-                  padding: const EdgeInsets.all(14),
-                  showDividers: false,
-                  children: [
-                    GrassBagTextField(
-                      controller: ideaCtrl,
-                      autofocus: true,
-                      placeholder: '比如：每天记一笔开销，月底按类别看统计…',
-                      maxLines: 4,
-                      minLines: 3,
-                    ),
-                    const SizedBox(height: 10),
-                    Text('怎样算做好了？',
-                        style: TextStyle(color: t.text, fontWeight: FontWeight.w600, fontSize: 14)),
-                    const SizedBox(height: 6),
-                    GrassBagTextField(
-                        controller: acceptanceCtrl,
-                        placeholder: '例如：添加后能撤销，重开后数据还在（可选）',
-                        minLines: 1,
-                        maxLines: 3),
-                    if (preferScripting) ...[
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Icon(CupertinoIcons.bolt_circle_fill, size: 16, color: t.primary),
-                          const SizedBox(width: 7),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '生成可供 AI 调用的技能',
-                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
-                                ),
-                                Text(
-                                  '不会自动启用。稍后可在技能中心单独授权。',
-                                  style: TextStyle(fontSize: 11, color: t.text3),
-                                ),
-                              ],
-                            ),
-                          ),
-                          GrassBagGlassSwitch(
-                            value: includeAiSkill,
-                            tier: tier,
-                            onChanged: (v) => setSheetState(() => includeAiSkill = v),
-                          ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    FutureBuilder<MiniAppToolAccess>(
-                      future: access,
-                      builder: (_, snapshot) {
-                        final tools = snapshot.data;
-                        final message = !preferScripting
-                            ? 'JSON 模式提供草案，需手动检查导入。'
-                            : tools?.message ?? '正在检查设备上的小程序工具…';
-                        return Row(children: [
-                          Expanded(child: Text(message,
-                              style: TextStyle(fontSize: 12, height: 1.45,
-                                  color: tools?.canBuild == true ? t.ok : t.text2))),
-                          if (preferScripting && tools != null && !tools.canBuild && connected)
-                            TextButton(onPressed: () => setSheetState(() {
-                              access = appCtrl.checkMiniAppTools();
-                            }), child: const Text('重试')),
-                        ]);
-                      },
-                    ),
-                  ],
-                ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    icon: Icon(advanced ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 12),
-                    onPressed: () => setSheetState(() => advanced = !advanced),
-                    label: Text(advanced ? '收起设置' : '高级设置 · $selectedPresetName'),
-                  ),
-                ),
-                if (advanced) ...[
-                  GrassBagSegmentedControl(
-                    labels: const ['Scripting TSX（推荐）', '声明式 JSON'],
-                    selectedIndex: modeIndex,
-                    tier: tier,
-                    onSelected: (i) => setSheetState(() => modeIndex = i),
-                  ),
-                  if (presets.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      height: 34,
-                      child: _MiniAppsEdgeFadeMask(
-                        child: ListView.separated(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.only(right: 12),
-                          itemCount: presets.length,
-                          separatorBuilder: (_, __) => const SizedBox(width: 6),
-                          itemBuilder: (_, idx) {
-                            final p = presets[idx];
-                            return GrassBagFilterChip(
-                              label: p.name,
-                              selected: p.id == selectedPresetId,
-                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                              onTap: () => setSheetState(() => selectedPresetId = p.id),
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                ],
-                if (problem != null)
-                  Padding(padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(problem!, style: TextStyle(color: t.warn, fontSize: 13))),
-                GrassBagPrimaryGlassButton(
-                  label: sending ? '准备中…' : (connected ? '到主对话确认需求' : '填入主对话输入框'),
-                  icon: CupertinoIcons.sparkles,
-                  height: 46,
-                  tier: tier,
-                  onTap: () async {
-                    if (sending) return;
-                    if (ideaCtrl.text.trim().isEmpty) {
-                      setSheetState(() => problem = '写下想法，或者点一个例子。');
-                      return;
-                    }
-                    if (appCtrl.getComposerDraftForActiveHost().trim().isNotEmpty) {
-                      setSheetState(() => problem = '主对话有未发送的草稿。请先处理，或复制这份需求。');
-                      return;
-                    }
-                    setSheetState(() { sending = true; problem = null; });
-                    final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
-                      userInstruction: ideaCtrl.text.trim(),
-                      acceptance: acceptanceCtrl.text.trim(),
-                      preferScripting: preferScripting,
-                      includeAiSkill: preferScripting && includeAiSkill,
-                      isNewApp: true,
-                    );
-                    var accepted = false;
-                    try {
-                      accepted = await appCtrl.handOffMiniAppToMainChat(
-                        prompt: prompt,
-                        presetId: selectedPresetId,
-                        autoSend: false,
-                      );
-                    } catch (_) {
-                      // Keep the brief editable if applying the preset or routing fails.
-                    } finally {
-                      if (ctx.mounted && !accepted) {
-                        setSheetState(() {
-                          sending = false;
-                          problem = '未转交到主对话，需求仍保留。请按提示处理，或复制这份需求。';
-                        });
-                      }
-                    }
-                    if (!accepted || !sheetCtx.mounted || !mounted) return;
-                    Navigator.of(sheetCtx).pop();
-                    Navigator.of(context).popUntil((r) => r.isFirst);
-                  },
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '复制需求',
-                        icon: CupertinoIcons.doc_on_doc,
-                        height: 44,
-                        tier: tier,
-                        onTap: () async {
-                          if (ideaCtrl.text.trim().isEmpty) {
-                            setSheetState(() => problem = '先写下想法或选择示例。');
-                            return;
-                          }
-                          final brief = GbMiniAppAiSkill.buildMainChatPrompt(
-                            userInstruction: ideaCtrl.text,
-                            acceptance: acceptanceCtrl.text,
-                            preferScripting: preferScripting,
-                            includeAiSkill: preferScripting && includeAiSkill,
-                            isNewApp: true,
-                          );
-                          await Clipboard.setData(ClipboardData(text: brief));
-                          if (ctx.mounted) setSheetState(() => problem = '已复制需求和验收条件。');
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '手动创建',
-                        icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                        height: 44,
-                        tier: tier,
-                        onTap: () {
-                          final starter = preferScripting
-                              ? createBlankScriptingTemplate()
-                              : _createBlankDeclarativeTemplate();
-                          Navigator.of(sheetCtx).pop();
-                          unawaited(_openEditor(starter));
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            );
+            if (accepted && sheetCtx.mounted && mounted) {
+              Navigator.of(sheetCtx).pop();
+              Navigator.of(context).popUntil((r) => r.isFirst);
+            }
+            return accepted;
+          },
+          onOpenManualEditor: (preferScripting) {
+            final starter = preferScripting
+                ? createBlankScriptingTemplate()
+                : _createBlankDeclarativeTemplate();
+            if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+            if (mounted) unawaited(_openEditor(starter));
           },
         );
       },
     );
-    ideaCtrl.dispose();
-    acceptanceCtrl.dispose();
   }
 
   GbMiniAppPackage _createBlankDeclarativeTemplate() {
@@ -708,11 +720,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _MiniAppsFrostedIconBadge(
+                        GrassBagFrostedIconBadge(
                           icon: CupertinoIcons.bolt,
                           accent: t.primary,
                           size: 48,
-                          radius: 15,
+                          borderRadius: 15,
                           iconSize: 21,
                         ),
                         const SizedBox(height: 10),
@@ -1448,7 +1460,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              _MiniAppsNeutralGlassCard(
+                              GrassBagNeutralGlassCard(
                                 borderRadius: 22,
                                 padding: const EdgeInsets.fromLTRB(14, 14, 14, 2),
                                 child: Column(
@@ -1523,12 +1535,32 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
                               if (isEmptyCatalog) ...[
                                 const SizedBox(height: 28),
-                                _MiniAppFramelessEmptyHero(
-                                  tier: tier,
-                                  title: _runtimeFilter == 0 ? '暂无小程序' : '当前分类暂无应用',
-                                  subtitle: '用 AI 描述想法，或导入 .scripting 安装包',
-                                  onCreate: _showAiBuilderSheet,
-                                  onImport: _showImportHubSheet,
+                                Stack(
+                                  alignment: Alignment.topCenter,
+                                  children: [
+                                    GrassBagFramelessEmptyState(
+                                      icon: CupertinoIcons.cube_box,
+                                      title: _runtimeFilter == 0 ? '暂无小程序' : '当前分类暂无应用',
+                                      subtitle: '用 AI 描述想法，或导入 .scripting 安装包',
+                                      actionLabel: 'AI 创建',
+                                      actionIcon: CupertinoIcons.sparkles,
+                                      onAction: _showAiBuilderSheet,
+                                      secondaryActionLabel: '导入安装包',
+                                      secondaryActionIcon: CupertinoIcons.tray_arrow_down,
+                                      onSecondaryAction: _showImportHubSheet,
+                                      tier: tier,
+                                    ),
+                                    const Positioned(
+                                      top: 32,
+                                      child: IgnorePointer(
+                                        child: SizedBox(
+                                          key: ValueKey('miniapps-empty-hero-badge'),
+                                          width: 70,
+                                          height: 70,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ],
 
@@ -1622,7 +1654,7 @@ class _MiniAppCard extends StatelessWidget {
       pressedScale: 0.975,
       haptic: true,
       onTap: onLaunch,
-      child: _MiniAppsNeutralGlassCard(
+      child: GrassBagNeutralGlassCard(
         borderRadius: 20,
         padding: const EdgeInsets.fromLTRB(14, 12, 8, 14),
         child: Column(
@@ -1631,11 +1663,11 @@ class _MiniAppCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                _MiniAppsFrostedIconBadge(
+                GrassBagFrostedIconBadge(
                   icon: GrassBagUiAdapter.resolveIcon(package.icon),
                   accent: color,
                   size: 38,
-                  radius: 11.5,
+                  borderRadius: 11.5,
                   iconSize: 18,
                 ),
                 const SizedBox(width: 8),
@@ -1755,235 +1787,1683 @@ class _MiniAppCard extends StatelessWidget {
   }
 }
 
-/// Pure, restrained modern Apple iOS 27 neutral translucent surface.
-/// Uses flat neutral frosted fill and a uniform 0.5px whisper hairline border
-/// with zero skeuomorphic top arcs, colored inner glows, or heavy drop shadows.
-class _MiniAppsNeutralGlassCard extends StatelessWidget {
-  const _MiniAppsNeutralGlassCard({
-    required this.child,
-    this.borderRadius = 20.0,
-    this.padding,
+/// Apple iOS 27 3-step AI Mini-App creation wizard body hosted inside
+/// [showGrassBagSheet] (and directly mountable in widget/golden tests).
+class MiniAppAiBuilderSheetContent extends StatefulWidget {
+  const MiniAppAiBuilderSheetContent({
+    super.key,
+    this.presets = const <PresetOption>[],
+    this.initialPresetId = 'standard',
+    this.isTemporaryChat = false,
+    this.supportsRpcTools = true,
+    this.kernelName = '当前内核',
+    this.glassTier = GrassBagGlassTier.frosted,
+    required this.hasExistingDraft,
+    required this.onSubmitBrief,
+    required this.onOpenManualEditor,
+    this.onCopyPrompt,
+    this.initialBrief,
+    this.initialShowSwatches = false,
   });
 
-  final Widget child;
-  final double borderRadius;
-  final EdgeInsetsGeometry? padding;
+  final List<PresetOption> presets;
+  final String initialPresetId;
+  final bool isTemporaryChat;
+  final bool supportsRpcTools;
+  final String kernelName;
+  final GrassBagGlassTier glassTier;
+  final bool Function() hasExistingDraft;
+  final Future<bool> Function(
+    MiniAppCreationBrief brief,
+    String prompt,
+    String presetId,
+  ) onSubmitBrief;
+  final void Function(bool preferScripting) onOpenManualEditor;
+  final Future<void> Function(String prompt)? onCopyPrompt;
+  final MiniAppCreationBrief? initialBrief;
+  final bool initialShowSwatches;
+
+  @override
+  State<MiniAppAiBuilderSheetContent> createState() =>
+      _MiniAppAiBuilderSheetContentState();
+}
+
+class _MiniAppAiBuilderSheetContentState
+    extends State<MiniAppAiBuilderSheetContent> {
+  static const List<({String id, String label, String prompt, String check})>
+      _starterIdeas = <({String id, String label, String prompt, String check})>[
+    (
+      id: 'ledger',
+      label: '智能记账本',
+      prompt: '做一个离线记账本：快速记录收支，按月查看分类统计，重开后记录还在。',
+      check: '新增 20 元支出再撤销，分类和月合计都要同步更新。',
+    ),
+    (
+      id: 'habit',
+      label: '习惯打卡',
+      prompt: '做一个每日习惯打卡小程序，能看到连续天数、每周进度和最近的记录。',
+      check: '同一天重复打卡不会多算，撤销后统计能回退。',
+    ),
+    (
+      id: 'focus',
+      label: '番茄专注',
+      prompt: '做一个番茄专注计时器：支持自定义专注时长、历史记录统计与温和休息提醒。',
+      check: '暂停再继续不丢剩余时间，完成一次后只记一条。',
+    ),
+  ];
+
+  late final TextEditingController _goalCtrl;
+  late final TextEditingController _customStyleCtrl;
+  late final TextEditingController _acceptanceCtrl;
+  late final ScrollController _presetScrollCtrl;
+  late String _formFactor;
+  late MiniAppThemePreset _themePreset;
+  String? _accentColor;
+  late bool _exposeAiSkill;
+  late bool _enableInAppAi;
+  late bool _preferScripting;
+  late String _selectedPresetId;
+  late bool _showSwatches;
+  bool _showAdvanced = false;
+  bool _sending = false;
+  bool _presetCanScrollStart = false;
+  bool _presetCanScrollEnd = true;
+  String? _problem;
+  String? _okNotice;
+
+  @override
+  void initState() {
+    super.initState();
+    final b = widget.initialBrief ?? const MiniAppCreationBrief();
+    _goalCtrl = TextEditingController(text: b.goal);
+    _customStyleCtrl = TextEditingController(text: b.customStyleNote);
+    _acceptanceCtrl = TextEditingController(text: b.acceptance);
+    _presetScrollCtrl = ScrollController();
+    _formFactor = b.formFactor;
+    _themePreset = b.themePreset;
+    _accentColor = b.accentColor;
+    _exposeAiSkill = b.exposeAiSkill;
+    _enableInAppAi = b.enableInAppAi;
+    _preferScripting = b.preferScripting;
+    _selectedPresetId = widget.initialPresetId;
+    _showSwatches =
+        widget.initialShowSwatches || _themePreset == MiniAppThemePreset.custom;
+    _goalCtrl.addListener(_onGoalChanged);
+    _presetScrollCtrl.addListener(_syncPresetScrollEdges);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_presetScrollCtrl.hasClients) return;
+      if (_themePreset == MiniAppThemePreset.solidNative ||
+          _themePreset == MiniAppThemePreset.custom) {
+        _presetScrollCtrl.jumpTo(_presetScrollCtrl.position.maxScrollExtent);
+      }
+      _syncPresetScrollEdges();
+    });
+  }
+
+  void _syncPresetScrollEdges() {
+    if (!mounted || !_presetScrollCtrl.hasClients) return;
+    final pos = _presetScrollCtrl.position;
+    final start = pos.pixels > 4.0;
+    final end = pos.pixels < (pos.maxScrollExtent - 4.0);
+    if (start != _presetCanScrollStart || end != _presetCanScrollEnd) {
+      setState(() {
+        _presetCanScrollStart = start;
+        _presetCanScrollEnd = end;
+      });
+    }
+  }
+
+  void _onGoalChanged() {
+    if (!mounted) return;
+    if (_problem != null && _goalCtrl.text.trim().isNotEmpty) {
+      setState(() => _problem = null);
+    } else {
+      setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _goalCtrl.removeListener(_onGoalChanged);
+    _presetScrollCtrl.removeListener(_syncPresetScrollEdges);
+    _goalCtrl.dispose();
+    _customStyleCtrl.dispose();
+    _acceptanceCtrl.dispose();
+    _presetScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  MiniAppCreationBrief _buildBrief() {
+    return MiniAppCreationBrief(
+      goal: _goalCtrl.text.trim(),
+      formFactor: _formFactor,
+      themePreset: _themePreset,
+      accentColor: _accentColor,
+      customStyleNote: _customStyleCtrl.text.trim(),
+      exposeAiSkill: _preferScripting && _exposeAiSkill,
+      enableInAppAi: _preferScripting && _enableInAppAi,
+      acceptance: _acceptanceCtrl.text.trim(),
+      preferScripting: _preferScripting,
+    );
+  }
+
+  Color _resolvedActiveAccent(GrassBagTokens t) {
+    final swatch = findMiniAppAccentSwatch(_accentColor);
+    if (swatch != null) return swatch.colorFor(t.isDark);
+    if (_accentColor != null) {
+      final parsed = MiniAppThemeColorUtils.parseColor(
+        _accentColor,
+        isDark: t.isDark,
+      );
+      if (parsed != null) return parsed;
+    }
+    return t.primary;
+  }
+
+  Future<void> _handleCopy() async {
+    if (widget.isTemporaryChat) return;
+    if (_goalCtrl.text.trim().isEmpty) {
+      setState(() {
+        _okNotice = null;
+        _problem = '先写下想法，或点选一个灵感示例。';
+      });
+      return;
+    }
+    final prompt = _buildBrief().toPrompt(
+      kernelName: widget.kernelName,
+      supportsRpcTools: widget.supportsRpcTools,
+    );
+    if (widget.onCopyPrompt != null) {
+      await widget.onCopyPrompt!(prompt);
+    } else {
+      await Clipboard.setData(ClipboardData(text: prompt));
+    }
+    if (!mounted) return;
+    setState(() {
+      _problem = null;
+      _okNotice = '已复制 AI 创建指令，可直接粘贴到主对话。';
+    });
+  }
+
+  Future<void> _handleSubmit() async {
+    if (_sending || widget.isTemporaryChat) return;
+    if (_goalCtrl.text.trim().isEmpty) {
+      setState(() {
+        _okNotice = null;
+        _problem = '先写下想法，或点选一个灵感示例。';
+      });
+      return;
+    }
+    if (widget.hasExistingDraft()) {
+      setState(() {
+        _okNotice = null;
+        _problem = '主对话有未发送的草稿，已保留原草稿不覆盖。请先处理或复制这份指令。';
+      });
+      return;
+    }
+    setState(() {
+      _sending = true;
+      _problem = null;
+      _okNotice = null;
+    });
+    final brief = _buildBrief();
+    final prompt = brief.toPrompt(
+      kernelName: widget.kernelName,
+      supportsRpcTools: widget.supportsRpcTools,
+    );
+    var accepted = false;
+    try {
+      accepted = await widget.onSubmitBrief(brief, prompt, _selectedPresetId);
+    } catch (_) {
+      accepted = false;
+    }
+    if (!mounted || accepted) return;
+    setState(() {
+      _sending = false;
+      _problem = '未能转交到主对话，已保留你的配置。请重试或复制这份指令。';
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ambientTier = resolveAmbientGlassTier(context);
-    final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
-    final fill = isSolid
-        ? t.cardSolid
-        : (t.isDark
-            ? Color.lerp(t.cardSolid, Colors.white, 0.04)!.withValues(alpha: 0.70)
-            : Colors.white.withValues(alpha: 0.78));
+    final activeAccent = _resolvedActiveAccent(t);
+    final goalReady = _goalCtrl.text.trim().isNotEmpty;
+    final canSubmit = !widget.isTemporaryChat && goalReady && !_sending;
+    final isInteractive = !widget.isTemporaryChat;
+    final hairline = t.isDark
+        ? Colors.white.withValues(alpha: 0.085)
+        : const Color(0x140E1E32);
+    final activeSwatch = findMiniAppAccentSwatch(_accentColor);
+    final showSwatchDrawer =
+        _showSwatches || _themePreset == MiniAppThemePreset.custom;
 
-    if (highContrast) {
-      return DecoratedBox(
-        decoration: ShapeDecoration(
-          color: fill,
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(borderRadius),
-            side: BorderSide(color: t.sepStrong, width: 1.0),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.isTemporaryChat) ...[
+          _BuilderNoticeBanner(
+            key: const ValueKey('ai-builder-temp-chat-banner'),
+            icon: CupertinoIcons.eye_slash,
+            accent: t.warn,
+            title: '临时聊天不支持创建持久化小程序',
+            subtitle: '请切换回普通对话后再让 AI 设计并保存项目',
+          ),
+          const SizedBox(height: 12),
+        ] else if (!widget.supportsRpcTools) ...[
+          _BuilderNoticeBanner(
+            key: const ValueKey('ai-builder-offline-banner'),
+            icon: CupertinoIcons.doc_text,
+            accent: activeAccent,
+            title: '当前内核（${widget.kernelName}）不支持实时连接，将为你生成离线草案',
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // ── Step 1: 想法与形态 ─────────────────────────────────────────────
+        _BuilderStepHeader(
+          step: '1',
+          title: '想法与形态',
+        ),
+        const SizedBox(height: 7),
+        GrassBagTextField(
+          key: const ValueKey('ai-builder-goal-input'),
+          controller: _goalCtrl,
+          enabled: isInteractive,
+          insideGlass: true,
+          borderRadius: 16,
+          minLines: 2,
+          maxLines: 4,
+          fontSize: 13.8,
+          style: TextStyle(
+            fontSize: 13.8,
+            height: 1.48,
+            fontFamily: Theme.of(context).textTheme.bodyMedium?.fontFamily,
+            fontFamilyFallback:
+                Theme.of(context).textTheme.bodyMedium?.fontFamilyFallback,
+            color: isInteractive ? t.text : t.text3,
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+          placeholder: '一句话描述想法，例如：离线记账本、习惯打卡或番茄专注…',
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 30,
+          child: GrassBagEdgeFadeMask(
+            fadeEnd: true,
+            fadeWidth: 26,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.only(right: 16),
+              itemCount: _starterIdeas.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final item = _starterIdeas[idx];
+                final selected = _goalCtrl.text.trim() == item.prompt;
+                return _MiniPillChip(
+                  key: ValueKey('ai-builder-idea-${item.id}'),
+                  label: item.label,
+                  icon: CupertinoIcons.sparkles,
+                  selected: selected,
+                  accent: activeAccent,
+                  enabled: isInteractive,
+                  compact: true,
+                  onTap: () {
+                    _goalCtrl.text = item.prompt;
+                    if (_acceptanceCtrl.text.trim().isEmpty) {
+                      _acceptanceCtrl.text = item.check;
+                    }
+                    setState(() {
+                      _problem = null;
+                      _okNotice = null;
+                    });
+                  },
+                );
+              },
+            ),
           ),
         ),
-        child: padding != null ? Padding(padding: padding!, child: child) : child,
-      );
-    }
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 32,
+          child: GrassBagEdgeFadeMask(
+            fadeEnd: true,
+            fadeWidth: 28,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.only(right: 18),
+              itemCount: kMiniAppFormFactorOptions.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final opt = kMiniAppFormFactorOptions[idx];
+                return _MiniPillChip(
+                  key: ValueKey('ai-builder-form-${opt.id}'),
+                  label: opt.label,
+                  icon: opt.icon,
+                  selected: _formFactor == opt.id,
+                  accent: activeAccent,
+                  enabled: isInteractive,
+                  onTap: () => setState(() => _formFactor = opt.id),
+                );
+              },
+            ),
+          ),
+        ),
 
-    return GrassBagFresnelGlassSurface(
-      borderRadius: borderRadius,
-      padding: padding,
-      elevated: false,
-      paintTopSheen: false,
-      tintColor: fill,
-      clipBehavior: Clip.antiAlias,
-      child: child,
+        const SizedBox(height: 14),
+
+        // ── Step 2: 外观风格微缩选择器 ─────────────────────────────────────
+        _BuilderStepHeader(
+          step: '2',
+          title: '外观风格',
+          trailing: GrassBagSpringTap(
+            key: const ValueKey('ai-builder-swatch-toggle'),
+            onTap: isInteractive
+                ? () => setState(() => _showSwatches = !showSwatchDrawer)
+                : () {},
+            pressedScale: 0.96,
+            borderRadius: 99,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: ShapeDecoration(
+                color: showSwatchDrawer
+                    ? activeAccent.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                    : (t.isDark
+                        ? Colors.white.withValues(alpha: 0.06)
+                        : const Color(0x0B0E1E32)),
+                shape: StadiumBorder(
+                  side: BorderSide(
+                    color: showSwatchDrawer
+                        ? activeAccent.withValues(alpha: t.isDark ? 0.28 : 0.20)
+                        : hairline,
+                    width: 0.5,
+                  ),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
+                      color: activeSwatch?.colorFor(t.isDark) ?? activeAccent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    activeSwatch != null ? activeSwatch.label : '主题色',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: showSwatchDrawer ? activeAccent : t.text2,
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    showSwatchDrawer
+                        ? CupertinoIcons.chevron_up
+                        : CupertinoIcons.chevron_down,
+                    size: 10,
+                    color: showSwatchDrawer ? activeAccent : t.text3,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        LayoutBuilder(
+          builder: (_, box) {
+            const cardWidth = 86.0;
+            const gap = 8.0;
+            final totalStripW =
+                MiniAppThemePreset.values.length * cardWidth +
+                (MiniAppThemePreset.values.length - 1) * gap;
+            final fitsAll = box.maxWidth >= totalStripW;
+            return SizedBox(
+              height: 100,
+              child: GrassBagEdgeFadeMask(
+                fadeStart: !fitsAll && _presetCanScrollStart,
+                fadeEnd: !fitsAll && _presetCanScrollEnd,
+                fadeWidth: 26,
+                child: SingleChildScrollView(
+                  controller: _presetScrollCtrl,
+                  scrollDirection: Axis.horizontal,
+                  padding: EdgeInsets.only(right: fitsAll ? 0 : 12),
+                  child: Row(
+                    children: [
+                      for (var idx = 0; idx < MiniAppThemePreset.values.length; idx++) ...[
+                        if (idx > 0) const SizedBox(width: gap),
+                        _MiniAppThemePresetCard(
+                          key: ValueKey('ai-builder-preset-${MiniAppThemePreset.values[idx].name}'),
+                          preset: MiniAppThemePreset.values[idx],
+                          width: cardWidth,
+                          selected: _themePreset == MiniAppThemePreset.values[idx],
+                          accentColor: activeAccent,
+                          enabled: isInteractive,
+                          onTap: () {
+                            final preset = MiniAppThemePreset.values[idx];
+                            setState(() {
+                              _themePreset = preset;
+                              if (preset == MiniAppThemePreset.custom) {
+                                _showSwatches = true;
+                              }
+                            });
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+        AnimatedSize(
+          duration: GrassBagMotion.duration(
+            context,
+            const Duration(milliseconds: 200),
+          ),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: showSwatchDrawer
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  _AccentSwatchDot(
+                                    key: const ValueKey('ai-builder-swatch-auto'),
+                                    color: null,
+                                    selected: _accentColor == null,
+                                    enabled: isInteractive,
+                                    tooltip: '跟随预设',
+                                    onTap: () =>
+                                        setState(() => _accentColor = null),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  for (final swatch in kMiniAppAccentSwatches) ...[
+                                    _AccentSwatchDot(
+                                      key: ValueKey(
+                                        'ai-builder-swatch-${swatch.id}',
+                                      ),
+                                      color: swatch.colorFor(t.isDark),
+                                      selected: _accentColor == swatch.id,
+                                      enabled: isInteractive,
+                                      tooltip: swatch.label,
+                                      onTap: () => setState(
+                                        () => _accentColor = swatch.id,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                          Text(
+                            activeSwatch?.label ?? '跟随预设',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: t.text3,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_themePreset == MiniAppThemePreset.custom) ...[
+                        const SizedBox(height: 8),
+                        GrassBagTextField(
+                          key: const ValueKey('ai-builder-custom-style-input'),
+                          controller: _customStyleCtrl,
+                          enabled: isInteractive,
+                          insideGlass: true,
+                          borderRadius: 13,
+                          fontSize: 13,
+                          minLines: 1,
+                          maxLines: 2,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 9,
+                          ),
+                          placeholder: '补充风格描述（可选，例如：极简黑白杂志风、深海极光风）',
+                        ),
+                      ],
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+
+        const SizedBox(height: 14),
+
+        // ── Step 3: 能力选项（默认最小权限，折叠高级参数） ────────────────────
+        _BuilderStepHeader(
+          step: '3',
+          title: '高级能力',
+          trailing: GestureDetector(
+            key: const ValueKey('ai-builder-advanced-toggle'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _showAdvanced ? '收起设置' : '高级设置',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: t.text3,
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    _showAdvanced
+                        ? CupertinoIcons.chevron_up
+                        : CupertinoIcons.chevron_down,
+                    size: 11,
+                    color: t.text3,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 7),
+        GrassBagNeutralGlassCard(
+          borderRadius: 16,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _CapabilityToggleRow(
+                icon: CupertinoIcons.bolt_circle,
+                title: '生成主对话 AI 技能',
+                caption: '默认关',
+                value: _exposeAiSkill,
+                accent: activeAccent,
+                tier: widget.glassTier,
+                enabled: isInteractive && _preferScripting,
+                switchKey: const ValueKey('ai-builder-skill-switch'),
+                onChanged: (v) => setState(() => _exposeAiSkill = v),
+              ),
+              Divider(height: 0.5, thickness: 0.5, color: hairline),
+              _CapabilityToggleRow(
+                icon: CupertinoIcons.sparkles,
+                title: '应用内嵌 AI',
+                caption: '默认关',
+                value: _enableInAppAi,
+                accent: activeAccent,
+                tier: widget.glassTier,
+                enabled: isInteractive && _preferScripting,
+                switchKey: const ValueKey('ai-builder-inapp-ai-switch'),
+                onChanged: (v) => setState(() => _enableInAppAi = v),
+              ),
+            ],
+          ),
+        ),
+
+        AnimatedSize(
+          duration: GrassBagMotion.duration(
+            context,
+            const Duration(milliseconds: 200),
+          ),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: _showAdvanced
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GrassBagSegmentedControl(
+                        labels: const ['Scripting TSX（推荐）', '声明式 JSON'],
+                        selectedIndex: _preferScripting ? 0 : 1,
+                        tier: widget.glassTier,
+                        onSelected: (i) =>
+                            setState(() => _preferScripting = i == 0),
+                      ),
+                      if (widget.presets.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: 32,
+                          child: GrassBagEdgeFadeMask(
+                            fadeEnd: true,
+                            fadeWidth: 24,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.only(right: 16),
+                              itemCount: widget.presets.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(width: 6),
+                              itemBuilder: (_, idx) {
+                                final p = widget.presets[idx];
+                                return _MiniPillChip(
+                                  label: p.name,
+                                  selected: p.id == _selectedPresetId,
+                                  accent: activeAccent,
+                                  enabled: isInteractive,
+                                  compact: true,
+                                  onTap: () => setState(
+                                    () => _selectedPresetId = p.id,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      GrassBagTextField(
+                        controller: _acceptanceCtrl,
+                        enabled: isInteractive,
+                        insideGlass: true,
+                        borderRadius: 13,
+                        fontSize: 12.8,
+                        minLines: 1,
+                        maxLines: 2,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        placeholder: '验收标准（可选，例如：新增后能撤销，重开数据还在）',
+                      ),
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: () =>
+                              widget.onOpenManualEditor(_preferScripting),
+                          icon: Icon(
+                            CupertinoIcons.chevron_left_slash_chevron_right,
+                            size: 13,
+                            color: t.text2,
+                          ),
+                          label: Text(
+                            '手动创建空白工程',
+                            style: TextStyle(fontSize: 12, color: t.text2),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+
+        if (_problem != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _problem!,
+            style: TextStyle(fontSize: 12.5, height: 1.4, color: t.warn),
+          ),
+        ] else if (_okNotice != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _okNotice!,
+            style: TextStyle(fontSize: 12.5, height: 1.4, color: t.ok),
+          ),
+        ],
+
+        const SizedBox(height: 14),
+
+        // ── Bottom Action Bar ──────────────────────────────────────────────
+        Row(
+          children: [
+            Semantics(
+              button: true,
+              enabled: !widget.isTemporaryChat && goalReady,
+              label: '复制 AI 指令',
+              child: Tooltip(
+                message: '复制 AI 指令',
+                child: Opacity(
+                  opacity: (!widget.isTemporaryChat && goalReady) ? 1.0 : 0.42,
+                  child: GrassBagSpringTap(
+                    key: const ValueKey('ai-builder-copy'),
+                    onTap: (!widget.isTemporaryChat && goalReady)
+                        ? () => unawaited(_handleCopy())
+                        : () {},
+                    pressedScale: 0.95,
+                    borderRadius: 22,
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      alignment: Alignment.center,
+                      decoration: ShapeDecoration(
+                        color: t.isDark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.white.withValues(alpha: 0.78),
+                        shape: CircleBorder(
+                          side: BorderSide(color: hairline, width: 0.5),
+                        ),
+                      ),
+                      child: Icon(
+                        CupertinoIcons.doc_on_doc,
+                        size: 17,
+                        color: t.text2,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: GrassBagIos27ActionButton(
+                key: const ValueKey('ai-builder-submit'),
+                label: _sending ? '准备中…' : '交给 AI 开始制作',
+                icon: CupertinoIcons.sparkles,
+                height: 44,
+                expanded: true,
+                loading: _sending,
+                enabled: canSubmit,
+                variant: GrassBagIos27ButtonStyle.primary,
+                onTap: canSubmit ? () => unawaited(_handleSubmit()) : null,
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
 
-/// Crisp, flat-translucent superellipse icon badge aligned with modern iOS 27
-/// restrained glass styling (subtle tinted translucency + uniform 0.5px hairline).
-class _MiniAppsFrostedIconBadge extends StatelessWidget {
-  const _MiniAppsFrostedIconBadge({
+class _BuilderStepHeader extends StatelessWidget {
+  const _BuilderStepHeader({
+    required this.step,
+    required this.title,
+    this.trailing,
+  });
+
+  final String step;
+  final String title;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Row(
+      children: [
+        Text(
+          '$step · $title',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.1,
+            color: t.text3,
+          ),
+        ),
+        const Spacer(),
+        if (trailing != null) trailing!,
+      ],
+    );
+  }
+}
+
+class _BuilderNoticeBanner extends StatelessWidget {
+  const _BuilderNoticeBanner({
+    super.key,
     required this.icon,
     required this.accent,
-    this.size = 38.0,
-    this.radius = 11.5,
-    this.iconSize = 18.0,
+    required this.title,
+    this.subtitle,
   });
 
   final IconData icon;
   final Color accent;
-  final double size;
-  final double radius;
-  final double iconSize;
+  final String title;
+  final String? subtitle;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
-    final bg = t.isDark
-        ? accent.withValues(alpha: 0.16)
-        : accent.withValues(alpha: 0.10);
-    final rim = t.isDark
-        ? accent.withValues(alpha: 0.24)
-        : accent.withValues(alpha: 0.16);
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: ShapeDecoration(
-        color: bg,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(radius),
-          side: BorderSide(color: rim, width: 0.5),
-        ),
+    return GrassBagNeutralGlassCard(
+      borderRadius: 14,
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      child: Row(
+        children: [
+          GrassBagFrostedIconBadge(
+            icon: icon,
+            accent: accent,
+            size: 28,
+            borderRadius: 9,
+            iconSize: 13.5,
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w600,
+                    height: 1.32,
+                    color: t.text,
+                  ),
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty)
+                  Text(
+                    subtitle!,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.35,
+                      color: t.text3,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
-      child: Icon(icon, size: iconSize, color: fg),
     );
   }
 }
 
-/// Frameless Apple iOS 27 floating empty-state hero rendered directly on the
-/// atmospheric canvas with zero enclosing box: 70dp neutral frosted superellipse
-/// icon badge + crisp title + single-line subtitle + floating capsule actions.
-class _MiniAppFramelessEmptyHero extends StatelessWidget {
-  const _MiniAppFramelessEmptyHero({
-    required this.tier,
-    required this.title,
-    required this.subtitle,
-    required this.onCreate,
-    required this.onImport,
+class _MiniPillChip extends StatelessWidget {
+  const _MiniPillChip({
+    super.key,
+    required this.label,
+    this.icon,
+    required this.selected,
+    required this.accent,
+    required this.enabled,
+    required this.onTap,
+    this.compact = false,
   });
 
-  final GrassBagGlassTier tier;
-  final String title;
-  final String subtitle;
-  final VoidCallback onCreate;
-  final VoidCallback onImport;
+  final String label;
+  final IconData? icon;
+  final bool selected;
+  final Color accent;
+  final bool enabled;
+  final VoidCallback onTap;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
-    final highContrast = MediaQuery.highContrastOf(context);
-    final badgeFill = isSolid
-        ? t.cardSolid
+    final bg = selected
+        ? accent.withValues(alpha: t.isDark ? 0.20 : 0.12)
         : (t.isDark
-            ? Colors.white.withValues(alpha: 0.075)
-            : Colors.white.withValues(alpha: 0.80));
-    final badgeBorder = highContrast
-        ? BorderSide(color: t.sepStrong, width: 1.0)
-        : BorderSide(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.11)
-                : const Color(0x180E1E32),
-            width: 0.5,
-          );
-    final iconColor = t.isDark ? Color.lerp(t.primary, Colors.white, 0.22)! : t.primary;
+            ? Colors.white.withValues(alpha: 0.065)
+            : const Color(0x0B0E1E32));
+    final rim = selected
+        ? accent.withValues(alpha: t.isDark ? 0.36 : 0.24)
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.07)
+            : const Color(0x100E1E32));
+    final fg = selected
+        ? (t.isDark ? Color.lerp(accent, Colors.white, 0.28)! : accent)
+        : t.text2;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 34),
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              key: const ValueKey('miniapps-empty-hero-badge'),
-              width: 70,
-              height: 70,
-              alignment: Alignment.center,
-              decoration: ShapeDecoration(
-                color: badgeFill,
-                shape: RoundedSuperellipseBorder(
-                  borderRadius: BorderRadius.circular(21),
-                  side: badgeBorder,
+    final chip = Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 10 : 11,
+        vertical: compact ? 5 : 6,
+      ),
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: StadiumBorder(side: BorderSide(color: rim, width: 0.5)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: compact ? 11.5 : 12.5, color: fg),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: compact ? 11.5 : 12,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              letterSpacing: -0.1,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (!enabled) return Opacity(opacity: 0.48, child: chip);
+    return GrassBagSpringTap(
+      onTap: onTap,
+      pressedScale: 0.96,
+      borderRadius: 99,
+      child: chip,
+    );
+  }
+}
+
+/// Miniature visual style card rendered in Step 2 of the AI Creation flow.
+class _MiniAppThemePresetCard extends StatelessWidget {
+  const _MiniAppThemePresetCard({
+    super.key,
+    required this.preset,
+    required this.width,
+    required this.selected,
+    required this.accentColor,
+    required this.enabled,
+    required this.onTap,
+  });
+
+  final MiniAppThemePreset preset;
+  final double width;
+  final bool selected;
+  final Color accentColor;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  String get _displayLabel => switch (preset) {
+        MiniAppThemePreset.liquidGlass => '液态玻璃',
+        MiniAppThemePreset.minimalFlat => '极简平面',
+        MiniAppThemePreset.editorial => '暖纸杂志',
+        MiniAppThemePreset.solidNative => '经典实色',
+        MiniAppThemePreset.custom => '自定义',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final hairline = t.isDark
+        ? Colors.white.withValues(alpha: 0.09)
+        : const Color(0x160E1E32);
+    final cardFill = t.isDark
+        ? Colors.white.withValues(alpha: selected ? 0.095 : 0.045)
+        : Colors.white.withValues(alpha: selected ? 0.92 : 0.64);
+    final checkFg = MiniAppThemeColorUtils.accessibleOnColor(accentColor);
+
+    final body = Container(
+      width: width,
+      padding: const EdgeInsets.fromLTRB(5, 5, 5, 7),
+      decoration: ShapeDecoration(
+        color: cardFill,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(15),
+          side: BorderSide(
+            color: selected ? accentColor : hairline,
+            width: selected ? 1.5 : 0.5,
+          ),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Stack(
+            children: [
+              _MiniAppThemePresetThumbnail(
+                preset: preset,
+                isDark: t.isDark,
+                accentColor: accentColor,
+              ),
+              if (selected)
+                Positioned(
+                  top: 4,
+                  right: 4,
+                  child: Container(
+                    width: 15,
+                    height: 15,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: accentColor,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      CupertinoIcons.check_mark,
+                      size: 9,
+                      color: checkFg,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _displayLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 11.2,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              letterSpacing: -0.1,
+              color: selected ? t.text : t.text2,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (!enabled) return Opacity(opacity: 0.48, child: body);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$_displayLabel风格',
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.96,
+        borderRadius: 15,
+        child: body,
+      ),
+    );
+  }
+}
+
+/// Real miniature UI preview canvas for each of the 5 [MiniAppThemePreset] styles.
+class _MiniAppThemePresetThumbnail extends StatelessWidget {
+  const _MiniAppThemePresetThumbnail({
+    required this.preset,
+    required this.isDark,
+    required this.accentColor,
+  });
+
+  final MiniAppThemePreset preset;
+  final bool isDark;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      height: 60,
+      child: ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(10),
+        child: switch (preset) {
+          MiniAppThemePreset.liquidGlass => _buildLiquidGlassPreview(),
+          MiniAppThemePreset.minimalFlat => _buildMinimalFlatPreview(),
+          MiniAppThemePreset.editorial => _buildEditorialPreview(),
+          MiniAppThemePreset.solidNative => _buildSolidNativePreview(),
+          MiniAppThemePreset.custom => _buildCustomPreview(),
+        },
+      ),
+    );
+  }
+
+  Widget _buildLiquidGlassPreview() {
+    final topBg = isDark ? const Color(0xFF10141C) : const Color(0xFFE7F0FA);
+    final botBg = isDark ? const Color(0xFF0B0E14) : const Color(0xFFF5F8FD);
+    final glassFill = isDark
+        ? Colors.white.withValues(alpha: 0.11)
+        : Colors.white.withValues(alpha: 0.80);
+    final glassRim = isDark
+        ? Colors.white.withValues(alpha: 0.16)
+        : Colors.white.withValues(alpha: 0.92);
+    final barMain = isDark
+        ? Colors.white.withValues(alpha: 0.55)
+        : const Color(0xFF1F2B3D).withValues(alpha: 0.48);
+    final barSub = isDark
+        ? Colors.white.withValues(alpha: 0.24)
+        : const Color(0xFF1F2B3D).withValues(alpha: 0.18);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [topBg, botBg],
+        ),
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            top: -12,
+            right: -10,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: RadialGradient(
+                  colors: [
+                    accentColor.withValues(alpha: isDark ? 0.34 : 0.28),
+                    accentColor.withValues(alpha: 0.0),
+                  ],
                 ),
               ),
-              child: Icon(
-                CupertinoIcons.cube_box,
-                size: 30,
-                color: iconColor,
-              ),
             ),
-            const SizedBox(height: 18),
-            Text(
-              title,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 17.5,
-                fontWeight: FontWeight.w600,
-                letterSpacing: -0.3,
-                color: t.text,
+          ),
+          Padding(
+            padding: const EdgeInsets.all(6),
+            child: Column(
+              children: [
+                Container(
+                  height: 23,
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  decoration: ShapeDecoration(
+                    color: glassFill,
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(6),
+                      side: BorderSide(color: glassRim, width: 0.5),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 9,
+                        height: 9,
+                        decoration: BoxDecoration(
+                          color: accentColor.withValues(alpha: 0.88),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Container(
+                              height: 3.5,
+                              width: 28,
+                              decoration: BoxDecoration(
+                                color: barMain,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Container(
+                              height: 2.5,
+                              width: 18,
+                              decoration: BoxDecoration(
+                                color: barSub,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: ShapeDecoration(
+                            color: glassFill,
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              side: BorderSide(color: glassRim, width: 0.5),
+                            ),
+                          ),
+                          child: Align(
+                            alignment: Alignment.bottomLeft,
+                            child: Container(
+                              height: 3,
+                              width: 16,
+                              decoration: BoxDecoration(
+                                color: accentColor.withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: ShapeDecoration(
+                            color: glassFill,
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(6),
+                              side: BorderSide(color: glassRim, width: 0.5),
+                            ),
+                          ),
+                          child: Align(
+                            alignment: Alignment.bottomLeft,
+                            child: Container(
+                              height: 3,
+                              width: 14,
+                              decoration: BoxDecoration(
+                                color: barSub,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMinimalFlatPreview() {
+    final bg = isDark ? const Color(0xFF0E1014) : const Color(0xFFFFFFFF);
+    final line = isDark ? const Color(0xFF2B313C) : const Color(0xFFD6DDE6);
+    final ink = isDark ? const Color(0xFFE6EAF0) : const Color(0xFF14181F);
+    final sub = isDark ? const Color(0xFF6B7280) : const Color(0xFF94A3B8);
+
+    return ColoredBox(
+      color: bg,
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              height: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: line, width: 0.75),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      height: 3.5,
+                      decoration: BoxDecoration(
+                        color: ink.withValues(alpha: 0.78),
+                        borderRadius: BorderRadius.circular(1),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: accentColor,
+                      borderRadius: BorderRadius.circular(1.5),
+                    ),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 6),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 270),
-              child: Text(
-                subtitle,
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                style: TextStyle(
-                  fontSize: 13,
-                  height: 1.42,
-                  color: t.text3,
-                ),
+            Container(height: 0.6, color: line),
+            const SizedBox(height: 5),
+            Container(height: 3, width: 42, color: ink.withValues(alpha: 0.62)),
+            const SizedBox(height: 4),
+            Container(height: 2.5, width: 28, color: sub.withValues(alpha: 0.55)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEditorialPreview() {
+    final paper = isDark ? const Color(0xFF1D1A16) : const Color(0xFFF7F2E7);
+    final ink = isDark ? const Color(0xFFF3EDE2) : const Color(0xFF231E18);
+    final rule = isDark ? const Color(0xFF3A3229) : const Color(0xFFDCCFB9);
+    final terracotta =
+        isDark ? const Color(0xFFE08B67) : const Color(0xFFC25B3F);
+
+    return ColoredBox(
+      color: paper,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(7, 6, 7, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(width: 16, height: 2, color: terracotta),
+            const SizedBox(height: 3),
+            Text(
+              'Aa',
+              style: TextStyle(
+                fontFamily: 'Georgia',
+                fontFamilyFallback: const ['Songti SC', 'HiraginoSansGB'],
+                fontSize: 14,
+                height: 1.05,
+                fontWeight: FontWeight.w600,
+                color: ink,
               ),
             ),
-            const SizedBox(height: 20),
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: [
-                GrassBagPrimaryGlassButton(
-                  label: 'AI 创建',
-                  icon: CupertinoIcons.sparkles,
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 18),
-                  tier: tier,
-                  onTap: onCreate,
-                ),
-                GrassBagSecondaryGlassButton(
-                  label: '导入安装包',
-                  icon: CupertinoIcons.tray_arrow_down,
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  tier: tier,
-                  onTap: onImport,
-                ),
-              ],
+            const SizedBox(height: 4),
+            Container(height: 0.7, color: rule),
+            const SizedBox(height: 4),
+            Container(
+              height: 2.5,
+              width: 44,
+              color: ink.withValues(alpha: 0.45),
+            ),
+            const SizedBox(height: 3),
+            Container(
+              height: 2.5,
+              width: 30,
+              color: ink.withValues(alpha: 0.25),
             ),
           ],
         ),
       ),
     );
   }
+
+  Widget _buildSolidNativePreview() {
+    final bg = isDark ? const Color(0xFF0A0B0E) : const Color(0xFFEFEFF4);
+    final card = isDark ? const Color(0xFF1C1E24) : const Color(0xFFFFFFFF);
+    final div = isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : const Color(0x18000000);
+    final bar = isDark
+        ? Colors.white.withValues(alpha: 0.56)
+        : const Color(0xFF1C1C1E).withValues(alpha: 0.48);
+
+    return ColoredBox(
+      color: bg,
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Column(
+          children: [
+            Expanded(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                decoration: BoxDecoration(
+                  color: card,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: accentColor,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Container(
+                            height: 3,
+                            decoration: BoxDecoration(
+                              color: bar,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    Container(height: 0.5, color: div),
+                    Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: accentColor.withValues(alpha: 0.55),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Container(
+                            height: 3,
+                            decoration: BoxDecoration(
+                              color: bar.withValues(alpha: 0.55),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 5),
+            Container(
+              height: 9,
+              decoration: BoxDecoration(
+                color: accentColor,
+                borderRadius: BorderRadius.circular(99),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCustomPreview() {
+    final bg = isDark ? const Color(0xFF11151E) : const Color(0xFFF1F4F9);
+    final dotBlue = isDark ? const Color(0xFF4DB8FF) : const Color(0xFF147EC2);
+    final dotEmerald =
+        isDark ? const Color(0xFF30C48D) : const Color(0xFF1F9D73);
+    final dotCoral = isDark ? const Color(0xFFFF7A68) : const Color(0xFFE05A47);
+    final dotAmber = isDark ? const Color(0xFFF5A623) : const Color(0xFFE08A1E);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: bg,
+        gradient: RadialGradient(
+          center: const Alignment(0.0, -0.2),
+          radius: 0.95,
+          colors: [
+            accentColor.withValues(alpha: isDark ? 0.11 : 0.14),
+            bg,
+          ],
+        ),
+      ),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _dot(dotBlue),
+                const SizedBox(width: 4),
+                _dot(dotEmerald),
+                const SizedBox(width: 4),
+                _dot(dotAmber),
+                const SizedBox(width: 4),
+                _dot(dotCoral),
+              ],
+            ),
+            const SizedBox(height: 7),
+            Icon(
+              CupertinoIcons.slider_horizontal_3,
+              size: 14,
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.68)
+                  : const Color(0xFF334155),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _dot(Color c) => Container(
+        width: 10,
+        height: 10,
+        decoration: BoxDecoration(
+          color: c,
+          shape: BoxShape.circle,
+        ),
+      );
 }
 
-/// Pure alpha [ShaderMask] fading horizontal scroll overflow at the trailing edge.
-class _MiniAppsEdgeFadeMask extends StatelessWidget {
-  const _MiniAppsEdgeFadeMask({required this.child});
+class _AccentSwatchDot extends StatelessWidget {
+  const _AccentSwatchDot({
+    super.key,
+    required this.color,
+    required this.selected,
+    required this.enabled,
+    required this.tooltip,
+    required this.onTap,
+  });
 
-  final Widget child;
+  final Color? color;
+  final bool selected;
+  final bool enabled;
+  final String tooltip;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return ShaderMask(
-      blendMode: BlendMode.dstIn,
-      shaderCallback: (bounds) => const LinearGradient(
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: [Colors.white, Colors.white, Colors.transparent],
-        stops: [0.0, 0.90, 1.0],
-      ).createShader(bounds),
-      child: child,
+    final t = GrassBagTokens.of(context);
+    final ringColor = color ?? t.primary;
+    final inner = Container(
+      width: 24,
+      height: 24,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: color ??
+            (t.isDark
+                ? Colors.white.withValues(alpha: 0.10)
+                : const Color(0x140E1E32)),
+        shape: BoxShape.circle,
+        border: color == null
+            ? Border.all(
+                color: t.isDark
+                    ? Colors.white.withValues(alpha: 0.22)
+                    : const Color(0x280E1E32),
+                width: 0.8,
+              )
+            : null,
+      ),
+      child: color == null
+          ? Icon(
+              CupertinoIcons.sparkles,
+              size: 12,
+              color: selected ? t.primary : t.text3,
+            )
+          : (selected
+              ? Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: MiniAppThemeColorUtils.accessibleOnColor(color!),
+                    shape: BoxShape.circle,
+                  ),
+                )
+              : null),
+    );
+
+    final framed = Container(
+      width: 30,
+      height: 30,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: selected ? Border.all(color: ringColor, width: 1.6) : null,
+      ),
+      child: inner,
+    );
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
+        child: enabled
+            ? GrassBagSpringTap(
+                onTap: onTap,
+                pressedScale: 0.90,
+                borderRadius: 99,
+                child: framed,
+              )
+            : Opacity(opacity: 0.45, child: framed),
+      ),
+    );
+  }
+}
+
+class _CapabilityToggleRow extends StatelessWidget {
+  const _CapabilityToggleRow({
+    required this.icon,
+    required this.title,
+    required this.caption,
+    required this.value,
+    required this.accent,
+    required this.tier,
+    required this.enabled,
+    required this.switchKey,
+    required this.onChanged,
+  });
+
+  final IconData icon;
+  final String title;
+  final String caption;
+  final bool value;
+  final Color accent;
+  final GrassBagGlassTier tier;
+  final bool enabled;
+  final Key switchKey;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.48,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 7),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 16,
+              color: value ? accent : t.text3,
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.2,
+                  fontWeight: FontWeight.w500,
+                  color: t.text,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              value ? '已开' : caption,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: value ? FontWeight.w600 : FontWeight.w400,
+                color: value ? accent : t.text3,
+              ),
+            ),
+            const SizedBox(width: 8),
+            GrassBagGlassSwitch(
+              key: switchKey,
+              value: value,
+              tier: tier,
+              onChanged: enabled ? onChanged : null,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

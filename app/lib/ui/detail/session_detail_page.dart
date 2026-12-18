@@ -861,7 +861,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         final ok = await showGrassBagConfirmDialog(
                           context,
                           title: '结束临时聊天并清理？',
-                          message: '退出后将立即销毁本机与 DSH 主机的对话记录、附件及临时沙箱目录。',
+                          message:
+                              '退出后将立即销毁本机与 ${state.kernel.descriptor.effectiveShortName} 主机的对话记录、附件及临时沙箱目录。',
                           confirmLabel: '结束并清理',
                           isDestructive: true,
                         );
@@ -1665,7 +1666,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         size: 34,
                         iconSize: 16,
                       ),
-                      title: const Text('尚未连接到 DSH 主机'),
+                      title: Text('尚未连接到 ${state.kernel.descriptor.effectiveShortName} 主机'),
                       subtitle: const Text('连接在线主机后即可浏览工作区文件与代码改动'),
                       trailing: Text('重试', style: TextStyle(fontSize: 12, color: t.primary)),
                       onTap: () => ctrl.probeAndRefreshHost(state.activeHostId),
@@ -1684,7 +1685,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       subtitle: Text(
                         state.isTemporaryChat
                             ? '生成的文件显示在此。退出时会请求主机清理，主机仍可能留存。'
-                            : '点按刷新从 DSH 工作区读取文件列表',
+                            : '点按刷新从 ${state.kernel.descriptor.effectiveShortName} 工作区读取文件列表',
                       ),
                       trailing: Text('刷新', style: TextStyle(fontSize: 12, color: t.primary)),
                       onTap: () => unawaited(_refreshFiles(path: relPath.isEmpty ? '.' : relPath)),
@@ -2103,7 +2104,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   Icon(CupertinoIcons.wifi_exclamationmark, size: 30, color: t.warn),
                   const SizedBox(height: 8),
                   Text(
-                    '尚未连接到 DSH 主机',
+                    '尚未连接到 ${state.kernel.descriptor.effectiveShortName} 主机',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text2),
                   ),
                   const SizedBox(height: 4),
@@ -2764,7 +2765,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             children: [
               Expanded(
                 child: Text(
-                  '活跃 DSH 终端 (${_liveTerminals.length})',
+                  '活跃 ${state.kernel.descriptor.effectiveShortName} 终端 (${_liveTerminals.length})',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text3),
                 ),
               ),

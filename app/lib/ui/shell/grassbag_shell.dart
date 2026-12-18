@@ -2297,6 +2297,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // Double-tap guard: ignore second tap once the first prompt has already transitioned off empty state.
     if (!s.isEmptyChat || s.isStreaming) return;
     final ctrl = ref.read(appProvider.notifier);
+    final kernelName = s.kernel.descriptor.effectiveShortName;
     if (GrassBagNativeBridge.instance.supportsMobileContainer &&
         s.activeHost.isLocal &&
         !s.isDshConnected &&
@@ -2305,7 +2306,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (!s.nativeStatusHydrated ||
           s.nativeRuntimeStatus.engineState == 'starting' ||
           (s.runtimeProgressPct > 0 && s.runtimeProgressPct < 100)) {
-        ctrl.showToast('本机 DSH 引擎正在启动中，已为你填入输入框…', tone: ToastTone.info);
+        ctrl.showToast('本机 $kernelName 引擎正在启动中，已为你填入输入框…', tone: ToastTone.info);
         return;
       }
       if (!s.nativeRuntimeStatus.initialized) {
@@ -2320,7 +2321,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           ),
         );
       } else {
-        ctrl.showToast('正在启动本机 DSH 引擎，已为你填入输入框…', tone: ToastTone.info);
+        ctrl.showToast('正在启动本机 $kernelName 引擎，已为你填入输入框…', tone: ToastTone.info);
         ctrl.restartLocalEngine();
       }
       return;
@@ -2354,7 +2355,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         !s.hydratingDomains) {
       // Preserve the tapped suggestion in the composer so the user can edit it and sees what's needed.
       _prefillComposer(prompt);
-      ctrl.showToast('已为你填入输入框，请先登录 DeepSeek 或添加 API Key 模型渠道', tone: ToastTone.info);
+      final accountName = s.kernel.descriptor.effectiveAccountDisplayName;
+      ctrl.showToast('已为你填入输入框，请先登录 $accountName 或添加 API Key 模型渠道', tone: ToastTone.info);
       return;
     }
     // Always prefill the composer uniformly so the user can review prompt, active workspace,
@@ -3253,6 +3255,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             hostLastErrorCode: host.lastErrorCode,
             hostInstalling: host.installing,
             hostsCount: s.hosts.length,
+            kernelShortName: s.kernel.descriptor.effectiveShortName,
             connectionPhase: s.connectionPhase,
             glassTier: GrassBagGlassConfig.applyThermalRelief(
               s.glassTier,
@@ -4474,14 +4477,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final isStopped = localStep == AndroidRuntimeStep.start;
                             final pct = shellSlice.runtimeProgressPct;
                             final progress = pct > 0 && pct < 100 ? ' ($pct%)' : '';
+                            final kernelName = shellSlice.kernelShortName;
                             final title = switch (localStep) {
                               AndroidRuntimeStep.pausable => '正在下载本机环境$progress',
                               AndroidRuntimeStep.deploying => '正在部署本机容器$progress',
-                              AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '正在更新本机 DSH',
-                              AndroidRuntimeStep.starting => '正在启动本机 DSH 核心…',
+                              AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '正在更新本机 $kernelName',
+                              AndroidRuntimeStep.starting => '正在启动本机 $kernelName 核心…',
                               AndroidRuntimeStep.reconnect => '本机引擎已启动，连接中断',
-                              AndroidRuntimeStep.retry => '本机 DSH 引擎启动异常',
-                              AndroidRuntimeStep.start => '本机 DSH 引擎已停止',
+                              AndroidRuntimeStep.retry => '本机 $kernelName 引擎启动异常',
+                              AndroidRuntimeStep.start => '本机 $kernelName 引擎已停止',
                               AndroidRuntimeStep.verifyCache => '本机运行环境已缓存',
                               AndroidRuntimeStep.resume => '本机运行环境待续传',
                               _ => isRemoteThin ? '本机运行环境尚未下载' : '本机 Linux 容器尚未初始化',
@@ -4628,7 +4632,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Text(
-                                            '本机 DSH 服务暂未连通',
+                                            '本机 ${shellSlice.kernelShortName} 服务暂未连通',
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(

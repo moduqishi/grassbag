@@ -12,10 +12,12 @@ import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/state/default_fixtures.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/remote_host_connect_card.dart';
+import 'package:grassbag/ui/detail/session_detail_page.dart';
 import 'package:grassbag/ui/onboarding/launch_splash_overlay.dart';
 import 'package:grassbag/ui/settings/dsh_dynamic_sections.dart';
+import 'package:grassbag/ui/shell/grassbag_shell.dart';
 import 'package:grassbag/ui/web/official_web_page.dart';
-import 'package:grassbag/ui_adapter/mini_app_permissions.dart';
+import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Custom non-DSH kernel used to verify that R7-U1 target widgets render dynamic
@@ -111,6 +113,18 @@ const List<String> _kR7U1TargetFiles = <String>[
   'lib/ui_adapter/mini_app_permissions.dart',
 ];
 
+const List<String> _kR7W2TargetFiles = <String>[
+  'lib/ui/shell/grassbag_shell.dart',
+  'lib/ui/detail/session_detail_page.dart',
+  'lib/ui_adapter/mini_app_capabilities.dart',
+  'lib/state/app_state.dart',
+];
+
+const List<String> _kAllGuardedTargetFiles = <String>[
+  ..._kR7U1TargetFiles,
+  ..._kR7W2TargetFiles,
+];
+
 /// Exact, non-user-facing protocol/package/CLI literals explicitly allowed in R7-U1 files.
 const Map<String, Set<String>> _kAllowedNonUiLiterals = <String, Set<String>>{
   'lib/state/default_fixtures.dart': <String>{
@@ -136,6 +150,8 @@ final List<RegExp> _kForbiddenUserCopyPatterns = <RegExp>[
   RegExp(r'\bDSH\b'),
   RegExp(r'帮助改进\s*DeepSeek'),
   RegExp(r'登录\s*DeepSeek'),
+  RegExp(r'DeepSeek\s*账[号户]'),
+  RegExp(r'DeepSeek\s*(?:登录|授权)'),
   RegExp(r'\bdsh\s+web\b', caseSensitive: false),
   RegExp(r'\bdsh\s+cli\b', caseSensitive: false),
 ];
@@ -256,11 +272,11 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  group('R7-U1 Static Guard · 10 target Dart files contain zero hardcoded user-visible DSH copy', () {
+  group('R7-U1 + R7-W2-2 Static Guard · 14 target Dart files contain zero hardcoded user-visible DSH copy', () {
     test('static string literal scan finds zero hardcoded DSH / DeepSeek Harness user copy', () {
       final violations = <String>[];
 
-      for (final relPath in _kR7U1TargetFiles) {
+      for (final relPath in _kAllGuardedTargetFiles) {
         final src = _readAppFile(relPath);
         final allowed = _kAllowedNonUiLiterals[relPath] ?? const <String>{};
         final literals = _extractDartStringLiterals(src);
@@ -442,6 +458,262 @@ void main() {
         expect(find.text('把 Nova Studio 装进口袋'), findsOneWidget);
         expect(find.text('Nova Studio Mobile'), findsOneWidget);
         expect(find.textContaining('DeepSeek Harness'), findsNothing);
+        expect(find.textContaining('DSH'), findsNothing);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 5));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('R7-W2-2 Runtime & Widget Contracts · 4 core files dynamically follow active kernel', () {
+    test('app_state status labels, keepalive plan, error classification, and offline toasts use active kernel', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      const novaKernel = _TestNovaKernelAdapter();
+      final ctrl = container.read(appProvider.notifier);
+      final localHost = ctrl.state.localHost.copyWith(
+        online: true,
+        bridged: true,
+        dshVersion: '2.4.0',
+      );
+      ctrl.state = ctrl.state.copyWith(
+        kernel: novaKernel,
+        connectionPhase: ConnectionPhase.disconnected,
+        hosts: [localHost],
+        activeHostId: localHost.id,
+        accountSnapshot: const <String, dynamic>{
+          'state': <String, dynamic>{'status': 'signed-in'},
+        },
+        nativeRuntimeStatus: ctrl.state.nativeRuntimeStatus.copyWith(
+          initialized: true,
+          engineRunning: true,
+          engineState: 'running',
+          dshVersion: '2.4.0',
+        ),
+      );
+
+      final st = container.read(appProvider);
+      expect(st.accountDisplayName, 'NovaCloud 账户');
+      expect(st.accountDisplayName, isNot(contains('DeepSeek')));
+
+      final runningLabel = st.hostStatusLabel(localHost);
+      expect(runningLabel, 'NovaCore 2.4.0 · 运行中');
+      expect(runningLabel, isNot(contains('DSH')));
+
+      final startingState = st.copyWith(
+        nativeRuntimeStatus: st.nativeRuntimeStatus.copyWith(
+          initialized: true,
+          engineRunning: false,
+          engineState: 'starting',
+        ),
+      );
+      final startingLabel = startingState.hostStatusLabel(localHost);
+      expect(startingLabel, '正在启动本机 NovaCore 引擎…');
+      expect(startingLabel, isNot(contains('DSH')));
+
+      final keepalive = GrassBagController.computeAndroidKeepalivePlan(
+        st,
+        runningSessionsCount: 0,
+      );
+      expect(keepalive.detail, 'NovaCore 2.4.0 · 后台待命保活');
+      expect(keepalive.detail, isNot(contains('DSH')));
+
+      final settingsRejected = GrassBagController.classifyReadableError(
+        'overridden by a home patch or command-line overlay',
+        code: 'settings/rejected',
+        kernelDescriptor: novaKernel.descriptor,
+      );
+      expect(settingsRejected.title, 'NovaCore 配置只读');
+      expect(settingsRejected.title, isNot(contains('DSH')));
+
+      final signedOutNova = GrassBagController.classifyReadableError(
+        'ACCOUNT_SIGNED_OUT',
+        kernelDescriptor: novaKernel.descriptor,
+      );
+      expect(signedOutNova.title, 'NovaCloud 账号会话已失效');
+      expect(signedOutNova.guidance, contains('NovaCloud'));
+      expect(signedOutNova.title, isNot(contains('DeepSeek')));
+
+      final signedOutGeneric = GrassBagController.classifyReadableError('ACCOUNT_SIGNED_OUT');
+      expect(signedOutGeneric.title, isNot(contains('DeepSeek')));
+      expect(signedOutGeneric.guidance, isNot(contains('DeepSeek')));
+
+      final interruptedNova = GrassBagController.classifyReadableError(
+        'interrupted',
+        kernelDescriptor: novaKernel.descriptor,
+      );
+      expect(interruptedNova.guidance, contains('NovaCore'));
+      expect(interruptedNova.guidance, isNot(contains('DSH')));
+
+      final invalidDiag = await ctrl.diagnoseRemoteHost('   ');
+      expect(invalidDiag.message, contains('nova web'));
+      expect(invalidDiag.message.toLowerCase(), isNot(contains('dsh web')));
+
+      ctrl.addRemoteHost('   ');
+      expect(container.read(appProvider).toast?.text, contains('nova web'));
+      expect(
+        container.read(appProvider).toast!.text.toLowerCase(),
+        isNot(contains('dsh web')),
+      );
+
+      final fsRes = await ctrl.browseRemoteFs();
+      expect(fsRes['error'], contains('NovaCore'));
+      expect(fsRes['error'], isNot(contains('DSH')));
+
+      await ctrl.startDeepSeekSignIn();
+      expect(container.read(appProvider).toast?.text, contains('NovaCore'));
+      expect(container.read(appProvider).toast?.text, isNot(contains('DSH')));
+    });
+
+    test('mini_app_capabilities AI error and shortcut fallback toast follow active kernel', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(appProvider.notifier);
+      ctrl.state = ctrl.state.copyWith(
+        kernel: const _TestNovaKernelAdapter(),
+        connectionPhase: ConnectionPhase.disconnected,
+      );
+
+      const pkg = GbMiniAppPackage(
+        id: 'nova-copy-guard-app',
+        name: 'Nova Guard App',
+        subtitle: 'Verifies dynamic kernel copy in MiniAppHostBridge',
+        runtimeKind: GbMiniAppRuntimeKind.scripting,
+        initialPage: 'home',
+        pages: {},
+        permissions: <String>['ai', 'automation'],
+        files: {
+          'index.tsx': '''
+export async function testAiOffline() {
+  try {
+    await GrassBag.ai.ask("ping");
+    return "unexpected-ok";
+  } catch (e) {
+    return String(e);
+  }
+}
+export async function testShortcutFallback() {
+  return await Shortcuts.run("daily-nova-sync");
+}
+''',
+        },
+      );
+
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.ai,
+        GbPermissionGrant.granted,
+      );
+
+      final toasts = <String>[];
+      final bridge = MiniAppHostBridge(
+        package: pkg,
+        persistKv: false,
+        readAppState: () => container.read(appProvider),
+        readAppController: () => container.read(appProvider.notifier),
+        onToast: (msg, _) => toasts.add(msg),
+      );
+      final engine = ScriptingEngine(
+        files: pkg.files,
+        entryFile: 'index.tsx',
+        hostBindingsBuilder: bridge.buildBindings,
+      );
+      try {
+        await bridge.hydrate();
+        final errText = (await engine.callExport('testAiOffline')).toString();
+        expect(errText, contains('NovaCore'));
+        expect(errText, isNot(contains('DSH')));
+
+        await engine.callExport('testShortcutFallback');
+        expect(toasts, isNotEmpty);
+        expect(toasts.last, contains('NovaCore'));
+        expect(toasts.last, isNot(contains('DSH')));
+      } finally {
+        engine.dispose();
+        bridge.dispose();
+      }
+    });
+
+    testWidgets(
+      'SessionDetailContent and GrassBagShell render active kernel copy with zero hardcoded DSH',
+      (tester) async {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        final ctrl = container.read(appProvider.notifier);
+        final localHost = ctrl.state.localHost.copyWith(
+          online: false,
+          bridged: false,
+          lastError: 'connection refused',
+        );
+        ctrl.state = ctrl.state.copyWith(
+          kernel: const _TestNovaKernelAdapter(),
+          connectionPhase: ConnectionPhase.disconnected,
+          hosts: [localHost],
+          activeHostId: localHost.id,
+          onboardingCompleted: true,
+        );
+
+        final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light);
+
+        // 1. SessionDetailContent: Files tab (0), Diffs tab (1), Terminals tab (2)
+        for (final tab in const [0, 1, 2]) {
+          await tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: container,
+              child: MaterialApp(
+                theme: tokens.toMaterialTheme(),
+                home: Scaffold(
+                  body: SessionDetailContent(
+                    key: ValueKey<int>(tab),
+                    isTabletPane: true,
+                    initialTab: tab,
+                    onOpenTerminal: () {},
+                    onOpenWebUi: () {},
+                    onOpenHostDetail: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          if (tab == 0 || tab == 1) {
+            expect(find.text('尚未连接到 NovaCore 主机'), findsOneWidget);
+          } else {
+            expect(find.text('活跃 NovaCore 终端 (0)'), findsOneWidget);
+          }
+          expect(find.textContaining('DSH'), findsNothing);
+        }
+
+        // 2. GrassBagShell local Android engine error banner renders NovaCore dynamically
+        ctrl.state = ctrl.state.copyWith(
+          connectionPhase: ConnectionPhase.error,
+          activeSessionId: 'sess-nova-1',
+          nativeStatusHydrated: true,
+          nativeRuntimeStatus: ctrl.state.nativeRuntimeStatus.copyWith(
+            initialized: true,
+            engineRunning: false,
+            engineState: 'error',
+          ),
+        );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: tokens.toMaterialTheme(),
+              home: const GrassBagShell(),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('本机 NovaCore 引擎启动异常'), findsOneWidget);
         expect(find.textContaining('DSH'), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());

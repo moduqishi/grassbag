@@ -2040,7 +2040,9 @@ class GrassBagAppState {
         return label.toString().trim();
       }
     }
-    return isAccountSignedIn ? 'DeepSeek 账户' : '未登录';
+    return isAccountSignedIn
+        ? '${kernel.descriptor.effectiveAccountDisplayName} 账户'
+        : '未登录';
   }
 
   static String _formatCurrencyAmount(dynamic raw) {
@@ -2166,9 +2168,10 @@ class GrassBagAppState {
       localHost.updatingDsh || runtimeDshUpdating;
 
   String hostStatusLabel(ManagedHost host) {
+    final kernelName = kernel.descriptor.effectiveShortName;
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final rt = nativeRuntimeStatus;
-      if (runtimeDshUpdating) return '正在更新本机 DSH…';
+      if (runtimeDshUpdating) return '正在更新本机 $kernelName…';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
         return runtimeProgressCanCancel
             ? '正在下载运行环境 $runtimeProgressPct%…'
@@ -2181,24 +2184,24 @@ class GrassBagAppState {
         }
         return '容器未初始化 · 待部署';
       }
-      if (rt.engineState == 'starting') return '正在启动本机 DSH 引擎…';
+      if (rt.engineState == 'starting') return '正在启动本机 $kernelName 引擎…';
       if (rt.engineState == 'error') return '启动异常 · 点击查看日志';
-      if (rt.engineRunning && host.bridged) return 'DSH ${host.dshVersion} · 运行中';
+      if (rt.engineRunning && host.bridged) return '$kernelName ${host.dshVersion} · 运行中';
       if (rt.engineRunning) return '引擎已就绪 · 正在接入…';
       return '容器已就绪 · 待启动';
     }
     if (host.isLocal) {
-      if (host.needsAuth) return '已发现本机 DSH · 完成一次授权即可连接';
-      if (host.bridged && host.online) return 'DSH ${host.dshVersion} · 运行中';
+      if (host.needsAuth) return '已发现本机 $kernelName · 完成一次授权即可连接';
+      if (host.bridged && host.online) return '$kernelName ${host.dshVersion} · 运行中';
       if (host.directMode && host.online) return '本机直连 · 运行中';
       if (host.id == activeHostId && connectionPhase == ConnectionPhase.reconnecting) {
-        return '正在重连本机 DSH…';
+        return '正在重连本机 $kernelName…';
       }
       if (host.id == activeHostId && connectionPhase == ConnectionPhase.connecting) {
-        return '正在连接本机 DSH…';
+        return '正在连接本机 $kernelName…';
       }
       if (host.lastError != null && host.lastError!.isNotEmpty) return '未连接 · 点击检查服务';
-      return '等待连接本机 DSH';
+      return '等待连接本机 $kernelName';
     }
     if (host.bridged && host.online) return '${host.latency} · 增强模式';
     if (host.directMode && host.online) return '${host.latency} · 原生直连 (免插件)';
@@ -2215,13 +2218,14 @@ class GrassBagAppState {
     if (host.isHtmlProxyAuth) return '已连通 · 请通过网页登录完成授权';
     if (host.needsAuth) return '已连通 · 完成一次授权后 30 天免填';
     if (!host.online) return '未连接';
-    return '原生直连 · DSH ${host.dshVersion}';
+    return '原生直连 · $kernelName ${host.dshVersion}';
   }
 
   String hostStatusBadge(ManagedHost host) {
+    final kernelName = kernel.descriptor.effectiveShortName;
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer) {
       final rt = nativeRuntimeStatus;
-      if (runtimeDshUpdating) return '更新 DSH 中';
+      if (runtimeDshUpdating) return '更新 $kernelName 中';
       if (runtimeProgressPct > 0 && runtimeProgressPct < 100) {
         return runtimeProgressCanCancel ? '下载中 $runtimeProgressPct%' : '部署中 $runtimeProgressPct%';
       }
@@ -2872,6 +2876,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   static List<Map<String, dynamic>>? preloadedInitialHosts;
   static Map<String, Map<String, dynamic>>? preloadedInitialHostContexts;
   bool _launchSplashCompleted = false;
+
+  KernelRuntimeDescriptor get _kernelDesc => state.kernel.descriptor;
+  String get _kernelName => _kernelDesc.effectiveShortName;
+  String get _kernelAccountName => _kernelDesc.effectiveAccountDisplayName;
+  String get _kernelDesktopAppName => _kernelDesc.effectiveDesktopAppDisplayName;
+  String get _kernelCliWeb => _kernelDesc.cliWebCommand;
 
   /// Marks that the launch splash overlay has finished revealing the shell to the user,
   /// preventing delayed background session auto-restores from yanking an already-visible Empty Home stage.
@@ -4066,7 +4076,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         .every((t) => t.turnId.startsWith('client-turn-'));
     if (allTailLocal || oldSid == null || oldSid.startsWith('pending-session-')) {
       if (!allTailLocal && _liveClient == null) {
-        showToast('当前未连接 DSH 主机，无法撤回已提交的消息', tone: ToastTone.warn);
+        showToast('当前未连接 $_kernelName 主机，无法撤回已提交的消息', tone: ToastTone.warn);
         return false;
       }
       final kept = List<NormalizedTurn>.unmodifiable(liveTurns.sublist(0, turnIndex));
@@ -4088,7 +4098,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final client = _liveClient;
     if (client == null) {
-      showToast('当前未连接 DSH 主机，无法撤回历史消息', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法撤回历史消息', tone: ToastTone.warn);
       return false;
     }
     if (_isForking) return false;
@@ -4578,7 +4588,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (wavBytes.isEmpty) return null;
     final client = _liveClient;
     if (client == null) {
-      showToast('当前尚未连接 DSH 主机，无法使用主机语音转写', tone: ToastTone.warn);
+      showToast('当前尚未连接 $_kernelName 主机，无法使用主机语音转写', tone: ToastTone.warn);
       return null;
     }
     try {
@@ -4949,7 +4959,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool containerMaintenanceStillAvailable([int? expectedCoreEpoch]) {
     if (!mounted) return false;
     if (state.coreUpdateBlocksContainerMaintenance) {
-      showToast('本机 DSH 正在更新，完成后再校验或修复容器。', tone: ToastTone.info);
+      showToast('本机 $_kernelName 正在更新，完成后再校验或修复容器。', tone: ToastTone.info);
       return false;
     }
     if (expectedCoreEpoch != null && expectedCoreEpoch != _bootstrapCoreEpoch) {
@@ -5081,12 +5091,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (s.nativeRuntimeStatus.engineRunning) {
       final ver = s.nativeRuntimeStatus.dshVersion.trim();
+      final kernelName = s.kernel.descriptor.effectiveShortName;
       return (
         managedByBootstrap: false,
         shouldRun: true,
         needsWakeLock: false,
         title: 'GrassBag 本机引擎运行中',
-        detail: ver.isNotEmpty ? 'DSH $ver · 后台待命保活' : '后台待命保活',
+        detail: ver.isNotEmpty ? '$kernelName $ver · 后台待命保活' : '后台待命保活',
       );
     }
     return (
@@ -6160,7 +6171,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ManagedHost(
         id: 'local',
         isLocal: true,
-        name: kIsWeb ? '本机 DSH' : (isMacNative ? '本机 Mac' : '本机'),
+        name: kIsWeb
+            ? kDefaultAgentKernel.formatLocalHostTitle()
+            : (isMacNative ? '本机 Mac' : '本机'),
         address: defaultWebHostUrl,
         latency: '本地',
         online: false,
@@ -8672,7 +8685,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> bootstrapLocalRuntime() async {
     final native = GrassBagNativeBridge.instance;
     if (!native.supportsMobileContainer) {
-      showToast('本机内置 Linux 运行环境仅支持 Android 与 iOS 设备；桌面与 Web 请直接连接本机或远程 DSH', tone: ToastTone.info);
+      showToast('本机内置 Linux 运行环境仅支持 Android 与 iOS 设备；桌面与 Web 请直接连接本机或远程 $_kernelName', tone: ToastTone.info);
       return;
     }
     if (!containerMaintenanceStillAvailable()) return;
@@ -8737,7 +8750,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!mounted || result['cancelling'] != true) return;
     showToast(
       result['kind'] == 'dsh-upgrade'
-          ? '正在取消更新，当前 DSH 核心不变…'
+          ? '正在取消更新，当前 $_kernelName 核心不变…'
           : '正在暂停下载，将保留断点进度…',
       tone: ToastTone.info,
     );
@@ -8793,12 +8806,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 : h,
         ],
       );
-      showToast('本机 DSH 核心已停止', tone: ToastTone.info);
+      showToast('本机 $_kernelName 核心已停止', tone: ToastTone.info);
       return;
     }
     await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
     if (!mounted) return;
-    showToast('本机 DSH 引擎已停止', tone: ToastTone.info);
+    showToast('本机 $_kernelName 引擎已停止', tone: ToastTone.info);
   }
 
   Future<Map<String, dynamic>> exportEncryptedBackup(String passphrase) async {
@@ -9194,7 +9207,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       toastMessage ??
           (connected
               ? '已填入主对话输入框，补充需求后直接发送'
-              : '已填入主对话输入框，连接 DSH 后即可发送'),
+              : '已填入主对话输入框，连接 $_kernelName 后即可发送'),
       tone: ToastTone.info,
     );
     return true;
@@ -9491,9 +9504,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!silent) {
         showToast(
           found.isEmpty
-              ? '未发现局域网 DSH 服务，请确认电脑已开启共享'
+              ? '未发现局域网 $_kernelName 服务，请确认电脑已开启共享'
               : (dshCount > 0
-                  ? '发现 $dshCount 台局域网 DSH 服务（共 ${found.length} 台主机），免插件可直接连接'
+                  ? '发现 $dshCount 台局域网 $_kernelName 服务（共 ${found.length} 台主机），免插件可直接连接'
                   : '发现 ${found.length} 台局域网主机'),
           tone: found.isEmpty ? ToastTone.info : ToastTone.ok,
         );
@@ -9539,7 +9552,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String guidance,
     String? actionKind,
     String rawDetail,
-  }) classifyReadableError(String rawDetail, {String? code}) {
+  }) classifyReadableError(
+    String rawDetail, {
+    String? code,
+    KernelRuntimeDescriptor? kernelDescriptor,
+  }) {
+    final kernelLabel = kernelDescriptor?.effectiveShortName ?? '核心';
+    final accountLabel = kernelDescriptor?.effectiveAccountDisplayName ?? '';
     final trimmed = rawDetail.trim();
     final combined = '${code ?? ''} $trimmed'.toLowerCase();
     if (combined.contains('gbridge/goal_no_current')) {
@@ -9563,10 +9582,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (combined.contains('settings/rejected') || combined.contains('gbridge/settings_rejected')) {
       final overridden = combined.contains('overridden by a home patch or command-line overlay');
       return (
-        title: overridden ? 'DSH 配置只读' : 'DSH 拒绝此项修改',
+        title: overridden ? '$kernelLabel 配置只读' : '$kernelLabel 拒绝此项修改',
         guidance: overridden
             ? '当前值由主机家目录补丁或启动参数覆盖，GrassBag 未改动这些配置。'
-            : '这项配置未保存，请查看 DSH 返回的原因。',
+            : '这项配置未保存，请查看 $kernelLabel 返回的原因。',
         actionKind: null,
         rawDetail: trimmed,
       );
@@ -9576,8 +9595,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('登录过期') ||
         combined.contains('重新登录')) {
       return (
-        title: 'DeepSeek 账号会话已失效',
-        guidance: '账号登录状态已过期或已登出，重新登录 DeepSeek 账号后即可继续使用。',
+        title: accountLabel.isNotEmpty ? '$accountLabel 账号会话已失效' : '账号会话已失效',
+        guidance: accountLabel.isNotEmpty
+            ? '账号登录状态已过期或已登出，重新登录 $accountLabel 账号后即可继续使用。'
+            : '账号登录状态已过期或已登出，重新登录账号后即可继续使用。',
         actionKind: 'signin',
         rawDetail: trimmed,
       );
@@ -9697,7 +9718,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (combined.contains('interrupted')) {
       return (
         title: '引擎意外中断',
-        guidance: 'DSH 引擎在本轮完成前意外退出，请稍等自动恢复后重新发送。',
+        guidance: '$kernelLabel 引擎在本轮完成前意外退出，请稍等自动恢复后重新发送。',
         actionKind: 'retry',
         rawDetail: trimmed,
       );
@@ -9777,7 +9798,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     String shortToast = summary;
     if (error != null) {
-      final classified = classifyReadableError(detail);
+      final classified = classifyReadableError(detail, kernelDescriptor: _kernelDesc);
       if (classified.title.isNotEmpty && classified.title != '请求未完成') {
         shortToast = summary.contains(classified.title)
             ? summary
@@ -11450,7 +11471,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : state.queuedMessages;
       // Parse real slash commands if returned
       final parsedCommands = includeWorkbench
-          ? _parseSlashCommandsResponse(cmdResp)
+          ? _parseSlashCommandsResponse(cmdResp, kernelShortName: _kernelName)
           : const <SlashCommandItem>[];
       // Parse real session background jobs
       final parsedJobs = (includeWorkbench || lightPostTurnSync)
@@ -11621,7 +11642,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final jobsResp = results[2];
 
       final parsedGoals = _parseGoalsResponse(goalResp);
-      final parsedCommands = _parseSlashCommandsResponse(cmdResp);
+      final parsedCommands = _parseSlashCommandsResponse(cmdResp, kernelShortName: _kernelName);
       final parsedJobs = _parseJobsResponse(jobsResp, fallbackSessionId: sessionId);
 
       final mergedCommands = parsedCommands.isEmpty
@@ -11685,7 +11706,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           byCmd[cmd.toLowerCase()] = SlashCommandItem(
             command: cmd,
             title: name,
-            desc: s['description']?.toString() ?? 'DSH Skill',
+            desc: s['description']?.toString() ?? '$_kernelName Skill',
             category: '技能',
           );
         }
@@ -11767,7 +11788,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      return {'text': '未连接 DSH 主机', 'eof': true, 'lines': 0, 'error': true};
+      return {'text': '未连接 $_kernelName 主机', 'eof': true, 'lines': 0, 'error': true};
     }
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) {
@@ -12048,7 +12069,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<String> readWorkspaceFileContent(String filePath) async {
     final client = _liveClient;
-    if (client == null) return '未连接 DSH 主机';
+    if (client == null) return '未连接 $_kernelName 主机';
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return '未选择工作区';
     try {
@@ -12122,7 +12143,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (effectiveScope != prevScope) {
         state = state.copyWith(activeDiffScope: prevScope);
       }
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final targetSid = state.activeSessionId;
@@ -12422,7 +12443,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return _parseGoalProjection(resp['goals']);
   }
 
-  static List<SlashCommandItem> _parseSlashCommandsResponse(Map<String, dynamic> resp) {
+  static List<SlashCommandItem> _parseSlashCommandsResponse(
+    Map<String, dynamic> resp, {
+    String? kernelShortName,
+  }) {
+    final fallbackCategory =
+        (kernelShortName != null && kernelShortName.trim().isNotEmpty)
+            ? '${kernelShortName.trim()} 指令'
+            : '核心指令';
     final raw = resp['commands'];
     final List<dynamic> list;
     if (raw is List) {
@@ -12446,7 +12474,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         command: cmd,
         title: (item['title'] ?? name).toString(),
         desc: (item['description'] ?? item['desc'] ?? '').toString(),
-        category: (item['category'] ?? 'DSH 指令').toString(),
+        category: (item['category'] ?? fallbackCategory).toString(),
       );
     }
     return byCommand.values.toList(growable: false);
@@ -12475,7 +12503,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (target == null) return;
     final client = _liveClient;
     if (client == null && !sessionId.startsWith('pending-session-')) {
-      showToast('当前未连接 DSH 主机，无法重命名对话', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法重命名对话', tone: ToastTone.warn);
       return;
     }
     final prevTitle = target.title;
@@ -12512,7 +12540,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (target == null) return;
     final client = _liveClient;
     if (client == null && !sessionId.startsWith('pending-session-')) {
-      showToast('当前未连接 DSH 主机，无法修改置顶状态', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法修改置顶状态', tone: ToastTone.warn);
       return;
     }
     final prevPinned = target.pinned;
@@ -12551,7 +12579,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (target == null) return;
     final client = _liveClient;
     if (client == null && !sessionId.startsWith('pending-session-')) {
-      showToast('当前未连接 DSH 主机，无法归档对话', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法归档对话', tone: ToastTone.warn);
       return;
     }
     final prevArchived = target.archived;
@@ -12591,7 +12619,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     final realIds = ids.where((id) => !id.startsWith('pending-session-')).toSet();
     if (client == null && realIds.isNotEmpty) {
-      showToast('当前未连接 DSH 主机，无法批量归档对话', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法批量归档对话', tone: ToastTone.warn);
       return;
     }
     final prev = state.sessions;
@@ -12650,7 +12678,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final generation = _hostConnectGen;
     final realIds = ids.where((id) => !id.startsWith('pending-session-')).toSet();
     if (client == null && realIds.isNotEmpty) {
-      if (!silent) showToast('当前未连接 DSH 主机，无法删除对话', tone: ToastTone.warn);
+      if (!silent) showToast('当前未连接 $_kernelName 主机，无法删除对话', tone: ToastTone.warn);
       return;
     }
     final prevSessions = state.sessions;
@@ -12905,7 +12933,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (cur == null) return false;
     final client = _liveClient;
     if (client == null || cur.id.startsWith('pending-session-')) {
-      showToast('当前未连接 DSH 主机，无法创建分支对话', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法创建分支对话', tone: ToastTone.warn);
       return false;
     }
     _isForking = true;
@@ -13161,7 +13189,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final isTemp = state.isTemporaryChat || isEphemeralSessionId(cur.id);
     if (boundClient == null) {
-      showToast('当前未连接 DSH 主机，无法导出会话 ZIP', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法导出会话 ZIP', tone: ToastTone.warn);
       return false;
     }
     if (boundClient.isVanillaDirect) {
@@ -13417,7 +13445,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final out = detail['outputText']?.toString() ?? '';
     if (out.isNotEmpty) return out;
     if (_liveClient == null) {
-      return '当前未连接到 DSH 主机，无法加载历史工具输出。';
+      return '当前未连接到 $_kernelName 主机，无法加载历史工具输出。';
     }
     return '';
   }
@@ -13668,7 +13696,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final cleanName = name.trim().isEmpty ? _basenamePath(cleanPath) : name.trim();
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再挂载工作区', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再挂载工作区', tone: ToastTone.warn);
       return false;
     }
     try {
@@ -13715,7 +13743,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> organizeWorkspacesByCwd() async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -13740,14 +13768,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return {'path': path ?? '', 'parent': null, 'entries': const [], 'error': formatReadableError(e)};
       }
     }
-    return {'path': path ?? '', 'parent': null, 'entries': const [], 'error': '当前未连接到 DSH 主机'};
+    return {'path': path ?? '', 'parent': null, 'entries': const [], 'error': '当前未连接到 $_kernelName 主机'};
   }
 
   Future<String?> createRemoteDirectory(String parentPath, String folderName) async {
     final cleanName = folderName.trim();
     if (cleanName.isEmpty) return null;
     if (_liveClient == null) {
-      showToast('当前未连接 DSH 主机，无法新建目录', tone: ToastTone.warn);
+      showToast('当前未连接 $_kernelName 主机，无法新建目录', tone: ToastTone.warn);
       return null;
     }
     try {
@@ -13764,7 +13792,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> deleteWorkspaceItem(WorkspaceItem ws) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     if (!ws.explicit) {
@@ -13806,7 +13834,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (clean.isEmpty) return false;
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     if (!ws.explicit) {
@@ -13845,7 +13873,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> setPreset(String presetId, {bool alsoSetDefault = true}) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再切换角色预设', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再切换角色预设', tone: ToastTone.warn);
       return;
     }
     final preset = state.presets.firstWhere(
@@ -13931,7 +13959,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> setDefaultPreset(String presetId) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     final preset = state.presets.firstWhere(
@@ -14018,7 +14046,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           PresetOption(
             id: id,
             name: _pickLocalizedText(item['title'] ?? item['name'], fallbackMeta?.name ?? id),
-            desc: _pickLocalizedText(item['description'], fallbackMeta?.desc ?? 'DSH 智能体预设 ($id)'),
+            desc: _pickLocalizedText(item['description'], fallbackMeta?.desc ?? '$_kernelName 智能体预设 ($id)'),
             isDefault: isDef,
             broken: brokenStr,
             source: item['source']?.toString() ?? (item['managedByGrassbag'] == true ? 'local' : 'builtin'),
@@ -14060,7 +14088,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> refreshPresets({bool silent = true}) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -14107,7 +14135,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void _reportPresetOpError(GbridgeClient client, String summary, Object error) {
     if (!_isStillLive(client)) return;
     if (_isLocalBridgeSocketGone(error)) {
-      showToast('本机 DSH 引擎正在重连，请稍候 1~2 秒后重试', tone: ToastTone.warn);
+      showToast('本机 $_kernelName 引擎正在重连，请稍候 1~2 秒后重试', tone: ToastTone.warn);
       unawaited(probeAndRefreshHost(state.activeHostId));
       return;
     }
@@ -14118,10 +14146,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14190,10 +14218,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14242,10 +14270,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14285,10 +14313,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14318,10 +14346,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return false;
     }
@@ -14349,10 +14377,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14368,10 +14396,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null || state.connectionPhase != ConnectionPhase.connected) {
       if (state.activeHost.isLocal) {
-        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        showToast('本机 $_kernelName 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
         unawaited(probeAndRefreshHost(state.activeHostId));
       } else {
-        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+        showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       }
       return null;
     }
@@ -14421,7 +14449,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> setDefaultPermission(String permId) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再修改默认权限', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再修改默认权限', tone: ToastTone.warn);
       return false;
     }
     if (permId == 'auto') {
@@ -14477,7 +14505,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> _setPermission(String permId, {bool conversationOnly = false, bool locallyScoped = false}) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再修改权限策略', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再修改权限策略', tone: ToastTone.warn);
       return;
     }
     // 'auto' can be staged before a new chat or Temporary Chat has a host session.
@@ -14628,7 +14656,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (modelValue is! Map || modelValue['provider'] != model.provider ||
             modelValue['model'] != model.id ||
             (model.effortId.isNotEmpty && modelValue['reasoningEffort'] != model.effortId)) {
-          throw const FormatException('DSH 未确认所选模型或思考深度');
+          throw FormatException('$_kernelName 未确认所选模型或思考深度');
         }
         _modelSelectionGen++;
         state = state.copyWith(
@@ -14698,8 +14726,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         (receipt['preset'] != null && receipt['preset'] != preset) ||
         (receipt['ok'] != true && receipt['preset'] == null &&
          receipt['kind'] != 'success')) {
-      throw const GbridgeException(status: 409,
-          code: 'gbridge/permission_receipt_mismatch', message: 'DSH 未确认这条会话的所选权限');
+      throw GbridgeException(
+        status: 409,
+        code: 'gbridge/permission_receipt_mismatch',
+        message: '$_kernelName 未确认这条会话的所选权限',
+      );
     }
   }
 
@@ -14721,7 +14752,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       if (known?.writable == false) {
         final actual = known?.value['defaultPreset'];
-        showToast('DSH 将默认权限标记为只读', tone: ToastTone.warn,
+        showToast('$_kernelName 将默认权限标记为只读', tone: ToastTone.warn,
             detail: currentLabel(actual is String ? actual : null));
         return false;
       }
@@ -14766,7 +14797,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         retainEffective(view);
         final actual = view?.value['defaultPreset'];
         if (actual != requested) {
-          showToast('DSH 未确认权限切换，仍保留当前会话权限', tone: ToastTone.warn,
+          showToast('$_kernelName 未确认权限切换，仍保留当前会话权限', tone: ToastTone.warn,
               detail: currentLabel(actual is String ? actual : null));
           return false;
         }
@@ -14774,17 +14805,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } catch (e) {
         if (!stillOwnsChoice()) return false;
         final detail = formatReadableError(e);
-        final classified = classifyReadableError(detail);
-        if (classified.title == 'DSH 配置只读') {
+        final classified = classifyReadableError(detail, kernelDescriptor: _kernelDesc);
+        if (classified.title == '$_kernelName 配置只读') {
           final view = await readEffective();
           if (!stillOwnsChoice()) return false;
           retainEffective(view);
           final actual = view?.value['defaultPreset'] ?? known?.value['defaultPreset'];
-          showToast('权限由 DSH 主机配置覆盖，未切换', tone: ToastTone.warn,
+          showToast('权限由 $_kernelName 主机配置覆盖，未切换', tone: ToastTone.warn,
               detail: '${currentLabel(actual is String ? actual : null)}。'
                   '由家目录补丁或启动参数覆盖；请在主机上检查对应配置。');
         } else {
-          showError('切换 DSH 权限失败', error: e);
+          showError('切换 $_kernelName 权限失败', error: e);
         }
         return false;
       }
@@ -14804,7 +14835,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
          (outcome is! Map || outcome['kind'] != 'success'))) {
       throw GbridgeException(status: 422, code: 'gbridge/plan_mode_not_confirmed',
           message: reply['text']?.toString().trim().isNotEmpty == true
-              ? reply['text'].toString() : 'DSH 未确认计划模式');
+              ? reply['text'].toString() : '$_kernelName 未确认计划模式');
     }
   }
 
@@ -14828,7 +14859,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return true;
     }
     if (client == null) {
-      showToast('连接 DSH 后才能切换当前会话的计划模式', tone: ToastTone.warn);
+      showToast('连接 $_kernelName 后才能切换当前会话的计划模式', tone: ToastTone.warn);
       return false;
     }
     final hostGen = _hostConnectGen;
@@ -14926,7 +14957,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      return (ok: false, mtimeMs: null, error: '尚未连接到 DSH 主机');
+      return (ok: false, mtimeMs: null, error: '尚未连接到 $_kernelName 主机');
     }
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) {
@@ -14958,7 +14989,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('尚未连接到 DSH 主机', tone: ToastTone.warn);
+      showToast('尚未连接到 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     final scope = _resolveWorkspaceFileScope();
@@ -15575,7 +15606,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机后再切换模型', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机后再切换模型', tone: ToastTone.warn);
       return false;
     }
     var nextProvider = (provider ?? state.selectedModelProvider).trim();
@@ -15964,10 +15995,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       payload: {'objective': title, 'criteria': criteria},
     );
     if (!SessionGoalRecord.hasCreationReceipt(response)) {
-      throw const GbridgeException(
+      throw GbridgeException(
         status: 409,
         code: 'gbridge/goal_creation_unconfirmed',
-        message: 'DSH 没有确认目标已创建。请先查看当前目标，不要重复创建。',
+        message: '$_kernelName 没有确认目标已创建。请先查看当前目标，不要重复创建。',
       );
     }
   }
@@ -15993,8 +16024,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再设定长期目标', tone: ToastTone.warn);
-      return '请先连接到运行中的 DSH 主机';
+      showToast('请先连接到运行中的 $_kernelName 主机后再设定长期目标', tone: ToastTone.warn);
+      return '请先连接到运行中的 $_kernelName 主机';
     }
     final goal = SessionGoalRecord(
       id: 'goal-${DateTime.now().millisecondsSinceEpoch}',
@@ -16005,7 +16036,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // DSH allows one active goal per conversation. Before the first turn
     // this is a single editable composer draft, not running work.
     state = state.copyWith(goals: [goal]);
-    showToast('已存为目标草稿，发送时交给 DSH');
+    showToast('已存为目标草稿，发送时交给 $_kernelName');
     return null;
   }
 
@@ -16208,7 +16239,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final client = _liveClient;
     if (client == null) {
-      const msg = '请先连接到运行中的 DSH 主机后再创建定时任务';
+      final msg = '请先连接到运行中的 $_kernelName 主机后再创建定时任务';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -16257,7 +16288,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final client = _liveClient;
     if (client == null) {
-      const msg = '请先连接到运行中的 DSH 主机后再修改定时任务';
+      final msg = '请先连接到运行中的 $_kernelName 主机后再修改定时任务';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -16285,7 +16316,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> pruneInactiveSchedules() async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -16400,7 +16431,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> toggleSchedule(String id) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final target = state.schedules.where((s) => s.id == id).firstOrNull;
@@ -16428,7 +16459,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final target = state.schedules.where((s) => s.id == id).firstOrNull;
     if (target == null) return;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     showToast('正在触发定时任务「${target.name}」…', tone: ToastTone.info);
@@ -16449,7 +16480,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> deleteSchedule(String id) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final prev = state.schedules;
@@ -16485,7 +16516,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> refreshJobs({bool silent = false}) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -16516,7 +16547,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> killJob(String jobId) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final target = state.jobs.where((j) => j.id == jobId).firstOrNull;
@@ -16551,7 +16582,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final clean = command.trim();
     if (clean.isEmpty) return '请输入要在后台运行的命令';
     if (_liveClient == null) {
-      const msg = '请先连接到运行中的 DSH 主机后再启动后台任务';
+      final msg = '请先连接到运行中的 $_kernelName 主机后再启动后台任务';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -16580,7 +16611,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final sid = state.activeSessionId;
     if (client == null || sid == null || sid.startsWith('pending-session-')) {
       if (!silent) {
-        showToast(client == null ? '请先连接到运行中的 DSH 主机' : '请先进入一个对话会话', tone: ToastTone.warn);
+        showToast(client == null ? '请先连接到运行中的 $_kernelName 主机' : '请先进入一个对话会话', tone: ToastTone.warn);
       }
       return;
     }
@@ -16634,7 +16665,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (clean.isEmpty) return false;
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     final prev = state.subagents;
@@ -16664,7 +16695,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> interruptSubagent(String subagentId) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final prev = state.subagents;
@@ -16789,7 +16820,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
         final fallbackDisplayName = id.replaceFirst('@deepseek-ai/', '');
         final title = _pickLocalizedText(meta['title'] ?? b['title'], fallbackDisplayName);
-        final desc = _pickLocalizedText(meta['description'] ?? b['description'], 'DSH 插件扩展包');
+        final desc = _pickLocalizedText(meta['description'] ?? b['description'], '$_kernelName 插件扩展包');
         final rawVersion = b['version']?.toString().trim() ?? '';
         final iconUrl = meta['icon']?.toString().trim();
 
@@ -16984,7 +17015,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> togglePluginRow(String entryId, bool enabled) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -17011,7 +17042,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> updatePluginBundle(String name, {String version = 'latest'}) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     final inMarket = state.marketPlugins.any((p) => p.name == name);
@@ -17147,7 +17178,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> setPluginMarketIndexes(List<String> urls) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     try {
@@ -17226,7 +17257,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final spec = packageSpec.trim();
     if (spec.isEmpty) return false;
     if (client == null) {
-      showError('当前未连接 DSH 主机，无法安装插件 $spec');
+      showError('当前未连接 $_kernelName 主机，无法安装插件 $spec');
       return false;
     }
     final reqId = 'gb-inst-${DateTime.now().millisecondsSinceEpoch}';
@@ -17353,7 +17384,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ],
     );
     if (client == null) {
-      showError('当前未连接 DSH 主机，无法安装插件 $packageName');
+      showError('当前未连接 $_kernelName 主机，无法安装插件 $packageName');
       state = state.copyWith(
         marketPlugins: [
           for (final p in state.marketPlugins)
@@ -17383,7 +17414,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> refreshPluginsAndCordis({bool silent = false}) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     await Future.wait([
@@ -17422,7 +17453,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return 0;
     }
     if (state.checkingPluginUpdates) return 0;
@@ -17596,7 +17627,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return false;
     }
     if (state.applyingPluginUpdates) return false;
@@ -17682,7 +17713,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> removePluginBundle(String id) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final target = state.plugins.where((p) => p.id == id).firstOrNull;
@@ -17722,7 +17753,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> cordisAction(String id, String action) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final target = state.dynamicCordis.where((c) => c.id == id).firstOrNull;
@@ -17770,7 +17801,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = clientOverride ?? _liveClient;
     if (client == null || !identical(_liveClient, client)) {
-      const msg = '请先连接到运行中的 DSH 主机后再修改 DSH 配置';
+      final msg = '请先连接到运行中的 $_kernelName 主机后再修改 $_kernelName 配置';
       if (!silent) showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -17857,7 +17888,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           unawaited(_hydrateLiveDomains(client));
         }
         if (!suppressErrorToast) {
-          showError('写入 DSH 配置失败 ($ns)', error: err);
+          showError('写入 $_kernelName 配置失败 ($ns)', error: err);
         }
         return readable;
       }
@@ -17914,7 +17945,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_hydrateLiveDomains(client));
       }
       if (!silent) {
-        showToast('已写入 DSH 配置：$ns');
+        showToast('已写入 $_kernelName 配置：$ns');
       }
       return null;
     });
@@ -17931,7 +17962,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = clientOverride ?? _liveClient;
     if (client == null || !identical(_liveClient, client)) {
-      const msg = '请先连接到运行中的 DSH 主机后再修改 DSH 配置';
+      final msg = '请先连接到运行中的 $_kernelName 主机后再修改 $_kernelName 配置';
       if (!silent) showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -18052,7 +18083,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           unawaited(_hydrateLiveDomains(client));
         }
         if (!suppressErrorToast) {
-          showError('写入 DSH 配置失败 ($ns)', error: err);
+          showError('写入 $_kernelName 配置失败 ($ns)', error: err);
         }
         return readable;
       }
@@ -18109,7 +18140,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_hydrateLiveDomains(client));
       }
       if (!silent) {
-        showToast('已写入 DSH 配置：$ns');
+        showToast('已写入 $_kernelName 配置：$ns');
       }
       return null;
   }
@@ -18149,7 +18180,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      const msg = '当前未连接到 DSH 核心，无法保存模型渠道配置';
+      final msg = '当前未连接到 $_kernelName 核心，无法保存模型渠道配置';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -18278,7 +18309,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     if (_isStillLive(client)) {
-      showToast('已写入 DSH 渠道「$cleanName」并同步可用模型');
+      showToast('已写入 $_kernelName 渠道「$cleanName」并同步可用模型');
     }
     return null;
   }
@@ -18300,7 +18331,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      const msg = '当前未连接到 DSH 核心，无法保存模型参数';
+      final msg = '当前未连接到 $_kernelName 核心，无法保存模型参数';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -18405,7 +18436,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     if (_isStillLive(client)) {
-      showToast('已更新模型「$resolvedDisplayName」参数并同步到 DSH');
+      showToast('已更新模型「$resolvedDisplayName」参数并同步到 $_kernelName');
     }
     return null;
   }
@@ -18413,7 +18444,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<String?> deleteCustomProvider(String providerId, {bool isCustom = true}) async {
     final client = _liveClient;
     if (client == null) {
-      const msg = '请先连接到运行中的 DSH 主机';
+      final msg = '请先连接到运行中的 $_kernelName 主机';
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
@@ -18535,7 +18566,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     await _hydrateLiveDomains(client);
     if (_isStillLive(client)) {
       showToast(
-        isCustom ? '已移除自定义渠道「$cleanId」' : '已重置渠道「$cleanId」为 DSH 默认配置',
+        isCustom ? '已移除自定义渠道「$cleanId」' : '已重置渠道「$cleanId」为 $_kernelName 默认配置',
         tone: ToastTone.info,
       );
     }
@@ -18559,7 +18590,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null) {
       final msg =
-          testOnly ? '请先连接到运行中的 DSH 主机后再测试连通性' : '请先连接到运行中的 DSH 主机后再拉取模型列表';
+          testOnly ? '请先连接到运行中的 $_kernelName 主机后再测试连通性' : '请先连接到运行中的 $_kernelName 主机后再拉取模型列表';
       showToast(msg, tone: ToastTone.warn);
       return (
         models: const <Map<String, dynamic>>[],
@@ -18690,7 +18721,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> autoCompleteAllProvidersFromHost({bool overwrite = false}) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     if (client.isVanillaDirect) {
@@ -18732,7 +18763,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再保存凭据', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再保存凭据', tone: ToastTone.warn);
       return;
     }
     final cleanSecret = secretValue.trim();
@@ -18801,13 +18832,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     await _hydrateLiveDomains(client);
-    if (_isStillLive(client)) showToast('已保存 $envRef 凭据至 DSH 核心');
+    if (_isStillLive(client)) showToast('已保存 $envRef 凭据至 $_kernelName 核心');
   }
 
   Future<void> removeProviderCredential(String envRef) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -18819,7 +18850,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     await _hydrateLiveDomains(client);
-    if (_isStillLive(client)) showToast('已从 DSH 清除 $envRef 凭据', tone: ToastTone.info);
+    if (_isStillLive(client)) showToast('已从 $_kernelName 清除 $envRef 凭据', tone: ToastTone.info);
   }
 
   Future<void> refreshMcpServersOnly() async {
@@ -18855,7 +18886,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> probeMcpServer(String name) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再探测 MCP 服务', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再探测 MCP 服务', tone: ToastTone.warn);
       return;
     }
     state = state.copyWith(
@@ -18903,7 +18934,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> restartMcpServer(String name) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再重启 MCP 服务', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再重启 MCP 服务', tone: ToastTone.warn);
       return;
     }
     state = state.copyWith(
@@ -18943,12 +18974,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final native = GrassBagNativeBridge.instance;
     if (native.isMacOsNative) {
       if (_restartingLocalEngine) {
-        showToast('本机 DSH 核心正在启动或重启中，请稍候…', tone: ToastTone.info);
+        showToast('本机 $_kernelName 核心正在启动或重启中，请稍候…', tone: ToastTone.info);
         return;
       }
       _restartingLocalEngine = true;
       _userStoppedLocalEngine = false;
-      showToast('正在重启本机 DSH 核心…', tone: ToastTone.info);
+      showToast('正在重启本机 $_kernelName 核心…', tone: ToastTone.info);
       try {
         final isLocalActive = state.activeHost.isLocal;
         final gen = isLocalActive ? ++_hostConnectGen : null;
@@ -18976,12 +19007,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           await _probeAndConnectLocalMacDsh(gen: gen, silent: true);
           if (mounted) {
             final coreLabel = res['activeCore']?.toString() == 'cli'
-                ? 'DSH 命令行核心'
-                : 'DSH Desktop 核心';
+                ? '$_kernelName 命令行核心'
+                : '${_kernelDesc.desktopCoreLabel} 核心';
             showToast('本机 $coreLabel 已启动并直连', tone: ToastTone.ok);
           }
         } else {
-          final err = res['error']?.toString().trim() ?? '启动本机 DSH 核心失败';
+          final err = res['error']?.toString().trim() ?? '启动本机 $_kernelName 核心失败';
           state = state.copyWith(
             connectionPhase: isLocalActive ? ConnectionPhase.error : state.connectionPhase,
             loadingSessions: false,
@@ -19004,7 +19035,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return;
       }
       _restartingLocalEngine = true;
-      showToast('正在重启本机 DSH 引擎…', tone: ToastTone.info);
+      showToast('正在重启本机 $_kernelName 引擎…', tone: ToastTone.info);
       try {
         final isLocalActive = state.activeHost.isLocal;
         final gen = isLocalActive ? ++_hostConnectGen : null;
@@ -19035,7 +19066,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         final distroLabel = native.isIosNative ? 'Alpine + NodeMobile' : 'Ubuntu';
         showToast(
-          res['ok'] == true ? '本机 $distroLabel + DSH 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
+          res['ok'] == true ? '本机 $distroLabel + $_kernelName 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
           tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
         );
       } finally {
@@ -19043,7 +19074,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return;
     }
-    showToast('桌面与 Web 环境请在终端重启 DSH 进程，正在重新连接当前主机…', tone: ToastTone.info);
+    showToast('桌面与 Web 环境请在终端重启 $_kernelName 进程，正在重新连接当前主机…', tone: ToastTone.info);
     await switchHost(state.activeHostId, awaitConnect: true);
   }
 
@@ -19235,7 +19266,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (!mounted) return;
           if (_liveClient != null && state.nativeRuntimeStatus.engineRunning) {
             await refreshSessionsList(silent: true);
-            showToast('本机 DSH v${state.localHost.dshVersion} · 连接助手 v${state.localHost.helperVersion ?? '0.1.0'} 运行正常');
+            showToast('本机 $_kernelName v${state.localHost.dshVersion} · 连接助手 v${state.localHost.helperVersion ?? '0.1.0'} 运行正常');
             return;
           }
         }
@@ -19267,13 +19298,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (rt.engineState == 'error') {
         final errDetail = rt.engineError;
         showError(
-          '本机 DSH 启动异常',
+          '本机 $_kernelName 启动异常',
           error: (errDetail != null && errDetail.isNotEmpty) ? errDetail : '请查看容器诊断日志',
         );
         return;
       }
       if (!rt.engineRunning) {
-        showToast('正在启动本机 DSH 引擎，请稍候…', tone: ToastTone.info);
+        showToast('正在启动本机 $_kernelName 引擎，请稍候…', tone: ToastTone.info);
         return;
       }
       if (isActive && _localConnectFuture != null) {
@@ -19282,7 +19313,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       if (isActive && _liveClient == null) {
         showError(
-          '本机 DSH 连接未就绪',
+          '本机 $_kernelName 连接未就绪',
           error: state.localHost.lastError ?? rt.engineError ?? '请尝试重启本机引擎或查看日志',
         );
         return;
@@ -19290,7 +19321,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (isActive && _liveClient != null) {
         await refreshSessionsList(silent: true);
       }
-      showToast('本机 DSH v${state.localHost.dshVersion} · 连接助手 v${state.localHost.helperVersion ?? '0.1.0'} 运行正常');
+      showToast('本机 $_kernelName v${state.localHost.dshVersion} · 连接助手 v${state.localHost.helperVersion ?? '0.1.0'} 运行正常');
       return;
     }
     final t0 = DateTime.now();
@@ -19363,9 +19394,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     showToast(
       updated.bridged
-          ? '${updated.name} 在线 · DSH v${updated.dshVersion} · 助手 v${updated.helperVersion ?? '0.1.0'} ($ms ms)'
+          ? '${updated.name} 在线 · $_kernelName v${updated.dshVersion} · 助手 v${updated.helperVersion ?? '0.1.0'} ($ms ms)'
           : (updated.directMode
-              ? '${updated.name} 原生直连就绪 · DSH v${updated.dshVersion} ($ms ms)'
+              ? '${updated.name} 原生直连就绪 · $_kernelName v${updated.dshVersion} ($ms ms)'
               : '已探测 ${updated.name}，可一键安装连接助手解锁完整功能'),
       tone: ToastTone.ok,
     );
@@ -19404,7 +19435,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final payload = {
       'schema': 'grassbag-app-config-v3',
       'exportedAt': DateTime.now().toIso8601String(),
-      'note': '仅包含 GrassBag 客户端偏好与主机清单；模型、渠道与引擎配置均保存在各 DSH 核心中',
+      'note': '仅包含 GrassBag 客户端偏好与主机清单；模型、渠道与引擎配置均保存在各 $_kernelName 核心中',
       'prefs': {
         'isDark': state.isDark,
         'accent': state.accent.name,
@@ -19649,7 +19680,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
       _persistPrefs();
-      showToast('已成功导入客户端偏好与主机清单（DSH 配置将随主机连接自动同步）');
+      showToast('已成功导入客户端偏好与主机清单（$_kernelName 配置将随主机连接自动同步）');
       return true;
     } catch (_) {
       showToast('配置 JSON 格式无效，请检查后重试', tone: ToastTone.warn);
@@ -20109,7 +20140,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     var sid = state.activeSessionId;
     if (client == null || sid == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 会话', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 会话', tone: ToastTone.warn);
       return false;
     }
     final enqueueGen = _hostConnectGen;
@@ -20771,7 +20802,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> patchEngineSettings(Map<String, dynamic> patch) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机后再修改引擎配置', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机后再修改引擎配置', tone: ToastTone.warn);
       return;
     }
     final prev = state.engineValues;
@@ -20789,7 +20820,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(engineValues: merged);
     try {
       await client.patchSettings(patch);
-      if (_isStillLive(client)) showToast('引擎配置已写入 DSH 并生效');
+      if (_isStillLive(client)) showToast('引擎配置已写入 $_kernelName 并生效');
     } catch (e) {
       if (!_isStillLive(client)) return;
       state = state.copyWith(engineValues: prev);
@@ -20855,7 +20886,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> refreshSduiSurfaces({bool silent = false}) async {
     final client = _liveClient;
     if (client == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     try {
@@ -20912,7 +20943,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return formatReadableError(e);
       }
     }
-    const msg = '当前未连接 DSH 主机，无法执行扩展操作';
+    final msg = '当前未连接 $_kernelName 主机，无法执行扩展操作';
     showToast('$msg：$actionId', tone: ToastTone.warn);
     return msg;
   }
@@ -21289,7 +21320,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final h = state.activeHost;
       final nsCount = state.effectiveDshNamespaces.length;
       final epCount = state.liveCapabilities?.endpointsCount ?? 0;
-      showToast('${h.name} · DSH v${h.dshVersion} · $nsCount 组配置 · $epCount RPC', tone: ToastTone.info);
+      showToast('${h.name} · $_kernelName v${h.dshVersion} · $nsCount 组配置 · $epCount RPC', tone: ToastTone.info);
       return true;
     }
     if (state.pendingChatPermission?.draft == false || state.pendingChatPlan != null) {
@@ -21297,7 +21328,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     if (state.activeSessionId == null && state.planMode && _liveClient == null) {
-      showToast('尚未连接 DSH，无法确认计划模式，消息未发送', tone: ToastTone.warn);
+      showToast('尚未连接 $_kernelName，无法确认计划模式，消息未发送', tone: ToastTone.warn);
       return false;
     }
     if (state.activeSessionId == null && _unconfirmedOrdinaryPermission != null &&
@@ -21685,7 +21716,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
         }
         state = state.copyWith(
-          offlineUnsentNotice: '未发送 · 尚未连接到运行中的 DSH 引擎，已保留草稿',
+          offlineUnsentNotice: '未发送 · 尚未连接到运行中的 $_kernelName 引擎，已保留草稿',
           clearSessionLoadError: true,
           isStreaming: false,
           sendStage: SendStage.idle,
@@ -21892,8 +21923,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               try {
                 await _setScopedPlanMode(sendClient, created.id, true, ephemeral: isEphemeralSend);
               } catch (_) {
-                throw const GbridgeException(status: 422, code: 'gbridge/plan_mode_not_confirmed',
-                    message: 'DSH 未确认计划模式，消息未发送');
+                throw GbridgeException(
+                  status: 422,
+                  code: 'gbridge/plan_mode_not_confirmed',
+                  message: '$_kernelName 未确认计划模式，消息未发送',
+                );
               }
               if (!_isStillLive(sendClient, gen: sendGen)) {
                 if (isEphemeralSend) _destroyEphemeralSessionOnServer(created.id, clientOverride: sendClient);
@@ -22136,7 +22170,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   e is GbridgeException && e.code == 'gbridge/ephemeral_unsupported'
                       ? GbridgeException.ephemeralUnsupported.message
                       : e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
-                          ? 'DSH 未确认计划模式，消息未发送'
+                          ? '$_kernelName 未确认计划模式，消息未发送'
                           : openingModel != null
                               ? '模型未确认，消息未发。可重选或重试。'
                               : '临时聊天未建成，消息未发。请重试。',
@@ -22145,7 +22179,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             } else if (!requireHostAcceptance) {
               showError(e is GbridgeException && e.code == 'gbridge/plan_mode_not_confirmed'
                   ? '未应用计划模式，消息未发送'
-                  : '创建 DSH 会话失败', error: e);
+                  : '创建 $_kernelName 会话失败', error: e);
             }
             return false;
           }
@@ -22744,7 +22778,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         isStreaming: false,
         streamTick: state.streamTick + 1,
       );
-      showToast('尚未连接 DSH 主机，已保留草稿并等待重连', tone: ToastTone.warn);
+      showToast('尚未连接 $_kernelName 主机，已保留草稿并等待重连', tone: ToastTone.warn);
       return false;
     } finally {
       if (queueResume != null) _finishQueueResume(queueResume);
@@ -22774,7 +22808,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return false;
     }
     if (_liveClient == null && _bootstrapClient == null) {
-      showToast('当前尚未连接 DSH 主机，请先检查连接后再重试', tone: ToastTone.warn);
+      showToast('当前尚未连接 $_kernelName 主机，请先检查连接后再重试', tone: ToastTone.warn);
       return false;
     }
     if (state.activeHost.needsAuth || state.connectionPhase == ConnectionPhase.needsAuth) {
@@ -24126,8 +24160,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     final modeLabel = switch (normalized) {
-      'desktop' => 'DSH Desktop 核心',
-      'cli' => 'DSH 命令行核心',
+      'desktop' => '${_kernelDesc.desktopCoreLabel} 核心',
+      'cli' => '$_kernelName 命令行核心',
       'external' => '外部运行实例',
       _ => '自动选择模式',
     };
@@ -24151,7 +24185,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (res['ok'] == true) {
       final ver = res['version']?.toString().trim() ?? '';
       showToast(
-        ver.isNotEmpty ? 'DSH 命令行核心 v$ver 安装完成，正在启动连接…' : 'DSH 命令行核心安装完成，正在启动连接…',
+        ver.isNotEmpty
+            ? '$_kernelName 命令行核心 v$ver 安装完成，正在启动连接…'
+            : '$_kernelName 命令行核心安装完成，正在启动连接…',
         tone: ToastTone.ok,
       );
       _userStoppedLocalEngine = false;
@@ -24162,7 +24198,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     } else {
       final err = res['error']?.toString().trim() ?? '安装失败，请检查网络或 npm 环境';
-      showToast('安装 DSH CLI 失败：$err', tone: ToastTone.error);
+      showToast('安装 $_kernelName CLI 失败：$err', tone: ToastTone.error);
     }
   }
 
@@ -24253,7 +24289,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             cleanDiscoveredDshVer ??
             '检测中';
         final bridgeVer = started['bridgeVersion']?.toString().trim() ?? '0.2.3';
-        final coreTitle = coreKind == 'cli' ? '本机 DSH 命令行核心' : '本机 DSH Desktop 核心';
+        final coreTitle = coreKind == 'cli'
+            ? '本机 $_kernelName 命令行核心'
+            : '本机 ${_kernelDesc.desktopCoreLabel} 核心';
         final prevLocal = state.localHost;
         final resolvedContainerEnv =
             hostEnv.isNotEmpty ? hostEnv : prevLocal.containerVersion;
@@ -24287,7 +24325,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       // Managed core failed to boot — surface exact error clearly (unless we have an external fallback).
-      final errMsg = started['error']?.toString().trim() ?? '启动本机 DSH 核心失败';
+      final errMsg = started['error']?.toString().trim() ?? '启动本机 $_kernelName 核心失败';
       if (state.activeHost.isLocal) {
         state = state.copyWith(
           connectionPhase: ConnectionPhase.error,
@@ -24342,7 +24380,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           hostEnv.isNotEmpty ? hostEnv : prevLocal.containerVersion;
 
       final updatedLocal = prevLocal.copyWith(
-        name: discoveredName.isNotEmpty ? discoveredName : '本机 DSH Desktop',
+        name: discoveredName.isNotEmpty
+            ? discoveredName
+            : '本机 ${_kernelDesc.desktopCoreLabel}',
         address: addr,
         bridged: hasGbridge,
         bridgeMode: managedByGrassBag ? 'managed' : (surface == 'lan-bridge' ? 'lan' : null),
@@ -24377,8 +24417,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             (effectiveToken == null || effectiveToken.isEmpty) &&
             (effectiveCookie == null || effectiveCookie.isEmpty)) {
           final authMsg = tokenFilePresent
-              ? '已发现外部 DSH 实例（$addr），令牌未同步；建议切换为「自动托管」由 GrassBag 直接拉起，或粘贴配对令牌'
-              : '已发现外部 DSH 实例（$addr），请粘贴配对链接或令牌完成授权';
+              ? '已发现外部 $_kernelName 实例（$addr），令牌未同步；建议切换为「自动托管」由 GrassBag 直接拉起，或粘贴配对令牌'
+              : '已发现外部 $_kernelName 实例（$addr），请粘贴配对链接或令牌完成授权';
           final authPending = updatedLocal.copyWith(
             online: false,
             lastError: authMsg,
@@ -24397,7 +24437,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         await _tryConnectLiveHost(updatedLocal, gen: gen);
       } else if (!silent) {
-        showToast('已发现本机 Mac DSH 服务（$addr）', tone: ToastTone.info);
+        showToast('已发现本机 Mac $_kernelName 服务（$addr）', tone: ToastTone.info);
       }
       return;
     }
@@ -24430,12 +24470,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (state.activeHost.isLocal) {
       final canInstallCli = catalog['canInstallCli'] == true;
       final stoppedMsg = _userStoppedLocalEngine
-          ? '本机 DSH 核心已手动停止，点击「启动核心」即可恢复'
+          ? '本机 $_kernelName 核心已手动停止，点击「启动核心」即可恢复'
           : (anyHealthyCore
-              ? '本机 DSH 核心已就绪，点击「启动核心」直接拉起'
+              ? '本机 $_kernelName 核心已就绪，点击「启动核心」直接拉起'
               : (canInstallCli
-                  ? '本机尚未安装可用的 DSH 核心，可在「本机环境」一键安装 DSH 命令行核心'
-                  : '未检测到本机 DSH Desktop 或 DSH CLI，请安装 DeepSeek Harness.app 或 Node.js + ${state.kernel.descriptor.versionSpec}'));
+                  ? '本机尚未安装可用的 $_kernelName 核心，可在「本机环境」一键安装 $_kernelName 命令行核心'
+                  : '未检测到本机 ${_kernelDesc.desktopCoreLabel} 或 $_kernelName CLI，请安装 ${_kernelDesc.desktopBundleName} 或 Node.js + ${_kernelDesc.versionSpec}'));
       state = state.copyWith(
         connectionPhase: ConnectionPhase.disconnected,
         loadingSessions: false,
@@ -24458,8 +24498,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!silent) {
       showToast(
         _userStoppedLocalEngine
-            ? '本机 DSH 核心已停止，点击「启动核心」即可运行'
-            : '未检测到可用的本机 DSH 核心，请安装 DSH Desktop 或一键安装 DSH CLI',
+            ? '本机 $_kernelName 核心已停止，点击「启动核心」即可运行'
+            : '未检测到可用的本机 $_kernelName 核心，请安装 ${_kernelDesc.desktopCoreLabel} 或一键安装 $_kernelName CLI',
         tone: ToastTone.warn,
       );
     }
@@ -24952,7 +24992,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   static ({String code, String message, String? technicalDetail}) _classifyConnectionError(
     Object err, {
     required String address,
+    KernelRuntimeDescriptor? kernelDescriptor,
   }) {
+    final kernelName = kernelDescriptor?.effectiveShortName ?? '远程核心';
+    final cliWeb = kernelDescriptor?.cliWebCommand ?? 'web 服务';
     final rawDetail = err.toString().trim();
     final lower = rawDetail.toLowerCase();
     final uri = Uri.tryParse(address);
@@ -24995,7 +25038,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (err.status == 403) {
         return (
           code: 'untrusted_host',
-          message: '远程 DSH 拒绝了 Host 请求头（HTTP 403）。请在远程主机使用 `dsh web --host $hostLabel$portSuffix` 或 `--trusted-host $hostLabel` 启动。',
+          message: '远程 $kernelName 拒绝了 Host 请求头（HTTP 403）。请在远程主机使用 `$cliWeb --host $hostLabel$portSuffix` 或 `--trusted-host $hostLabel` 启动。',
           technicalDetail: rawDetail,
         );
       }
@@ -25017,7 +25060,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final isLoopbackTarget = isLoopbackHost(hostLabel);
       if (isLoopbackTarget) {
         final msg = kIsWeb
-            ? '$address 指向当前打开浏览器的这台设备本身，且未收到响应。如果你要连接另一台电脑，请换成那台电脑上的局域网连接链接；如果就在同一台电脑上使用，请确认本机已运行 dsh web 且端口一致。'
+            ? '$address 指向当前打开浏览器的这台设备本身，且未收到响应。如果你要连接另一台电脑，请换成那台电脑上的局域网连接链接；如果就在同一台电脑上使用，请确认本机已运行 $cliWeb 且端口一致。'
             : '$address 指向当前设备自身，而不是你的电脑。请换成电脑上的局域网连接链接，或直接扫描电脑上的二维码。';
         return (
           code: 'loopback_unreachable',
@@ -25085,10 +25128,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final parsed = parseRemoteHostInput(rawInput, explicitToken: token);
     if (parsed == null) {
-      return const RemoteHostDiagnosis(
+      return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.invalidAddress,
         title: '链接或地址格式无效',
-        message: '请粘贴电脑上的配对链接、`dsh web` 启动链接，或输入 `IP:端口`。',
+        message: '请粘贴电脑上的配对链接、`$_kernelCliWeb` 启动链接，或输入 `IP:端口`。',
       );
     }
 
@@ -25212,7 +25255,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.readyGbridge,
         title: '已连接到「${hostName ?? parsed.address}」',
-        message: 'DSH ${probe.capabilities.dshVersion} · 增强连接助手 v${probe.capabilities.bridgeVersion}（${latencyMs}ms）',
+        message: '$_kernelName ${probe.capabilities.dshVersion} · 增强连接助手 v${probe.capabilities.bridgeVersion}（${latencyMs}ms）',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -25228,7 +25271,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.readyDirect,
         title: '已连接到「${parsed.suggestedName ?? parsed.address}」',
-        message: '原版 DSH ${probe.dshVersion}（${latencyMs}ms）· 免插件直连',
+        message: '原版 $_kernelName ${probe.dshVersion}（${latencyMs}ms）· 免插件直连',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -25241,7 +25284,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     if (probe is HostProbeNeedsAuth) {
-      final verLabel = probe.dshVersion != null ? 'DSH ${probe.dshVersion}' : '电脑端服务';
+      final verLabel = probe.dshVersion != null ? '$_kernelName ${probe.dshVersion}' : '电脑端服务';
       if (probe.isPairingCodeExpired) {
         return RemoteHostDiagnosis(
           kind: RemoteDiagnosisKind.pairingCodeExpired,
@@ -25301,12 +25344,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final cmd = isLoopback
           ? null
           : (isIp
-              ? 'dsh web --host ${uri.host}$portFlag'
-              : 'dsh web --trusted-host ${probe.hostAuthority}$portFlag');
+              ? '$_kernelCliWeb --host ${uri.host}$portFlag'
+              : '$_kernelCliWeb --trusted-host ${probe.hostAuthority}$portFlag');
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.untrustedHost,
         title: '电脑端拒绝了当前访问地址 (HTTP 403)',
-        message: '原版 DSH 未放行访问主机名 `${probe.hostAuthority}`。请在电脑上用局域网 IP 启动 `dsh web` 后重试。',
+        message: '原版 $_kernelName 未放行访问主机名 `${probe.hostAuthority}`。请在电脑上用局域网 IP 启动 `$_kernelCliWeb` 后重试。',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -25321,7 +25364,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     return RemoteHostDiagnosis(
       kind: RemoteDiagnosisKind.readyDirect,
-      title: '检测到电脑端 DSH 服务',
+      title: '检测到电脑端 $_kernelName 服务',
       message: '已探测到目标电脑（${latencyMs}ms），可继续建立会话连接。',
       normalizedAddress: parsed.address,
       extractedToken: effectiveToken,
@@ -25341,13 +25384,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String? effectivePairCode,
   }) {
     final isLoopback = isLoopbackHost(uri.host);
-    final classified = _classifyConnectionError(err, address: parsed.address);
+    final classified = _classifyConnectionError(
+      err,
+      address: parsed.address,
+      kernelDescriptor: _kernelDesc,
+    );
     final isIp = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(uri.host);
     final portFlag = uri.hasPort && uri.port != 3080 ? ' --port ${uri.port}' : '';
     final cmd = (!isLoopback && classified.code == 'untrusted_host')
         ? (isIp
-            ? 'dsh web --host ${uri.host}$portFlag'
-            : 'dsh web --host <局域网IP>$portFlag')
+            ? '$_kernelCliWeb --host ${uri.host}$portFlag'
+            : '$_kernelCliWeb --host <局域网IP>$portFlag')
         : null;
     final kind = switch (classified.code) {
       'tls_cert' => RemoteDiagnosisKind.selfSignedTls,
@@ -25407,13 +25454,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final parsed = parseRemoteHostInput(rawInput, explicitToken: token);
     if (parsed == null) {
-      const diag = RemoteHostDiagnosis(
+      final diag = RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.invalidAddress,
         title: '链接或地址格式无效',
-        message: '请粘贴电脑上的配对链接、`dsh web` 启动链接，或输入 `IP:端口`。',
+        message: '请粘贴电脑上的配对链接、`$_kernelCliWeb` 启动链接，或输入 `IP:端口`。',
       );
       onStageChanged?.call(PairingStage.failed);
-      return const RemoteConnectOutcome(diagnosis: diag, connected: false);
+      return RemoteConnectOutcome(diagnosis: diag, connected: false);
     }
 
     final initialName = (name != null && name.trim().isNotEmpty)
@@ -26069,7 +26116,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       } else if (probe is HostProbeNeedsAuth) {
         final errCode = probe.isHtmlLoginPage ? 'html_proxy' : 'needs_auth';
-        final verText = probe.dshVersion != null ? 'DSH ${probe.dshVersion}' : '远程主机';
+        final verText = probe.dshVersion != null ? '$_kernelName ${probe.dshVersion}' : '远程主机';
         state = state.copyWith(
           hosts: [
             for (final h in state.hosts)
@@ -26101,7 +26148,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       dshVersion: probe.dshVersion ?? h.dshVersion,
                       lastErrorCode: 'untrusted_host',
                       lastError:
-                          '远程 DSH 拒绝了 Host `${probe.hostAuthority}` (HTTP 403)，请在远程主机使用 `dsh web --host ${cleanUri.host}` 或 `--trusted-host ${probe.hostAuthority}` 启动',
+                          '远程 $_kernelName 拒绝了 Host `${probe.hostAuthority}` (HTTP 403)，请在远程主机使用 `$_kernelCliWeb --host ${cleanUri.host}` 或 `--trusted-host ${probe.hostAuthority}` 启动',
                     )
                   : h,
           ],
@@ -26125,7 +26172,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     } catch (e) {
       if (isStaleProbe()) return;
-      final classified = _classifyConnectionError(e, address: host.address);
+      final classified = _classifyConnectionError(
+        e,
+        address: host.address,
+        kernelDescriptor: _kernelDesc,
+      );
       state = state.copyWith(
         hosts: [
           for (final h in state.hosts)
@@ -26239,7 +26290,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       } else if (probe is HostProbeNeedsAuth) {
         final errCode = probe.isHtmlLoginPage ? 'html_proxy' : 'needs_auth';
-        final verText = probe.dshVersion != null ? 'DSH ${probe.dshVersion}' : host.name;
+        final verText = probe.dshVersion != null ? '$_kernelName ${probe.dshVersion}' : host.name;
         state = state.copyWith(
           loadingSessions: false,
           hydratingDomains: false,
@@ -26279,7 +26330,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       dshVersion: probe.dshVersion ?? h.dshVersion,
                       lastErrorCode: 'untrusted_host',
                       lastError:
-                          '远程 DSH 拒绝了访问主机名 `${probe.hostAuthority}` (HTTP 403)。请在远程主机用 `dsh web --host ${cleanUri.host}` 或 `--trusted-host ${probe.hostAuthority}` 启动。',
+                          '远程 $_kernelName 拒绝了访问主机名 `${probe.hostAuthority}` (HTTP 403)。请在远程主机用 `$_kernelCliWeb --host ${cleanUri.host}` 或 `--trusted-host ${probe.hostAuthority}` 启动。',
                     )
                   : h,
           ],
@@ -26309,7 +26360,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     } catch (e) {
       if (!mounted || targetGen != _hostConnectGen) return;
-      final classified = _classifyConnectionError(e, address: host.address);
+      final classified = _classifyConnectionError(
+        e,
+        address: host.address,
+        kernelDescriptor: _kernelDesc,
+      );
       final isAuthPending =
           classified.code == 'needs_auth' || classified.code == 'html_proxy';
       state = state.copyWith(
@@ -26500,7 +26555,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       directMode: false,
                       lastErrorCode: 'needs_auth',
                       lastError: hostId == 'local'
-                          ? '本机 DSH 认证已失效，请重新输入 Token'
+                          ? '本机 $_kernelName 认证已失效，请重新输入 Token'
                           : '远程会话认证已失效，请重新输入 Token 或网页登录',
                     )
                   : h,
@@ -27563,7 +27618,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               PermissionTier(
                 id: val,
                 name: known?.name ?? o['name']?.toString() ?? val,
-                desc: known?.desc ?? 'DSH 权限预设 ($val)',
+                desc: known?.desc ?? '$_kernelName 权限预设 ($val)',
                 risky: val.contains('danger') || val.contains('full') || val == 'auto',
                 isDefault: val == rawPermCat['defaultPreset']?.toString(),
               ),
@@ -27983,7 +28038,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _accountPollTimer = null;
         _accountPollInFlight = false;
         state = state.copyWith(accountSigningIn: false);
-        showToast('DeepSeek 账号登录成功，正在同步可用模型…');
+        showToast('$_kernelAccountName 账号登录成功，正在同步可用模型…');
         if (transitionedToSignedIn) {
           unawaited(_syncPostSignInLite(client, fetchFullAccountAfterDelay: fast));
         }
@@ -27993,7 +28048,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_syncPostSignInLite(client, fetchFullAccountAfterDelay: fast));
       }
       if (!silent) {
-        showToast('已刷新 DeepSeek 账号状态', tone: ToastTone.info);
+        showToast('已刷新 $_kernelAccountName 账号状态', tone: ToastTone.info);
       }
     } catch (e) {
       if (!silent && _isStillLive(client)) {
@@ -28080,7 +28135,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           .catchError((_) => <String, dynamic>{});
     }
     if (mounted) {
-      showToast('已取消 DeepSeek 登录授权', tone: ToastTone.info);
+      showToast('已取消 $_kernelAccountName 登录授权', tone: ToastTone.info);
     }
   }
 
@@ -28137,7 +28192,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<String?> startDeepSeekSignIn({bool openExternally = true}) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到 $_kernelName 主机', tone: ToastTone.warn);
       return null;
     }
     try {
@@ -28200,10 +28255,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           showToast(
             isRemoteNonLoopback
-                ? '已复制授权链接：DeepSeek 登录回调指向远程电脑本机，请在该电脑浏览器打开或改配 API Key'
+                ? '已复制授权链接：$_kernelAccountName 登录回调指向远程电脑本机，请在该电脑浏览器打开或改配 API Key'
                 : (openedExternally
-                    ? '已在浏览器打开 DeepSeek 授权页面，完成后自动同步'
-                    : '已复制 DeepSeek 授权链接到剪贴板，请在浏览器打开完成登录'),
+                    ? '已在浏览器打开 $_kernelAccountName 授权页面，完成后自动同步'
+                    : '已复制 $_kernelAccountName 授权链接到剪贴板，请在浏览器打开完成登录'),
             tone: isRemoteNonLoopback ? ToastTone.info : ToastTone.ok,
           );
         }
@@ -28212,7 +28267,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _accountPollTimer?.cancel();
       _accountPollTimer = null;
       state = state.copyWith(accountSigningIn: false);
-      showToast('正在初始化 DeepSeek 登录会话，请稍候片刻重试', tone: ToastTone.warn);
+      showToast('正在初始化 $_kernelAccountName 登录会话，请稍候片刻重试', tone: ToastTone.warn);
       return null;
     } catch (e) {
       if (!_isStillLive(client)) return null;
@@ -28221,7 +28276,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (mounted) {
         state = state.copyWith(accountSigningIn: false);
       }
-      showError('发起 DeepSeek 登录失败', error: e);
+      showError('发起 $_kernelAccountName 登录失败', error: e);
       return null;
     }
   }
@@ -28249,7 +28304,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (state.isAccountSignedIn) {
         _accountPollTimer?.cancel();
         _accountPollTimer = null;
-        showToast('DeepSeek 账号已登录并同步至远程电脑', tone: ToastTone.ok);
+        showToast('$_kernelAccountName 账号已登录并同步至远程电脑', tone: ToastTone.ok);
         return true;
       }
       return resp['ok'] == true;
@@ -28277,7 +28332,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!_isStillLive(client)) return;
       await refreshModelCatalog();
       if (!_isStillLive(client)) return;
-      showToast('已退出 DeepSeek 账号', tone: ToastTone.info);
+      showToast('已退出 $_kernelAccountName 账号', tone: ToastTone.info);
     } catch (e) {
       if (!_isStillLive(client)) return;
       showError('退出登录失败', error: e);
@@ -28296,7 +28351,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) {
       state = state.copyWith(
         searchingMarket: false,
-        marketError: '请先连接到运行中的 DSH 主机后再搜索插件市场',
+        marketError: '请先连接到运行中的 $_kernelName 主机后再搜索插件市场',
       );
       return;
     }
@@ -28398,8 +28453,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final installedVer = instMap['installedVersion']?.toString().trim() ?? localPlugin?.version;
           final authorRaw = m['author'];
           final author = authorRaw is Map
-              ? (authorRaw['name'] ?? authorRaw['username'] ?? 'DSH').toString()
-              : (authorRaw?.toString().trim().isNotEmpty == true ? authorRaw.toString().trim() : 'DSH');
+              ? (authorRaw['name'] ?? authorRaw['username'] ?? _kernelName).toString()
+              : (authorRaw?.toString().trim().isNotEmpty == true ? authorRaw.toString().trim() : _kernelName);
 
           List<String> parseStrings(dynamic v) =>
               v is List ? v.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList(growable: false) : const [];
@@ -29377,7 +29432,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final targetSid = args[0]?.toString() ?? '';
           final errMsg = args.length >= 2 && args[1] != null
               ? args[1].toString()
-              : 'DSH 会话运行出错';
+              : '$_kernelName 会话运行出错';
           if (targetSid.isNotEmpty && targetSid == state.activeSessionId) {
             final errFrame = StreamFrame(
               op: 'event',
@@ -30175,7 +30230,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ],
         );
         showToast(
-          result.message ?? '${host.name} 已安装连接助手，重启电脑端 DeepSeek Harness 后立即生效',
+          result.message ?? '${host.name} 已安装连接助手，重启电脑端 $_kernelDesktopAppName 后立即生效',
           tone: ToastTone.ok,
         );
         return;
@@ -30244,7 +30299,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final parsed = parseRemoteHostInput(address, explicitToken: token);
     if (parsed == null) {
       if (!silent) {
-        showToast('请输入有效地址，或直接粘贴 `dsh web: http://...` 链接', tone: ToastTone.warn);
+        showToast('请输入有效地址，或直接粘贴 `$_kernelCliWeb: http://...` 链接', tone: ToastTone.warn);
       }
       return null;
     }
@@ -30612,7 +30667,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final native = GrassBagNativeBridge.instance;
     final useLocalRegistry = native.supportsMobileContainer && state.activeHost.isLocal;
     if (client == null && !useLocalRegistry) {
-      if (!silent) showToast('请先连接到 DSH 主机后再检查更新', tone: ToastTone.warn);
+      if (!silent) showToast('请先连接到 $_kernelName 主机后再检查更新', tone: ToastTone.warn);
       return;
     }
     final targetHostId = state.activeHostId;
@@ -30641,7 +30696,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         updateCheck: hasReceipt ? parsed : DshUpdateCheckResult(
           currentVersion: parsed.currentVersion, latestVersion: '', recommendedVersion: '',
           hasUpdate: false, checkedAt: parsed.checkedAt,
-          error: parsed.error ?? 'DSH 未返回可核对的版本',
+          error: parsed.error ?? '$_kernelName 未返回可核对的版本',
         ),
         hosts: hasReceipt ? [
           for (final h in state.hosts)
@@ -30655,11 +30710,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (silent) return;
       if (!hasReceipt) {
-        showError('检查 DSH 更新失败', error: state.updateCheck?.error);
+        showError('检查 $_kernelName 更新失败', error: state.updateCheck?.error);
       } else if (parsed.hasUpdate) {
-        showToast('发现 DSH 新版本 v${parsed.recommendedVersion}（当前 v${parsed.currentVersion}）', tone: ToastTone.info);
+        showToast('发现 $_kernelName 新版本 v${parsed.recommendedVersion}（当前 v${parsed.currentVersion}）', tone: ToastTone.info);
       } else {
-        showToast('当前 DSH v${parsed.currentVersion} 无需更新');
+        showToast('当前 $_kernelName v${parsed.currentVersion} 无需更新');
       }
     } catch (error) {
       if (!current()) return;
@@ -30668,7 +30723,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         error: formatReadableError(error),
       );
       state = state.copyWith(checkingUpdate: false, updateCheck: failure);
-      if (!silent) showError('检查 DSH 更新失败', error: error);
+      if (!silent) showError('检查 $_kernelName 更新失败', error: error);
     } finally {
       if (mounted && checkSeq == _dshUpdateCheckSeq && state.checkingUpdate) {
         state = state.copyWith(checkingUpdate: false);
@@ -30681,7 +30736,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (local.updatingDsh) return;
     final native = GrassBagNativeBridge.instance;
     if (native.supportsMobileContainer && _bootstrappingLocal) {
-      showToast('容器维护完成后再更新 DSH。', tone: ToastTone.info);
+      showToast('容器维护完成后再更新 $_kernelName。', tone: ToastTone.info);
       return;
     }
     final normCurrent = normalizeDshVersionTag(local.dshVersion);
@@ -30689,7 +30744,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (local.dshVersion == local.dshLatest ||
         (normCurrent.isNotEmpty && normCurrent == normTarget)) {
       final displayVer = normCurrent.isNotEmpty ? normCurrent : local.dshVersion;
-      showToast('当前 DSH v$displayVer 已是最新版本', tone: ToastTone.info);
+      showToast('当前 $_kernelName v$displayVer 已是最新版本', tone: ToastTone.info);
       return;
     }
     if (native.supportsMobileContainer) _bootstrapCoreEpoch++;
@@ -30717,9 +30772,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           hosts: [for (final h in state.hosts) h.isLocal ? h.copyWith(updatingDsh: false) : h],
         );
         if (res['cancelled'] == true) {
-          showToast('已取消 DSH 更新，当前核心不变', tone: ToastTone.info);
+          showToast('已取消 $_kernelName 更新，当前核心不变', tone: ToastTone.info);
         } else {
-          showError('本机 DSH 更新失败', error: res['error'] ?? 'A/B 槽位安装未通过，已保留原版本');
+          showError('本机 $_kernelName 更新失败', error: res['error'] ?? 'A/B 槽位安装未通过，已保留原版本');
         }
         return;
       }
@@ -30770,7 +30825,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ],
       );
       _persistHosts();
-      showToast('本机 DSH 已在 A/B 槽位更新至 v$newVer');
+      showToast('本机 $_kernelName 已在 A/B 槽位更新至 v$newVer');
       return;
     }
 
@@ -30860,7 +30915,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<void> togglePlugin(String id) async {
     final client = _liveClient;
     if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      showToast('请先连接到运行中的 $_kernelName 主机', tone: ToastTone.warn);
       return;
     }
     final target = state.plugins.where((p) => p.id == id).firstOrNull;
@@ -31878,7 +31933,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return const LocalBridgeReleaseCheck('暂无法读取本机连接桥安装状态。', error: true);
       }
       if (status.localBridgeState == LocalBridgeState.missing) {
-        return const LocalBridgeReleaseCheck('尚未安装本机连接桥。请先初始化本机 DSH 引擎。');
+        return LocalBridgeReleaseCheck('尚未安装本机连接桥。请先初始化本机 $_kernelName 引擎。');
       }
       final result = await _appUpdateService.checkOfficialAndroidBridge(
         installedArchiveSha256: status.localBridgeArchiveSha256,

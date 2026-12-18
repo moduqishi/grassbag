@@ -32,6 +32,7 @@ class ChatEmptyState extends ConsumerWidget {
     this.keyboardOpen = false,
     this.keyboardProgress = 0.0,
     this.keyboardProgressListenable,
+    this.availableHeight,
     this.onHeroHeightChanged,
     this.onDeckHeightChanged,
   });
@@ -50,6 +51,11 @@ class ChatEmptyState extends ConsumerWidget {
   /// Optional 120Hz spring-driven progress listenable so IME choreography updates
   /// pure GPU transforms & opacities with ZERO full-widget rebuilds or layout jitter!
   final ValueListenable<double>? keyboardProgressListenable;
+
+  /// Optional visible stage height between top floating chrome/banners and bottom composer.
+  /// Enables adaptive vertical compaction on small phones (390×844 / 390×667) or tall drafts
+  /// so welcome hero, 2×2 suggestion cards, and tip pill never clip or collide.
+  final double? availableHeight;
 
   /// Reports resting hero section height (above suggestion deck) to the parent stage
   /// for mathematically monotonic vertical centering with zero down-then-up bounce.
@@ -252,42 +258,69 @@ class ChatEmptyState extends ConsumerWidget {
     final fallbackProgress =
         (keyboardOpen ? 1.0 : keyboardProgress).clamp(0.0, 1.0);
     final listenable = keyboardProgressListenable;
+    final mediaSize = MediaQuery.sizeOf(context);
+    final mediaViewPad = MediaQuery.viewPaddingOf(context);
+    final effectiveAvailH = availableHeight ??
+        (mediaSize.height - mediaViewPad.vertical - 224.0);
+    final compactStage = effectiveAvailH < 540.0;
+    final ultraCompactStage = effectiveAvailH < 455.0;
+    final mascotBoxSize = ultraCompactStage ? 48.0 : (compactStage ? 54.0 : 60.0);
+    final mascotGlyphSize = ultraCompactStage ? 35.0 : (compactStage ? 39.0 : 44.0);
+    final heroTitleSize = ultraCompactStage ? 21.5 : (compactStage ? 23.0 : 24.5);
+    final afterMascotGap = ultraCompactStage ? 7.0 : (compactStage ? 9.0 : 11.0);
+    final afterGreetingGap = ultraCompactStage ? 10.0 : (compactStage ? 12.0 : 15.0);
+    final setupGap = ultraCompactStage ? 7.0 : (compactStage ? 8.5 : 10.0);
+    final deckTopGap = ultraCompactStage ? 11.0 : (compactStage ? 13.0 : 16.0);
+    final gridRowGap = ultraCompactStage ? 8.0 : 9.0;
+    final tipTopGap = ultraCompactStage ? 9.0 : (compactStage ? 10.5 : 13.0);
 
     Widget buildHeroHeader() {
       final accentColor = state.isTemporaryChat ? t.dusk : t.primary;
+      final statusDotColor = state.isTemporaryChat
+          ? t.dusk
+          : (state.hostIsLocal ? t.primary : t.ok);
       final mascot = RepaintBoundary(
         child: SizedBox(
-          width: 64,
-          height: 64,
+          width: mascotBoxSize,
+          height: mascotBoxSize,
           child: Stack(
             clipBehavior: Clip.none,
             alignment: Alignment.center,
             children: [
-              // Subtle ambient aura medallion + delicate Fresnel ring for flagship depth
+              // Luminous Apple Liquid Glass medallion with soft radial aura + 135° specular rim
               Container(
-                width: 62,
-                height: 62,
+                width: mascotBoxSize,
+                height: mascotBoxSize,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
+                    center: const Alignment(-0.28, -0.32),
+                    radius: 0.92,
                     colors: [
-                      accentColor.withValues(alpha: t.isDark ? 0.22 : 0.13),
-                      accentColor.withValues(alpha: t.isDark ? 0.06 : 0.03),
-                      accentColor.withValues(alpha: 0.0),
+                      accentColor.withValues(alpha: t.isDark ? 0.26 : 0.16),
+                      accentColor.withValues(alpha: t.isDark ? 0.09 : 0.05),
+                      accentColor.withValues(alpha: 0.01),
                     ],
-                    stops: const [0.0, 0.68, 1.0],
-                  ),
-                  border: Border.all(
-                    color: accentColor.withValues(alpha: t.isDark ? 0.22 : 0.14),
-                    width: 0.6,
+                    stops: const [0.0, 0.62, 1.0],
                   ),
                 ),
+                child: GrassBagFresnelGlassSurface(
+                  isCircle: true,
+                  innerWell: false,
+                  elevated: false,
+                  paintTopSheen: true,
+                  tintColor: t.isDark
+                      ? Color.lerp(t.cardSolid, accentColor, 0.10)!
+                          .withValues(alpha: 0.42)
+                      : Colors.white.withValues(alpha: 0.56),
+                  child: const SizedBox.expand(),
+                ),
               ),
-              const _FloatingMascot(size: 46),
+              _FloatingMascot(size: mascotGlyphSize),
               if (state.isTemporaryChat)
                 Positioned(
-                  right: 0,
-                  bottom: 0,
+                  right: -1,
+                  bottom: -1,
                   child: Container(
                     width: 20,
                     height: 20,
@@ -317,55 +350,62 @@ class ChatEmptyState extends ConsumerWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: 5.0,
-                  height: 5.0,
+                  width: 9.5,
+                  height: 9.5,
+                  alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: state.isTemporaryChat
-                        ? t.dusk
-                        : (state.hostIsLocal ? t.primary : t.ok),
                     shape: BoxShape.circle,
+                    color: statusDotColor.withValues(alpha: t.isDark ? 0.22 : 0.16),
+                  ),
+                  child: Container(
+                    width: 5.0,
+                    height: 5.0,
+                    decoration: BoxDecoration(
+                      color: statusDotColor,
+                      shape: BoxShape.circle,
+                    ),
                   ),
                 ),
-                const SizedBox(width: 6.0),
+                const SizedBox(width: 5.5),
                 Text(
                   state.isTemporaryChat ? '不进聊天列表' : _timeGreeting(),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 12.2,
                     fontWeight: state.isTemporaryChat ? FontWeight.w600 : FontWeight.w500,
-                    letterSpacing: 0.3,
+                    letterSpacing: 0.25,
                     color: state.isTemporaryChat ? t.dusk : t.text2,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 5.0),
+            SizedBox(height: ultraCompactStage ? 3.5 : 4.5),
             Text(
               state.isTemporaryChat ? '临时聊天' : '今天想做点什么？',
               textAlign: TextAlign.center,
               style: TextStyle(
-                fontSize: 24.5,
+                fontSize: heroTitleSize,
                 fontWeight: FontWeight.w600,
                 letterSpacing: -0.55,
-                height: 1.22,
+                height: 1.2,
                 color: t.text,
               ),
             ),
             if (state.isTemporaryChat)
               Padding(
-                padding: const EdgeInsets.only(top: 5.0),
+                padding: const EdgeInsets.only(top: 4.5),
                 child: Text(
                   '退出时清理聊天、附件和临时工作区。\n原件不删，工作区外的修改不撤回。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 12.0,
                     height: 1.32,
                     color: t.dusk,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
-            const SizedBox(height: 16.0),
+            SizedBox(height: afterGreetingGap),
           ],
         ),
       );
@@ -386,7 +426,7 @@ class ChatEmptyState extends ConsumerWidget {
                   child: mascot,
                 ),
               ),
-              const SizedBox(height: 11.0),
+              SizedBox(height: afterMascotGap),
               Transform.translate(
                 offset: Offset(0, -2.0 * p),
                 child: Transform.scale(
@@ -409,8 +449,8 @@ class ChatEmptyState extends ConsumerWidget {
       children: [
         GrassBagGlassPillButton(
           tier: state.glassTier,
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 15),
+          height: compactStage ? 35 : 37,
+          padding: EdgeInsets.symmetric(horizontal: compactStage ? 13 : 15),
           onTap: state.isTemporaryChat
               ? () => ctrl.exitTemporaryChat()
               : () => (state.activeWorkspace.isEmpty &&
@@ -421,15 +461,15 @@ class ChatEmptyState extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (state.isTemporaryChat) ...[
-                Icon(CupertinoIcons.eye_slash_fill, size: 14.5, color: t.dusk),
-                const SizedBox(width: 7),
+                Icon(CupertinoIcons.eye_slash_fill, size: 14.0, color: t.dusk),
+                const SizedBox(width: 6.5),
               ] else if (isLocalTransientBooting ||
                   (isHostTransientConnecting && state.activeWorkspace.isNotEmpty)) ...[
                 GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
-                const SizedBox(width: 7),
+                const SizedBox(width: 6.5),
               ] else ...[
-                Icon(CupertinoIcons.folder_fill, size: 14.5, color: t.primary),
-                const SizedBox(width: 7),
+                Icon(CupertinoIcons.folder_fill, size: 14.0, color: t.primary),
+                const SizedBox(width: 6.5),
               ],
               Flexible(
                 child: Text(
@@ -445,7 +485,7 @@ class ChatEmptyState extends ConsumerWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 12.8,
                     fontWeight: FontWeight.w500,
                     letterSpacing: -0.15,
                     color: state.isTemporaryChat ? t.dusk : t.text,
@@ -455,22 +495,28 @@ class ChatEmptyState extends ConsumerWidget {
               const SizedBox(width: 4),
               Icon(
                 state.isTemporaryChat ? CupertinoIcons.xmark_circle_fill : CupertinoIcons.chevron_down,
-                size: state.isTemporaryChat ? 13.5 : 11.5,
+                size: state.isTemporaryChat ? 13.0 : 11.0,
                 color: state.isTemporaryChat ? t.dusk.withValues(alpha: 0.8) : t.text3,
               ),
             ],
           ),
         ),
-        const SizedBox(height: 10),
+        SizedBox(height: setupGap),
 
         // Unified single-line segmented metadata capsule (Preset · 4-Tier Permission · Temporary Chat)
-        // Eliminates awkward 2-row orphan chip wrapping on 360–390dp phones while staying dead-centered!
+        // Translucent crystal Fresnel glass pill with whisper-hairline dividers.
         FittedBox(
           fit: BoxFit.scaleDown,
           child: GrassBagFresnelGlassSurface(
             isPill: true,
-            innerWell: true,
-            padding: const EdgeInsets.all(3),
+            innerWell: false,
+            elevated: false,
+            paintTopSheen: true,
+            tintColor: t.isDark
+                ? Color.lerp(t.cardSolid, Colors.white, 0.045)!
+                    .withValues(alpha: 0.62)
+                : Colors.white.withValues(alpha: 0.68),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2.5),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -480,9 +526,9 @@ class ChatEmptyState extends ConsumerWidget {
                   onTap: () => showPresetSheet(context, ref),
                 ),
                 Container(
-                  width: 0.6,
-                  height: 14,
-                  margin: const EdgeInsets.symmetric(horizontal: 5),
+                  width: 0.5,
+                  height: 13,
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
                   color: t.sep,
                 ),
                 Consumer(builder: (context, ref, _) {
@@ -500,9 +546,9 @@ class ChatEmptyState extends ConsumerWidget {
                   );
                 }),
                 Container(
-                  width: 0.6,
-                  height: 14,
-                  margin: const EdgeInsets.symmetric(horizontal: 5),
+                  width: 0.5,
+                  height: 13,
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
                   color: t.sep,
                 ),
                 _SetupItem(
@@ -786,7 +832,7 @@ class ChatEmptyState extends ConsumerWidget {
             () {
               final tipRowContent = RepaintBoundary(
                 child: Padding(
-                  padding: const EdgeInsets.only(top: 14),
+                  padding: EdgeInsets.only(top: tipTopGap),
                   child: Center(
                     child: Tooltip(
                       message: '轻点切换使用提示',
@@ -797,18 +843,23 @@ class ChatEmptyState extends ConsumerWidget {
                         haptic: true,
                         child: GrassBagFresnelGlassSurface(
                           isPill: true,
-                          innerWell: true,
+                          innerWell: false,
+                          elevated: false,
                           interactive: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
+                          tintColor: t.isDark
+                              ? Color.lerp(t.cardSolid, Colors.white, 0.03)!
+                                  .withValues(alpha: 0.50)
+                              : Colors.white.withValues(alpha: 0.60),
+                          padding: const EdgeInsets.symmetric(horizontal: 11.5, vertical: 5.5),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
                                 CupertinoIcons.sparkles,
-                                size: 13.0,
-                                color: t.primary.withValues(alpha: 0.85),
+                                size: 12.5,
+                                color: t.primary.withValues(alpha: 0.88),
                               ),
-                              const SizedBox(width: 6.5),
+                              const SizedBox(width: 6.0),
                               Flexible(
                                 child: ClipRect(
                                   child: AnimatedSwitcher(
@@ -829,19 +880,19 @@ class ChatEmptyState extends ConsumerWidget {
                                       overflow: TextOverflow.ellipsis,
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
-                                        fontSize: 11.5,
-                                        height: 1.3,
-                                        color: t.text3,
+                                        fontSize: 11.2,
+                                        height: 1.28,
+                                        color: t.text2,
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 5.5),
+                              const SizedBox(width: 5.0),
                               Icon(
                                 CupertinoIcons.arrow_2_circlepath,
-                                size: 11.0,
-                                color: t.text3.withValues(alpha: 0.65),
+                                size: 10.5,
+                                color: t.text3.withValues(alpha: 0.72),
                               ),
                             ],
                           ),
@@ -863,12 +914,13 @@ class ChatEmptyState extends ConsumerWidget {
                             for (var i = 0; i < suggestions.length; i++)
                               RepaintBoundary(
                                 child: Padding(
-                                  padding: const EdgeInsets.only(bottom: 8),
+                                  padding: const EdgeInsets.only(bottom: 7.5),
                                   child: _SuggestionTile(
                                     icon: suggestions[i].$1,
                                     title: suggestions[i].$2,
                                     subtitle: suggestions[i].$3,
                                     accent: suggestions[i].$4,
+                                    compact: compactStage,
                                     onTap: () => handleStarterTap(i),
                                   ),
                                 ),
@@ -886,16 +938,18 @@ class ChatEmptyState extends ConsumerWidget {
                                       title: suggestions[0].$2,
                                       subtitle: suggestions[0].$3,
                                       accent: suggestions[0].$4,
+                                      compact: compactStage,
                                       onTap: () => handleStarterTap(0),
                                     ),
                                   ),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(width: 9),
                                   Expanded(
                                     child: _SuggestionTile(
                                       icon: suggestions[1].$1,
                                       title: suggestions[1].$2,
                                       subtitle: suggestions[1].$3,
                                       accent: suggestions[1].$4,
+                                      compact: compactStage,
                                       onTap: () => handleStarterTap(1),
                                     ),
                                   ),
@@ -916,16 +970,18 @@ class ChatEmptyState extends ConsumerWidget {
                                       title: suggestions[2].$2,
                                       subtitle: suggestions[2].$3,
                                       accent: suggestions[2].$4,
+                                      compact: compactStage,
                                       onTap: () => handleStarterTap(2),
                                     ),
                                   ),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(width: 9),
                                   Expanded(
                                     child: _SuggestionTile(
                                       icon: suggestions[3].$1,
                                       title: suggestions[3].$2,
                                       subtitle: suggestions[3].$3,
                                       accent: suggestions[3].$4,
+                                      compact: compactStage,
                                       onTap: () => handleStarterTap(3),
                                     ),
                                   ),
@@ -943,7 +999,7 @@ class ChatEmptyState extends ConsumerWidget {
                           child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const SizedBox(height: 18),
+                                SizedBox(height: deckTopGap),
                                 if (!twoCol)
                                   Column(
                                     children: [
@@ -969,7 +1025,7 @@ class ChatEmptyState extends ConsumerWidget {
                                         minScale: 0.94,
                                         child: twoColRow1!,
                                       ),
-                                      const SizedBox(height: 10),
+                                      SizedBox(height: gridRowGap),
                                       _StaggeredDeckSlice(
                                         progress: p,
                                         start: 0.02,
@@ -1558,6 +1614,7 @@ class _SuggestionTile extends StatefulWidget {
     required this.subtitle,
     required this.accent,
     required this.onTap,
+    this.compact = false,
   });
 
   final IconData icon;
@@ -1565,6 +1622,7 @@ class _SuggestionTile extends StatefulWidget {
   final String subtitle;
   final Color accent;
   final VoidCallback onTap;
+  final bool compact;
 
   @override
   State<_SuggestionTile> createState() => _SuggestionTileState();
@@ -1576,6 +1634,21 @@ class _SuggestionTileState extends State<_SuggestionTile> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final badgeSize = widget.compact ? 27.0 : 29.0;
+    final iconSize = widget.compact ? 13.5 : 14.5;
+    final surfaceTint = t.isDark
+        ? Color.lerp(
+            Color.lerp(t.cardSolid, Colors.white, 0.04)!,
+            widget.accent,
+            _hovered ? 0.11 : 0.04,
+          )!
+            .withValues(alpha: 0.74)
+        : Color.lerp(
+            Colors.white,
+            widget.accent,
+            _hovered ? 0.05 : 0.015,
+          )!
+            .withValues(alpha: 0.80);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) {
@@ -1586,60 +1659,89 @@ class _SuggestionTileState extends State<_SuggestionTile> {
       },
       child: GrassBagSpringTap(
         onTap: widget.onTap,
-        pressedScale: 0.96,
+        pressedScale: 0.965,
         enablePointerGlow: false,
         haptic: true,
         child: AnimatedScale(
           scale: _hovered && !GrassBagMotion.reduceMotion(context) ? 1.012 : 1.0,
           duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
           curve: Curves.easeOutCubic,
-          child: GrassBagCard(
-            borderRadius: 20,
+          child: GrassBagFresnelGlassSurface(
+            borderRadius: 19,
+            elevated: false,
             interactive: true,
-            padding: const EdgeInsets.fromLTRB(13, 12, 13, 12),
+            paintTopSheen: true,
+            tintColor: surfaceTint,
+            padding: EdgeInsets.fromLTRB(
+              11.5,
+              widget.compact ? 9.5 : 11.0,
+              11.0,
+              widget.compact ? 9.5 : 11.0,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    GrassBagSquircleIcon(
-                      icon: widget.icon,
-                      color: widget.accent,
-                      size: 30,
-                      iconSize: 14.5,
+                    // Soft luminous icon platter with delicate 0.5px accent rim
+                    Container(
+                      width: badgeSize,
+                      height: badgeSize,
+                      alignment: Alignment.center,
+                      decoration: ShapeDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            widget.accent.withValues(alpha: t.isDark ? 0.28 : 0.17),
+                            widget.accent.withValues(alpha: t.isDark ? 0.14 : 0.08),
+                          ],
+                        ),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: BorderRadius.circular(9.5),
+                          side: BorderSide(
+                            color: widget.accent.withValues(alpha: t.isDark ? 0.34 : 0.22),
+                            width: 0.55,
+                          ),
+                        ),
+                      ),
+                      child: Icon(widget.icon, size: iconSize, color: widget.accent),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 8.5),
+                    Expanded(
+                      child: Text(
+                        widget.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.2,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.2,
+                          color: t.text,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
                     Icon(
                       CupertinoIcons.arrow_up_right,
-                      size: 12.0,
+                      size: 11.5,
                       color: _hovered
                           ? widget.accent
-                          : t.text3.withValues(alpha: 0.50),
+                          : t.text3.withValues(alpha: 0.52),
                     ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                Text(
-                  widget.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.2,
-                    color: t.text,
-                  ),
-                ),
-                const SizedBox(height: 2.5),
+                SizedBox(height: widget.compact ? 5.5 : 6.5),
                 Text(
                   widget.subtitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 11.4,
                     height: 1.28,
-                    color: t.text3,
+                    color: t.text2.withValues(alpha: t.isDark ? 0.86 : 0.78),
                   ),
                 ),
               ],

@@ -239,11 +239,14 @@ class _InlineComposerReferencePill extends StatelessWidget {
     final fg = isSess
         ? t.dusk
         : (isFolder ? t.ok : (t.isDark ? t.primaryHi : t.primary));
-    final bg = accent.withValues(
-      alpha: selected ? (t.isDark ? 0.36 : 0.22) : (t.isDark ? 0.20 : 0.11),
+    final bgStart = accent.withValues(
+      alpha: selected ? (t.isDark ? 0.38 : 0.24) : (t.isDark ? 0.22 : 0.13),
+    );
+    final bgEnd = accent.withValues(
+      alpha: selected ? (t.isDark ? 0.26 : 0.16) : (t.isDark ? 0.12 : 0.065),
     );
     final borderColor = accent.withValues(
-      alpha: selected ? (t.isDark ? 0.85 : 0.72) : (t.isDark ? 0.38 : 0.25),
+      alpha: selected ? (t.isDark ? 0.85 : 0.72) : (t.isDark ? 0.38 : 0.26),
     );
     final parent = showParentFolder ? token.parentFolderSegment : '';
     final lineBadge = token.lineBadge;
@@ -259,12 +262,16 @@ class _InlineComposerReferencePill extends StatelessWidget {
             '已引用 ${token.baseName}${lineBadge.isNotEmpty ? ' $lineBadge' : ''}',
         child: DecoratedBox(
           decoration: ShapeDecoration(
-            color: bg,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [bgStart, bgEnd],
+            ),
             shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(7.5),
+              borderRadius: BorderRadius.circular(9.5),
               side: BorderSide(
                 color: borderColor,
-                width: selected ? 1.2 : 0.7,
+                width: selected ? 1.15 : 0.6,
               ),
             ),
           ),
@@ -275,7 +282,7 @@ class _InlineComposerReferencePill extends StatelessWidget {
                 behavior: HitTestBehavior.opaque,
                 onTap: onTap,
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(6.5, 2.0, onRemove != null ? 2.5 : 6.5, 2.0),
+                  padding: EdgeInsets.fromLTRB(7.0, 2.2, onRemove != null ? 2.5 : 7.0, 2.2),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -305,7 +312,7 @@ class _InlineComposerReferencePill extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontFamily: isSess ? null : 'monospace',
-                            fontSize: 12.2,
+                            fontSize: 12.0,
                             height: 1.22,
                             fontWeight: FontWeight.w600,
                             color: fg,
@@ -313,20 +320,24 @@ class _InlineComposerReferencePill extends StatelessWidget {
                         ),
                       ),
                       if (lineBadge.isNotEmpty) ...[
-                        const SizedBox(width: 4.0),
+                        const SizedBox(width: 4.5),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 0.8),
+                          padding: const EdgeInsets.symmetric(horizontal: 5.0, vertical: 1.0),
                           decoration: ShapeDecoration(
-                            color: accent.withValues(alpha: t.isDark ? 0.26 : 0.14),
+                            color: accent.withValues(alpha: t.isDark ? 0.28 : 0.15),
                             shape: RoundedSuperellipseBorder(
-                              borderRadius: BorderRadius.circular(4.5),
+                              borderRadius: BorderRadius.circular(5.5),
+                              side: BorderSide(
+                                color: accent.withValues(alpha: t.isDark ? 0.34 : 0.22),
+                                width: 0.5,
+                              ),
                             ),
                           ),
                           child: Text(
                             lineBadge,
                             style: TextStyle(
                               fontFamily: 'monospace',
-                              fontSize: 10.2,
+                              fontSize: 10.0,
                               height: 1.15,
                               fontWeight: FontWeight.w700,
                               fontFeatures: const [FontFeature.tabularFigures()],
@@ -344,11 +355,11 @@ class _InlineComposerReferencePill extends StatelessWidget {
                   behavior: HitTestBehavior.opaque,
                   onTap: onRemove,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(2.5, 2.5, 5.0, 2.5),
+                    padding: const EdgeInsets.fromLTRB(2.5, 2.5, 5.5, 2.5),
                     child: Icon(
                       CupertinoIcons.xmark,
-                      size: 10.5,
-                      color: fg.withValues(alpha: 0.82),
+                      size: 10.2,
+                      color: fg.withValues(alpha: 0.80),
                     ),
                   ),
                 ),
@@ -8750,250 +8761,369 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 )))
                                           r,
                                     ];
-                                    return GrassBagSmoothDisclosure(
-                                      expanded: refsSnapshot.isNotEmpty,
-                                      duration: const Duration(milliseconds: 180),
-                                      reverseDuration: const Duration(milliseconds: 140),
-                                      child: refsSnapshot.isEmpty
-                                          ? const SizedBox.shrink()
-                                          : SizedBox(
-                                              height: 36,
-                                              child: ListView.separated(
-                                                scrollDirection: Axis.horizontal,
-                                                physics: const BouncingScrollPhysics(),
-                                                padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
-                                                itemCount: refsSnapshot.length,
-                                                separatorBuilder: (_, __) => const SizedBox(width: 6),
-                                                itemBuilder: (_, idx) {
-                                                  final refItem = refsSnapshot[idx];
-                                                final path = (refItem['path'] ?? '').toString();
-                                                final label = (refItem['label'] ?? '').toString();
-                                                final isSess = refItem['kind'] == 'session';
-                                                final parsed = _parseFileLineRange(path);
-                                                final slash = parsed.filePath.lastIndexOf('/');
-                                                final baseName = slash >= 0
-                                                    ? parsed.filePath.substring(slash + 1)
-                                                    : parsed.filePath;
-                                                final lineTag = parsed.startLine != null
-                                                    ? (parsed.endLine != null &&
-                                                            parsed.endLine! > parsed.startLine!
-                                                        ? ':L${parsed.startLine}-L${parsed.endLine}'
-                                                        : ':L${parsed.startLine}')
-                                                    : '';
-                                                final display = label.isNotEmpty
-                                                    ? label
-                                                    : '$baseName$lineTag';
-                                                return GrassBagFresnelGlassSurface(
-                                                  isPill: true,
-                                                  innerWell: true,
-                                                  tintColor: isSess
-                                                      ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.12)
-                                                      : t.primarySoft,
-                                                  height: 28,
-                                                  padding: const EdgeInsets.only(left: 8, right: 2),
-                                                  child: Row(
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      GestureDetector(
-                                                        behavior: HitTestBehavior.opaque,
-                                                        onTap: !isSess && parsed.filePath.isNotEmpty
-                                                            ? () {
-                                                                GrassBagHaptics.selection();
-                                                                showWorkspaceFilePreviewSheet(
-                                                                  context,
-                                                                  path: parsed.filePath,
-                                                                  title: baseName,
-                                                                  initialLine: parsed.startLine,
-                                                                  highlightEndLine: parsed.endLine,
-                                                                );
-                                                              }
-                                                            : null,
+                                      return GrassBagSmoothDisclosure(
+                                        expanded: refsSnapshot.isNotEmpty,
+                                        duration: const Duration(milliseconds: 180),
+                                        reverseDuration: const Duration(milliseconds: 140),
+                                        child: refsSnapshot.isEmpty
+                                            ? const SizedBox.shrink()
+                                            : SizedBox(
+                                                height: 34,
+                                                child: _ComposerAlphaFadeRail(
+                                                  child: ListView.separated(
+                                                    scrollDirection: Axis.horizontal,
+                                                    physics: const BouncingScrollPhysics(),
+                                                    padding: const EdgeInsets.fromLTRB(4, 2, 18, 4),
+                                                    itemCount: refsSnapshot.length,
+                                                    separatorBuilder: (_, __) => const SizedBox(width: 6),
+                                                    itemBuilder: (_, idx) {
+                                                      final refItem = refsSnapshot[idx];
+                                                      final path = (refItem['path'] ?? '').toString();
+                                                      final label = (refItem['label'] ?? '').toString();
+                                                      final isSess = refItem['kind'] == 'session';
+                                                      final parsed = _parseFileLineRange(path);
+                                                      final slash = parsed.filePath.lastIndexOf('/');
+                                                      final baseName = slash >= 0
+                                                          ? parsed.filePath.substring(slash + 1)
+                                                          : parsed.filePath;
+                                                      final lineTag = parsed.startLine != null
+                                                          ? (parsed.endLine != null &&
+                                                                  parsed.endLine! > parsed.startLine!
+                                                              ? ':L${parsed.startLine}-L${parsed.endLine}'
+                                                              : ':L${parsed.startLine}')
+                                                          : '';
+                                                      final display = label.isNotEmpty
+                                                          ? label
+                                                          : '$baseName$lineTag';
+                                                      final chipAccent = isSess ? t.dusk : t.primary;
+                                                      return GrassBagFresnelGlassSurface(
+                                                        isPill: true,
+                                                        innerWell: false,
+                                                        elevated: false,
+                                                        tintColor: chipAccent.withValues(
+                                                          alpha: t.isDark ? 0.19 : 0.10,
+                                                        ),
+                                                        height: 28,
+                                                        padding: const EdgeInsets.only(left: 8.5, right: 2),
                                                         child: Row(
                                                           mainAxisSize: MainAxisSize.min,
                                                           children: [
-                                                            Icon(
-                                                              isSess
-                                                                  ? CupertinoIcons.chat_bubble_text_fill
-                                                                  : previewFileIcon(parsed.filePath),
-                                                              size: 12,
-                                                              color: isSess ? t.dusk : t.primary,
+                                                            GestureDetector(
+                                                              behavior: HitTestBehavior.opaque,
+                                                              onTap: !isSess && parsed.filePath.isNotEmpty
+                                                                  ? () {
+                                                                      GrassBagHaptics.selection();
+                                                                      showWorkspaceFilePreviewSheet(
+                                                                        context,
+                                                                        path: parsed.filePath,
+                                                                        title: baseName,
+                                                                        initialLine: parsed.startLine,
+                                                                        highlightEndLine: parsed.endLine,
+                                                                      );
+                                                                    }
+                                                                  : null,
+                                                              child: Row(
+                                                                mainAxisSize: MainAxisSize.min,
+                                                                children: [
+                                                                  Icon(
+                                                                    isSess
+                                                                        ? CupertinoIcons.chat_bubble_text_fill
+                                                                        : previewFileIcon(parsed.filePath),
+                                                                    size: 12,
+                                                                    color: chipAccent,
+                                                                  ),
+                                                                  const SizedBox(width: 4.5),
+                                                                  ConstrainedBox(
+                                                                    constraints: const BoxConstraints(maxWidth: 168),
+                                                                    child: Text(
+                                                                      display,
+                                                                      maxLines: 1,
+                                                                      overflow: TextOverflow.ellipsis,
+                                                                      style: TextStyle(
+                                                                        fontFamily: isSess ? null : 'monospace',
+                                                                        fontSize: 11.5,
+                                                                        fontWeight: FontWeight.w600,
+                                                                        color: chipAccent,
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ],
+                                                              ),
                                                             ),
-                                                            const SizedBox(width: 4.5),
-                                                            ConstrainedBox(
-                                                              constraints: const BoxConstraints(maxWidth: 168),
-                                                              child: Text(
-                                                                display,
-                                                                maxLines: 1,
-                                                                overflow: TextOverflow.ellipsis,
-                                                                style: TextStyle(
-                                                                  fontFamily: isSess ? null : 'monospace',
-                                                                  fontSize: 11.5,
-                                                                  fontWeight: FontWeight.w600,
-                                                                  color: isSess ? t.dusk : t.primary,
+                                                            GrassBagSpringTap(
+                                                              pressedScale: 0.86,
+                                                              enablePointerGlow: false,
+                                                              haptic: true,
+                                                              onTap: () => _removePickedReference(path),
+                                                              child: SizedBox(
+                                                                width: 26,
+                                                                height: 28,
+                                                                child: Center(
+                                                                  child: Icon(
+                                                                    CupertinoIcons.xmark,
+                                                                    size: 11.0,
+                                                                    color: chipAccent,
+                                                                  ),
                                                                 ),
                                                               ),
                                                             ),
                                                           ],
                                                         ),
-                                                      ),
-                                                      GrassBagSpringTap(
-                                                        pressedScale: 0.86,
-                                                        enablePointerGlow: false,
-                                                        haptic: true,
-                                                        onTap: () => _removePickedReference(path),
-                                                        child: SizedBox(
-                                                          width: 28,
-                                                          height: 28,
-                                                          child: Center(
-                                                            child: Icon(
-                                                              CupertinoIcons.xmark,
-                                                              size: 11.5,
-                                                              color: isSess ? t.dusk : t.primary,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                );
-                                              },
-                                              ),
-                                            ),
-                                    );
-                                  }(),
-                                  () {
-                                    final attsSnapshot =
-                                        List<ComposerAttachment>.of(state.pendingAttachments);
-                                    return GrassBagSmoothDisclosure(
-                                      expanded: attsSnapshot.isNotEmpty,
-                                      duration: const Duration(milliseconds: 180),
-                                      reverseDuration: const Duration(milliseconds: 140),
-                                      child: attsSnapshot.isEmpty
-                                          ? const SizedBox.shrink()
-                                          : AnimatedContainer(
-                                              duration: GrassBagMotion.duration(
-                                                context,
-                                                const Duration(milliseconds: 180),
-                                              ),
-                                              curve: Curves.easeOutCubic,
-                                              height: attsSnapshot.any(
-                                                (a) =>
-                                                    classifyPreviewFile(a.name, mimeType: a.mimeType) ==
-                                                        PreviewFileKind.rasterImage &&
-                                                    a.bytes != null &&
-                                                    a.bytes!.isNotEmpty,
-                                              )
-                                                  ? 70
-                                                  : 46,
-                                              child: ListView.separated(
-                                                scrollDirection: Axis.horizontal,
-                                                clipBehavior: Clip.none,
-                                                physics: const BouncingScrollPhysics(),
-                                                padding: const EdgeInsets.fromLTRB(6, 5, 10, 5),
-                                                itemCount: attsSnapshot.length,
-                                                separatorBuilder: (_, __) => const SizedBox(width: 8),
-                                                itemBuilder: (_, idx) {
-                                                  final att = attsSnapshot[idx];
-                                                  final temporaryOwner = state.temporaryAttachmentOwner;
-                                                  final fileKind = classifyPreviewFile(
-                                                    att.name,
-                                                    mimeType: att.mimeType,
-                                                  );
-                                                  final hasImgBytes = fileKind == PreviewFileKind.rasterImage &&
-                                                      att.bytes != null &&
-                                                      att.bytes!.isNotEmpty;
-                                                  if (hasImgBytes) {
-                                                    final galleryItems = <GrassBagImagePreviewItem>[];
-                                                    var galleryStartIdx = 0;
-                                                    for (final p in attsSnapshot) {
-                                                      final pk = classifyPreviewFile(
-                                                        p.name,
-                                                        mimeType: p.mimeType,
                                                       );
-                                                      if (pk == PreviewFileKind.rasterImage &&
-                                                          p.bytes != null &&
-                                                          p.bytes!.isNotEmpty) {
-                                                        if (p.id == att.id) {
-                                                          galleryStartIdx = galleryItems.length;
-                                                        }
-                                                        galleryItems.add(
-                                                          GrassBagImagePreviewItem(
-                                                            bytes: p.bytes,
-                                                            title: p.name,
+                                                    },
+                                                  ),
+                                                ),
+                                              ),
+                                      );
+                                    }(),
+                                    () {
+                                      final attsSnapshot =
+                                          List<ComposerAttachment>.of(state.pendingAttachments);
+                                      final hasImageAtts = attsSnapshot.any(
+                                        (a) =>
+                                            classifyPreviewFile(a.name, mimeType: a.mimeType) ==
+                                                PreviewFileKind.rasterImage &&
+                                            a.bytes != null &&
+                                            a.bytes!.isNotEmpty,
+                                      );
+                                      return GrassBagSmoothDisclosure(
+                                        expanded: attsSnapshot.isNotEmpty,
+                                        duration: const Duration(milliseconds: 180),
+                                        reverseDuration: const Duration(milliseconds: 140),
+                                        child: attsSnapshot.isEmpty
+                                            ? const SizedBox.shrink()
+                                            : AnimatedContainer(
+                                                duration: GrassBagMotion.duration(
+                                                  context,
+                                                  const Duration(milliseconds: 180),
+                                                ),
+                                                curve: Curves.easeOutCubic,
+                                                height: hasImageAtts ? 68 : 42,
+                                                child: _ComposerAlphaFadeRail(
+                                                  child: ListView.separated(
+                                                    scrollDirection: Axis.horizontal,
+                                                    clipBehavior: Clip.hardEdge,
+                                                    physics: const BouncingScrollPhysics(),
+                                                    padding: const EdgeInsets.fromLTRB(4, 4, 22, 4),
+                                                    itemCount: attsSnapshot.length,
+                                                    separatorBuilder: (_, __) => const SizedBox(width: 7.5),
+                                                    itemBuilder: (_, idx) {
+                                                      final att = attsSnapshot[idx];
+                                                      final temporaryOwner = state.temporaryAttachmentOwner;
+                                                      final fileKind = classifyPreviewFile(
+                                                        att.name,
+                                                        mimeType: att.mimeType,
+                                                      );
+                                                      final hasImgBytes = fileKind == PreviewFileKind.rasterImage &&
+                                                          att.bytes != null &&
+                                                          att.bytes!.isNotEmpty;
+                                                      if (hasImgBytes) {
+                                                        final galleryItems = <GrassBagImagePreviewItem>[];
+                                                        var galleryStartIdx = 0;
+                                                        for (final p in attsSnapshot) {
+                                                          final pk = classifyPreviewFile(
+                                                            p.name,
                                                             mimeType: p.mimeType,
-                                                          ),
-                                                        );
-                                                      }
-                                                    }
-                                                    return SizedBox(
-                                                      width: 60,
-                                                      height: 60,
-                                                      child: Stack(
-                                                        children: [
-                                                          Positioned(
-                                                            left: 0,
-                                                            bottom: 0,
-                                                            child: GestureDetector(
-                                                              onTap: () => showImagePreviewDialog(
-                                                                context,
-                                                                items: galleryItems,
-                                                                initialIndex: galleryStartIdx,
-                                                                temporaryOwner: temporaryOwner,
+                                                          );
+                                                          if (pk == PreviewFileKind.rasterImage &&
+                                                              p.bytes != null &&
+                                                              p.bytes!.isNotEmpty) {
+                                                            if (p.id == att.id) {
+                                                              galleryStartIdx = galleryItems.length;
+                                                            }
+                                                            galleryItems.add(
+                                                              GrassBagImagePreviewItem(
+                                                                bytes: p.bytes,
+                                                                title: p.name,
+                                                                mimeType: p.mimeType,
                                                               ),
-                                                              child: SizedBox(
-                                                                width: 48,
-                                                                height: 48,
-                                                                child: DecoratedBox(
-                                                                  position: DecorationPosition.foreground,
-                                                                  decoration: ShapeDecoration(
-                                                                    shape: RoundedSuperellipseBorder(
-                                                                      borderRadius: BorderRadius.circular(12),
-                                                                      side: BorderSide(
-                                                                        color: t.primary.withValues(alpha: 0.32),
-                                                                        width: 0.75,
-                                                                      ),
-                                                                    ),
+                                                            );
+                                                          }
+                                                        }
+                                                        return SizedBox(
+                                                          width: 60,
+                                                          height: 60,
+                                                          child: Stack(
+                                                            children: [
+                                                              Positioned(
+                                                                left: 0,
+                                                                bottom: 0,
+                                                                child: GestureDetector(
+                                                                  onTap: () => showImagePreviewDialog(
+                                                                    context,
+                                                                    items: galleryItems,
+                                                                    initialIndex: galleryStartIdx,
+                                                                    temporaryOwner: temporaryOwner,
                                                                   ),
-                                                                  child: ClipRSuperellipse(
-                                                                    borderRadius: BorderRadius.circular(12),
-                                                                    child: temporaryOwner != null
-                                                                        ? TemporaryAttachmentRaster(
-                                                                            owner: temporaryOwner,
-                                                                            bytes: att.bytes!,
-                                                                            maxEdge: 144,
-                                                                            fit: BoxFit.cover,
-                                                                            fallback: Center(
-                                                                              child: Icon(CupertinoIcons.photo_fill,
-                                                                                  size: 16, color: t.primary),
+                                                                  child: SizedBox(
+                                                                    width: 48,
+                                                                    height: 48,
+                                                                    child: DecoratedBox(
+                                                                      position: DecorationPosition.foreground,
+                                                                      decoration: ShapeDecoration(
+                                                                        shape: RoundedSuperellipseBorder(
+                                                                          borderRadius: BorderRadius.circular(13),
+                                                                          side: BorderSide(
+                                                                            color: t.primary.withValues(alpha: 0.30),
+                                                                            width: 0.65,
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                      child: ClipRSuperellipse(
+                                                                        borderRadius: BorderRadius.circular(13),
+                                                                        child: temporaryOwner != null
+                                                                            ? TemporaryAttachmentRaster(
+                                                                                owner: temporaryOwner,
+                                                                                bytes: att.bytes!,
+                                                                                maxEdge: 144,
+                                                                                fit: BoxFit.cover,
+                                                                                fallback: Center(
+                                                                                  child: Icon(CupertinoIcons.photo_fill,
+                                                                                      size: 16, color: t.primary),
+                                                                                ),
+                                                                              )
+                                                                            : Image.memory(
+                                                                          att.bytes!,
+                                                                          cacheWidth: 144,
+                                                                          fit: BoxFit.cover,
+                                                                          gaplessPlayback: true,
+                                                                          errorBuilder: (_, __, ___) => Center(
+                                                                            child: Icon(
+                                                                              CupertinoIcons.photo_fill,
+                                                                              size: 16,
+                                                                              color: t.primary,
                                                                             ),
-                                                                          )
-                                                                        : Image.memory(
-                                                                      att.bytes!,
-                                                                      cacheWidth: 144,
-                                                                      fit: BoxFit.cover,
-                                                                      gaplessPlayback: true,
-                                                                      errorBuilder: (_, __, ___) => Center(
-                                                                        child: Icon(
-                                                                          CupertinoIcons.photo_fill,
-                                                                          size: 16,
-                                                                          color: t.primary,
+                                                                          ),
                                                                         ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                               ),
-                                                            ),
+                                                              Positioned(
+                                                                top: 0,
+                                                                right: 0,
+                                                                child: Semantics(
+                                                                  button: true,
+                                                                  label: '移除附件',
+                                                                  child: Tooltip(
+                                                                    message: '移除附件',
+                                                                    excludeFromSemantics: true,
+                                                                    child: GestureDetector(
+                                                                      behavior: HitTestBehavior.opaque,
+                                                                      onTap: () {
+                                                                        HapticFeedback.selectionClick();
+                                                                        ctrl.removePendingAttachment(att.id);
+                                                                      },
+                                                                      child: SizedBox(
+                                                                        width: 28,
+                                                                        height: 28,
+                                                                        child: Align(
+                                                                          alignment: Alignment.topRight,
+                                                                          child: Container(
+                                                                            width: 20,
+                                                                            height: 20,
+                                                                            alignment: Alignment.center,
+                                                                            decoration: ShapeDecoration(
+                                                                              color: Colors.black.withValues(alpha: 0.58),
+                                                                              shape: CircleBorder(
+                                                                                side: BorderSide(
+                                                                                  color: Colors.white.withValues(alpha: 0.36),
+                                                                                  width: 0.6,
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                            child: const Icon(
+                                                                              CupertinoIcons.xmark,
+                                                                              size: 10.0,
+                                                                              color: Colors.white,
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                            ],
                                                           ),
-                                                          Positioned(
-                                                            top: 0,
-                                                            right: 0,
-                                                            child: Semantics(
-                                                              button: true,
-                                                              label: '移除附件',
-                                                              child: Tooltip(
+                                                        );
+                                                      }
+                                                      final canPreviewBytes =
+                                                          att.bytes != null && att.bytes!.isNotEmpty;
+                                                      return Center(
+                                                        child: GrassBagFresnelGlassSurface(
+                                                          isPill: true,
+                                                          innerWell: false,
+                                                          elevated: false,
+                                                          paintTopSheen: true,
+                                                          tintColor: t.isDark
+                                                              ? Color.lerp(t.cardSolid, t.primary, 0.16)!
+                                                                  .withValues(alpha: 0.62)
+                                                              : Color.lerp(Colors.white, t.primary, 0.08)!
+                                                                  .withValues(alpha: 0.78),
+                                                          height: 32,
+                                                          padding: const EdgeInsets.only(left: 10, right: 2),
+                                                          child: Row(
+                                                            mainAxisSize: MainAxisSize.min,
+                                                            children: [
+                                                              GestureDetector(
+                                                                behavior: HitTestBehavior.opaque,
+                                                                onTap: canPreviewBytes
+                                                                    ? () {
+                                                                        HapticFeedback.selectionClick();
+                                                                        showMemoryFilePreviewSheet(
+                                                                          context,
+                                                                          name: att.name,
+                                                                          bytes: att.bytes!,
+                                                                          mimeType: att.mimeType,
+                                                                          temporaryOwner: temporaryOwner,
+                                                                        );
+                                                                      }
+                                                                    : null,
+                                                                child: Row(
+                                                                  mainAxisSize: MainAxisSize.min,
+                                                                  children: [
+                                                                    Icon(
+                                                                      previewFileIcon(
+                                                                        att.name,
+                                                                        mimeType: att.mimeType,
+                                                                      ),
+                                                                      size: 13,
+                                                                      color: t.primary,
+                                                                    ),
+                                                                    const SizedBox(width: 5),
+                                                                    ConstrainedBox(
+                                                                      constraints: const BoxConstraints(maxWidth: 132),
+                                                                      child: Text(
+                                                                        att.name,
+                                                                        maxLines: 1,
+                                                                        overflow: TextOverflow.ellipsis,
+                                                                        style: TextStyle(
+                                                                          fontSize: 11.5,
+                                                                          fontWeight: FontWeight.w600,
+                                                                          color: t.isDark ? t.primaryHi : t.primary,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                    if (att.sizeBytes > 0) ...[
+                                                                      const SizedBox(width: 4.5),
+                                                                      Text(
+                                                                        att.humanSize,
+                                                                        style: TextStyle(
+                                                                          fontSize: 10.8,
+                                                                          fontFeatures: const [
+                                                                            FontFeature.tabularFigures(),
+                                                                          ],
+                                                                          color: t.text3,
+                                                                        ),
+                                                                      ),
+                                                                    ],
+                                                                  ],
+                                                                ),
+                                                              ),
+                                                              Tooltip(
                                                                 message: '移除附件',
-                                                                excludeFromSemantics: true,
                                                                 child: GestureDetector(
                                                                   behavior: HitTestBehavior.opaque,
                                                                   onTap: () {
@@ -9002,135 +9132,27 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   },
                                                                   child: SizedBox(
                                                                     width: 28,
-                                                                    height: 28,
-                                                                    child: Align(
-                                                                      alignment: Alignment.topRight,
-                                                                      child: Container(
-                                                                        width: 21,
-                                                                        height: 21,
-                                                                        alignment: Alignment.center,
-                                                                        decoration: ShapeDecoration(
-                                                                          color: Colors.black.withValues(alpha: 0.64),
-                                                                          shape: CircleBorder(
-                                                                            side: BorderSide(
-                                                                              color: Colors.white.withValues(alpha: 0.36),
-                                                                              width: 0.65,
-                                                                            ),
-                                                                          ),
-                                                                        ),
-                                                                        child: const Icon(
-                                                                          CupertinoIcons.xmark,
-                                                                          size: 10.5,
-                                                                          color: Colors.white,
-                                                                        ),
+                                                                    height: 32,
+                                                                    child: Center(
+                                                                      child: Icon(
+                                                                        CupertinoIcons.xmark_circle_fill,
+                                                                        size: 14.5,
+                                                                        color: t.primary.withValues(alpha: 0.72),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                               ),
-                                                            ),
+                                                            ],
                                                           ),
-                                                        ],
-                                                      ),
-                                                    );
-                                                  }
-                                                  final canPreviewBytes =
-                                                      att.bytes != null && att.bytes!.isNotEmpty;
-                                                  return Center(
-                                                    child: GrassBagFresnelGlassSurface(
-                                                      isPill: true,
-                                                      innerWell: true,
-                                                      tintColor: t.primarySoft,
-                                                      height: 34,
-                                                      padding: const EdgeInsets.only(left: 10, right: 0),
-                                                      child: Row(
-                                                        mainAxisSize: MainAxisSize.min,
-                                                        children: [
-                                                          GestureDetector(
-                                                            behavior: HitTestBehavior.opaque,
-                                                            onTap: canPreviewBytes
-                                                                ? () {
-                                                                    HapticFeedback.selectionClick();
-                                                                    showMemoryFilePreviewSheet(
-                                                                      context,
-                                                                      name: att.name,
-                                                                      bytes: att.bytes!,
-                                                                      mimeType: att.mimeType,
-                                                                      temporaryOwner: temporaryOwner,
-                                                                    );
-                                                                  }
-                                                                : null,
-                                                            child: Row(
-                                                              mainAxisSize: MainAxisSize.min,
-                                                              children: [
-                                                                Icon(
-                                                                  previewFileIcon(
-                                                                    att.name,
-                                                                    mimeType: att.mimeType,
-                                                                  ),
-                                                                  size: 13,
-                                                                  color: t.primary,
-                                                                ),
-                                                                const SizedBox(width: 5),
-                                                                ConstrainedBox(
-                                                                  constraints: const BoxConstraints(maxWidth: 132),
-                                                                  child: Text(
-                                                                    att.name,
-                                                                    maxLines: 1,
-                                                                    overflow: TextOverflow.ellipsis,
-                                                                    style: TextStyle(
-                                                                      fontSize: 11.5,
-                                                                      fontWeight: FontWeight.w600,
-                                                                      color: t.primary,
-                                                                    ),
-                                                                  ),
-                                                                ),
-                                                                if (att.sizeBytes > 0) ...[
-                                                                  const SizedBox(width: 4),
-                                                                  Text(
-                                                                    att.humanSize,
-                                                                    style: TextStyle(
-                                                                      fontSize: 11,
-                                                                      fontFeatures: const [
-                                                                        FontFeature.tabularFigures(),
-                                                                      ],
-                                                                      color: t.primary.withValues(alpha: 0.72),
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ],
-                                                            ),
-                                                          ),
-                                                          Tooltip(
-                                                            message: '移除附件',
-                                                            child: GestureDetector(
-                                                              behavior: HitTestBehavior.opaque,
-                                                              onTap: () {
-                                                                HapticFeedback.selectionClick();
-                                                                ctrl.removePendingAttachment(att.id);
-                                                              },
-                                                              child: SizedBox(
-                                                                width: 34,
-                                                                height: 34,
-                                                                child: Center(
-                                                                  child: Icon(
-                                                                    CupertinoIcons.xmark_circle_fill,
-                                                                    size: 15.5,
-                                                                    color: t.primary.withValues(alpha: 0.78),
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  );
-                                                },
+                                                        ),
+                                                      );
+                                                    },
+                                                  ),
+                                                ),
                                               ),
-                                      ),
-                                    );
-                                  }(),
+                                      );
+                                    }(),
                                   RepaintBoundary(
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.translucent,
@@ -9140,8 +9162,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         }
                                       },
                                       child: Padding(
-                                        // Preserve the 10dp visual gap while using part of it for taps.
-                                        padding: EdgeInsets.fromLTRB(8, 3, 8, 10 - inset),
+                                        // Balanced compact rhythm so composer stays sleek with attachments or drafts.
+                                        padding: EdgeInsets.fromLTRB(8, 2.5, 8, 8.5 - inset),
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
                                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -9566,14 +9588,18 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   );
                                   return GrassBagFresnelGlassSurface(
                                     isCircle: true,
-                                    innerWell: true,
+                                    innerWell: false,
+                                    elevated: false,
                                     interactive: true,
+                                    paintTopSheen: true,
                                     width: 36,
                                     height: 36,
                                     alignment: Alignment.center,
                                     tintColor: _plusOpen
-                                        ? t.primary.withValues(alpha: t.isDark ? 0.26 : 0.16)
-                                        : null,
+                                        ? t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14)
+                                        : (t.isDark
+                                            ? Colors.white.withValues(alpha: 0.085)
+                                            : Colors.white.withValues(alpha: 0.64)),
                                     child: plusIcon,
                                   );
                                 }
@@ -9736,8 +9762,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         );
                                         return GrassBagFresnelGlassSurface(
                                           isPill: true,
-                                          innerWell: true,
+                                          innerWell: false,
+                                          elevated: false,
                                           interactive: true,
+                                          paintTopSheen: true,
+                                          tintColor: t.isDark
+                                              ? Colors.white.withValues(alpha: 0.085)
+                                              : Colors.white.withValues(alpha: 0.64),
                                           height: 36,
                                           padding: EdgeInsets.symmetric(
                                             horizontal: ultraNarrowPill
@@ -9759,12 +9790,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       Widget buildEffortPillVisual() {
                                         return GrassBagFresnelGlassSurface(
                                           isPill: true,
-                                          innerWell: true,
+                                          innerWell: false,
+                                          elevated: false,
                                           interactive: true,
+                                          paintTopSheen: true,
                                           height: 36,
                                           alignment: Alignment.center,
                                           tintColor: t.primary.withValues(
-                                            alpha: t.isDark ? 0.18 : 0.11,
+                                            alpha: t.isDark ? 0.19 : 0.11,
                                           ),
                                           padding: EdgeInsets.symmetric(
                                             horizontal: tightRow ? 8.5 : 10,
@@ -10051,29 +10084,46 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       Color.lerp(
                                                         t.primaryHi,
                                                         Colors.white,
-                                                        t.isDark ? 0.10 : 0.14,
+                                                        t.isDark ? 0.18 : 0.24,
                                                       )!
                                                           .withValues(alpha: alpha),
+                                                      t.primaryHi.withValues(alpha: alpha),
                                                       t.primary.withValues(alpha: alpha),
                                                     ],
+                                                    stops: const [0.0, 0.45, 1.0],
                                                   ),
                                                   shape: CircleBorder(
                                                     side: BorderSide(
                                                       color: Colors.white.withValues(
-                                                        alpha: (t.isDark ? 0.18 : 0.28) * alpha,
+                                                        alpha: (t.isDark ? 0.34 : 0.54) * alpha,
                                                       ),
-                                                      width: 0.55,
+                                                      width: 0.7,
                                                     ),
                                                   ),
                                                   shadows: [
                                                     BoxShadow(
                                                       color: t.primary.withValues(
-                                                        alpha: (t.isDark ? 0.32 : 0.24) * alpha,
+                                                        alpha: (t.isDark ? 0.22 : 0.16) * alpha,
                                                       ),
-                                                      blurRadius: 10,
-                                                      offset: const Offset(0, 3),
+                                                      blurRadius: 7,
+                                                      offset: const Offset(0, 2),
                                                     ),
                                                   ],
+                                                ),
+                                                child: DecoratedBox(
+                                                  decoration: ShapeDecoration(
+                                                    gradient: RadialGradient(
+                                                      center: const Alignment(-0.38, -0.45),
+                                                      radius: 0.85,
+                                                      colors: [
+                                                        Colors.white.withValues(
+                                                          alpha: (t.isDark ? 0.24 : 0.30) * alpha,
+                                                        ),
+                                                        Colors.white.withValues(alpha: 0.0),
+                                                      ],
+                                                    ),
+                                                    shape: const CircleBorder(),
+                                                  ),
                                                 ),
                                               );
                                             },
@@ -10173,6 +10223,35 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 // Keep the floating 42dp navigation control and its 10dp gap outside
 // the height reporter. With a keyboard and large text the question may
 // fill the entire dock. Never push the response row behind the keyboard.
+
+/// Pure-Alpha `ShaderMask(BlendMode.dstIn)` horizontal rail fade so attachment and
+/// detached reference capsules melt smoothly at the trailing composer edge with zero hard cut.
+class _ComposerAlphaFadeRail extends StatelessWidget {
+  const _ComposerAlphaFadeRail({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (rect) {
+          final w = rect.width;
+          final fadeStart = w > 40 ? ((w - 22.0) / w).clamp(0.75, 0.96) : 0.88;
+          return LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: const [Colors.white, Colors.white, Colors.transparent],
+            stops: [0.0, fadeStart, 1.0],
+          ).createShader(rect);
+        },
+        child: child,
+      ),
+    );
+  }
+}
 class _ComposerAccessorySpace extends StatelessWidget {
   const _ComposerAccessorySpace({required this.navigation, required this.child});
 

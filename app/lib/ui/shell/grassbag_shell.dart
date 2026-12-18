@@ -3685,7 +3685,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                         Row(
                                                           mainAxisSize: MainAxisSize.min,
                                                           children: [
-                                                            GrassBagStatusDot(
+                                                            _HeaderStatusHaloDot(
                                                               size: 6.5,
                                                               color: shellSlice.isTemporaryChat
                                                                   ? t.dusk
@@ -3693,8 +3693,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                               pulsing: !hostHealthy &&
                                                                   !hostHasErr &&
                                                                   hostIsConnecting,
+                                                              showHalo: hostHealthy ||
+                                                                  shellSlice.isTemporaryChat,
                                                             ),
-                                                            const SizedBox(width: 6.5),
+                                                            const SizedBox(width: 6.0),
                                                             if (shellSlice.isTemporaryChat) ...[
                                                               Icon(
                                                                 CupertinoIcons.eye_slash_fill,
@@ -3704,10 +3706,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                               const SizedBox(width: 4),
                                                             ],
                                                             Flexible(
-                                                              child: Text(
+                                                              child: _AlphaFadeOverflowText(
                                                                 shellSlice.activeSessionTitle,
-                                                                maxLines: 1,
-                                                                overflow: TextOverflow.ellipsis,
                                                                 textAlign: TextAlign.center,
                                                                 textScaler: clampedTitleScaler,
                                                                 style: TextStyle(
@@ -3756,43 +3756,60 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                       ),
                                                       mainAxisSize: MainAxisSize.min,
                                                       children: [
-                                                        GrassBagStatusDot(
-                                                          size: 7.0,
+                                                        _HeaderStatusHaloDot(
+                                                          size: 6.8,
                                                           color: shellSlice.isTemporaryChat
                                                               ? t.dusk
                                                               : hostDotColor,
                                                           pulsing: !hostHealthy &&
                                                               !hostHasErr &&
                                                               hostIsConnecting,
+                                                          showHalo: hostHealthy ||
+                                                              shellSlice.isTemporaryChat,
                                                         ),
-                                                        const SizedBox(width: 6.5),
+                                                        const SizedBox(width: 6.0),
                                                         if (shellSlice.isTemporaryChat) ...[
                                                           Icon(
                                                             CupertinoIcons.eye_slash_fill,
-                                                            size: 14.0,
+                                                            size: 13.5,
                                                             color: t.dusk,
                                                           ),
-                                                          const SizedBox(width: 5),
+                                                          const SizedBox(width: 4.5),
                                                         ],
                                                         Flexible(
-                                                          child: Text(
+                                                          child: _AlphaFadeOverflowText(
                                                             shellSlice.isEmptyChat
                                                                 ? (shellSlice.isTemporaryChat
                                                                     ? '临时聊天 · ${shellSlice.hostName}'
                                                                     : shellSlice.hostName)
                                                                 : shellSlice.activeSessionTitle,
-                                                            maxLines: 1,
-                                                            overflow: TextOverflow.ellipsis,
                                                             textAlign: TextAlign.center,
                                                             textScaler: clampedTitleScaler,
                                                             style: TextStyle(
-                                                              fontSize: 15.0,
+                                                              fontSize: 14.5,
                                                               fontWeight: FontWeight.w600,
                                                               letterSpacing: -0.25,
                                                               color: t.text,
                                                             ),
                                                           ),
                                                         ),
+                                                        if (shellSlice.isEmptyChat &&
+                                                            !shellSlice.isTemporaryChat &&
+                                                            hostHealthy &&
+                                                            barBox.maxWidth >= 320.0) ...[
+                                                          const SizedBox(width: 6.0),
+                                                          _HeaderHostModeBadge(
+                                                            label: !shellSlice.hostIsLocal
+                                                                ? (shellSlice.hostBridged
+                                                                    ? '增强'
+                                                                    : '直连')
+                                                                : '本机',
+                                                            accent: !shellSlice.hostIsLocal
+                                                                ? t.ok
+                                                                : t.primary,
+                                                            textScaler: clampedTitleScaler,
+                                                          ),
+                                                        ],
                                                         if (!shellSlice.isEmptyChat)
                                                           _HeaderLiveStatusChip(
                                                             textScaler: clampedTitleScaler,
@@ -3802,8 +3819,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                           const SizedBox(width: 4.5),
                                                           Icon(
                                                             CupertinoIcons.chevron_down,
-                                                            size: 11.5,
-                                                            color: t.text2,
+                                                            size: 11.0,
+                                                            color: t.text2.withValues(alpha: 0.85),
                                                           ),
                                                         ],
                                                       ],
@@ -6353,14 +6370,14 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
   BoxDecoration _decorationFor(GrassBagTokens t, bool isSolid, double progress) {
     final p = progress.clamp(0.0, 1.0);
     // Apple HIG `.scrollEdgeEffectStyle(.soft)` bottom curtain:
-    // Whisper-light when already at the bottom / empty chat (`p == 0`), smoothly deepening
-    // as older content extends behind the floating composer (`p -> 1`) so text melts cleanly.
+    // Crystal-clear (zero muddy veil!) when already at the bottom / empty chat (`p == 0`),
+    // smoothly deepening only as scrolled messages travel behind the floating composer (`p -> 1`).
     final restAlphas = isSolid
-        ? (t.isDark ? const [0.54, 0.26, 0.06, 0.0] : const [0.46, 0.22, 0.05, 0.0])
-        : (t.isDark ? const [0.28, 0.12, 0.02, 0.0] : const [0.24, 0.10, 0.02, 0.0]);
+        ? (t.isDark ? const [0.20, 0.08, 0.0, 0.0] : const [0.16, 0.06, 0.0, 0.0])
+        : const [0.0, 0.0, 0.0, 0.0];
     final scrolledAlphas = isSolid
-        ? (t.isDark ? const [0.86, 0.58, 0.24, 0.0] : const [0.84, 0.56, 0.22, 0.0])
-        : (t.isDark ? const [0.76, 0.48, 0.18, 0.0] : const [0.76, 0.46, 0.16, 0.0]);
+        ? (t.isDark ? const [0.80, 0.50, 0.18, 0.0] : const [0.78, 0.48, 0.16, 0.0])
+        : (t.isDark ? const [0.68, 0.40, 0.14, 0.0] : const [0.68, 0.38, 0.12, 0.0]);
     double a(int i) => restAlphas[i] + (scrolledAlphas[i] - restAlphas[i]) * p;
     return BoxDecoration(
       gradient: LinearGradient(
@@ -7432,21 +7449,6 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
   @override
   Widget build(BuildContext context) {
     final ime = _ImeMotionScope.of(context);
-    final emptyStateWidget = RepaintBoundary(
-      child: ChatEmptyState(
-        keyboardProgressListenable: ime?.openProgressNotifier,
-        keyboardProgress: ime == null
-            ? ((MediaQuery.viewInsetsOf(context).bottom - 12.0) / 140.0).clamp(0.0, 1.0)
-            : 0.0,
-        onHeroHeightChanged: _onHeroHeightChanged,
-        onSuggestionTap: widget.onSuggestionTap,
-        onPrefillSuggestion: widget.onPrefillSuggestion,
-        onOpenModelSettings: widget.onOpenModelSettings,
-        onOpenHostSettings: widget.onOpenHostSettings,
-        onOpenDiagnostics: widget.onOpenDiagnostics,
-      ),
-    );
-
     // Listen ONLY to composerHeight, openProgress, and settled knownKeyboardHeight
     // (NOT raw 120Hz insetNotifier!) so empty-state IME flight runs smoothly
     // with ZERO SingleChildScrollView padding/height relayouts per frame!
@@ -7460,17 +7462,16 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
 
     return AnimatedBuilder(
       animation: listenable,
-      child: emptyStateWidget,
-      builder: (context, cachedEmptyChild) {
+      builder: (context, _) {
         final compH = widget.composerHeightNotifier.value;
         final openProgress = (ime?.openProgressNotifier.value ??
                 ((MediaQuery.viewInsetsOf(context).bottom - 12.0) / 140.0))
             .clamp(0.0, 1.0);
         final knownKbHeight = ime?.knownKeyboardHeightNotifier.value ?? 300.0;
 
-        final closedBottomReserve = widget.baseComposerBottom + compH + 18.0;
+        final closedBottomReserve = widget.baseComposerBottom + compH + 16.0;
         final openBottomReserve =
-            math.max(widget.baseComposerBottom, knownKbHeight + 8.0) + compH + 18.0;
+            math.max(widget.baseComposerBottom, knownKbHeight + 8.0) + compH + 16.0;
 
         final effectiveTopPad = widget.hideCenterTitle
             ? math.max(16.0, widget.topPad - 44.0)
@@ -7485,6 +7486,22 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
 
         final isSettledOpen = openProgress >= 0.99;
         final scrollBottomPad = isSettledOpen ? openBottomReserve : closedBottomReserve;
+
+        final emptyStateWidget = RepaintBoundary(
+          child: ChatEmptyState(
+            keyboardProgressListenable: ime?.openProgressNotifier,
+            keyboardProgress: ime == null
+                ? ((MediaQuery.viewInsetsOf(context).bottom - 12.0) / 140.0).clamp(0.0, 1.0)
+                : 0.0,
+            availableHeight: closedVisibleH,
+            onHeroHeightChanged: _onHeroHeightChanged,
+            onSuggestionTap: widget.onSuggestionTap,
+            onPrefillSuggestion: widget.onPrefillSuggestion,
+            onOpenModelSettings: widget.onOpenModelSettings,
+            onOpenHostSettings: widget.onOpenHostSettings,
+            onOpenDiagnostics: widget.onOpenDiagnostics,
+          ),
+        );
 
         return NotificationListener<ScrollNotification>(
           onNotification: (n) {
@@ -7509,9 +7526,9 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
                   ? const BouncingScrollPhysics()
                   : const ClampingScrollPhysics(),
               padding: EdgeInsets.fromLTRB(
-                20,
+                18,
                 effectiveTopPad,
-                20,
+                18,
                 scrollBottomPad,
               ),
               child: _EmptyStagePositioner(
@@ -7520,7 +7537,7 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
                 openVisibleH: openVisibleH,
                 openProgress: openProgress,
                 heroHeight: _heroHeight,
-                child: cachedEmptyChild,
+                child: emptyStateWidget,
               ),
             ),
           ),
@@ -8090,36 +8107,177 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
             ? const SizedBox.shrink(key: ValueKey('hdr-chip-empty'))
             : Padding(
                 key: ValueKey('hdr-chip-$label'),
-                padding: const EdgeInsets.only(left: 5),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '·',
-                      textScaler: textScaler,
-                      style: TextStyle(
-                        fontSize: 12.0,
-                        fontWeight: FontWeight.w700,
-                        height: 1.0,
-                        color: t.text3,
+                padding: const EdgeInsets.only(left: 6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
+                  decoration: ShapeDecoration(
+                    color: color.withValues(alpha: t.isDark ? 0.18 : 0.11),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: color.withValues(alpha: t.isDark ? 0.36 : 0.24),
+                        width: 0.5,
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      label,
-                      maxLines: 1,
-                      textScaler: textScaler,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        height: 1.1,
-                        color: color,
-                      ),
+                  ),
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    textScaler: textScaler,
+                    style: TextStyle(
+                      fontSize: 10.2,
+                      fontWeight: FontWeight.w600,
+                      height: 1.15,
+                      color: color,
                     ),
-                  ],
+                  ),
                 ),
               ),
       ),
+    );
+  }
+}
+
+/// Luminous concentric host status dot for the floating top navigation capsule:
+/// soft translucent outer halo ring cradling the crisp [GrassBagStatusDot] core.
+class _HeaderStatusHaloDot extends StatelessWidget {
+  const _HeaderStatusHaloDot({
+    required this.color,
+    this.size = 6.8,
+    this.pulsing = false,
+    this.showHalo = true,
+  });
+
+  final Color color;
+  final double size;
+  final bool pulsing;
+  final bool showHalo;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = GrassBagTokens.of(context).isDark;
+    final core = GrassBagStatusDot(
+      size: size,
+      color: color,
+      pulsing: pulsing,
+    );
+    if (!showHalo) return core;
+    final outerSize = size + 6.0;
+    return Container(
+      width: outerSize,
+      height: outerSize,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: RadialGradient(
+          colors: [
+            color.withValues(alpha: isDark ? 0.32 : 0.22),
+            color.withValues(alpha: isDark ? 0.10 : 0.06),
+          ],
+        ),
+        border: Border.all(
+          color: color.withValues(alpha: isDark ? 0.28 : 0.18),
+          width: 0.5,
+        ),
+      ),
+      child: core,
+    );
+  }
+}
+
+/// Feather-light translucent Apple Liquid Glass mode micro-badge for the top host capsule.
+class _HeaderHostModeBadge extends StatelessWidget {
+  const _HeaderHostModeBadge({
+    required this.label,
+    required this.accent,
+    required this.textScaler,
+  });
+
+  final String label;
+  final Color accent;
+  final TextScaler textScaler;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = GrassBagTokens.of(context).isDark;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6.0, vertical: 1.8),
+      decoration: ShapeDecoration(
+        color: accent.withValues(alpha: isDark ? 0.18 : 0.10),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: accent.withValues(alpha: isDark ? 0.34 : 0.22),
+            width: 0.5,
+          ),
+        ),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        softWrap: false,
+        textScaler: textScaler,
+        style: TextStyle(
+          fontSize: 9.8,
+          fontWeight: FontWeight.w600,
+          height: 1.15,
+          letterSpacing: 0.1,
+          color: accent,
+        ),
+      ),
+    );
+  }
+}
+
+/// Single-line title text with pure-Alpha `ShaderMask(BlendMode.dstIn)` trailing edge fade
+/// whenever text exceeds available horizontal width (prevents harsh hard cuts inside glass pills!).
+class _AlphaFadeOverflowText extends StatelessWidget {
+  const _AlphaFadeOverflowText(
+    this.text, {
+    required this.style,
+    required this.textScaler,
+    this.textAlign = TextAlign.start,
+  });
+
+  final String text;
+  final TextStyle style;
+  final TextScaler textScaler;
+  final TextAlign textAlign;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final maxW = constraints.maxWidth;
+        final textWidget = Text(
+          text,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.clip,
+          textAlign: textAlign,
+          textScaler: textScaler,
+          style: style,
+        );
+        if (!maxW.isFinite || maxW <= 24.0) return textWidget;
+        final tp = TextPainter(
+          text: TextSpan(text: text, style: style),
+          maxLines: 1,
+          textDirection: Directionality.of(ctx),
+          textScaler: textScaler,
+        )..layout();
+        final textWidth = tp.width;
+        tp.dispose();
+        if (textWidth <= maxW + 0.5) return textWidget;
+        final fadeStop = ((maxW - 18.0) / maxW).clamp(0.55, 0.94);
+        return ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (rect) => LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: const [Colors.white, Colors.white, Colors.transparent],
+            stops: [0.0, fadeStop, 1.0],
+          ).createShader(rect),
+          child: textWidget,
+        );
+      },
     );
   }
 }

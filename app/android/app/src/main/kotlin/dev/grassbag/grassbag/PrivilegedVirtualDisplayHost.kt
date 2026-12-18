@@ -44,6 +44,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.system.exitProcess
@@ -295,13 +296,28 @@ internal class PrivilegedVirtualDisplayCore(
         return svc to query
     }
 
+    @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
     private var ownedDisplayId: Int = Display.INVALID_DISPLAY
+
+    @Volatile
     private var width: Int = 720
+
+    @Volatile
     private var height: Int = 1560
+
+    @Volatile
     private var densityDpi: Int = 320
+
     private var clientToken: IBinder? = null
     private var clientDeathRecipient: IBinder.DeathRecipient? = null
+
+    fun hasBoundClientToken(): Boolean = lock.withLock {
+        val token = clientToken ?: return@withLock false
+        runCatching { token.isBinderAlive && token.pingBinder() }.getOrDefault(false)
+    }
 
     fun handle(request: Bundle): Bundle {
         val op = request.getString(PrivDispProto.KEY_OP).orEmpty()
@@ -423,11 +439,11 @@ internal class PrivilegedVirtualDisplayCore(
         }
 
         val imeHidden = applyHideImePolicy(dispId)
-        virtualDisplay = vd
-        ownedDisplayId = dispId
         width = reqW
         height = reqH
         densityDpi = reqDpi
+        ownedDisplayId = dispId
+        virtualDisplay = vd
 
         Log.i(
             TAG,
@@ -538,11 +554,11 @@ internal class PrivilegedVirtualDisplayCore(
     }
 
     private fun handleQueryState(request: Bundle): Bundle {
-        val targetId = request.getInt(PrivDispProto.KEY_DISPLAY_ID, ownedDisplayId)
-        val vd = virtualDisplay
+        val (currentOwnedId, vd) = lock.withLock { ownedDisplayId to virtualDisplay }
+        val targetId = request.getInt(PrivDispProto.KEY_DISPLAY_ID, currentOwnedId)
         val disp = vd?.display
         val valid = disp != null && targetId > Display.DEFAULT_DISPLAY &&
-            targetId == ownedDisplayId && disp.displayId == targetId && disp.isValid
+            targetId == currentOwnedId && disp.displayId == targetId && disp.isValid
         if (!valid) {
             return Bundle().apply {
                 putBoolean(PrivDispProto.KEY_OK, true)
@@ -789,12 +805,33 @@ internal class PrivilegedVirtualDisplayCore(
         }
         if (!downOk) return errorBundle("inject_swipe_down_rejected")
 
+        fun sendCancel(cx: Float, cy: Float) {
+            val cancel = MotionEvent.obtain(
+                downTime,
+                SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_CANCEL,
+                cx,
+                cy,
+                0
+            ).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            try {
+                runCatching { injectEventToOwnedDisplay(cancel, dispId, waitForFinish = false) }
+            } finally {
+                cancel.recycle()
+            }
+        }
+
+        var lastX = x1
+        var lastY = y1
         for (i in 1 until steps) {
             try {
                 Thread.sleep(stepSleep)
             } catch (_: InterruptedException) {
+                sendCancel(lastX, lastY)
                 Thread.currentThread().interrupt()
-                break
+                return errorBundle("interrupted")
             }
             val t = i.toFloat() / steps.toFloat()
             val mx = x1 + (x2 - x1) * t
@@ -802,16 +839,26 @@ internal class PrivilegedVirtualDisplayCore(
             val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, mx, my, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
-            try {
-                if (!injectEventToOwnedDisplay(move, dispId, waitForFinish = true)) {
-                    return errorBundle("inject_swipe_move_rejected")
-                }
+            val moveOk = try {
+                injectEventToOwnedDisplay(move, dispId, waitForFinish = true)
             } finally {
                 move.recycle()
             }
+            if (!moveOk) {
+                sendCancel(mx, my)
+                return errorBundle("inject_swipe_move_rejected")
+            }
+            lastX = mx
+            lastY = my
         }
 
-        runCatching { Thread.sleep(stepSleep) }
+        try {
+            Thread.sleep(stepSleep)
+        } catch (_: InterruptedException) {
+            sendCancel(lastX, lastY)
+            Thread.currentThread().interrupt()
+            return errorBundle("interrupted")
+        }
         val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0).apply {
             source = InputDevice.SOURCE_TOUCHSCREEN
         }
@@ -820,7 +867,10 @@ internal class PrivilegedVirtualDisplayCore(
         } finally {
             up.recycle()
         }
-        if (!upOk) return errorBundle("inject_swipe_up_rejected")
+        if (!upOk) {
+            sendCancel(x2, y2)
+            return errorBundle("inject_swipe_up_rejected")
+        }
 
         return Bundle().apply {
             putBoolean(PrivDispProto.KEY_OK, true)
@@ -1072,9 +1122,13 @@ object PrivilegedVirtualDisplayMain {
 
         // Safety self-destruct if the app never binds a clientToken within 25s.
         Handler(Looper.getMainLooper()).postDelayed({
-            val probe = core.handle(Bundle().apply { putString(PrivDispProto.KEY_OP, PrivDispProto.OP_QUERY_STATE) })
-            if (!probe.getBoolean(PrivDispProto.KEY_DISPLAY_VALID, false)) {
-                // Keep alive while bound by client; clientToken death handles normal exit.
+            if (!core.hasBoundClientToken()) {
+                Log.w(TAG, "No clientToken bound within 25s; self-destructing privileged display daemon")
+                runCatching {
+                    core.handle(Bundle().apply { putString(PrivDispProto.KEY_OP, PrivDispProto.OP_DESTROY) })
+                }
+                mainLooper?.quitSafely()
+                Process.killProcess(Process.myPid())
             }
         }, 25_000L)
 
@@ -1209,6 +1263,7 @@ internal object PrivilegedVirtualDisplayClient {
 
     private class PendingHandshake(val token: String) {
         val latch = CountDownLatch(1)
+        val consumed = AtomicBoolean(false)
         @Volatile var binder: IBinder? = null
         @Volatile var callerUid: Int = -1
     }
@@ -1249,8 +1304,12 @@ internal object PrivilegedVirtualDisplayClient {
             token.toByteArray(Charsets.UTF_8)
         )
         if (!matches) return false
+        if (!pending.consumed.compareAndSet(false, true)) return false
         pending.binder = binder
         pending.callerUid = callerUid
+        if (pendingHandshake === pending) {
+            pendingHandshake = null
+        }
         pending.latch.countDown()
         return true
     }
@@ -1264,7 +1323,7 @@ internal object PrivilegedVirtualDisplayClient {
     ): CreateOutcome {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             // Never block main thread during Binder/ADB bootstrap; caller runs on daemon worker or UI offload.
-            val ref = java.util.concurrent.atomic.AtomicReference<CreateOutcome>()
+            val ref = AtomicReference<CreateOutcome>()
             val latch = CountDownLatch(1)
             bgLauncher.execute {
                 ref.set(createTrustedDisplayInternal(context.applicationContext, width, height, densityDpi, producerSurface))
@@ -1399,14 +1458,22 @@ internal object PrivilegedVirtualDisplayClient {
             .daemon(false)
 
         val latch = CountDownLatch(1)
-        var connectedBinder: IBinder? = null
-        var boundIssued = false
+        val connectedBinder = AtomicReference<IBinder?>(null)
+        val boundIssued = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
 
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (timedOut.get()) {
+                    unbindShizukuServiceOnMain(args, this)
+                    return
+                }
                 if (service != null && service.pingBinder()) {
-                    connectedBinder = service
+                    connectedBinder.compareAndSet(null, service)
                     latch.countDown()
+                    if (timedOut.get()) {
+                        unbindShizukuServiceOnMain(args, this)
+                    }
                 }
             }
 
@@ -1420,18 +1487,26 @@ internal object PrivilegedVirtualDisplayClient {
         }
 
         mainHandler.post {
+            if (timedOut.get()) {
+                latch.countDown()
+                return@post
+            }
             runCatching {
-                boundIssued = true
+                boundIssued.set(true)
                 Shizuku.bindUserService(args, conn)
             }.onFailure {
                 latch.countDown()
             }
+            if (timedOut.get()) {
+                unbindShizukuServiceOnMain(args, conn)
+            }
         }
 
         val got = runCatching { latch.await(4_200L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-        val binder = connectedBinder
+        val binder = if (got) connectedBinder.get() else null
         if (!got || binder == null) {
-            if (boundIssued) {
+            timedOut.set(true)
+            if (boundIssued.get() || connectedBinder.get() != null) {
                 unbindShizukuServiceOnMain(args, conn)
             }
             return null
@@ -1500,8 +1575,21 @@ internal object PrivilegedVirtualDisplayClient {
             }
 
             val published = runCatching { handshake.latch.await(5_500L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!published) {
+                if (!handshake.consumed.compareAndSet(false, true)) {
+                    runCatching { handshake.latch.await(200L, TimeUnit.MILLISECONDS) }
+                    handshake.binder?.let { lateBinder ->
+                        runCatching {
+                            IPrivilegedVirtualDisplayHost.Stub.asInterface(lateBinder)?.call(
+                                Bundle().apply { putString(PrivDispProto.KEY_OP, PrivDispProto.OP_DESTROY) }
+                            )
+                        }
+                    }
+                }
+                return null
+            }
             val binder = handshake.binder
-            if (!published || binder == null || !runCatching { binder.pingBinder() }.getOrDefault(false)) {
+            if (binder == null || !runCatching { binder.pingBinder() }.getOrDefault(false)) {
                 return null
             }
 
@@ -1523,6 +1611,7 @@ internal object PrivilegedVirtualDisplayClient {
             Log.i(TAG, "Connected PrivilegedVirtualDisplayMain via app_process (uid=$hostUid tier=$tier)")
             return session
         } finally {
+            handshake.consumed.set(true)
             if (pendingHandshake === handshake) {
                 pendingHandshake = null
             }

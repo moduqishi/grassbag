@@ -3738,7 +3738,8 @@ class MiniAppHostBridge {
         if (name.startsWith('http://') || name.startsWith('https://')) {
           return GrassBagNativeBridge.instance.openExternalUrl(name);
         }
-        _emitToast('快捷指令「$name」已在当前平台记录（可在 DSH 定时任务中绑定同名任务跨端执行）', ToastTone.info);
+        final kernelName = st?.kernel.descriptor.effectiveShortName ?? '核心服务';
+        _emitToast('快捷指令「$name」已在当前平台记录（可在 $kernelName 定时任务中绑定同名任务跨端执行）', ToastTone.info);
         return false;
       }),
     };
@@ -4279,7 +4280,8 @@ class MiniAppHostBridge {
     final appState = readAppState?.call();
     final client = appCtrl?.liveClient;
     if (client == null || appState?.connectionPhase != ConnectionPhase.connected) {
-      throw StateError('当前未连接到 DSH AI 服务，无法执行 GrassBag.ai 请求');
+      final kernelName = appState?.kernel.descriptor.effectiveShortName ?? '核心';
+      throw StateError('当前未连接到 $kernelName AI 服务，无法执行 GrassBag.ai 请求');
     }
 
     final effectivePreset = (presetId != null && presetId.trim().isNotEmpty)
@@ -4724,7 +4726,12 @@ class MiniAppHostBridge {
       // GrassBag.cron — View & trigger DSH schedules!
       'cron': <String, Object?>{
         'list': ScriptingHostFunction.async((_) async {
-          await _requirePermission(GbMiniAppPermission.automation, reason: '读取 DSH 定时任务');
+          final kernelName =
+              readAppState?.call()?.kernel.descriptor.effectiveShortName ?? '核心';
+          await _requirePermission(
+            GbMiniAppPermission.automation,
+            reason: '读取 $kernelName 定时任务',
+          );
           final st = readAppState?.call();
           if (st == null) return const <Object?>[];
           return <Object?>[

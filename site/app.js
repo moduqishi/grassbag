@@ -321,60 +321,70 @@
 })();
 
 // ---------------------------------------------------------------------------
-// 5. One-Sentence Mini-App Composer
+// 5. Act 3B Generated Mini-App Interactive Controls (live timer + chips!)
 // ---------------------------------------------------------------------------
 (() => {
-  const form = document.getElementById('composerForm');
-  const input = document.getElementById('composerInput');
-  const chips = Array.from(document.querySelectorAll('.composer-chip'));
-  const feedback = document.getElementById('composerFeedback');
-  const fbText = document.getElementById('composerFeedbackText');
-  const fbStep = document.getElementById('composerFeedbackStep');
+  const startBtn = document.getElementById('bStartBtn');
+  const timeEl = document.getElementById('bDialTime');
+  const subEl = document.getElementById('bDialSub');
+  const badgeEl = document.getElementById('bSoundBadge');
+  const chips = Array.from(document.querySelectorAll('#bPartChips .b-chip'));
 
-  if (!form || !input || !feedback) return;
+  if (!startBtn || !timeEl) return;
 
-  let timers = [];
-  function clearTimers() {
-    timers.forEach((t) => clearTimeout(t));
-    timers = [];
+  let totalSec = 25 * 60;
+  let remainSec = totalSec;
+  let running = false;
+  let timer = null;
+
+  function render() {
+    const mm = String(Math.floor(remainSec / 60)).padStart(2, '0');
+    const ss = String(remainSec % 60).padStart(2, '0');
+    timeEl.textContent = `${mm}:${ss}`;
+    startBtn.textContent = running ? '暂停专注' : '开始专注';
+    startBtn.classList.toggle('is-running', running);
+    if (subEl) subEl.textContent = running ? '专注中' : '轻点开始';
   }
 
-  function triggerBuild(text) {
-    const clean = text.trim();
-    if (!clean) {
-      input.focus();
-      return;
+  startBtn.addEventListener('click', () => {
+    running = !running;
+    if (running) {
+      timer = setInterval(() => {
+        if (remainSec > 0) {
+          remainSec -= 1;
+          render();
+        } else {
+          running = false;
+          clearInterval(timer);
+          timer = null;
+          render();
+        }
+      }, 1000);
+    } else if (timer) {
+      clearInterval(timer);
+      timer = null;
     }
-    clearTimers();
-    feedback.hidden = false;
-    fbText.textContent = `正在理解需求：「${clean.slice(0, 18)}${clean.length > 18 ? '…' : ''}」`;
-    fbStep.textContent = '1 / 3';
-
-    timers.push(
-      setTimeout(() => {
-        fbText.textContent = '正在编排界面与本地状态…';
-        fbStep.textContent = '2 / 3';
-      }, 650),
-      setTimeout(() => {
-        fbText.textContent = '已就绪 · 在 GrassBag 客户端里说一句话即可直接生成';
-        fbStep.textContent = '3 / 3';
-      }, 1450)
-    );
-  }
-
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    triggerBuild(input.value || input.placeholder.replace(/^比如：|……$/g, ''));
+    render();
   });
 
   chips.forEach((chip) => {
     chip.addEventListener('click', () => {
-      const p = chip.dataset.prompt || '';
-      input.value = p;
-      input.focus();
-      triggerBuild(p);
+      chips.forEach((c) => c.classList.remove('is-active'));
+      chip.classList.add('is-active');
+      if (badgeEl) badgeEl.textContent = chip.dataset.track || '松林微雨';
+      const min = Number(chip.dataset.min || 25);
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      running = false;
+      totalSec = min * 60;
+      remainSec = totalSec;
+      render();
     });
   });
+
+  render();
 })();
 
 // ---------------------------------------------------------------------------
@@ -383,18 +393,18 @@
 (() => {
   const meta = {
     multi: {
-      title: '拆给多个代理，同时推进。',
-      sub: '一个窗口里看清任务分工、每一行代码改动，以及后台自动执行的关键节点。',
+      title: '拆给多个代理，同步推进。',
+      sub: '谁在定位问题、谁在写代码、谁在跑单测，一个窗口一眼看清。',
       panel: 'panelMulti',
     },
     code: {
-      title: '改了哪一行，抬眼就看清。',
-      sub: '真实展示 v2.2.5 到 v2.2.6 的精简改动：iOS 安装包从 171.3 MB 降至 34.2 MB。',
+      title: '改了哪一行，抬眼看清。',
+      sub: '清晰高亮的差异视图与上下行展开，在手机或桌面都能安心审查。',
       panel: 'panelCode',
     },
     screen: {
-      title: '后台替你跑完，关键一步等你点头。',
-      sub: '自动化流程在独立虚拟屏里安静运转，需要确认时随时一键接管。',
+      title: '后台安静跑完，等你点头确认。',
+      sub: '自动化流程在独立虚拟屏里默默推进，关键一步随时一键接管。',
       panel: 'panelScreen',
     },
   };
@@ -472,7 +482,7 @@
 
   if (vcConfirmBtn) {
     vcConfirmBtn.addEventListener('click', () => {
-      vcConfirmBtn.textContent = '已确认 · 等待发布';
+      vcConfirmBtn.textContent = '已确认 · 等待合入';
       vcConfirmBtn.disabled = true;
       vcConfirmBtn.style.background = '#0f7a52';
     });

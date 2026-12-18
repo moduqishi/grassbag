@@ -14529,6 +14529,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final selectionGen = ++_planSelectionGen;
     if (sid == null) {
       state = state.copyWith(planMode: enabled, clearChatPlanRequest: true);
+      showToast(enabled ? '已开启计划模式' : '已关闭计划模式', tone: ToastTone.info);
       return true;
     }
     if (client == null) {

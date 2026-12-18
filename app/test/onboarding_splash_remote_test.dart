@@ -65,7 +65,7 @@ void main() {
     await tester.tap(find.text('开始配置'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('选择你的运行方式'), findsOneWidget);
+    expect(find.text('选择运行方式'), findsOneWidget);
     expect(find.text('连接远程电脑'), findsOneWidget);
 
     // Toggle Remote mode and confirm unified "连接电脑" pairing card is visible

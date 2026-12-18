@@ -21,6 +21,7 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
@@ -55,6 +56,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.edit
 import androidx.core.graphics.ColorUtils
@@ -123,19 +125,133 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private const val KEY_ORB_TOP_Y = "orb_top_y"
 
         // Sleek iOS 27 Dynamic-Island-inspired compact capsule docked at the top safe edge.
-        private const val CAPSULE_HEIGHT_DP = 38f
-        private const val CAPSULE_RADIUS_DP = 19f
+        private const val CAPSULE_HEIGHT_DP = 42f
+        private const val CAPSULE_RADIUS_DP = 21f
+        private const val CARD_RADIUS_DP = 24f
         private const val INPUT_DOCK_MIN_HEIGHT_DP = 50f
         private const val INPUT_DOCK_RADIUS_DP = 25f
-        private const val HARDWARE_BLUR_RADIUS_DP = 28f
+        private const val HARDWARE_BLUR_RADIUS_DP = 34f
         private const val ORB_SIZE_DP = 40f
         private const val SCREEN_MARGIN_DP = 10f
         private const val TOP_DOCK_MARGIN_DP = 6f
         private const val ORB_MARGIN_DP = 8f
         private const val PROMPT_ARM_DELAY_MS = 360L
-        private const val CARD_AUTO_COLLAPSE_MS = 6_800L
+        private const val CARD_AUTO_COLLAPSE_MS = 14_000L
         private const val ORB_IDLE_TUCK_DELAY_MS = 3_200L
         private const val SUPPLEMENT_FEEDBACK_MS = 1_650L
+
+        // Android 13+ (API 33+) Apple Intelligence Siri Full-Screen Marquee Edge Glow AGSL Shader.
+        // Hugs device physical rounded corners via exact per-quadrant SDF, flows a luminous 5-color
+        // Siri spectrum around the entire bezel with multi-harmonic organic wave crests, a bright
+        // pearl-tinted bezel core filament, a velvety inward aurora plume, and twin gliding comets.
+        // Center 90%+ of screen returns half4(0.0) immediately for zero obstruction & low GPU cost.
+        private const val AGSL_SIRI_EDGE_MARQUEE = """
+            uniform float2 uSize;
+            uniform float4 uCornerRadii;
+            uniform float uTime;
+            uniform float uCoreWidth;
+            uniform float uFeatherWidth;
+            uniform float uOuterAlpha;
+            uniform float uInnerAlpha;
+            uniform float uGlintAlpha;
+            uniform float uWaveAmp;
+            uniform half3 uCol0;
+            uniform half3 uCol1;
+            uniform half3 uCol2;
+            uniform half3 uCol3;
+            uniform half3 uCol4;
+
+            float pickRadius(float2 p, float4 radii) {
+                if (p.x < 0.0) {
+                    return p.y < 0.0 ? radii.x : radii.w;
+                }
+                return p.y < 0.0 ? radii.y : radii.z;
+            }
+
+            float sdRoundBox(float2 p, float2 b, float r) {
+                float2 q = abs(p) - b + float2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+            }
+
+            float3 sampleSiriSpectrum(float phase) {
+                float t = fract(phase) * 5.0;
+                float f = fract(t);
+                float s = f * f * (3.0 - 2.0 * f);
+                float3 c0 = float3(uCol0);
+                float3 c1 = float3(uCol1);
+                float3 c2 = float3(uCol2);
+                float3 c3 = float3(uCol3);
+                float3 c4 = float3(uCol4);
+                if (t < 1.0) return mix(c0, c1, s);
+                if (t < 2.0) return mix(c1, c2, s);
+                if (t < 3.0) return mix(c2, c3, s);
+                if (t < 4.0) return mix(c3, c4, s);
+                return mix(c4, c0, s);
+            }
+
+            half4 main(float2 fragCoord) {
+                float2 halfSize = uSize * 0.5;
+                float2 p = fragCoord - halfSize;
+                float r = min(pickRadius(p, uCornerRadii), min(halfSize.x, halfSize.y) * 0.45);
+                float d = sdRoundBox(p, halfSize, r);
+                if (d > 1.0) {
+                    return half4(0.0);
+                }
+                float inset = max(0.0, -d);
+                float maxReach = uFeatherWidth * (2.65 + uWaveAmp * 1.45);
+                if (inset > maxReach) {
+                    return half4(0.0);
+                }
+
+                float edgeClip = smoothstep(1.0, -0.6, d);
+                float theta = atan(p.y, p.x);
+
+                // Smooth flowing multi-wave Siri marquee phase around physical screen perimeter
+                float swirl = 0.042 * sin(theta * 2.0 + uTime * 1.15)
+                            + 0.024 * cos(theta * 4.0 - uTime * 1.85);
+                float phase = (theta / 6.2831853) + 0.5 - uTime * 0.23 + swirl;
+                float3 siriRgb = sampleSiriSpectrum(phase);
+                // Secondary slightly offset chromatic harmonic for lush liquid silk depth
+                float3 siriAccent = sampleSiriSpectrum(phase + 0.14);
+
+                // Multi-harmonic organic Siri wave crests (dynamic breathing thickness along edges!)
+                float wave = 0.50
+                           + 0.26 * sin(theta * 3.0 - uTime * 2.40)
+                           + 0.16 * sin(theta * 5.0 + uTime * 1.70 + 1.15)
+                           + 0.08 * cos(theta * 2.0 - uTime * 1.05);
+                float crest = clamp(wave, 0.0, 1.0);
+
+                float localCore = uCoreWidth * (0.78 + uWaveAmp * 0.58 * crest);
+                float localFeather = uFeatherWidth * (0.64 + uWaveAmp * 1.25 * crest);
+
+                // Layer 1: Crisp luminous Siri bezel core filament (pearl-hot center)
+                float coreNorm = inset / max(localCore, 1.0);
+                float coreMask = exp(-pow(coreNorm, 1.8) * 1.55);
+                float coreAlpha = coreMask * uOuterAlpha;
+
+                // Layer 2: Lush soft inward Siri aurora plume (dissolves cleanly before app content)
+                float plumeFalloff = exp(-inset / max(localFeather, 1.0))
+                                   * (1.0 - smoothstep(localFeather * 1.45, localFeather * 2.55, inset));
+                float plumeAlpha = plumeFalloff * uInnerAlpha * (0.78 + 0.34 * crest);
+
+                // Layer 3: Twin opposite traveling white-tinted optical specular comets along bezel
+                float c1Angle = fract((theta / 6.2831853) + 0.5 - uTime * 0.34);
+                float c2Angle = fract((theta / 6.2831853) + 0.5 + uTime * 0.21 + 0.5);
+                float comet1 = pow(max(0.0, cos(c1Angle * 6.2831853)), 18.0);
+                float comet2 = pow(max(0.0, cos(c2Angle * 6.2831853)), 22.0) * 0.72;
+                float cometBeam = (comet1 + comet2) * exp(-inset / max(localCore * 1.25, 1.5)) * uGlintAlpha;
+
+                float3 plumeRgb = mix(siriRgb, siriAccent, clamp(inset / max(localFeather * 1.8, 1.0), 0.0, 0.65));
+                float3 coreRgb = mix(siriRgb, float3(1.0, 0.99, 1.0), clamp(coreMask * 0.44 + cometBeam * 0.55, 0.0, 0.85));
+
+                float combinedAlpha = clamp(plumeAlpha + coreAlpha * (1.0 - plumeAlpha * 0.35) + cometBeam * 0.55, 0.0, 0.98);
+                float3 finalRgb = mix(plumeRgb, coreRgb, clamp(coreMask * 0.88 + cometBeam * 0.65, 0.0, 1.0));
+                finalRgb = clamp(finalRgb + float3(cometBeam * 0.35), 0.0, 1.0);
+
+                float outA = combinedAlpha * edgeClip;
+                return half4(half3(finalRgb) * half(outA), half(outA));
+            }
+        """
 
         data class SupplementInstructionEvent(
             val text: String,
@@ -214,6 +330,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private var hudForm: PhoneOverlayGeometry.HudForm = PhoneOverlayGeometry.HudForm.CAPSULE
 
     private val recentSteps = ArrayDeque<String>(6)
+    private val stepTimeline = PhoneControlStepTimeline()
 
     // Persisted placement state (default top-safe-zone centered so content & bottom bars stay unobstructed)
     private var capsuleAnchor: PhoneOverlayGeometry.HorizontalAnchor = PhoneOverlayGeometry.HorizontalAnchor.CENTER
@@ -236,6 +353,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private var cardStatusBadgeText: TextView? = null
     private var cardAppIconView: ImageView? = null
     private var cardTimelineContainer: LinearLayout? = null
+    private var cardSupplementTriggerRow: LinearLayout? = null
+    private var cardSupplementHintText: TextView? = null
     private var cardPauseBtn: TextView? = null
     private var cardAutoReturnBtn: TextView? = null
     private var cardVirtualScreenBtn: TextView? = null
@@ -645,6 +764,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private fun applyHideForGestureOnMain(hide: Boolean): Boolean {
         if (hiddenForGesture == hide) return false
         hiddenForGesture = hide
+        if (hide && hudForm == PhoneOverlayGeometry.HudForm.CARD) {
+            morphToForm(PhoneOverlayGeometry.HudForm.CAPSULE)
+        }
         if (hudRootSurface != null) {
             applyHudVisualVisibility(hidden = hide || hiddenForScreenshot)
             updateHudTouchableFlags()
@@ -704,6 +826,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private fun applyHideForCaptureOnMain(hide: Boolean): Boolean {
         if (hiddenForScreenshot == hide) return false
         hiddenForScreenshot = hide
+        if (hide && hudForm == PhoneOverlayGeometry.HudForm.CARD) {
+            morphToForm(PhoneOverlayGeometry.HudForm.CAPSULE)
+        }
         var touched = false
         if (hudRootSurface != null) {
             applyHudVisualVisibility(hidden = hide || hiddenForGesture)
@@ -772,6 +897,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             hiddenForGesture = false
             stepCounter = 0
             recentSteps.clear()
+            stepTimeline.clear()
             iconRequests.select(null, appContext.packageName)
             LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot = null
             removeHudWindowImmediate()
@@ -790,6 +916,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             hiddenForGesture = false
             stepCounter = 0
             recentSteps.clear()
+            stepTimeline.clear()
             iconRequests.select(null, appContext.packageName)
             LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot = null
             removeConfirmWindowImmediate()
@@ -817,6 +944,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             if (startingFreshSession) {
                 stepCounter = 0
                 recentSteps.clear()
+                stepTimeline.clear()
                 // Start every fresh phone-control task in the clean Capsule form (unless already mounted).
                 if (!hudAttached) {
                     hudForm = PhoneOverlayGeometry.HudForm.CAPSULE
@@ -839,10 +967,18 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
             if (cleanAction.isNotEmpty() && recentSteps.firstOrNull() != cleanAction) {
                 recentSteps.addFirst(cleanAction)
-                while (recentSteps.size > 4) {
+                while (recentSteps.size > 6) {
                     recentSteps.removeLast()
                 }
             }
+            val stepDetail = buildString {
+                if (!appLabel.isNullOrBlank()) append("当前页面 · ${appLabel.trim()}")
+                if (!toolName.isNullOrBlank() && toolName != "debug_showcase") {
+                    if (isNotEmpty()) append(" · ")
+                    append(toolName.trim())
+                }
+            }.ifBlank { null }
+            stepTimeline.recordAction(cleanAction, stepDetail, SystemClock.uptimeMillis())
 
             activeStatusTone = when {
                 SafetyGate.isPaused() -> LiquidGlassOverlayKit.StatusTone.PAUSED
@@ -873,6 +1009,11 @@ class PhoneOverlayController private constructor(private val appContext: Context
             stopImeWatcher()
             hudSessionActive = false
             val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
+            stepTimeline.finishSession(
+                isError = isStopped,
+                summary = summary.trim().takeIf { it.isNotBlank() },
+                nowMs = SystemClock.uptimeMillis()
+            )
             activeStatusTone = if (isStopped) {
                 LiquidGlassOverlayKit.StatusTone.STOPPED
             } else {
@@ -1008,12 +1149,17 @@ class PhoneOverlayController private constructor(private val appContext: Context
             elevation = dpF(8f)
             visibility = if (hiddenForScreenshot || hiddenForGesture) View.INVISIBLE else View.VISIBLE
             setOnTouchListener { _, ev ->
-                if (inputController.isInputOpen && ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                    dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
-                    true
-                } else {
-                    false
+                if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    if (inputController.isInputOpen) {
+                        dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
+                        return@setOnTouchListener true
+                    }
+                    if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
+                        morphToForm(PhoneOverlayGeometry.HudForm.CAPSULE)
+                        return@setOnTouchListener true
+                    }
                 }
+                false
             }
         }
 
@@ -1082,9 +1228,15 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 }
                 val dlg = object : Dialog(themedCtx, android.R.style.Theme_Translucent_NoTitleBar) {
                     override fun onTouchEvent(event: MotionEvent): Boolean {
-                        if (inputController.isInputOpen && event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                            dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
-                            return true
+                        if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                            if (inputController.isInputOpen) {
+                                dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.OUTSIDE_TOUCH)
+                                return true
+                            }
+                            if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
+                                morphToForm(PhoneOverlayGeometry.HudForm.CAPSULE)
+                                return true
+                            }
                         }
                         return super.onTouchEvent(event)
                     }
@@ -1169,6 +1321,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
     private fun baseHudWindowFlags(): Int {
         if (inputController.isInputOpen) {
             return OverlayFocusPolicy.inputDockFlags()
+        }
+        if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
+            return OverlayFocusPolicy.expandedCardFlags(injectingGesture = injectingGesture || hiddenForGesture)
         }
         return OverlayFocusPolicy.compactFlags(injectingGesture = injectingGesture || hiddenForGesture)
     }
@@ -1273,12 +1428,81 @@ class PhoneOverlayController private constructor(private val appContext: Context
         }
         section.addView(divider1)
 
-        // Timeline container for recent steps
+        // Scrollable DSHGo-style detailed step timeline (comfortably displays 4-5 steps)
+        val scroll = object : ScrollView(ctx) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxH = dp(236f)
+                val boundedSpec = View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, boundedSpec)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+
         val timeline = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
         }
         cardTimelineContainer = timeline
-        section.addView(timeline)
+        scroll.addView(timeline)
+        section.addView(scroll)
+
+        // Embedded interactive Liquid Glass supplement mini-slot ("随时补充一句要求…")
+        // Tapping seamlessly collapses the expanded card and opens the beloved 50dp bottom keyboard dock!
+        val supplementSlot = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38f)
+            ).apply {
+                topMargin = dp(10f)
+            }
+            setPadding(dp(12f), 0, dp(8f), 0)
+            background = pillDrawable(
+                ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 20 else 12),
+                ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 36 else 22),
+                dpF(19f)
+            )
+            setOnClickListener {
+                LiquidGlassOverlayKit.performTickHaptic(this)
+                openSupplementInputOnMain()
+            }
+        }
+
+        val slotHint = TextView(ctx).apply {
+            text = "随时补充一句要求或纠正下一步…"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+            setTextColor(palette.inkSecondary)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        cardSupplementHintText = slotHint
+        supplementSlot.addView(slotHint)
+
+        val slotKbIcon = LiquidGlassOverlayKit.ConcentricDiscButton(
+            context = ctx,
+            palette = palette,
+            glyph = LiquidGlassOverlayKit.Glyph.KEYBOARD,
+            isDestructive = false,
+            discDiameterDp = 24f
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(28f), dp(28f))
+            isClickable = false
+            isFocusable = false
+        }
+        supplementSlot.addView(slotKbIcon)
+        cardSupplementTriggerRow = supplementSlot
+        section.addView(supplementSlot)
 
         // Quick Action Pills Row: Pause/Resume + Return GrassBag + Auto-Return + optional Virtual Screen
         val quickRow = LinearLayout(ctx).apply {
@@ -1510,7 +1734,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
         val actionTv = TextView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.0f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1521,9 +1745,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
         val chevron = ChevronIndicatorView(ctx, palette).apply {
             layoutParams = LinearLayout.LayoutParams(dp(11f), dp(11f)).apply {
-                marginStart = dp(4f)
+                marginStart = dp(5f)
             }
-            visibility = View.GONE
+            alpha = 0.72f
+            visibility = View.VISIBLE
         }
         capsuleChevronView = chevron
         centerBox.addView(chevron)
@@ -1749,6 +1974,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         // supplement instruction AFTER IME dismissal animation completes so AI sees 0% keyboard!
         val dispatchText = plan.dispatchText
         if (dispatchText != null) {
+            stepTimeline.recordUserSupplement(dispatchText, SystemClock.uptimeMillis())
             if (SafetyGate.isShowEdgeAurora()) {
                 ensureOrUpdateFxLayer(forTransientFx = true)
                 fxCanvasView?.setGlowMode(EdgeGlowStateEngine.GlowMode.SUPPLEMENT_SENT_PULSE)
@@ -2112,9 +2338,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
         }
 
         // Convert Gravity smoothly when crossing between TOP-anchored Orb and BOTTOM-anchored Capsule/Card
+        lp.flags = baseHudWindowFlags()
         applyFormVisibilityImmediate(targetForm)
         refreshHudControlsState()
-        computeAndApplyHudLayoutParams(lp, metrics, forceExactWidth = prevForm == PhoneOverlayGeometry.HudForm.ORB)
+        computeAndApplyHudLayoutParams(lp, metrics, forceExactWidth = prevForm == PhoneOverlayGeometry.HudForm.ORB || targetForm == PhoneOverlayGeometry.HudForm.CARD)
         applyHudWindowLayout(lp)
         updateOrbSystemGestureExclusion(surface)
 
@@ -2139,7 +2366,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 inputDockRow?.visibility = View.GONE
                 orbMedallion?.visibility = View.GONE
                 capsuleChevronView?.expanded = false
-                capsuleChevronView?.visibility = View.GONE
+                capsuleChevronView?.visibility = View.VISIBLE
                 applyHudCornerRadius(dpF(CAPSULE_RADIUS_DP))
             }
             PhoneOverlayGeometry.HudForm.CARD -> {
@@ -2150,7 +2377,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 orbMedallion?.visibility = View.GONE
                 capsuleChevronView?.expanded = true
                 capsuleChevronView?.visibility = View.VISIBLE
-                applyHudCornerRadius(dpF(22f))
+                applyHudCornerRadius(dpF(CARD_RADIUS_DP))
             }
             PhoneOverlayGeometry.HudForm.INPUT -> {
                 hudContentColumn?.visibility = View.VISIBLE
@@ -2208,19 +2435,20 @@ class PhoneOverlayController private constructor(private val appContext: Context
         capsuleKeyboardBtn?.isHighlighted = inputOpen
 
         if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
-            cardAppTitleText?.text = activeAppLabel.ifBlank { "GrassBag 手机操控" }
+            cardAppTitleText?.text = activeAppLabel.ifBlank { "手机操控任务" }
             val badgeCol = palette.statusColor(tone)
+            val liveStepCount = max(stepCounter, stepTimeline.activeStepNumber())
             cardStatusBadgeText?.text = when (tone) {
                 LiquidGlassOverlayKit.StatusTone.PAUSED -> "已暂停"
                 LiquidGlassOverlayKit.StatusTone.WAITING -> "待确认"
                 LiquidGlassOverlayKit.StatusTone.COMPLETED -> "已完成"
                 LiquidGlassOverlayKit.StatusTone.STOPPED -> "已停止"
-                else -> if (stepCounter > 0) "第 $stepCounter 步" else "执行中"
+                else -> if (liveStepCount > 0) "第 $liveStepCount 步 · 执行中" else "执行中"
             }
             cardStatusBadgeText?.setTextColor(badgeCol)
             cardStatusBadgeText?.background = pillDrawable(
-                ColorUtils.setAlphaComponent(badgeCol, if (palette.isDark) 40 else 24),
-                ColorUtils.setAlphaComponent(badgeCol, if (palette.isDark) 100 else 72),
+                ColorUtils.setAlphaComponent(badgeCol, if (palette.isDark) 42 else 26),
+                ColorUtils.setAlphaComponent(badgeCol, if (palette.isDark) 110 else 78),
                 dpF(99f)
             )
             rebuildTimelineRows()
@@ -2230,42 +2458,192 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
     private fun rebuildTimelineRows() {
         val container = cardTimelineContainer ?: return
+        val ctx = container.context
         container.removeAllViews()
-        val items = if (recentSteps.isEmpty()) listOf(activeActionLabel) else recentSteps.toList()
-        items.forEachIndexed { idx, stepText ->
-            val row = LinearLayout(container.context).apply {
+        val entries = stepTimeline.entries().ifEmpty {
+            listOf(
+                PhoneControlStepTimeline.StepEntry(
+                    id = 1,
+                    stepNumber = max(1, stepCounter),
+                    kind = PhoneControlStepTimeline.StepKind.RUNNING,
+                    title = activeActionLabel,
+                    detail = activeAppLabel.takeIf { it.isNotBlank() }?.let { "当前页面 · $it" },
+                    startedAtMs = SystemClock.uptimeMillis(),
+                    durationMs = null
+                )
+            )
+        }
+
+        entries.forEachIndexed { idx, entry ->
+            val isRunning = entry.kind == PhoneControlStepTimeline.StepKind.RUNNING
+            val isSupplement = entry.kind == PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT
+            val isError = entry.kind == PhoneControlStepTimeline.StepKind.ERROR
+            val isLast = idx == entries.lastIndex
+
+            val rowWrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = if (isLast) 0 else dp(6f)
+                }
+                if (isRunning) {
+                    setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                    background = pillDrawable(
+                        ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 34 else 24),
+                        ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 105 else 82),
+                        dpF(14f)
+                    )
+                } else if (isSupplement) {
+                    setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+                    background = pillDrawable(
+                        ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 32 else 22),
+                        ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 96 else 72),
+                        dpF(14f)
+                    )
+                } else {
+                    setPadding(dp(6f), dp(4.5f), dp(6f), dp(4.5f))
+                }
+            }
+
+            // Left timeline indicator badge (emerald check, pulsing accent dot, amber star, or coral cross)
+            val badgeSize = dp(18f)
+            val badgeView = TextView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(badgeSize, badgeSize).apply {
+                    topMargin = dp(1.5f)
+                    marginEnd = dp(9f)
+                }
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isRunning) 9.5f else 10.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                when (entry.kind) {
+                    PhoneControlStepTimeline.StepKind.COMPLETED -> {
+                        text = "✓"
+                        setTextColor(palette.emerald)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(ColorUtils.setAlphaComponent(palette.emerald, if (palette.isDark) 42 else 28))
+                            setStroke(max(1, dp(0.75f)), ColorUtils.setAlphaComponent(palette.emerald, 120))
+                        }
+                    }
+                    PhoneControlStepTimeline.StepKind.RUNNING -> {
+                        text = "●"
+                        setTextColor(palette.accent)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 52 else 34))
+                            setStroke(max(1, dp(0.9f)), ColorUtils.setAlphaComponent(palette.accent, 160))
+                        }
+                    }
+                    PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT -> {
+                        text = "✦"
+                        setTextColor(palette.amber)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 48 else 30))
+                            setStroke(max(1, dp(0.75f)), ColorUtils.setAlphaComponent(palette.amber, 130))
+                        }
+                    }
+                    PhoneControlStepTimeline.StepKind.ERROR -> {
+                        text = "!"
+                        setTextColor(palette.rose)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 46 else 30))
+                            setStroke(max(1, dp(0.75f)), ColorUtils.setAlphaComponent(palette.rose, 130))
+                        }
+                    }
+                }
+            }
+            rowWrapper.addView(badgeView)
+
+            // Center text column (Title + optional reasoning/target detail)
+            val textCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val titleRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(3.5f), 0, dp(3.5f))
             }
-            val isLatest = idx == 0
-            val dot = View(container.context).apply {
-                val size = if (isLatest) dp(7f) else dp(5f)
-                layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                    marginStart = if (isLatest) 0 else dp(1f)
-                    marginEnd = if (isLatest) dp(9f) else dp(10f)
-                }
-                val col = if (isLatest) palette.statusColor(activeStatusTone) else palette.inkTertiary
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(col)
-                }
-            }
-            row.addView(dot)
 
-            val tv = TextView(container.context).apply {
-                text = stepText
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLatest) 12.5f else 11.5f)
+            val titleTv = TextView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                text = when (entry.kind) {
+                    PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT -> "你的补充"
+                    else -> "${entry.stepNumber}. ${entry.title}"
+                }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isRunning) 12.8f else 12.0f)
                 typeface = Typeface.create(
-                    "sans-serif",
-                    if (isLatest) Typeface.BOLD else Typeface.NORMAL
+                    "sans-serif-medium",
+                    if (isRunning || isSupplement) Typeface.BOLD else Typeface.NORMAL
                 )
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(if (isLatest) palette.inkPrimary else palette.inkSecondary)
+                setTextColor(
+                    when {
+                        isRunning -> palette.inkPrimary
+                        isSupplement -> palette.amber
+                        isError -> palette.rose
+                        else -> palette.inkPrimary
+                    }
+                )
             }
-            row.addView(tv)
-            container.addView(row)
+            titleRow.addView(titleTv)
+
+            val metaLabel = when (entry.kind) {
+                PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT -> "已插话"
+                PhoneControlStepTimeline.StepKind.ERROR -> "已停止"
+                else -> PhoneControlStepTimeline.formatDuration(entry.durationMs)
+            }
+            val metaTv = TextView(ctx).apply {
+                text = metaLabel
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(
+                    when {
+                        isRunning -> palette.accent
+                        isSupplement -> palette.amber
+                        isError -> palette.rose
+                        else -> ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 195 else 180)
+                    }
+                )
+                setPadding(dp(6f), 0, 0, 0)
+            }
+            titleRow.addView(metaTv)
+            textCol.addView(titleRow)
+
+            val detailStr = entry.detail
+            if (!detailStr.isNullOrBlank()) {
+                val detailTv = TextView(ctx).apply {
+                    text = detailStr
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(
+                        ColorUtils.setAlphaComponent(
+                            palette.inkPrimary,
+                            when {
+                                isRunning || isSupplement -> if (palette.isDark) 218 else 205
+                                else -> if (palette.isDark) 192 else 178
+                            }
+                        )
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(2f)
+                    }
+                }
+                textCol.addView(detailTv)
+            }
+
+            rowWrapper.addView(textCol)
+            container.addView(rowWrapper)
         }
     }
 
@@ -2313,6 +2691,12 @@ class PhoneOverlayController private constructor(private val appContext: Context
         }
         capsuleChevronView?.updatePalette(palette)
         cardAppTitleText?.setTextColor(palette.inkPrimary)
+        cardSupplementHintText?.setTextColor(palette.inkSecondary)
+        cardSupplementTriggerRow?.background = pillDrawable(
+            ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 20 else 12),
+            ColorUtils.setAlphaComponent(palette.inkPrimary, if (palette.isDark) 36 else 22),
+            dpF(19f)
+        )
         hudLayoutParams?.let { lp ->
             LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
         }
@@ -2325,9 +2709,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
         val textW = paint?.measureText(textStr)?.roundToInt() ?: dp(96f)
         val terminal = activeStatusTone == LiquidGlassOverlayKit.StatusTone.COMPLETED ||
             activeStatusTone == LiquidGlassOverlayKit.StatusTone.STOPPED
-        val controlsW = if (terminal) dp(52f) else dp(112f)
-        val maxW = min(dp(324f), (metrics.width - dp(24f)).coerceAtLeast(dp(176f)))
-        return (textW + controlsW).coerceIn(dp(176f), maxW)
+        val controlsW = if (terminal) dp(64f) else dp(128f)
+        val maxW = min(dp(344f), (metrics.width - dp(24f)).coerceAtLeast(dp(188f)))
+        return (textW + controlsW).coerceIn(dp(188f), maxW)
     }
 
     private fun computeAndApplyHudLayoutParams(
@@ -2398,7 +2782,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                     lp.fitInsetsTypes = 0
                 }
                 lp.gravity = Gravity.TOP or Gravity.START
-                val cardW = min(dp(336f), (metrics.width - dp(24f)).coerceAtLeast(dp(240f)))
+                val cardW = min(dp(372f), (metrics.width - dp(28f)).coerceAtLeast(dp(260f)))
                 val targetW = if (hudForm == PhoneOverlayGeometry.HudForm.CARD) {
                     cardW
                 } else {
@@ -3356,12 +3740,25 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 "dismiss" -> dismissAll()
                 "capsule" -> {
                     showOrUpdateHud(
-                        actionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "正在点击「加入购物车」",
-                        appLabel = "商品详情",
+                        actionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "步骤 3/5 · 点击「加入购物车」",
+                        appLabel = "京东 · 商品详情",
                         incrementStep = true,
                         appPackage = null,
                         toolName = "debug_showcase"
                     )
+                }
+                "expanded" -> {
+                    val now = SystemClock.uptimeMillis()
+                    stepTimeline.seedShowcase(now)
+                    stepCounter = 3
+                    activeAppLabel = "京东 · 无线降噪耳机"
+                    activeActionLabel = actionLabel?.takeIf { it.isNotBlank() } ?: "步骤 3/5 · 点击「加入购物车」"
+                    activeStatusTone = LiquidGlassOverlayKit.StatusTone.ACTIVE
+                    hudSessionActive = true
+                    ensureHudMounted()
+                    ensureOrUpdateFxLayer()
+                    morphToForm(PhoneOverlayGeometry.HudForm.CARD)
+                    refreshHudControlsState()
                 }
                 "keyboard" -> {
                     if (!hudAttached) {
@@ -3561,9 +3958,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
         override fun onDraw(canvas: Canvas) {
             val glyph = if (expanded) {
-                LiquidGlassOverlayKit.Glyph.CHEVRON_DOWN
-            } else {
                 LiquidGlassOverlayKit.Glyph.CHEVRON_UP
+            } else {
+                LiquidGlassOverlayKit.Glyph.CHEVRON_DOWN
             }
             LiquidGlassOverlayKit.drawGlyph(
                 canvas = canvas,
@@ -3657,6 +4054,23 @@ class PhoneOverlayController private constructor(private val appContext: Context
         private var cachedInnerBlurPx: Float = -1f
         private var cachedOuterBlurPx: Float = -1f
         private var animatorScaleZero: Boolean = readReduceMotion()
+        private val siriAgslPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val siriAgslShader: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(AGSL_SIRI_EDGE_MARQUEE) }.getOrNull()
+        } else {
+            null
+        }
+
+        private fun setSiriColorUniform(shader: RuntimeShader, name: String, argb: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                shader.setFloatUniform(
+                    name,
+                    Color.red(argb) / 255f,
+                    Color.green(argb) / 255f,
+                    Color.blue(argb) / 255f
+                )
+            }
+        }
 
         private fun readReduceMotion(): Boolean = runCatching {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -3833,55 +4247,90 @@ class PhoneOverlayController private constructor(private val appContext: Context
             val now = SystemClock.uptimeMillis()
             var needsNextFrame = false
 
-            // 1. Apple Intelligence v2 triple-layer physical-corner liquid silk edge aura
+            // 1. Apple Intelligence v3 Siri Full-Screen Marquee Edge Glow
+            //    - API 33+ (Android 13-16): Native AGSL GPU RuntimeShader with physical rounded-corner
+            //      SDF, traveling 5-color Siri spectrum, organic multi-harmonic breathing wave crests,
+            //      bright bezel core filament, lush inward aurora plume & gliding specular comets.
+            //    - API 31-32: Graceful rotating SweepGradient + BlurMaskFilter fallback.
             val spec = glowController.evaluate(now, reduceMotion = animatorScaleZero)
             if (spec.visible) {
-                val shader = ensureSweepShader(w, h, spec)
-                sweepMatrix.setRotate(spec.rotationDegrees, w * 0.5f, h * 0.5f)
-                shader.setLocalMatrix(sweepMatrix)
-
-                val glintShader = ensureGlintShader(w, h, spec)
-                glintMatrix.setRotate(spec.glintRotationDegrees, w * 0.5f, h * 0.5f)
-                glintShader.setLocalMatrix(glintMatrix)
-
                 val featherPx = LiquidGlassOverlayKit.dpF(context, spec.innerFeatherDp)
                 val rimStrokePx = LiquidGlassOverlayKit.dpF(context, spec.outerRimDp)
 
-                val innerBlur = (featherPx * 0.65f).coerceAtLeast(2f)
-                if (cachedInnerBlurPx != innerBlur) {
-                    cachedInnerBlurPx = innerBlur
-                    innerGlowPaint.maskFilter = BlurMaskFilter(innerBlur, BlurMaskFilter.Blur.NORMAL)
-                }
-                val outerBlur = LiquidGlassOverlayKit.dpF(context, 1.15f).coerceAtLeast(1f)
-                if (cachedOuterBlurPx != outerBlur) {
-                    cachedOuterBlurPx = outerBlur
-                    outerRimPaint.maskFilter = BlurMaskFilter(outerBlur, BlurMaskFilter.Blur.NORMAL)
-                }
-
-                canvas.save()
-                canvas.clipPath(clipPath)
-
-                // Layer A: Tight 10-14dp feather bloom (never muddies center app UI)
-                innerGlowPaint.shader = shader
-                innerGlowPaint.strokeWidth = featherPx * 0.82f
-                innerGlowPaint.alpha = (spec.innerAlpha * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawPath(innerGlowPath, innerGlowPaint)
-
-                // Layer B: Delicate crystalline silk core filament hugging device physical corners
-                outerRimPaint.shader = shader
-                outerRimPaint.strokeWidth = rimStrokePx
-                outerRimPaint.alpha = (spec.outerAlpha * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawPath(outerRimPath, outerRimPaint)
-
-                // Layer C: Razor-fine specular pearl glint gliding gracefully around rounded corners
-                if (spec.glintAlpha > 0.02f) {
-                    glintPaint.shader = glintShader
-                    glintPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 1.3f)
-                    glintPaint.alpha = (spec.glintAlpha * 255f).roundToInt().coerceIn(0, 255)
-                    canvas.drawPath(outerRimPath, glintPaint)
+                var drewAgslSiri = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val shader = siriAgslShader as? RuntimeShader
+                    if (shader != null && spec.siriColors5.size >= 5) {
+                        drewAgslSiri = runCatching {
+                            shader.setFloatUniform("uSize", w, h)
+                            shader.setFloatUniform(
+                                "uCornerRadii",
+                                physicalRadii.topLeft,
+                                physicalRadii.topRight,
+                                physicalRadii.bottomRight,
+                                physicalRadii.bottomLeft
+                            )
+                            shader.setFloatUniform("uTime", spec.timeSec)
+                            shader.setFloatUniform("uCoreWidth", rimStrokePx)
+                            shader.setFloatUniform("uFeatherWidth", featherPx)
+                            shader.setFloatUniform("uOuterAlpha", spec.outerAlpha)
+                            shader.setFloatUniform("uInnerAlpha", spec.innerAlpha)
+                            shader.setFloatUniform("uGlintAlpha", spec.glintAlpha)
+                            shader.setFloatUniform("uWaveAmp", spec.waveAmplitude)
+                            setSiriColorUniform(shader, "uCol0", spec.siriColors5[0])
+                            setSiriColorUniform(shader, "uCol1", spec.siriColors5[1])
+                            setSiriColorUniform(shader, "uCol2", spec.siriColors5[2])
+                            setSiriColorUniform(shader, "uCol3", spec.siriColors5[3])
+                            setSiriColorUniform(shader, "uCol4", spec.siriColors5[4])
+                            siriAgslPaint.shader = shader
+                            canvas.drawRect(0f, 0f, w, h, siriAgslPaint)
+                            true
+                        }.getOrDefault(false)
+                    }
                 }
 
-                canvas.restore()
+                if (!drewAgslSiri) {
+                    val shader = ensureSweepShader(w, h, spec)
+                    sweepMatrix.setRotate(spec.rotationDegrees, w * 0.5f, h * 0.5f)
+                    shader.setLocalMatrix(sweepMatrix)
+
+                    val glintShader = ensureGlintShader(w, h, spec)
+                    glintMatrix.setRotate(spec.glintRotationDegrees, w * 0.5f, h * 0.5f)
+                    glintShader.setLocalMatrix(glintMatrix)
+
+                    val innerBlur = (featherPx * 0.65f).coerceAtLeast(2f)
+                    if (cachedInnerBlurPx != innerBlur) {
+                        cachedInnerBlurPx = innerBlur
+                        innerGlowPaint.maskFilter = BlurMaskFilter(innerBlur, BlurMaskFilter.Blur.NORMAL)
+                    }
+                    val outerBlur = LiquidGlassOverlayKit.dpF(context, 1.25f).coerceAtLeast(1f)
+                    if (cachedOuterBlurPx != outerBlur) {
+                        cachedOuterBlurPx = outerBlur
+                        outerRimPaint.maskFilter = BlurMaskFilter(outerBlur, BlurMaskFilter.Blur.NORMAL)
+                    }
+
+                    canvas.save()
+                    canvas.clipPath(clipPath)
+
+                    innerGlowPaint.shader = shader
+                    innerGlowPaint.strokeWidth = featherPx * 0.86f
+                    innerGlowPaint.alpha = (spec.innerAlpha * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawPath(innerGlowPath, innerGlowPaint)
+
+                    outerRimPaint.shader = shader
+                    outerRimPaint.strokeWidth = rimStrokePx
+                    outerRimPaint.alpha = (spec.outerAlpha * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawPath(outerRimPath, outerRimPaint)
+
+                    if (spec.glintAlpha > 0.02f) {
+                        glintPaint.shader = glintShader
+                        glintPaint.strokeWidth = LiquidGlassOverlayKit.dpF(context, 1.6f)
+                        glintPaint.alpha = (spec.glintAlpha * 255f).roundToInt().coerceIn(0, 255)
+                        canvas.drawPath(outerRimPath, glintPaint)
+                    }
+
+                    canvas.restore()
+                }
 
                 if (spec.shouldContinueAnimating) {
                     needsNextFrame = true

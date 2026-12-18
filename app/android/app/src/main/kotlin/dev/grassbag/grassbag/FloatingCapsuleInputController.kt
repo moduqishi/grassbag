@@ -44,6 +44,25 @@ internal object OverlayFocusPolicy {
     }
 
     /**
+     * Expanded step-timeline card flags:
+     * - ALWAYS keeps `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` (never steals back key or app focus).
+     * - Adds `FLAG_WATCH_OUTSIDE_TOUCH` so tapping outside the floating timeline card smoothly
+     *   collapses it back to the compact top capsule.
+     * - NEVER sets `FLAG_DIM_BEHIND` or `FLAG_BLUR_BEHIND`.
+     */
+    fun expandedCardFlags(injectingGesture: Boolean = false): Int {
+        var flags = FLAG_NOT_FOCUSABLE or
+            FLAG_NOT_TOUCH_MODAL or
+            FLAG_WATCH_OUTSIDE_TOUCH or
+            FLAG_LAYOUT_IN_SCREEN or
+            FLAG_LAYOUT_NO_LIMITS
+        if (injectingGesture) {
+            flags = flags or FLAG_NOT_TOUCHABLE
+        }
+        return flags
+    }
+
+    /**
      * Expanded keyboard input dock flags:
      * - Removes `FLAG_NOT_FOCUSABLE` so the single-line EditText receives IME input & `KEYCODE_BACK`.
      * - Keeps `FLAG_NOT_TOUCH_MODAL | FLAG_WATCH_OUTSIDE_TOUCH` so tapping outside immediately
@@ -411,5 +430,183 @@ internal object CapsuleGestureAvoidancePolicy {
             return Action.DODGE_HUD_TRANSIENTLY
         }
         return Action.CLEAR
+    }
+}
+
+/**
+ * Pure, JVM-testable step timeline tracker powering the DSHGo-inspired expanded detailed
+ * steps panel inside the top Liquid Glass floating capsule.
+ *
+ * Tracks completed actions (with real elapsed duration), the live active step (with detail/target),
+ * and user supplement instructions injected via the keyboard dock.
+ */
+internal class PhoneControlStepTimeline(
+    private val maxEntries: Int = 14
+) {
+    enum class StepKind {
+        COMPLETED,
+        RUNNING,
+        USER_SUPPLEMENT,
+        ERROR
+    }
+
+    data class StepEntry(
+        val id: Int,
+        val stepNumber: Int,
+        val kind: StepKind,
+        val title: String,
+        val detail: String?,
+        val startedAtMs: Long,
+        val durationMs: Long?
+    )
+
+    private val items = ArrayList<StepEntry>()
+    private var nextId = 1
+    private var actionStepCounter = 0
+
+    fun clear() {
+        items.clear()
+        nextId = 1
+        actionStepCounter = 0
+    }
+
+    fun entries(): List<StepEntry> = items.toList()
+
+    fun activeStepNumber(): Int = actionStepCounter
+
+    fun recordAction(title: String, detail: String?, nowMs: Long): StepEntry {
+        val cleanTitle = title.trim().ifBlank { "正在操控手机…" }
+        val cleanDetail = detail?.trim()?.takeIf { it.isNotBlank() && it != cleanTitle }
+
+        // If latest entry is already RUNNING with the exact same title, update its detail in place.
+        val lastIdx = items.indexOfLast { it.kind == StepKind.RUNNING }
+        if (lastIdx >= 0 && items[lastIdx].title == cleanTitle) {
+            val updated = items[lastIdx].copy(detail = cleanDetail ?: items[lastIdx].detail)
+            items[lastIdx] = updated
+            return updated
+        }
+
+        // Mark any previously RUNNING step as COMPLETED with its real elapsed duration.
+        if (lastIdx >= 0) {
+            val prev = items[lastIdx]
+            val elapsed = (nowMs - prev.startedAtMs).coerceAtLeast(100L)
+            items[lastIdx] = prev.copy(kind = StepKind.COMPLETED, durationMs = elapsed)
+        }
+
+        actionStepCounter += 1
+        val entry = StepEntry(
+            id = nextId++,
+            stepNumber = actionStepCounter,
+            kind = StepKind.RUNNING,
+            title = cleanTitle,
+            detail = cleanDetail,
+            startedAtMs = nowMs,
+            durationMs = null
+        )
+        items.add(entry)
+        trimToMax()
+        return entry
+    }
+
+    fun recordUserSupplement(text: String, nowMs: Long): StepEntry? {
+        val clean = SupplementInputSanitizer.sanitize(text).text ?: return null
+        val entry = StepEntry(
+            id = nextId++,
+            stepNumber = actionStepCounter,
+            kind = StepKind.USER_SUPPLEMENT,
+            title = "你的补充要求",
+            detail = clean,
+            startedAtMs = nowMs,
+            durationMs = null
+        )
+        items.add(entry)
+        trimToMax()
+        return entry
+    }
+
+    fun finishSession(isError: Boolean, summary: String?, nowMs: Long) {
+        val lastIdx = items.indexOfLast { it.kind == StepKind.RUNNING }
+        if (lastIdx >= 0) {
+            val prev = items[lastIdx]
+            val elapsed = (nowMs - prev.startedAtMs).coerceAtLeast(100L)
+            items[lastIdx] = prev.copy(
+                kind = if (isError) StepKind.ERROR else StepKind.COMPLETED,
+                detail = summary?.trim()?.takeIf { it.isNotBlank() } ?: prev.detail,
+                durationMs = elapsed
+            )
+        }
+    }
+
+    /**
+     * Populates a realistic multi-step DSHGo execution timeline for interactive preview / QA
+     * verification without hardcoding fake views inside the Android overlay renderer.
+     */
+    fun seedShowcase(nowMs: Long) {
+        clear()
+        val t0 = nowMs - 4_600L
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 1,
+                kind = StepKind.COMPLETED,
+                title = "打开京东 · 进入商品详情",
+                detail = "已切换至目标应用并完成首屏语义识别",
+                startedAtMs = t0,
+                durationMs = 820L
+            )
+        )
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 2,
+                kind = StepKind.COMPLETED,
+                title = "搜索「无线降噪耳机」并筛选自营",
+                detail = "已点击综合销量首位商品卡片",
+                startedAtMs = t0 + 820L,
+                durationMs = 1_340L
+            )
+        )
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 2,
+                kind = StepKind.USER_SUPPLEMENT,
+                title = "你的补充要求",
+                detail = "帮我改选顺丰包邮，先别下单",
+                startedAtMs = t0 + 2_200L,
+                durationMs = null
+            )
+        )
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 3,
+                kind = StepKind.RUNNING,
+                title = "正在点击「加入购物车」",
+                detail = "已按补充要求切换顺丰配送 · 已定位底部操作栏坐标",
+                startedAtMs = nowMs - 600L,
+                durationMs = null
+            )
+        )
+        actionStepCounter = 3
+    }
+
+    private fun trimToMax() {
+        while (items.size > maxEntries) {
+            items.removeAt(0)
+        }
+    }
+
+    companion object {
+        fun formatDuration(durationMs: Long?): String {
+            if (durationMs == null) return "进行中"
+            val clamped = durationMs.coerceAtLeast(100L)
+            return if (clamped < 10_000L) {
+                val tenths = ((clamped + 50L) / 100L)
+                "${tenths / 10}.${tenths % 10}s"
+            } else {
+                "${(clamped + 500L) / 1000L}s"
+            }
+        }
     }
 }

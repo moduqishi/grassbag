@@ -1,25 +1,36 @@
 package dev.grassbag.grassbag
 
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Pure, framework-free state machine & visual synthesis math for GrassBag's
- * Apple Intelligence Siri-grade Organic Screen Edge Liquid Glow (v2).
+ * Pure, framework-free state machine & optical parameter engine for the Apple Intelligence
+ * Siri-grade full-screen marquee edge glow.
  *
- * Key v2 optical upgrades over v1:
- * 1. Strict physical rounded-corner hug (API 31+ `WindowInsets.getRoundedCorner`, 36dp fallback).
- * 2. Razor-refined glass-chamfer proportions: delicate `2.4–3.0dp` silk core filament +
- *    restrained `10–14dp` tight inward feathering (`innerAlpha <= 0.24`) — ZERO thick neon
- *    gaming border and ZERO inward color-muddy wash over app content.
- * 3. Asymmetric 8-stop liquid silk luminance curve (gossamer mist troughs + two gliding
- *    crystalline pearl-white / ice-blue / periwinkle crests) + subtle moving specular highlight.
- * 4. Dedicated emerald shimmer pulse when a supplemental instruction is dispatched.
- * 5. System reduced-motion (`ANIMATOR_DURATION_SCALE == 0f`) static ambient degradation.
+ * v3 visual architecture:
+ * - Drives both Android 13+ (API 33+) native AGSL GPU `RuntimeShader` full-screen Siri marquee
+ *   with organic traveling multi-harmonic wave crests, luminous physical-bezel core filament,
+ *   soft inward aurora plume, and gliding specular comets; AND API 31-32 `SweepGradient` fallback.
+ * - Strictly hugs device physical rounded corners (`WindowInsets.getRoundedCorner`), leaving the
+ *   center 90%+ interactive viewport 100% sharp and unobstructed.
+ * - Smoothly crossfades across states:
+ *   - RUNNING: Apple Intelligence Siri marquee (Electric Blue -> Violet -> Rose-Magenta -> Peach-Orange -> Ice Cyan)
+ *   - LISTENING_INPUT: Warm luminous Siri Amber / Rose-Gold swirl
+ *   - SUPPLEMENT_SENT_PULSE: Radiant Emerald-Mint-Aqua surge (~900ms) smoothly returning to RUNNING
+ *   - COMPLETED: Crystalline Emerald soft surge then graceful fade out
+ *   - ERROR_STOPPED: Dignified Coral-Rose / Warm Amber pulse then settle
+ * - Respects `reduceMotion` (`ANIMATOR_DURATION_SCALE == 0`) with a calm static luminous halo.
  */
 internal object EdgeGlowStateEngine {
+
+    const val FALLBACK_CORNER_RADIUS_DP: Float = 36f
+    const val SUPPLEMENT_PULSE_DURATION_MS: Long = 900L
+    const val COMPLETED_DURATION_MS: Long = 1_650L
+    const val ERROR_DURATION_MS: Long = 1_150L
 
     enum class GlowMode {
         IDLE,
@@ -36,13 +47,14 @@ internal object EdgeGlowStateEngine {
         val bottomRight: Float,
         val bottomLeft: Float
     ) {
-        fun toPathRadii(): FloatArray = floatArrayOf(
+        fun uniformOrAverage(): Float = (topLeft + topRight + bottomRight + bottomLeft) * 0.25f
+        fun toFloatArray(): FloatArray = floatArrayOf(
             topLeft, topLeft,
             topRight, topRight,
             bottomRight, bottomRight,
             bottomLeft, bottomLeft
         )
-
+        fun toPathRadii(): FloatArray = toFloatArray()
         fun insetBy(insetPx: Float): CornerRadii = CornerRadii(
             topLeft = (topLeft - insetPx).coerceAtLeast(0f),
             topRight = (topRight - insetPx).coerceAtLeast(0f),
@@ -52,6 +64,9 @@ internal object EdgeGlowStateEngine {
     }
 
     data class GlowPalette(
+        /** 5 primary Siri marquee spectrum colors for Android 13+ AGSL GPU shader. */
+        val siriColors5: IntArray,
+        /** Seamless 7-stop sweep colors for API 31-32 Canvas fallback. */
         val sweepColors: IntArray,
         val sweepPositions: FloatArray,
         val glintColors: IntArray,
@@ -61,198 +76,238 @@ internal object EdgeGlowStateEngine {
         val baseOuterAlpha: Float,
         val baseInnerAlpha: Float,
         val baseGlintAlpha: Float,
+        val waveAmplitude: Float,
         val rotationPeriodMs: Long,
         val breathPeriodMs: Long
     )
 
     data class FrameSpec(
-        val visible: Boolean,
         val mode: GlowMode,
+        val visible: Boolean,
+        val siriColors5: IntArray,
         val sweepColors: IntArray,
         val sweepPositions: FloatArray,
         val glintColors: IntArray,
         val glintPositions: FloatArray,
-        val rotationDegrees: Float,
-        val glintRotationDegrees: Float,
         val outerRimDp: Float,
         val innerFeatherDp: Float,
         val outerAlpha: Float,
         val innerAlpha: Float,
         val glintAlpha: Float,
+        val waveAmplitude: Float,
+        val timeSec: Float,
+        val rotationDegrees: Float,
+        val glintRotationDegrees: Float,
         val shouldContinueAnimating: Boolean
     )
 
-    const val FALLBACK_CORNER_RADIUS_DP: Float = 36f
-    const val SUPPLEMENT_PULSE_DURATION_MS: Long = 850L
-    const val COMPLETED_DURATION_MS: Long = 950L
-    const val ERROR_DURATION_MS: Long = 800L
-    const val TRANSITION_DURATION_MS: Long = 320L
+    private val MARQUEE_POSITIONS = floatArrayOf(
+        0.00f, 0.17f, 0.34f, 0.52f, 0.70f, 0.86f, 1.00f
+    )
 
-    private val SILK_POSITIONS = floatArrayOf(0f, 0.14f, 0.28f, 0.44f, 0.58f, 0.72f, 0.86f, 1f)
-    private val GLINT_POSITIONS = floatArrayOf(0f, 0.09f, 0.18f, 0.48f, 0.57f, 0.66f, 1f)
+    private val GLINT_POSITIONS = floatArrayOf(
+        0.00f, 0.08f, 0.16f, 0.50f, 0.57f, 0.65f, 1.00f
+    )
 
-    // v2 Running: Apple Intelligence high-clarity crystalline silk (ice blue / pearl white / ethereal periwinkle / glacier aqua)
+    // v3 Running: Authentic Apple Intelligence Siri Full-Screen Marquee Spectrum
+    // Electric Cyan-Blue -> Siri Sky -> Vivid Violet -> Rose-Magenta -> Warm Peach-Orange
+    private val RUNNING_SIRI_5 = intArrayOf(
+        0xFF38BDF8.toInt(), // Ice Cyan
+        0xFF4DA6FF.toInt(), // Siri Electric Blue
+        0xFFA855F7.toInt(), // Vivid Violet
+        0xFFFF5E9C.toInt(), // Luminous Rose-Magenta
+        0xFFFF9F43.toInt()  // Warm Peach-Orange
+    )
     private val RUNNING_COLORS = intArrayOf(
-        0x4488C8FF, // Gossamer Ice Mist trough
-        0xEB8AC7FF.toInt(), // Silk Ice Blue crest
-        0xFFF6FAFF.toInt(), // Pure Pearl White optical peak
-        0xD8B4A6FF.toInt(), // Ethereal Periwinkle
-        0x469AD4FF, // Gossamer trough
-        0xE47CE8DC.toInt(), // Crystalline Glacier Aqua crest
-        0xF4F3E8FF.toInt(), // Whisper Dawn Pearl
-        0x4488C8FF  // Seamless 360° wrap
+        0xFF38BDF8.toInt(),
+        0xFF4DA6FF.toInt(),
+        0xFFA855F7.toInt(),
+        0xFFFF5E9C.toInt(),
+        0xFFFF9F43.toInt(),
+        0xFF7DD3FC.toInt(),
+        0xFF38BDF8.toInt()
     )
     private val RUNNING_GLINT = intArrayOf(
         0x00FFFFFF,
-        0xE8FFFFFF.toInt(),
+        0xF2FFFFFF.toInt(),
         0x00FFFFFF,
         0x00FFFFFF,
-        0xA8E0F4FF.toInt(),
+        0xCCF0F9FF.toInt(),
         0x00FFFFFF,
         0x00FFFFFF
     )
 
-    // v2 Listening / Keyboard Input: Serene Champagne Pearl & Warm Ivory Silk
+    // v3 Listening / Keyboard Supplement Input: Warm Golden-Amber & Rose-Gold Swirl
+    private val LISTENING_SIRI_5 = intArrayOf(
+        0xFFFFBF47.toInt(), // Luminous Amber Gold
+        0xFFFF8A5B.toInt(), // Warm Coral Peach
+        0xFFF472B6.toInt(), // Soft Rose Glow
+        0xFFFFDF8E.toInt(), // Pearl Champagne
+        0xFFFB923C.toInt()  // Sunset Tangerine
+    )
     private val LISTENING_COLORS = intArrayOf(
-        0x40F4D098,
-        0xE8F6D396.toInt(),
-        0xFFFFFAF0.toInt(),
-        0xDCF0B98C.toInt(),
-        0x44F7DFBE,
-        0xE4F9E3BA.toInt(),
-        0xFFFFF8EC.toInt(),
-        0x40F4D098
+        0xFFFFBF47.toInt(),
+        0xFFFF8A5B.toInt(),
+        0xFFF472B6.toInt(),
+        0xFFFFDF8E.toInt(),
+        0xFFFB923C.toInt(),
+        0xFFFFC978.toInt(),
+        0xFFFFBF47.toInt()
     )
     private val LISTENING_GLINT = intArrayOf(
         0x00FFFFFF,
-        0xDCFFF7E8.toInt(),
+        0xE8FFF8EB.toInt(),
         0x00FFFFFF,
         0x00FFFFFF,
-        0x98FBE6C2.toInt(),
+        0xB0FDE68A.toInt(),
         0x00FFFFFF,
         0x00FFFFFF
     )
 
-    // v2 Supplement Sent / Completed: Pure Crystalline Emerald Shimmer
+    // v3 Supplement Sent Pulse & Completed: Radiant Emerald-Mint-Aqua Surge
+    private val EMERALD_SIRI_5 = intArrayOf(
+        0xFF10B981.toInt(), // Vivid Emerald
+        0xFF34D399.toInt(), // Luminous Mint
+        0xFF38BDF8.toInt(), // Aqua Sky
+        0xFFA7F3D0.toInt(), // Pearl Mint
+        0xFF2DD4BF.toInt()  // Electric Teal
+    )
     private val EMERALD_COLORS = intArrayOf(
-        0x4434D399,
-        0xF05EEAD4.toInt(),
-        0xFFF4FFF9.toInt(),
-        0xE46EE7B7.toInt(),
-        0x4834D399,
-        0xECA7F3D0.toInt(),
-        0xFFECFEF5.toInt(),
-        0x4434D399
+        0xFF10B981.toInt(),
+        0xFF34D399.toInt(),
+        0xFF38BDF8.toInt(),
+        0xFFA7F3D0.toInt(),
+        0xFF2DD4BF.toInt(),
+        0xFF6EE7B7.toInt(),
+        0xFF10B981.toInt()
     )
     private val EMERALD_GLINT = intArrayOf(
         0x00FFFFFF,
-        0xF0FFFFFF.toInt(),
+        0xF5FFFFFF.toInt(),
         0x00FFFFFF,
         0x00FFFFFF,
-        0xC0A7F3D0.toInt(),
+        0xCCA7F3D0.toInt(),
         0x00FFFFFF,
         0x00FFFFFF
     )
 
-    // v2 Error / Emergency Stop: Dignified Amber-Coral Whisper
+    // v3 Error / Emergency Stop: Dignified Coral-Crimson & Amber Pulse
+    private val ERROR_SIRI_5 = intArrayOf(
+        0xFFFB7185.toInt(), // Luminous Coral Rose
+        0xFFF97316.toInt(), // Warm Amber
+        0xFFF43F5E.toInt(), // Crisp Crimson
+        0xFFFDA4AF.toInt(), // Soft Pearl Rose
+        0xFFFB923C.toInt()  // Warm Apricot
+    )
     private val ERROR_COLORS = intArrayOf(
-        0x40F48B82,
-        0xE8F59B7E.toInt(),
-        0xFFFFF0EE.toInt(),
-        0xDCF47C84.toInt(),
-        0x44F59B7E,
-        0xE0F8B4A8.toInt(),
-        0xFFFFF3F0.toInt(),
-        0x40F48B82
+        0xFFFB7185.toInt(),
+        0xFFF97316.toInt(),
+        0xFFF43F5E.toInt(),
+        0xFFFDA4AF.toInt(),
+        0xFFFB923C.toInt(),
+        0xFFFB7185.toInt(),
+        0xFFFB7185.toInt()
     )
     private val ERROR_GLINT = intArrayOf(
         0x00FFFFFF,
-        0xD4FFEAE8.toInt(),
+        0xE0FFE4E6.toInt(),
         0x00FFFFFF,
         0x00FFFFFF,
-        0x90FCA5A5.toInt(),
+        0xA8FCA5A5.toInt(),
         0x00FFFFFF,
         0x00FFFFFF
     )
 
     fun paletteFor(mode: GlowMode): GlowPalette = when (mode) {
         GlowMode.RUNNING -> GlowPalette(
+            siriColors5 = RUNNING_SIRI_5,
             sweepColors = RUNNING_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = RUNNING_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 2.6f,
-            innerFeatherDp = 11.5f,
-            baseOuterAlpha = 0.84f,
-            baseInnerAlpha = 0.17f,
-            baseGlintAlpha = 0.72f,
-            rotationPeriodMs = 6_400L,
-            breathPeriodMs = 3_600L
+            outerRimDp = 4.2f,
+            innerFeatherDp = 21.0f,
+            baseOuterAlpha = 0.94f,
+            baseInnerAlpha = 0.44f,
+            baseGlintAlpha = 0.85f,
+            waveAmplitude = 0.48f,
+            rotationPeriodMs = 4_200L,
+            breathPeriodMs = 2_800L
         )
         GlowMode.LISTENING_INPUT -> GlowPalette(
+            siriColors5 = LISTENING_SIRI_5,
             sweepColors = LISTENING_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = LISTENING_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 2.4f,
-            innerFeatherDp = 10.5f,
-            baseOuterAlpha = 0.78f,
-            baseInnerAlpha = 0.15f,
-            baseGlintAlpha = 0.62f,
-            rotationPeriodMs = 7_800L,
-            breathPeriodMs = 3_000L
+            outerRimDp = 3.8f,
+            innerFeatherDp = 18.5f,
+            baseOuterAlpha = 0.88f,
+            baseInnerAlpha = 0.36f,
+            baseGlintAlpha = 0.74f,
+            waveAmplitude = 0.36f,
+            rotationPeriodMs = 5_400L,
+            breathPeriodMs = 2_600L
         )
         GlowMode.SUPPLEMENT_SENT_PULSE -> GlowPalette(
+            siriColors5 = EMERALD_SIRI_5,
             sweepColors = EMERALD_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = EMERALD_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 3.0f,
-            innerFeatherDp = 13.5f,
-            baseOuterAlpha = 0.90f,
-            baseInnerAlpha = 0.21f,
-            baseGlintAlpha = 0.85f,
-            rotationPeriodMs = 2_800L,
-            breathPeriodMs = 900L
+            outerRimDp = 4.8f,
+            innerFeatherDp = 24.0f,
+            baseOuterAlpha = 0.96f,
+            baseInnerAlpha = 0.48f,
+            baseGlintAlpha = 0.92f,
+            waveAmplitude = 0.56f,
+            rotationPeriodMs = 2_400L,
+            breathPeriodMs = 850L
         )
         GlowMode.COMPLETED -> GlowPalette(
+            siriColors5 = EMERALD_SIRI_5,
             sweepColors = EMERALD_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = EMERALD_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 2.9f,
-            innerFeatherDp = 13.0f,
-            baseOuterAlpha = 0.86f,
-            baseInnerAlpha = 0.20f,
-            baseGlintAlpha = 0.78f,
-            rotationPeriodMs = 3_400L,
-            breathPeriodMs = 1_100L
+            outerRimDp = 4.4f,
+            innerFeatherDp = 22.0f,
+            baseOuterAlpha = 0.92f,
+            baseInnerAlpha = 0.42f,
+            baseGlintAlpha = 0.86f,
+            waveAmplitude = 0.42f,
+            rotationPeriodMs = 3_000L,
+            breathPeriodMs = 1_050L
         )
         GlowMode.ERROR_STOPPED -> GlowPalette(
+            siriColors5 = ERROR_SIRI_5,
             sweepColors = ERROR_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = ERROR_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 2.6f,
-            innerFeatherDp = 11.0f,
-            baseOuterAlpha = 0.82f,
-            baseInnerAlpha = 0.17f,
-            baseGlintAlpha = 0.66f,
-            rotationPeriodMs = 3_600L,
-            breathPeriodMs = 950L
+            outerRimDp = 4.0f,
+            innerFeatherDp = 19.0f,
+            baseOuterAlpha = 0.90f,
+            baseInnerAlpha = 0.38f,
+            baseGlintAlpha = 0.78f,
+            waveAmplitude = 0.38f,
+            rotationPeriodMs = 3_200L,
+            breathPeriodMs = 900L
         )
         GlowMode.IDLE -> GlowPalette(
+            siriColors5 = RUNNING_SIRI_5,
             sweepColors = RUNNING_COLORS,
-            sweepPositions = SILK_POSITIONS,
+            sweepPositions = MARQUEE_POSITIONS,
             glintColors = RUNNING_GLINT,
             glintPositions = GLINT_POSITIONS,
-            outerRimDp = 2.4f,
-            innerFeatherDp = 10.0f,
+            outerRimDp = 3.6f,
+            innerFeatherDp = 16.0f,
             baseOuterAlpha = 0f,
             baseInnerAlpha = 0f,
             baseGlintAlpha = 0f,
-            rotationPeriodMs = 6_400L,
-            breathPeriodMs = 3_600L
+            waveAmplitude = 0f,
+            rotationPeriodMs = 4_200L,
+            breathPeriodMs = 2_800L
         )
     }
 
@@ -309,149 +364,184 @@ internal object EdgeGlowStateEngine {
     }
 
     /**
-     * Stateful evaluator tracking mode transitions, transient emerald/completion/error pulses,
-     * and system reduced-motion degradation.
+     * Stateful controller driving smooth Siri marquee transitions, transient completion/error
+     * fades, emerald supplement-sent surges, and reduced-motion static degradation.
      */
-    class Controller {
-        var currentMode: GlowMode = GlowMode.IDLE
+    class Controller(
+        private val transitionDurationMs: Long = 360L,
+        private val supplementPulseDurationMs: Long = SUPPLEMENT_PULSE_DURATION_MS,
+        private val completedDurationMs: Long = COMPLETED_DURATION_MS,
+        private val errorDurationMs: Long = ERROR_DURATION_MS
+    ) {
+        var mode: GlowMode = GlowMode.IDLE
             private set
-        private var previousMode: GlowMode = GlowMode.IDLE
-        private var resumeModeAfterPulse: GlowMode = GlowMode.RUNNING
-        private var modeChangedAtMs: Long = 0L
 
-        fun setMode(mode: GlowMode, nowMs: Long) {
-            if (currentMode == mode) return
-            if (mode == GlowMode.SUPPLEMENT_SENT_PULSE) {
-                resumeModeAfterPulse = if (currentMode == GlowMode.IDLE) GlowMode.IDLE else GlowMode.RUNNING
-            }
-            previousMode = currentMode
-            currentMode = mode
-            modeChangedAtMs = nowMs
+        val currentMode: GlowMode
+            get() = mode
+
+        private var prevMode: GlowMode = GlowMode.IDLE
+        private var transitionStartMs: Long = 0L
+        private var modeEnteredMs: Long = 0L
+
+        fun setMode(nextMode: GlowMode, nowMs: Long) {
+            if (nextMode == mode && nextMode != GlowMode.SUPPLEMENT_SENT_PULSE) return
+            prevMode = mode
+            mode = nextMode
+            transitionStartMs = nowMs
+            modeEnteredMs = nowMs
         }
 
         fun evaluate(nowMs: Long, reduceMotion: Boolean): FrameSpec {
-            if (currentMode == GlowMode.IDLE) {
-                return FrameSpec(
-                    visible = false,
-                    mode = GlowMode.IDLE,
-                    sweepColors = RUNNING_COLORS,
-                    sweepPositions = SILK_POSITIONS,
-                    glintColors = RUNNING_GLINT,
-                    glintPositions = GLINT_POSITIONS,
-                    rotationDegrees = 0f,
-                    glintRotationDegrees = 0f,
-                    outerRimDp = 2.4f,
-                    innerFeatherDp = 10f,
-                    outerAlpha = 0f,
-                    innerAlpha = 0f,
-                    glintAlpha = 0f,
-                    shouldContinueAnimating = false
-                )
+            if (mode == GlowMode.SUPPLEMENT_SENT_PULSE &&
+                nowMs - modeEnteredMs >= supplementPulseDurationMs
+            ) {
+                prevMode = GlowMode.SUPPLEMENT_SENT_PULSE
+                mode = GlowMode.RUNNING
+                transitionStartMs = nowMs
+                modeEnteredMs = nowMs
+            } else if (mode == GlowMode.COMPLETED &&
+                nowMs - modeEnteredMs >= completedDurationMs
+            ) {
+                prevMode = GlowMode.IDLE
+                mode = GlowMode.IDLE
+                transitionStartMs = nowMs
+                modeEnteredMs = nowMs
+            } else if (mode == GlowMode.ERROR_STOPPED &&
+                nowMs - modeEnteredMs >= errorDurationMs
+            ) {
+                prevMode = GlowMode.IDLE
+                mode = GlowMode.IDLE
+                transitionStartMs = nowMs
+                modeEnteredMs = nowMs
             }
 
-            val elapsedInMode = (nowMs - modeChangedAtMs).coerceAtLeast(0L)
-            if (currentMode == GlowMode.SUPPLEMENT_SENT_PULSE && elapsedInMode >= SUPPLEMENT_PULSE_DURATION_MS) {
-                previousMode = GlowMode.SUPPLEMENT_SENT_PULSE
-                currentMode = resumeModeAfterPulse
-                modeChangedAtMs = nowMs
-                return evaluate(nowMs, reduceMotion)
-            }
+            val fromPalette = paletteFor(prevMode)
+            val toPalette = paletteFor(mode)
 
-            val targetPalette = paletteFor(currentMode)
-            val prevPalette = paletteFor(previousMode)
-
-            val transientEnvelope = when (currentMode) {
-                GlowMode.COMPLETED -> {
-                    if (elapsedInMode >= COMPLETED_DURATION_MS) {
-                        currentMode = GlowMode.IDLE
-                        return evaluate(nowMs, reduceMotion)
-                    }
-                    val p = elapsedInMode.toFloat() / COMPLETED_DURATION_MS.toFloat()
-                    if (p < 0.22f) p / 0.22f else (1f - (p - 0.22f) / 0.78f).coerceIn(0f, 1f)
-                }
-                GlowMode.ERROR_STOPPED -> {
-                    if (elapsedInMode >= ERROR_DURATION_MS) {
-                        currentMode = GlowMode.IDLE
-                        return evaluate(nowMs, reduceMotion)
-                    }
-                    val p = elapsedInMode.toFloat() / ERROR_DURATION_MS.toFloat()
-                    if (p < 0.18f) p / 0.18f else (1f - (p - 0.18f) / 0.82f).coerceIn(0f, 1f)
-                }
-                GlowMode.SUPPLEMENT_SENT_PULSE -> {
-                    val p = elapsedInMode.toFloat() / SUPPLEMENT_PULSE_DURATION_MS.toFloat()
-                    val bell = sin(p * PI.toFloat()).coerceIn(0f, 1f)
-                    0.55f + 0.45f * bell
-                }
-                else -> 1f
-            }
-
-            val transitionFrac = if (reduceMotion || previousMode == GlowMode.IDLE || currentMode == previousMode) {
+            val blend = if (transitionDurationMs <= 0L) {
                 1f
             } else {
-                (elapsedInMode.toFloat() / TRANSITION_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                val raw = ((nowMs - transitionStartMs).toFloat() / transitionDurationMs.toFloat())
+                    .coerceIn(0f, 1f)
+                // Smoothstep ease-in-out
+                raw * raw * (3f - 2f * raw)
             }
 
-            val blendedColors = if (transitionFrac >= 0.999f) {
-                targetPalette.sweepColors
-            } else {
-                IntArray(targetPalette.sweepColors.size) { i ->
-                    lerpArgb(prevPalette.sweepColors[i], targetPalette.sweepColors[i], transitionFrac)
+            val blendedSiri5 = IntArray(toPalette.siriColors5.size) { idx ->
+                val a = fromPalette.siriColors5[idx % fromPalette.siriColors5.size]
+                val b = toPalette.siriColors5[idx]
+                lerpArgb(a, b, blend)
+            }
+
+            val blendedColors = IntArray(toPalette.sweepColors.size) { idx ->
+                val a = fromPalette.sweepColors[idx % fromPalette.sweepColors.size]
+                val b = toPalette.sweepColors[idx]
+                lerpArgb(a, b, blend)
+            }
+
+            val blendedGlint = IntArray(toPalette.glintColors.size) { idx ->
+                val a = fromPalette.glintColors[idx % fromPalette.glintColors.size]
+                val b = toPalette.glintColors[idx]
+                lerpArgb(a, b, blend)
+            }
+
+            val outerRimDp = lerp(fromPalette.outerRimDp, toPalette.outerRimDp, blend)
+            val innerFeatherDp = lerp(fromPalette.innerFeatherDp, toPalette.innerFeatherDp, blend)
+            var outerAlpha = lerp(fromPalette.baseOuterAlpha, toPalette.baseOuterAlpha, blend)
+            var innerAlpha = lerp(fromPalette.baseInnerAlpha, toPalette.baseInnerAlpha, blend)
+            var glintAlpha = lerp(fromPalette.baseGlintAlpha, toPalette.baseGlintAlpha, blend)
+            val waveAmp = if (reduceMotion) 0f else lerp(fromPalette.waveAmplitude, toPalette.waveAmplitude, blend)
+
+            val elapsedInMode = (nowMs - modeEnteredMs).coerceAtLeast(0L)
+            var envelope = 1f
+            var transientActive = false
+
+            when (mode) {
+                GlowMode.IDLE -> {
+                    envelope = 1f
+                }
+                GlowMode.SUPPLEMENT_SENT_PULSE -> {
+                    val frac = (elapsedInMode.toFloat() / supplementPulseDurationMs.toFloat()).coerceIn(0f, 1f)
+                    val surge = sin(frac * PI).toFloat().coerceIn(0f, 1f)
+                    envelope = 0.85f + 0.30f * surge
+                    transientActive = true
+                }
+                GlowMode.COMPLETED -> {
+                    val frac = (elapsedInMode.toFloat() / completedDurationMs.toFloat()).coerceIn(0f, 1f)
+                    envelope = if (frac < 0.22f) {
+                        val rise = frac / 0.22f
+                        0.82f + 0.26f * sin(rise * PI * 0.5).toFloat()
+                    } else {
+                        val fade = ((frac - 0.22f) / 0.78f).coerceIn(0f, 1f)
+                        (1f - fade) * (1f - fade)
+                    }
+                    transientActive = frac < 1f
+                }
+                GlowMode.ERROR_STOPPED -> {
+                    val frac = (elapsedInMode.toFloat() / errorDurationMs.toFloat()).coerceIn(0f, 1f)
+                    val pulse = 0.65f + 0.35f * abs(sin(frac * PI * 2.0)).toFloat()
+                    val tail = (1f - frac).coerceIn(0f, 1f)
+                    envelope = pulse * tail
+                    transientActive = frac < 1f
+                }
+                GlowMode.RUNNING, GlowMode.LISTENING_INPUT -> {
+                    if (!reduceMotion) {
+                        val phase = (nowMs % toPalette.breathPeriodMs).toFloat() /
+                            toPalette.breathPeriodMs.toFloat()
+                        val breath = 0.5f + 0.5f * cos(phase * PI * 2.0).toFloat()
+                        envelope = 0.88f + 0.16f * breath
+                    }
                 }
             }
 
-            if (reduceMotion) {
-                return FrameSpec(
-                    visible = transientEnvelope > 0.01f,
-                    mode = currentMode,
-                    sweepColors = targetPalette.sweepColors,
-                    sweepPositions = targetPalette.sweepPositions,
-                    glintColors = targetPalette.glintColors,
-                    glintPositions = targetPalette.glintPositions,
-                    rotationDegrees = 24f,
-                    glintRotationDegrees = 24f,
-                    outerRimDp = targetPalette.outerRimDp,
-                    innerFeatherDp = targetPalette.innerFeatherDp.coerceIn(10f, 14f),
-                    outerAlpha = (targetPalette.baseOuterAlpha * 0.85f * transientEnvelope).coerceIn(0f, 0.88f),
-                    innerAlpha = (targetPalette.baseInnerAlpha * 0.85f * transientEnvelope).coerceIn(0f, 0.24f),
-                    glintAlpha = (targetPalette.baseGlintAlpha * 0.65f * transientEnvelope).coerceIn(0f, 0.72f),
-                    shouldContinueAnimating = currentMode == GlowMode.COMPLETED ||
-                        currentMode == GlowMode.ERROR_STOPPED ||
-                        currentMode == GlowMode.SUPPLEMENT_SENT_PULSE
-                )
+            outerAlpha = (outerAlpha * envelope).coerceIn(0f, 1f)
+            innerAlpha = (innerAlpha * envelope).coerceIn(0f, 0.58f)
+            glintAlpha = (glintAlpha * envelope).coerceIn(0f, 1f)
+
+            val visible = outerAlpha > 0.01f || innerAlpha > 0.01f
+            val timeSec = if (reduceMotion) 0.42f else ((nowMs % 600_000L).toFloat() / 1000f)
+
+            val rotationDeg = if (reduceMotion) {
+                24f
+            } else {
+                val period = toPalette.rotationPeriodMs.coerceAtLeast(1_000L)
+                ((nowMs % period).toFloat() / period.toFloat()) * 360f
             }
 
-            val rotPhase = ((nowMs % targetPalette.rotationPeriodMs).toFloat() /
-                targetPalette.rotationPeriodMs.toFloat())
-            val glintPeriod = (targetPalette.rotationPeriodMs * 0.72f).toLong().coerceAtLeast(1_600L)
-            val glintPhase = ((nowMs % glintPeriod).toFloat() / glintPeriod.toFloat())
-            val breathPhase = ((nowMs % targetPalette.breathPeriodMs).toFloat() /
-                targetPalette.breathPeriodMs.toFloat())
-            val breath = 0.5f + 0.5f * sin(breathPhase * PI.toFloat() * 2f)
+            val glintRotationDeg = if (reduceMotion) {
+                148f
+            } else {
+                val glintPeriod = (toPalette.rotationPeriodMs * 7L / 10L).coerceAtLeast(1_200L)
+                360f - (((nowMs % glintPeriod).toFloat() / glintPeriod.toFloat()) * 360f)
+            }
 
-            val outerAlpha = (targetPalette.baseOuterAlpha * (0.86f + 0.14f * breath) * transientEnvelope)
-                .coerceIn(0f, 0.94f)
-            val innerAlpha = (targetPalette.baseInnerAlpha * (0.82f + 0.18f * breath) * transientEnvelope)
-                .coerceIn(0f, 0.24f)
-            val glintAlpha = (targetPalette.baseGlintAlpha * (0.76f + 0.24f * breath) * transientEnvelope)
-                .coerceIn(0f, 0.90f)
-            val dynamicFeatherDp = (targetPalette.innerFeatherDp + 1.2f * breath).coerceIn(10f, 14f)
+            val keepAnimating = visible && (
+                blend < 0.999f ||
+                    transientActive ||
+                    (!reduceMotion && (mode == GlowMode.RUNNING || mode == GlowMode.LISTENING_INPUT))
+                )
 
             return FrameSpec(
-                visible = outerAlpha > 0.005f || innerAlpha > 0.005f,
-                mode = currentMode,
+                mode = mode,
+                visible = visible,
+                siriColors5 = blendedSiri5,
                 sweepColors = blendedColors,
-                sweepPositions = targetPalette.sweepPositions,
-                glintColors = targetPalette.glintColors,
-                glintPositions = targetPalette.glintPositions,
-                rotationDegrees = rotPhase * 360f,
-                glintRotationDegrees = (glintPhase * 360f + 42f) % 360f,
-                outerRimDp = targetPalette.outerRimDp,
-                innerFeatherDp = dynamicFeatherDp,
+                sweepPositions = toPalette.sweepPositions,
+                glintColors = blendedGlint,
+                glintPositions = toPalette.glintPositions,
+                outerRimDp = outerRimDp,
+                innerFeatherDp = innerFeatherDp,
                 outerAlpha = outerAlpha,
                 innerAlpha = innerAlpha,
                 glintAlpha = glintAlpha,
-                shouldContinueAnimating = true
+                waveAmplitude = waveAmp,
+                timeSec = timeSec,
+                rotationDegrees = rotationDeg,
+                glintRotationDegrees = glintRotationDeg,
+                shouldContinueAnimating = keepAnimating
             )
         }
+
+        private fun lerp(a: Float, b: Float, f: Float): Float = a + (b - a) * f
     }
 }

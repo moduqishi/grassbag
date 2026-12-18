@@ -168,37 +168,36 @@ internal object LiquidGlassOverlayKit {
         val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
 
         val innerPillFill = if (isDark) {
-            Color.argb(34, 255, 255, 255)
+            Color.argb(30, 255, 255, 255)
         } else {
-            Color.argb(18, 12, 32, 52)
+            Color.argb(20, 12, 28, 48)
         }
         val innerPillStroke = if (isDark) {
-            Color.argb(42, 255, 255, 255)
+            Color.argb(46, 255, 255, 255)
         } else {
-            Color.argb(24, 15, 29, 38)
+            Color.argb(26, 15, 29, 44)
         }
 
-        // Apple iOS 27 specular glass rim tokens: delicate top skylight catch tapering cleanly
-        // into whisper-thin translucent side/bottom edge (zero harsh white box, zero 45° slash)
+        // Apple iOS 27 optical specular rim tokens (delicate glass catchlight, zero harsh white box)
         val rimHighlight = if (isDark) {
-            Color.argb(88, 245, 250, 255)
+            Color.argb(122, 248, 252, 255)
         } else {
-            Color.argb(235, 255, 255, 255)
+            Color.argb(242, 255, 255, 255)
         }
         val rimMid = if (isDark) {
-            Color.argb(36, 224, 238, 255)
+            Color.argb(42, 224, 238, 255)
         } else {
-            Color.argb(36, 14, 30, 50)
+            Color.argb(46, 255, 255, 255)
         }
         val rimShade = if (isDark) {
-            Color.argb(26, 210, 228, 248)
+            Color.argb(34, 210, 228, 248)
         } else {
-            Color.argb(46, 14, 30, 50)
+            Color.argb(38, 16, 32, 52)
         }
         val hairlineDivider = if (isDark) {
-            Color.argb(30, 230, 244, 255)
+            Color.argb(34, 230, 244, 255)
         } else {
-            Color.argb(22, 15, 32, 46)
+            Color.argb(26, 15, 32, 48)
         }
 
         return GlassPalette(
@@ -264,7 +263,13 @@ internal object LiquidGlassOverlayKit {
         }
     }
 
-    // Android 13+ (API 33+) physical rounded-box SDF Liquid Glass plate shader.
+    // Android 13+ (API 33+) App-parity Apple WWDC25 Continuous Superellipse Liquid Glass shader
+    // (1:1 optical port of GrassBag's `grassbag_liquid_glass_web.frag` PATH B over live hardware blur):
+    // - Exact Continuous Superellipse SDF + analytical surface normal gradient
+    // - Schlick Fresnel grazing-angle bevel luminosity
+    // - Dual-lobe opposite-corner optical specular rim catchlight
+    // - Subtle prismatic RGB chromatic edge dispersion along curved glass bevel
+    // - Curved upper meniscus skylight + subtle lower glass-thickness depth
     // Renders solely on the background plate so child typography & icons stay 100% razor-sharp!
     private const val AGSL_LIQUID_GLASS_PLATE = """
         uniform float2 uSize;
@@ -275,37 +280,119 @@ internal object LiquidGlassOverlayKit {
         uniform float uAuraStrength;
         uniform float uIsDark;
 
-        float sdRoundBox(float2 p, float2 b, float r) {
-            float2 q = abs(p) - b + r;
-            return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+        float sdSuperellipse(float2 coord, float2 halfSize, float radius) {
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = clamp(radius, 0.0, minHalf);
+            float zone = min(r * 1.528665, minHalf);
+            float2 q = abs(coord) - (halfSize - float2(zone));
+            if (q.x <= 0.0 || q.y <= 0.0) {
+                return max(q.x, q.y) - zone;
+            }
+            if (r >= minHalf - 0.5) {
+                return length(q) - r;
+            }
+            float ratio = clamp(0.29289322 * r / max(zone, 0.001), 0.02, 0.29289322);
+            float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.0);
+            float2 m = max(q / max(zone, 0.001), float2(0.0001));
+            float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
+            return (pNorm - 1.0) * zone;
+        }
+
+        float2 gradSuperellipse(float2 coord, float2 halfSize, float radius) {
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = clamp(radius, 0.0, minHalf);
+            float zone = min(r * 1.528665, minHalf);
+            float2 sgn = float2(coord.x < 0.0 ? -1.0 : 1.0, coord.y < 0.0 ? -1.0 : 1.0);
+            float2 q = abs(coord) - (halfSize - float2(zone));
+            if (q.x > 0.0 && q.y > 0.0) {
+                if (r >= minHalf - 0.5) {
+                    return sgn * normalize(q);
+                }
+                float ratio = clamp(0.29289322 * r / max(zone, 0.001), 0.02, 0.29289322);
+                float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.0);
+                float2 m = max(q, float2(0.0)) / max(zone, 0.001);
+                float2 g = float2(
+                    m.x > 0.0001 ? pow(m.x, n - 1.0) : 0.0,
+                    m.y > 0.0001 ? pow(m.y, n - 1.0) : 0.0
+                );
+                float gLen = length(g);
+                return sgn * (gLen > 0.0001 ? g / gLen : float2(0.70710678));
+            }
+            float gx = step(q.y, q.x);
+            return sgn * float2(gx, 1.0 - gx);
         }
 
         half4 main(float2 fragCoord) {
             float2 halfSize = uSize * 0.5;
-            float r = min(uRadius, min(halfSize.x, halfSize.y));
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = min(uRadius, minHalf);
             float2 p = fragCoord - halfSize;
-            float d = sdRoundBox(p, halfSize, r);
-            if (d > 0.6) {
+            float sd = sdSuperellipse(p, halfSize, r);
+            if (sd > 0.8) {
                 return half4(0.0);
             }
-            float edgeCoverage = smoothstep(0.6, -0.6, d);
+            float shapeAlpha = smoothstep(0.8, -0.8, sd);
+            float insetPx = max(0.0, -sd);
+            float2 nrm = gradSuperellipse(p, halfSize, r);
 
+            // Base crystal-translucent substrate (premultiplied SrcOver composition over live blur)
             float v = clamp(fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
             half4 body = mix(uTopColor, uBottomColor, half(v));
 
-            // Restrained ambient status mist near left indicator (zero diagonal reflection slash)
-            float2 auraOrigin = float2(min(uSize.x * 0.14, 26.0), uSize.y * 0.5);
-            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 140.0), 42.0);
-            float auraFalloff = exp(-auraDist * 2.6) * uAuraStrength;
-            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.12)));
+            // Whisper ambient status mist near left beacon
+            float2 auraOrigin = float2(min(uSize.x * 0.14, 34.0), min(uSize.y * 0.5, 42.0));
+            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 160.0), 48.0);
+            float auraFalloff = exp(-auraDist * 2.4) * uAuraStrength;
+            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.16)));
 
-            // Curved upper optical meniscus skylight (pure vertical, zero 45° diagonal glare)
-            float topMeniscus = (1.0 - smoothstep(0.0, 0.28, v)) * (uIsDark > 0.5 ? 0.055 : 0.11);
-            // Delicate refractive inner glass rim catching ambient light near the outer 3px edge
-            float innerEdgeRefract = smoothstep(-3.8, -0.6, d) * (1.0 - smoothstep(0.35, 1.0, v)) * (uIsDark > 0.5 ? 0.075 : 0.14);
-            body.rgb += half(topMeniscus + innerEdgeRefract);
+            float3 pmRgb = float3(body.rgb) * float(body.a);
+            float pmA = float(body.a);
 
-            return half4(body.rgb * half(edgeCoverage), body.a * half(edgeCoverage));
+            // 1. Schlick Fresnel curved-bevel luminosity (opposite-corner optical light axis)
+            float2 hlDir = normalize(float2(-0.58, -0.81));
+            float bevelSpan = clamp(minHalf * 0.44, 14.0, 44.0);
+            float bevelT = clamp(1.0 - (insetPx / max(bevelSpan, 1.0)), 0.0, 1.0);
+            float hlDot = dot(nrm, hlDir);
+            float dirMatch = pow(max(abs(hlDot), 0.0001), 1.55);
+            float fresnel = pow(max(bevelT, 0.0001), 2.5) * (0.26 + 0.74 * dirMatch);
+            float fAlpha = clamp(fresnel * (uIsDark > 0.5 ? 0.22 : 0.28), 0.0, 0.48);
+            pmRgb = pmRgb * (1.0 - fAlpha) + float3(fAlpha);
+            pmA = pmA + fAlpha * (1.0 - pmA);
+
+            // 2. Curved upper meniscus skylight catchlight
+            float xFade = 1.0 - smoothstep(0.70, 1.0, abs(p.x) / max(halfSize.x, 1.0)) * 0.42;
+            float topArc = (1.0 - smoothstep(0.0, 0.28, v)) * xFade;
+            float tAlpha = clamp(topArc * (uIsDark > 0.5 ? 0.095 : 0.17), 0.0, 0.36);
+            pmRgb = pmRgb * (1.0 - tAlpha) + float3(tAlpha);
+            pmA = pmA + tAlpha * (1.0 - pmA);
+
+            // 3. Subtle optical RGB prismatic dispersion along curved grazing bevel
+            float prismBand = (1.0 - smoothstep(0.8, 5.5, insetPx)) * smoothstep(0.0, 1.2, insetPx);
+            float3 prismTint = hlDot >= 0.0
+                ? float3(0.76, 0.92, 1.0)
+                : float3(1.0, 0.86, 0.96);
+            float pAlpha = clamp(prismBand * dirMatch * (uIsDark > 0.5 ? 0.14 : 0.11), 0.0, 0.22);
+            pmRgb = pmRgb * (1.0 - pAlpha) + prismTint * pAlpha;
+            pmA = pmA + pAlpha * (1.0 - pmA);
+
+            // 4. Crisp dual-lobe directional specular hairline rim
+            float rimMask = 1.0 - smoothstep(0.55, 2.35, insetPx);
+            float hlPow = pow(max(abs(hlDot), 0.0001), 1.85);
+            float baseHair = uIsDark > 0.5 ? 0.20 : 0.34;
+            float rAlpha = clamp((baseHair + (1.0 - baseHair) * hlPow) * (uIsDark > 0.5 ? 0.62 : 0.84) * rimMask, 0.0, 0.92);
+            float3 rimCol = uIsDark > 0.5 ? float3(0.96, 0.985, 1.0) : float3(1.0, 1.0, 1.0);
+            pmRgb = pmRgb * (1.0 - rAlpha) + rimCol * rAlpha;
+            pmA = pmA + rAlpha * (1.0 - pmA);
+
+            // 5. Gentle lower glass-thickness depth tint in Light Mode for tactile elevation
+            if (uIsDark < 0.5) {
+                float botDepth = smoothstep(0.65, 1.0, v) * (1.0 - smoothstep(0.0, 3.0, insetPx));
+                float bAlpha = botDepth * 0.09;
+                pmRgb = pmRgb * (1.0 - bAlpha) + float3(0.08, 0.15, 0.26) * bAlpha;
+                pmA = pmA + bAlpha * (1.0 - pmA);
+            }
+
+            return half4(half3(clamp(pmRgb, 0.0, 1.0)) * half(shapeAlpha), half(clamp(pmA, 0.0, 1.0) * shapeAlpha));
         }
     """
 
@@ -386,13 +473,15 @@ internal object LiquidGlassOverlayKit {
 
         private fun resolvedSurfaceTopColor(): Int {
             if (!hardwareBlurActive) return palette.surfaceFillTop
-            val targetAlpha = if (palette.isDark) 142 else 166
+            // Ultra-clear low-opacity substrate matching GrassBag App's optical Liquid Glass
+            // so Android 12+ hardware Gaussian blur refracts live colors vibrantly right through!
+            val targetAlpha = if (palette.isDark) 96 else 118
             return ColorUtils.setAlphaComponent(palette.surfaceFillTop, targetAlpha)
         }
 
         private fun resolvedSurfaceBottomColor(): Int {
             if (!hardwareBlurActive) return palette.surfaceFillBottom
-            val targetAlpha = if (palette.isDark) 158 else 182
+            val targetAlpha = if (palette.isDark) 116 else 136
             return ColorUtils.setAlphaComponent(palette.surfaceFillBottom, targetAlpha)
         }
 
@@ -540,15 +629,19 @@ internal object LiquidGlassOverlayKit {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 2f || h <= 2f) return
-            val strokeW = dpF(context, 0.75f)
+            // On API 33+ when AGSL optical shader is active, keep only a whisper-fine outer bevel
+            // so the GPU directional specular rim & prismatic dispersion shine cleanly without clutter.
+            val hasAgslRim = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslShader != null
+            val strokeW = dpF(context, if (hasAgslRim) 0.5f else 0.75f)
             val inset = strokeW * 0.5f
             val r = (min(cornerRadiusPx, min(w, h) / 2f) - inset).coerceAtLeast(0f)
             rimRect.set(inset, inset, w - inset, h - inset)
 
-            // Restrained 0.75dp uniform soft frosted hairline border (zero diagonal specular glare)
             rimPaint.strokeWidth = strokeW
             rimPaint.shader = rimShader
+            rimPaint.alpha = if (hasAgslRim) 145 else 255
             canvas.drawRoundRect(rimRect, r, r, rimPaint)
+            rimPaint.alpha = 255
 
             // Progressive 1-second hold-to-stop Brick-Rose ring
             if (holdStopProgress > 0.01f) {
@@ -720,17 +813,17 @@ internal object LiquidGlassOverlayKit {
             }
 
             val strokeColor = when {
-                isPrimarySolid -> ColorUtils.setAlphaComponent(Color.WHITE, 96)
-                isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 130 else 96)
+                isPrimarySolid -> ColorUtils.setAlphaComponent(Color.WHITE, 110)
+                isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 115 else 88)
                 isHighlighted || highlightColorOverride != null ->
-                    ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 132 else 98)
-                else -> palette.innerPillStroke
+                    ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 124 else 92)
+                else -> ColorUtils.setAlphaComponent(palette.innerPillStroke, if (palette.isDark) 34 else 22)
             }
 
             discPaint.color = fillColor
             canvas.drawCircle(cx, cy, radius, discPaint)
 
-            strokePaint.strokeWidth = dpF(context, 0.75f)
+            strokePaint.strokeWidth = dpF(context, 0.6f)
             strokePaint.color = strokeColor
             canvas.drawCircle(cx, cy, radius - strokePaint.strokeWidth * 0.5f, strokePaint)
 

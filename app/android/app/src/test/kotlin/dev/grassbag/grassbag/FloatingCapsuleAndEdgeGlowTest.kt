@@ -305,15 +305,20 @@ class FloatingCapsuleAndEdgeGlowTest {
         val frame = ctrl.evaluate(nowMs = 2_400L, reduceMotion = false)
         assertTrue(frame.visible)
         assertTrue(frame.shouldContinueAnimating)
-        // v2 tight glass-chamfer proportions: innerFeather 10-14dp, innerAlpha <= 0.24
-        assertTrue(frame.innerAlpha in 0.10f..0.24f)
-        assertTrue(frame.innerFeatherDp in 10f..14f)
-        assertTrue(frame.glintAlpha > 0.3f)
+        // v3 Apple Intelligence Siri marquee proportions: 5-color spectrum, lively wave amplitude,
+        // luminous bezel filament + soft inward plume leaving center 90%+ completely clear.
+        assertEquals(5, frame.siriColors5.size)
+        assertTrue(frame.waveAmplitude > 0.25f)
+        assertTrue(frame.outerRimDp in 3.5f..5.2f)
+        assertTrue(frame.innerFeatherDp in 16f..26f)
+        assertTrue(frame.innerAlpha in 0.25f..0.55f)
+        assertTrue(frame.glintAlpha > 0.5f)
 
-        // Reduced motion -> static ambient glow (no animation churn)
+        // Reduced motion -> static ambient glow (waveAmplitude zeroed, no animation churn)
         val staticFrame = ctrl.evaluate(nowMs = 2_400L, reduceMotion = true)
         assertTrue(staticFrame.visible)
         assertFalse(staticFrame.shouldContinueAnimating)
+        assertEquals(0f, staticFrame.waveAmplitude, 0.001f)
         assertEquals(24f, staticFrame.rotationDegrees, 0.01f)
 
         // Supplement-sent emerald shimmer pulse transitions cleanly back to RUNNING
@@ -348,5 +353,56 @@ class FloatingCapsuleAndEdgeGlowTest {
         )
         assertFalse(afterErr.visible)
         assertEquals(EdgeGlowStateEngine.GlowMode.IDLE, ctrl.currentMode)
+    }
+
+    @Test
+    fun `OverlayFocusPolicy expandedCardFlags keeps FLAG_NOT_FOCUSABLE and watches outside touches`() {
+        val cardFlags = OverlayFocusPolicy.expandedCardFlags(injectingGesture = false)
+        assertTrue((cardFlags and OverlayFocusPolicy.FLAG_NOT_FOCUSABLE) != 0)
+        assertTrue((cardFlags and OverlayFocusPolicy.FLAG_NOT_TOUCH_MODAL) != 0)
+        assertTrue((cardFlags and OverlayFocusPolicy.FLAG_WATCH_OUTSIDE_TOUCH) != 0)
+        assertEquals(0, cardFlags and OverlayFocusPolicy.FLAG_DIM_BEHIND)
+        assertEquals(0, cardFlags and OverlayFocusPolicy.FLAG_BLUR_BEHIND)
+        assertEquals(0, cardFlags and OverlayFocusPolicy.FLAG_NOT_TOUCHABLE)
+
+        val cardInjecting = OverlayFocusPolicy.expandedCardFlags(injectingGesture = true)
+        assertTrue((cardInjecting and OverlayFocusPolicy.FLAG_NOT_TOUCHABLE) != 0)
+    }
+
+    @Test
+    fun `PhoneControlStepTimeline tracks real step durations, user supplements, and session completion`() {
+        val timeline = PhoneControlStepTimeline()
+        assertTrue(timeline.entries().isEmpty())
+
+        val s1 = timeline.recordAction("打开京东", "当前页面 · 首页", nowMs = 1_000L)
+        assertEquals(1, s1.stepNumber)
+        assertEquals(PhoneControlStepTimeline.StepKind.RUNNING, s1.kind)
+        assertEquals("进行中", PhoneControlStepTimeline.formatDuration(s1.durationMs))
+
+        val s2 = timeline.recordAction("搜索「无线降噪耳机」", "当前页面 · 京东", nowMs = 1_850L)
+        assertEquals(2, s2.stepNumber)
+        val afterS2 = timeline.entries()
+        assertEquals(2, afterS2.size)
+        assertEquals(PhoneControlStepTimeline.StepKind.COMPLETED, afterS2[0].kind)
+        assertEquals(850L, afterS2[0].durationMs)
+        assertEquals("0.9s", PhoneControlStepTimeline.formatDuration(afterS2[0].durationMs))
+
+        val sup = timeline.recordUserSupplement("  帮我改选顺丰包邮，先别下单  ", nowMs = 2_100L)
+        assertTrue(sup != null)
+        assertEquals(PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT, sup!!.kind)
+        assertEquals("帮我改选顺丰包邮，先别下单", sup.detail)
+
+        timeline.finishSession(isError = false, summary = "已加入购物车", nowMs = 3_250L)
+        val finalList = timeline.entries()
+        assertEquals(3, finalList.size)
+        assertEquals(PhoneControlStepTimeline.StepKind.COMPLETED, finalList[1].kind)
+        assertEquals("已加入购物车", finalList[1].detail)
+
+        // Showcase seeding produces rich multi-step DSHGo timeline
+        timeline.seedShowcase(nowMs = 10_000L)
+        assertEquals(4, timeline.entries().size)
+        assertEquals(3, timeline.activeStepNumber())
+        assertTrue(timeline.entries().any { it.kind == PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT })
+        assertTrue(timeline.entries().any { it.kind == PhoneControlStepTimeline.StepKind.RUNNING })
     }
 }

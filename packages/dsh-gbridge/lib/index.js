@@ -96,6 +96,28 @@ export const MODELS_DEV_API_PATH = '/api/gbridge/models-dev';
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
+function buildHtmlSecurityHeaders({ scriptNonce = '', allowInlineStyle = false, redirectOnly = false } = {}) {
+  const csp = redirectOnly
+    ? "default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
+    : [
+        "default-src 'self'",
+        scriptNonce ? `script-src 'nonce-${scriptNonce}'` : "script-src 'none'",
+        allowInlineStyle ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "form-action 'self'",
+        "base-uri 'none'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+      ].join('; ');
+  return {
+    'content-security-policy': csp,
+    'x-frame-options': 'DENY',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+  };
+}
+
 // Latch Android container secrets once in module-private memory before scrubbing `process.env`.
 // Prefer one-time `0600` `GBRIDGE_SECRETS_FILE` (unlinked immediately after read) so `/proc/<pid>/environ`
 // never exposes privileged bearer tokens to same-UID child/terminal processes.
@@ -802,6 +824,7 @@ export function startLanBridgeListener(core, {
           'set-cookie': `${cookieName}=${cookieVal}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`,
           'location': rawPath === UI_PATH ? UI_PATH : '/',
           'cache-control': 'no-store',
+          ...buildHtmlSecurityHeaders({ redirectOnly: true }),
         });
         res.end();
       };
@@ -823,6 +846,7 @@ export function startLanBridgeListener(core, {
           res.writeHead(401, {
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
+            ...buildHtmlSecurityHeaders({ allowInlineStyle: true }),
           });
           res.end(renderLoginHtml('连接令牌（Token）不正确，请核对后重试。'));
         }).catch((err) => {
@@ -845,6 +869,7 @@ export function startLanBridgeListener(core, {
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
             'x-gbridge-error': 'gbridge/pairing_code_expired',
+            ...buildHtmlSecurityHeaders({ allowInlineStyle: true }),
           });
           res.end(renderLoginHtml('当前配对二维码已过期或已刷新，请在电脑端重新扫码。'));
           return;
@@ -868,14 +893,17 @@ export function startLanBridgeListener(core, {
           loadPairingUi()
             .then(({ renderPairingDashboardHtml }) => {
               if (res.writableEnded || res.destroyed) return;
+              const cspNonce = randomBytes(16).toString('base64');
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
                 'cache-control': 'no-store',
+                ...buildHtmlSecurityHeaders({ scriptNonce: cspNonce, allowInlineStyle: true }),
               });
               res.end(renderPairingDashboardHtml(entry.getPairingSnapshot(), {
                 apiPath: `${PREFIX}/pairing`,
                 presetsApiPath: `${PREFIX}/presets`,
                 modelsApiPath: `${PREFIX}/models/autocomplete`,
+                cspNonce,
               }));
             })
             .catch((err) => {
@@ -906,6 +934,7 @@ export function startLanBridgeListener(core, {
       res.writeHead(401, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
+        ...buildHtmlSecurityHeaders({ allowInlineStyle: true }),
       });
       res.end(renderLoginHtml(qToken ? '链接中的 Token 已失效或不匹配，请重新输入。' : ''));
       return;
@@ -2643,14 +2672,17 @@ export function apply(ctx, config = {}) {
                 sendError(res, new GbridgeError(403, 'gbridge/forbidden', 'host identity expired'));
                 return;
               }
+              const cspNonce = randomBytes(16).toString('base64');
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
                 'cache-control': 'no-store',
+                ...buildHtmlSecurityHeaders({ scriptNonce: cspNonce, allowInlineStyle: true }),
               });
               res.end(renderPairingDashboardHtml(pairing.getSnapshot(), {
                 apiPath: PAIRING_API_PATH,
                 presetsApiPath: PRESETS_API_PATH,
                 modelsApiPath: MODELS_DEV_API_PATH,
+                cspNonce,
               }));
             })
             .catch((err) => {

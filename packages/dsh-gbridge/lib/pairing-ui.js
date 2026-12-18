@@ -18,16 +18,27 @@ function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
+export function serializeForInlineScript(value) {
+  return (JSON.stringify(value) ?? 'null')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 export function renderPairingDashboardHtml(
   snapshot,
   {
     apiPath = '/api/gbridge/pairing',
     presetsApiPath = '/api/gbridge/presets',
     modelsApiPath = '/api/gbridge/models-dev',
+    cspNonce = '',
   } = {},
 ) {
-  const safeJson = JSON.stringify(snapshot).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-  const title = `GrassBag 手机连接 · ${escapeHtml(snapshot.hostName || 'DSH')}`;
+  const safeJson = serializeForInlineScript(snapshot ?? {});
+  const title = `GrassBag 手机连接 · ${escapeHtml(snapshot?.hostName || 'DSH')}`;
+  const scriptOpenTag = cspNonce ? `<script nonce="${escapeHtml(cspNonce)}">` : '<script>';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -252,10 +263,10 @@ export function renderPairingDashboardHtml(
       <div id="presets-list" style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--muted)">正在加载预设列表…</div>
     </section>
   </main>
-<script>
-const API_PATH = ${JSON.stringify(apiPath)};
-const PRESETS_API_PATH = ${JSON.stringify(presetsApiPath)};
-const MODELS_API_PATH = ${JSON.stringify(modelsApiPath)};
+${scriptOpenTag}
+const API_PATH = ${serializeForInlineScript(apiPath)};
+const PRESETS_API_PATH = ${serializeForInlineScript(presetsApiPath)};
+const MODELS_API_PATH = ${serializeForInlineScript(modelsApiPath)};
 let state = ${safeJson};
 let selectedIdx = 0;
 let moreOpen = false;
@@ -296,11 +307,58 @@ function setBusyState(nextBusy) {
   }
 }
 
-function renderQrSvg(qr, hasErr) {
-  if (!qr || !qr.pathData) {
-    return '<div style="width:216px;height:216px;display:flex;align-items:center;justify-content:center;text-align:center;padding:12px;color:' + (hasErr ? '#dc2626' : '#64748b') + ';font-size:12px;">' + (hasErr ? '局域网服务启动失败，请点击重试' : '开启手机配对后显示二维码') + '</div>';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SVG_PATH_RE = /^[0-9.eE+\\- ,MmLlHhVvCcSsQqTtAaZz]+$/;
+const MAX_PRESET_IMPORT_BYTES = 16 * 1024 * 1024;
+const POLL_BASE_MS = 3000;
+const POLL_MAX_MS = 30000;
+let pollTimer = null;
+let pollDelayMs = POLL_BASE_MS;
+let pollStopped = false;
+
+function isSafeQrSpec(qr) {
+  if (!qr || typeof qr !== 'object') return false;
+  if (typeof qr.viewBoxSize !== 'number' || !Number.isFinite(qr.viewBoxSize) || !Number.isInteger(qr.viewBoxSize) || qr.viewBoxSize <= 0) {
+    return false;
   }
-  return '<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 ' + qr.viewBoxSize + ' ' + qr.viewBoxSize + '" shape-rendering="crispEdges"><rect width="' + qr.viewBoxSize + '" height="' + qr.viewBoxSize + '" fill="#ffffff"/><path d="' + qr.pathData + '" fill="#0f172a"/></svg>';
+  if (typeof qr.pathData !== 'string' || !qr.pathData || !SVG_PATH_RE.test(qr.pathData)) {
+    return false;
+  }
+  return true;
+}
+
+function renderQrSvg(qr, hasErr) {
+  if (!isSafeQrSpec(qr)) {
+    const placeholder = document.createElement('div');
+    placeholder.style.width = '216px';
+    placeholder.style.height = '216px';
+    placeholder.style.display = 'flex';
+    placeholder.style.alignItems = 'center';
+    placeholder.style.justifyContent = 'center';
+    placeholder.style.textAlign = 'center';
+    placeholder.style.padding = '12px';
+    placeholder.style.color = hasErr ? '#dc2626' : '#64748b';
+    placeholder.style.fontSize = '12px';
+    placeholder.textContent = hasErr ? '局域网服务启动失败，请点击重试' : '开启手机配对后显示二维码';
+    return placeholder;
+  }
+  const size = String(qr.viewBoxSize);
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('xmlns', SVG_NS);
+  svg.setAttribute('width', '216');
+  svg.setAttribute('height', '216');
+  svg.setAttribute('viewBox', '0 0 ' + size + ' ' + size);
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('width', size);
+  rect.setAttribute('height', size);
+  rect.setAttribute('fill', '#ffffff');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', qr.pathData);
+  path.setAttribute('fill', '#0f172a');
+  svg.appendChild(rect);
+  svg.appendChild(path);
+  return svg;
 }
 
 function render() {
@@ -316,7 +374,11 @@ function render() {
   const deviceLabel = ps.deviceLabel || '你的手机';
 
   document.getElementById('subtitle').textContent = state.hostName || 'DSH';
-  document.getElementById('qr-slot').innerHTML = renderQrSvg(active && active.qr, Boolean(lanError));
+  const qrSlot = document.getElementById('qr-slot');
+  if (qrSlot) {
+    while (qrSlot.firstChild) qrSlot.removeChild(qrSlot.firstChild);
+    qrSlot.appendChild(renderQrSvg(active && active.qr, Boolean(lanError)));
+  }
   document.getElementById('pair-url').textContent = active ? active.url : '当前无可用局域网配对链接';
 
   const statusBox = document.getElementById('status-box');
@@ -389,10 +451,23 @@ function render() {
   document.getElementById('rotate-btn').style.display = canRotate ? 'inline-block' : 'none';
   document.getElementById('copy-token-btn').style.display = state.token ? 'inline-block' : 'none';
 
-  document.getElementById('meta-bar').innerHTML =
-    '<span>端口：<strong>' + (state.activePort || '--') + '</strong></span>' +
-    '<span>当前在线连接数：<strong>' + (state.connectedClients || 0) + '</strong></span>' +
-    '<span>版本：<strong>dsh-gbridge v' + escapeHtml(state.bridgeVersion || '0.2.0') + '</strong></span>';
+  const metaBar = document.getElementById('meta-bar');
+  if (metaBar) {
+    while (metaBar.firstChild) metaBar.removeChild(metaBar.firstChild);
+    const metaItems = [
+      ['端口：', String(state.activePort || '--')],
+      ['当前在线连接数：', String(state.connectedClients || 0)],
+      ['版本：', 'dsh-gbridge v' + String(state.bridgeVersion || '0.2.0')],
+    ];
+    for (const [label, value] of metaItems) {
+      const span = document.createElement('span');
+      span.appendChild(document.createTextNode(label));
+      const strong = document.createElement('strong');
+      strong.textContent = value;
+      span.appendChild(strong);
+      metaBar.appendChild(span);
+    }
+  }
   const au = state.autoUpdate || null;
   const auBox = document.getElementById('auto-update-box');
   if (auBox) {
@@ -410,7 +485,12 @@ function render() {
 }
 
 function escapeHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 async function parseSafeJson(res) {
@@ -419,16 +499,66 @@ async function parseSafeJson(res) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+function stopPolling(reasonMsg) {
+  pollStopped = true;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (reasonMsg) showToast(reasonMsg);
+}
+
+function scheduleNextPoll(delayMs = pollDelayMs) {
+  if (pollStopped) return;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (pollStopped) return;
+    if (document.hidden || busy) {
+      scheduleNextPoll(pollDelayMs);
+      return;
+    }
+    const result = await refreshState(true);
+    if (pollStopped) return;
+    if (result && result.authExpired) {
+      stopPolling('登录状态已失效（HTTP ' + result.status + '），已停止自动轮询，请重新认证');
+      return;
+    }
+    if (result && result.ok) {
+      pollDelayMs = POLL_BASE_MS;
+    } else if (!result || !result.skipped) {
+      pollDelayMs = Math.min(POLL_MAX_MS, pollDelayMs * 2);
+    }
+    scheduleNextPoll(pollDelayMs);
+  }, delayMs);
+}
+
 async function refreshState(silent = false) {
-  if (busy) return;
+  if (busy) return { ok: false, skipped: true };
   if (!silent) setBusyState(true);
   try {
     const res = await fetch(API_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+    if (res.status === 401 || res.status === 403) {
+      stopPolling('登录状态已失效（HTTP ' + res.status + '），已停止自动轮询，请重新认证');
+      return { ok: false, authExpired: true, status: res.status };
+    }
     const data = await parseSafeJson(res);
     if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
     if (data && typeof data === 'object') { state = data; render(); }
+    if (!silent) {
+      pollDelayMs = POLL_BASE_MS;
+      if (pollStopped) {
+        pollStopped = false;
+        scheduleNextPoll(pollDelayMs);
+      }
+    }
+    return { ok: true, status: res.status };
   } catch (e) {
     if (!silent) showToast('刷新失败：' + (e && e.message ? e.message : String(e)));
+    return { ok: false };
   } finally {
     if (!silent) setBusyState(false);
   }
@@ -512,9 +642,7 @@ document.getElementById('check-update-btn').onclick = async () => {
   } catch (e) { showToast('检查更新失败：' + e.message); }
 };
 
-setInterval(() => {
-  if (!document.hidden && !busy) { void refreshState(true); }
-}, 3000);
+scheduleNextPoll(POLL_BASE_MS);
 
 function buildPresetExportUrl(id, format) {
   if (PRESETS_API_PATH.indexOf('/gbridge/v1/') >= 0) {
@@ -615,8 +743,16 @@ document.getElementById('import-preset-input').onchange = async (ev) => {
   const file = ev.target && ev.target.files && ev.target.files[0];
   if (!file) return;
   ev.target.value = '';
+  if (typeof file.size === 'number' && file.size > MAX_PRESET_IMPORT_BYTES) {
+    showToast('导入失败：预设文件超过 16 MiB 上限，已中止读取');
+    return;
+  }
   try {
     const buf = await file.arrayBuffer();
+    if (buf.byteLength > MAX_PRESET_IMPORT_BYTES) {
+      showToast('导入失败：预设文件超过 16 MiB 上限，已中止读取');
+      return;
+    }
     const bytes = new Uint8Array(buf);
     let bin = '';
     const chunk = 0x8000;

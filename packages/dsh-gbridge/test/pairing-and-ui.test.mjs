@@ -23,9 +23,10 @@ function withIsolatedDshHome(fn) {
 }
 
 import { buildQrPathData, encodeQrMatrix, renderQrSvg } from '../lib/qr-svg.js';
-import { renderPairingDashboardHtml } from '../lib/pairing-ui.js';
+import { renderPairingDashboardHtml, serializeForInlineScript } from '../lib/pairing-ui.js';
 import { SessionNormalizer } from '../lib/normalizer.js';
 import {
+  apply as applyGbridgePlugin,
   buildZeroConflictPortCandidates,
   createGbridgeCore,
   createPairingController,
@@ -481,6 +482,470 @@ test('security hardening: /fs/browse rejects /etc, /web-ticket ignores forged X-
     assert.deepEqual(closedCodes, [4001]);
   } finally {
     pairing.dispose();
+    core.dispose();
+  }
+}));
+
+function createPairingUiDomHarness(html, { fetchImpl } = {}) {
+  const scriptMatch = html.match(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'expected inline <script> tag in rendered HTML');
+  const scriptSource = scriptMatch[1];
+
+  const innerHtmlWrites = [];
+  const createNode = (tagName, namespaceURI = 'http://www.w3.org/1999/xhtml', id = '') => {
+    const attrs = new Map();
+    const children = [];
+    let textContent = '';
+    const node = {
+      tagName: String(tagName),
+      namespaceURI,
+      id,
+      className: '',
+      checked: false,
+      disabled: false,
+      value: '',
+      dataset: {},
+      style: {},
+      attributes: attrs,
+      children,
+      onclick: null,
+      onchange: null,
+      click() {},
+      focus() {},
+      select() {},
+      setAttribute(k, v) { attrs.set(String(k), String(v)); },
+      getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null; },
+      appendChild(child) { children.push(child); return child; },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        return child;
+      },
+      get firstChild() { return children[0] || null; },
+      get textContent() {
+        if (children.length === 0) return textContent;
+        return children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        children.length = 0;
+        textContent = String(v ?? '');
+      },
+      get innerHTML() { return ''; },
+      set innerHTML(v) {
+        innerHtmlWrites.push({ id: this.id, tagName: this.tagName, value: String(v ?? '') });
+        children.length = 0;
+        textContent = '';
+      },
+    };
+    return node;
+  };
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, createNode('div', 'http://www.w3.org/1999/xhtml', id));
+    return elements.get(id);
+  };
+  const body = createNode('body');
+  const document = {
+    hidden: false,
+    body,
+    getElementById: getEl,
+    createElement: (tag) => createNode(tag),
+    createElementNS: (ns, tag) => createNode(tag, ns),
+    createTextNode: (text) => ({
+      nodeType: 3,
+      textContent: String(text ?? ''),
+    }),
+    execCommand: () => true,
+  };
+
+  let nextTimerId = 1;
+  const scheduledTimers = [];
+  const intervalCalls = [];
+  const sandbox = {
+    document,
+    navigator: {},
+    URL,
+    Uint8Array,
+    btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+    fetch: fetchImpl || (async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => '' },
+      text: async () => JSON.stringify({ presets: [] }),
+    })),
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, delay, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = scheduledTimers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    setInterval(fn, delay) {
+      intervalCalls.push({ fn, delay });
+      return nextTimerId++;
+    },
+    clearInterval() {},
+    console,
+  };
+
+  // Validate syntax cleanly and run inside isolated VM context
+  const context = vm.createContext(sandbox);
+  const compiled = new vm.Script(scriptSource, { filename: 'pairing-ui-inline.js' });
+  compiled.runInContext(context);
+
+  return {
+    sandbox,
+    context,
+    evalExpr: (code) => vm.runInContext(code, context),
+    document,
+    elements,
+    getEl,
+    innerHtmlWrites,
+    scheduledTimers,
+    intervalCalls,
+    scriptSource,
+  };
+}
+
+test('pairing-ui hardens inline script serialization and client escapeHtml against XSS payloads', () => {
+  assert.equal(serializeForInlineScript(undefined), 'null');
+  const serialized = serializeForInlineScript('</script>&\u2028\u2029<img src=x>');
+  assert.ok(!serialized.includes('<'));
+  assert.ok(!serialized.includes('>'));
+  assert.ok(!serialized.includes('&'));
+  assert.ok(!serialized.includes('\u2028'));
+  assert.ok(!serialized.includes('\u2029'));
+
+  const payload = '</script><script>alert(1)</script>&"\' \u2028\u2029';
+  const html = renderPairingDashboardHtml(
+    { hostName: payload, bridgeVersion: payload, endpoints: [] },
+    {
+      apiPath: `/api/gbridge/pairing?x=${payload}`,
+      presetsApiPath: `/api/gbridge/presets?x=${payload}`,
+      modelsApiPath: `/api/gbridge/models-dev?x=${payload}`,
+      cspNonce: 'nonce-abc+123=',
+    },
+  );
+  assert.ok(html.includes('<script nonce="nonce-abc+123=">'));
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  const scriptMatch = html.match(/<script nonce="nonce-abc\+123=">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+  assert.ok(!scriptMatch[1].includes('</script>'));
+  assert.ok(!scriptMatch[1].includes('\u2028'));
+  assert.ok(!scriptMatch[1].includes('\u2029'));
+  // Title is HTML-escaped
+  assert.ok(html.includes('&lt;/script&gt;'));
+
+  const { sandbox, evalExpr } = createPairingUiDomHarness(html);
+  assert.equal(evalExpr('API_PATH'), `/api/gbridge/pairing?x=${payload}`);
+  assert.equal(evalExpr('PRESETS_API_PATH'), `/api/gbridge/presets?x=${payload}`);
+  assert.equal(evalExpr('MODELS_API_PATH'), `/api/gbridge/models-dev?x=${payload}`);
+  assert.equal(
+    sandbox.escapeHtml(`& < > " '`),
+    '&amp; &lt; &gt; &quot; &#39;',
+  );
+});
+
+test('pairing-ui renders QR SVG via createElementNS with strict validation and builds meta-bar without innerHTML', () => {
+  const html = renderPairingDashboardHtml({
+    hostName: 'SafeHost',
+    mode: 'lan-bridge',
+    activePort: 3085,
+    connectedClients: 2,
+    bridgeVersion: '0.2.0"><img src=x onerror=alert(1)>',
+    lan: { enabled: true, listening: true, port: 3085, error: null },
+    endpoints: [
+      {
+        iface: 'en0',
+        label: 'Wi-Fi',
+        ip: '192.168.1.42',
+        url: 'http://192.168.1.42:3085/?token=t',
+        qr: { viewBoxSize: 29, pathData: 'M0 0h1v1h-1z' },
+      },
+    ],
+  });
+
+  const { sandbox, getEl, innerHtmlWrites } = createPairingUiDomHarness(html);
+
+  // Neither qr-slot nor meta-bar should ever receive innerHTML assignments
+  const forbiddenWrites = innerHtmlWrites.filter((w) => w.id === 'qr-slot' || w.id === 'meta-bar');
+  assert.deepEqual(forbiddenWrites, []);
+
+  // Valid QR produced via createElementNS('http://www.w3.org/2000/svg', ...)
+  const qrSlot = getEl('qr-slot');
+  assert.equal(qrSlot.children.length, 1);
+  const svg = qrSlot.children[0];
+  assert.equal(svg.tagName, 'svg');
+  assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.equal(svg.getAttribute('viewBox'), '0 0 29 29');
+  const pathNode = svg.children.find((c) => c.tagName === 'path');
+  assert.ok(pathNode);
+  assert.equal(pathNode.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.equal(pathNode.getAttribute('d'), 'M0 0h1v1h-1z');
+
+  // meta-bar contains 3 spans with <strong> textContent (XSS payload stays inert text)
+  const metaBar = getEl('meta-bar');
+  assert.equal(metaBar.children.length, 3);
+  assert.equal(metaBar.children[0].tagName, 'span');
+  assert.ok(metaBar.children[0].textContent.includes('3085'));
+  assert.ok(metaBar.children[1].textContent.includes('2'));
+  assert.ok(metaBar.children[2].textContent.includes('dsh-gbridge v0.2.0"><img src=x onerror=alert(1)>'));
+
+  // Invalid/malicious QR specs fall back to safe placeholder <div>
+  const badQrSpecs = [
+    null,
+    {},
+    { viewBoxSize: 0, pathData: 'M0 0h1' },
+    { viewBoxSize: -10, pathData: 'M0 0h1' },
+    { viewBoxSize: 29.5, pathData: 'M0 0h1' },
+    { viewBoxSize: Infinity, pathData: 'M0 0h1' },
+    { viewBoxSize: NaN, pathData: 'M0 0h1' },
+    { viewBoxSize: '29', pathData: 'M0 0h1' },
+    { viewBoxSize: 29, pathData: '' },
+    { viewBoxSize: 29, pathData: 'M0 0" onload="alert(1)' },
+    { viewBoxSize: 29, pathData: 'M0 0<script>alert(1)</script>' },
+  ];
+  for (const bad of badQrSpecs) {
+    const node = sandbox.renderQrSvg(bad, false);
+    assert.equal(node.tagName, 'div', `expected placeholder div for ${JSON.stringify(bad)}`);
+    assert.equal(node.textContent, '开启手机配对后显示二维码');
+  }
+});
+
+test('pairing-ui enforces 16 MiB preset import limit before reading file.arrayBuffer', async () => {
+  const fetchCalls = [];
+  const html = renderPairingDashboardHtml({ hostName: 'Host', endpoints: [] });
+  const { getEl } = createPairingUiDomHarness(html, {
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => '' },
+        text: async () => JSON.stringify({ preset: { id: 'ok-preset', name: 'OK' }, presets: [] }),
+      };
+    },
+  });
+
+  const input = getEl('import-preset-input');
+  const toast = getEl('toast');
+
+  // 1. File strictly larger than 16 MiB must abort BEFORE arrayBuffer() or fetch()
+  let oversizedReadCalled = false;
+  await input.onchange({
+    target: {
+      value: 'huge.zip',
+      files: [{
+        name: 'huge.zip',
+        size: 16 * 1024 * 1024 + 1,
+        async arrayBuffer() {
+          oversizedReadCalled = true;
+          return new ArrayBuffer(1);
+        },
+      }],
+    },
+  });
+  assert.equal(oversizedReadCalled, false, 'arrayBuffer must not be called for oversized files');
+  assert.ok(toast.textContent.includes('16 MiB'), `expected 16 MiB toast, got: ${toast.textContent}`);
+  const importPostsAfterReject = fetchCalls.filter((c) => c.init && c.init.method === 'POST');
+  assert.equal(importPostsAfterReject.length, 0);
+
+  // 2. Small valid file proceeds normally
+  let smallReadCalled = false;
+  await input.onchange({
+    target: {
+      value: 'small.yml',
+      files: [{
+        name: 'small.yml',
+        size: 4,
+        async arrayBuffer() {
+          smallReadCalled = true;
+          return new Uint8Array([1, 2, 3, 4]).buffer;
+        },
+      }],
+    },
+  });
+  assert.equal(smallReadCalled, true);
+  const importPostsAfterAccept = fetchCalls.filter((c) => c.init && c.init.method === 'POST');
+  assert.equal(importPostsAfterAccept.length, 1);
+});
+
+test('pairing-ui uses exponential backoff setTimeout polling and stops on 401/403', async () => {
+  for (const authStatus of [401, 403]) {
+    const responses = [
+      { ok: false, status: 500, body: '{}' },
+      { ok: false, status: 500, body: '{}' },
+      { ok: false, status: 500, body: '{}' },
+      { ok: false, status: 500, body: '{}' },
+      { ok: true, status: 200, body: JSON.stringify({ hostName: 'Host', endpoints: [] }) },
+      { ok: false, status: authStatus, body: '{}' },
+    ];
+    let respIdx = 0;
+    const html = renderPairingDashboardHtml({ hostName: 'Host', endpoints: [] });
+    const { getEl, scheduledTimers, intervalCalls } = createPairingUiDomHarness(html, {
+      fetchImpl: async (url) => {
+        if (String(url).includes('/presets')) {
+          return { ok: true, status: 200, headers: { get: () => '' }, text: async () => JSON.stringify({ presets: [] }) };
+        }
+        const next = responses[respIdx++] || { ok: true, status: 200, body: '{}' };
+        return {
+          ok: next.ok,
+          status: next.status,
+          headers: { get: () => '' },
+          text: async () => next.body,
+        };
+      },
+    });
+
+    assert.equal(intervalCalls.length, 0, 'polling must not use setInterval');
+    const runNextPollTimer = async () => {
+      const pending = scheduledTimers.filter((t) => !t.cleared && t.delay !== 2800 && !t._ran);
+      assert.ok(pending.length > 0, 'expected a pending poll timer');
+      const timer = pending[pending.length - 1];
+      timer._ran = true;
+      await timer.fn();
+      return timer.delay;
+    };
+
+    const observedDelays = [];
+    // Initial 3000ms -> fails -> 6000 -> fails -> 12000 -> fails -> 24000 -> fails -> 30000 -> succeeds -> 3000 -> authStatus -> stops
+    for (let i = 0; i < 6; i++) {
+      observedDelays.push(await runNextPollTimer());
+    }
+    assert.deepEqual(observedDelays, [3000, 6000, 12000, 24000, 30000, 3000]);
+
+    const remainingPollTimers = scheduledTimers.filter((t) => !t.cleared && !t._ran && t.delay !== 2800);
+    assert.equal(remainingPollTimers.length, 0, `expected no poll timer scheduled after HTTP ${authStatus}`);
+    assert.ok(
+      getEl('toast').textContent.includes('重新认证'),
+      `expected re-auth toast on HTTP ${authStatus}, got: ${getEl('toast').textContent}`,
+    );
+  }
+});
+
+test('security headers (CSP with nonce, X-Frame-Options, nosniff, Referrer-Policy) on /connect, 303 redirect, and /gbridge/ui', withIsolatedDshHome(async () => {
+  const mockCtx = { get: () => null, logger: { info() {}, warn() {}, error() {} } };
+  const core = createGbridgeCore(mockCtx, { logger: mockCtx.logger });
+  const pairing = createPairingController(mockCtx, core, { lanEnabled: false });
+  core.setPairingController(pairing);
+
+  const handle = startLanBridgeListener(core, {
+    host: '127.0.0.1',
+    port: 0,
+    token: 'sec-hdr-token-123456',
+    surface: 'desktop',
+    logger: mockCtx.logger,
+    getPairingSnapshot: () => pairing.getSnapshot(),
+    verifyPairCode: () => ({ ok: false }),
+  });
+
+  const assertCommonHeaders = (res, label) => {
+    assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: X-Content-Type-Options`);
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+    assert.ok(res.headers.get('content-security-policy'), `${label}: CSP`);
+  };
+
+  try {
+    const info = await handle.ready;
+    const base = `http://127.0.0.1:${info.port}`;
+
+    // 1. GET /connect (401 HTML)
+    const loginGet = await fetch(`${base}/connect`);
+    assert.equal(loginGet.status, 401);
+    assertCommonHeaders(loginGet, 'GET /connect');
+    assert.ok(loginGet.headers.get('content-security-policy').includes("script-src 'none'"));
+
+    // 2. POST /connect wrong token (401 HTML)
+    const loginPost = await fetch(`${base}/connect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'token=wrong',
+    });
+    assert.equal(loginPost.status, 401);
+    assertCommonHeaders(loginPost, 'POST /connect');
+    assert.ok(loginPost.headers.get('content-security-policy').includes("script-src 'none'"));
+
+    // 3. GET /connect with expired pairCode (401 HTML)
+    const expiredRes = await fetch(`${base}/connect?p=expired-code`);
+    assert.equal(expiredRes.status, 401);
+    assert.equal(expiredRes.headers.get('x-gbridge-error'), 'gbridge/pairing_code_expired');
+    assertCommonHeaders(expiredRes, 'GET /connect?p=expired');
+
+    // 4. GET /gbridge/ui?token=... (303 redirect)
+    const redirRes = await fetch(`${base}/gbridge/ui?token=sec-hdr-token-123456`, { redirect: 'manual' });
+    assert.equal(redirRes.status, 303);
+    assertCommonHeaders(redirRes, '303 redirect');
+    const cookieHeader = (redirRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieHeader);
+
+    // 5. GET /gbridge/ui (200 HTML) with per-response CSP nonce matching <script nonce="...">
+    const uiRes1 = await fetch(`${base}/gbridge/ui`, { headers: { cookie: cookieHeader } });
+    assert.equal(uiRes1.status, 200);
+    assertCommonHeaders(uiRes1, 'GET /gbridge/ui #1');
+    const csp1 = uiRes1.headers.get('content-security-policy');
+    const nonceMatch1 = csp1.match(/script-src 'nonce-([^']+)'/);
+    assert.ok(nonceMatch1, `expected script-src nonce in CSP: ${csp1}`);
+    const html1 = await uiRes1.text();
+    assert.ok(html1.includes(`<script nonce="${nonceMatch1[1]}">`));
+
+    const uiRes2 = await fetch(`${base}/gbridge/ui`, { headers: { cookie: cookieHeader } });
+    const nonceMatch2 = uiRes2.headers.get('content-security-policy').match(/script-src 'nonce-([^']+)'/);
+    assert.ok(nonceMatch2);
+    assert.notEqual(nonceMatch1[1], nonceMatch2[1], 'CSP nonce should rotate per response');
+
+    // 6. webServer-mounted /gbridge/ui route via apply(ctx)
+    const registeredRoutes = [];
+    const disposers = [];
+    const webCtx = {
+      logger: mockCtx.logger,
+      get: (k) => (k === 'webServer' ? { host: '192.168.1.50', port: 3080 } : k === 'profileContext' ? { name: 'web' } : null),
+      effect(fn) {
+        const d = fn();
+        if (typeof d === 'function') disposers.push(d);
+      },
+      inject(deps, fn) {
+        if (Array.isArray(deps) && deps.includes('webServer')) {
+          fn(webCtx);
+        }
+      },
+      webServer: {
+        register(route) { registeredRoutes.push(route); return () => {}; },
+        registerUpgrade() { return () => {}; },
+      },
+    };
+    applyGbridgePlugin(webCtx, { lanEnabled: false });
+    try {
+      const uiRoute = registeredRoutes.find((r) => r.path === '/gbridge/ui');
+      assert.ok(uiRoute, 'expected /gbridge/ui registered on webServer');
+      let capturedStatus = 0;
+      let capturedHeaders = {};
+      let capturedBody = '';
+      await uiRoute.handler(
+        { headers: {}, url: '/gbridge/ui' },
+        {
+          writableEnded: false,
+          destroyed: false,
+          writeHead(status, headers) { capturedStatus = status; capturedHeaders = headers; },
+          end(body) { capturedBody = String(body || ''); this.writableEnded = true; },
+        },
+        { id: 'p1', principal: { kind: 'owner' }, signal: new AbortController().signal },
+      );
+      assert.equal(capturedStatus, 200);
+      assert.equal(capturedHeaders['x-frame-options'], 'DENY');
+      assert.equal(capturedHeaders['x-content-type-options'], 'nosniff');
+      assert.equal(capturedHeaders['referrer-policy'], 'no-referrer');
+      const webNonce = String(capturedHeaders['content-security-policy'] || '').match(/script-src 'nonce-([^']+)'/);
+      assert.ok(webNonce, `expected script-src nonce on webServer /gbridge/ui CSP: ${capturedHeaders['content-security-policy']}`);
+      assert.ok(capturedBody.includes(`<script nonce="${webNonce[1]}">`));
+    } finally {
+      for (const d of disposers) d();
+    }
+  } finally {
+    handle.dispose({ immediate: true });
     core.dispose();
   }
 }));

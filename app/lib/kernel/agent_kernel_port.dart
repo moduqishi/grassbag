@@ -304,6 +304,130 @@ abstract interface class ProviderCodecPort {
   String formatDeleteCustomProviderMessage();
 }
 
+/// Kernel-agnostic Mini-App RPC bridge protocol negotiation & UX copy contract.
+///
+/// Decouples Mini-App protocol version negotiation (`miniapp:v2` / `miniapp:v3`),
+/// hot-preview gating, and user-facing unavailability/fallback copy from any
+/// specific kernel implementation.
+abstract class MiniAppKernelBridgePolicy {
+  const MiniAppKernelBridgePolicy();
+
+  /// Ordered list of Mini-App RPC stream channel protocols preferred by this kernel,
+  /// from highest priority to lowest (e.g. `['miniapp:v3', 'miniapp:v2']`).
+  List<String> get preferredRpcProtocols;
+
+  /// Primary (highest-priority) RPC protocol identifier.
+  String get primaryRpcProtocol =>
+      preferredRpcProtocols.isNotEmpty ? preferredRpcProtocols.first : 'miniapp:v2';
+
+  /// Returns true when [protocol] is supported by this kernel's bridge policy.
+  bool supportsProtocol(String protocol) {
+    final normalized = protocol.trim();
+    if (normalized.isEmpty) return false;
+    return preferredRpcProtocols.contains(normalized);
+  }
+
+  /// Returns true when an incoming `miniapp.rpc` frame's [rawProtocol] marker
+  /// (numeric version such as `2`/`3` or full channel tag such as `miniapp:v2`)
+  /// matches one of [preferredRpcProtocols].
+  bool isCompatibleRpcProtocol(Object? rawProtocol) {
+    if (rawProtocol is int) {
+      return supportsProtocol('miniapp:v$rawProtocol');
+    }
+    if (rawProtocol is String) {
+      final trimmed = rawProtocol.trim();
+      if (trimmed.isEmpty) return false;
+      if (supportsProtocol(trimmed)) return true;
+      final parsed = int.tryParse(trimmed);
+      if (parsed != null) {
+        return supportsProtocol('miniapp:v$parsed');
+      }
+    }
+    return false;
+  }
+
+  /// Negotiates the highest-priority protocol shared with [supportedByRemote],
+  /// safely falling back to the lowest-common-denominator baseline protocol
+  /// when there is no overlap.
+  String selectBestProtocol(Iterable<String> supportedByRemote) {
+    final remote = <String>{
+      for (final item in supportedByRemote)
+        if (item.trim().isNotEmpty) item.trim(),
+    };
+    for (final candidate in preferredRpcProtocols) {
+      if (remote.contains(candidate)) return candidate;
+    }
+    return preferredRpcProtocols.isNotEmpty
+        ? preferredRpcProtocols.last
+        : 'miniapp:v2';
+  }
+
+  /// Formats a kernel-agnostic localized message when Mini-App device tools
+  /// are unavailable or not ready, derived from [descriptor.effectiveShortName].
+  String formatToolsUnavailableMessage(
+    KernelRuntimeDescriptor descriptor, {
+    String? detail,
+  });
+
+  /// Formats a kernel-agnostic localized message explaining graceful fallback
+  /// to offline draft / local Studio IDE mode when `miniAppRpcTools == false`.
+  String formatOfflineDraftFallbackMessage(KernelRuntimeDescriptor descriptor);
+
+  /// Returns true when the active kernel supports negotiating transient
+  /// hot-reload preview push and runtime telemetry.
+  bool shouldNegotiateHotPreview(KernelCapabilities capabilities) =>
+      capabilities.miniAppRpcTools && capabilities.miniAppHotPreview;
+}
+
+/// Neutral default [MiniAppKernelBridgePolicy] used by non-specialized or
+/// custom [AgentKernelPort] implementations that do not supply a custom policy.
+class GenericMiniAppKernelBridgePolicy extends MiniAppKernelBridgePolicy {
+  const GenericMiniAppKernelBridgePolicy();
+
+  static const GenericMiniAppKernelBridgePolicy instance =
+      GenericMiniAppKernelBridgePolicy();
+
+  static const List<String> _protocols = ['miniapp:v2'];
+
+  @override
+  List<String> get preferredRpcProtocols => _protocols;
+
+  @override
+  String formatToolsUnavailableMessage(
+    KernelRuntimeDescriptor descriptor, {
+    String? detail,
+  }) {
+    final shortName = descriptor.effectiveShortName;
+    final trimmedDetail = (detail ?? '').trim();
+    if (trimmedDetail.isEmpty) {
+      return '当前 $shortName 小程序设备工具未就绪。设备试用需连接带插件的 $shortName，或先在本地 Studio 编辑草稿。';
+    }
+    final hasTerminalPunctuation = trimmedDetail.endsWith('。') ||
+        trimmedDetail.endsWith('.') ||
+        trimmedDetail.endsWith('！') ||
+        trimmedDetail.endsWith('!');
+    final separator = hasTerminalPunctuation ? '' : '。';
+    return '$trimmedDetail$separator设备试用需连接带插件的 $shortName。';
+  }
+
+  @override
+  String formatOfflineDraftFallbackMessage(KernelRuntimeDescriptor descriptor) {
+    final shortName = descriptor.effectiveShortName;
+    return '当前内核 $shortName 暂不支持实时设备小程序工具，已自动降级为离线草案模式，可在本地 Studio IDE 编辑或复制需求。';
+  }
+}
+
+/// Optional opt-in capability interface implemented by [AgentKernelPort]
+/// adapters that provide a specialized [MiniAppKernelBridgePolicy].
+///
+/// Exposed alongside [AgentKernelPortHelpers.miniAppBridgePolicy] so existing
+/// custom [AgentKernelPort] implementations and test doubles keep full
+/// source compatibility while automatically inheriting
+/// [GenericMiniAppKernelBridgePolicy].
+abstract interface class MiniAppBridgePolicyProvider {
+  MiniAppKernelBridgePolicy get miniAppBridgePolicy;
+}
+
 /// Top-level Agent Kernel adapter contract.
 ///
 /// All App UI, general state, and shared services MUST program against
@@ -483,4 +607,13 @@ extension AgentKernelPortHelpers on AgentKernelPort {
   /// Localized waiting-for-user status text for an interactive turn pause.
   String formatWaitingInteractionLabel(InteractionKind kind) =>
       descriptor.formatWaitingInteractionLabel(kind);
+
+  /// Mini-App RPC bridge protocol negotiation and kernel-agnostic UX copy policy.
+  MiniAppKernelBridgePolicy get miniAppBridgePolicy {
+    final Object self = this;
+    if (self is MiniAppBridgePolicyProvider) {
+      return self.miniAppBridgePolicy;
+    }
+    return GenericMiniAppKernelBridgePolicy.instance;
+  }
 }

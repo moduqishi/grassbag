@@ -11,6 +11,7 @@ import 'package:grassbag/kernel/dsh/dsh_auth_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_bundle_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_catalog.dart' as kernel_catalog;
 import 'package:grassbag/kernel/dsh/dsh_kernel_adapter.dart';
+import 'package:grassbag/kernel/dsh/dsh_miniapp_bridge_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_provider_codec.dart';
 import 'package:grassbag/kernel/dsh/dsh_runtime_descriptor.dart';
 import 'package:grassbag/kernel/dsh/dsh_schema_normalizer.dart';
@@ -1616,6 +1617,226 @@ void main() {
       expect(content.contains("raw['refs']"), isFalse);
       expect(content.contains("containsKey('uid')"), isFalse);
       expect(content.contains('_resolveSchemasteryRef'), isFalse);
+    });
+
+    test('app_state Mini-App check & RPC channel narrow segments contain zero hardcoded DSH literals', () {
+      final appStateSrc = resolveAppFile('lib/state/app_state.dart');
+
+      final checkStart = appStateSrc.indexOf('Future<MiniAppToolAccess> checkMiniAppTools(');
+      final checkEnd = appStateSrc.indexOf('Future<bool> syncMiniAppCatalogNow(', checkStart);
+      expect(checkStart, greaterThan(0));
+      expect(checkEnd, greaterThan(checkStart));
+      final checkSegment = appStateSrc.substring(checkStart, checkEnd);
+      expect(checkSegment.contains('DSH'), isFalse);
+      expect(checkSegment.contains('miniAppRpcTools'), isTrue);
+      expect(checkSegment.contains('formatOfflineDraftFallbackMessage'), isTrue);
+      expect(checkSegment.contains('formatToolsUnavailableMessage'), isTrue);
+
+      final rpcStart = appStateSrc.indexOf("if (type == 'miniapp.rpc') {");
+      final rpcEnd = appStateSrc.indexOf("} else if (type == 'session.error') {", rpcStart);
+      expect(rpcStart, greaterThan(0));
+      expect(rpcEnd, greaterThan(rpcStart));
+      final rpcSegment = appStateSrc.substring(rpcStart, rpcEnd);
+      expect(rpcSegment.contains('DSH'), isFalse);
+      expect(rpcSegment.contains('isCompatibleRpcProtocol'), isTrue);
+      expect(rpcSegment.contains("data['protocol'] == 2"), isFalse);
+
+      expect(appStateSrc.contains("client.stream.subscribe('miniapp:v2')"), isFalse);
+      expect(appStateSrc.contains('preferredRpcProtocols'), isTrue);
+    });
+  });
+
+  group('Mini-App kernel capabilities & MiniAppKernelBridgePolicy (M1-C)', () {
+    test('KernelCapabilities exposes all 4 Mini-App flags across default, minimal, full, copyWith, toMap and equality', () {
+      const defaults = KernelCapabilities();
+      expect(defaults.miniAppRpcTools, isFalse);
+      expect(defaults.miniAppHotPreview, isFalse);
+      expect(defaults.miniAppOfflineValidator, isFalse);
+      expect(defaults.miniAppSkillAutoSeed, isFalse);
+
+      const minimal = KernelCapabilities.minimal();
+      expect(minimal.miniAppRpcTools, isFalse);
+      expect(minimal.miniAppHotPreview, isFalse);
+      expect(minimal.miniAppOfflineValidator, isFalse);
+      expect(minimal.miniAppSkillAutoSeed, isFalse);
+
+      const full = KernelCapabilities.full();
+      expect(full.miniAppRpcTools, isTrue);
+      expect(full.miniAppHotPreview, isTrue);
+      expect(full.miniAppOfflineValidator, isTrue);
+      expect(full.miniAppSkillAutoSeed, isTrue);
+
+      const adapter = DshKernelAdapter();
+      expect(adapter.capabilities.miniAppRpcTools, isTrue);
+      expect(adapter.capabilities.miniAppHotPreview, isTrue);
+      expect(adapter.capabilities.miniAppOfflineValidator, isTrue);
+      expect(adapter.capabilities.miniAppSkillAutoSeed, isTrue);
+      expect(adapter.capabilities, equals(full));
+      expect(kDshRuntimeCapabilities, equals(full));
+
+      final map = full.toMap();
+      expect(map['miniAppRpcTools'], isTrue);
+      expect(map['miniAppHotPreview'], isTrue);
+      expect(map['miniAppOfflineValidator'], isTrue);
+      expect(map['miniAppSkillAutoSeed'], isTrue);
+
+      final patched = minimal.copyWith(
+        miniAppRpcTools: true,
+        miniAppHotPreview: true,
+        miniAppOfflineValidator: true,
+        miniAppSkillAutoSeed: true,
+      );
+      expect(patched.miniAppRpcTools, isTrue);
+      expect(patched.miniAppHotPreview, isTrue);
+      expect(patched.miniAppOfflineValidator, isTrue);
+      expect(patched.miniAppSkillAutoSeed, isTrue);
+      expect(patched, isNot(equals(minimal)));
+      expect(
+        patched,
+        equals(
+          minimal.copyWith(
+            miniAppRpcTools: true,
+            miniAppHotPreview: true,
+            miniAppOfflineValidator: true,
+            miniAppSkillAutoSeed: true,
+          ),
+        ),
+      );
+      expect(
+        patched.hashCode,
+        equals(
+          minimal.copyWith(
+            miniAppRpcTools: true,
+            miniAppHotPreview: true,
+            miniAppOfflineValidator: true,
+            miniAppSkillAutoSeed: true,
+          ).hashCode,
+        ),
+      );
+    });
+
+    test('DshMiniAppBridgePolicy prioritizes miniapp:v3 over miniapp:v2 and degrades safely', () {
+      const AgentKernelPort dshPort = DshKernelAdapter.instance;
+      final policy = dshPort.miniAppBridgePolicy;
+      expect(policy, isA<DshMiniAppBridgePolicy>());
+      expect(policy.preferredRpcProtocols, ['miniapp:v3', 'miniapp:v2']);
+      expect(policy.primaryRpcProtocol, 'miniapp:v3');
+
+      expect(policy.supportsProtocol('miniapp:v3'), isTrue);
+      expect(policy.supportsProtocol('miniapp:v2'), isTrue);
+      expect(policy.supportsProtocol('miniapp:v1'), isFalse);
+      expect(policy.supportsProtocol(''), isFalse);
+
+      expect(policy.isCompatibleRpcProtocol(3), isTrue);
+      expect(policy.isCompatibleRpcProtocol(2), isTrue);
+      expect(policy.isCompatibleRpcProtocol('miniapp:v3'), isTrue);
+      expect(policy.isCompatibleRpcProtocol('miniapp:v2'), isTrue);
+      expect(policy.isCompatibleRpcProtocol('3'), isTrue);
+      expect(policy.isCompatibleRpcProtocol('2'), isTrue);
+      expect(policy.isCompatibleRpcProtocol(1), isFalse);
+      expect(policy.isCompatibleRpcProtocol(null), isFalse);
+
+      expect(
+        policy.selectBestProtocol(const ['miniapp:v2', 'miniapp:v3']),
+        'miniapp:v3',
+      );
+      expect(
+        policy.selectBestProtocol(const ['miniapp:v2']),
+        'miniapp:v2',
+      );
+      expect(
+        policy.selectBestProtocol(const ['miniapp:v1']),
+        'miniapp:v2',
+      );
+      expect(
+        policy.selectBestProtocol(const []),
+        'miniapp:v2',
+      );
+
+      expect(policy.shouldNegotiateHotPreview(const KernelCapabilities.full()), isTrue);
+      expect(policy.shouldNegotiateHotPreview(const KernelCapabilities.minimal()), isFalse);
+      expect(
+        policy.shouldNegotiateHotPreview(
+          const KernelCapabilities(miniAppRpcTools: true, miniAppHotPreview: false),
+        ),
+        isFalse,
+      );
+      expect(
+        policy.shouldNegotiateHotPreview(
+          const KernelCapabilities(miniAppRpcTools: false, miniAppHotPreview: true),
+        ),
+        isFalse,
+      );
+    });
+
+    test('GenericMiniAppKernelBridgePolicy formats CustomCore messages with zero DSH leakage', () {
+      const customDescriptor = KernelRuntimeDescriptor(
+        kernelId: 'custom-core',
+        displayName: 'CustomCore Runtime',
+        shortName: 'CustomCore',
+        configPathHint: '~/.custom-core/config.json',
+        installGuide: 'custom-core init',
+      );
+
+      const generic = GenericMiniAppKernelBridgePolicy.instance;
+      expect(generic.preferredRpcProtocols, ['miniapp:v2']);
+      expect(generic.primaryRpcProtocol, 'miniapp:v2');
+      expect(generic.supportsProtocol('miniapp:v2'), isTrue);
+      expect(generic.supportsProtocol('miniapp:v3'), isFalse);
+      expect(generic.selectBestProtocol(const ['miniapp:v3', 'miniapp:v2']), 'miniapp:v2');
+      expect(generic.selectBestProtocol(const ['miniapp:v3']), 'miniapp:v2');
+
+      final unavailableDefault = generic.formatToolsUnavailableMessage(customDescriptor);
+      expect(unavailableDefault, contains('CustomCore'));
+      expect(unavailableDefault.contains('DSH'), isFalse);
+
+      final unavailableWithDetail = generic.formatToolsUnavailableMessage(
+        customDescriptor,
+        detail: '直连模式只能生成草稿。',
+      );
+      expect(unavailableWithDetail, contains('CustomCore'));
+      expect(unavailableWithDetail, contains('直连模式只能生成草稿'));
+      expect(unavailableWithDetail.contains('DSH'), isFalse);
+
+      final offlineFallback = generic.formatOfflineDraftFallbackMessage(customDescriptor);
+      expect(offlineFallback, contains('CustomCore'));
+      expect(offlineFallback.contains('DSH'), isFalse);
+
+      // Even DshMiniAppBridgePolicy derives brand text dynamically from descriptor.effectiveShortName.
+      final dshPolicyCustomMsg =
+          DshMiniAppBridgePolicy.instance.formatToolsUnavailableMessage(customDescriptor);
+      expect(dshPolicyCustomMsg, contains('CustomCore'));
+      expect(dshPolicyCustomMsg.contains('DSH'), isFalse);
+
+      // Non-DSH AgentKernelPort without explicit policy falls back to GenericMiniAppKernelBridgePolicy.
+      const AgentKernelPort altPort = _MockAltKernelAdapter();
+      expect(altPort.miniAppBridgePolicy, isA<GenericMiniAppKernelBridgePolicy>());
+    });
+
+    test('GrassBagController.checkMiniAppTools degrades gracefully when miniAppRpcTools is false', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      GrassBagStorage.instance.resetCacheForTest();
+      GrassBagController.disableAutoAppUpdateCheck = true;
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(appProvider.notifier);
+
+      const altKernel = _MockAltKernelAdapter();
+      expect(altKernel.capabilities.miniAppRpcTools, isFalse);
+      ctrl.state = ctrl.state.copyWith(kernel: altKernel);
+
+      final access = await ctrl.checkMiniAppTools();
+      expect(access.canBuild, isFalse);
+      expect(access.canInvoke, isFalse);
+      expect(access.message, contains('AltAgent'));
+      expect(access.message.contains('DSH'), isFalse);
+      expect(
+        access.message,
+        altKernel.miniAppBridgePolicy
+            .formatOfflineDraftFallbackMessage(altKernel.descriptor),
+      );
     });
   });
 }

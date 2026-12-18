@@ -23,8 +23,26 @@ const KernelRuntimeDescriptor kDshRuntimeDescriptor = KernelRuntimeDescriptor(
 );
 
 /// Full capability matrix advertised by the DSH adapter so the App unlocks all
-/// deep DSH optimizations while keeping UI/state kernel-agnostic.
-const KernelCapabilities kDshRuntimeCapabilities = KernelCapabilities.full();
+/// deep DSH optimizations (including Mini-App RPC tools, hot preview, offline
+/// validator, and skill auto-seeding) while keeping UI/state kernel-agnostic.
+const KernelCapabilities kDshRuntimeCapabilities = KernelCapabilities(
+  workspaceSearch: true,
+  streamingFollow: true,
+  turnQueueSteer: true,
+  subagentStreams: true,
+  dynamicModules: true,
+  schemaSettings: true,
+  localContainer: true,
+  mcpServers: true,
+  scheduledTasks: true,
+  sessionGoals: true,
+  encryptedCredentialVault: true,
+  sduiExtensions: true,
+  miniAppRpcTools: true,
+  miniAppHotPreview: true,
+  miniAppOfflineValidator: true,
+  miniAppSkillAutoSeed: true,
+);
 
 /// DSH runtime identity and version metadata helpers.
 class DshRuntimeDescriptor {

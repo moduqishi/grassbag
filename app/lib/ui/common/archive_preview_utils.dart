@@ -108,15 +108,49 @@ String _normalizeArchiveEntryPath(String rawPath) {
   return parts.join('/');
 }
 
+const int _kMaxSafeArchiveInt = 0x001FFFFFFFFFFFFF; // 2^53 - 1 (safe on 64-bit VM & JS)
+const int _kMaxTarMtimeSeconds = 8640000000000;
+const int _kMaxXlsxSheets = 32;
+const int _kMaxPptxSlides = 120;
+const int _kMaxXmlIndentDepth = 48;
+const int _kMaxPrettyXmlOutputChars = 2 * 1024 * 1024;
+final List<String> _kXmlIndents = List<String>.generate(
+  _kMaxXmlIndentDepth + 1,
+  (d) => '  ' * d,
+  growable: false,
+);
+
 int _readU16LE(Uint8List b, int off) => b[off] | (b[off + 1] << 8);
 
 int _readU32LE(Uint8List b, int off) =>
     (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) & 0xFFFFFFFF;
 
 int _readU64LE(Uint8List b, int off) {
+  if (off < 0 || off + 8 > b.length) return -1;
   final lo = _readU32LE(b, off);
   final hi = _readU32LE(b, off + 4);
+  // Reject negative signed 64-bit values and anything above 2^53 - 1 to avoid overflow.
+  if (hi > 0x001FFFFF) return -1;
   return hi * 4294967296 + lo;
+}
+
+int _tarPaddedSize(int size) {
+  if (size < 0 || size > _kMaxSafeArchiveInt - 511) return -1;
+  return ((size + 511) ~/ 512) * 512;
+}
+
+int _parseNonNegativeDecimal(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return -1;
+  var val = 0;
+  for (var i = 0; i < s.length; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu < 0x30 || cu > 0x39) return -1;
+    final digit = cu - 0x30;
+    if (val > (_kMaxSafeArchiveInt - digit) ~/ 10) return -1;
+    val = val * 10 + digit;
+  }
+  return val;
 }
 
 int? _dosDateTimeToMs(int dosTime, int dosDate) {
@@ -197,12 +231,16 @@ bool _looksLikeTarHeader(Uint8List b) {
 }
 
 int _parseTarOctal(Uint8List b, int start, int len) {
-  if (start + len > b.length) return 0;
-  if (len > 0 && (b[start] & 0x80) != 0) {
-    // GNU base-256 big-endian extension
+  if (start < 0 || len < 0 || start + len > b.length) return -1;
+  if (len == 0) return 0;
+  if ((b[start] & 0x80) != 0) {
+    // GNU base-256 big-endian extension: bit 6 (0x40) is the sign bit.
+    if ((b[start] & 0x40) != 0) return -1;
     var val = b[start] & 0x7F;
     for (var i = 1; i < len; i++) {
-      val = (val * 256) + b[start + i];
+      final byte = b[start + i];
+      if (val > (_kMaxSafeArchiveInt - byte) ~/ 256) return -1;
+      val = (val * 256) + byte;
     }
     return val;
   }
@@ -214,7 +252,15 @@ int _parseTarOctal(Uint8List b, int start, int len) {
   }
   final s = sb.toString().trim();
   if (s.isEmpty) return 0;
-  return int.tryParse(s, radix: 8) ?? 0;
+  var val = 0;
+  for (var i = 0; i < s.length; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu < 0x30 || cu > 0x37) return -1;
+    final digit = cu - 0x30;
+    if (val > (_kMaxSafeArchiveInt - digit) ~/ 8) return -1;
+    val = (val * 8) + digit;
+  }
+  return val;
 }
 
 String _readTarString(Uint8List b, int start, int len) {
@@ -240,19 +286,54 @@ bool _isZeroTarBlock(Uint8List b, int off) {
 
 Map<String, String> _parsePaxRecords(Uint8List slice) {
   final out = <String, String>{};
-  final str = utf8.decode(slice, allowMalformed: true);
+  final n = slice.length;
   var i = 0;
-  while (i < str.length) {
-    final sp = str.indexOf(' ', i);
-    if (sp < 0) break;
-    final len = int.tryParse(str.substring(i, sp));
-    if (len == null || len <= 0 || i + len > str.length) break;
-    final rec = str.substring(sp + 1, i + len).replaceFirst(RegExp(r'\n$'), '');
-    final eq = rec.indexOf('=');
-    if (eq > 0) {
-      out[rec.substring(0, eq)] = rec.substring(eq + 1);
+  while (i < n) {
+    var sp = i;
+    while (sp < n && slice[sp] != 0x20) {
+      sp++;
     }
-    i += len;
+    if (sp >= n || sp == i) break;
+
+    var len = 0;
+    var validLen = true;
+    final remaining = n - i;
+    for (var j = i; j < sp; j++) {
+      final b = slice[j];
+      if (b < 0x30 || b > 0x39) {
+        validLen = false;
+        break;
+      }
+      final digit = b - 0x30;
+      if (len > (remaining - digit) ~/ 10) {
+        validLen = false;
+        break;
+      }
+      len = len * 10 + digit;
+    }
+    final prefixLen = sp - i;
+    if (!validLen || len <= prefixLen || len > remaining) break;
+
+    final recStart = sp + 1;
+    final recEnd = i + len;
+    var bodyEnd = recEnd;
+    if (bodyEnd > recStart && slice[bodyEnd - 1] == 0x0A) {
+      bodyEnd--;
+    }
+
+    var eq = -1;
+    for (var j = recStart; j < bodyEnd; j++) {
+      if (slice[j] == 0x3D) {
+        eq = j;
+        break;
+      }
+    }
+    if (eq > recStart) {
+      final key = utf8.decode(Uint8List.sublistView(slice, recStart, eq), allowMalformed: true);
+      final val = utf8.decode(Uint8List.sublistView(slice, eq + 1, bodyEnd), allowMalformed: true);
+      out[key] = val;
+    }
+    i = recEnd;
   }
   return out;
 }
@@ -284,7 +365,7 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b, {bool forImport
         b[locOff + 3] == 0x07) {
       final z64Off = _readU64LE(b, locOff + 8);
       if (z64Off >= 0 &&
-          z64Off + 56 <= b.length &&
+          z64Off <= b.length - 56 &&
           b[z64Off] == 0x50 &&
           b[z64Off + 1] == 0x4B &&
           b[z64Off + 2] == 0x06 &&
@@ -295,7 +376,7 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b, {bool forImport
     }
   }
 
-  if (cdOff < 0 || cdOff + cdSize > b.length) return null;
+  if (cdOff < 0 || cdSize < 0 || cdOff > b.length || cdSize > b.length - cdOff) return null;
   if (forImport &&
       (cdOff + cdSize != eocdOff ||
           _readU16LE(b, eocdOff + 4) != 0 ||
@@ -379,18 +460,26 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b, {bool forImport
           !seen.add(norm.toLowerCase())) {
         throw const FormatException('压缩包含不安全或重复路径');
       }
-      total += uncompSize;
       if (uncompSize < 0 ||
           compSize < 0 ||
           localOff < 0 ||
-          localOff + 30 > cdOff ||
-          localOff + 30 + _readU16LE(b, localOff + 26) + _readU16LE(b, localOff + 28) + compSize >
-              cdOff ||
+          localOff > cdOff - 30 ||
           uncompSize > 2 * 1024 * 1024 ||
-          total > 32 * 1024 * 1024 ||
           (isDir && uncompSize != 0)) {
         throw const FormatException('文件大小异常，单文件上限 2 MiB，解包总计上限 32 MiB');
       }
+      final localHeaderEnd =
+          localOff + 30 + _readU16LE(b, localOff + 26) + _readU16LE(b, localOff + 28);
+      if (localHeaderEnd > cdOff || compSize > cdOff - localHeaderEnd) {
+        throw const FormatException('文件大小异常，单文件上限 2 MiB，解包总计上限 32 MiB');
+      }
+      total += uncompSize;
+      if (total > 32 * 1024 * 1024) {
+        throw const FormatException('文件大小异常，单文件上限 2 MiB，解包总计上限 32 MiB');
+      }
+    } else if (uncompSize < 0 || compSize < 0 || localOff < 0) {
+      pos = nextPos;
+      continue;
     }
     if (norm.isNotEmpty) {
       final parts = norm.split('/');
@@ -438,7 +527,8 @@ Map<String, Uint8List> readCheckedScriptZip(Uint8List bytes,
     final e = record.entry;
     final off = record.localHeaderOffset;
     if (off < end ||
-        off + 30 > bytes.length ||
+        off < 0 ||
+        off > bytes.length - 30 ||
         _readU32LE(bytes, off) != 0x04034b50 ||
         _readU16LE(bytes, off + 6) != record.flags ||
         _readU16LE(bytes, off + 8) != record.method) {
@@ -446,9 +536,14 @@ Map<String, Uint8List> readCheckedScriptZip(Uint8List bytes,
     }
     final nameEnd = off + 30 + _readU16LE(bytes, off + 26);
     final dataOffset = nameEnd + _readU16LE(bytes, off + 28);
+    if (nameEnd > bytes.length ||
+        dataOffset > bytes.length ||
+        e.compressedSize < 0 ||
+        e.compressedSize > bytes.length - dataOffset) {
+      throw const FormatException('ZIP 文件名或长度不匹配');
+    }
     end = dataOffset + e.compressedSize;
-    if (end > bytes.length ||
-        utf8.decode(Uint8List.sublistView(bytes, off + 30, nameEnd)) != record.rawName) {
+    if (utf8.decode(Uint8List.sublistView(bytes, off + 30, nameEnd)) != record.rawName) {
       throw const FormatException('ZIP 文件名或长度不匹配');
     }
     final compressed = Uint8List.sublistView(bytes, dataOffset, end);
@@ -493,25 +588,39 @@ ArchiveListing _parseTarBytesListing(
     final prefix = _readTarString(tarBytes, off + 345, 155);
     off += 512;
 
-    final padded = ((size + 511) ~/ 512) * 512;
-    if (off + size > tarBytes.length) break;
+    if (size < 0 || size > tarBytes.length - off) break;
+    final headerPadded = _tarPaddedSize(size);
+    if (headerPadded < 0) break;
 
     if (typeFlag == 0x4C /* L: GNU LongName */) {
       pendingLongName = _readTarString(tarBytes, off, size);
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
     if (typeFlag == 0x78 /* x: PAX */) {
       pendingPax = _parsePaxRecords(Uint8List.sublistView(tarBytes, off, off + size));
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
     if (typeFlag == 0x67 /* g: PAX global */) {
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
 
-    final effSize = int.tryParse(pendingPax?['size'] ?? '') ?? size;
+    var effSize = size;
+    final paxSizeRaw = pendingPax?['size'];
+    if (paxSizeRaw != null) {
+      final parsedPaxSize = _parseNonNegativeDecimal(paxSizeRaw);
+      if (parsedPaxSize < 0) break;
+      effSize = parsedPaxSize;
+    }
+    if (effSize < 0 || effSize > tarBytes.length - off) break;
+    final effPadded = _tarPaddedSize(effSize);
+    if (effPadded < 0) break;
+
     final combined = pendingPax?['path'] ??
         pendingLongName ??
         (prefix.isNotEmpty ? '$prefix/$rawName' : rawName);
@@ -523,7 +632,9 @@ ArchiveListing _parseTarBytesListing(
     final norm = _normalizeArchiveEntryPath(combined);
     if (norm.isNotEmpty && (isDir || isRegular)) {
       totalEntries++;
-      if (!isDir) totalSize += effSize;
+      if (!isDir && effSize > 0 && totalSize <= _kMaxSafeArchiveInt - effSize) {
+        totalSize += effSize;
+      }
       if (entries.length < maxEntries) {
         final parts = norm.split('/');
         entries.add(
@@ -533,14 +644,15 @@ ArchiveListing _parseTarBytesListing(
             isDir: isDir,
             size: isDir ? 0 : effSize,
             compressedSize: isDir ? 0 : effSize,
-            modifiedAtMs: mtime > 0 ? mtime * 1000 : null,
+            modifiedAtMs: mtime > 0 && mtime <= _kMaxTarMtimeSeconds ? mtime * 1000 : null,
           ),
         );
       } else {
         truncated = true;
       }
     }
-    off += padded;
+    if (effPadded > tarBytes.length - off) break;
+    off += effPadded;
   }
 
   return ArchiveListing(
@@ -569,25 +681,39 @@ Uint8List? _extractTarEntryFromBytes(Uint8List tarBytes, String targetPath, int 
     final prefix = _readTarString(tarBytes, off + 345, 155);
     off += 512;
 
-    final padded = ((size + 511) ~/ 512) * 512;
-    if (off + size > tarBytes.length) break;
+    if (size < 0 || size > tarBytes.length - off) break;
+    final headerPadded = _tarPaddedSize(size);
+    if (headerPadded < 0) break;
 
     if (typeFlag == 0x4C) {
       pendingLongName = _readTarString(tarBytes, off, size);
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
     if (typeFlag == 0x78) {
       pendingPax = _parsePaxRecords(Uint8List.sublistView(tarBytes, off, off + size));
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
     if (typeFlag == 0x67) {
-      off += padded;
+      if (headerPadded > tarBytes.length - off) break;
+      off += headerPadded;
       continue;
     }
 
-    final effSize = int.tryParse(pendingPax?['size'] ?? '') ?? size;
+    var effSize = size;
+    final paxSizeRaw = pendingPax?['size'];
+    if (paxSizeRaw != null) {
+      final parsedPaxSize = _parseNonNegativeDecimal(paxSizeRaw);
+      if (parsedPaxSize < 0) break;
+      effSize = parsedPaxSize;
+    }
+    if (effSize < 0 || effSize > tarBytes.length - off) break;
+    final effPadded = _tarPaddedSize(effSize);
+    if (effPadded < 0) break;
+
     final combined = pendingPax?['path'] ??
         pendingLongName ??
         (prefix.isNotEmpty ? '$prefix/$rawName' : rawName);
@@ -597,10 +723,11 @@ Uint8List? _extractTarEntryFromBytes(Uint8List tarBytes, String targetPath, int 
     final isRegular = typeFlag == 0 || typeFlag == 0x30 || typeFlag == 0x37;
     final norm = _normalizeArchiveEntryPath(combined);
     if (isRegular && norm == normTarget) {
-      if (effSize > maxBytes || off + effSize > tarBytes.length) return null;
+      if (effSize < 0 || effSize > maxBytes || effSize > tarBytes.length - off) return null;
       return Uint8List.fromList(Uint8List.sublistView(tarBytes, off, off + effSize));
     }
-    off += padded;
+    if (effPadded > tarBytes.length - off) break;
+    off += effPadded;
   }
   return null;
 }
@@ -658,8 +785,13 @@ ArchiveListing parseArchiveBytes(
     var totalComp = 0;
     for (final r in records) {
       if (!r.entry.isDir) {
-        totalSize += r.entry.size;
-        totalComp += r.entry.compressedSize;
+        if (r.entry.size > 0 && totalSize <= _kMaxSafeArchiveInt - r.entry.size) {
+          totalSize += r.entry.size;
+        }
+        if (r.entry.compressedSize > 0 &&
+            totalComp <= _kMaxSafeArchiveInt - r.entry.compressedSize) {
+          totalComp += r.entry.compressedSize;
+        }
       }
     }
     final sorted = _sortArchiveEntries(records.map((r) => r.entry).toList());
@@ -754,6 +886,43 @@ ArchiveListing parseArchiveBytes(
   );
 }
 
+Uint8List? _extractZipRecordBytes(
+  Uint8List archiveBytes,
+  _ZipInternalRecord match, {
+  int maxBytes = 8 * 1024 * 1024,
+}) {
+  if (match.entry.encrypted) return null;
+  if (match.entry.size < 0 || match.entry.size > maxBytes) return null;
+  final off = match.localHeaderOffset;
+  if (off < 0 || off > archiveBytes.length - 30) return null;
+  if (archiveBytes[off] != 0x50 ||
+      archiveBytes[off + 1] != 0x4B ||
+      archiveBytes[off + 2] != 0x03 ||
+      archiveBytes[off + 3] != 0x04) {
+    return null;
+  }
+  final localNameLen = _readU16LE(archiveBytes, off + 26);
+  final localExtraLen = _readU16LE(archiveBytes, off + 28);
+  final headerLen = 30 + localNameLen + localExtraLen;
+  if (headerLen > archiveBytes.length - off) return null;
+  final dataOff = off + headerLen;
+  final compSize = match.entry.compressedSize;
+  if (compSize < 0 ||
+      dataOff < 0 ||
+      dataOff > archiveBytes.length ||
+      compSize > archiveBytes.length - dataOff) {
+    return null;
+  }
+  final compSlice = Uint8List.sublistView(archiveBytes, dataOff, dataOff + compSize);
+  if (match.method == 0) {
+    return Uint8List.fromList(compSlice);
+  }
+  if (match.method == 8) {
+    return inflateRawBytes(compSlice, maxBytes: maxBytes);
+  }
+  return null;
+}
+
 /// Pure-Dart single-entry extractor for in-memory ZIP / TAR / TAR.GZ / GZIP archives.
 Uint8List? extractArchiveEntryBytes(
   Uint8List archiveBytes,
@@ -774,29 +943,8 @@ Uint8List? extractArchiveEntryBytes(
         break;
       }
     }
-    if (match == null || match.entry.encrypted) return null;
-    if (match.entry.size > maxBytes) return null;
-    final off = match.localHeaderOffset;
-    if (off < 0 || off + 30 > archiveBytes.length) return null;
-    if (archiveBytes[off] != 0x50 ||
-        archiveBytes[off + 1] != 0x4B ||
-        archiveBytes[off + 2] != 0x03 ||
-        archiveBytes[off + 3] != 0x04) {
-      return null;
-    }
-    final localNameLen = _readU16LE(archiveBytes, off + 26);
-    final localExtraLen = _readU16LE(archiveBytes, off + 28);
-    final dataOff = off + 30 + localNameLen + localExtraLen;
-    final compSize = match.entry.compressedSize;
-    if (dataOff < 0 || dataOff + compSize > archiveBytes.length) return null;
-    final compSlice = Uint8List.sublistView(archiveBytes, dataOff, dataOff + compSize);
-    if (match.method == 0) {
-      return Uint8List.fromList(compSlice);
-    }
-    if (match.method == 8) {
-      return inflateRawBytes(compSlice, maxBytes: maxBytes);
-    }
-    return null;
+    if (match == null) return null;
+    return _extractZipRecordBytes(archiveBytes, match, maxBytes: maxBytes);
   }
 
   if (_isGzipMagic(archiveBytes)) {
@@ -1071,23 +1219,56 @@ int _excelColRefToIndex(String ref) {
   return math.max(0, col - 1);
 }
 
+final RegExp _xlsxSiRe = RegExp(r'<si\b[^>]*>([\s\S]*?)</si>');
+final RegExp _xlsxTRe = RegExp(r'<t\b[^>]*>([\s\S]*?)</t>');
+final RegExp _xlsxRelRe = RegExp(r'<Relationship\b([^>]+)/?>');
+final RegExp _xlsxIdAttrRe = RegExp(r'Id="([^"]+)"');
+final RegExp _xlsxTargetAttrRe = RegExp(r'Target="([^"]+)"');
+final RegExp _xlsxLeadingSlashRe = RegExp(r'^/+');
+final RegExp _xlsxSheetRe = RegExp(r'<sheet\b([^>]+)/?>');
+final RegExp _xlsxNameAttrRe = RegExp(r'name="([^"]+)"');
+final RegExp _xlsxRIdAttrRe = RegExp(r'(?:r:)?id="([^"]+)"');
+final RegExp _xlsxFallbackSheetPathRe =
+    RegExp(r'^xl/worksheets/sheet\d+\.xml$', caseSensitive: false);
+final RegExp _xlsxRowRe = RegExp(r'<row\b[^>]*>([\s\S]*?)</row>');
+final RegExp _xlsxCellRe = RegExp(r'<c\b([^>]*)>([\s\S]*?)</c>');
+final RegExp _xlsxCellRefRe = RegExp(r'r="([A-Za-z]+\d+)"');
+final RegExp _xlsxCellTypeRe = RegExp(r't="([^"]+)"');
+final RegExp _xlsxValRe = RegExp(r'<v\b[^>]*>([\s\S]*?)</v>');
+
 /// Extracts multi-sheet tables from an `.xlsx` workbook purely in Dart.
 List<XlsxSheetData> extractXlsxSheets(
   Uint8List xlsxBytes, {
   int maxRows = 250,
   int maxCols = 36,
+  int maxSheets = _kMaxXlsxSheets,
 }) {
-  final listing = parseArchiveBytes(xlsxBytes, filename: 'workbook.xlsx');
-  if (listing.format != 'zip') return const [];
+  if (!_isZipMagic(xlsxBytes) || maxSheets <= 0) return const [];
+  final records = _parseZipCentralDirectory(xlsxBytes);
+  if (records == null || records.isEmpty) return const [];
+
+  final recordByPath = <String, _ZipInternalRecord>{};
+  for (final r in records) {
+    if (!r.entry.isDir) {
+      recordByPath.putIfAbsent(r.entry.path, () => r);
+    }
+  }
+  Uint8List? readZipEntry(String entryPath, {int maxBytes = 8 * 1024 * 1024}) {
+    final norm = _normalizeArchiveEntryPath(entryPath);
+    if (norm.isEmpty) return null;
+    final rec = recordByPath[norm];
+    if (rec == null) return null;
+    return _extractZipRecordBytes(xlsxBytes, rec, maxBytes: maxBytes);
+  }
 
   // 1. Parse sharedStrings.xml if present.
   final sharedStrings = <String>[];
-  final ssBytes = extractArchiveEntryBytes(xlsxBytes, 'xl/sharedStrings.xml', maxBytes: 8 * 1024 * 1024);
+  final ssBytes = readZipEntry('xl/sharedStrings.xml', maxBytes: 8 * 1024 * 1024);
   if (ssBytes != null && ssBytes.isNotEmpty) {
     final ssXml = utf8.decode(ssBytes, allowMalformed: true);
-    for (final si in RegExp(r'<si\b[^>]*>([\s\S]*?)</si>').allMatches(ssXml)) {
+    for (final si in _xlsxSiRe.allMatches(ssXml)) {
       final sb = StringBuffer();
-      for (final t in RegExp(r'<t\b[^>]*>([\s\S]*?)</t>').allMatches(si.group(1) ?? '')) {
+      for (final t in _xlsxTRe.allMatches(si.group(1) ?? '')) {
         sb.write(_unescapeXmlEntities(t.group(1) ?? ''));
       }
       sharedStrings.add(sb.toString());
@@ -1096,40 +1277,40 @@ List<XlsxSheetData> extractXlsxSheets(
 
   // 2. Map sheet names to worksheet XML paths via workbook.xml + workbook.xml.rels.
   final relIdToTarget = <String, String>{};
-  final relsBytes = extractArchiveEntryBytes(xlsxBytes, 'xl/_rels/workbook.xml.rels');
+  final relsBytes = readZipEntry('xl/_rels/workbook.xml.rels');
   if (relsBytes != null) {
     final relsXml = utf8.decode(relsBytes, allowMalformed: true);
-    for (final rel in RegExp(r'<Relationship\b([^>]+)/?>').allMatches(relsXml)) {
+    for (final rel in _xlsxRelRe.allMatches(relsXml)) {
       final attrs = rel.group(1) ?? '';
-      final id = RegExp(r'Id="([^"]+)"').firstMatch(attrs)?.group(1);
-      final target = RegExp(r'Target="([^"]+)"').firstMatch(attrs)?.group(1);
+      final id = _xlsxIdAttrRe.firstMatch(attrs)?.group(1);
+      final target = _xlsxTargetAttrRe.firstMatch(attrs)?.group(1);
       if (id != null && target != null) {
-        final clean = target.replaceFirst(RegExp(r'^/+'), '');
+        final clean = target.replaceFirst(_xlsxLeadingSlashRe, '');
         relIdToTarget[id] = clean.startsWith('xl/') ? clean : 'xl/$clean';
       }
     }
   }
 
   final sheetSpecs = <({String name, String path})>[];
-  final wbBytes = extractArchiveEntryBytes(xlsxBytes, 'xl/workbook.xml');
+  final wbBytes = readZipEntry('xl/workbook.xml');
   if (wbBytes != null) {
     final wbXml = utf8.decode(wbBytes, allowMalformed: true);
     var idx = 0;
-    for (final sh in RegExp(r'<sheet\b([^>]+)/?>').allMatches(wbXml)) {
+    for (final sh in _xlsxSheetRe.allMatches(wbXml)) {
       idx++;
       final attrs = sh.group(1) ?? '';
       final name = _unescapeXmlEntities(
-        RegExp(r'name="([^"]+)"').firstMatch(attrs)?.group(1) ?? 'Sheet$idx',
+        _xlsxNameAttrRe.firstMatch(attrs)?.group(1) ?? 'Sheet$idx',
       );
-      final rId = RegExp(r'(?:r:)?id="([^"]+)"').firstMatch(attrs)?.group(1);
+      final rId = _xlsxRIdAttrRe.firstMatch(attrs)?.group(1);
       final target = (rId != null ? relIdToTarget[rId] : null) ?? 'xl/worksheets/sheet$idx.xml';
       sheetSpecs.add((name: name, path: target));
     }
   }
 
   if (sheetSpecs.isEmpty) {
-    final fallback = listing.entries
-        .where((e) => !e.isDir && RegExp(r'^xl/worksheets/sheet\d+\.xml$', caseSensitive: false).hasMatch(e.path))
+    final fallback = _sortArchiveEntries(records.map((r) => r.entry).toList())
+        .where((e) => !e.isDir && _xlsxFallbackSheetPathRe.hasMatch(e.path))
         .toList();
     for (var i = 0; i < fallback.length; i++) {
       sheetSpecs.add((name: 'Sheet${i + 1}', path: fallback[i].path));
@@ -1137,38 +1318,40 @@ List<XlsxSheetData> extractXlsxSheets(
   }
 
   final sheets = <XlsxSheetData>[];
-  for (final spec in sheetSpecs) {
-    final wsBytes = extractArchiveEntryBytes(xlsxBytes, spec.path, maxBytes: 8 * 1024 * 1024);
+  final sheetCap = math.min(sheetSpecs.length, maxSheets);
+  for (var i = 0; i < sheetCap; i++) {
+    final spec = sheetSpecs[i];
+    final wsBytes = readZipEntry(spec.path, maxBytes: 8 * 1024 * 1024);
     if (wsBytes == null || wsBytes.isEmpty) continue;
     final wsXml = utf8.decode(wsBytes, allowMalformed: true);
     final rows = <List<String>>[];
     var truncated = false;
-    for (final rowMatch in RegExp(r'<row\b[^>]*>([\s\S]*?)</row>').allMatches(wsXml)) {
+    for (final rowMatch in _xlsxRowRe.allMatches(wsXml)) {
       if (rows.length >= maxRows) {
         truncated = true;
         break;
       }
       final rowBody = rowMatch.group(1) ?? '';
       final cells = <String>[];
-      for (final cMatch in RegExp(r'<c\b([^>]*)>([\s\S]*?)</c>').allMatches(rowBody)) {
+      for (final cMatch in _xlsxCellRe.allMatches(rowBody)) {
         final attrs = cMatch.group(1) ?? '';
         final body = cMatch.group(2) ?? '';
-        final ref = RegExp(r'r="([A-Za-z]+\d+)"').firstMatch(attrs)?.group(1);
+        final ref = _xlsxCellRefRe.firstMatch(attrs)?.group(1);
         final colIdx = ref != null ? _excelColRefToIndex(ref) : cells.length;
         if (colIdx >= maxCols) continue;
         while (cells.length <= colIdx) {
           cells.add('');
         }
-        final type = RegExp(r't="([^"]+)"').firstMatch(attrs)?.group(1) ?? '';
+        final type = _xlsxCellTypeRe.firstMatch(attrs)?.group(1) ?? '';
         String val = '';
         if (type == 'inlineStr') {
           final sb = StringBuffer();
-          for (final t in RegExp(r'<t\b[^>]*>([\s\S]*?)</t>').allMatches(body)) {
+          for (final t in _xlsxTRe.allMatches(body)) {
             sb.write(_unescapeXmlEntities(t.group(1) ?? ''));
           }
           val = sb.toString();
         } else {
-          final rawV = RegExp(r'<v\b[^>]*>([\s\S]*?)</v>').firstMatch(body)?.group(1) ?? '';
+          final rawV = _xlsxValRe.firstMatch(body)?.group(1) ?? '';
           if (type == 's') {
             final idx = int.tryParse(rawV.trim());
             val = (idx != null && idx >= 0 && idx < sharedStrings.length) ? sharedStrings[idx] : rawV;
@@ -1201,38 +1384,50 @@ class PptxSlideData {
   final List<String> lines;
 }
 
-/// Extracts numbered slides with titles & bullet lines from a `.pptx` deck.
-List<PptxSlideData> extractPptxSlides(Uint8List pptxBytes) {
-  final listing = parseArchiveBytes(pptxBytes, filename: 'deck.pptx');
-  if (listing.format != 'zip') return const [];
+final RegExp _pptxSlidePathRe = RegExp(r'^ppt/slides/slide(\d+)\.xml$', caseSensitive: false);
+final RegExp _pptxShapeRe = RegExp(r'<p:sp\b[^>]*>([\s\S]*?)</p:sp>');
+final RegExp _pptxTitlePhRe = RegExp(r'<p:ph\b[^>]*type="(?:title|ctrTitle)"');
+final RegExp _pptxParaRe = RegExp(r'<a:p\b[^>]*>([\s\S]*?)</a:p>');
+final RegExp _pptxTextRe = RegExp(r'<a:t\b[^>]*>([\s\S]*?)</a:t>');
 
-  final slideEntries = <({int num, String path})>[];
-  final re = RegExp(r'^ppt/slides/slide(\d+)\.xml$', caseSensitive: false);
-  for (final e in listing.entries) {
+/// Extracts numbered slides with titles & bullet lines from a `.pptx` deck.
+List<PptxSlideData> extractPptxSlides(
+  Uint8List pptxBytes, {
+  int maxSlides = _kMaxPptxSlides,
+}) {
+  if (!_isZipMagic(pptxBytes) || maxSlides <= 0) return const [];
+  final records = _parseZipCentralDirectory(pptxBytes);
+  if (records == null || records.isEmpty) return const [];
+
+  final seenPaths = <String>{};
+  final slideEntries = <({int num, _ZipInternalRecord record})>[];
+  for (final r in records) {
+    final e = r.entry;
     if (e.isDir) continue;
-    final m = re.firstMatch(e.path);
-    if (m != null) {
-      slideEntries.add((num: int.tryParse(m.group(1)!) ?? 0, path: e.path));
+    final m = _pptxSlidePathRe.firstMatch(e.path);
+    if (m != null && seenPaths.add(e.path)) {
+      slideEntries.add((num: int.tryParse(m.group(1)!) ?? 0, record: r));
     }
   }
   slideEntries.sort((a, b) => a.num.compareTo(b.num));
 
   final slides = <PptxSlideData>[];
-  for (final s in slideEntries) {
-    final bytes = extractArchiveEntryBytes(pptxBytes, s.path, maxBytes: 4 * 1024 * 1024);
+  final slideCap = math.min(slideEntries.length, maxSlides);
+  for (var i = 0; i < slideCap; i++) {
+    final s = slideEntries[i];
+    final bytes = _extractZipRecordBytes(pptxBytes, s.record, maxBytes: 4 * 1024 * 1024);
     if (bytes == null || bytes.isEmpty) continue;
     final xml = utf8.decode(bytes, allowMalformed: true);
     String title = '';
     final lines = <String>[];
 
-    for (final sp in RegExp(r'<p:sp\b[^>]*>([\s\S]*?)</p:sp>').allMatches(xml)) {
+    for (final sp in _pptxShapeRe.allMatches(xml)) {
       final spBody = sp.group(1) ?? '';
-      final isTitleShape =
-          RegExp(r'<p:ph\b[^>]*type="(?:title|ctrTitle)"').hasMatch(spBody);
+      final isTitleShape = _pptxTitlePhRe.hasMatch(spBody);
       final shapeParas = <String>[];
-      for (final p in RegExp(r'<a:p\b[^>]*>([\s\S]*?)</a:p>').allMatches(spBody)) {
+      for (final p in _pptxParaRe.allMatches(spBody)) {
         final pb = StringBuffer();
-        for (final t in RegExp(r'<a:t\b[^>]*>([\s\S]*?)</a:t>').allMatches(p.group(1) ?? '')) {
+        for (final t in _pptxTextRe.allMatches(p.group(1) ?? '')) {
           pb.write(_unescapeXmlEntities(t.group(1) ?? ''));
         }
         final text = pb.toString().trim();
@@ -1259,6 +1454,9 @@ List<PptxSlideData> extractPptxSlides(Uint8List pptxBytes) {
   }
   return slides;
 }
+
+bool _isAsciiLetter(int cu) => (cu >= 0x41 && cu <= 0x5A) || (cu >= 0x61 && cu <= 0x7A);
+bool _isAsciiDigit(int cu) => cu >= 0x30 && cu <= 0x39;
 
 /// Converts basic RTF markup into clean readable plain text.
 String extractRtfPlainText(String rtf) {
@@ -1333,25 +1531,25 @@ String extractRtfPlainText(String rtf) {
       }
       // Control word `[a-zA-Z]+(-?\d+)? ?`
       final start = i;
-      while (i < n && RegExp(r'[a-zA-Z]').hasMatch(rtf[i])) {
+      while (i < n && _isAsciiLetter(rtf.codeUnitAt(i))) {
         i++;
       }
       final word = rtf.substring(start, i);
       var numStr = '';
-      if (i < n && (rtf[i] == '-' || RegExp(r'\d').hasMatch(rtf[i]))) {
+      if (i < n && (rtf.codeUnitAt(i) == 0x2D /* - */ || _isAsciiDigit(rtf.codeUnitAt(i)))) {
         final ns = i;
         i++;
-        while (i < n && RegExp(r'\d').hasMatch(rtf[i])) {
+        while (i < n && _isAsciiDigit(rtf.codeUnitAt(i))) {
           i++;
         }
         numStr = rtf.substring(ns, i);
       }
-      if (i < n && rtf[i] == ' ') i++;
+      if (i < n && rtf.codeUnitAt(i) == 0x20) i++;
 
       if (skipDestinations.contains(word)) {
         skip = true;
       } else if (word == 'uc') {
-        uc = int.tryParse(numStr) ?? 1;
+        uc = (int.tryParse(numStr) ?? 1).clamp(0, 32);
       } else if (word == 'u' && numStr.isNotEmpty) {
         var code = int.tryParse(numStr) ?? 0;
         if (code < 0) code += 65536;
@@ -1409,13 +1607,19 @@ String? prettyFormatXml(String raw) {
   var depth = 0;
   var i = 0;
   while (i < tokens.length) {
+    if (out.length >= _kMaxPrettyXmlOutputChars) {
+      out.writeln('<!-- … XML 格式化输出已达安全上限，其余内容已截断 -->');
+      break;
+    }
     final tok = tokens[i].trim();
     if (tok.startsWith('</')) {
       depth = math.max(0, depth - 1);
-      out.writeln('${'  ' * depth}$tok');
+      final indentDepth = depth.clamp(0, _kMaxXmlIndentDepth);
+      out.writeln('${_kXmlIndents[indentDepth]}$tok');
       i++;
       continue;
     }
+    final indentDepth = depth.clamp(0, _kMaxXmlIndentDepth);
     final isSelfClosing = tok.endsWith('/>') ||
         tok.startsWith('<?') ||
         tok.startsWith('<!');
@@ -1426,17 +1630,17 @@ String? prettyFormatXml(String raw) {
           tokens[i + 2].trim().startsWith('</')) {
         final inner = tokens[i + 1].trim();
         if (!inner.contains('\n') && inner.length <= 120) {
-          out.writeln('${'  ' * depth}$tok$inner${tokens[i + 2].trim()}');
+          out.writeln('${_kXmlIndents[indentDepth]}$tok$inner${tokens[i + 2].trim()}');
           i += 3;
           continue;
         }
       }
-      out.writeln('${'  ' * depth}$tok');
+      out.writeln('${_kXmlIndents[indentDepth]}$tok');
       depth++;
       i++;
       continue;
     }
-    out.writeln('${'  ' * depth}$tok');
+    out.writeln('${_kXmlIndents[indentDepth]}$tok');
     i++;
   }
   final res = out.toString().trimRight();

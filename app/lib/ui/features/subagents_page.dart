@@ -10,9 +10,17 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
+import 'subagent_topology_tree.dart';
 
 class SubagentsPage extends ConsumerStatefulWidget {
-  const SubagentsPage({super.key});
+  const SubagentsPage({
+    super.key,
+    this.initialViewMode = SubagentViewMode.topology,
+    this.parentIdBySubagentId = const {},
+  });
+
+  final SubagentViewMode initialViewMode;
+  final Map<String, String?> parentIdBySubagentId;
 
   @override
   ConsumerState<SubagentsPage> createState() => _SubagentsPageState();
@@ -20,10 +28,12 @@ class SubagentsPage extends ConsumerStatefulWidget {
 
 class _SubagentsPageState extends ConsumerState<SubagentsPage> {
   bool _initialLoading = false;
+  late SubagentViewMode _viewMode;
 
   @override
   void initState() {
     super.initState();
+    _viewMode = widget.initialViewMode;
     final initState = ref.read(appProvider);
     if (initState.subagents.isEmpty &&
         initState.connectionPhase == ConnectionPhase.connected) {
@@ -40,7 +50,15 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
   }
 
   void _openPromptSheet(BuildContext context, SubagentItem sub) {
-    if (!ref.read(appProvider).isDshConnected) {
+    final current = ref.read(appProvider);
+    if (!current.kernel.capabilities.subagentStreams) {
+      ref.read(appProvider.notifier).showToast(
+            '当前内核未启用子代理实时交互能力',
+            tone: ToastTone.warn,
+          );
+      return;
+    }
+    if (!current.isDshConnected) {
       ref.read(appProvider.notifier).showToast(
             '当前未连接主机，请先恢复连接后再发送补充指令',
             tone: ToastTone.warn,
@@ -93,6 +111,11 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
           subagents: s.subagents,
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
+          sessionBranches: s.sessionBranches,
+          activeSessionId: s.activeSessionId,
+          supportsSubagentStreams: s.kernel.capabilities.subagentStreams,
+          kernelShortName: s.kernel.descriptor.effectiveShortName,
+          modelName: s.modelName,
         ),
       ),
     );
@@ -103,9 +126,56 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
     final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
-    final runningCount = state.subagents
-        .where((s) => s.status.toLowerCase() == 'running')
-        .length;
+    final supportsSubagentStreams = state.kernel.capabilities.subagentStreams;
+    final kernelShortName = state.kernel.descriptor.effectiveShortName;
+    final telemetrySummary = SubagentTelemetrySummary.fromItems(state.subagents);
+    final runningCount = telemetrySummary.running;
+
+    String? activeSessionTitle;
+    if (state.activeSessionId != null) {
+      for (final s in state.sessions) {
+        if (s.id == state.activeSessionId && s.title.trim().isNotEmpty) {
+          activeSessionTitle = s.title.trim();
+          break;
+        }
+      }
+    }
+    activeSessionTitle ??=
+        (state.parentSessionTitle != null && state.parentSessionTitle!.trim().isNotEmpty)
+            ? state.parentSessionTitle!.trim()
+            : null;
+
+    Future<void> handleInterrupt(SubagentItem sub) async {
+      final ok = await showGrassBagConfirmDialog(
+        context,
+        title: '中断子代理「${sub.name}」？',
+        message: '确定强制中断该正在执行的子代理任务吗？',
+        confirmLabel: '确认中断',
+        isDestructive: true,
+      );
+      if (ok) ctrl.interruptSubagent(sub.id);
+    }
+
+    void handlePrompt(SubagentItem sub) {
+      if (!supportsSubagentStreams) return;
+      if (!state.isDshConnected) {
+        ctrl.showToast(
+          '当前未连接主机，无法向子代理发送补充指令',
+          tone: ToastTone.warn,
+        );
+        return;
+      }
+      _openPromptSheet(context, sub);
+    }
+
+    void handleInspect(SubagentItem sub) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      ctrl.openSubagentSession(
+        sub.id,
+        childTitle: sub.name,
+        worktree: sub.worktreeBranch,
+      );
+    }
 
     return GrassBagGlassPage(
       child: Scaffold(
@@ -158,53 +228,62 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                   ),
                                 ),
                               if (state.subagents.isNotEmpty)
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(bottom: 12),
+                                    child: SubagentTelemetryBar(
+                                      summary: telemetrySummary,
+                                      mode: _viewMode,
+                                      supportsStreams: supportsSubagentStreams,
+                                      kernelDisplayName: kernelShortName,
+                                      onModeChanged: (next) {
+                                        if (_viewMode != next) {
+                                          setState(() => _viewMode = next);
+                                        }
+                                      },
+                                    ),
+                                  ),
+                                ),
+                              if (state.subagents.isNotEmpty &&
+                                  _viewMode == SubagentViewMode.topology)
+                                SliverToBoxAdapter(
+                                  child: SubagentTopologyTree(
+                                    items: state.subagents,
+                                    supportsStreams: supportsSubagentStreams,
+                                    parentIdBySubagentId: widget.parentIdBySubagentId,
+                                    sessionBranches: state.sessionBranches,
+                                    rootSessionId: state.activeSessionId,
+                                    rootAgentTitle: activeSessionTitle,
+                                    rootAgentModel: state.modelName,
+                                    isConnected: state.isDshConnected,
+                                    onPrompt: handlePrompt,
+                                    onInterrupt: handleInterrupt,
+                                    onInspect: handleInspect,
+                                  ),
+                                ),
+                              if (state.subagents.isNotEmpty &&
+                                  _viewMode == SubagentViewMode.list)
                                 SliverList.builder(
                                   itemCount: state.subagents.length,
                                   itemBuilder: (_, idx) {
                                     final sub = state.subagents[idx];
+                                    final stKind = classifySubagentStatus(sub.status);
+                                    final canPrompt = supportsSubagentStreams &&
+                                        (stKind == SubagentNodeStatusKind.running ||
+                                            stKind == SubagentNodeStatusKind.waiting);
+                                    final canInterrupt = supportsSubagentStreams &&
+                                        state.isDshConnected &&
+                                        stKind == SubagentNodeStatusKind.running;
                                     return Padding(
                                       padding: const EdgeInsets.only(bottom: 12),
                                       child: RepaintBoundary(
                                         child: SubagentLineageCard(
                                           item: sub,
-                                          onPrompt: (sub.status.toLowerCase() == 'running' ||
-                                                  sub.status.toLowerCase() == 'pending' ||
-                                                  sub.status.toLowerCase() == 'queued' ||
-                                                  sub.status.toLowerCase() == 'waiting')
-                                              ? () {
-                                                  if (!state.isDshConnected) {
-                                                    ctrl.showToast(
-                                                      '当前未连接主机，无法向子代理发送补充指令',
-                                                      tone: ToastTone.warn,
-                                                    );
-                                                    return;
-                                                  }
-                                                  _openPromptSheet(context, sub);
-                                                }
-                                              : null,
-                                          onInterrupt: (state.isDshConnected &&
-                                                  sub.status.toLowerCase() == 'running')
-                                              ? () async {
-                                                  final ok = await showGrassBagConfirmDialog(
-                                                    context,
-                                                    title: '中断子代理「${sub.name}」？',
-                                                    message: '确定强制中断该正在执行的子代理任务吗？',
-                                                    confirmLabel: '确认中断',
-                                                    isDestructive: true,
-                                                  );
-                                                  if (ok) ctrl.interruptSubagent(sub.id);
-                                                }
-                                              : null,
+                                          onPrompt: canPrompt ? () => handlePrompt(sub) : null,
+                                          onInterrupt:
+                                              canInterrupt ? () => unawaited(handleInterrupt(sub)) : null,
                                           onInspect: sub.id.trim().isNotEmpty
-                                              ? () {
-                                                  Navigator.of(context)
-                                                      .popUntil((route) => route.isFirst);
-                                                  ctrl.openSubagentSession(
-                                                    sub.id,
-                                                    childTitle: sub.name,
-                                                    worktree: sub.worktreeBranch,
-                                                  );
-                                                }
+                                              ? () => handleInspect(sub)
                                               : null,
                                         ),
                                       ),

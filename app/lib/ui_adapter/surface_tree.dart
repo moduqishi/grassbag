@@ -1,7 +1,301 @@
+import 'dart:ui' show Brightness, Color;
+
+import 'mini_app_theme.dart';
+
 /// The render boundary. No Flutter/Swift types, credentials, interpreter
 /// objects, executable strings, or presentation callbacks in the wire map.
 /// This is independent of the public mini-app *authoring* schema.
 const gbSurfaceVersion = 1;
+
+final RegExp _hexRgbRe = RegExp(r'^#[0-9A-Fa-f]{6}$');
+
+/// Lightweight, immutable, wire-safe theme metadata carried optionally on
+/// [GbSurfaceTree] for Apple SwiftUI Native Surface passthrough.
+///
+/// All fields default to `null`. When omitted (or all `null`), [GbSurfaceTree]
+/// omits the `'theme'` key completely from serialized wire/JSON maps to ensure
+/// 100% zero-breaking compatibility with legacy Apple SwiftUI runners.
+final class GbSurfaceThemeMeta {
+  const GbSurfaceThemeMeta({
+    this.themePreset,
+    this.accentHex,
+    this.surfaceStyle,
+    this.colorScheme,
+    this.highContrast,
+    this.reduceMotion,
+  });
+
+  /// Preset identifier (e.g. `'liquidGlass'`, `'solidNative'`).
+  final String? themePreset;
+
+  /// Canonical `#RRGGBB` primary accent color.
+  final String? accentHex;
+
+  /// Surface material treatment (e.g. `'liquidGlass'`, `'frosted'`, `'solid'`, `'outlined'`).
+  final String? surfaceStyle;
+
+  /// Color scheme hint (`'light'`, `'dark'`, or `'system'`).
+  final String? colorScheme;
+
+  /// Optional accessibility high-contrast hint.
+  final bool? highContrast;
+
+  /// Optional accessibility reduce-motion hint.
+  final bool? reduceMotion;
+
+  /// Presets that current Apple SwiftUI Native Surface can render faithfully.
+  static const Set<MiniAppThemePreset> nativeSupportedPresets = {
+    MiniAppThemePreset.liquidGlass,
+    MiniAppThemePreset.solidNative,
+  };
+
+  /// Surface styles supported by current Apple SwiftUI Native Surface materials.
+  static const Set<MiniAppSurfaceStyle> nativeSupportedSurfaceStyles = {
+    MiniAppSurfaceStyle.liquidGlass,
+    MiniAppSurfaceStyle.frosted,
+    MiniAppSurfaceStyle.solid,
+  };
+
+  /// Bounds for native-compatible radius scaling (encompasses `solidNative` 0.9
+  /// and `liquidGlass` 1.0 while falling back on extreme custom scales).
+  static const double kMinNativeRadiusScale = 0.85;
+  static const double kMaxNativeRadiusScale = 1.15;
+
+  /// Bounds for native-compatible typography scaling.
+  static const double kMinNativeTypographyScale = 0.95;
+  static const double kMaxNativeTypographyScale = 1.05;
+
+  bool get isEmpty =>
+      themePreset == null &&
+      accentHex == null &&
+      surfaceStyle == null &&
+      colorScheme == null &&
+      highContrast == null &&
+      reduceMotion == null;
+
+  /// Formats [color] into canonical uppercase `#RRGGBB`.
+  static String toHexRgb(Color color) {
+    final r = (color.r * 255).round().clamp(0, 255);
+    final g = (color.g * 255).round().clamp(0, 255);
+    final b = (color.b * 255).round().clamp(0, 255);
+    final rr = r.toRadixString(16).padLeft(2, '0').toUpperCase();
+    final gg = g.toRadixString(16).padLeft(2, '0').toUpperCase();
+    final bb = b.toRadixString(16).padLeft(2, '0').toUpperCase();
+    return '#$rr$gg$bb';
+  }
+
+  /// Parses a hex/CSS/named accent string into canonical `#RRGGBB`, or `null`.
+  static String? normalizeAccentHex(String? raw, {bool isDark = false}) {
+    final parsed = MiniAppThemeColorUtils.parseColor(raw, isDark: isDark);
+    return parsed == null ? null : toHexRgb(parsed);
+  }
+
+  static MiniAppBackgroundType _defaultBackgroundTypeFor(
+    MiniAppThemePreset preset,
+  ) =>
+      switch (preset) {
+        MiniAppThemePreset.solidNative => MiniAppBackgroundType.solid,
+        _ => MiniAppBackgroundType.ambientGradient,
+      };
+
+  /// Determines whether a Mini-App theme configuration and/or resolved theme can
+  /// be rendered faithfully by the current Apple Native SwiftUI Surface.
+  ///
+  /// Returns `false` (triggering whole-page Flutter Impeller fallback) when the
+  /// theme uses custom/editorial/minimal presets, custom palette overrides,
+  /// non-default canvas backgrounds, non-system font families, unsupported
+  /// surface styles (such as `outlined`), or extreme radius/typography scaling.
+  static bool canRenderNatively(
+    MiniAppThemeConfig? config, {
+    MiniAppThemeData? resolvedTheme,
+  }) {
+    if (config == null && resolvedTheme == null) return true;
+
+    if (config != null) {
+      if (!nativeSupportedPresets.contains(config.preset)) return false;
+
+      if (config.surfaceStyle != null &&
+          !nativeSupportedSurfaceStyles.contains(config.surfaceStyle)) {
+        return false;
+      }
+
+      if (config.lightPalette != null && !config.lightPalette!.isEmpty) {
+        return false;
+      }
+      if (config.darkPalette != null && !config.darkPalette!.isEmpty) {
+        return false;
+      }
+
+      final bg = config.background;
+      if (bg != null) {
+        if (bg.imageAsset != null && bg.imageAsset!.trim().isNotEmpty) {
+          return false;
+        }
+        if (bg.light != null && !bg.light!.isEmpty) return false;
+        if (bg.dark != null && !bg.dark!.isEmpty) return false;
+        if (bg.type != _defaultBackgroundTypeFor(config.preset)) return false;
+      }
+
+      if (config.fontFamily != null &&
+          config.fontFamily != MiniAppFontFamily.system) {
+        return false;
+      }
+
+      if (config.radiusScale != null) {
+        final r = config.radiusScale!;
+        if (!r.isFinite ||
+            r < kMinNativeRadiusScale ||
+            r > kMaxNativeRadiusScale) {
+          return false;
+        }
+      }
+
+      if (config.typographyScale != null) {
+        final t = config.typographyScale!;
+        if (!t.isFinite ||
+            t < kMinNativeTypographyScale ||
+            t > kMaxNativeTypographyScale) {
+          return false;
+        }
+      }
+    }
+
+    if (resolvedTheme != null) {
+      if (!nativeSupportedPresets.contains(resolvedTheme.preset)) return false;
+
+      if (!nativeSupportedSurfaceStyles.contains(resolvedTheme.surfaceStyle) ||
+          !nativeSupportedSurfaceStyles
+              .contains(resolvedTheme.requestedSurfaceStyle)) {
+        return false;
+      }
+
+      if (resolvedTheme.fontFamily != MiniAppFontFamily.system) return false;
+
+      final bgAsset = resolvedTheme.surface.backgroundImageAsset;
+      if (bgAsset != null && bgAsset.trim().isNotEmpty) return false;
+
+      if (resolvedTheme.surface.backgroundType !=
+          _defaultBackgroundTypeFor(resolvedTheme.preset)) {
+        return false;
+      }
+
+      final r = resolvedTheme.radiusScale;
+      if (!r.isFinite ||
+          r < kMinNativeRadiusScale ||
+          r > kMaxNativeRadiusScale) {
+        return false;
+      }
+
+      final t = resolvedTheme.typographyScale;
+      if (!t.isFinite ||
+          t < kMinNativeTypographyScale ||
+          t > kMaxNativeTypographyScale) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /// Extracts wire-safe metadata from a resolved [MiniAppThemeData].
+  factory GbSurfaceThemeMeta.fromMiniAppTheme(MiniAppThemeData theme) {
+    return GbSurfaceThemeMeta(
+      themePreset: theme.preset.name,
+      accentHex: toHexRgb(theme.colors.primary),
+      surfaceStyle: theme.surfaceStyle.name,
+      colorScheme: theme.isDark ? 'dark' : 'light',
+      highContrast: theme.highContrast,
+      reduceMotion: theme.reduceMotion,
+    );
+  }
+
+  /// Extracts wire-safe metadata from a declarative [MiniAppThemeConfig].
+  factory GbSurfaceThemeMeta.fromMiniAppThemeConfig(MiniAppThemeConfig config) {
+    final safe = config.sanitized();
+    final isDark = safe.colorScheme == MiniAppColorSchemePreference.dark;
+    final resolved = MiniAppThemeResolver.resolve(
+      config: safe,
+      hostBrightness: isDark ? Brightness.dark : Brightness.light,
+    );
+    return GbSurfaceThemeMeta(
+      themePreset: safe.preset.name,
+      accentHex: toHexRgb(resolved.colors.primary),
+      surfaceStyle: (safe.surfaceStyle ?? resolved.surfaceStyle).name,
+      colorScheme: safe.colorScheme.name,
+    );
+  }
+
+  /// Resolves optional passthrough metadata from [config] and/or [resolvedTheme].
+  /// Returns `null` when both inputs are absent so legacy wire output stays identical.
+  static GbSurfaceThemeMeta? resolve({
+    MiniAppThemeConfig? config,
+    MiniAppThemeData? resolvedTheme,
+  }) {
+    if (resolvedTheme != null) {
+      return GbSurfaceThemeMeta.fromMiniAppTheme(resolvedTheme);
+    }
+    if (config != null) {
+      return GbSurfaceThemeMeta.fromMiniAppThemeConfig(config);
+    }
+    return null;
+  }
+
+  /// Parses a serialized wire map back into [GbSurfaceThemeMeta], or `null` if empty/invalid.
+  static GbSurfaceThemeMeta? fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final preset = raw['preset'] is String ? raw['preset'] as String : null;
+    final accent =
+        raw['accentHex'] is String ? raw['accentHex'] as String : null;
+    final surface =
+        raw['surfaceStyle'] is String ? raw['surfaceStyle'] as String : null;
+    final scheme =
+        raw['colorScheme'] is String ? raw['colorScheme'] as String : null;
+    final hc = raw['highContrast'] is bool ? raw['highContrast'] as bool : null;
+    final rm = raw['reduceMotion'] is bool ? raw['reduceMotion'] as bool : null;
+    final meta = GbSurfaceThemeMeta(
+      themePreset: preset,
+      accentHex: accent,
+      surfaceStyle: surface,
+      colorScheme: scheme,
+      highContrast: hc,
+      reduceMotion: rm,
+    );
+    return meta.isEmpty ? null : meta;
+  }
+
+  /// Deterministic, compact wire map skipping all `null` fields.
+  Map<String, Object> toMap() => {
+        if (themePreset != null) 'preset': themePreset!,
+        if (accentHex != null) 'accentHex': accentHex!.toUpperCase(),
+        if (surfaceStyle != null) 'surfaceStyle': surfaceStyle!,
+        if (colorScheme != null) 'colorScheme': colorScheme!,
+        if (highContrast != null) 'highContrast': highContrast!,
+        if (reduceMotion != null) 'reduceMotion': reduceMotion!,
+      };
+
+  Map<String, Object> toJson() => toMap();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GbSurfaceThemeMeta &&
+          themePreset == other.themePreset &&
+          accentHex?.toUpperCase() == other.accentHex?.toUpperCase() &&
+          surfaceStyle == other.surfaceStyle &&
+          colorScheme == other.colorScheme &&
+          highContrast == other.highContrast &&
+          reduceMotion == other.reduceMotion;
+
+  @override
+  int get hashCode => Object.hash(
+        themePreset,
+        accentHex?.toUpperCase(),
+        surfaceStyle,
+        colorScheme,
+        highContrast,
+        reduceMotion,
+      );
+}
 
 enum GbElement {
   page,
@@ -105,7 +399,27 @@ final class GbElementNode {
 /// Reject the entire scene on incompatibility. Never silently omit just
 /// a permission prompt, a control, or an unrecognized script modifier.
 final class GbSurfaceTree {
-  GbSurfaceTree(this.root) {
+  GbSurfaceTree(this.root, {GbSurfaceThemeMeta? theme})
+      : theme = (theme == null || theme.isEmpty) ? null : theme {
+    if (this.theme != null) {
+      final t = this.theme!;
+      bool validToken(String? s) =>
+          s == null || (s.isNotEmpty && s.length <= 64);
+      if (!validToken(t.themePreset) ||
+          !validToken(t.surfaceStyle) ||
+          !validToken(t.colorScheme)) {
+        throw const FormatException('invalid theme metadata');
+      }
+      if (t.accentHex != null && !_hexRgbRe.hasMatch(t.accentHex!)) {
+        throw const FormatException('invalid theme accentHex');
+      }
+      if (t.colorScheme != null &&
+          t.colorScheme != 'light' &&
+          t.colorScheme != 'dark' &&
+          t.colorScheme != 'system') {
+        throw const FormatException('invalid theme colorScheme');
+      }
+    }
     var units = 0;
     void visit(GbElementNode node, int depth, bool enabled) {
       final key = node.id.value;
@@ -142,8 +456,32 @@ final class GbSurfaceTree {
   }
 
   final GbElementNode root;
+  final GbSurfaceThemeMeta? theme;
   final nodes = <GbNodeId, GbElementNode>{};
   final _enabled = <GbNodeId>{};
+
+  String? get themePreset => theme?.themePreset;
+  String? get accentHex => theme?.accentHex;
+  String? get surfaceStyle => theme?.surfaceStyle;
+  String? get colorScheme => theme?.colorScheme;
+  bool? get highContrast => theme?.highContrast;
+  bool? get reduceMotion => theme?.reduceMotion;
+
+  /// Serializes the root node wire map, appending the optional `'theme'` block
+  /// ONLY when [theme] is non-null and non-empty (zero extra keys for legacy callers).
+  Map<String, Object> toWire() {
+    final map = root.toWire();
+    final themeMap = theme?.toMap();
+    if (themeMap != null && themeMap.isNotEmpty) {
+      map['theme'] = themeMap;
+    }
+    return map;
+  }
+
+  Map<String, Object> toMap() => toWire();
+
+  Map<String, Object> toJson() => toWire();
+
   bool dispatch(GbNodeId id, GbInput event, Object? value) {
     final node = nodes[id];
     if (node == null || !_enabled.contains(id) || !node.accepts(event, value)) {

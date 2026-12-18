@@ -488,8 +488,16 @@ void main() {
         },
       );
       expect(builtinPatch.isValid, isTrue);
-      expect(builtinPatch.replaceNamespace, isTrue);
+      expect(builtinPatch.replaceNamespace, isFalse);
       expect(builtinPatch.usedPerModelOverrides, isTrue);
+      expect(builtinPatch.mutationOps.length, 1);
+      expect(builtinPatch.mutationOps.single.kind, FormMutationOpKind.set);
+      expect(
+        builtinPatch.mutationOps.single.path,
+        ['providers', 'openai', 'modelOverrides', 'gpt-5'],
+      );
+      // Backward-compatible merged snapshot remains available for legacy callers.
+      expect(builtinPatch.replacementValue, isNotNull);
 
       final openaiCfg =
           (builtinPatch.replacementValue!['providers'] as Map)['openai'] as Map;
@@ -852,7 +860,19 @@ void main() {
         providerId: 'relay-a',
         currentNamespaceValue: piAiValue,
       );
-      expect(credPatch.replaceNamespace, isTrue);
+      expect(credPatch.replaceNamespace, isFalse);
+      expect(
+        credPatch.mutationOps.map((o) => o.path.join('.')).toSet(),
+        {'providers.relay-a.baseURL', 'providers.relay-a.apiKeyEnv'},
+      );
+      expect(
+        credPatch.mutationOps.firstWhere((o) => o.path.last == 'baseURL').value,
+        'https://proxy.example/v1',
+      );
+      expect(
+        credPatch.mutationOps.firstWhere((o) => o.path.last == 'apiKeyEnv').value,
+        'PROXY_KEY',
+      );
       expect(
         ((credPatch.replacementValue!['providers'] as Map)['relay-a'] as Map)['baseURL'],
         'https://proxy.example/v1',

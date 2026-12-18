@@ -172,6 +172,21 @@ class KernelRuntimeDescriptor {
   String get effectiveShortName =>
       shortName.trim().isNotEmpty ? shortName.trim() : displayName;
 
+  /// Canonical registry package name extracted from [versionSpec], stripping
+  /// any trailing `@<version>` tag while preserving scoped `@scope/name` specs.
+  String get effectivePackageName {
+    final spec = versionSpec.trim();
+    if (spec.isEmpty) return '';
+    if (spec.startsWith('@')) {
+      final slashIdx = spec.indexOf('/');
+      if (slashIdx < 0) return spec;
+      final atAfterScope = spec.indexOf('@', slashIdx + 1);
+      return atAfterScope > 0 ? spec.substring(0, atAfterScope).trim() : spec;
+    }
+    final atIdx = spec.indexOf('@');
+    return atIdx > 0 ? spec.substring(0, atIdx).trim() : spec;
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -875,12 +890,16 @@ class ProviderDeletePatch {
     required this.replacementValue,
     this.changed = false,
     this.removedCredentialEnvRef = '',
+    this.replaceNamespace = false,
+    this.mutationOps = const [],
   });
 
   final String targetNamespace;
   final Map<String, dynamic> replacementValue;
   final bool changed;
   final String removedCredentialEnvRef;
+  final bool replaceNamespace;
+  final List<FormMutationOp> mutationOps;
 }
 
 dynamic _deepCopyFormValue(dynamic src) {

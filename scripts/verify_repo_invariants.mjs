@@ -2,11 +2,12 @@
 /**
  * 离线仓库不变量守卫（GrassBag Repo Invariants Guard）
  *
- * 零外部依赖、纯静态离线校验以下 4 类已发生过回归的高危仓库不变量：
+ * 零外部依赖、纯静态离线校验以下 5 类已发生过回归的高危仓库不变量：
  *   1. GitHub Actions 工作流完整性（SHA 锁定格式、禁用失效 SHA、YAML 基本结构合法）
  *   2. 运行时锁文件元数据完整性（runtime/runtime-lock.json & runtime/ios-runtime-lock.json）
  *   3. Android / iOS 运行时打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除守卫
  *   4. AndroidManifest.xml 安全基线守卫（定时闹钟与开机广播接收器隔离）
+ *   5. 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 直接耦合 DSH/Cordis）
  *
  * 用法：
  *   node scripts/verify_repo_invariants.mjs [--root <repoRoot>]
@@ -1186,12 +1187,358 @@ export function checkAndroidManifestSecurity(rootDir = ROOT_DIR) {
   return violations;
 }
 
+/**
+ * 5. 内核连接层架构边界守卫（Kernel Boundary Invariant Guard）
+ *
+ * 红线：围绕 DSH 深度优化但严禁在连接层之外硬耦合。
+ * - `app/lib/ui/**`、`app/lib/state/**`、`app/lib/services/**`（自动跳过 `app/lib/kernel/**`）
+ *   及内核抽象契约文件（`agent_kernel_port.dart` / `kernel_models.dart`）：
+ *   5a. 禁止直接 `import`/`export` 具体 DSH 适配器（`.../kernel/dsh/...`），仅极少数过渡入口允许显式登记；
+ *   5b. 禁止在已解耦模块与任何新创建文件中引入 DSH/Cordis/Schemastery 私有协议字面量。
+ */
+export const KERNEL_BOUNDARY_SCAN_DIRS = [
+  'app/lib/ui',
+  'app/lib/state',
+  'app/lib/services',
+];
+
+export const KERNEL_CONTRACT_FILES = [
+  'app/lib/kernel/agent_kernel_port.dart',
+  'app/lib/kernel/kernel_models.dart',
+];
+
+export const FORBIDDEN_KERNEL_PROTOCOL_LITERALS = [
+  '@deepseek-ai/dsh',
+  '%40deepseek-ai%2Fdsh',
+  'llm-pi-ai',
+  'llm-deepseek',
+  'llm-deepseek-account',
+  'llm-commandcode',
+  'dsh-auth-',
+  'gbridge-lan-auth-',
+  'cordis_run',
+  'mcp-manager',
+  'modelOverrides',
+  'agent-preset-registry',
+  'agent-default-model',
+  'bash-sandbox',
+  'ui-settings-account',
+  'ui-chat',
+  'ui-conversation',
+  'ui-theme',
+  'session-log-deepseek',
+  'subagent-model-selection-settings',
+  'agent-loop',
+  'customProviders',
+  'THINKING_LEVELS',
+  '~/.dsh/',
+];
+
+/**
+ * 极少数允许直接引用 `kernel/dsh/` 的过渡入口白名单（三期清理前不得扩增）。
+ */
+export const LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST = new Map([
+  [
+    'app/lib/state/dsh_catalog.dart',
+    '兼容 re-export 壳（保持旧 `import dsh_catalog.dart` 零破坏，待三期退场）',
+  ],
+  [
+    'app/lib/state/app_state.dart',
+    '应用组合根（Composition Root），绑定默认内核实现 `kDefaultAgentKernel = DshKernelAdapter.instance`',
+  ],
+  [
+    'app/lib/ui/sdui/schemastery_form.dart',
+    '一期过渡兼容导出（服务 `part schema_surface.dart` 及既有测试兼容符号，待三期退场）',
+  ],
+]);
+
+/**
+ * 三期清理前尚未迁移的既有文件按字面量精确登记白名单（按文件+字面量收紧，
+ * 既保护当前 main CI，又防止白名单文件新增任何新的私有协议耦合）。
+ */
+export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
+  [
+    'app/lib/ui/chat/composer_bar.dart',
+    {
+      literals: new Set(['ui-conversation']),
+      reason: '三期待收口：读取对话偏好命名空间待迁移至 KernelSettingsPort',
+    },
+  ],
+  [
+    'app/lib/ui/chat/turn_process_widget.dart',
+    {
+      literals: new Set(['@deepseek-ai/dsh', 'ui-chat']),
+      reason: '三期待收口：注释中提及上游包名，待清理',
+    },
+  ],
+  [
+    'app/lib/ui/common/grassbag_sheets.dart',
+    {
+      literals: new Set(['~/.dsh/']),
+      reason: '三期待收口：局域网配对令牌路径提示待读取 descriptor.configPathHint',
+    },
+  ],
+  [
+    'app/lib/ui/features/presets_manager_page.dart',
+    {
+      literals: new Set(['@deepseek-ai/dsh']),
+      reason: '三期待收口：YAML 示例占位文本待迁出至内核适配层',
+    },
+  ],
+  [
+    'app/lib/ui/settings/settings_page.dart',
+    {
+      literals: new Set(['@deepseek-ai/dsh', 'mcp-manager', 'agent-loop', '~/.dsh/']),
+      reason: '三期待收口：主设置页残留命名空间/安装提示待迁移至 AgentKernelPort',
+    },
+  ],
+  [
+    'app/lib/ui/web/remote_web_login_page.dart',
+    {
+      literals: new Set(['dsh-auth-']),
+      reason: '三期待收口：Web 登录页文档注释待清理',
+    },
+  ],
+  [
+    'app/lib/ui/web/web_ssl_utils.dart',
+    {
+      literals: new Set(['dsh-auth-']),
+      reason: '三期待收口：Web Cookie 默认前缀待改为注入 KernelAuthPolicy',
+    },
+  ],
+  [
+    'app/lib/state/domain_models.dart',
+    {
+      literals: new Set(['@deepseek-ai/dsh', 'mcp-manager']),
+      reason: '三期待收口：数据模型文档注释待改为内核无关描述',
+    },
+  ],
+]);
+
+function walkDartFiles(absDir, out = []) {
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    return out;
+  }
+  const entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const absPath = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      walkDartFiles(absPath, out);
+    } else if (entry.isFile() && entry.name.endsWith('.dart')) {
+      out.push(absPath);
+    }
+  }
+  return out;
+}
+
+function maskDartCommentsPreservingLines(source) {
+  let out = '';
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTripleSingle = false;
+  let inTripleDouble = false;
+
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    const tri = source.slice(i, i + 3);
+
+    if (inTripleSingle) {
+      if (tri === "'''") {
+        out += tri;
+        i += 3;
+        inTripleSingle = false;
+      } else if (ch === '\\' && i + 1 < source.length) {
+        out += source.slice(i, i + 2);
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+      }
+      continue;
+    }
+    if (inTripleDouble) {
+      if (tri === '"""') {
+        out += tri;
+        i += 3;
+        inTripleDouble = false;
+      } else if (ch === '\\' && i + 1 < source.length) {
+        out += source.slice(i, i + 2);
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source.slice(i, i + 2);
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+        if (ch === "'" || ch === '\n') inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source.slice(i, i + 2);
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+        if (ch === '"' || ch === '\n') inDouble = false;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      if (i < source.length) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+
+    if (tri === "'''") {
+      inTripleSingle = true;
+      out += tri;
+      i += 3;
+    } else if (tri === '"""') {
+      inTripleDouble = true;
+      out += tri;
+      i += 3;
+    } else if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i += 1;
+    } else if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      i += 1;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+export function checkKernelBoundary(rootDir = ROOT_DIR) {
+  const violations = [];
+  const appLibDir = path.join(rootDir, 'app', 'lib');
+
+  if (!fs.existsSync(appLibDir) || !fs.statSync(appLibDir).isDirectory()) {
+    violations.push({
+      rule: 'kernel-boundary',
+      file: 'app/lib',
+      line: 1,
+      message: '缺少 app/lib 目录，无法执行内核连接层边界静态校验',
+      fix: '确认仓库包含 app/lib 目录及 Dart 源码文件。',
+    });
+    return violations;
+  }
+
+  const targetFiles = [];
+  const seenRel = new Set();
+
+  for (const relDir of KERNEL_BOUNDARY_SCAN_DIRS) {
+    const absDir = path.join(rootDir, relDir);
+    for (const absFile of walkDartFiles(absDir)) {
+      const file = relPath(rootDir, absFile);
+      // 自动跳过 app/lib/kernel/**（由具体内核适配层承接私有协议细节）
+      if (file.startsWith('app/lib/kernel/')) continue;
+      if (!seenRel.has(file)) {
+        seenRel.add(file);
+        targetFiles.push({ absFile, file, isContract: false });
+      }
+    }
+  }
+
+  for (const contractRel of KERNEL_CONTRACT_FILES) {
+    const absFile = path.join(rootDir, contractRel);
+    if (fs.existsSync(absFile) && fs.statSync(absFile).isFile() && !seenRel.has(contractRel)) {
+      seenRel.add(contractRel);
+      targetFiles.push({ absFile, file: contractRel, isContract: true });
+    }
+  }
+
+  targetFiles.sort((a, b) => a.file.localeCompare(b.file));
+
+  const dshImportRe = /\b(?:import|export)\s+(['"])((?:[^'"]*\/)?kernel\/dsh\/[^'"]*)\1/g;
+  const contractDshImportRe = /\b(?:import|export)\s+(['"])((?:[^'"]*\/)?dsh\/[^'"]*)\1/g;
+
+  for (const { absFile, file, isContract } of targetFiles) {
+    const raw = fs.readFileSync(absFile, 'utf8');
+    const codeOnly = maskDartCommentsPreservingLines(raw);
+
+    // 5a. 禁止绕过连接层直接导入具体 DSH 适配器
+    if (!LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST.has(file)) {
+      const re = isContract ? contractDshImportRe : dshImportRe;
+      re.lastIndex = 0;
+      let match;
+      while ((match = re.exec(codeOnly)) !== null) {
+        const importPath = match[2];
+        const line = lineNumberAtOffset(codeOnly, match.index);
+        violations.push({
+          rule: 'kernel-boundary',
+          file,
+          line,
+          message: `禁止绕过内核连接层直接导入/导出具体 DSH 适配器 "${importPath}"`,
+          fix: '请改为依赖 `app/lib/kernel/agent_kernel_port.dart` 或 `app/lib/kernel/kernel_models.dart`，通过 `state.kernel` / `AgentKernelPort` 注入内核能力。',
+        });
+      }
+    }
+
+    // 5b. 禁止在已解耦模块与任何新文件中引入 DSH/Cordis 私有字面量
+    const legacyLiteralEntry = LEGACY_KERNEL_LITERAL_ALLOWLIST.get(file);
+    for (const literal of FORBIDDEN_KERNEL_PROTOCOL_LITERALS) {
+      if (legacyLiteralEntry && legacyLiteralEntry.literals.has(literal)) {
+        continue;
+      }
+      const idx = raw.indexOf(literal);
+      if (idx !== -1) {
+        const line = lineNumberAtOffset(raw, idx);
+        violations.push({
+          rule: 'kernel-boundary',
+          file,
+          line,
+          message: `禁止在连接层之外硬编码 DSH/Cordis 私有协议字面量 "${literal}"`,
+          fix: '将内核私有包名、命名空间、Cookie 前缀或路径规则收口到 `app/lib/kernel/dsh/*.dart`，并通过 `AgentKernelPort` / `KernelRuntimeDescriptor` 访问。',
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function verifyRepoInvariants(rootDir = ROOT_DIR) {
   const checks = {
     workflows: checkWorkflows(rootDir),
     runtimeLocks: checkRuntimeLocks(rootDir),
     gbridgeAssets: checkGbridgeAssetSync(rootDir),
     androidManifest: checkAndroidManifestSecurity(rootDir),
+    kernelBoundary: checkKernelBoundary(rootDir),
   };
 
   const violations = [
@@ -1199,6 +1546,7 @@ export function verifyRepoInvariants(rootDir = ROOT_DIR) {
     ...checks.runtimeLocks,
     ...checks.gbridgeAssets,
     ...checks.androidManifest,
+    ...checks.kernelBoundary,
   ];
 
   return {
@@ -1240,6 +1588,7 @@ function main() {
         '  ✓ 运行时锁文件元数据完整性（runtime-lock.json / ios-runtime-lock.json）',
         '  ✓ Android/iOS 打包脚本与 packages/dsh-gbridge 核心资产同步及 *.test.mjs 排除',
         '  ✓ AndroidManifest.xml 安全基线（GrassBagScheduleAlarmReceiver / GrassBagBootReceiver）',
+        '  ✓ 内核连接层架构边界守卫（禁止 UI/State/Services 绕过 AgentKernelPort 硬耦合 DSH/Cordis）',
       ].join('\n') + '\n',
     );
     return;

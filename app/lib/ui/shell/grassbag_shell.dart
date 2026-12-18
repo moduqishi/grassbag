@@ -32,7 +32,9 @@ import '../chat/chat_message_viewport.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
+import '../command/command_palette_shortcut.dart';
 import '../common/android_runtime_action.dart';
+import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import '../detail/session_detail_page.dart';
@@ -384,7 +386,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _dismissKeyboardAndPopovers();
     if (openInStudioIde) {
       Navigator.of(context).push(
-        GrassBagPageRoute<void>(
+        GrassBagAdaptivePageRoute<void>(
           builder: (_) => MiniAppStudioIdePage(
             initialPackage: pkg,
             onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
@@ -394,7 +396,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => GbMiniAppHostRunner(
           package: pkg,
           fromChat: fromChat,
@@ -1161,7 +1163,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       unawaited(
         Navigator.of(context)
             .push(
-              GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+              GrassBagAdaptivePageRoute<void>(builder: (_) => const JobsPage()),
             )
             .whenComplete(() {
               _jobsRouteOpen = false;
@@ -2362,12 +2364,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   void _openTerminal() {
     _composerFocus.unfocus();
-    Navigator.of(context).push(GrassBagPageRoute<void>(builder: (_) => const TerminalPage()));
+    Navigator.of(context).push(GrassBagAdaptivePageRoute<void>(builder: (_) => const TerminalPage()));
   }
 
   void _openWebUi() {
     _composerFocus.unfocus();
-    Navigator.of(context).push(GrassBagPageRoute<void>(builder: (_) => const OfficialWebPage()));
+    Navigator.of(context).push(GrassBagAdaptivePageRoute<void>(builder: (_) => const OfficialWebPage()));
   }
 
   void _openSettings({
@@ -2376,7 +2378,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }) {
     _composerFocus.unfocus();
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => SettingsPage(
           initialSection: initialSection,
           initialHostDetailId: hostDetailId,
@@ -2405,7 +2407,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (_) => SessionDetailContent(
           isTabletPane: false,
           initialTab: effectiveTab,
@@ -2414,7 +2416,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           onJumpToTurn: _jumpToTurnById,
           onOpenHostDetail: (id) {
             Navigator.of(context).pushReplacement(
-              GrassBagPageRoute<void>(
+              GrassBagAdaptivePageRoute<void>(
                 builder: (_) => SettingsPage(
                   initialSection: SettingsSection.hosts,
                   initialHostDetailId: id,
@@ -2428,10 +2430,43 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
   }
 
+  void _openCommandPalette() {
+    _dismissKeyboardAndPopovers();
+    final ctrl = CommandPaletteControllerScope.maybeOf(context) ??
+        CommandPaletteController.instance;
+    ctrl.open();
+  }
+
+  LiquidGlassSettings? _topChromeGlassOverride(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagGlassTier tier,
+  ) {
+    final eff = resolveEffectiveGlassTier(context, tier);
+    if (eff == GrassBagGlassTier.solid ||
+        GrassBagGlassConfig.useKyantLiquidEngine) {
+      return null;
+    }
+    final base = GrassBagGlassConfig.navBarSettings(
+      t,
+      eff,
+      opticalStrength: resolveAmbientGlassOpticalStrength(context),
+    );
+    return base.copyWith(
+      bodyMode: GlassBodyMode.clear,
+      glassColor: t.isDark
+          ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!
+              .withValues(alpha: 0.36)
+          : Colors.white.withValues(alpha: 0.50),
+      blur: 0.0,
+      shadow: const [],
+    );
+  }
+
   void _openAllFeatures() {
     _dismissKeyboardAndPopovers();
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(
+      GrassBagAdaptivePageRoute<void>(
         builder: (featCtx) => AllFeaturesPage(
           onOpenTerminal: () {
             Navigator.of(featCtx).pop();
@@ -2446,7 +2481,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openSettings(initialSection: SettingsSection.hosts);
           },
           onOpenPlugins: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const PluginsCenterPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const PluginsCenterPage()),
           ),
           onOpenPhoneControl: () {
             Navigator.of(featCtx).pop();
@@ -2457,10 +2492,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openWebUi();
           },
           onOpenSubagents: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SubagentsPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SubagentsPage()),
           ),
           onOpenSchedules: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SchedulesPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SchedulesPage()),
           ),
           onOpenJobs: () {
             if (_jobsRouteOpen) {
@@ -2472,7 +2507,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               unawaited(
                 Navigator.of(featCtx)
                     .pushReplacement(
-                      GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
+                      GrassBagAdaptivePageRoute<void>(builder: (_) => const JobsPage()),
                     )
                     .whenComplete(() {
                       _jobsRouteOpen = false;
@@ -2484,7 +2519,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             }
           },
           onOpenSdui: () => Navigator.of(featCtx).pushReplacement(
-            GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
+            GrassBagAdaptivePageRoute<void>(builder: (_) => const SduiExtensionsPage()),
           ),
         ),
       ),
@@ -3271,7 +3306,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // Dual-pane (Sidebar + Chat + Workbench) requires `>= 1140pt` via `GbViewportMetrics` so the
     // center chat stage and composer NEVER squish into a narrow strip!
     final canDualPane = metrics.canShowDualPanes;
-    final effectiveSidebarWidth = metrics.resolveSidebarWidth(shellSlice.tabletSidebarWidth);
+    final preferredSidebarWidth = (canDualPane &&
+            (shellSlice.tabletSidebarWidth - 280.0).abs() < 0.5)
+        ? 292.0
+        : shellSlice.tabletSidebarWidth;
+    final effectiveSidebarWidth = metrics.resolveSidebarWidth(preferredSidebarWidth);
     final effectiveWorkbenchWidth = metrics.resolveWorkbenchWidth(
       shellSlice.tabletWorkbenchWidth,
       sidebarOpen: shellSlice.tabletSidebarOpen,
@@ -3286,8 +3325,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       });
     }
     final hideCenterTitle = isTab && shellSlice.tabletSidebarOpen && shellSlice.isEmptyChat;
-    final showTopLeftBtn = !isTab || !shellSlice.tabletSidebarOpen;
+    // On Tablet/Pad, the top-left `sidebar.left` button (+ New Chat when collapsed) is
+    // permanently anchored at screen top-left above the split Row so it NEVER jumps when
+    // toggling the sidebar; on Phone, `showTopLeftBtn` remains inside `chatStage`.
+    final showTopLeftBtn = !isTab;
     final showTopRightBtn = !isTab || !effectiveTabWorkbenchOpen;
+    final chatLeftSafePad = (isTab && shellSlice.tabletSidebarOpen) ? 0.0 : leftSafePad;
 
     final remoteUsable = shellSlice.hostOnline && (shellSlice.hostBridged || shellSlice.hostDirectMode);
     final isHostTransientConnecting = shellSlice.connectionPhase == ConnectionPhase.connecting ||
@@ -3642,33 +3685,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       );
                       return Positioned(
                     top: barMetrics.headerTopOffset,
-                    left: 12 + leftSafePad,
+                    left: 12 + chatLeftSafePad,
                     right: 12 + rightSafePad,
                     child: SizedBox(
                       height: 44,
                       child: GrassBagGlassBarLayer(
                         tier: shellSlice.glassTier,
-                        settingsOverride: () {
-                          final eff = resolveEffectiveGlassTier(context, shellSlice.glassTier);
-                          if (eff == GrassBagGlassTier.solid ||
-                              GrassBagGlassConfig.useKyantLiquidEngine) {
-                            return null;
-                          }
-                          final base = GrassBagGlassConfig.navBarSettings(
-                            t,
-                            eff,
-                            opticalStrength: resolveAmbientGlassOpticalStrength(context),
-                          );
-                          return base.copyWith(
-                            bodyMode: GlassBodyMode.clear,
-                            glassColor: t.isDark
-                                ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!
-                                    .withValues(alpha: 0.36)
-                                : Colors.white.withValues(alpha: 0.50),
-                            blur: 0.0,
-                            shadow: const [],
-                          );
-                        }(),
+                        settingsOverride: _topChromeGlassOverride(
+                          context,
+                          t,
+                          shellSlice.glassTier,
+                        ),
                         child: LayoutBuilder(
                           builder: (_, barBox) {
                             // Exact Apple iOS NavigationBar symmetric Stack geometry:
@@ -3680,11 +3707,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             final showPhoneWorkbenchBtn = !isTab &&
                                 !shellSlice.isEmptyChat &&
                                 barBox.maxWidth >= 280.0;
-                            final leftChromeW = showTopLeftBtn
-                                ? ((isTab && !shellSlice.tabletSidebarOpen) ? 106.0 : 52.0)
-                                : 0.0;
+                            final leftChromeW = isTab
+                                ? (shellSlice.tabletSidebarOpen ? 0.0 : 106.0)
+                                : (showTopLeftBtn ? 52.0 : 0.0);
                             final rightChromeW = showTopRightBtn
-                                ? (showPhoneWorkbenchBtn ? 104.0 : 52.0)
+                                ? (isTab
+                                    ? 52.0
+                                    : (showPhoneWorkbenchBtn ? 104.0 : 52.0))
                                 : 0.0;
                             final sideClearance = math.max(leftChromeW, rightChromeW);
                             // Do not squeeze a title, live status and disclosure
@@ -4763,7 +4792,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   onTap: () async {
                                     if (isHtmlProxy && canWebLogin) {
                                       final cookie = await Navigator.of(context).push<String>(
-                                        GrassBagPageRoute<String>(
+                                        GrassBagAdaptivePageRoute<String>(
                                           builder: (_) => RemoteWebLoginPage(
                                             hostName: shellSlice.hostName,
                                             baseAddress: shellSlice.hostAddress,
@@ -4979,98 +5008,223 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
 
     final mainBody = isTab
-        ? Row(
+        ? Stack(
             children: [
-              // Smoothly animated docked Tablet/Desktop Left Sidebar (isolated in RepaintBoundary!)
-              _AnimatedTabletPane(
-                open: shellSlice.tabletSidebarOpen,
-                width: effectiveSidebarWidth,
-                alignment: Alignment.centerRight,
-                child: RepaintBoundary(
-                  child: SessionsSidebar(
-                    isTabletDocked: true,
-                    dockedWidth: effectiveSidebarWidth,
-                    backHandlerNotifier: _drawerBackHandler,
-                    onOpenTerminal: _openTerminal,
-                    onOpenFeatures: _openAllFeatures,
-                    onOpenSettings: () => _openSettings(),
-                    onOpenHostsSettings: () =>
-                        _openSettings(initialSection: SettingsSection.hosts),
+              Row(
+                children: [
+                  // Smoothly animated full-height flush Tablet/Desktop Left Sidebar
+                  _AnimatedTabletPane(
+                    open: shellSlice.tabletSidebarOpen,
+                    width: effectiveSidebarWidth,
+                    alignment: Alignment.centerRight,
+                    child: RepaintBoundary(
+                      child: SessionsSidebar(
+                        isTabletDocked: true,
+                        dockedWidth: effectiveSidebarWidth,
+                        reserveLeadingToggleSpace: true,
+                        backHandlerNotifier: _drawerBackHandler,
+                        onOpenTerminal: _openTerminal,
+                        onOpenFeatures: _openAllFeatures,
+                        onOpenSettings: () => _openSettings(),
+                        onOpenHostsSettings: () =>
+                            _openSettings(initialSection: SettingsSection.hosts),
+                      ),
+                    ),
                   ),
-                ),
+                  if (shellSlice.tabletSidebarOpen)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeColumn,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onDoubleTap: () => ctrl.setTabletSidebarWidth(292.0),
+                        onHorizontalDragUpdate: (d) {
+                          final curW = ref.read(appProvider).tabletSidebarWidth;
+                          ctrl.setTabletSidebarWidth(curW + d.delta.dx);
+                        },
+                        child: const SizedBox(width: 4),
+                      ),
+                    ),
+                  Expanded(child: chatStage),
+                  if (effectiveTabWorkbenchOpen)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.resizeColumn,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragUpdate: (d) {
+                          final curW = ref.read(appProvider).tabletWorkbenchWidth;
+                          ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
+                        },
+                        child: SizedBox(
+                          width: 6,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Positioned(
+                                top: 0,
+                                bottom: 0,
+                                child: Container(width: 0.5, color: t.sep),
+                              ),
+                              Container(
+                                width: 3.0,
+                                height: 36,
+                                decoration: ShapeDecoration(
+                                  color: t.text3.withValues(alpha: 0.26),
+                                  shape: const StadiumBorder(),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Smoothly animated docked Tablet Right Workbench (kept alive so file tree/diff scroll persists!)
+                  _AnimatedTabletPane(
+                    open: effectiveTabWorkbenchOpen,
+                    snapClose: false,
+                    width: effectiveWorkbenchWidth,
+                    alignment: Alignment.centerLeft,
+                    keepAlive: true,
+                    child: RepaintBoundary(
+                      child: SessionDetailContent(
+                        isTabletPane: true,
+                        paneWidth: effectiveWorkbenchWidth,
+                        onClose: () => ctrl.setTabletWorkbenchOpen(false),
+                        onOpenTerminal: _openTerminal,
+                        onOpenWebUi: _openWebUi,
+                        onJumpToTurn: _jumpToTurnById,
+                        onOpenHostDetail: (id) => _openSettings(
+                          initialSection: SettingsSection.hosts,
+                          hostDetailId: id,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              if (shellSlice.tabletSidebarOpen)
-                MouseRegion(
-                  cursor: SystemMouseCursors.resizeColumn,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onDoubleTap: () => ctrl.setTabletSidebarWidth(280.0),
-                    onHorizontalDragUpdate: (d) {
-                      final curW = ref.read(appProvider).tabletSidebarWidth;
-                      ctrl.setTabletSidebarWidth(curW + d.delta.dx);
-                    },
+              // Apple iPadOS HIG Permanently Anchored Top-Left `sidebar.left` Toggle:
+              // stays locked to the exact same `(12 + leftSafePad, headerTopOffset)` coordinates
+              // whether the sidebar is expanded or collapsed, mirroring top-right `sidebar.right`
+              // 100% symmetrically in size (44x44), Liquid Glass material, stroke, and baseline!
+              ValueListenableBuilder<bool>(
+                valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
+                builder: (_, isMacFull, __) {
+                  final barMetrics = GbViewportMetrics.of(
+                    context,
+                    isMacFullScreenOverride: isMacFull,
+                  );
+                  return Positioned(
+                    top: barMetrics.headerTopOffset,
+                    left: 12 + leftSafePad,
                     child: SizedBox(
-                      width: 5,
-                      child: Center(
-                        child: Container(width: 0.5, color: t.sep),
+                      height: 44,
+                      child: GlassBackdropGroup(
+                        child: GrassBagGlassBarLayer(
+                          tier: shellSlice.glassTier,
+                          settingsOverride: _topChromeGlassOverride(
+                            context,
+                            t,
+                            shellSlice.glassTier,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    GrassBagGlassLongPressTrigger(
+                                      tier: shellSlice.glassTier,
+                                      isCircle: true,
+                                      onWillOpen: _closePopoversKeepKeyboard,
+                                      menuBuilder: _buildDrawerLongPressMenu,
+                                      liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                        icon: CupertinoIcons.sidebar_left,
+                                        iconSize: 20.0,
+                                        useOwnLayer: true,
+                                        tier: shellSlice.glassTier,
+                                        onTap: () {},
+                                      ),
+                                      child: _TopFloatingGlassLens(
+                                        tier: shellSlice.glassTier,
+                                        isCircle: true,
+                                        child: GrassBagGlassCircleButton(
+                                          key: const ValueKey('top-left-true'),
+                                          icon: CupertinoIcons.sidebar_left,
+                                          iconSize: 20.0,
+                                          useOwnLayer: false,
+                                          tooltip: shellSlice.tabletSidebarOpen
+                                              ? '收起侧边栏 (⌘\\)'
+                                              : '展开侧边栏 (⌘\\)',
+                                          tier: shellSlice.glassTier,
+                                          onTap: () {
+                                            _dismissKeyboardAndPopovers();
+                                            final nextOpen = !shellSlice.tabletSidebarOpen;
+                                            if (nextOpen &&
+                                                !canDualPane &&
+                                                shellSlice.tabletWorkbenchOpen) {
+                                              ctrl.setTabletWorkbenchOpen(false);
+                                            }
+                                            ctrl.setTabletSidebarOpen(nextOpen);
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                    if (!shellSlice.tabletSidebarOpen)
+                                      const Positioned(
+                                        top: -1,
+                                        right: -1,
+                                        child: IgnorePointer(
+                                          child: _DrawerButtonStatusBadge(),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              if (!shellSlice.tabletSidebarOpen) ...[
+                                const SizedBox(width: 10),
+                                SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: GrassBagGlassLongPressTrigger(
+                                    tier: shellSlice.glassTier,
+                                    isCircle: true,
+                                    onWillOpen: _closePopoversKeepKeyboard,
+                                    menuBuilder: _buildNewChatLongPressMenu,
+                                    liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                      icon: CupertinoIcons.square_pencil,
+                                      iconSize: 19.5,
+                                      useOwnLayer: true,
+                                      tier: shellSlice.glassTier,
+                                      onTap: () {},
+                                    ),
+                                    child: _TopFloatingGlassLens(
+                                      tier: shellSlice.glassTier,
+                                      isCircle: true,
+                                      child: GrassBagGlassCircleButton(
+                                        key: const ValueKey('top-left-tab-new-chat'),
+                                        icon: CupertinoIcons.square_pencil,
+                                        iconSize: 19.5,
+                                        useOwnLayer: false,
+                                        tooltip: '新对话 · 长按更多方式',
+                                        tier: shellSlice.glassTier,
+                                        onTap: () {
+                                          _dismissKeyboardAndPopovers();
+                                          _requestStartNewChat();
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                ),
-              Expanded(child: chatStage),
-              if (effectiveTabWorkbenchOpen)
-                MouseRegion(
-                  cursor: SystemMouseCursors.resizeColumn,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onHorizontalDragUpdate: (d) {
-                      final curW = ref.read(appProvider).tabletWorkbenchWidth;
-                      ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
-                    },
-                    child: SizedBox(
-                      width: 6,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Positioned(
-                            top: 0,
-                            bottom: 0,
-                            child: Container(width: 0.5, color: t.sep),
-                          ),
-                          Container(
-                            width: 3.0,
-                            height: 36,
-                            decoration: ShapeDecoration(
-                              color: t.text3.withValues(alpha: 0.26),
-                              shape: const StadiumBorder(),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              // Smoothly animated docked Tablet Right Workbench (kept alive so file tree/diff scroll persists!)
-              _AnimatedTabletPane(
-                open: effectiveTabWorkbenchOpen,
-                snapClose: false,
-                width: effectiveWorkbenchWidth,
-                alignment: Alignment.centerLeft,
-                keepAlive: true,
-                child: RepaintBoundary(
-                  child: SessionDetailContent(
-                    isTabletPane: true,
-                    paneWidth: effectiveWorkbenchWidth,
-                    onClose: () => ctrl.setTabletWorkbenchOpen(false),
-                    onOpenTerminal: _openTerminal,
-                    onOpenWebUi: _openWebUi,
-                    onJumpToTurn: _jumpToTurnById,
-                    onOpenHostDetail: (id) => _openSettings(
-                      initialSection: SettingsSection.hosts,
-                      hostDetailId: id,
-                    ),
-                  ),
-                ),
+                  );
+                },
               ),
             ],
           )
@@ -5363,6 +5517,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openPhoneDrawer();
           }
         },
+        const SingleActivator(LogicalKeyboardKey.backslash, meta: true): () {
+          if (isTab) {
+            ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+          }
+        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.backslash, control: true): () {
+            if (isTab) {
+              ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+            }
+          },
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openCommandPalette,
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openCommandPalette,
         if (!GrassBagAppleNativeUi.isApplePlatform)
           const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
             if (isTab) {
@@ -7947,7 +8115,7 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
       if (reduceMotion || (widget.snapClose && !widget.open)) {
         _ctrl.value = target;
       } else {
-        final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 280));
+        final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 320));
         _ctrl.animateWith(
           SpringSimulation(
             spring,
@@ -8339,10 +8507,10 @@ class _TopFloatingGlassLens extends StatelessWidget {
         shape: isCircle ? const CircleBorder() : const StadiumBorder(),
         shadows: [
           BoxShadow(
-            color: isDark ? const Color(0x28060B15) : const Color(0x120E2238),
-            blurRadius: 16,
+            color: isDark ? const Color(0x18060B15) : const Color(0x0C0E2238),
+            blurRadius: 12,
             spreadRadius: -3,
-            offset: const Offset(0, 5),
+            offset: const Offset(0, 3),
           ),
         ],
       ),

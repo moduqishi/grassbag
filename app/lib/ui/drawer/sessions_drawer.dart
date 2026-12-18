@@ -15,15 +15,17 @@ import '../../theme/grassbag_mascot.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/android_runtime_action.dart';
+import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 
-/// Refined `dsh-Go × macOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: docked sidebar).
+/// Refined `dsh-Go × iPadOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: full-height flush sidebar).
 class SessionsSidebar extends ConsumerStatefulWidget {
   const SessionsSidebar({
     super.key,
     required this.isTabletDocked,
     this.dockedWidth = 280.0,
+    this.reserveLeadingToggleSpace = false,
     this.onCloseDrawer,
     this.backHandlerNotifier,
     required this.onOpenTerminal,
@@ -34,6 +36,7 @@ class SessionsSidebar extends ConsumerStatefulWidget {
 
   final bool isTabletDocked;
   final double dockedWidth;
+  final bool reserveLeadingToggleSpace;
   final VoidCallback? onCloseDrawer;
   final ValueNotifier<bool Function()?>? backHandlerNotifier;
   final VoidCallback onOpenTerminal;
@@ -814,12 +817,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     }
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final dockMetrics = GbViewportMetrics.of(context);
     final viewPad = MediaQuery.viewPaddingOf(context);
     final topInset = viewPad.top;
     final botInset = viewPad.bottom;
-    final leftInset = widget.isTabletDocked ? 0.0 : viewPad.left;
-    final topPad = widget.isTabletDocked ? topInset : 4.0;
-    final botPad = widget.isTabletDocked ? botInset : 4.0;
+    final leftInset = viewPad.left;
+    final topPad = 4.0;
+    final botPad = 4.0;
+    final dockedMacBarH = GrassBagAppleNativeUi.isMacOs ? dockMetrics.macTitlebarHeight : 0.0;
+    final dockedHeaderTopPad = math.max(0.0, dockMetrics.headerTopOffset - dockedMacBarH);
 
     _ensureFlatItems(
       sessions: state.sessions,
@@ -882,27 +888,33 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
     final content = Column(
       children: [
-        if (GrassBagAppleNativeUi.isMacOs)
-          const GbMacTitlebarStrip(height: 28),
-        // Brand Header: Cute GrassBag Mascot directly beside wordmark (non-destructive tap:
-        // scrolls session list to top & dismisses search focus without wiping current chat!)
+        if (GrassBagAppleNativeUi.isMacOs && dockedMacBarH > 0)
+          GbMacTitlebarStrip(height: dockedMacBarH),
+        // Brand Header: aligned on the EXACT same 44pt vertical baseline (`headerTopOffset`)
+        // as the permanently anchored top-left `sidebar.left` button and top-right `sidebar.right`!
         Padding(
           padding: EdgeInsets.fromLTRB(
-            (widget.isTabletDocked ? 12 : 16) + leftInset,
-            GrassBagAppleNativeUi.isMacOs ? 8.0 : topPad + 10,
-            widget.isTabletDocked ? 10 : 12,
+            (widget.isTabletDocked
+                    ? (widget.reserveLeadingToggleSpace ? 66.0 : 14.0)
+                    : 16.0) +
+                leftInset,
+            widget.isTabletDocked
+                ? dockedHeaderTopPad
+                : (GrassBagAppleNativeUi.isMacOs ? 8.0 : topPad + 10),
+            widget.isTabletDocked ? 12.0 : 12.0,
             10,
           ),
           child: SizedBox(
-            height: widget.isTabletDocked ? 40 : 44,
+            height: 44,
             child: LayoutBuilder(
               builder: (context, headerBox) {
                 final isDocked = widget.isTabletDocked;
-                // Short phone drawers need the same compact action as a narrow desktop sidebar.
-                final compactNewChat = headerBox.maxWidth < 248 || MediaQuery.textScalerOf(context).scale(12) > 16;
-                final iconBtnVisual = isDocked ? 30.0 : 36.0;
-                final iconBtnHitW = isDocked ? 32.0 : 44.0;
-                final iconBtnHitH = isDocked ? 36.0 : 44.0;
+                final compactNewChat =
+                    (isDocked ? headerBox.maxWidth < 216 : headerBox.maxWidth < 248) ||
+                        MediaQuery.textScalerOf(context).scale(12) > 16;
+                final iconBtnVisual = isDocked ? 32.0 : 36.0;
+                final iconBtnHitW = isDocked ? 34.0 : 44.0;
+                final iconBtnHitH = isDocked ? 40.0 : 44.0;
                 final actionGap = isDocked ? 6.0 : 10.0;
 
                 return Row(
@@ -929,8 +941,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         behavior: HitTestBehavior.opaque,
                         child: Row(
                           children: [
-                            GrassBagMascot(size: isDocked ? 23 : 27),
-                            SizedBox(width: isDocked ? 6 : 8),
+                            GrassBagMascot(
+                              size: isDocked ? (headerBox.maxWidth >= 188.0 ? 24 : 22) : 27,
+                            ),
+                            SizedBox(width: isDocked ? 7 : 8),
                             Flexible(
                               child: Text(
                                 'GrassBag',
@@ -938,9 +952,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 softWrap: false,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: isDocked ? 15.0 : 16.5,
-                                  fontWeight: FontWeight.w600,
-                                  letterSpacing: -0.35,
+                                  fontSize: isDocked
+                                      ? (headerBox.maxWidth >= 188.0 ? 17.5 : 15.0)
+                                      : 16.5,
+                                  fontWeight: isDocked && headerBox.maxWidth >= 188.0
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
+                                  letterSpacing: isDocked && headerBox.maxWidth >= 188.0
+                                      ? -0.4
+                                      : -0.35,
                                   color: t.text,
                                 ),
                               ),
@@ -986,8 +1006,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             color: state.isTemporaryChat
                                 ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.14)
                                 : (t.isDark
-                                    ? Colors.white.withValues(alpha: 0.09)
-                                    : Colors.black.withValues(alpha: 0.055)),
+                                    ? Colors.white.withValues(alpha: 0.08)
+                                    : Colors.black.withValues(alpha: 0.05)),
                             shape: CircleBorder(
                               side: state.isTemporaryChat
                                   ? BorderSide(
@@ -1022,14 +1042,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         onTap: () => unawaited(_startNewChatFromDrawer()),
                         child: Container(
                           constraints: BoxConstraints(
-                            minHeight: isDocked ? 30 : 34,
+                            minHeight: isDocked ? 32 : 34,
                             minWidth: compactNewChat ? 32 : 0,
                           ),
                           padding: compactNewChat
-                              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 5)
+                              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
                               : EdgeInsets.symmetric(
-                                  horizontal: isDocked ? 8.5 : 12,
-                                  vertical: isDocked ? 5 : 6,
+                                  horizontal: isDocked ? 10 : 12,
+                                  vertical: isDocked ? 6 : 6,
                                 ),
                           decoration: ShapeDecoration(
                             color: t.primary,
@@ -1041,17 +1061,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             children: [
                               Icon(
                                 CupertinoIcons.square_pencil,
-                                size: isDocked ? 13.5 : 14.5,
+                                size: isDocked ? 14.0 : 14.5,
                                 color: t.onPrimary,
                               ),
                               if (!compactNewChat) ...[
-                                SizedBox(width: isDocked ? 3.5 : 5),
+                                SizedBox(width: isDocked ? 4 : 5),
                                 Text(
                                   '新对话',
                                   maxLines: 1,
                                   softWrap: false,
                                   style: TextStyle(
-                                    fontSize: isDocked ? 11.5 : 12,
+                                    fontSize: isDocked ? 12 : 12,
                                     fontWeight: FontWeight.w600,
                                     color: t.onPrimary,
                                   ),
@@ -1062,37 +1082,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         ),
                       ),
                     ),
-                    if (isDocked) ...[
-                      SizedBox(width: actionGap),
-                      Tooltip(
-                        message: '收起侧边栏',
-                        child: GrassBagSpringTap(
-                          onTap: () => ctrl.setTabletSidebarOpen(false),
-                          pressedScale: 0.90,
-                          isCircle: true,
-                          minHitWidth: iconBtnHitW,
-                          minHitHeight: iconBtnHitH,
-                          enablePointerGlow: false,
-                          haptic: true,
-                          child: Container(
-                            width: iconBtnVisual,
-                            height: iconBtnVisual,
-                            alignment: Alignment.center,
-                            decoration: ShapeDecoration(
-                              color: t.isDark
-                                  ? Colors.white.withValues(alpha: 0.09)
-                                  : Colors.black.withValues(alpha: 0.055),
-                              shape: CircleBorder(
-                                side: state.glassTier == GrassBagGlassTier.solid
-                                    ? BorderSide(color: t.sep, width: 0.65)
-                                    : BorderSide.none,
-                              ),
-                            ),
-                            child: Icon(CupertinoIcons.sidebar_left, size: 14.5, color: t.text2),
-                          ),
-                        ),
-                      ),
-                    ],
                   ],
                 );
               },
@@ -1100,9 +1089,20 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
-        // Unified Liquid Glass Pill Search Bar with inline searching indicator & iOS 1-tap Cancel
+        // Unified Search Bar: clean 13pt Apple sidebar search capsule on Pad,
+        // untouched Liquid Glass pill search bar on Phone!
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 2, 14, 10),
+          padding: EdgeInsets.fromLTRB(
+            (widget.isTabletDocked
+                    ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
+                    : 14.0) +
+                leftInset,
+            2,
+            widget.isTabletDocked
+                ? GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding
+                : 14,
+            10,
+          ),
           child: ValueListenableBuilder<bool>(
             valueListenable: _searchFocused,
             builder: (_, searchFocused, __) {
@@ -1115,17 +1115,78 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       child: Stack(
                         alignment: Alignment.centerRight,
                         children: [
-                          GrassBagGlassSearchBar(
-                            controller: _searchCtrl,
-                            placeholder: '搜索对话',
-                            tier: state.glassTier,
-                            insideGlass: true,
-                            onChanged: ctrl.setSearchQuery,
-                            onSubmitted: (val) {
-                              FocusScope.of(context).unfocus();
-                              ctrl.setSearchQuery(val);
-                            },
-                          ),
+                          if (widget.isTabletDocked)
+                            GrassBagFresnelGlassSurface(
+                              key: const ValueKey('pad-sidebar-search-surface'),
+                              isPill: false,
+                              borderRadius:
+                                  GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+                              innerWell: true,
+                              height: 38,
+                              tintColor: t.isDark
+                                  ? Colors.white.withValues(alpha: 0.085)
+                                  : const Color(0x110E1E32),
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    CupertinoIcons.search,
+                                    size: 14.5,
+                                    color: t.text2.withValues(alpha: 0.8),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: CupertinoTextField(
+                                      controller: _searchCtrl,
+                                      placeholder: '搜索对话',
+                                      placeholderStyle: TextStyle(
+                                        fontSize: 13.8,
+                                        color: t.text3.withValues(alpha: 0.9),
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: 13.8,
+                                        color: t.text,
+                                      ),
+                                      decoration: null,
+                                      padding: const EdgeInsets.symmetric(vertical: 7),
+                                      onChanged: ctrl.setSearchQuery,
+                                      onSubmitted: (val) {
+                                        FocusScope.of(context).unfocus();
+                                        ctrl.setSearchQuery(val);
+                                      },
+                                    ),
+                                  ),
+                                  if (state.searchQuery.trim().isNotEmpty)
+                                    GestureDetector(
+                                      onTap: () {
+                                        _searchCtrl.clear();
+                                        ctrl.setSearchQuery('');
+                                      },
+                                      behavior: HitTestBehavior.opaque,
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(left: 6),
+                                        child: Icon(
+                                          CupertinoIcons.xmark_circle_fill,
+                                          size: 15,
+                                          color: t.text3.withValues(alpha: 0.85),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            )
+                          else
+                            GrassBagGlassSearchBar(
+                              controller: _searchCtrl,
+                              placeholder: '搜索对话',
+                              tier: state.glassTier,
+                              insideGlass: true,
+                              onChanged: ctrl.setSearchQuery,
+                              onSubmitted: (val) {
+                                FocusScope.of(context).unfocus();
+                                ctrl.setSearchQuery(val);
+                              },
+                            ),
                           if (state.searchingSessions && state.searchQuery.trim().isNotEmpty)
                             Positioned(
                               right: 40,
@@ -2357,7 +2418,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         ),
 
         Padding(
-          padding: EdgeInsets.fromLTRB(10, 4, 10, botPad > 0 ? botPad + 4 : 10),
+          padding: widget.isTabletDocked
+              ? EdgeInsets.fromLTRB(
+                  GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding + leftInset,
+                  6,
+                  GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding,
+                  math.max(botInset, GrassBagPageTransitionsBuilder.kPadSidebarInnerPadding),
+                )
+              : EdgeInsets.fromLTRB(10, 4, 10, botPad > 0 ? botPad + 4 : 10),
           child: LayoutBuilder(
             builder: (context, box) {
               final compact = MediaQuery.sizeOf(context).height < 490 && box.maxWidth >= 230;
@@ -2389,7 +2457,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 child: GrassBagSpringTap(
                   pressedScale: 0.97,
                   minHitHeight: 48,
-                  borderRadius: 16,
+                  borderRadius: widget.isTabletDocked
+                      ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
+                      : 16,
                   haptic: true,
                   onTap: () => showHostQuickSheet(
                     context,
@@ -2506,9 +2576,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   widget.onOpenSettings();
                 },
               );
-              // Light, airy frosted Apple Liquid Glass footer (host capsule + soft frosted action pills)
+              // Light, airy frosted Apple Liquid Glass footer:
+              // On Pad Floating Sidebar, zero extra inner inset and exact concentric `14pt`
+              // superellipse (`26 - 12 = 14pt`) so bottom corners run perfectly parallel!
               return Padding(
-                padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
+                padding: widget.isTabletDocked
+                    ? EdgeInsets.zero
+                    : const EdgeInsets.fromLTRB(4, 6, 4, 2),
                 child: compact
                     ? Row(children: [Expanded(child: hostButton), features, settings])
                     : Column(
@@ -2516,7 +2590,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           GrassBagFresnelGlassSurface(
-                            borderRadius: 18,
+                            key: widget.isTabletDocked
+                                ? const ValueKey('pad-sidebar-host-card')
+                                : null,
+                            borderRadius: widget.isTabletDocked
+                                ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
+                                : 18,
                             innerWell: true,
                             elevated: false,
                             paintTopSheen: false,
@@ -2539,13 +2618,41 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     );
 
     if (widget.isTabletDocked) {
-      return Container(
+      // Authentic Full-Height Flush Apple iPadOS Sidebar (Notes / Mail / Files style):
+      // edge-to-edge on top, left & bottom, subtle translucent surface separation,
+      // single 0.5px delicate right hairline divider, ZERO floating frame & ZERO drop shadow!
+      final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+      final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+      final reduceTransparency =
+          GlassAccessibilityData.of(context).reduceTransparency ||
+          effectiveTier == GrassBagGlassTier.solid ||
+          highContrast;
+
+      final Color flushBg = reduceTransparency
+          ? t.sidebarDocked
+          : (t.isDark
+              ? const Color(0xFF0E1624).withValues(alpha: 0.56)
+              : Colors.white.withValues(alpha: 0.54));
+      final dividerColor = GrassBagPageTransitionsBuilder.flushSidebarDividerColor(
+        t.isDark,
+        highContrast: highContrast,
+      );
+
+      return SizedBox(
         width: widget.dockedWidth,
-        decoration: BoxDecoration(
-          color: t.sidebarDocked,
-          border: Border(right: BorderSide(color: t.sep, width: 0.5)),
+        child: DecoratedBox(
+          key: const ValueKey('sessions-flush-docked-sidebar'),
+          decoration: BoxDecoration(
+            color: flushBg,
+            border: Border(
+              right: BorderSide(
+                color: dividerColor,
+                width: highContrast ? 1.0 : 0.5,
+              ),
+            ),
+          ),
+          child: RepaintBoundary(child: content),
         ),
-        child: content,
       );
     }
 
@@ -3665,24 +3772,27 @@ class _FooterIconButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final hasLabel = label != null && label!.trim().isNotEmpty;
+    final useConcentricDocked = isTabletDocked && hasLabel;
+    final dockedR = GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius;
     final Widget orb = GrassBagSpringTap(
       onTap: onTap,
       pressedScale: 0.92,
       isCircle: !hasLabel,
       minHitWidth: 48,
       minHitHeight: 48,
-      borderRadius: hasLabel ? 999 : null,
+      borderRadius: useConcentricDocked ? dockedR : (hasLabel ? 999 : null),
       enablePointerGlow: false,
       haptic: true,
       child: ConstrainedBox(
         constraints: BoxConstraints(minWidth: hasLabel ? 48 : 36),
         child: GrassBagFresnelGlassSurface(
-          isPill: hasLabel,
+          isPill: hasLabel && !useConcentricDocked,
           isCircle: !hasLabel,
+          borderRadius: useConcentricDocked ? dockedR : 18,
           innerWell: true,
           elevated: false,
           paintTopSheen: false,
-          height: 36,
+          height: 38,
           width: hasLabel ? null : 36,
           padding: EdgeInsets.symmetric(horizontal: hasLabel ? 10 : 0),
           alignment: Alignment.center,

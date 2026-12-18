@@ -55,6 +55,101 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   ScriptingCallable? onNavigationResponse;
   ScriptingCallable? shouldAllowRequest;
 
+  static final RegExp _jsIdentifierPattern = RegExp(r'^[A-Za-z_$][A-Za-z0-9_$]*$');
+  static const Set<String> _disallowedJsIdentifiers = <String>{
+    '__proto__',
+    'arguments',
+    'await',
+    'break',
+    'case',
+    'catch',
+    'class',
+    'const',
+    'continue',
+    'debugger',
+    'default',
+    'delete',
+    'do',
+    'else',
+    'enum',
+    'eval',
+    'export',
+    'extends',
+    'false',
+    'finally',
+    'for',
+    'function',
+    'if',
+    'implements',
+    'import',
+    'in',
+    'instanceof',
+    'interface',
+    'let',
+    'new',
+    'null',
+    'package',
+    'private',
+    'protected',
+    'public',
+    'return',
+    'static',
+    'super',
+    'switch',
+    'this',
+    'throw',
+    'true',
+    'try',
+    'typeof',
+    'var',
+    'void',
+    'while',
+    'with',
+    'yield',
+  };
+
+  /// Returns whether [name] is a safe, valid JavaScript parameter identifier.
+  static bool isValidJsIdentifier(String name) {
+    return _jsIdentifierPattern.hasMatch(name) && !_disallowedJsIdentifiers.contains(name);
+  }
+
+  /// Returns whether [rawUrl] uses an allowed WebView navigation scheme
+  /// (`http://`, `https://`, `about:blank`, or `data:`), rejecting local file
+  /// schemes such as `file://` and `content://`.
+  static bool isAllowedNavigationUrl(String rawUrl) {
+    final clean = rawUrl.trim();
+    if (clean.isEmpty) return false;
+    final uri = Uri.tryParse(clean);
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'http' || scheme == 'https') {
+      return uri.host.isNotEmpty;
+    }
+    if (scheme == 'about') {
+      return clean.toLowerCase() == 'about:blank';
+    }
+    if (scheme == 'data') {
+      return true;
+    }
+    return false;
+  }
+
+  static String? _sanitizeBaseUrl(String? base) {
+    if (base == null) return null;
+    final clean = base.trim();
+    if (clean.isEmpty) return null;
+    final uri = Uri.tryParse(clean);
+    if (uri == null) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if ((scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty) {
+      return clean;
+    }
+    if (scheme == 'about' && clean.toLowerCase() == 'about:blank') {
+      return 'about:blank';
+    }
+    return null;
+  }
+
   wv.WebViewController? _platformController;
   Completer<bool>? _loadCompleter;
   int _userScriptSeq = 0;
@@ -132,10 +227,12 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       if (customUserAgent != null && customUserAgent!.isNotEmpty) {
         await ctrl.setUserAgent(customUserAgent);
       }
-      if (url != null && (url!.startsWith('http://') || url!.startsWith('https://'))) {
+      if (url != null &&
+          isAllowedNavigationUrl(url!) &&
+          (url!.startsWith('http://') || url!.startsWith('https://'))) {
         await ctrl.loadRequest(Uri.parse(url!));
       } else if (html != null) {
-        await ctrl.loadHtmlString(html!, baseUrl: baseUrl);
+        await ctrl.loadHtmlString(html!, baseUrl: _sanitizeBaseUrl(baseUrl));
       }
     } catch (_) {}
   }
@@ -272,24 +369,31 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   Future<bool> loadURL(String rawUrl) async {
     if (isDisposed) return false;
     final clean = rawUrl.trim();
-    if (clean.isEmpty) return false;
+    if (!isAllowedNavigationUrl(clean)) return false;
     url = clean;
     html = null;
     baseUrl = null;
     isLoading = true;
     estimatedProgress = 0.1;
     _recordHistory(clean);
-    _loadCompleter = Completer<bool>();
+    _completeLoad(false);
+    final currentLoad = Completer<bool>();
+    _loadCompleter = currentLoad;
     final ctrl = _platformController;
     if (ctrl != null) {
       try {
         await ctrl.loadRequest(Uri.parse(clean));
       } catch (_) {
-        isLoading = false;
-        _completeLoad(false);
+        if (identical(_loadCompleter, currentLoad)) {
+          isLoading = false;
+          _completeLoad(false);
+          notifyListeners();
+        } else if (!currentLoad.isCompleted) {
+          currentLoad.complete(false);
+        }
         return false;
       }
-    } else {
+    } else if (identical(_loadCompleter, currentLoad)) {
       isLoading = false;
       estimatedProgress = 1.0;
       _completeLoad(true);
@@ -300,9 +404,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   Future<bool> loadHTML(String rawHtml, {String? base}) async {
     if (isDisposed) return false;
+    final safeBase = _sanitizeBaseUrl(base);
     html = rawHtml;
-    baseUrl = base;
-    url = base ?? 'about:blank';
+    baseUrl = safeBase;
+    url = safeBase ?? 'about:blank';
     final titleMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(rawHtml);
     if (titleMatch != null) {
       title = titleMatch.group(1)?.trim();
@@ -310,17 +415,24 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     isLoading = true;
     estimatedProgress = 0.2;
     _recordHistory(url!, nextTitle: title);
-    _loadCompleter = Completer<bool>();
+    _completeLoad(false);
+    final currentLoad = Completer<bool>();
+    _loadCompleter = currentLoad;
     final ctrl = _platformController;
     if (ctrl != null) {
       try {
-        await ctrl.loadHtmlString(rawHtml, baseUrl: base);
+        await ctrl.loadHtmlString(rawHtml, baseUrl: safeBase);
       } catch (_) {
-        isLoading = false;
-        _completeLoad(false);
+        if (identical(_loadCompleter, currentLoad)) {
+          isLoading = false;
+          _completeLoad(false);
+          notifyListeners();
+        } else if (!currentLoad.isCompleted) {
+          currentLoad.complete(false);
+        }
         return false;
       }
-    } else {
+    } else if (identical(_loadCompleter, currentLoad)) {
       isLoading = false;
       estimatedProgress = 1.0;
       _completeLoad(true);
@@ -331,11 +443,29 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   Future<bool> loadFile(String path) async {
     if (isDisposed) return false;
-    final content = _readSandboxFile != null ? await _readSandboxFile(path) : null;
-    if (content != null) {
-      return loadHTML(content, base: 'file://$path');
+    final clean = path.trim();
+    if (clean.isEmpty) return false;
+    final reader = _readSandboxFile;
+    if (reader == null) return false;
+    String? content;
+    try {
+      content = await reader(clean);
+    } catch (_) {
+      return false;
     }
-    return loadURL(path.startsWith('file://') ? path : 'file://$path');
+    if (content == null) return false;
+    return loadHTML(content);
+  }
+
+  Future<bool> waitForLoad({Duration timeout = const Duration(seconds: 15)}) async {
+    if (!isLoading) return true;
+    final c = _loadCompleter;
+    if (c == null) return true;
+    try {
+      return await c.future.timeout(timeout, onTimeout: () => true);
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<Object?> evaluateJavaScript(String js) async {
@@ -392,9 +522,24 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   }
 
   Future<Object?> callAsyncJavaScript(String body, Map<String, Object?>? args) async {
+    if (isDisposed) return null;
     final argMap = args ?? const <String, Object?>{};
     final keys = argMap.keys.toList(growable: false);
-    final vals = [for (final k in keys) jsonEncode(_toJsonSafe(argMap[k]))];
+    for (final key in keys) {
+      if (!isValidJsIdentifier(key)) {
+        throw ArgumentError.value(
+          key,
+          'args',
+          'Invalid JavaScript argument identifier',
+        );
+      }
+    }
+    final vals = [
+      for (final k in keys)
+        jsonEncode(_toJsonSafe(argMap[k]))
+            .replaceAll('\u2028', r'\u2028')
+            .replaceAll('\u2029', r'\u2029'),
+    ];
     final wrapped = '(async function(${keys.join(', ')}) { $body })(${vals.join(', ')})';
     return evaluateJavaScript(wrapped);
   }
@@ -544,17 +689,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
         return loadHTML(text, base: base);
       }),
       'waitForLoad': ScriptingHostFunction.async((args) async {
-        if (!isLoading) return true;
-        final c = _loadCompleter;
-        if (c == null) return true;
         final timeoutMs = (args.isNotEmpty && args[0] is Map && (args[0] as Map)['timeout'] is num)
             ? (((args[0] as Map)['timeout'] as num).toDouble() * 1000).round().clamp(100, 60000)
             : 15000;
-        try {
-          return await c.future.timeout(Duration(milliseconds: timeoutMs), onTimeout: () => true);
-        } catch (_) {
-          return false;
-        }
+        return waitForLoad(timeout: Duration(milliseconds: timeoutMs));
       }),
       'getHTML': ScriptingHostFunction.async((_) async {
         if (_platformController != null) {
@@ -571,7 +709,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       'callAsyncJavaScript': ScriptingHostFunction.async((args) async {
         final body = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final map = args.length > 1 && args[1] is Map
-            ? Map<String, Object?>.from(args[1] as Map)
+            ? <String, Object?>{
+                for (final entry in (args[1] as Map).entries)
+                  entry.key.toString(): entry.value,
+              }
             : null;
         return callAsyncJavaScript(body, map);
       }),
@@ -819,6 +960,10 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
             onProgress: (p) => widget.session.onPlatformProgress(p),
             onWebResourceError: (err) => widget.session.onPlatformError(err.description),
             onNavigationRequest: (req) async {
+              final scheme = Uri.tryParse(req.url.trim())?.scheme.toLowerCase() ?? '';
+              if (scheme == 'file' || scheme == 'content') {
+                return wv.NavigationDecision.prevent;
+              }
               final cb = widget.session.onNavigationAction ?? widget.session.shouldAllowRequest;
               if (cb != null) {
                 try {

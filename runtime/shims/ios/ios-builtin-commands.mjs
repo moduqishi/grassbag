@@ -7,6 +7,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -28,7 +29,7 @@ export const IOS_BUILTIN_GROUPS = Object.freeze({
   system: ['echo', 'printf', 'env', 'which', 'command', 'uname', 'date', 'whoami', 'hostname', 'help', 'builtins'],
   encoding: ['base64', 'shasum', 'sha256sum', 'sha1sum', 'md5sum'],
   archive: ['gzip', 'gunzip', 'zcat', 'tar'],
-  devnet: ['curl', 'node', 'git'],
+  devnet: ['curl', 'node', 'python', 'python3', 'git'],
 });
 
 export const SHELL_INTRINSICS = new Set(['cd', 'pwd', 'export', 'unset', 'true', 'false', 'test', '[']);
@@ -64,7 +65,7 @@ export function formatUnsupportedCommandMessage(cmdName, disabledNotice) {
     '当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机';
   return [
     `${notice}`,
-    `未内建命令: ${cmdName}（如 gcc/clang/python3/docker/apk 等重型原生二进制请连接远程主机执行）`,
+    `未内建命令: ${cmdName}（如 gcc/clang/docker/apk 等重型原生二进制请连接远程主机执行）`,
     `已支持内建常用命令（运行 help 查看分类）：${ALL_BUILTIN_COMMANDS.join(', ')}`,
   ].join('\n');
 }
@@ -3596,6 +3597,220 @@ function cmdGit(args, state) {
 }
 
 // ============================================================================
+// Native ARM64 Python 3 Bridge RPC (`python` / `python3` via /v1/python/exec)
+// ============================================================================
+
+const PYTHON_DEFAULT_TIMEOUT_MS = 30_000;
+const PYTHON_MAX_TIMEOUT_MS = 120_000;
+const PYTHON_MAX_RPC_RESPONSE_BYTES = 16 * 1024 * 1024;
+const PYTHON_RPC_UNCONFIGURED_MSG =
+  '当前环境未连接原生 Python 3 桥接服务（IOS_NATIVE_RPC_PORT / IOS_NATIVE_RPC_TOKEN 未配置），如需运行 python3 请在 iOS 应用内启用原生运行时或连接远程主机。';
+const PYTHON_BRIDGE_UNAVAILABLE_MSG =
+  '当前安装包未内嵌原生 Python 3 运行时（Python.xcframework），如需使用 python3 请开启构建内嵌或连接远程主机。';
+
+const PYTHON_BOOLEAN_FLAGS = new Set(['-u', '-B', '-E', '-s', '-S', '-I', '-O', '-OO', '-q', '-P']);
+
+function resolvePythonBridgeArgs(args, state) {
+  const normalized = [...args];
+  let idx = 0;
+  while (idx < normalized.length && PYTHON_BOOLEAN_FLAGS.has(normalized[idx])) {
+    idx += 1;
+  }
+  if (idx >= normalized.length) {
+    return normalized;
+  }
+  const head = normalized[idx];
+  if (head === '-V' || head === '--version' || head === '-h' || head === '--help' || head === '-c' || head === '-m' || head === '-') {
+    return normalized;
+  }
+  if (!head.startsWith('-')) {
+    // Enforce sandbox confinement on script file paths before invoking native CPython.
+    normalized[idx] = resolveSafePath(head, state);
+  }
+  return normalized;
+}
+
+function buildPythonForwardEnv(env = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string') continue;
+    if (
+      k === 'IOS_NATIVE_RPC_PORT' ||
+      k === 'IOS_NATIVE_RPC_TOKEN' ||
+      k === 'GRASSBAG_IOS_SUPERVISOR_TOKEN' ||
+      k === 'PYTHONHOME' ||
+      k === 'PYTHONPATH' ||
+      k === 'DYLD_LIBRARY_PATH' ||
+      k === 'DYLD_INSERT_LIBRARIES'
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function postLoopbackPythonRpc({ port, token, pathname, payload, timeoutMs, signal }) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let req = null;
+    let timer = null;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const onAbort = () => {
+      if (req && !req.destroyed) req.destroy();
+      const abortErr = new Error('aborted');
+      abortErr.code = 'ABORT_ERR';
+      finish(abortErr);
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      if (req && !req.destroyed) req.destroy();
+      const timeoutErr = new Error(`python3: 执行超时（超过 ${timeoutMs} ms 已中止）`);
+      timeoutErr.code = 'ETIMEDOUT';
+      finish(timeoutErr);
+    }, timeoutMs + 1500);
+    timer.unref?.();
+
+    req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: pathname,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': body.length,
+          authorization: `Bearer ${token}`,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (totalBytes < PYTHON_MAX_RPC_RESPONSE_BYTES) {
+            const take = buf.subarray(0, PYTHON_MAX_RPC_RESPONSE_BYTES - totalBytes);
+            chunks.push(take);
+            totalBytes += take.length;
+          }
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+            parsed = { ok: false, error: text };
+          }
+          finish(null, { statusCode: res.statusCode || 500, body: parsed });
+        });
+        res.on('error', (err) => finish(err));
+      },
+    );
+
+    req.on('error', (err) => finish(err));
+    req.end(body);
+  });
+}
+
+async function cmdPython(cmd, args, state, stdinBuf = Buffer.alloc(0)) {
+  const safeCwd = resolveSafePath(state.cwd, state);
+  const resolvedArgs = resolvePythonBridgeArgs(args, state);
+
+  const port = Number(state.env.IOS_NATIVE_RPC_PORT || process.env.IOS_NATIVE_RPC_PORT || 0);
+  const token = String(state.env.IOS_NATIVE_RPC_TOKEN || process.env.IOS_NATIVE_RPC_TOKEN || '');
+  if (!Number.isInteger(port) || port <= 0 || !token) {
+    return makeResult(127, '', `${cmd}: ${PYTHON_RPC_UNCONFIGURED_MSG}\n`);
+  }
+
+  const rawTimeout = Number(state.env.GRASSBAG_IOS_PYTHON_TIMEOUT_MS || process.env.GRASSBAG_IOS_PYTHON_TIMEOUT_MS || PYTHON_DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(rawTimeout)
+    ? Math.max(100, Math.min(PYTHON_MAX_TIMEOUT_MS, Math.floor(rawTimeout)))
+    : PYTHON_DEFAULT_TIMEOUT_MS;
+
+  try {
+    const { statusCode, body } = await postLoopbackPythonRpc({
+      port,
+      token,
+      pathname: '/v1/python/exec',
+      payload: {
+        argv0: cmd,
+        args: resolvedArgs,
+        cwd: safeCwd,
+        stdinBase64: stdinBuf && stdinBuf.length > 0 ? stdinBuf.toString('base64') : '',
+        env: buildPythonForwardEnv(state.env),
+        timeoutMs,
+      },
+      timeoutMs,
+      signal: state.signal,
+    });
+
+    if (statusCode === 404 || statusCode === 503) {
+      return makeResult(127, '', `${cmd}: ${PYTHON_BRIDGE_UNAVAILABLE_MSG}\n`);
+    }
+    if (statusCode >= 400) {
+      const errMsg = typeof body?.stderr === 'string' && body.stderr.trim()
+        ? body.stderr
+        : `${cmd}: 原生 Python 桥接返回 HTTP ${statusCode}${body?.error ? ` (${body.error})` : ''}\n`;
+      return makeResult(126, '', errMsg.endsWith('\n') ? errMsg : `${errMsg}\n`);
+    }
+
+    if (body && body.available === false) {
+      const msg = typeof body.stderr === 'string' && body.stderr.trim()
+        ? body.stderr
+        : `${cmd}: ${PYTHON_BRIDGE_UNAVAILABLE_MSG}\n`;
+      return makeResult(
+        typeof body.exitCode === 'number' ? body.exitCode : 127,
+        '',
+        msg.endsWith('\n') ? msg : `${msg}\n`,
+      );
+    }
+
+    const stdout =
+      typeof body?.stdoutBase64 === 'string'
+        ? Buffer.from(body.stdoutBase64, 'base64')
+        : Buffer.from(typeof body?.stdout === 'string' ? body.stdout : '', 'utf8');
+    const stderr =
+      typeof body?.stderrBase64 === 'string'
+        ? Buffer.from(body.stderrBase64, 'base64')
+        : Buffer.from(typeof body?.stderr === 'string' ? body.stderr : '', 'utf8');
+    const exitCode = typeof body?.exitCode === 'number' ? body.exitCode : body?.ok === false ? 1 : 0;
+    return { exitCode, stdout, stderr };
+  } catch (err) {
+    if (err && err.code === 'ABORT_ERR') {
+      return makeResult(130, '', `${cmd}: 执行已取消\n`);
+    }
+    if (err && err.code === 'ETIMEDOUT') {
+      return makeResult(124, '', `${err.message}\n`);
+    }
+    return makeResult(
+      127,
+      '',
+      `${cmd}: 无法连接原生 Python 3 桥接服务（${err instanceof Error ? err.message : String(err)}），${PYTHON_BRIDGE_UNAVAILABLE_MSG}\n`,
+    );
+  }
+}
+
+// ============================================================================
 // Command Dispatcher & Shell AST Executor
 // ============================================================================
 
@@ -3671,6 +3886,9 @@ async function executeSingleBuiltin(argv, state, stdinBuf = Buffer.alloc(0)) {
       case 'tar': return cmdTar(args, state, stdinBuf);
       case 'curl': return await cmdCurl(args, state);
       case 'node': return cmdNode(args, state);
+      case 'python':
+      case 'python3':
+        return await cmdPython(cmd, args, state, stdinBuf);
       case 'git': return cmdGit(args, state);
       case 'help':
       case 'builtins':

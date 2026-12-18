@@ -16,11 +16,14 @@ Pod::Spec.new do |s|
   s.public_header_files = 'Sources/include/*.h'
   s.preserve_paths = 'Vendor/**/*', 'Resources/**/*'
 
+  resource_bundles = {}
   if Dir.exist?(File.join(__dir__, 'Resources', 'runtime'))
-    s.resource_bundles = {
-      'GrassBagIosRuntime' => ['Resources/runtime']
-    }
+    resource_bundles['GrassBagIosRuntime'] = ['Resources/runtime']
   end
+  if Dir.exist?(File.join(__dir__, 'Resources', 'python-stdlib'))
+    resource_bundles['GrassBagIosPython'] = ['Resources/python-stdlib']
+  end
+  s.resource_bundles = resource_bundles unless resource_bundles.empty?
 
   xcconfig = {
     'DEFINES_MODULE' => 'YES',
@@ -31,14 +34,25 @@ Pod::Spec.new do |s|
   preprocessor_defs = ['$(inherited)']
   other_ldflags = ['$(inherited)', '-lz', '-lresolv', '-lsqlite3']
 
+  vendored_frameworks = []
   nodemobile_xc = File.join(__dir__, 'Vendor', 'NodeMobile.xcframework')
   if Dir.exist?(nodemobile_xc)
-    s.vendored_frameworks = 'Vendor/NodeMobile.xcframework'
+    vendored_frameworks << 'Vendor/NodeMobile.xcframework'
     preprocessor_defs << 'GRASSBAG_HAS_NODEMOBILE=1'
     # Do NOT link NodeMobile eagerly (even via -weak_framework): GbNodeMobileBridge loads it
     # lazily via dlopen() after verifying iOS >= 17, preventing dyld minos 17.0 crashes on iOS 15/16
     # and avoiding 246 C++ static initializers of the 61 MB framework before main() on every launch.
   end
+
+  python_xc = File.join(__dir__, 'Vendor', 'Python.xcframework')
+  if Dir.exist?(python_xc)
+    vendored_frameworks << 'Vendor/Python.xcframework'
+    preprocessor_defs << 'GRASSBAG_HAS_PYTHON=1'
+    # Do NOT link Python eagerly (even via -weak_framework): GbPythonBridge loads it lazily via
+    # dlopen() on first python/python3 invocation, keeping cold launch overhead at zero.
+  end
+
+  s.vendored_frameworks = vendored_frameworks unless vendored_frameworks.empty?
 
   ish_device_lib = File.join(__dir__, 'Vendor', 'ish', 'libs', 'iphoneos', 'libish.a')
   ish_sim_lib = File.join(__dir__, 'Vendor', 'ish', 'libs', 'iphonesimulator', 'libish.a')

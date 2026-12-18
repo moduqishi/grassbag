@@ -10,6 +10,28 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import 'command_palette_registry.dart';
 
+void _runCommandPaletteCallback(
+  String itemId,
+  FutureOr<void> Function() callback, {
+  bool deferToMicrotask = false,
+}) {
+  void execute() {
+    unawaited(
+      Future<void>.sync(callback).catchError((Object error, StackTrace stack) {
+        debugPrint(
+          '[CommandPalette] Command "$itemId" execution failed: $error\n$stack',
+        );
+      }),
+    );
+  }
+
+  if (deferToMicrotask) {
+    scheduleMicrotask(execute);
+  } else {
+    execute();
+  }
+}
+
 /// Displays the floating Apple Liquid Glass Command Palette dialog.
 ///
 /// Returns the executed [CommandPaletteItem], or `null` if dismissed.
@@ -143,7 +165,11 @@ class _CommandPaletteDialogFrame extends StatelessWidget {
                     Navigator.of(context).pop(item);
                     final callback = item.onExecute;
                     if (callback != null) {
-                      scheduleMicrotask(() => callback());
+                      _runCommandPaletteCallback(
+                        item.id,
+                        callback,
+                        deferToMicrotask: true,
+                      );
                     }
                   },
                 ),
@@ -366,7 +392,7 @@ class _CommandPalettePanelState extends State<CommandPalettePanel> {
     } else {
       final cb = item.onExecute;
       if (cb != null) {
-        unawaited(Future<void>.sync(cb));
+        _runCommandPaletteCallback(item.id, cb);
       }
     }
   }

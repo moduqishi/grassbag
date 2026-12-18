@@ -264,6 +264,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   final List<_LocalTermTab> _tabs = [];
   final ScrollController _tabScrollCtrl = ScrollController();
   late final AnimationController _tabPulseCtrl;
+  late final CurvedAnimation _tabPulseCurve;
   late final Animation<double> _tabPulseOpacity;
   int _activeIndex = 0;
   int _tabLabelSeq = 1;
@@ -776,8 +777,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       _nativeSub ??= native.events.listen(_onNativeEvent);
       unawaited(_tryUpgradeToAndroidLocalShell(tab));
     } else {
+      final kernelShortName = appState.kernel.descriptor.effectiveShortName;
       final notice = host.isLocal
-          ? '当前尚未连接到运行中的本机 DSH 主机。'
+          ? '当前尚未连接到运行中的本机 $kernelShortName 主机。'
           : '远程主机「${host.name}」尚未连接，连接后将自动接入实时远程 PTY。';
       _tabs.add(
         _createTab(
@@ -977,8 +979,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       duration: const Duration(milliseconds: 120),
       value: 1.0,
     );
+    _tabPulseCurve = CurvedAnimation(
+      parent: _tabPulseCtrl,
+      curve: Curves.easeOutCubic,
+    );
     _tabPulseOpacity = Tween<double>(begin: 0.72, end: 1.0).animate(
-      CurvedAnimation(parent: _tabPulseCtrl, curve: Curves.easeOutCubic),
+      _tabPulseCurve,
     );
     _initTabsForActiveHost();
   }
@@ -988,6 +994,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _tabScrollCtrl.dispose();
     _extraKeysScrollCtrl.dispose();
     _extraKeysRow2ScrollCtrl.dispose();
+    _tabPulseCurve.dispose();
     _tabPulseCtrl.dispose();
     _ptyFlushTimer?.cancel();
     _ptyFlushTimer = null;
@@ -1721,7 +1728,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       term.write('\x1b[2J\x1b[H');
       return;
     }
-    term.write('\x1b[33m当前未连接运行中的 DSH 主机 PTY，无法执行: $cmd\x1b[0m\r\n');
+    final kernelShortName =
+        ref.read(appProvider).kernel.descriptor.effectiveShortName;
+    term.write('\x1b[33m当前未连接运行中的 $kernelShortName 主机 PTY，无法执行: $cmd\x1b[0m\r\n');
   }
 
   void _addTab() => _addTabWithCwd(null);

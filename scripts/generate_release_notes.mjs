@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_RUNTIME_LOCK_PATH = path.resolve(SCRIPT_DIR, '..', 'runtime', 'runtime-lock.json');
 
 function parseArgs(argv) {
   const options = {};
@@ -57,6 +61,17 @@ function readRuntimeInfo(manifestPath) {
   }
 }
 
+function readFallbackDshVersion(lockPath = DEFAULT_RUNTIME_LOCK_PATH) {
+  if (!lockPath || !fs.existsSync(lockPath)) return 'unknown';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    const version = typeof parsed?.dshVersion === 'string' ? parsed.dshVersion.trim() : '';
+    return version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 function main() {
   const options = parseArgs(process.argv.slice(2));
   const channel = options.channel ?? 'stable';
@@ -98,7 +113,8 @@ function main() {
     const baseBytes = Number(runtime.artifacts?.baseRootfs?.bytes || 0);
     const engineBytes = Number(runtime.artifacts?.engineInit?.bytes || 0);
     const totalMb = Math.round((baseBytes + engineBytes) / (1024 * 1024));
-    const runtimeLabel = `\`${runtime.containerVersion || 'Ubuntu 24.04.5'}\` · \`Node ${runtime.nodeVersion || '24.22.3'}\` · \`DSH ${runtime.dshVersion || '0.2.2-rc.5'}\``;
+    const dshVersion = runtime.dshVersion || readFallbackDshVersion();
+    const runtimeLabel = `\`${runtime.containerVersion || 'Ubuntu 24.04.5'}\` · \`Node ${runtime.nodeVersion || '24.22.3'}\` · \`DSH ${dshVersion}\``;
     if (runtime.delivery === 'remote') {
       const tagSuffix = runtime.runtimeTag ? `（资产标签 \`${runtime.runtimeTag}\`，约 ${totalMb || 188} MB，支持镜像加速与断点续传）` : '';
       lines.push(`- 本机运行时（按需在线下载）：${runtimeLabel}${tagSuffix}`);

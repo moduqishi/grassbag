@@ -24,6 +24,24 @@ class MiniAppCodeHighlightController extends TextEditingController {
   bool _searchRegex = false;
   int _activeMatchIndex = -1;
 
+  // Syntax highlight + search match overlay cache (excludes IME composing overlay
+  // so cursor/selection changes and composing updates avoid re-running RegExp).
+  String? _cachedSource;
+  String? _cachedFileName;
+  bool? _cachedIsDark;
+  TextStyle? _cachedBaseStyle;
+  String? _cachedSearchQuery;
+  bool? _cachedSearchCaseSensitive;
+  bool? _cachedSearchRegex;
+  int? _cachedActiveMatchIndex;
+  Color? _cachedMatchBg;
+  Color? _cachedActiveBg;
+  List<TextSpan>? _cachedSpans;
+  int _highlightBuildCount = 0;
+
+  @visibleForTesting
+  int get debugHighlightBuildCount => _highlightBuildCount;
+
   String get fileName => _fileName;
   String get searchQuery => _searchQuery;
   bool get searchCaseSensitive => _searchCaseSensitive;
@@ -279,40 +297,141 @@ class MiniAppCodeHighlightController extends TextEditingController {
     }
     // Performance guard for huge data-URL binary assets or enormous pasted files
     if (source.length > 60000 || source.startsWith('data:')) {
-      return TextSpan(style: baseStyle, text: source);
+      return super.buildTextSpan(
+        context: context,
+        style: baseStyle,
+        withComposing: withComposing,
+      );
     }
 
     final t = GrassBagTokens.of(context);
     final isDark = t.isDark;
-    final palette = _IdeSyntaxPalette.forTheme(isDark, t);
-    final lower = _fileName.toLowerCase();
-    final isJson = lower.endsWith('.json');
-    final isMd = lower.endsWith('.md') || lower.endsWith('.txt');
+    final matchBg = t.warn.withValues(alpha: isDark ? 0.34 : 0.28);
+    final activeBg = t.primary.withValues(alpha: isDark ? 0.55 : 0.42);
 
-    final spans = isMd
-        ? _highlightMarkdown(source, baseStyle, palette)
-        : (isJson
-            ? _highlightJson(source, baseStyle, palette)
-            : _highlightCode(source, baseStyle, palette));
+    List<TextSpan> spans;
+    final cacheHit = _cachedSpans != null &&
+        _cachedSource == source &&
+        _cachedFileName == _fileName &&
+        _cachedIsDark == isDark &&
+        _cachedBaseStyle == baseStyle &&
+        _cachedSearchQuery == _searchQuery &&
+        _cachedSearchCaseSensitive == _searchCaseSensitive &&
+        _cachedSearchRegex == _searchRegex &&
+        _cachedActiveMatchIndex == _activeMatchIndex &&
+        _cachedMatchBg == matchBg &&
+        _cachedActiveBg == activeBg;
 
-    // Overlay search match background highlights while preserving exact 1:1 text offsets
-    if (_searchQuery.isNotEmpty) {
-      final matches = findSearchMatches();
-      if (matches.isNotEmpty) {
-        return TextSpan(
-          style: baseStyle,
-          children: _overlayMatchHighlights(
-            spans,
+    if (cacheHit) {
+      spans = _cachedSpans!;
+    } else {
+      _highlightBuildCount++;
+      final palette = _IdeSyntaxPalette.forTheme(isDark, t);
+      final lower = _fileName.toLowerCase();
+      final isJson = lower.endsWith('.json');
+      final isMd = lower.endsWith('.md') || lower.endsWith('.txt');
+
+      var computed = isMd
+          ? _highlightMarkdown(source, baseStyle, palette)
+          : (isJson
+              ? _highlightJson(source, baseStyle, palette)
+              : _highlightCode(source, baseStyle, palette));
+
+      // Overlay search match background highlights while preserving exact 1:1 text offsets
+      if (_searchQuery.isNotEmpty) {
+        final matches = findSearchMatches();
+        if (matches.isNotEmpty) {
+          computed = _overlayMatchHighlights(
+            computed,
             matches,
             activeIndex: _activeMatchIndex,
-            matchBg: t.warn.withValues(alpha: isDark ? 0.34 : 0.28),
-            activeBg: t.primary.withValues(alpha: isDark ? 0.55 : 0.42),
+            matchBg: matchBg,
+            activeBg: activeBg,
+          );
+        }
+      }
+
+      spans = List<TextSpan>.unmodifiable(computed);
+      _cachedSource = source;
+      _cachedFileName = _fileName;
+      _cachedIsDark = isDark;
+      _cachedBaseStyle = baseStyle;
+      _cachedSearchQuery = _searchQuery;
+      _cachedSearchCaseSensitive = _searchCaseSensitive;
+      _cachedSearchRegex = _searchRegex;
+      _cachedActiveMatchIndex = _activeMatchIndex;
+      _cachedMatchBg = matchBg;
+      _cachedActiveBg = activeBg;
+      _cachedSpans = spans;
+    }
+
+    if (withComposing && value.isComposingRangeValid) {
+      final compStart = value.composing.start.clamp(0, source.length);
+      final compEnd = value.composing.end.clamp(0, source.length);
+      if (compEnd > compStart) {
+        return TextSpan(
+          style: baseStyle,
+          children: _overlayComposingUnderline(
+            spans,
+            compStart,
+            compEnd,
+            baseStyle,
           ),
         );
       }
     }
 
     return TextSpan(style: baseStyle, children: spans);
+  }
+
+  static List<TextSpan> _overlayComposingUnderline(
+    List<TextSpan> spans,
+    int compStart,
+    int compEnd,
+    TextStyle baseStyle,
+  ) {
+    final out = <TextSpan>[];
+    var offset = 0;
+
+    for (final span in spans) {
+      final txt = span.text ?? '';
+      if (txt.isEmpty) continue;
+      final spanStart = offset;
+      final spanEnd = offset + txt.length;
+
+      if (spanEnd <= compStart || spanStart >= compEnd) {
+        out.add(span);
+      } else {
+        final localStart = math.max(compStart, spanStart) - spanStart;
+        final localEnd = math.min(compEnd, spanEnd) - spanStart;
+        if (localStart > 0) {
+          out.add(TextSpan(text: txt.substring(0, localStart), style: span.style));
+        }
+        if (localEnd > localStart) {
+          final existingDeco = (span.style ?? baseStyle).decoration;
+          final mergedDeco =
+              (existingDeco == null || existingDeco == TextDecoration.none)
+                  ? TextDecoration.underline
+                  : TextDecoration.combine(<TextDecoration>[
+                      existingDeco,
+                      TextDecoration.underline,
+                    ]);
+          out.add(
+            TextSpan(
+              text: txt.substring(localStart, localEnd),
+              style: (span.style ?? const TextStyle()).copyWith(
+                decoration: mergedDeco,
+              ),
+            ),
+          );
+        }
+        if (localEnd < txt.length) {
+          out.add(TextSpan(text: txt.substring(localEnd), style: span.style));
+        }
+      }
+      offset = spanEnd;
+    }
+    return out;
   }
 
   List<TextSpan> _highlightCode(

@@ -871,7 +871,11 @@ class AppUpdateService {
       ParsedAppVersion? latest;
       for (final raw in releases.whereType<Map<String, dynamic>>()) {
         if (raw['draft'] == true || raw['prerelease'] == true) continue;
-        final info = _publishedAppRelease(raw, requireApk: true);
+        final info = _publishedAppRelease(
+          raw,
+          requireApk: true,
+          requireValidTag: false,
+        );
         if (info == null) continue;
         final tagVersion = parseAppVersion(info.tagName);
         if (tagVersion == null) {
@@ -1034,6 +1038,7 @@ class AppUpdateService {
   AppReleaseInfo? _publishedAppRelease(
     Map<String, dynamic> json, {
     required bool requireApk,
+    bool requireValidTag = true,
     Uri? metadataSourceUri,
   }) {
     if (json['draft'] == true || json['prerelease'] == true) return null;
@@ -1041,7 +1046,8 @@ class AppUpdateService {
       json,
       metadataSourceUri: metadataSourceUri,
     );
-    if (info == null || parseAppVersion(info.tagName) == null) return null;
+    if (info == null) return null;
+    if (requireValidTag && parseAppVersion(info.tagName) == null) return null;
     if (requireApk && info.apkDownloadUrl == null) return null;
     return info;
   }

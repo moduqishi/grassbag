@@ -832,7 +832,8 @@ final class GrassBagIosBridge: NSObject,
         queue: nil
       ) { [weak self] _ in
         guard let self = self else { return }
-        self.emitEvent("device.power_thermal", data: self.currentPowerThermalMap())
+        let snapshot = self.syncAndSnapshotPowerThermal()
+        self.emitEvent("device.power_thermal", data: snapshot)
       }
     )
     notificationObservers.append(
@@ -842,7 +843,8 @@ final class GrassBagIosBridge: NSObject,
         queue: nil
       ) { [weak self] _ in
         guard let self = self else { return }
-        self.emitEvent("device.power_thermal", data: self.currentPowerThermalMap())
+        let snapshot = self.syncAndSnapshotPowerThermal()
+        self.emitEvent("device.power_thermal", data: snapshot)
       }
     )
     notificationObservers.append(
@@ -851,9 +853,10 @@ final class GrassBagIosBridge: NSObject,
         object: nil,
         queue: nil
       ) { [weak self] _ in
-        self?.evictAllPdfDocs()
+        self?.handleSystemMemoryWarning()
       }
     )
+    _ = syncAndSnapshotPowerThermal()
   }
 
   func handleIncomingURL(_ url: URL) {
@@ -916,6 +919,8 @@ final class GrassBagIosBridge: NSObject,
 
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     self.eventSink = events
+    let snapshot = syncAndSnapshotPowerThermal()
+    emitEvent("device.power_thermal", data: snapshot)
     return nil
   }
 
@@ -1162,7 +1167,7 @@ final class GrassBagIosBridge: NSObject,
     case "share.takePending":
       result([])
     case "device.powerThermalStatus":
-      result(currentPowerThermalMap())
+      result(syncAndSnapshotPowerThermal())
     case "permissions.status":
       getPermissionsStatus(result: result)
     case "permissions.requestRuntime":
@@ -1228,7 +1233,12 @@ final class GrassBagIosBridge: NSObject,
     case "runtime.upgradeAb":
       let version = (args["version"] as? String) ?? "0.3.0-rc.2"
       let remoteUrl = args["remoteUrl"] as? String
-      IosRuntimeController.shared.performAbUpgrade(version: version, remoteUrl: remoteUrl) { res in
+      let expectedSha256 = args["expectedSha256"] as? String
+      IosRuntimeController.shared.performAbUpgrade(
+        version: version,
+        remoteUrl: remoteUrl,
+        expectedSha256: expectedSha256
+      ) { res in
         DispatchQueue.main.async { result(res) }
       }
     case "runtime.rollback":
@@ -2925,21 +2935,52 @@ final class GrassBagIosBridge: NSObject,
     completionHandler()
   }
 
-  private func currentPowerThermalMap() -> [String: Any] {
-    let state = ProcessInfo.processInfo.thermalState
-    let level: Int
+  static func mapThermalState(
+    _ state: ProcessInfo.ThermalState
+  ) -> (thermalStatus: Int, thermalReliefLevel: Int) {
     switch state {
-    case .nominal: level = 0
-    case .fair: level = 1
-    case .serious: level = 2
-    case .critical: level = 3
-    @unknown default: level = 0
+    case .nominal:
+      return (0, 0)
+    case .fair:
+      return (1, 1)
+    case .serious:
+      return (2, 2)
+    case .critical:
+      return (3, 3)
+    @unknown default:
+      return (0, 0)
     }
+  }
+
+  private func handleSystemMemoryWarning() {
+    evictAllPdfDocs()
+    emitEvent("device.memory_pressure", data: [
+      "severe": true,
+      "level": "critical",
+      "platform": "ios",
+    ])
+    IosRuntimeController.shared.handleMemoryPressure()
+  }
+
+  @discardableResult
+  private func syncAndSnapshotPowerThermal() -> [String: Any] {
+    let snapshot = currentPowerThermalMap()
+    if let reliefLevel = snapshot["thermalReliefLevel"] as? Int {
+      IosRuntimeController.shared.setThermalReliefLevel(reliefLevel)
+    }
+    return snapshot
+  }
+
+  private func currentPowerThermalMap() -> [String: Any] {
+    let mapped = Self.mapThermalState(ProcessInfo.processInfo.thermalState)
     let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    let reliefLevel = max(mapped.thermalReliefLevel, lowPower ? 1 : 0)
     return [
       "powerSaveMode": lowPower,
-      "thermalStatus": level,
-      "shouldThrottleGlass": lowPower || level >= 2,
+      "thermalStatus": mapped.thermalStatus,
+      "thermalReliefLevel": reliefLevel,
+      "shouldThrottleGlass": lowPower || mapped.thermalStatus >= 2,
+      "platform": "ios",
     ]
   }
 

@@ -7,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
+import 'mini_app_theme.dart';
 
 /// Marks an interactive or header UI element inside a Mini-App so the host overlay
 /// detects when it would be occluded by the fixed top-right capsule and shifts the
@@ -70,6 +72,7 @@ class GbMiniAppCapsuleLayoutSolver {
   const GbMiniAppCapsuleLayoutSolver._();
 
   static const Size defaultCapsuleSize = Size(76, 32);
+  static const Size dockedCapsuleSize = Size(66, 30);
   static const double capsuleTopMargin = 8.0;
   static const double capsuleRightMargin = 12.0;
   static const double comfortHalo = 4.0;
@@ -270,6 +273,332 @@ class GbMiniAppObstacleScanner {
   }
 }
 
+/// Apple iOS 27 translucent Liquid Glass control capsule for GrassBag Mini-Apps.
+///
+/// Replaces the legacy opaque WeChat-style pill and Material [InkWell] ripples with:
+/// - Real [BackdropFilter] soft diffusion + [GrassBagFresnelGlassSurface] (`elevated: false`,
+///   `paintTopSheen: false`) + [GrassBagSpringTap] (`pressedScale: 0.94`).
+/// - Automatic adaptation to [MiniAppThemeScope], system `highContrast`, and `reduceTransparency`
+///   (clean solid/outlined fallback for `minimalFlat`, `editorial`, `solidNative`, or high-contrast).
+/// - Optional [dockedInNavBar] minimalist `30×30pt` twin-button layout for native navigation bars.
+class MiniAppFloatingCapsule extends StatelessWidget {
+  const MiniAppFloatingCapsule({
+    super.key,
+    required this.onOpenMenu,
+    required this.onBackOrClose,
+    this.onForceClose,
+    this.onInteraction,
+    this.canNavigateBack = false,
+    this.hasError = false,
+    this.dockedInNavBar = false,
+    this.tier = GrassBagGlassTier.liquid,
+  });
+
+  final VoidCallback onOpenMenu;
+  final VoidCallback onBackOrClose;
+  final VoidCallback? onForceClose;
+  final VoidCallback? onInteraction;
+  final bool canNavigateBack;
+  final bool hasError;
+  final bool dockedInNavBar;
+  final GrassBagGlassTier tier;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final miniTheme = MiniAppThemeScope.maybeOf(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+    final isDark = miniTheme?.isDark ?? t.isDark;
+
+    final bool themeRequestsNonGlass = miniTheme != null &&
+        (miniTheme.reduceTransparency ||
+            miniTheme.surfaceStyle == MiniAppSurfaceStyle.solid ||
+            miniTheme.surfaceStyle == MiniAppSurfaceStyle.outlined);
+    final bool useSolidFallback =
+        highContrast || tier == GrassBagGlassTier.solid || themeRequestsNonGlass;
+    final bool isOutlined =
+        !highContrast && miniTheme?.surfaceStyle == MiniAppSurfaceStyle.outlined;
+
+    final Color surfaceSolid = miniTheme?.colors.surfaceSolid ?? t.cardSolid;
+    final Color iconColor = (miniTheme?.colors.text ?? t.text).withValues(
+      alpha: highContrast ? 1.0 : (isDark ? 0.90 : 0.84),
+    );
+    final Color errorDotColor = miniTheme?.colors.error ?? t.err;
+    final Color borderColor = highContrast
+        ? (miniTheme?.colors.borderStrong ?? t.sepStrong)
+        : (isOutlined
+            ? (miniTheme?.colors.borderStrong ?? t.sepStrong)
+            : (isDark
+                ? Colors.white.withValues(alpha: useSolidFallback ? 0.12 : 0.11)
+                : const Color(0xFF0E1E32).withValues(alpha: useSolidFallback ? 0.11 : 0.08)));
+    final double borderWidth = highContrast ? 1.0 : (isOutlined ? 0.8 : 0.5);
+
+    // Pure Apple neutral crystal glass tint (never muddied by accent-dyed surfaces).
+    final Color? glassTint = useSolidFallback
+        ? null
+        : (isDark
+            ? const Color(0xFF232834).withValues(
+                alpha: dockedInNavBar ? 0.52 : 0.56,
+              )
+            : Colors.white.withValues(alpha: dockedInNavBar ? 0.62 : 0.66));
+
+    final double blurSigma = useSolidFallback
+        ? 0.0
+        : (miniTheme != null && miniTheme.glassBlur > 0
+            ? miniTheme.glassBlur.clamp(14.0, 22.0)
+            : 18.0);
+
+    Widget wrapSurface({
+      required Widget child,
+      required double radius,
+      required bool isCircle,
+      required bool isPill,
+      Key? containerKey,
+    }) {
+      if (useSolidFallback) {
+        final ShapeBorder shape = isCircle
+            ? CircleBorder(side: BorderSide(color: borderColor, width: borderWidth))
+            : StadiumBorder(side: BorderSide(color: borderColor, width: borderWidth));
+        return DecoratedBox(
+          key: containerKey,
+          decoration: ShapeDecoration(
+            color: isOutlined ? surfaceSolid.withValues(alpha: 0.96) : surfaceSolid,
+            shape: shape,
+          ),
+          child: child,
+        );
+      }
+
+      return ClipRSuperellipse(
+        key: containerKey,
+        borderRadius: BorderRadius.circular(radius),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+          child: GrassBagFresnelGlassSurface(
+            borderRadius: radius,
+            isCircle: isCircle,
+            isPill: isPill,
+            elevated: false,
+            paintTopSheen: false,
+            tintColor: glassTint,
+            child: DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: isCircle
+                    ? CircleBorder(side: BorderSide(color: borderColor, width: borderWidth))
+                    : StadiumBorder(side: BorderSide(color: borderColor, width: borderWidth)),
+              ),
+              child: child,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (dockedInNavBar) {
+      return SizedBox(
+        key: const ValueKey('mini_app_top_right_capsule'),
+        width: GbMiniAppCapsuleLayoutSolver.dockedCapsuleSize.width,
+        height: GbMiniAppCapsuleLayoutSolver.dockedCapsuleSize.height,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildDockedIconButton(
+              semanticsLabel: '小程序菜单',
+              tooltip: '小程序菜单',
+              icon: CupertinoIcons.ellipsis,
+              iconSize: 14.5,
+              iconColor: iconColor,
+              errorDotColor: hasError ? errorDotColor : null,
+              wrapSurface: (btn) => wrapSurface(
+                child: btn,
+                radius: 15.0,
+                isCircle: true,
+                isPill: false,
+              ),
+              onTap: () {
+                onInteraction?.call();
+                onOpenMenu();
+              },
+            ),
+            const SizedBox(width: 6),
+            _buildDockedIconButton(
+              semanticsLabel: canNavigateBack ? '返回上页' : '关闭小程序',
+              tooltip: canNavigateBack ? '返回上页（长按直接退出）' : '关闭小程序',
+              icon: canNavigateBack ? CupertinoIcons.chevron_back : CupertinoIcons.xmark,
+              iconSize: canNavigateBack ? 13.5 : 12.5,
+              iconColor: iconColor,
+              wrapSurface: (btn) => wrapSurface(
+                child: btn,
+                radius: 15.0,
+                isCircle: true,
+                isPill: false,
+              ),
+              onTap: () {
+                onInteraction?.call();
+                onBackOrClose();
+              },
+              onLongPress: canNavigateBack && onForceClose != null
+                  ? () {
+                      HapticFeedback.mediumImpact();
+                      onInteraction?.call();
+                      onForceClose!();
+                    }
+                  : null,
+            ),
+          ],
+        ),
+      );
+    }
+
+    final Widget pillInner = Row(
+      children: [
+        Expanded(
+          child: Semantics(
+            button: true,
+            label: '小程序菜单',
+            child: Tooltip(
+              message: '小程序菜单',
+              child: GrassBagSpringTap(
+                pressedScale: 0.94,
+                haptic: true,
+                borderRadius: 16.0,
+                onTap: () {
+                  onInteraction?.call();
+                  onOpenMenu();
+                },
+                child: SizedBox.expand(
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(CupertinoIcons.ellipsis, size: 15.5, color: iconColor),
+                      if (hasError)
+                        Positioned(
+                          right: 7,
+                          top: 6,
+                          child: Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: errorDotColor,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Container(
+          width: 0.5,
+          height: 13,
+          color: borderColor,
+        ),
+        Expanded(
+          child: Semantics(
+            button: true,
+            label: canNavigateBack ? '返回上页' : '关闭小程序',
+            child: Tooltip(
+              message: canNavigateBack ? '返回上页（长按直接退出）' : '关闭小程序',
+              child: GrassBagSpringTap(
+                pressedScale: 0.94,
+                haptic: true,
+                borderRadius: 16.0,
+                onTap: () {
+                  onInteraction?.call();
+                  onBackOrClose();
+                },
+                onLongPress: canNavigateBack && onForceClose != null
+                    ? () {
+                        HapticFeedback.mediumImpact();
+                        onInteraction?.call();
+                        onForceClose!();
+                      }
+                    : null,
+                child: SizedBox.expand(
+                  child: Center(
+                    child: Icon(
+                      canNavigateBack ? CupertinoIcons.chevron_back : CupertinoIcons.xmark,
+                      size: canNavigateBack ? 14.5 : 13.0,
+                      color: iconColor,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+
+    return SizedBox(
+      width: GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize.width,
+      height: GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize.height,
+      child: wrapSurface(
+        containerKey: const ValueKey('mini_app_top_right_capsule'),
+        child: pillInner,
+        radius: 16.0,
+        isCircle: false,
+        isPill: true,
+      ),
+    );
+  }
+
+  Widget _buildDockedIconButton({
+    required String semanticsLabel,
+    required String tooltip,
+    required IconData icon,
+    required double iconSize,
+    required Color iconColor,
+    Color? errorDotColor,
+    required Widget Function(Widget child) wrapSurface,
+    required VoidCallback onTap,
+    VoidCallback? onLongPress,
+  }) {
+    return Semantics(
+      button: true,
+      label: semanticsLabel,
+      child: Tooltip(
+        message: tooltip,
+        child: GrassBagSpringTap(
+          pressedScale: 0.94,
+          haptic: true,
+          isCircle: true,
+          onTap: onTap,
+          onLongPress: onLongPress,
+          child: SizedBox(
+            width: 30,
+            height: 30,
+            child: wrapSurface(
+              Stack(
+                alignment: Alignment.center,
+                children: [
+                  Icon(icon, size: iconSize, color: iconColor),
+                  if (errorDotColor != null)
+                    Positioned(
+                      right: 5,
+                      top: 5,
+                      child: Container(
+                        width: 5.5,
+                        height: 5.5,
+                        decoration: BoxDecoration(
+                          color: errorDotColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Fixed top-right Liquid Glass control capsule (`··· | ×` or `··· | ‹`) with adaptive
 /// top-content avoidance for full-screen Mini-App execution.
 ///
@@ -282,6 +611,10 @@ class GbMiniAppObstacleScanner {
 ///    continuous edge-to-edge background with zero top seam.
 /// 2. Automatically falling back to smooth `AnimatedPadding(top: ...)` if the colliding
 ///    top component ignores `MediaQuery.padding.top` (e.g. raw `Column`/`Row` layouts).
+///
+/// When [dockedInNavBar] is `true`, renders the sleek `30×30pt` minimalist twin-button
+/// cluster integrated into the native navigation bar and bypasses the 1,500-node render
+/// tree avoidance scan to eliminate 2-frame layout jumps.
 class GbMiniAppFloatingOverlay extends StatefulWidget {
   const GbMiniAppFloatingOverlay({
     super.key,
@@ -293,6 +626,9 @@ class GbMiniAppFloatingOverlay extends StatefulWidget {
     this.hasError = false,
     this.layoutSignal = 0,
     this.tier = GrassBagGlassTier.liquid,
+    this.dockedInNavBar = false,
+    this.idleDimming = true,
+    this.idleDimDelay = const Duration(seconds: 3),
   });
 
   final Widget child;
@@ -306,6 +642,17 @@ class GbMiniAppFloatingOverlay extends StatefulWidget {
   /// so the overlay immediately re-evaluates top-right capsule occlusion.
   final int layoutSignal;
   final GrassBagGlassTier tier;
+
+  /// When `true`, renders minimalist `30×30pt` twin glass buttons integrated into a
+  /// native navigation bar and skips expensive obstacle scanning.
+  final bool dockedInNavBar;
+
+  /// When `true` in standalone floating mode, gently dims the capsule to ~`0.45`
+  /// after [idleDimDelay] of inactivity and restores to `1.0` on interaction.
+  final bool idleDimming;
+
+  /// Idle timeout before gentle dimming engages (defaults to 3 seconds).
+  final Duration idleDimDelay;
 
   /// Notifies the nearest ancestor [GbMiniAppFloatingOverlay] to re-check top-right
   /// occlusion (e.g. after internal `NavigationLink` push/pop transitions).
@@ -327,6 +674,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   bool _isHovering = false;
   bool _isDimmed = false;
   bool _isScrolling = false;
+  bool _reduceMotion = false;
   Timer? _scanDebounce;
   Timer? _idleDimTimer;
   Size _lastViewport = Size.zero;
@@ -342,18 +690,61 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   /// Physical padding top shift portion currently active.
   double get physicalTopShift => _physicalTopShift;
 
+  /// Whether the standalone floating capsule is currently gently dimmed while idle.
+  bool get isDimmed => _isDimmed;
+
   @override
   void initState() {
     super.initState();
-    _scheduleObstacleScan(immediate: true);
-    _resetIdleDimTimer();
+    if (!widget.dockedInNavBar) {
+      _scheduleObstacleScan(immediate: true);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextReduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final changed = nextReduceMotion != _reduceMotion;
+    _reduceMotion = nextReduceMotion;
+    if (changed || (_idleDimTimer == null && !_isDimmed && _shouldIdleDim)) {
+      _resetIdleDimTimer();
+    } else if (!_shouldIdleDim) {
+      _idleDimTimer?.cancel();
+      _idleDimTimer = null;
+      _isDimmed = false;
+    }
   }
 
   @override
   void didUpdateWidget(covariant GbMiniAppFloatingOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.layoutSignal != widget.layoutSignal ||
-        oldWidget.canNavigateBack != widget.canNavigateBack) {
+    if (oldWidget.dockedInNavBar != widget.dockedInNavBar) {
+      if (widget.dockedInNavBar) {
+        _scanDebounce?.cancel();
+        _idleDimTimer?.cancel();
+        _pendingMediaQueryVerify = false;
+        if (_mediaQueryTopExtra != 0.0 || _physicalTopShift != 0.0 || _isDimmed) {
+          _mediaQueryTopExtra = 0.0;
+          _physicalTopShift = 0.0;
+          _isDimmed = false;
+        }
+      } else {
+        _scheduleObstacleScan(immediate: true);
+        _resetIdleDimTimer();
+      }
+      return;
+    }
+
+    if (oldWidget.idleDimming != widget.idleDimming ||
+        oldWidget.idleDimDelay != widget.idleDimDelay ||
+        oldWidget.hasError != widget.hasError) {
+      _resetIdleDimTimer();
+    }
+
+    if (!widget.dockedInNavBar &&
+        (oldWidget.layoutSignal != widget.layoutSignal ||
+            oldWidget.canNavigateBack != widget.canNavigateBack)) {
       _scheduleObstacleScan();
     }
   }
@@ -361,32 +752,52 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   @override
   void dispose() {
     _scanDebounce?.cancel();
+    _scanDebounce = null;
     _idleDimTimer?.cancel();
+    _idleDimTimer = null;
     super.dispose();
+  }
+
+  bool get _shouldIdleDim {
+    if (widget.dockedInNavBar || !widget.idleDimming || widget.hasError || _reduceMotion) {
+      return false;
+    }
+    return true;
   }
 
   void _resetIdleDimTimer() {
     _idleDimTimer?.cancel();
+    _idleDimTimer = null;
     if (_isDimmed && mounted) {
       setState(() => _isDimmed = false);
     }
-    _idleDimTimer = Timer(const Duration(milliseconds: 3600), () {
-      if (mounted && !_isHovering && !widget.hasError) {
+    if (!_shouldIdleDim) return;
+    _idleDimTimer = Timer(widget.idleDimDelay, () {
+      if (mounted && !_isHovering && _shouldIdleDim) {
         setState(() => _isDimmed = true);
       }
     });
   }
 
+  /// Immediately restores full capsule opacity and restarts the idle dimming timer.
+  void wakeCapsule() {
+    _resetIdleDimTimer();
+  }
+
   void recheckAvoidance() {
+    if (widget.dockedInNavBar) return;
     _scheduleObstacleScan();
   }
 
   void resetPositionToAuto() {
-    _scheduleObstacleScan(immediate: true);
+    if (!widget.dockedInNavBar) {
+      _scheduleObstacleScan(immediate: true);
+    }
     _resetIdleDimTimer();
   }
 
   void _scheduleObstacleScan({bool immediate = false}) {
+    if (widget.dockedInNavBar) return;
     _scanDebounce?.cancel();
     if (immediate) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _runObstacleScan());
@@ -394,7 +805,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
       return;
     }
     _scanDebounce = Timer(const Duration(milliseconds: 45), () {
-      if (!mounted) return;
+      if (!mounted || widget.dockedInNavBar) return;
       if (WidgetsBinding.instance.schedulerPhase.name == 'idle') {
         _runObstacleScan();
       } else {
@@ -405,7 +816,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   }
 
   void _runObstacleScan() {
-    if (!mounted) return;
+    if (!mounted || widget.dockedInNavBar) return;
     final stackCtx = _stackKey.currentContext;
     if (stackCtx == null) return;
     final box = stackCtx.findRenderObject();
@@ -535,10 +946,12 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
     final mq = MediaQuery.of(context);
     final safePad = mq.padding;
-    final capsuleSize = GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize;
+    final reduceMotion = mq.disableAnimations;
+    final capsuleSize = widget.dockedInNavBar
+        ? GbMiniAppCapsuleLayoutSolver.dockedCapsuleSize
+        : GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize;
 
     return LayoutBuilder(
       builder: (ctx, constraints) {
@@ -546,10 +959,11 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
           constraints.maxWidth.isFinite ? constraints.maxWidth : mq.size.width,
           constraints.maxHeight.isFinite ? constraints.maxHeight : mq.size.height,
         );
-        if ((viewport.width - _lastViewport.width).abs() > 1 ||
-            (viewport.height - _lastViewport.height).abs() > 1 ||
-            (safePad.top - _lastSafePad.top).abs() > 1 ||
-            (safePad.right - _lastSafePad.right).abs() > 1) {
+        if (!widget.dockedInNavBar &&
+            ((viewport.width - _lastViewport.width).abs() > 1 ||
+                (viewport.height - _lastViewport.height).abs() > 1 ||
+                (safePad.top - _lastSafePad.top).abs() > 1 ||
+                (safePad.right - _lastSafePad.right).abs() > 1)) {
           _lastViewport = viewport;
           _lastSafePad = safePad;
           _scheduleObstacleScan();
@@ -561,11 +975,13 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
           capsuleSize: capsuleSize,
         );
 
-        final targetOpacity = (_isHovering || widget.hasError)
+        final bool allowIdleDim =
+            !widget.dockedInNavBar && widget.idleDimming && !reduceMotion && !widget.hasError;
+        final double targetOpacity = (widget.dockedInNavBar || _isHovering || widget.hasError)
             ? 1.0
-            : (_isScrolling ? 0.55 : (_isDimmed ? 0.72 : 0.94));
+            : (_isScrolling ? 0.52 : (allowIdleDim && _isDimmed ? 0.45 : 1.0));
 
-        final effectiveMq = _mediaQueryTopExtra > 0.0
+        final effectiveMq = (!widget.dockedInNavBar && _mediaQueryTopExtra > 0.0)
             ? mq.copyWith(
                 padding: mq.padding.copyWith(top: mq.padding.top + _mediaQueryTopExtra),
                 viewPadding: mq.viewPadding.copyWith(
@@ -581,12 +997,23 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
           ),
         );
 
+        final Widget contentLayer = widget.dockedInNavBar
+            ? adaptedContent
+            : AnimatedPadding(
+                duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                padding: EdgeInsets.only(top: _physicalTopShift),
+                child: adaptedContent,
+              );
+
         return NotificationListener<ScrollNotification>(
           onNotification: (n) {
+            if (widget.dockedInNavBar) return false;
             if (n is ScrollStartNotification && !_isScrolling) {
               setState(() => _isScrolling = true);
             } else if (n is ScrollEndNotification && _isScrolling) {
               setState(() => _isScrolling = false);
+              _resetIdleDimTimer();
             }
             return false;
           },
@@ -595,12 +1022,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
             fit: StackFit.expand,
             children: [
               // Mini-App Content Canvas with Adaptive Top Avoidance when Top-Right is Occluded
-              AnimatedPadding(
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                padding: EdgeInsets.only(top: _physicalTopShift),
-                child: adaptedContent,
-              ),
+              contentLayer,
 
               // Fixed Top-Right Liquid Glass Control Capsule
               Positioned(
@@ -608,22 +1030,36 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
                 top: capsuleRect.top,
                 width: capsuleRect.width,
                 height: capsuleRect.height,
-                child: MouseRegion(
-                  onEnter: (_) {
-                    setState(() {
-                      _isHovering = true;
-                      _isDimmed = false;
-                    });
-                    _idleDimTimer?.cancel();
-                  },
-                  onExit: (_) {
-                    setState(() => _isHovering = false);
-                    _resetIdleDimTimer();
-                  },
-                  child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 220),
-                    opacity: targetOpacity,
-                    child: _buildCapsulePill(context, t),
+                child: Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (_) => _resetIdleDimTimer(),
+                  child: MouseRegion(
+                    onEnter: (_) {
+                      setState(() {
+                        _isHovering = true;
+                        _isDimmed = false;
+                      });
+                      _idleDimTimer?.cancel();
+                    },
+                    onExit: (_) {
+                      setState(() => _isHovering = false);
+                      _resetIdleDimTimer();
+                    },
+                    child: AnimatedOpacity(
+                      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      opacity: targetOpacity,
+                      child: MiniAppFloatingCapsule(
+                        onOpenMenu: widget.onOpenMenu,
+                        onBackOrClose: widget.onBackOrClose,
+                        onForceClose: widget.onForceClose,
+                        onInteraction: _resetIdleDimTimer,
+                        canNavigateBack: widget.canNavigateBack,
+                        hasError: widget.hasError,
+                        dockedInNavBar: widget.dockedInNavBar,
+                        tier: widget.tier,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -631,128 +1067,6 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
           ),
         );
       },
-    );
-  }
-
-  Widget _buildCapsulePill(BuildContext context, GrassBagTokens t) {
-    final bgColor = t.isDark
-        ? const Color(0xBF18202C)
-        : const Color(0xCCFFFFFF);
-    final borderColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.18)
-        : Colors.black.withValues(alpha: 0.11);
-    final iconColor = t.isDark ? Colors.white.withValues(alpha: 0.92) : const Color(0xFF1A2230);
-
-    final pillContent = Container(
-      key: const ValueKey('mini_app_top_right_capsule'),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: borderColor, width: 0.75),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: t.isDark ? 0.32 : 0.10),
-            blurRadius: 14,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          // Left: Quick Menu (`···`)
-          Expanded(
-            child: Semantics(
-              button: true,
-              label: '小程序菜单',
-              child: Tooltip(
-                message: '小程序菜单',
-                child: InkWell(
-                  borderRadius: const BorderRadius.horizontal(left: Radius.circular(999)),
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    _resetIdleDimTimer();
-                    widget.onOpenMenu();
-                  },
-                  child: SizedBox.expand(
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Icon(CupertinoIcons.ellipsis, size: 15.5, color: iconColor),
-                        if (widget.hasError)
-                          Positioned(
-                            right: 7,
-                            top: 6,
-                            child: Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: t.err,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          // Crisp Center Hairline
-          Container(
-            width: 0.75,
-            height: 14,
-            color: borderColor,
-          ),
-          // Right: Back (in modal/subpage) or Close Mini-App (`×`)
-          Expanded(
-            child: Semantics(
-              button: true,
-              label: widget.canNavigateBack ? '返回上页' : '关闭小程序',
-              child: Tooltip(
-                message: widget.canNavigateBack ? '返回上页（长按直接退出）' : '关闭小程序',
-                child: InkWell(
-                  borderRadius: const BorderRadius.horizontal(right: Radius.circular(999)),
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    _resetIdleDimTimer();
-                    widget.onBackOrClose();
-                  },
-                  onLongPress: widget.canNavigateBack && widget.onForceClose != null
-                      ? () {
-                          HapticFeedback.mediumImpact();
-                          widget.onForceClose!();
-                        }
-                      : null,
-                  child: SizedBox.expand(
-                    child: Center(
-                      child: Icon(
-                        widget.canNavigateBack
-                            ? CupertinoIcons.chevron_back
-                            : CupertinoIcons.xmark,
-                        size: widget.canNavigateBack ? 14.5 : 13.5,
-                        color: iconColor,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (widget.tier == GrassBagGlassTier.solid) {
-      return pillContent;
-    }
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(999),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-        child: pillContent,
-      ),
     );
   }
 }

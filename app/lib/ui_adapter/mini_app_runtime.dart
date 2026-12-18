@@ -1,16 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart'
+    show FlutterError, FlutterErrorDetails, FlutterExceptionHandler;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/grassbag_storage.dart';
 import '../services/native_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/grassbag_glass.dart';
+import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
 import '../ui/sdui/schemastery_form.dart';
@@ -24,6 +29,7 @@ import 'mini_app_registry.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_skill_registry.dart';
 import 'mini_app_test_runner.dart';
+import 'mini_app_theme.dart';
 import 'scripting_runtime.dart';
 import 'scripting_surface.dart';
 import 'surface_host.dart';
@@ -527,6 +533,711 @@ class GbMiniAppController extends ChangeNotifier {
   }
 }
 
+/// Immutable record of a single layout overflow warning captured during rendering.
+@immutable
+class LayoutOverflowRecord {
+  const LayoutOverflowRecord({
+    required this.message,
+    required this.timestampMs,
+    this.library,
+  });
+
+  final String message;
+  final int timestampMs;
+  final String? library;
+}
+
+/// Lightweight, bounded layout overflow telemetry helper for Mini-App runtime and
+/// hot-preview diagnostics.
+///
+/// Chains cleanly onto the previous [FlutterError.onError] handler without swallowing
+/// uncaught exceptions, and caps retained records to [maxEntries] (default 20) to
+/// guarantee zero unbounded memory growth.
+class LayoutOverflowCapture {
+  LayoutOverflowCapture({this.maxEntries = 20})
+      : assert(maxEntries > 0, 'maxEntries must be positive');
+
+  final int maxEntries;
+  final List<LayoutOverflowRecord> _entries = <LayoutOverflowRecord>[];
+  FlutterExceptionHandler? _previousHandler;
+  bool _attached = false;
+
+  List<LayoutOverflowRecord> get entries =>
+      List<LayoutOverflowRecord>.unmodifiable(_entries);
+
+  int get count => _entries.length;
+  bool get hasOverflows => _entries.isNotEmpty;
+  bool get isAttached => _attached;
+
+  /// Inspects [details] and records it if it represents a RenderFlex/layout overflow.
+  bool captureDetails(FlutterErrorDetails details) {
+    final text = details.exceptionAsString();
+    final lower = text.toLowerCase();
+    final isOverflow = lower.contains('overflowed by') ||
+        lower.contains('renderflex overflowed');
+    if (!isOverflow) return false;
+    if (_entries.length < maxEntries) {
+      _entries.add(
+        LayoutOverflowRecord(
+          message: text,
+          library: details.library,
+          timestampMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
+    return true;
+  }
+
+  void _handleFlutterError(FlutterErrorDetails details) {
+    captureDetails(details);
+    _previousHandler?.call(details);
+  }
+
+  /// Attaches a non-destructive observer to [FlutterError.onError].
+  void attach() {
+    if (_attached) return;
+    _previousHandler = FlutterError.onError;
+    FlutterError.onError = _handleFlutterError;
+    _attached = true;
+  }
+
+  /// Detaches the observer and restores the previous [FlutterError.onError] handler.
+  void detach() {
+    if (!_attached) return;
+    if (identical(FlutterError.onError, _handleFlutterError)) {
+      FlutterError.onError = _previousHandler;
+    }
+    _previousHandler = null;
+    _attached = false;
+  }
+
+  void clear() {
+    _entries.clear();
+  }
+
+  void dispose() {
+    detach();
+    clear();
+  }
+}
+
+/// OKLCH-calibrated soft accent dot option for the Mini-App Appearance Sheet.
+@immutable
+class MiniAppAccentSwatch {
+  const MiniAppAccentSwatch({
+    required this.id,
+    required this.label,
+    required this.lightColor,
+    required this.darkColor,
+  });
+
+  final String id;
+  final String label;
+  final Color lightColor;
+  final Color darkColor;
+
+  Color colorFor(bool isDark) => isDark ? darkColor : lightColor;
+}
+
+/// 6 Apple HIG-calibrated luminous accent swatches offered in「外观与显示」.
+///
+/// Light/dark pairs are tuned for crisp legibility on pure neutral Apple surfaces
+/// (bright warm Apple Amber instead of dark brown; airy Apple Mint/Emerald instead
+/// of muddy dark green).
+const List<MiniAppAccentSwatch> kMiniAppAccentSwatches = <MiniAppAccentSwatch>[
+  MiniAppAccentSwatch(
+    id: 'teal',
+    label: '海湾蓝',
+    lightColor: Color(0xFF147EC2),
+    darkColor: Color(0xFF4DB8FF),
+  ),
+  MiniAppAccentSwatch(
+    id: 'indigo',
+    label: '靛青',
+    lightColor: Color(0xFF4F5BD5),
+    darkColor: Color(0xFF818CF8),
+  ),
+  MiniAppAccentSwatch(
+    id: 'emerald',
+    label: '翡翠',
+    lightColor: Color(0xFF1F9D73),
+    darkColor: Color(0xFF30C48D),
+  ),
+  MiniAppAccentSwatch(
+    id: 'amber',
+    label: '琥珀',
+    lightColor: Color(0xFFE08A1E),
+    darkColor: Color(0xFFF5A623),
+  ),
+  MiniAppAccentSwatch(
+    id: 'coral',
+    label: '珊瑚',
+    lightColor: Color(0xFFE05A47),
+    darkColor: Color(0xFFFF7A68),
+  ),
+  MiniAppAccentSwatch(
+    id: 'dusk',
+    label: '鸢尾',
+    lightColor: Color(0xFF7C5CBF),
+    darkColor: Color(0xFFB291F5),
+  ),
+];
+
+/// Looks up one of the 6 Apple HIG-calibrated swatches by normalized name.
+MiniAppAccentSwatch? findMiniAppAccentSwatch(String? raw) {
+  if (raw == null) return null;
+  final key = raw.trim().toLowerCase();
+  for (final swatch in kMiniAppAccentSwatches) {
+    if (swatch.id == key) return swatch;
+  }
+  return switch (key) {
+    'moss' || 'mint' || 'green' => kMiniAppAccentSwatches[2],
+    'mist' || 'blue' => kMiniAppAccentSwatches[1],
+    'orange' || 'gold' => kMiniAppAccentSwatches[3],
+    'terracotta' || 'rose' => kMiniAppAccentSwatches[4],
+    'purple' || 'violet' => kMiniAppAccentSwatches[5],
+    _ => null,
+  };
+}
+
+/// Refines a resolved [MiniAppThemeData] for host shell rendering so `liquidGlass`
+/// always preserves a pure, clean Apple neutral midnight/mist canvas & neutral
+/// glass cards (never dyeing the whole screen green/yellow/purple when an accent
+/// like `emerald` or `amber` is selected!), while elevating the accent strictly
+/// to restrained semantic highlights (badges, active chips, primary actions).
+MiniAppThemeData refineMiniAppShellTheme(
+  MiniAppThemeData resolved, {
+  MiniAppThemeConfig? config,
+  String? accentKey,
+}) {
+  final c = resolved.colors;
+  final dark = resolved.isDark;
+  final hc = resolved.highContrast;
+  final isLiquid = resolved.preset == MiniAppThemePreset.liquidGlass;
+  final customPalette = dark ? config?.darkPalette : config?.lightPalette;
+  final customBgTone = dark ? config?.background?.dark : config?.background?.light;
+  final hasCustomSurface = customPalette?.surface != null;
+  final hasCustomBackground =
+      customPalette?.background != null || (customBgTone != null && !customBgTone.isEmpty);
+
+  // 1. Keep liquidGlass backgrounds & neutral glass platters purely neutral Apple slate/mist.
+  var background = c.background;
+  var backgroundTop = c.backgroundTop;
+  var backgroundBottom = c.backgroundBottom;
+  var backgroundGrouped = c.backgroundGrouped;
+  var glowPrimary = c.glowPrimary;
+  var glowSecondary = c.glowSecondary;
+  var surfaceSolid = c.surfaceSolid;
+  var surface = c.surface;
+  var surfaceSecondary = c.surfaceSecondary;
+  var floatingSurface = c.floatingSurface;
+  var border = c.border;
+  var borderStrong = c.borderStrong;
+
+  if (isLiquid && !hasCustomBackground) {
+    background = dark ? const Color(0xFF0E1117) : const Color(0xFFF4F6FA);
+    backgroundTop = dark ? const Color(0xFF11151D) : const Color(0xFFF5F7FB);
+    backgroundBottom = dark ? const Color(0xFF0B0E14) : const Color(0xFFEEF2F7);
+    backgroundGrouped = dark ? const Color(0xFF131720) : const Color(0xFFEDF1F7);
+    glowPrimary = dark
+        ? const Color(0xFF8FA8D6).withValues(alpha: 0.045)
+        : const Color(0xFFA8C5E8).withValues(alpha: 0.07);
+    glowSecondary = dark
+        ? const Color(0xFF7B93BE).withValues(alpha: 0.03)
+        : const Color(0xFFC2D4EC).withValues(alpha: 0.05);
+  } else if (resolved.preset == MiniAppThemePreset.editorial && !hasCustomBackground) {
+    background = dark ? const Color(0xFF151311) : const Color(0xFFFBF8F3);
+    backgroundTop = dark ? const Color(0xFF171513) : const Color(0xFFFBF8F3);
+    backgroundBottom = dark ? const Color(0xFF110F0D) : const Color(0xFFF4EFE6);
+    backgroundGrouped = dark ? const Color(0xFF1A1714) : const Color(0xFFF2ECE1);
+    glowPrimary = dark
+        ? const Color(0xFFD8B89C).withValues(alpha: 0.04)
+        : const Color(0xFFE6D3BE).withValues(alpha: 0.12);
+    glowSecondary = dark
+        ? const Color(0xFFC29E82).withValues(alpha: 0.025)
+        : const Color(0xFFDCC6B0).withValues(alpha: 0.08);
+  }
+
+  if (isLiquid && !hasCustomSurface) {
+    surfaceSolid = dark ? const Color(0xFF1B1F28) : const Color(0xFFFFFFFF);
+    surfaceSecondary = dark
+        ? Colors.white.withValues(alpha: 0.075)
+        : const Color(0xFF0E1E32).withValues(alpha: 0.05);
+    if (hc || resolved.reduceTransparency || resolved.surfaceStyle == MiniAppSurfaceStyle.solid) {
+      surface = surfaceSolid;
+      floatingSurface = surfaceSolid;
+    } else {
+      surface = dark
+          ? const Color(0xFF1C202A).withValues(alpha: resolved.glassOpacity.clamp(0.68, 0.78))
+          : Colors.white.withValues(alpha: resolved.glassOpacity.clamp(0.76, 0.86));
+      floatingSurface = dark
+          ? const Color(0xFF212632).withValues(alpha: 0.80)
+          : Colors.white.withValues(alpha: 0.86);
+    }
+    if (!hc) {
+      border = dark
+          ? Colors.white.withValues(alpha: 0.085)
+          : const Color(0xFF0E1E32).withValues(alpha: 0.075);
+      borderStrong = dark
+          ? Colors.white.withValues(alpha: 0.16)
+          : const Color(0xFF0E1E32).withValues(alpha: 0.15);
+    }
+  }
+
+  // 2. Apply crisp Apple HIG accent when matching a built-in swatch (respecting custom palettes & WCAG).
+  var primary = c.primary;
+  final swatch = customPalette?.primary == null ? findMiniAppAccentSwatch(accentKey) : null;
+  if (swatch != null) {
+    primary = swatch.colorFor(dark);
+    if (hc) {
+      primary = MiniAppThemeColorUtils.ensureContrast(
+        primary,
+        surfaceSolid,
+        minRatio: MiniAppThemeColorUtils.kWcagAaContrast,
+      );
+    }
+  }
+
+  final onPrimary = MiniAppThemeColorUtils.accessibleOnColor(primary);
+  final primaryHi = dark
+      ? Color.lerp(primary, Colors.white, 0.16)!
+      : Color.lerp(primary, Colors.black, 0.10)!;
+  final primarySoft = primary.withValues(
+    alpha: hc ? (dark ? 0.30 : 0.22) : (dark ? 0.18 : 0.12),
+  );
+  final badgeForeground =
+      dark ? Color.lerp(primary, Colors.white, 0.20)! : primary;
+  final badgeBackground = primary.withValues(
+    alpha: hc ? (dark ? 0.28 : 0.18) : (dark ? 0.15 : 0.10),
+  );
+  final badgeBorder = primary.withValues(
+    alpha: hc ? (dark ? 0.55 : 0.45) : (dark ? 0.22 : 0.15),
+  );
+
+  return MiniAppThemeData(
+    preset: resolved.preset,
+    brightness: resolved.brightness,
+    surfaceStyle: resolved.surfaceStyle,
+    requestedSurfaceStyle: resolved.requestedSurfaceStyle,
+    density: resolved.density,
+    fontFamily: resolved.fontFamily,
+    highContrast: resolved.highContrast,
+    reduceTransparency: resolved.reduceTransparency,
+    reduceMotion: resolved.reduceMotion,
+    glassTier: resolved.glassTier,
+    allowUserOverride: resolved.allowUserOverride,
+    radiusScale: resolved.radiusScale,
+    typographyScale: resolved.typographyScale,
+    colors: MiniAppThemeColors(
+      primary: primary,
+      primaryHi: primaryHi,
+      onPrimary: onPrimary,
+      primarySoft: primarySoft,
+      background: background,
+      backgroundTop: backgroundTop,
+      backgroundBottom: backgroundBottom,
+      backgroundGrouped: backgroundGrouped,
+      glowPrimary: glowPrimary,
+      glowSecondary: glowSecondary,
+      surface: surface,
+      surfaceSolid: surfaceSolid,
+      surfaceSecondary: surfaceSecondary,
+      floatingSurface: floatingSurface,
+      border: border,
+      borderStrong: borderStrong,
+      text: c.text,
+      textSecondary: c.textSecondary,
+      textMuted: c.textMuted,
+      ok: c.ok,
+      okSoft: c.okSoft,
+      warn: c.warn,
+      warnSoft: c.warnSoft,
+      error: c.error,
+      errorSoft: c.errorSoft,
+      badgeBackground: badgeBackground,
+      badgeBorder: badgeBorder,
+      badgeForeground: badgeForeground,
+    ),
+    radii: resolved.radii,
+    spacing: resolved.spacing,
+    typography: resolved.typography,
+    surface: resolved.surface,
+  );
+}
+
+/// Lightweight per-`appId` persistent store for end-user Mini-App appearance overrides.
+///
+/// Persists strictly in host preference storage (`SharedPreferences`) and NEVER mutates
+/// the installed Mini-App source package.
+class MiniAppAppearanceStore extends ChangeNotifier {
+  MiniAppAppearanceStore();
+
+  static final MiniAppAppearanceStore instance = MiniAppAppearanceStore();
+  static const String _kStorageKey = 'grassbag_mini_app_appearance_v1';
+
+  final Map<String, MiniAppUserThemeOverride> _overrides =
+      <String, MiniAppUserThemeOverride>{};
+  bool _hydrated = false;
+  Future<void>? _hydratingFuture;
+
+  bool get hydrated => _hydrated;
+
+  Future<void> hydrate() {
+    if (_hydrated) return Future<void>.value();
+    return _hydratingFuture ??= _hydrateInternal();
+  }
+
+  Future<void> _hydrateInternal() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kStorageKey);
+      if (raw != null && raw.trim().isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          var changed = false;
+          for (final entry in decoded.entries) {
+            final appId = entry.key.toString().trim();
+            if (appId.isEmpty) continue;
+            final parsed = MiniAppUserThemeOverride.tryParse(entry.value);
+            if (parsed != null && !parsed.isEmpty && !_overrides.containsKey(appId)) {
+              _overrides[appId] = parsed;
+              changed = true;
+            }
+          }
+          if (changed) {
+            notifyListeners();
+          }
+        }
+      }
+    } catch (_) {
+      // Headless tests or restricted storage environments safely remain in-memory.
+    } finally {
+      _hydrated = true;
+      _hydratingFuture = null;
+    }
+  }
+
+  MiniAppUserThemeOverride overrideFor(String appId) {
+    final key = appId.trim();
+    if (key.isEmpty) return MiniAppUserThemeOverride.none;
+    return _overrides[key] ?? MiniAppUserThemeOverride.none;
+  }
+
+  Future<void> setOverride(String appId, MiniAppUserThemeOverride override) async {
+    final key = appId.trim();
+    if (key.isEmpty) return;
+    final previous = _overrides[key] ?? MiniAppUserThemeOverride.none;
+    if (override.isEmpty) {
+      _overrides.remove(key);
+    } else {
+      _overrides[key] = override;
+    }
+    if (previous != override) {
+      notifyListeners();
+    }
+    await _persist();
+  }
+
+  Future<void> resetOverride(String appId) =>
+      setOverride(appId, MiniAppUserThemeOverride.none);
+
+  Future<void> _persist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_overrides.isEmpty) {
+        await prefs.remove(_kStorageKey);
+        return;
+      }
+      final payload = <String, dynamic>{
+        for (final entry in _overrides.entries)
+          if (!entry.value.isEmpty) entry.key: entry.value.toJson(),
+      };
+      await prefs.setString(_kStorageKey, jsonEncode(payload));
+    } catch (_) {
+      // Ignore persistence failures in headless tests.
+    }
+  }
+
+  void resetForTest() {
+    _overrides.clear();
+    _hydrated = false;
+    _hydratingFuture = null;
+    notifyListeners();
+  }
+}
+
+/// Converts a resolved [MiniAppThemeData] into the enriched runtime theme snapshot
+/// expected by TSX `useTheme()` and `useReducedMotion()`.
+Map<String, dynamic> buildMiniAppRuntimeThemeSnapshot(MiniAppThemeData theme) {
+  final base = theme.toScriptMap();
+  final primaryCss = MiniAppThemeColorUtils.toCssColor(theme.colors.primary);
+  final colorsMap = Map<String, dynamic>.from(
+    (base['colors'] as Map?) ?? const <String, dynamic>{},
+  )..['accent'] = primaryCss;
+  final radiiMap = Map<String, dynamic>.from(
+    (base['radii'] as Map?) ?? const <String, dynamic>{},
+  );
+  return <String, dynamic>{
+    ...base,
+    'accentColor': primaryCss,
+    'reducedMotion': theme.reduceMotion,
+    'colors': colorsMap,
+    'radius': <String, dynamic>{
+      ...radiiMap,
+      'card': theme.radii.lg,
+      'section': theme.radii.xl,
+      'scale': theme.radiusScale,
+    },
+    'glass': <String, dynamic>{
+      'blur': theme.surface.glassBlur,
+      'opacity': theme.surface.glassOpacity,
+      'borderWidth': theme.surface.borderWidth,
+      'tier': theme.glassTier.name,
+    },
+  };
+}
+
+GrassBagTokens _tokensFromMiniAppTheme(
+  MiniAppThemeData theme,
+  GrassBagTokens host, {
+  String? accentHint,
+}) {
+  final c = theme.colors;
+  final dark = theme.isDark;
+  final matchedAccent =
+      MiniAppThemeColorUtils.tryParseGrassBagAccent(accentHint) ?? host.accent;
+  return GrassBagTokens(
+    isDark: dark,
+    accent: matchedAccent,
+    bgTop: c.backgroundTop,
+    bgBottom: c.backgroundBottom,
+    glowTopRight: c.glowPrimary,
+    glowBottomLeft: c.glowSecondary,
+    bgSolid: c.background,
+    bgGrouped: c.backgroundGrouped,
+    sidebarDocked: c.backgroundGrouped,
+    sidebarDrawerTop: c.backgroundTop,
+    sidebarDrawerBottom: c.backgroundBottom,
+    card: c.surface,
+    cardSolid: c.surfaceSolid,
+    fill1: c.surfaceSecondary,
+    fill2: dark
+        ? Colors.white.withValues(alpha: 0.12)
+        : Colors.black.withValues(alpha: 0.08),
+    sep: c.border,
+    sepStrong: c.borderStrong,
+    text: c.text,
+    text2: c.textSecondary,
+    text3: c.textMuted,
+    primary: c.primary,
+    primaryHi: c.primaryHi,
+    onPrimary: c.onPrimary,
+    primarySoft: c.primarySoft,
+    userBubble: c.primary,
+    ok: c.ok,
+    okSoft: c.okSoft,
+    warn: c.warn,
+    warnSoft: c.warnSoft,
+    err: c.error,
+    errSoft: c.errorSoft,
+    dusk: host.dusk,
+    duskSoft: host.duskSoft,
+    codeBg: dark ? const Color(0xFF131924) : const Color(0xFFF3F6FA),
+    codeBar: dark ? const Color(0xFF1B2333) : const Color(0xFFE9EFF6),
+    codeFg: c.text,
+    feather: c.background,
+    glassTint: c.floatingSurface,
+    sheetTop: dark
+        ? Color.lerp(c.surfaceSolid, Colors.white, 0.04)!
+        : Color.lerp(c.surfaceSolid, c.background, 0.35)!,
+    sheetBottom: dark ? c.backgroundBottom : c.background,
+  );
+}
+
+ThemeData _buildMiniAppMaterialTheme(
+  MiniAppThemeData theme,
+  ThemeData hostTheme,
+  GrassBagTokens miniTokens,
+) {
+  final base = theme.toMaterialTheme();
+  final family = theme.typography.fontFamilyName;
+  final mergedText = (family != null
+          ? base.textTheme
+          : hostTheme.textTheme.apply(
+              bodyColor: theme.colors.text,
+              displayColor: theme.colors.text,
+            ))
+      .apply(
+    bodyColor: theme.colors.text,
+    displayColor: theme.colors.text,
+  );
+  return base.copyWith(
+    textTheme: mergedText,
+    primaryTextTheme: mergedText,
+    dividerColor: miniTokens.sep,
+    dividerTheme: DividerThemeData(
+      color: miniTokens.sep,
+      thickness: theme.surface.borderWidth,
+      space: theme.surface.borderWidth,
+    ),
+    splashFactory: NoSplash.splashFactory,
+    splashColor: Colors.transparent,
+    highlightColor: Colors.transparent,
+    hoverColor: Colors.transparent,
+    focusColor: Colors.transparent,
+    tooltipTheme: hostTheme.tooltipTheme,
+    pageTransitionsTheme: hostTheme.pageTransitionsTheme,
+    extensions: <ThemeExtension<dynamic>>[miniTokens],
+  );
+}
+
+/// Atmospheric Mini-App canvas background driven by [MiniAppThemeData].
+///
+/// Ensures dark-locked and themed Mini-Apps retain a luminous atmospheric slate/gradient
+/// canvas (zero flat dead-black `0xFF0A0C10` fallback!) while respecting `solid` presets
+/// and `highContrast` accessibility guardrails.
+class MiniAppThemeCanvas extends StatelessWidget {
+  const MiniAppThemeCanvas({
+    super.key,
+    required this.theme,
+    required this.child,
+  });
+
+  final MiniAppThemeData theme;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool useSolidCanvas = theme.highContrast ||
+        theme.surface.backgroundType == MiniAppBackgroundType.solid;
+    final bool isLiquid = theme.preset == MiniAppThemePreset.liquidGlass;
+    final Color effectiveTop = isLiquid
+        ? (theme.isDark ? const Color(0xFF11151D) : const Color(0xFFF5F7FB))
+        : theme.colors.backgroundTop;
+    final Color effectiveBottom = isLiquid
+        ? (theme.isDark ? const Color(0xFF0B0E14) : const Color(0xFFEEF2F7))
+        : theme.colors.backgroundBottom;
+    // Cap ambient glow strictly to a whisper veil so the canvas never turns muddy green/yellow.
+    final double maxGlowAlpha = isLiquid
+        ? (theme.isDark ? 0.045 : 0.065)
+        : (theme.isDark ? 0.045 : 0.12);
+    final Color effectiveGlowPrimary = theme.colors.glowPrimary.withValues(
+      alpha: math.min(theme.colors.glowPrimary.a, maxGlowAlpha),
+    );
+    final Color effectiveGlowSecondary = theme.colors.glowSecondary.withValues(
+      alpha: math.min(theme.colors.glowSecondary.a, maxGlowAlpha * 0.7),
+    );
+
+    final Widget backdrop = useSolidCanvas
+        ? ColoredBox(color: theme.colors.background)
+        : RepaintBoundary(
+            child: CustomPaint(
+              isComplex: true,
+              willChange: false,
+              painter: _MiniAppAmbientCanvasPainter(
+                top: effectiveTop,
+                bottom: effectiveBottom,
+                glowPrimary: effectiveGlowPrimary,
+                glowSecondary: effectiveGlowSecondary,
+                isDark: theme.isDark,
+                linearOnly: theme.surface.backgroundType ==
+                    MiniAppBackgroundType.linearGradient,
+              ),
+            ),
+          );
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: theme.isDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned.fill(child: backdrop),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+class _MiniAppAmbientCanvasPainter extends CustomPainter {
+  const _MiniAppAmbientCanvasPainter({
+    required this.top,
+    required this.bottom,
+    required this.glowPrimary,
+    required this.glowSecondary,
+    required this.isDark,
+    required this.linearOnly,
+  });
+
+  final Color top;
+  final Color bottom;
+  final Color glowPrimary;
+  final Color glowSecondary;
+  final bool isDark;
+  final bool linearOnly;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final mid = Color.lerp(top, bottom, 0.52) ?? bottom;
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset.zero,
+          Offset(0, size.height),
+          <Color>[top, mid, bottom],
+          const <double>[0.0, 0.52, 1.0],
+        ),
+    );
+
+    if (linearOnly) return;
+
+    final maxSide = math.max(size.width, size.height);
+    if (glowPrimary.a > 0.005) {
+      final center = Offset(size.width * 0.84, size.height * 0.14);
+      final radius = maxSide * (isDark ? 0.62 : 0.58);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..shader = ui.Gradient.radial(
+            center,
+            radius,
+            <Color>[glowPrimary, glowPrimary.withValues(alpha: 0.0)],
+            const <double>[0.0, 1.0],
+          ),
+      );
+    }
+
+    if (glowSecondary.a > 0.005) {
+      final center = Offset(size.width * 0.14, size.height * 0.82);
+      final radius = maxSide * (isDark ? 0.58 : 0.54);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..shader = ui.Gradient.radial(
+            center,
+            radius,
+            <Color>[glowSecondary, glowSecondary.withValues(alpha: 0.0)],
+            const <double>[0.0, 1.0],
+          ),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MiniAppAmbientCanvasPainter oldDelegate) =>
+      top != oldDelegate.top ||
+      bottom != oldDelegate.bottom ||
+      glowPrimary != oldDelegate.glowPrimary ||
+      glowSecondary != oldDelegate.glowSecondary ||
+      isDark != oldDelegate.isDark ||
+      linearOnly != oldDelegate.linearOnly;
+}
+
 /// Native Mini-App Runner powered by GrassBag's decoupled UI Adapter Layer.
 ///
 /// Works seamlessly both as a full pushable native screen (`embedded: false`) and as a
@@ -540,6 +1251,9 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
     this.homeShortcut = false,
     this.fromChat = false,
     this.installedOnly = false,
+    this.dockedCapsule = false,
+    this.overflowCapture,
+    this.appearanceStore,
     this.onReopenInstalled,
     this.onEditSchema,
     this.onAiTune,
@@ -555,6 +1269,12 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
   final bool fromChat;
   /// Workshop routes run only the precise installed object they opened.
   final bool installedOnly;
+  /// When `true`, docks the top-right capsule in minimalist `30×30pt` nav-bar mode.
+  final bool dockedCapsule;
+  /// Optional bounded layout overflow telemetry helper for preview diagnostics.
+  final LayoutOverflowCapture? overflowCapture;
+  /// Optional per-app appearance override store (defaults to [MiniAppAppearanceStore.instance]).
+  final MiniAppAppearanceStore? appearanceStore;
   final ValueChanged<GbMiniAppPackage>? onReopenInstalled;
   final VoidCallback? onEditSchema;
   final ValueChanged<String>? onAiTune;
@@ -576,6 +1296,75 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   bool _previewWidgetEntry = false;
   int _layoutSignal = 0;
   MiniAppHomeObserver? _homeWindow;
+  MiniAppThemeData? _latestResolvedTheme;
+
+  MiniAppAppearanceStore get _appearanceStore =>
+      widget.appearanceStore ?? MiniAppAppearanceStore.instance;
+
+  void _onAppearanceStoreChanged() {
+    if (!mounted) return;
+    setState(() {
+      _layoutSignal++;
+    });
+  }
+
+  MiniAppThemeData _resolveMiniAppTheme(
+    BuildContext context,
+    GrassBagAppState appState, {
+    Brightness? vnodePreferredBrightness,
+  }) {
+    final hostTokens = GrassBagTokens.of(context);
+    final mq = MediaQuery.of(context);
+    final userOverride = _appearanceStore.overrideFor(widget.package.id);
+    var effectiveConfig = widget.package.effectiveTheme;
+    if (vnodePreferredBrightness != null &&
+        effectiveConfig.colorScheme == MiniAppColorSchemePreference.system) {
+      effectiveConfig = effectiveConfig.copyWith(
+        colorScheme: vnodePreferredBrightness == Brightness.dark
+            ? MiniAppColorSchemePreference.dark
+            : MiniAppColorSchemePreference.light,
+      );
+    }
+    final resolved = MiniAppThemeResolver.resolve(
+      config: effectiveConfig,
+      legacyAccent: widget.package.accent,
+      userOverride: userOverride,
+      hostBrightness: hostTokens.isDark ? Brightness.dark : Brightness.light,
+      hostTokens: hostTokens,
+      hostGlassTier: appState.glassTier,
+      highContrast: mq.highContrast,
+      reduceMotion: mq.disableAnimations,
+    );
+    final activeAccentKey = (resolved.allowUserOverride ? userOverride.accentColor : null) ??
+        effectiveConfig.accentColor ??
+        widget.package.accent;
+    return refineMiniAppShellTheme(
+      resolved,
+      config: effectiveConfig,
+      accentKey: activeAccentKey,
+    );
+  }
+
+  MiniAppThemeData _resolveFallbackTheme() {
+    final existing = _latestResolvedTheme;
+    if (existing != null) return existing;
+    final userOverride = _appearanceStore.overrideFor(widget.package.id);
+    final effectiveConfig = widget.package.effectiveTheme;
+    final resolved = MiniAppThemeResolver.resolve(
+      config: effectiveConfig,
+      legacyAccent: widget.package.accent,
+      userOverride: userOverride,
+      hostBrightness: Brightness.light,
+    );
+    final activeAccentKey = (resolved.allowUserOverride ? userOverride.accentColor : null) ??
+        effectiveConfig.accentColor ??
+        widget.package.accent;
+    return refineMiniAppShellTheme(
+      resolved,
+      config: effectiveConfig,
+      accentKey: activeAccentKey,
+    );
+  }
 
   @override
   void didChangeDependencies() {
@@ -652,6 +1441,9 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   void initState() {
     super.initState();
+    widget.overflowCapture?.attach();
+    _appearanceStore.addListener(_onAppearanceStoreChanged);
+    unawaited(_appearanceStore.hydrate());
     final opening = ref.read(appProvider);
     _privateRun = opening.isTemporaryChat;
     _openingScope = opening.chatScope;
@@ -801,8 +1593,17 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       isolationLabel: '桌面模式不支持，请在工坊中打开',
       hostBindingsBuilder: bridge.buildBindings,
       colorSchemeProvider: () {
+        final resolved = _latestResolvedTheme;
+        if (resolved != null) return resolved.isDark ? 'dark' : 'light';
         if (!mounted) return 'dark';
         return Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light';
+      },
+      themeSnapshotProvider: () =>
+          buildMiniAppRuntimeThemeSnapshot(_resolveFallbackTheme()),
+      reducedMotionProvider: () {
+        final resolved = _latestResolvedTheme;
+        if (resolved != null) return resolved.reduceMotion;
+        return mounted ? MediaQuery.disableAnimationsOf(context) : false;
       },
       onExitRequested: () {
         // An outgoing runner stays mounted through its reverse transition.
@@ -831,6 +1632,16 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   void didUpdateWidget(covariant GbMiniAppHostRunner oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.overflowCapture != widget.overflowCapture) {
+      oldWidget.overflowCapture?.detach();
+      widget.overflowCapture?.attach();
+    }
+    if (oldWidget.appearanceStore != widget.appearanceStore) {
+      (oldWidget.appearanceStore ?? MiniAppAppearanceStore.instance)
+          .removeListener(_onAppearanceStoreChanged);
+      _appearanceStore.addListener(_onAppearanceStoreChanged);
+      unawaited(_appearanceStore.hydrate());
+    }
     if (_revisionRetired) return;
     if (widget.package.isScripting) {
       if (_ownedController != null) {
@@ -872,6 +1683,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
 
   @override
   void dispose() {
+    widget.overflowCapture?.detach();
+    _appearanceStore.removeListener(_onAppearanceStoreChanged);
     if (_tracksInstalled) _registry.removeListener(_onInstalledRevisionChanged);
     _homeWindow?.leave(this);
     _disposeScripting();
@@ -1054,6 +1867,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     BuildContext? hostContext,
     required GrassBagGlassTier tier,
     required bool isScripting,
+    MiniAppThemeData? resolvedTheme,
+    Brightness? vnodePreferredBrightness,
     bool hasError = false,
     int errorCount = 0,
     bool canDismissModal = false,
@@ -1071,11 +1886,21 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
       icon: GrassBagUiAdapter.resolveIcon(pkg.icon, fallback: CupertinoIcons.cube_box_fill),
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
+        final activeTheme = resolvedTheme ?? MiniAppThemeScope.of(sheetCtx);
+        final c = activeTheme.colors;
+        final secondaryTone =
+            Color.lerp(c.primary, c.textSecondary, activeTheme.isDark ? 0.28 : 0.24) ??
+                c.primary;
+        final userOverride = _appearanceStore.overrideFor(pkg.id);
+        final appearanceSummary = !activeTheme.allowUserOverride
+            ? '已锁定专属风格 · ${activeTheme.preset.label}'
+            : '${activeTheme.preset.label} · ${_colorSchemeSummaryLabel(userOverride.colorScheme, activeTheme.isDark)}';
+
         final tiles = <Widget>[
           _QuickActionTile(
             icon: CupertinoIcons.arrow_counterclockwise,
             label: isScripting ? '重新运行' : '重置状态',
-            color: t.primary,
+            color: c.primary,
             onTap: () {
               Navigator.of(sheetCtx).pop();
               if (!_canUseRunner()) return;
@@ -1087,11 +1912,30 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               }
             },
           ),
+          _QuickActionTile(
+            icon: CupertinoIcons.paintbrush_fill,
+            label: '外观与显示',
+            color: secondaryTone,
+            badgeDot: !userOverride.isEmpty,
+            onTap: () {
+              Navigator.of(sheetCtx).pop();
+              if (!_canUseRunner()) return;
+              unawaited(
+                showMiniAppAppearanceSheet(
+                  dialogCtx,
+                  package: pkg,
+                  store: _appearanceStore,
+                  tier: tier,
+                  fallbackPreferredBrightness: vnodePreferredBrightness,
+                ),
+              );
+            },
+          ),
           if (widget.onAiTune != null)
             _QuickActionTile(
               icon: CupertinoIcons.sparkles,
               label: hasError ? 'AI 修报错' : 'AI 调优',
-              color: const Color(0xFF0A84FF),
+              color: hasError ? c.error : c.primary,
               badgeDot: hasError,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
@@ -1114,7 +1958,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             _QuickActionTile(
               icon: CupertinoIcons.pencil,
               label: '编辑源码',
-              color: const Color(0xFF5856D6),
+              color: secondaryTone,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
                 if (!_canUseRunner()) return;
@@ -1125,7 +1969,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             _QuickActionTile(
               icon: CupertinoIcons.lock_shield_fill,
               label: '权限管理',
-              color: const Color(0xFF34C759),
+              color: c.ok,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
                 if (!_canUseRunner()) return;
@@ -1136,7 +1980,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             _QuickActionTile(
               icon: CupertinoIcons.chevron_left_slash_chevron_right,
               label: hasError ? '控制台 ($errorCount)' : '控制台',
-              color: hasError ? t.err : const Color(0xFFFF9500),
+              color: hasError ? c.error : c.warn,
               badgeDot: hasError,
               onTap: () {
                 Navigator.of(sheetCtx).pop();
@@ -1159,11 +2003,11 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   rows.add(
                     Row(
                       children: [
-                        for (var c = 0; c < cols; c++) ...[
-                          if (c > 0) const SizedBox(width: 8),
+                        for (var cIdx = 0; cIdx < cols; cIdx++) ...[
+                          if (cIdx > 0) const SizedBox(width: 8),
                           Expanded(
-                            child: i + c < tiles.length
-                                ? tiles[i + c]
+                            child: i + cIdx < tiles.length
+                                ? tiles[i + cIdx]
                                 : const SizedBox.shrink(),
                           ),
                         ],
@@ -1181,6 +2025,35 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             const SizedBox(height: 12),
             GrassBagSheetSection(
               children: [
+                GrassBagListTile(
+                  leading: Icon(
+                    CupertinoIcons.circle_lefthalf_fill,
+                    size: 18,
+                    color: c.primary,
+                  ),
+                  title: Text(
+                    '外观与显示设置',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                  ),
+                  subtitle: Text(
+                    appearanceSummary,
+                    style: TextStyle(fontSize: 12, color: t.text3),
+                  ),
+                  trailing: Icon(CupertinoIcons.chevron_right, size: 15, color: t.text3),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    if (!_canUseRunner()) return;
+                    unawaited(
+                      showMiniAppAppearanceSheet(
+                        dialogCtx,
+                        package: pkg,
+                        store: _appearanceStore,
+                        tier: tier,
+                        fallbackPreferredBrightness: vnodePreferredBrightness,
+                      ),
+                    );
+                  },
+                ),
                 if (hasWidgetMode)
                   GrassBagListTile(
                     leading: Icon(
@@ -1188,7 +2061,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                           ? CupertinoIcons.app_fill
                           : CupertinoIcons.square_grid_2x2_fill,
                       size: 18,
-                      color: t.primary,
+                      color: c.primary,
                     ),
                     title: Text(
                       _previewWidgetEntry ? '切换为主应用 (index)' : '切换为桌面小组件 (widget)',
@@ -1210,7 +2083,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   ),
                 if (canDismissModal)
                   GrassBagListTile(
-                    leading: Icon(CupertinoIcons.chevron_down_circle, size: 18, color: t.primary),
+                    leading: Icon(CupertinoIcons.chevron_down_circle, size: 18, color: c.primary),
                     title: Text(
                       '关闭当前弹窗页',
                       style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
@@ -1221,7 +2094,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     },
                   ),
                 GrassBagListTile(
-                  leading: Icon(CupertinoIcons.checkmark_shield_fill, size: 18, color: t.ok),
+                  leading: Icon(CupertinoIcons.checkmark_shield_fill, size: 18, color: c.ok),
                   title: Text(
                     '一键运行自动化自测',
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
@@ -1248,10 +2121,10 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   },
                 ),
                 GrassBagListTile(
-                  leading: Icon(CupertinoIcons.xmark_circle_fill, size: 18, color: t.err),
+                  leading: Icon(CupertinoIcons.xmark_circle_fill, size: 18, color: c.error),
                   title: Text(
                     '退出小程序',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.err),
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.error),
                   ),
                   onTap: () {
                     Navigator.of(sheetCtx).pop();
@@ -1266,6 +2139,14 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     );
   }
 
+  static String _colorSchemeSummaryLabel(
+    MiniAppColorSchemePreference? overrideScheme,
+    bool isDark,
+  ) {
+    if (overrideScheme == null) return isDark ? '应用默认（深色）' : '应用默认（浅色）';
+    return overrideScheme.label;
+  }
+
   Widget _buildScriptingRunner(BuildContext context, GrassBagAppState appState) {
     final engine = _scriptingEngine;
     if (engine == null) {
@@ -1275,11 +2156,54 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     return ListenableBuilder(
       listenable: engine,
       builder: (ctx, _) {
-        final vnode = engine.renderResolvedTree();
+        final baseResolvedTheme = _resolveMiniAppTheme(ctx, appState);
+        _latestResolvedTheme = baseResolvedTheme;
+        var vnode = engine.renderResolvedTree();
         final err = engine.lastError;
         final errCount = engine.consoleEntries.where((e) => e.level == 'error').length;
         final hasErrLog = errCount > 0 || (err != null && err.isNotEmpty);
         final hasWidgetMode = _hasWidgetEntry(widget.package);
+
+        final preferredBrightness =
+            (err == null && vnode != null) ? ScriptingVNodeRenderer.findPreferredBrightness(vnode) : null;
+        var resolvedTheme = preferredBrightness != null
+            ? _resolveMiniAppTheme(
+                ctx,
+                appState,
+                vnodePreferredBrightness: preferredBrightness,
+              )
+            : baseResolvedTheme;
+        if (resolvedTheme != baseResolvedTheme) {
+          _latestResolvedTheme = resolvedTheme;
+          if (err == null && vnode != null) {
+            vnode = engine.renderResolvedTree();
+          }
+        }
+
+        final hostTokens = GrassBagTokens.of(ctx);
+        final hostTheme = Theme.of(ctx);
+        final userOverride = _appearanceStore.overrideFor(widget.package.id);
+        final miniTokens = _tokensFromMiniAppTheme(
+          resolvedTheme,
+          hostTokens,
+          accentHint: userOverride.accentColor ??
+              widget.package.effectiveTheme.accentColor ??
+              widget.package.accent,
+        );
+        final miniMaterialTheme = _buildMiniAppMaterialTheme(
+          resolvedTheme,
+          hostTheme,
+          miniTokens,
+        );
+        final effectiveGlassTier = resolvedTheme.glassTier;
+
+        Widget wrapMiniAppTheme(Widget child) => MiniAppThemeScope(
+              theme: resolvedTheme,
+              child: Theme(
+                data: miniMaterialTheme,
+                child: child,
+              ),
+            );
 
         Widget buildErrorView(BuildContext c) => Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1301,7 +2225,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                         label: '重新运行脚本',
                         icon: CupertinoIcons.refresh,
                         height: 38,
-                        tier: appState.glassTier,
+                        tier: effectiveGlassTier,
                         onTap: () => unawaited(engine.start()),
                       ),
                     ),
@@ -1311,10 +2235,10 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                         label: widget.homeShortcut ? '关闭' : '查看控制台',
                         icon: widget.homeShortcut ? CupertinoIcons.xmark : CupertinoIcons.chevron_left_slash_chevron_right,
                         height: 38,
-                        tier: appState.glassTier,
+                        tier: effectiveGlassTier,
                         onTap: widget.homeShortcut
                             ? () => Navigator.of(c).maybePop()
-                            : () => unawaited(_showScriptingConsoleSheet(appState.glassTier)),
+                            : () => unawaited(_showScriptingConsoleSheet(effectiveGlassTier)),
                       ),
                     ),
                   ],
@@ -1335,7 +2259,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   : '支持 TSX / React Hooks / SwiftUI 视图与 GrassBag 全部原生能力',
               actionLabel: engine.exited ? '重新运行' : null,
               onAction: engine.exited ? () => unawaited(engine.start()) : null,
-              tier: appState.glassTier,
+              tier: effectiveGlassTier,
             );
 
         final surface = vnode != null && err == null && !widget.embedded && !engine.isWidgetMode
@@ -1345,7 +2269,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               builder: (_) => ScriptingVNodeRenderer(
                 node: surface == null ? vnode! : ScriptingSurface.grassBagNode(surface),
                 engine: engine,
-                tier: appState.glassTier,
+                tier: effectiveGlassTier,
                 onCopied: (label) =>
                     ref.read(appProvider.notifier).showToast('已复制 $label', tone: ToastTone.ok),
               ),
@@ -1391,57 +2315,47 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             embeddedNeedsScroll = !ScriptingVNodeRenderer.prefersFullBleedViewport(vnode);
           }
 
-          return LayoutBuilder(
-            builder: (layoutCtx, box) {
-              final hasBoundedH = box.hasBoundedHeight && box.maxHeight.isFinite;
-              Widget body = embeddedBody;
-              if (hasBoundedH && embeddedNeedsScroll) {
-                body = SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                  padding: const EdgeInsets.all(12),
-                  child: body,
+          return wrapMiniAppTheme(
+            LayoutBuilder(
+              builder: (layoutCtx, box) {
+                final hasBoundedH = box.hasBoundedHeight && box.maxHeight.isFinite;
+                Widget body = embeddedBody;
+                if (hasBoundedH && embeddedNeedsScroll) {
+                  body = SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                    padding: const EdgeInsets.all(12),
+                    child: body,
+                  );
+                }
+                if (!hasWidgetMode) return body;
+                final switcher = Padding(
+                  padding: EdgeInsets.fromLTRB(hasBoundedH ? 12 : 0, hasBoundedH ? 10 : 0, hasBoundedH ? 12 : 0, 10),
+                  child: GrassBagSegmentedControl(
+                    labels: const ['主应用 (index)', '桌面小组件 (widget)'],
+                    selectedIndex: _previewWidgetEntry ? 1 : 0,
+                    tier: effectiveGlassTier,
+                    onSelected: (idx) {
+                      final next = idx == 1;
+                      if (next == _previewWidgetEntry) return;
+                      setState(() => _previewWidgetEntry = next);
+                      _bootScriptingEngine(widget.package);
+                    },
+                  ),
                 );
-              }
-              if (!hasWidgetMode) return body;
-              final switcher = Padding(
-                padding: EdgeInsets.fromLTRB(hasBoundedH ? 12 : 0, hasBoundedH ? 10 : 0, hasBoundedH ? 12 : 0, 10),
-                child: GrassBagSegmentedControl(
-                  labels: const ['主应用 (index)', '桌面小组件 (widget)'],
-                  selectedIndex: _previewWidgetEntry ? 1 : 0,
-                  tier: appState.glassTier,
-                  onSelected: (idx) {
-                    final next = idx == 1;
-                    if (next == _previewWidgetEntry) return;
-                    setState(() => _previewWidgetEntry = next);
-                    _bootScriptingEngine(widget.package);
-                  },
-                ),
-              );
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: hasBoundedH ? MainAxisSize.max : MainAxisSize.min,
-                children: [
-                  switcher,
-                  if (hasBoundedH) Expanded(child: body) else body,
-                ],
-              );
-            },
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: hasBoundedH ? MainAxisSize.max : MainAxisSize.min,
+                  children: [
+                    switcher,
+                    if (hasBoundedH) Expanded(child: body) else body,
+                  ],
+                );
+              },
+            ),
           );
         }
 
         // Full-Screen Native Mini-App Mode: 100% unobstructed edge-to-edge canvas + auto-dodging capsule!
-        final hostTokens = GrassBagTokens.of(ctx);
-        final preferredBrightness =
-            (err == null && vnode != null) ? ScriptingVNodeRenderer.findPreferredBrightness(vnode) : null;
-        final needsThemeOverride = preferredBrightness != null &&
-            ((preferredBrightness == Brightness.dark) != hostTokens.isDark);
-        final effectiveTheme = needsThemeOverride
-            ? GrassBagTokens.resolve(hostTokens.accent, preferredBrightness).toMaterialTheme()
-            : null;
-        final effectiveIsDark = preferredBrightness != null
-            ? (preferredBrightness == Brightness.dark)
-            : hostTokens.isDark;
-
         Widget buildFullScreenStage(BuildContext stageCtx) {
           final metrics = GbViewportMetrics.of(stageCtx);
           final topPad = metrics.effectiveTopInset;
@@ -1495,7 +2409,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                               label: '切回主应用',
                               icon: CupertinoIcons.app_fill,
                               height: 30,
-                              tier: appState.glassTier,
+                              tier: effectiveGlassTier,
                               onTap: () {
                                 setState(() {
                                   _previewWidgetEntry = false;
@@ -1551,7 +2465,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           final modalActive = engine.hasPresentedModal && engine.activeIsSheet;
           if (modalActive) {
             canvasChild = Container(
-              color: st.isDark ? const Color(0xFF0C0E14) : st.bgSolid,
+              color: resolvedTheme.colors.backgroundGrouped,
               child: SafeArea(
                 bottom: false,
                 child: Column(
@@ -1584,7 +2498,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                 canNavigateBack: modalActive,
                 hasError: hasErrLog,
                 layoutSignal: _layoutSignal,
-                tier: appState.glassTier,
+                tier: effectiveGlassTier,
+                dockedInNavBar: widget.dockedCapsule,
                 onOpenMenu: widget.homeShortcut
                     ? () => unawaited(showGrassBagSheet<void>(
                         stageCtx,
@@ -1596,8 +2511,10 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     : () => unawaited(
                   _showMiniAppQuickMenuSheet(
                     hostContext: stageCtx,
-                    tier: appState.glassTier,
+                    tier: effectiveGlassTier,
                     isScripting: true,
+                    resolvedTheme: resolvedTheme,
+                    vnodePreferredBrightness: preferredBrightness,
                     hasError: hasErrLog,
                     errorCount: errCount > 0 ? errCount : (err != null ? 1 : 0),
                     canDismissModal: modalActive,
@@ -1622,27 +2539,15 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
             body: overlayShell,
           );
 
-          // If the Mini-App locks preferredColorScheme="dark", paint a deep cinema-dark surface
-          // instead of leaking a light-mode sky gradient behind white text!
-          if (preferredBrightness != null) {
-            return AnnotatedRegion<SystemUiOverlayStyle>(
-              value: effectiveIsDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
-              child: ColoredBox(
-                color: effectiveIsDark ? const Color(0xFF0A0C10) : const Color(0xFFF4F6FA),
-                child: scaffold,
-              ),
-            );
-          }
-          return GrassBagGlassPage(child: scaffold);
-        }
-
-        if (effectiveTheme != null) {
-          return Theme(
-            data: effectiveTheme,
-            child: Builder(builder: buildFullScreenStage),
+          return MiniAppThemeCanvas(
+            theme: resolvedTheme,
+            child: scaffold,
           );
         }
-        return buildFullScreenStage(ctx);
+
+        return wrapMiniAppTheme(
+          Builder(builder: buildFullScreenStage),
+        );
       },
     );
   }
@@ -1729,251 +2634,899 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     if (widget.package.isScripting) {
       return _buildScriptingRunner(context, appState);
     }
-    final t = GrassBagTokens.of(context);
+    final hostTokens = GrassBagTokens.of(context);
+    final hostTheme = Theme.of(context);
+    final resolvedTheme = _resolveMiniAppTheme(context, appState);
+    _latestResolvedTheme = resolvedTheme;
+    final userOverride = _appearanceStore.overrideFor(widget.package.id);
+    final miniTokens = _tokensFromMiniAppTheme(
+      resolvedTheme,
+      hostTokens,
+      accentHint: userOverride.accentColor ??
+          widget.package.effectiveTheme.accentColor ??
+          widget.package.accent,
+    );
+    final miniMaterialTheme = _buildMiniAppMaterialTheme(
+      resolvedTheme,
+      hostTheme,
+      miniTokens,
+    );
+    final effectiveGlassTier = resolvedTheme.glassTier;
     final hostMap = _buildHostContext(appState);
 
-    return ListenableBuilder(
-      listenable: _ctrl,
-      builder: (ctx, _) {
-        final page = _ctrl.currentPage;
-        final expr = _ctrl.buildContext(host: hostMap);
-        final pageTitle = page != null
-            ? expr.resolveString(page.title, fallback: _ctrl.package.name)
-            : _ctrl.package.name;
-        final pageSubtitle = page?.subtitle != null && page!.subtitle!.isNotEmpty
-            ? expr.resolveString(page.subtitle)
-            : (_ctrl.canPopPage ? _ctrl.package.name : _ctrl.package.subtitle);
+    return MiniAppThemeScope(
+      theme: resolvedTheme,
+      child: Theme(
+        data: miniMaterialTheme,
+        child: ListenableBuilder(
+          listenable: _ctrl,
+          builder: (ctx, _) {
+            final t = GrassBagTokens.of(ctx);
+            final page = _ctrl.currentPage;
+            final expr = _ctrl.buildContext(host: hostMap);
+            final pageTitle = page != null
+                ? expr.resolveString(page.title, fallback: _ctrl.package.name)
+                : _ctrl.package.name;
+            final pageSubtitle = page?.subtitle != null && page!.subtitle!.isNotEmpty
+                ? expr.resolveString(page.subtitle)
+                : (_ctrl.canPopPage ? _ctrl.package.name : _ctrl.package.subtitle);
 
-        final Widget renderedBody = page == null
-            ? GrassBagUiAdapter.of(ctx).buildEmptyState(
-                ctx,
-                title: '页面未定义',
-                subtitle: '该小程序未配置有效的页面节点',
-                icon: CupertinoIcons.cube_box,
-                tier: appState.glassTier,
-              )
-            : GbUiNodeRenderer(
-                node: page.body,
-                tier: appState.glassTier,
-                exprContext: expr,
-                onStateChange: (k, v) {
-                  if (_canUseRunner()) _ctrl.setStateValue(k, v);
-                },
-                onAction: (action) => _handleAction(action, hostMap),
-                onCopied: (label) => ref
-                    .read(appProvider.notifier)
-                    .showToast('已复制 $label', tone: ToastTone.ok),
-              );
+            final Widget renderedBody = page == null
+                ? GrassBagUiAdapter.of(ctx).buildEmptyState(
+                    ctx,
+                    title: '页面未定义',
+                    subtitle: '该小程序未配置有效的页面节点',
+                    icon: CupertinoIcons.cube_box,
+                    tier: effectiveGlassTier,
+                  )
+                : GbUiNodeRenderer(
+                    node: page.body,
+                    tier: effectiveGlassTier,
+                    exprContext: expr,
+                    onStateChange: (k, v) {
+                      if (_canUseRunner()) _ctrl.setStateValue(k, v);
+                    },
+                    onAction: (action) => _handleAction(action, hostMap),
+                    onCopied: (label) => ref
+                        .read(appProvider.notifier)
+                        .showToast('已复制 $label', tone: ToastTone.ok),
+                  );
 
-        if (widget.embedded) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_ctrl.canPopPage)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Row(
-                    children: [
-                      GrassBagSecondaryGlassButton(
-                        label: '返回上页',
-                        icon: CupertinoIcons.chevron_back,
-                        height: 34,
-                        tier: appState.glassTier,
-                        onTap: _ctrl.popPage,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          pageTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: t.text,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              renderedBody,
-            ],
-          );
-        }
-
-        final metrics = GbViewportMetrics.of(ctx);
-        final topPad = metrics.effectiveTopInset;
-        final botPad = metrics.bottomSafeInset;
-        final isWide = metrics.size.width >= 760.0;
-
-        void handleBack() {
-          if (_ctrl.canPopPage) {
-            _ctrl.popPage();
-          } else {
-            Navigator.of(ctx).pop();
-          }
-        }
-
-        return PopScope(
-          canPop: !_ctrl.canPopPage,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && _ctrl.canPopPage) {
-              _ctrl.popPage();
-            }
-          },
-          child: GrassBagGlassPage(
-            child: Scaffold(
-              backgroundColor: Colors.transparent,
-              body: Stack(
-                fit: StackFit.expand,
+            if (widget.embedded) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  GbMiniAppFloatingOverlay(
-                    key: _overlayKey,
-                    canNavigateBack: _ctrl.canPopPage,
-                    layoutSignal: _ctrl.pageStack.length * 100 + _ctrl.state.length,
-                    tier: appState.glassTier,
-                    onOpenMenu: () => unawaited(
-                      _showMiniAppQuickMenuSheet(
-                        tier: appState.glassTier,
-                        isScripting: false,
-                      ),
-                    ),
-                    onBackOrClose: handleBack,
-                    onForceClose: () => Navigator.of(ctx).maybePop(),
-                    child: Builder(
-                      builder: (innerCtx) {
-                        // Don’t expose editable defaults while an earlier close is still saving.
-                        if (_ownedController != null && !_ctrl.hydrated && _ctrl.persistState) {
-                          return const Center(child: CircularProgressIndicator.adaptive(semanticsLabel: '正在读取小程序数据'));
-                        }
-                        final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
-                        Widget compatibility(BuildContext _) => SingleChildScrollView(
-                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                          physics: const BouncingScrollPhysics(
-                            parent: AlwaysScrollableScrollPhysics(),
+                  if (_ctrl.canPopPage)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Row(
+                        children: [
+                          GrassBagSecondaryGlassButton(
+                            label: '返回上页',
+                            icon: CupertinoIcons.chevron_back,
+                            height: 34,
+                            tier: effectiveGlassTier,
+                            onTap: _ctrl.popPage,
                           ),
-                          padding: EdgeInsets.fromLTRB(
-                            16,
-                            innerTopPad + 20,
-                            16,
-                            44 + botPad,
-                          ),
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: isWide ? 760.0 : double.infinity,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (pageTitle.trim().isNotEmpty)
-                                    GbMiniAppAvoidanceRegion(
-                                      weight: 3.0,
-                                      label: 'json_page_title',
-                                      child: Padding(
-                                        padding: const EdgeInsets.only(bottom: 12, right: 86),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              pageTitle,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 22,
-                                                fontWeight: FontWeight.w800,
-                                                letterSpacing: -0.4,
-                                                color: t.text,
-                                              ),
-                                            ),
-                                            if (pageSubtitle.isNotEmpty)
-                                              Padding(
-                                                padding: const EdgeInsets.only(top: 2),
-                                                child: Text(
-                                                  pageSubtitle,
-                                                  maxLines: 1,
-                                                  overflow: TextOverflow.ellipsis,
-                                                  style: TextStyle(fontSize: 12.5, color: t.text3),
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  renderedBody,
-                                ],
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              pageTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: t.text,
                               ),
                             ),
                           ),
-                        );
-                        if (page == null || !GrassBagAppleNativeUi.isApplePlatform ||
-                            _ctrl.package.schemaVersion < 1 ||
-                            _ctrl.package.schemaVersion > kGbUiProtocolVersion) {
-                          return compatibility(innerCtx);
-                        }
-                        final padding = EdgeInsets.fromLTRB(16, innerTopPad + 54, 16, 44 + botPad);
-                        if (page.body['type'] == 'schema_form' &&
-                            !page.body.containsKey('when') && page.body['schema'] is Map &&
-                            page.body.keys.every(const {'type','schema','values','submitActionId'}.contains)) {
-                          final data = expr.resolve(page.body, deep: true) as Map;
-                          final id = data['submitActionId']?.toString() ?? 'submit';
-                          return SchemasteryForm(
-                            key: ValueKey((appState.activeHostId, page)), ownsViewport: true,
-                            viewportTitle: pageTitle, viewportSubtitle: pageSubtitle, viewportPadding: padding,
-                            tier: appState.glassTier,
-                            schema: Map<String, dynamic>.from(data['schema'] as Map),
-                            initialValues: data['values'] is Map
-                                ? Map<String, dynamic>.from(data['values'] as Map) : const {},
-                            onSubmit: (values) async {
-                              if (!mounted || ref.read(appProvider).activeHostId != appState.activeHostId) {
-                                return '主机已变化，请重新打开。';
-                              }
-                              return _handleAction(
-                                GbUiAction(type: 'sdui_action', target: id, payload: values), hostMap);
-                            },
-                          );
-                        }
-                        if (GbPageScope.of(innerCtx) == null) return compatibility(innerCtx);
-                        final surface = GbDeclarativeSurface.miniApp(
-                          onChange: _ctrl.setStateValue,
-                          onAction: (loop, action) => unawaited(
-                            GbUiNodeRenderer.dispatchResolvedAction(innerCtx, loop, action, (resolved) {
-                              if (!mounted || _ctrl.currentPage != page ||
-                                  ref.read(appProvider).activeHostId != appState.activeHostId) {
-                                return null;
-                              }
-                              return _handleAction(resolved, hostMap);
-                            }),
-                          ),
-                          copy: (value) {
-                            unawaited(Clipboard.setData(ClipboardData(text: value)));
-                            ref.read(appProvider.notifier).showToast('已复制 $value', tone: ToastTone.ok);
-                          },
-                        ).compile(page.body, expression: expr, compact: !isWide, prefix: [
-                          if (pageTitle.isNotEmpty)
-                            GbElementNode(id: const GbNodeId('page-title'), kind: GbElement.text,
-                              props: {'title': pageTitle, 'font': 'title2', 'bold': true}),
-                          if (pageSubtitle.isNotEmpty)
-                            GbElementNode(id: const GbNodeId('page-subtitle'), kind: GbElement.text,
-                              props: {'title': pageSubtitle, 'foregroundStyle': 'secondary'}),
-                        ]);
-                        return surface == null ? compatibility(innerCtx) : GbSurfaceHost(
-                          key: ValueKey((appState.activeHostId, _ctrl.pageStack.length)),
-                          owner: page, tree: surface, padding: padding, fallback: compatibility,
-                        );
-                      },
+                        ],
+                      ),
                     ),
-                  ),
-                  const GrassBagToastOverlay(bottomOffset: 28),
+                  renderedBody,
                 ],
+              );
+            }
+
+            final metrics = GbViewportMetrics.of(ctx);
+            final topPad = metrics.effectiveTopInset;
+            final botPad = metrics.bottomSafeInset;
+            final isWide = metrics.size.width >= 760.0;
+
+            void handleBack() {
+              if (_ctrl.canPopPage) {
+                _ctrl.popPage();
+              } else {
+                Navigator.of(ctx).pop();
+              }
+            }
+
+            return PopScope(
+              canPop: !_ctrl.canPopPage,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop && _ctrl.canPopPage) {
+                  _ctrl.popPage();
+                }
+              },
+              child: MiniAppThemeCanvas(
+                theme: resolvedTheme,
+                child: Scaffold(
+                  backgroundColor: Colors.transparent,
+                  body: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      GbMiniAppFloatingOverlay(
+                        key: _overlayKey,
+                        canNavigateBack: _ctrl.canPopPage,
+                        layoutSignal: _ctrl.pageStack.length * 100 + _ctrl.state.length,
+                        tier: effectiveGlassTier,
+                        dockedInNavBar: widget.dockedCapsule,
+                        onOpenMenu: () => unawaited(
+                          _showMiniAppQuickMenuSheet(
+                            hostContext: ctx,
+                            tier: effectiveGlassTier,
+                            isScripting: false,
+                            resolvedTheme: resolvedTheme,
+                          ),
+                        ),
+                        onBackOrClose: handleBack,
+                        onForceClose: () => Navigator.of(ctx).maybePop(),
+                        child: Builder(
+                          builder: (innerCtx) {
+                            // Don’t expose editable defaults while an earlier close is still saving.
+                            if (_ownedController != null && !_ctrl.hydrated && _ctrl.persistState) {
+                              return Center(
+                                child: Semantics(
+                                  label: '正在读取小程序数据',
+                                  child: const CupertinoActivityIndicator(radius: 13),
+                                ),
+                              );
+                            }
+                            final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
+                            Widget compatibility(BuildContext _) => SingleChildScrollView(
+                              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                              physics: const BouncingScrollPhysics(
+                                parent: AlwaysScrollableScrollPhysics(),
+                              ),
+                              padding: EdgeInsets.fromLTRB(
+                                16,
+                                innerTopPad + 20,
+                                16,
+                                44 + botPad,
+                              ),
+                              child: Center(
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: isWide ? 760.0 : double.infinity,
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (pageTitle.trim().isNotEmpty)
+                                        GbMiniAppAvoidanceRegion(
+                                          weight: 3.0,
+                                          label: 'json_page_title',
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(bottom: 12, right: 86),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  pageTitle,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 22,
+                                                    fontWeight: FontWeight.w800,
+                                                    letterSpacing: -0.4,
+                                                    color: t.text,
+                                                  ),
+                                                ),
+                                                if (pageSubtitle.isNotEmpty)
+                                                  Padding(
+                                                    padding: const EdgeInsets.only(top: 2),
+                                                    child: Text(
+                                                      pageSubtitle,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(fontSize: 12.5, color: t.text3),
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      renderedBody,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                            if (page == null || !GrassBagAppleNativeUi.isApplePlatform ||
+                                _ctrl.package.schemaVersion < 1 ||
+                                _ctrl.package.schemaVersion > kGbUiProtocolVersion) {
+                              return compatibility(innerCtx);
+                            }
+                            final padding = EdgeInsets.fromLTRB(16, innerTopPad + 54, 16, 44 + botPad);
+                            if (page.body['type'] == 'schema_form' &&
+                                !page.body.containsKey('when') && page.body['schema'] is Map &&
+                                page.body.keys.every(const {'type','schema','values','submitActionId'}.contains)) {
+                              final data = expr.resolve(page.body, deep: true) as Map;
+                              final id = data['submitActionId']?.toString() ?? 'submit';
+                              return SchemasteryForm(
+                                key: ValueKey((appState.activeHostId, page)), ownsViewport: true,
+                                viewportTitle: pageTitle, viewportSubtitle: pageSubtitle, viewportPadding: padding,
+                                tier: effectiveGlassTier,
+                                schema: Map<String, dynamic>.from(data['schema'] as Map),
+                                initialValues: data['values'] is Map
+                                    ? Map<String, dynamic>.from(data['values'] as Map) : const {},
+                                onSubmit: (values) async {
+                                  if (!mounted || ref.read(appProvider).activeHostId != appState.activeHostId) {
+                                    return '主机已变化，请重新打开。';
+                                  }
+                                  return _handleAction(
+                                    GbUiAction(type: 'sdui_action', target: id, payload: values), hostMap);
+                                },
+                              );
+                            }
+                            if (GbPageScope.of(innerCtx) == null) return compatibility(innerCtx);
+                            final surface = GbDeclarativeSurface.miniApp(
+                              onChange: _ctrl.setStateValue,
+                              onAction: (loop, action) => unawaited(
+                                GbUiNodeRenderer.dispatchResolvedAction(innerCtx, loop, action, (resolved) {
+                                  if (!mounted || _ctrl.currentPage != page ||
+                                      ref.read(appProvider).activeHostId != appState.activeHostId) {
+                                    return null;
+                                  }
+                                  return _handleAction(resolved, hostMap);
+                                }),
+                              ),
+                              copy: (value) {
+                                unawaited(Clipboard.setData(ClipboardData(text: value)));
+                                ref.read(appProvider.notifier).showToast('已复制 $value', tone: ToastTone.ok);
+                              },
+                            ).compile(page.body, expression: expr, compact: !isWide, prefix: [
+                              if (pageTitle.isNotEmpty)
+                                GbElementNode(id: const GbNodeId('page-title'), kind: GbElement.text,
+                                  props: {'title': pageTitle, 'font': 'title2', 'bold': true}),
+                              if (pageSubtitle.isNotEmpty)
+                                GbElementNode(id: const GbNodeId('page-subtitle'), kind: GbElement.text,
+                                  props: {'title': pageSubtitle, 'foregroundStyle': 'secondary'}),
+                            ]);
+                            return surface == null ? compatibility(innerCtx) : GbSurfaceHost(
+                              key: ValueKey((appState.activeHostId, _ctrl.pageStack.length)),
+                              owner: page, tree: surface, padding: padding, fallback: compatibility,
+                            );
+                          },
+                        ),
+                      ),
+                      const GrassBagToastOverlay(bottomOffset: 28),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Presents the translucent Apple iOS 27「外观与显示」sheet for a running Mini-App.
+Future<void> showMiniAppAppearanceSheet(
+  BuildContext context, {
+  required GbMiniAppPackage package,
+  MiniAppAppearanceStore? store,
+  GrassBagGlassTier tier = GrassBagGlassTier.liquid,
+  Brightness? fallbackPreferredBrightness,
+}) async {
+  await showGrassBagSheet<void>(
+    context,
+    title: '外观与显示',
+    subtitle: '${package.name} · 仅保存至本机偏好',
+    icon: CupertinoIcons.paintbrush_fill,
+    bodyBuilder: (_) => MiniAppAppearanceSheet(
+      package: package,
+      store: store,
+      tier: tier,
+      fallbackPreferredBrightness: fallbackPreferredBrightness,
+    ),
+  );
+}
+
+/// End-user Mini-App appearance customization panel supporting color scheme, visual
+/// preset override (when `allowUserOverride != false`), 6 OKLCH soft accent dots,
+/// one-tap reset, and automatic High-Contrast / Reduce-Transparency accessibility badges.
+class MiniAppAppearanceSheet extends StatefulWidget {
+  const MiniAppAppearanceSheet({
+    super.key,
+    required this.package,
+    this.store,
+    this.tier = GrassBagGlassTier.liquid,
+    this.fallbackPreferredBrightness,
+    this.onOverrideChanged,
+  });
+
+  final GbMiniAppPackage package;
+  final MiniAppAppearanceStore? store;
+  final GrassBagGlassTier tier;
+  final Brightness? fallbackPreferredBrightness;
+  final ValueChanged<MiniAppUserThemeOverride>? onOverrideChanged;
+
+  @override
+  State<MiniAppAppearanceSheet> createState() => _MiniAppAppearanceSheetState();
+}
+
+class _MiniAppAppearanceSheetState extends State<MiniAppAppearanceSheet> {
+  MiniAppAppearanceStore get _store =>
+      widget.store ?? MiniAppAppearanceStore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _store.addListener(_onStoreChanged);
+    unawaited(_store.hydrate());
+  }
+
+  @override
+  void didUpdateWidget(covariant MiniAppAppearanceSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      (oldWidget.store ?? MiniAppAppearanceStore.instance)
+          .removeListener(_onStoreChanged);
+      _store.addListener(_onStoreChanged);
+      unawaited(_store.hydrate());
+    }
+  }
+
+  @override
+  void dispose() {
+    _store.removeListener(_onStoreChanged);
+    super.dispose();
+  }
+
+  void _onStoreChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _applyOverride(MiniAppUserThemeOverride next) {
+    HapticFeedback.selectionClick();
+    unawaited(_store.setOverride(widget.package.id, next));
+    widget.onOverrideChanged?.call(next);
+  }
+
+  static const List<({MiniAppThemePreset? preset, String label, IconData icon})>
+      _presetChoices = [
+    (preset: null, label: '遵循应用默认', icon: CupertinoIcons.sparkles),
+    (
+      preset: MiniAppThemePreset.liquidGlass,
+      label: '液态玻璃',
+      icon: CupertinoIcons.drop_fill,
+    ),
+    (
+      preset: MiniAppThemePreset.minimalFlat,
+      label: '极简平面',
+      icon: CupertinoIcons.square_grid_2x2,
+    ),
+    (
+      preset: MiniAppThemePreset.editorial,
+      label: '暖纸杂志',
+      icon: CupertinoIcons.book_fill,
+    ),
+    (
+      preset: MiniAppThemePreset.solidNative,
+      label: '实色省电',
+      icon: CupertinoIcons.layers_alt_fill,
+    ),
+  ];
+
+  static const List<({MiniAppColorSchemePreference? scheme, String label})>
+      _schemeChoices = [
+    (scheme: null, label: '跟随应用'),
+    (scheme: MiniAppColorSchemePreference.light, label: '浅色'),
+    (scheme: MiniAppColorSchemePreference.dark, label: '深色'),
+    (scheme: MiniAppColorSchemePreference.system, label: '跟随系统'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final hostTokens = GrassBagTokens.of(context);
+    final mq = MediaQuery.of(context);
+    final highContrast = mq.highContrast;
+    final override = _store.overrideFor(widget.package.id);
+
+    var baseConfig = widget.package.effectiveTheme;
+    if (widget.fallbackPreferredBrightness != null &&
+        baseConfig.colorScheme == MiniAppColorSchemePreference.system) {
+      baseConfig = baseConfig.copyWith(
+        colorScheme: widget.fallbackPreferredBrightness == Brightness.dark
+            ? MiniAppColorSchemePreference.dark
+            : MiniAppColorSchemePreference.light,
+      );
+    }
+    final rawResolved = MiniAppThemeResolver.resolve(
+      config: baseConfig,
+      legacyAccent: widget.package.accent,
+      userOverride: override,
+      hostBrightness: hostTokens.isDark ? Brightness.dark : Brightness.light,
+      hostTokens: hostTokens,
+      hostGlassTier: widget.tier,
+      highContrast: highContrast,
+      reduceMotion: mq.disableAnimations,
+    );
+    final activeAccentKey =
+        (rawResolved.allowUserOverride ? override.accentColor : null) ??
+            baseConfig.accentColor ??
+            widget.package.accent;
+    final resolved = refineMiniAppShellTheme(
+      rawResolved,
+      config: baseConfig,
+      accentKey: activeAccentKey,
+    );
+
+    final bool allowOverride = resolved.allowUserOverride;
+    final bool a11yEnforced = highContrast || resolved.reduceTransparency;
+    final c = resolved.colors;
+    final isDark = hostTokens.isDark;
+    final effectiveTier = a11yEnforced ? GrassBagGlassTier.solid : widget.tier;
+
+    final int selectedSchemeIndex = _schemeChoices
+        .indexWhere((item) => item.scheme == override.colorScheme)
+        .clamp(0, _schemeChoices.length - 1);
+
+    final Color sectionLabelColor = isDark
+        ? Colors.white.withValues(alpha: 0.56)
+        : const Color(0xFF0E1E32).withValues(alpha: 0.56);
+    final Color chipBorder = highContrast
+        ? hostTokens.sepStrong
+        : (isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : const Color(0xFF0E1E32).withValues(alpha: 0.06));
+    final bool canReset = !override.isEmpty && allowOverride;
+
+    return Column(
+      key: const ValueKey('mini_app_appearance_sheet'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (a11yEnforced) ...[
+          _buildNoticePill(
+            key: const ValueKey('mini_app_appearance_a11y_badge'),
+            icon: CupertinoIcons.eye_fill,
+            iconColor: c.primary,
+            title: highContrast ? '系统高对比度已生效' : '降低透明度 / 纯色节能已生效',
+            subtitle: '已自动保持清晰实色与高对比边界，确保无障碍可读性',
+            t: hostTokens,
+            highContrast: highContrast,
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (!allowOverride) ...[
+          _buildNoticePill(
+            key: const ValueKey('mini_app_appearance_locked_notice'),
+            icon: CupertinoIcons.lock_fill,
+            iconColor: hostTokens.warn,
+            title: '该应用已锁定专属视觉风格',
+            subtitle: '开发者已固定本应用主题（${resolved.preset.label}），无法覆盖风格与配色',
+            t: hostTokens,
+            highContrast: highContrast,
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        // 1. 外观模式
+        Text(
+          '外观模式',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.1,
+            color: sectionLabelColor,
+          ),
+        ),
+        const SizedBox(height: 8),
+        IgnorePointer(
+          ignoring: !allowOverride,
+          child: Opacity(
+            opacity: allowOverride ? 1.0 : 0.45,
+            child: GrassBagSegmentedControl(
+              key: const ValueKey('mini_app_appearance_scheme_segment'),
+              labels: [for (final s in _schemeChoices) s.label],
+              selectedIndex: selectedSchemeIndex,
+              height: 36,
+              tier: effectiveTier,
+              onSelected: (idx) {
+                final chosen = _schemeChoices[idx].scheme;
+                _applyOverride(
+                  chosen == null
+                      ? override.copyWith(clearColorScheme: true)
+                      : override.copyWith(colorScheme: chosen),
+                );
+              },
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // 2. 风格预设
+        Row(
+          children: [
+            Text(
+              '风格预设',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.1,
+                color: sectionLabelColor,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              resolved.preset.label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: c.primary,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        IgnorePointer(
+          ignoring: !allowOverride,
+          child: Opacity(
+            opacity: allowOverride ? 1.0 : 0.45,
+            child: Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: [
+                for (final choice in _presetChoices)
+                  _buildPresetChip(
+                    key: ValueKey('mini_app_preset_${choice.preset?.name ?? 'default'}'),
+                    label: choice.label,
+                    icon: choice.icon,
+                    selected: override.preset == choice.preset,
+                    accent: c.primary,
+                    accentSoft: c.primarySoft,
+                    borderColor: chipBorder,
+                    t: hostTokens,
+                    highContrast: highContrast,
+                    onTap: () {
+                      _applyOverride(
+                        choice.preset == null
+                            ? override.copyWith(clearPreset: true)
+                            : override.copyWith(preset: choice.preset),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // 3. 主题色 (应用默认 + 6 套 Apple HIG 24dp 精致色点)
+        Text(
+          '主题色',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.1,
+            color: sectionLabelColor,
+          ),
+        ),
+        const SizedBox(height: 10),
+        IgnorePointer(
+          ignoring: !allowOverride,
+          child: Opacity(
+            opacity: allowOverride ? 1.0 : 0.45,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                _buildAccentDot(
+                  key: const ValueKey('mini_app_accent_default'),
+                  label: '默认',
+                  color: null,
+                  selected: override.accentColor == null,
+                  ringColor: c.primary,
+                  t: hostTokens,
+                  highContrast: highContrast,
+                  onTap: () => _applyOverride(override.copyWith(clearAccentColor: true)),
+                ),
+                for (final swatch in kMiniAppAccentSwatches)
+                  _buildAccentDot(
+                    key: ValueKey('mini_app_accent_${swatch.id}'),
+                    label: swatch.label,
+                    color: swatch.colorFor(resolved.isDark),
+                    selected: override.accentColor?.toLowerCase() == swatch.id,
+                    ringColor: swatch.colorFor(resolved.isDark),
+                    t: hostTokens,
+                    highContrast: highContrast,
+                    onTap: () => _applyOverride(override.copyWith(accentColor: swatch.id)),
+                  ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // 4. 轻量无重框一键重置按钮
+        Opacity(
+          opacity: canReset ? 1.0 : 0.42,
+          child: GrassBagSpringTap(
+            key: const ValueKey('mini_app_appearance_reset_btn'),
+            pressedScale: 0.97,
+            haptic: true,
+            enabled: canReset,
+            borderRadius: 999,
+            onTap: canReset
+                ? () => _applyOverride(MiniAppUserThemeOverride.none)
+                : () {},
+            child: DecoratedBox(
+              decoration: ShapeDecoration(
+                color: highContrast
+                    ? hostTokens.cardSolid
+                    : (isDark
+                        ? Colors.white.withValues(alpha: 0.075)
+                        : const Color(0xFF0E1E32).withValues(alpha: 0.05)),
+                shape: StadiumBorder(
+                  side: highContrast
+                      ? BorderSide(color: hostTokens.sepStrong, width: 1.0)
+                      : BorderSide.none,
+                ),
+              ),
+              child: SizedBox(
+                height: 36,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      CupertinoIcons.arrow_counterclockwise,
+                      size: 13.5,
+                      color: isDark
+                          ? Colors.white.withValues(alpha: 0.80)
+                          : const Color(0xFF0E1E32).withValues(alpha: 0.72),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '一键重置默认',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.84)
+                            : const Color(0xFF0E1E32).withValues(alpha: 0.78),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        );
-      },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNoticePill({
+    required Key key,
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required GrassBagTokens t,
+    required bool highContrast,
+  }) {
+    final bg = highContrast
+        ? t.cardSolid
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.06)
+            : const Color(0xFF0E1E32).withValues(alpha: 0.04));
+    final border = highContrast
+        ? t.sepStrong
+        : iconColor.withValues(alpha: t.isDark ? 0.24 : 0.18);
+    return DecoratedBox(
+      key: key,
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: border, width: highContrast ? 1.0 : 0.5),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(icon, size: 15, color: iconColor),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: t.text,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.35,
+                      color: t.text2,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPresetChip({
+    required Key key,
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required Color accent,
+    required Color accentSoft,
+    required Color borderColor,
+    required GrassBagTokens t,
+    required bool highContrast,
+    required VoidCallback onTap,
+  }) {
+    final Color fill = selected
+        ? (highContrast ? accent.withValues(alpha: 0.22) : accentSoft)
+        : (highContrast
+            ? t.cardSolid
+            : (t.isDark
+                ? Colors.white.withValues(alpha: 0.065)
+                : const Color(0xFF0E1E32).withValues(alpha: 0.045)));
+    final BorderSide side = highContrast
+        ? BorderSide(
+            color: selected ? accent : t.sepStrong,
+            width: selected ? 1.2 : 0.9,
+          )
+        : (selected
+            ? BorderSide(color: accent.withValues(alpha: t.isDark ? 0.42 : 0.32), width: 0.6)
+            : BorderSide.none);
+
+    return GrassBagSpringTap(
+      key: key,
+      pressedScale: 0.95,
+      haptic: true,
+      borderRadius: 999,
+      onTap: onTap,
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: StadiumBorder(side: side),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 13,
+                color: selected ? accent : t.text2,
+              ),
+              const SizedBox(width: 5.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? (t.isDark ? Colors.white : accent) : t.text2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAccentDot({
+    required Key key,
+    required String label,
+    required Color? color,
+    required bool selected,
+    required Color ringColor,
+    required GrassBagTokens t,
+    required bool highContrast,
+    required VoidCallback onTap,
+  }) {
+    final Color dotFill = color ??
+        (t.isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : const Color(0xFF0E1E32).withValues(alpha: 0.09));
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '主题色：$label',
+      child: GrassBagSpringTap(
+        key: key,
+        pressedScale: 0.92,
+        haptic: true,
+        isCircle: true,
+        onTap: onTap,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 29,
+              height: 29,
+              padding: const EdgeInsets.all(2.0),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: selected
+                      ? ringColor
+                      : (highContrast ? t.sepStrong : Colors.transparent),
+                  width: selected ? 1.5 : 0.8,
+                ),
+              ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: dotFill,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: t.isDark
+                        ? Colors.white.withValues(alpha: 0.14)
+                        : Colors.black.withValues(alpha: 0.06),
+                    width: 0.5,
+                  ),
+                ),
+                child: Center(
+                  child: color == null
+                      ? Icon(
+                          CupertinoIcons.sparkles,
+                          size: 11,
+                          color: selected ? ringColor : t.text2,
+                        )
+                      : (selected
+                          ? Icon(
+                              CupertinoIcons.check_mark,
+                              size: 11,
+                              color: MiniAppThemeColorUtils.accessibleOnColor(color),
+                            )
+                          : null),
+                ),
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? t.text : t.text3,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1996,66 +3549,70 @@ class _QuickActionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+
     return GrassBagSpringTap(
       haptic: true,
+      pressedScale: 0.95,
+      borderRadius: 16,
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
-        decoration: BoxDecoration(
-          color: t.isDark
-              ? Colors.white.withValues(alpha: 0.07)
-              : Colors.black.withValues(alpha: 0.045),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.10)
-                : Colors.black.withValues(alpha: 0.06),
-            width: 0.6,
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: highContrast
+              ? t.cardSolid
+              : (t.isDark
+                  ? Colors.white.withValues(alpha: 0.055)
+                  : const Color(0xFF0E1E32).withValues(alpha: 0.034)),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: highContrast
+                ? BorderSide(color: t.sepStrong, width: 1.0)
+                : BorderSide.none,
           ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: t.isDark ? 0.22 : 0.14),
-                    borderRadius: BorderRadius.circular(11),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  GrassBagFrostedIconBadge(
+                    icon: icon,
+                    accent: color,
+                    size: 36,
+                    iconSize: 17,
                   ),
-                  child: Icon(icon, size: 17, color: color),
-                ),
-                if (badgeDot)
-                  Positioned(
-                    right: -2,
-                    top: -2,
-                    child: Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: t.err,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: t.cardSolid, width: 1.2),
+                  if (badgeDot)
+                    Positioned(
+                      right: -2,
+                      top: -2,
+                      child: Container(
+                        width: 7.5,
+                        height: 7.5,
+                        decoration: BoxDecoration(
+                          color: t.err,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: t.cardSolid, width: 1.2),
+                        ),
                       ),
                     ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 7),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: t.text,
+                ],
               ),
-            ),
-          ],
+              const SizedBox(height: 7),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: t.text,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

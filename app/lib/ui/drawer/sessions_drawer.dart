@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -888,9 +889,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         Padding(
           padding: EdgeInsets.fromLTRB(
             (widget.isTabletDocked ? 12 : 16) + leftInset,
-            GrassBagAppleNativeUi.isMacOs ? 6.0 : topPad + 8,
+            GrassBagAppleNativeUi.isMacOs ? 8.0 : topPad + 10,
             widget.isTabletDocked ? 10 : 12,
-            8,
+            10,
           ),
           child: SizedBox(
             height: widget.isTabletDocked ? 40 : 44,
@@ -1031,27 +1032,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   vertical: isDocked ? 5 : 6,
                                 ),
                           decoration: ShapeDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [
-                                Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.08 : 0.12)!,
-                                t.primary,
-                              ],
-                            ),
-                            shape: StadiumBorder(
-                              side: BorderSide(
-                                color: Colors.white.withValues(alpha: t.isDark ? 0.16 : 0.24),
-                                width: 0.55,
-                              ),
-                            ),
-                            shadows: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: t.isDark ? 0.22 : 0.10),
-                                blurRadius: 5,
-                                offset: const Offset(0, 1.5),
-                              ),
-                            ],
+                            color: t.primary,
+                            shape: const StadiumBorder(),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -1120,7 +1102,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
         // Unified Liquid Glass Pill Search Bar with inline searching indicator & iOS 1-tap Cancel
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+          padding: const EdgeInsets.fromLTRB(14, 2, 14, 10),
           child: ValueListenableBuilder<bool>(
             valueListenable: _searchFocused,
             builder: (_, searchFocused, __) {
@@ -1211,24 +1193,38 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 _ => f.label,
               };
             }
-            // Zero-saveLayer horizontal filter strip (replaces unconditional ShaderMask that clipped
-            // the trailing "已归档" chip even at scroll end!).
-            return SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-              child: Row(
-                children: [
-                  for (final f in SessionFilter.values) ...[
-                    _FilterChipPill(
-                      label: chipLabel(f),
-                      active: state.filter == f,
-                      showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
-                      onTap: () => ctrl.setFilter(f),
-                    ),
-                    if (f != SessionFilter.values.last) const SizedBox(width: 5),
+            // Pure-Alpha `ShaderMask(BlendMode.dstIn)` right-edge dissolve prevents harsh
+            // horizontal text clipping while extra trailing padding keeps the final chip
+            // 100% crisp when scrolled to the end.
+            return ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: (rect) {
+                final w = rect.width;
+                final fadeStart = w > 48 ? ((w - 24.0) / w).clamp(0.76, 0.95) : 0.88;
+                return LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: const [Colors.white, Colors.white, Colors.transparent],
+                  stops: [0.0, fadeStart, 1.0],
+                ).createShader(rect);
+              },
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(14, 0, 26, 10),
+                child: Row(
+                  children: [
+                    for (final f in SessionFilter.values) ...[
+                      _FilterChipPill(
+                        label: chipLabel(f),
+                        active: state.filter == f,
+                        showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
+                        onTap: () => ctrl.setFilter(f),
+                      ),
+                      if (f != SessionFilter.values.last) const SizedBox(width: 6),
+                    ],
                   ],
-                ],
+                ),
               ),
             );
           },
@@ -1794,6 +1790,25 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
+        // Whisper-light pure-alpha optical breath between sticky controls and session history
+        // (zero harsh full-width divider bar!).
+        Padding(
+          padding: const EdgeInsets.fromLTRB(32, 5, 32, 2),
+          child: Container(
+            height: 0.5,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  Colors.transparent,
+                  (t.isDark ? Colors.white : t.primary).withValues(alpha: t.isDark ? 0.11 : 0.10),
+                  Colors.transparent,
+                ],
+                stops: const [0.0, 0.5, 1.0],
+              ),
+            ),
+          ),
+        ),
+
         // Let history scroll under the filter controls without painting a hard line.
         Expanded(
           child: NotificationListener<ScrollStartNotification>(
@@ -2073,141 +2088,185 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 )
               else
                 SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
                   sliver: SliverList.builder(
                     itemCount: flatItems.length,
                     itemBuilder: (ctx, idx) {
                     final item = flatItems[idx];
                     if (item is _SidebarGroupHeader) {
-                      return GrassBagSpringTap(
-                        pressedScale: 0.985,
-                        enablePointerGlow: false,
-                        haptic: true,
-                        onTap: () => setState(() {
-                          if (!_collapsedGroups.add(item.groupKey)) {
-                            _collapsedGroups.remove(item.groupKey);
-                          }
-                          final hostKey = _lastHostId ?? state.activeHostId;
-                          _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
-                          _collapsedGroupsVersion++;
-                        }),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(8, 10, 4, 4),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 34),
-                            child: Row(
-                            children: [
-                              AnimatedRotation(
-                                turns: item.collapsed ? 0.0 : 0.25,
-                                duration: GrassBagMotion.duration(
-                                  context,
-                                  const Duration(milliseconds: 210),
-                                ),
-                                curve: Curves.easeOutCubic,
-                                child: Icon(
-                                  CupertinoIcons.chevron_right,
-                                  size: 11,
-                                  color: t.text3,
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                              if (item.isWorkspace) ...[
-                                Icon(
-                                  item.isExplicitWorkspace
-                                      ? CupertinoIcons.folder_fill
-                                      : CupertinoIcons.folder,
-                                  size: 12.5,
-                                  color: item.isExplicitWorkspace ? t.primary : t.text3,
-                                ),
-                                const SizedBox(width: 5),
-                              ],
-                              Expanded(
-                                child: Text(
-                                  item.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: item.isExplicitWorkspace ? t.text2 : t.text3,
-                                  ),
-                                ),
-                              ),
-                              AnimatedOpacity(
-                                opacity: item.collapsed ? 1.0 : 0.0,
-                                duration: GrassBagMotion.duration(
-                                  context,
-                                  const Duration(milliseconds: 160),
-                                ),
-                                curve: Curves.easeOutCubic,
+                      final isFirstGroup = idx == 0;
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (!isFirstGroup) const SizedBox(height: 12),
+                          GrassBagSpringTap(
+                            pressedScale: 0.985,
+                            enablePointerGlow: false,
+                            haptic: true,
+                            onTap: () => setState(() {
+                              if (!_collapsedGroups.add(item.groupKey)) {
+                                _collapsedGroups.remove(item.groupKey);
+                              }
+                              final hostKey = _lastHostId ?? state.activeHostId;
+                              _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
+                              _collapsedGroupsVersion++;
+                            }),
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(8, isFirstGroup ? 4 : 8, 4, 5),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(minHeight: 34),
                                 child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (item.pendingCount > 0) ...[
-                                      GrassBagStatusDot(size: 6.5, color: t.warn, pulsing: true),
-                                      const SizedBox(width: 5),
-                                    ],
-                                    if (item.runningCount > 0) ...[
-                                      GrassBagStatusDot(size: 6.5, color: t.ok, pulsing: true),
-                                      const SizedBox(width: 5),
-                                    ],
-                                    if (item.unreadCount > 0 &&
-                                        item.pendingCount == 0 &&
-                                        item.runningCount == 0) ...[
-                                      Container(
-                                        width: 6,
-                                        height: 6,
-                                        decoration: BoxDecoration(
-                                          color: t.primary,
-                                          shape: BoxShape.circle,
+                                children: [
+                                  AnimatedRotation(
+                                    turns: item.collapsed ? 0.0 : 0.25,
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 210),
+                                    ),
+                                    curve: Curves.easeOutCubic,
+                                    child: Icon(
+                                      CupertinoIcons.chevron_right,
+                                      size: 10.5,
+                                      color: t.text3.withValues(alpha: 0.85),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  if (item.isWorkspace) ...[
+                                    Container(
+                                      width: 21,
+                                      height: 21,
+                                      alignment: Alignment.center,
+                                      decoration: ShapeDecoration(
+                                        color: (item.isExplicitWorkspace ? t.primary : t.text3)
+                                            .withValues(alpha: t.isDark ? 0.16 : 0.10),
+                                        shape: RoundedSuperellipseBorder(
+                                          borderRadius: BorderRadius.circular(6.5),
+                                          side: BorderSide(
+                                            color: (item.isExplicitWorkspace ? t.primary : t.text3)
+                                                .withValues(alpha: t.isDark ? 0.24 : 0.16),
+                                            width: 0.5,
+                                          ),
                                         ),
                                       ),
-                                      const SizedBox(width: 5),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                              Text(
-                                '${item.count}',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: t.text3,
-                                ),
-                              ),
-                              if (item.isWorkspace && item.groupKey != 'ungrouped') ...[
-                                const SizedBox(width: 4),
-                                Tooltip(
-                                  message: '在「${item.title}」新建对话',
-                                  child: GrassBagSpringTap(
-                                    pressedScale: 0.86,
-                                    enablePointerGlow: false,
-                                    haptic: true,
-                                    onTap: () => unawaited(
-                                      _startNewChatFromDrawer(
-                                        workspace: (item.dirPath != null && item.dirPath!.isNotEmpty)
-                                            ? item.dirPath
-                                            : item.title,
+                                      child: Icon(
+                                        item.isExplicitWorkspace
+                                            ? CupertinoIcons.folder_fill
+                                            : CupertinoIcons.folder,
+                                        size: 11.5,
+                                        color: item.isExplicitWorkspace
+                                            ? (t.isDark
+                                                ? Color.lerp(t.primary, Colors.white, 0.22)!
+                                                : t.primary)
+                                            : t.text3,
                                       ),
                                     ),
-                                    child: SizedBox(
-                                      width: 34,
-                                      height: 34,
-                                      child: Center(
-                                        child: Icon(
-                                          CupertinoIcons.plus,
-                                          size: 14.5,
-                                          color: t.text2,
-                                        ),
+                                    const SizedBox(width: 7),
+                                  ],
+                                  Expanded(
+                                    child: Text(
+                                      item.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.0,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.1,
+                                        color: item.isExplicitWorkspace ? t.text : t.text2,
                                       ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ],
+                                  AnimatedOpacity(
+                                    opacity: item.collapsed ? 1.0 : 0.0,
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 160),
+                                    ),
+                                    curve: Curves.easeOutCubic,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (item.pendingCount > 0) ...[
+                                          GrassBagStatusDot(size: 6.5, color: t.warn, pulsing: true),
+                                          const SizedBox(width: 5),
+                                        ],
+                                        if (item.runningCount > 0) ...[
+                                          GrassBagStatusDot(size: 6.5, color: t.ok, pulsing: true),
+                                          const SizedBox(width: 5),
+                                        ],
+                                        if (item.unreadCount > 0 &&
+                                            item.pendingCount == 0 &&
+                                            item.runningCount == 0) ...[
+                                          Container(
+                                            width: 6,
+                                            height: 6,
+                                            decoration: BoxDecoration(
+                                              color: t.primary,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 5),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
+                                    decoration: ShapeDecoration(
+                                      color: item.hasActiveSession
+                                          ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
+                                          : (t.isDark
+                                              ? Colors.white.withValues(alpha: 0.07)
+                                              : const Color(0xFF0F2236).withValues(alpha: 0.05)),
+                                      shape: const StadiumBorder(),
+                                    ),
+                                    child: Text(
+                                      '${item.count}',
+                                      style: TextStyle(
+                                        fontSize: 10.2,
+                                        fontWeight: FontWeight.w600,
+                                        fontFeatures: const [FontFeature.tabularFigures()],
+                                        color: item.hasActiveSession
+                                            ? (t.isDark ? t.primaryHi : t.primary)
+                                            : t.text3,
+                                      ),
+                                    ),
+                                  ),
+                                  if (item.isWorkspace && item.groupKey != 'ungrouped') ...[
+                                    const SizedBox(width: 2),
+                                    Tooltip(
+                                      message: '在「${item.title}」新建对话',
+                                      child: GrassBagSpringTap(
+                                        pressedScale: 0.86,
+                                        enablePointerGlow: false,
+                                        haptic: true,
+                                        onTap: () => unawaited(
+                                          _startNewChatFromDrawer(
+                                            workspace: (item.dirPath != null && item.dirPath!.isNotEmpty)
+                                                ? item.dirPath
+                                                : item.title,
+                                          ),
+                                        ),
+                                        child: SizedBox(
+                                          width: 32,
+                                          height: 32,
+                                          child: Center(
+                                            child: Icon(
+                                              CupertinoIcons.plus,
+                                              size: 14.0,
+                                              color: t.text2,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              ),
+                            ),
                           ),
-                          ),
-                        ),
+                        ],
                       );
                     }
                     final s = item as ChatSessionItem;
@@ -2297,11 +2356,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
-        Container(
-          padding: EdgeInsets.fromLTRB(12, 6, 12, botPad > 0 ? botPad + 3 : 8),
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: t.sep, width: 0.5)),
-          ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(10, 4, 10, botPad > 0 ? botPad + 4 : 10),
           child: LayoutBuilder(
             builder: (context, box) {
               final compact = MediaQuery.sizeOf(context).height < 490 && box.maxWidth >= 230;
@@ -2333,7 +2389,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 child: GrassBagSpringTap(
                   pressedScale: 0.97,
                   minHitHeight: 48,
-                  borderRadius: 14,
+                  borderRadius: 16,
                   haptic: true,
                   onTap: () => showHostQuickSheet(
                     context,
@@ -2345,25 +2401,26 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     },
                   ),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                     child: Row(
                       children: [
                         Stack(
                           clipBehavior: Clip.none,
                           children: [
-                            GrassBagFresnelGlassSurface(
-                              isCircle: true,
-                              innerWell: true,
-                              tintColor: t.primarySoft,
-                              width: 36,
-                              height: 36,
+                            Container(
+                              width: 34,
+                              height: 34,
                               alignment: Alignment.center,
+                              decoration: ShapeDecoration(
+                                color: t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11),
+                                shape: const CircleBorder(),
+                              ),
                               child: Icon(
                                 state.isActiveHostDesktop
                                     ? CupertinoIcons.desktopcomputer
                                     : CupertinoIcons.device_phone_portrait,
-                                size: 17,
-                                color: t.primary,
+                                size: 16.5,
+                                color: t.isDark ? t.primaryHi : t.primary,
                               ),
                             ),
                             Positioned(
@@ -2400,7 +2457,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 key: const ValueKey('drawer-host-name'),
                                 maxLines: compact ? 1 : 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                                style: TextStyle(fontSize: 13.8, fontWeight: FontWeight.w600, color: t.text),
                               ),
                               const SizedBox(height: 1),
                               Text(
@@ -2413,15 +2470,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 maxLines: compact ? 1 : 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 12,
-                                  color: failed ? t.err : t.text2,
+                                  fontSize: 11.8,
+                                  color: failed ? t.err : t.text2.withValues(alpha: 0.88),
                                 ),
                               ),
                             ],
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Icon(CupertinoIcons.chevron_up_chevron_down, size: 13, color: t.text3),
+                        Icon(CupertinoIcons.chevron_up_chevron_down, size: 12.5, color: t.text3),
                       ],
                     ),
                   ),
@@ -2449,21 +2506,31 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   widget.onOpenSettings();
                 },
               );
-              // Short landscape windows keep one row. Never put status behind the action pills.
-              if (compact) {
-                return Row(children: [Expanded(child: hostButton), features, settings]);
-              }
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  hostButton,
-                  Row(children: [
-                    Expanded(child: features),
-                    const SizedBox(width: 8),
-                    Expanded(child: settings),
-                  ]),
-                ],
+              // Light, airy frosted Apple Liquid Glass footer (host capsule + soft frosted action pills)
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
+                child: compact
+                    ? Row(children: [Expanded(child: hostButton), features, settings])
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          GrassBagFresnelGlassSurface(
+                            borderRadius: 18,
+                            innerWell: true,
+                            elevated: false,
+                            paintTopSheen: false,
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            child: hostButton,
+                          ),
+                          const SizedBox(height: 8),
+                          Row(children: [
+                            Expanded(child: features),
+                            const SizedBox(width: 8),
+                            Expanded(child: settings),
+                          ]),
+                        ],
+                      ),
               );
             },
           ),
@@ -2475,32 +2542,62 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       return Container(
         width: widget.dockedWidth,
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Color.lerp(t.sidebarDocked, Colors.white, t.isDark ? 0.028 : 0.34)!,
-              t.sidebarDocked,
-            ],
-          ),
+          color: t.sidebarDocked,
           border: Border(right: BorderSide(color: t.sep, width: 0.5)),
         ),
         child: content,
       );
     }
 
-    // Phone floating iOS 26–27 Liquid Glass Drawer: symmetrical floating margins + luminous
-    // sheet-grade refractive glass platter so chat backdrop colors refract cleanly along all 4 edges!
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        10,
-        topInset > 0 ? topInset + 6 : 10,
-        10,
-        botInset > 0 ? botInset + 6 : 10,
-      ),
-      child: GrassBagGlass(
+    // Phone floating Apple Liquid Glass Drawer:
+    // - Liquid & Frosted tiers (non-Kyant): real BackdropFilter(sigma: 16) blur + crystal
+    //   translucent GrassBagFresnelGlassSurface so live colorful chat bubbles & code blocks
+    //   behind the open drawer glow softly through while foreground titles stay WCAG legible!
+    // - Android Kyant Liquid / Solid / High Contrast: native GrassBagGlass sheet platter.
+    final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final useLiveBackdropDrawer =
+        effectiveTier != GrassBagGlassTier.solid &&
+        !highContrast &&
+        !GrassBagGlassConfig.useKyantLiquidEngine;
+    final Widget drawerSurface;
+    if (useLiveBackdropDrawer) {
+      final drawerTint = t.isDark
+          ? Color.lerp(t.cardSolid, const Color(0xFF101929), 0.25)!.withValues(alpha: 0.38)
+          : Colors.white.withValues(alpha: 0.54);
+      drawerSurface = DecoratedBox(
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(28),
+          ),
+          shadows: [
+            BoxShadow(
+              color: t.isDark ? const Color(0x32060B15) : const Color(0x140E2238),
+              blurRadius: 28,
+              spreadRadius: -4,
+              offset: const Offset(0, 10),
+            ),
+          ],
+        ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(28),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: GrassBagFresnelGlassSurface(
+              borderRadius: 28,
+              elevated: false,
+              paintTopSheen: false,
+              tintColor: drawerTint,
+              clipBehavior: Clip.antiAlias,
+              child: RepaintBoundary(child: content),
+            ),
+          ),
+        ),
+      );
+    } else {
+      drawerSurface = GrassBagGlass(
         tier: state.glassTier,
-        borderRadius: 30,
+        borderRadius: 28,
         elevated: true,
         interactiveGlow: false,
         useSheetSettings: true,
@@ -2508,7 +2605,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         clipBehavior: Clip.antiAlias,
         // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
         child: RepaintBoundary(child: content),
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10,
+        topInset > 0 ? topInset + 6 : 10,
+        10,
+        botInset > 0 ? botInset + 6 : 10,
       ),
+      child: drawerSurface,
     );
   }
 }
@@ -2977,6 +3084,18 @@ class _SessionListRowState extends State<_SessionListRow>
                 )
               : const SizedBox.shrink(),
         ),
+        // Slim left theme accent bar aligned with approved U2 Settings & Command Palette PR #71
+        if (highlighted && !widget.multiSelectMode) ...[
+          Container(
+            width: 3.0,
+            height: 18.0,
+            decoration: BoxDecoration(
+              color: t.primary,
+              borderRadius: BorderRadius.circular(2.0),
+            ),
+          ),
+          const SizedBox(width: 7.5),
+        ],
         if (s.pinned) ...[
           Icon(CupertinoIcons.pin_fill, size: 11.5, color: t.primary),
           const SizedBox(width: 5),
@@ -3241,34 +3360,28 @@ class _SessionListRowState extends State<_SessionListRow>
                   duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 120)),
                   curve: Curves.easeOutCubic,
                   constraints: BoxConstraints(
-                    minHeight: (showSnippet || showMetaLine) ? 54 : 44,
+                    minHeight: (showSnippet || showMetaLine) ? 56 : 46,
                   ),
                   padding: EdgeInsets.fromLTRB(
-                    13,
-                    (showSnippet || showMetaLine) ? 7.5 : 3.5,
+                    highlighted && !widget.multiSelectMode ? 9 : 12,
+                    (showSnippet || showMetaLine) ? 8.5 : 4.5,
                     10,
-                    (showSnippet || showMetaLine) ? 7.5 : 3.5,
+                    (showSnippet || showMetaLine) ? 8.5 : 4.5,
                   ),
                   decoration: ShapeDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: highlighted
-                          ? [
-                              t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
-                              t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
-                            ]
-                          : [
-                              showActiveFill
-                                  ? t.fill2
-                                  : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
-                              showActiveFill
-                                  ? t.fill2
-                                  : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
-                            ],
-                    ),
+                    color: highlighted
+                        ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.10)
+                        : (showActiveFill
+                            ? t.fill2
+                            : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0))),
                     shape: RoundedSuperellipseBorder(
-                      borderRadius: BorderRadius.circular(18),
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(
+                        color: highlighted
+                            ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                            : Colors.transparent,
+                        width: 0.5,
+                      ),
                     ),
                   ),
                   child: child,
@@ -3352,7 +3465,7 @@ class _SessionListRowState extends State<_SessionListRow>
       onHorizontalDragEnd: canSwipe ? _handleHorizontalDragEnd : null,
       onHorizontalDragCancel: canSwipe ? _handleHorizontalDragCancel : null,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 1.5),
+        padding: const EdgeInsets.symmetric(vertical: 2.5),
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           onEnter: (_) => setState(() => _hovered = true),
@@ -3508,11 +3621,11 @@ class _SessionListRowState extends State<_SessionListRow>
                                 shadows: [
                                   BoxShadow(
                                     color: Colors.black.withValues(
-                                      alpha: (t.isDark ? 0.24 : 0.10) *
+                                      alpha: (t.isDark ? 0.14 : 0.07) *
                                           (absDx / 18.0).clamp(0.0, 1.0),
                                     ),
-                                    blurRadius: 8,
-                                    offset: Offset(dx < 0 ? 3 : -3, 0),
+                                    blurRadius: 6,
+                                    offset: Offset(dx < 0 ? 2 : -2, 0),
                                   ),
                                 ],
                               ),
@@ -3567,7 +3680,8 @@ class _FooterIconButton extends StatelessWidget {
           isPill: hasLabel,
           isCircle: !hasLabel,
           innerWell: true,
-          interactive: true,
+          elevated: false,
+          paintTopSheen: false,
           height: 36,
           width: hasLabel ? null : 36,
           padding: EdgeInsets.symmetric(horizontal: hasLabel ? 10 : 0),
@@ -3576,19 +3690,19 @@ class _FooterIconButton extends StatelessWidget {
               ? Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(icon, size: 16, color: t.text2),
-                    const SizedBox(width: 4),
+                    Icon(icon, size: 15.5, color: t.text2),
+                    const SizedBox(width: 4.5),
                     Text(
                       label!,
                       style: TextStyle(
-                        fontSize: 13,
+                        fontSize: 12.8,
                         fontWeight: FontWeight.w500,
                         color: t.text2,
                       ),
                     ),
                   ],
                 )
-              : Icon(icon, size: 18, color: t.text2),
+              : Icon(icon, size: 17.5, color: t.text2),
         ),
       ),
     );

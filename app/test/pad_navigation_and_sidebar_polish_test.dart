@@ -1114,17 +1114,21 @@ void main() {
     );
 
     testWidgets(
-      'SessionsSidebar unifies concentric radii for session rows, swipe capsules, and footer on Pad & Phone',
+      'Pad docked SessionsSidebar unifies concentric radii while Phone drawer preserves original radii',
       (tester) async {
         Future<void> verifyMode({
           required bool isTabletDocked,
           required Size viewport,
-          required double expectedRowRadius,
+          required double expectedRowCardRadius,
+          required double expectedRowClipRadius,
           required double expectedActionRadius,
           required double expectedHostCardRadius,
           required double expectedHostButtonRadius,
-          required String hostCardKey,
-          required String hostButtonKey,
+          required bool expectFooterPill,
+          required double expectedFooterSurfaceRadius,
+          required double? expectedFooterTapRadius,
+          String? hostCardKey,
+          String? hostButtonKey,
         }) async {
           tester.view.devicePixelRatio = 1.0;
           tester.view.physicalSize = viewport;
@@ -1184,7 +1188,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
 
-          // 0. Outer container radius check on Phone floating drawer
+          // 0. Outer container / search bar check
           if (!isTabletDocked) {
             final liveOuterClips = tester
                 .widgetList<ClipRSuperellipse>(find.byType(ClipRSuperellipse))
@@ -1197,16 +1201,16 @@ void main() {
             final searchSurface = tester.widget<GrassBagFresnelGlassSurface>(
               find.byKey(const ValueKey('pad-sidebar-search-surface')),
             );
-            expect(searchSurface.borderRadius, closeTo(expectedRowRadius, 1e-6));
+            expect(searchSurface.borderRadius, closeTo(expectedRowCardRadius, 1e-6));
           }
 
-          // 1. Session row card, long-press anticipation, and outer ClipRSuperellipse match
+          // 1. Session row card, long-press anticipation, and outer ClipRSuperellipse
           final rowFinder = find.byKey(const ValueKey('row-s1'));
           expect(rowFinder, findsOneWidget);
           final rowClip = tester.widget<ClipRSuperellipse>(
             find.descendant(of: rowFinder, matching: find.byType(ClipRSuperellipse)).first,
           );
-          expect(rowClip.borderRadius, BorderRadius.circular(expectedRowRadius));
+          expect(rowClip.borderRadius, BorderRadius.circular(expectedRowClipRadius));
 
           final rowCard = tester.widget<AnimatedContainer>(
             find.descendant(of: rowFinder, matching: find.byType(AnimatedContainer)).first,
@@ -1214,7 +1218,7 @@ void main() {
           final rowDeco = rowCard.decoration! as ShapeDecoration;
           expect(
             (rowDeco.shape as RoundedSuperellipseBorder).borderRadius,
-            BorderRadius.circular(expectedRowRadius),
+            BorderRadius.circular(expectedRowCardRadius),
           );
 
           final trigger = tester.widget<GrassBagGlassLongPressTrigger>(
@@ -1223,9 +1227,9 @@ void main() {
               matching: find.byType(GrassBagGlassLongPressTrigger),
             ),
           );
-          expect(trigger.anticipationBorderRadius, closeTo(expectedRowRadius, 1e-6));
+          expect(trigger.anticipationBorderRadius, closeTo(expectedRowClipRadius, 1e-6));
 
-          // 2. Swipe left to reveal archive & delete capsules: concentric inset radius (< rowRadius)
+          // 2. Swipe left to reveal archive & delete capsules
           await tester.timedDrag(
             rowFinder,
             const Offset(-140, 0),
@@ -1254,9 +1258,11 @@ void main() {
                 .borderRadius,
             BorderRadius.circular(expectedActionRadius),
           );
-          expect(expectedActionRadius, lessThan(expectedRowRadius));
+          if (isTabletDocked) {
+            expect(expectedActionRadius, lessThan(expectedRowCardRadius));
+          }
 
-          // Verify swipe backing matches rowRadius
+          // Verify swipe backing matches rowClipRadius
           final swipingBackingFound = tester
               .widgetList<DecoratedBox>(
                 find.descendant(of: rowFinder, matching: find.byType(DecoratedBox)),
@@ -1268,7 +1274,7 @@ void main() {
                 }
                 final shape = deco.shape;
                 return shape is RoundedSuperellipseBorder &&
-                    shape.borderRadius == BorderRadius.circular(expectedRowRadius);
+                    shape.borderRadius == BorderRadius.circular(expectedRowClipRadius);
               });
           expect(swipingBackingFound, isTrue);
 
@@ -1280,33 +1286,45 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          // 3. Footer host card & nested host button concentric radii
-          final hostCard = tester.widget<GrassBagFresnelGlassSurface>(
-            find.byKey(ValueKey(hostCardKey)),
-          );
+          // 3. Footer host card & nested host button radii
+          final hostCardFinder = hostCardKey != null
+              ? find.byKey(ValueKey(hostCardKey))
+              : find
+                  .ancestor(
+                    of: find.byKey(const ValueKey('drawer-host-name')),
+                    matching: find.byType(GrassBagFresnelGlassSurface),
+                  )
+                  .first;
+          final hostCard = tester.widget<GrassBagFresnelGlassSurface>(hostCardFinder);
           expect(hostCard.borderRadius, closeTo(expectedHostCardRadius, 1e-6));
 
-          final hostButton = tester.widget<GrassBagSpringTap>(
-            find.byKey(ValueKey(hostButtonKey)),
-          );
+          final hostButtonFinder = hostButtonKey != null
+              ? find.byKey(ValueKey(hostButtonKey))
+              : find
+                  .ancestor(
+                    of: find.byKey(const ValueKey('drawer-host-name')),
+                    matching: find.byType(GrassBagSpringTap),
+                  )
+                  .first;
+          final hostButton = tester.widget<GrassBagSpringTap>(hostButtonFinder);
           expect(hostButton.borderRadius, closeTo(expectedHostButtonRadius, 1e-6));
 
-          // 4. Footer labeled buttons (功能 / 设置) share exact concentric radius (not pill 999 / 18)
+          // 4. Footer labeled buttons (功能 / 设置)
           for (final tooltip in const ['全部功能', '设置']) {
             final tooltipFinder = find.byTooltip(tooltip);
             expect(tooltipFinder, findsOneWidget);
             final tap = tester.widget<GrassBagSpringTap>(
               find.descendant(of: tooltipFinder, matching: find.byType(GrassBagSpringTap)),
             );
-            expect(tap.borderRadius, closeTo(expectedHostCardRadius, 1e-6));
+            expect(tap.borderRadius, expectedFooterTapRadius);
             final surface = tester.widget<GrassBagFresnelGlassSurface>(
               find.descendant(
                 of: tooltipFinder,
                 matching: find.byType(GrassBagFresnelGlassSurface),
               ),
             );
-            expect(surface.isPill, isFalse);
-            expect(surface.borderRadius, closeTo(expectedHostCardRadius, 1e-6));
+            expect(surface.isPill, expectFooterPill);
+            expect(surface.borderRadius, closeTo(expectedFooterSurfaceRadius, 1e-6));
           }
         }
 
@@ -1315,7 +1333,8 @@ void main() {
         await verifyMode(
           isTabletDocked: true,
           viewport: const Size(1194, 834),
-          expectedRowRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+          expectedRowCardRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+          expectedRowClipRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
           expectedActionRadius: GrassBagPageTransitionsBuilder.concentricRadius(
             GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
             2.0,
@@ -1325,6 +1344,9 @@ void main() {
             GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
             6.0,
           ),
+          expectFooterPill: false,
+          expectedFooterSurfaceRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+          expectedFooterTapRadius: GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
           hostCardKey: 'pad-sidebar-host-card',
           hostButtonKey: 'pad-sidebar-host-button',
         );
@@ -1332,12 +1354,14 @@ void main() {
         await verifyMode(
           isTabletDocked: false,
           viewport: const Size(390, 844),
-          expectedRowRadius: GrassBagPageTransitionsBuilder.concentricRadius(28.0, 14.0),
-          expectedActionRadius: GrassBagPageTransitionsBuilder.concentricRadius(14.0, 2.0),
-          expectedHostCardRadius: GrassBagPageTransitionsBuilder.concentricRadius(28.0, 14.0),
-          expectedHostButtonRadius: GrassBagPageTransitionsBuilder.concentricRadius(14.0, 6.0),
-          hostCardKey: 'phone-sidebar-host-card',
-          hostButtonKey: 'phone-sidebar-host-button',
+          expectedRowCardRadius: 14.0,
+          expectedRowClipRadius: 18.0,
+          expectedActionRadius: 15.0,
+          expectedHostCardRadius: 18.0,
+          expectedHostButtonRadius: 16.0,
+          expectFooterPill: true,
+          expectedFooterSurfaceRadius: 18.0,
+          expectedFooterTapRadius: 999.0,
         );
       },
     );

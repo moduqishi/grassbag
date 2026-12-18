@@ -67,6 +67,7 @@ object VirtualDisplayController {
     )
 
     private val lock = Any()
+    private val startLock = Any()
     private val launchLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
@@ -543,85 +544,188 @@ object VirtualDisplayController {
         val isSyntheticFixtureRequest =
             !showMonitor && width == FIXTURE_SYNTHETIC_WIDTH && height == FIXTURE_SYNTHETIC_HEIGHT
 
-        synchronized(lock) {
-            if (isActive() && (isPrivilegedHosted || isSyntheticFixtureRequest)) {
-                if (showMonitor) {
-                    VirtualDisplayMonitorOverlay.getInstance(ctx).show(
-                        width = currentWidth,
-                        height = currentHeight,
-                        appLabel = lastLaunchedLabel.ifBlank { null },
-                        displayId = currentDisplayId
+        var reusedExisting = false
+        var reusedAppLabel: String? = null
+        val outcome = synchronized(startLock) startBlock@{
+            val existingResult = synchronized(lock) {
+                if (isActive() && (isPrivilegedHosted || isSyntheticFixtureRequest)) {
+                    reusedExisting = true
+                    reusedAppLabel = lastLaunchedLabel.ifBlank { null }
+                    StartResult(
+                        true, currentDisplayId, currentWidth, currentHeight, currentDensityDpi, currentTier
+                    )
+                } else {
+                    if (virtualDisplay != null || isPrivilegedHosted || frameRelay != null ||
+                        imageReader != null || readerThread != null || lifecycleListener != null ||
+                        currentDisplayId != Display.INVALID_DISPLAY
+                    ) {
+                        releaseDisplayLocked(releaseRemote = true)
+                    }
+                    null
+                }
+            }
+            if (existingResult != null) {
+                return@startBlock existingResult
+            }
+
+            val (defW, defH, defDpi) = computeAspectMatchedDimensions(ctx)
+            val w = (width ?: defW).coerceIn(480, 1080) and 0x7FFFFFF8
+            val h = (height ?: defH).coerceIn(800, 2400) and 0x7FFFFFF8
+            val dpi = (densityDpi ?: defDpi).coerceIn(160, 480)
+
+            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                ?: return@startBlock StartResult(
+                    false, Display.INVALID_DISPLAY, 0, 0, 0, "error", "display_manager_unavailable"
+                )
+
+            val relay = VirtualDisplayFrameRelay.create(w, h) { engine, timestamp ->
+                synchronized(lastFrameLock) {
+                    if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
+                    observeDisplayStateLocked(resolveLiveDisplayLocked())
+                    val first = !frameEpoch.ready
+                    if (!frameEpoch.publish(timestamp)) return@synchronized null
+                    if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
+                    lastFrameLock.notifyAll()
+                    frameEpoch.generation
+                }
+            }
+            val thread = if (relay == null) HandlerThread("gb-vdisp-reader").apply { start() } else null
+            val handler = relay?.handler ?: Handler(checkNotNull(thread).looper)
+            val reader = if (relay == null) {
+                try {
+                    createFrameReader(w, h, handler)
+                } catch (t: Throwable) {
+                    runCatching { thread?.quitSafely() }
+                    throw t
+                }
+            } else {
+                null
+            }
+            val targetSurface = relay?.producer ?: checkNotNull(reader).surface
+            val lifecycle = DisplayLifecycle()
+
+            fun releasePendingResources(fixtureVd: VirtualDisplay? = null) {
+                runCatching { fixtureVd?.release() }
+                runCatching { relay?.close() }
+                runCatching { reader?.close() }
+                runCatching { thread?.quitSafely() }
+            }
+
+            // 1. Primary Production Path: Privileged Shell/Root Trusted VirtualDisplay Host.
+            //    (Skipped ONLY when running FirstFrameProductFixtureActivity's synthetic Presentation test
+            //    without any privileged channel, because FirstFrameProductFixtureActivity reflects on
+            //    `VirtualDisplayController.virtualDisplay` to call `ourDisplay.surface = null`).
+            val usePrivileged = !isSyntheticFixtureRequest
+            if (usePrivileged) {
+                val privOutcome = PrivilegedVirtualDisplayClient.createTrustedDisplay(
+                    context = ctx,
+                    width = w,
+                    height = h,
+                    densityDpi = dpi,
+                    producerSurface = targetSurface
+                )
+                if (!privOutcome.ok || privOutcome.displayId <= Display.DEFAULT_DISPLAY) {
+                    releasePendingResources()
+                    val errMsg = privOutcome.error ?: "无法创建受信任隔离虚拟屏，请检查 Shizuku 或无线调试连接"
+                    lastError = errMsg
+                    return@startBlock StartResult(
+                        false, Display.INVALID_DISPLAY, 0, 0, 0, privOutcome.channelTier, errMsg
                     )
                 }
-                return StartResult(true, currentDisplayId, currentWidth, currentHeight, currentDensityDpi, currentTier)
-            }
-            if (virtualDisplay != null || isPrivilegedHosted || currentDisplayId != Display.INVALID_DISPLAY) {
-                releaseDisplayLocked(releaseRemote = true)
-            }
-        }
 
-        val (defW, defH, defDpi) = computeAspectMatchedDimensions(ctx)
-        val w = (width ?: defW).coerceIn(480, 1080) and 0x7FFFFFF8
-        val h = (height ?: defH).coerceIn(800, 2400) and 0x7FFFFFF8
-        val dpi = (densityDpi ?: defDpi).coerceIn(160, 480)
+                val dispId = privOutcome.displayId
+                val resolvedDisp = waitForPublicDisplayRegistration(dm, dispId, timeoutMs = 1_200L)
+                if (resolvedDisp == null || !resolvedDisp.isValid) {
+                    PrivilegedVirtualDisplayClient.releaseDisplay(destroyDaemon = false)
+                    releasePendingResources()
+                    lastError = "系统未向应用公开虚拟屏幕实例（id=$dispId）"
+                    return@startBlock StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
+                }
 
-        val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            ?: return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "error", "display_manager_unavailable")
-
-        val relay = VirtualDisplayFrameRelay.create(w, h) { engine, timestamp ->
-            synchronized(lastFrameLock) {
-                if (frameRelay !== engine || attachedSurface !== engine.producer) return@synchronized null
-                observeDisplayStateLocked(resolveLiveDisplayLocked())
-                val first = !frameEpoch.ready
-                if (!frameEpoch.publish(timestamp)) return@synchronized null
-                if (first) VirtualDisplayMonitorOverlay.peekInstance()?.showTaskIfReady(currentDisplayId)
-                lastFrameLock.notifyAll()
-                frameEpoch.generation
-            }
-        }
-        val thread = if (relay == null) HandlerThread("gb-vdisp-reader").apply { start() } else null
-        val handler = relay?.handler ?: Handler(checkNotNull(thread).looper)
-        val reader = if (relay == null) createFrameReader(w, h, handler) else null
-        val targetSurface = relay?.producer ?: checkNotNull(reader).surface
-        val lifecycle = DisplayLifecycle()
-
-        // 1. Primary Production Path: Privileged Shell/Root Trusted VirtualDisplay Host.
-        //    (Skipped ONLY when running FirstFrameProductFixtureActivity's synthetic Presentation test
-        //    without any privileged channel, because FirstFrameProductFixtureActivity reflects on
-        //    `VirtualDisplayController.virtualDisplay` to call `ourDisplay.surface = null`).
-        val usePrivileged = !isSyntheticFixtureRequest
-        if (usePrivileged) {
-            val privOutcome = PrivilegedVirtualDisplayClient.createTrustedDisplay(
-                context = ctx,
-                width = w,
-                height = h,
-                densityDpi = dpi,
-                producerSurface = targetSurface
-            )
-            if (!privOutcome.ok || privOutcome.displayId <= Display.DEFAULT_DISPLAY) {
-                runCatching { relay?.close() }
-                runCatching { reader?.close() }
-                runCatching { thread?.quitSafely() }
-                val errMsg = privOutcome.error ?: "无法创建受信任隔离虚拟屏，请检查 Shizuku 或无线调试连接"
-                lastError = errMsg
-                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, privOutcome.channelTier, errMsg)
-            }
-
-            val dispId = privOutcome.displayId
-            val resolvedDisp = waitForPublicDisplayRegistration(dm, dispId, timeoutMs = 1_200L)
-            if (resolvedDisp == null || !resolvedDisp.isValid) {
-                PrivilegedVirtualDisplayClient.releaseDisplay(destroyDaemon = false)
-                runCatching { relay?.close() }
-                runCatching { reader?.close() }
-                runCatching { thread?.quitSafely() }
-                lastError = "系统未向应用公开虚拟屏幕实例（id=$dispId）"
-                return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError)
+                var redundant = false
+                val result = synchronized(lock) lockBlock@{
+                    if (isActive() && isPrivilegedHosted) {
+                        redundant = true
+                        reusedExisting = true
+                        reusedAppLabel = lastLaunchedLabel.ifBlank { null }
+                        return@lockBlock StartResult(
+                            true, currentDisplayId, currentWidth, currentHeight, currentDensityDpi, currentTier
+                        )
+                    }
+                    if (virtualDisplay != null || frameRelay != null || imageReader != null ||
+                        readerThread != null || lifecycleListener != null
+                    ) {
+                        releaseDisplayLocked(releaseRemote = false)
+                    }
+                    virtualDisplay = null
+                    hostedDisplay = resolvedDisp
+                    isPrivilegedHosted = true
+                    currentDisplayId = dispId
+                    synchronized(lastFrameLock) {
+                        displayLifecycle = lifecycle
+                        imageReader = reader
+                        frameRelay = relay
+                        attachedSurface = targetSurface
+                        frameEpoch.setPaused(false)
+                        observeDisplayStateLocked(resolvedDisp)
+                        relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
+                    }
+                    recordDisplayEventOwnerLocked()
+                    watchDisplayState(dm, lifecycle, dispId, handler)
+                    readerThread = thread
+                    readerHandler = handler.takeIf { reader != null }
+                    currentWidth = w
+                    currentHeight = h
+                    currentDensityDpi = dpi
+                    currentTier = privOutcome.channelTier
+                    lastError = null
+                    Log.i(
+                        TAG,
+                        "Privileged Trusted VirtualDisplay active: id=$dispId ${w}x${h}@${dpi}dpi " +
+                            "tier=${privOutcome.channelTier} uid=${privOutcome.hostUid} imeHidden=${privOutcome.imeHidden}"
+                    )
+                    StartResult(true, dispId, w, h, dpi, privOutcome.channelTier)
+                }
+                if (redundant) {
+                    releasePendingResources()
+                }
+                return@startBlock result
             }
 
-            val result = synchronized(lock) {
-                virtualDisplay = null
-                hostedDisplay = resolvedDisp
-                isPrivilegedHosted = true
+            // 2. Isolated Synthetic QA Presentation Fixture Path (480x800 Presentation-only, never launches external apps).
+            val callback = object : VirtualDisplay.Callback() {
+                override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
+                override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
+                override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
+            }
+            val vd = createFixturePresentationDisplay(dm, w, h, dpi, targetSurface, callback, handler)
+            val dispId = runCatching { vd?.display?.takeIf { it.isValid }?.displayId ?: Display.INVALID_DISPLAY }
+                .getOrDefault(Display.INVALID_DISPLAY)
+            if (vd == null || dispId <= Display.DEFAULT_DISPLAY) {
+                releasePendingResources(fixtureVd = vd)
+                return@startBlock StartResult(
+                    false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError ?: "fixture_create_failed"
+                )
+            }
+
+            var redundant = false
+            val started = synchronized(lock) lockBlock@{
+                if (isActive()) {
+                    redundant = true
+                    reusedExisting = true
+                    reusedAppLabel = lastLaunchedLabel.ifBlank { null }
+                    return@lockBlock StartResult(
+                        true, currentDisplayId, currentWidth, currentHeight, currentDensityDpi, currentTier
+                    )
+                }
+                if (virtualDisplay != null || frameRelay != null || imageReader != null ||
+                    readerThread != null || lifecycleListener != null
+                ) {
+                    releaseDisplayLocked(releaseRemote = false)
+                }
+                virtualDisplay = vd
+                hostedDisplay = vd.display
+                isPrivilegedHosted = false
                 currentDisplayId = dispId
                 synchronized(lastFrameLock) {
                     displayLifecycle = lifecycle
@@ -629,7 +733,7 @@ object VirtualDisplayController {
                     frameRelay = relay
                     attachedSurface = targetSurface
                     frameEpoch.setPaused(false)
-                    observeDisplayStateLocked(resolvedDisp)
+                    observeDisplayStateLocked(vd.display)
                     relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
                 }
                 recordDisplayEventOwnerLocked()
@@ -639,71 +743,30 @@ object VirtualDisplayController {
                 currentWidth = w
                 currentHeight = h
                 currentDensityDpi = dpi
-                currentTier = privOutcome.channelTier
+                currentTier = "fixture_presentation_only"
                 lastError = null
-                Log.i(
-                    TAG,
-                    "Privileged Trusted VirtualDisplay active: id=$dispId ${w}x${h}@${dpi}dpi " +
-                        "tier=${privOutcome.channelTier} uid=${privOutcome.hostUid} imeHidden=${privOutcome.imeHidden}"
-                )
-                StartResult(true, dispId, w, h, dpi, privOutcome.channelTier)
+                StartResult(true, dispId, w, h, dpi, currentTier)
             }
+            if (redundant) {
+                releasePendingResources(fixtureVd = vd)
+            }
+            started
+        }
 
+        if (outcome.ok) {
             if (showMonitor) {
                 VirtualDisplayMonitorOverlay.getInstance(ctx).show(
-                    width = result.width,
-                    height = result.height,
-                    displayId = result.displayId
+                    width = outcome.width,
+                    height = outcome.height,
+                    appLabel = reusedAppLabel,
+                    displayId = outcome.displayId
                 )
             }
-            notifyStateChanged()
-            return result
-        }
-
-        // 2. Isolated Synthetic QA Presentation Fixture Path (480x800 Presentation-only, never launches external apps).
-        val callback = object : VirtualDisplay.Callback() {
-            override fun onPaused() = updateProducerLifecycle(lifecycle, paused = true)
-            override fun onResumed() = updateProducerLifecycle(lifecycle, paused = false)
-            override fun onStopped() = updateProducerLifecycle(lifecycle, paused = true)
-        }
-        val vd = createFixturePresentationDisplay(dm, w, h, dpi, targetSurface, callback, handler)
-        val dispId = runCatching { vd?.display?.takeIf { it.isValid }?.displayId ?: Display.INVALID_DISPLAY }
-            .getOrDefault(Display.INVALID_DISPLAY)
-        if (vd == null || dispId <= Display.DEFAULT_DISPLAY) {
-            runCatching { vd?.release() }
-            runCatching { relay?.close() }
-            runCatching { reader?.close() }
-            runCatching { thread?.quitSafely() }
-            return StartResult(false, Display.INVALID_DISPLAY, 0, 0, 0, "failed", lastError ?: "fixture_create_failed")
-        }
-
-        val started = synchronized(lock) {
-            virtualDisplay = vd
-            hostedDisplay = vd.display
-            isPrivilegedHosted = false
-            currentDisplayId = dispId
-            synchronized(lastFrameLock) {
-                displayLifecycle = lifecycle
-                imageReader = reader
-                frameRelay = relay
-                attachedSurface = targetSurface
-                frameEpoch.setPaused(false)
-                observeDisplayStateLocked(vd.display)
-                relay?.setProducerEpoch(frameEpoch.generation.takeUnless { lifecycle.effectivePaused })
+            if (!reusedExisting) {
+                notifyStateChanged()
             }
-            recordDisplayEventOwnerLocked()
-            watchDisplayState(dm, lifecycle, dispId, handler)
-            readerThread = thread
-            readerHandler = handler.takeIf { reader != null }
-            currentWidth = w
-            currentHeight = h
-            currentDensityDpi = dpi
-            currentTier = "fixture_presentation_only"
-            lastError = null
-            StartResult(true, dispId, w, h, dpi, currentTier)
         }
-        notifyStateChanged()
-        return started
+        return outcome
     }
 
     @SuppressLint("WrongConstant")
@@ -897,6 +960,12 @@ object VirtualDisplayController {
     }
 
     private fun watchDisplayState(dm: DisplayManager, lifecycle: DisplayLifecycle, displayId: Int, handler: Handler) {
+        val prevListener = lifecycleListener
+        if (prevListener != null) {
+            runCatching { lifecycleManager?.unregisterDisplayListener(prevListener) }
+            lifecycleListener = null
+            lifecycleManager = null
+        }
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(id: Int) = Unit
             override fun onDisplayChanged(id: Int) {

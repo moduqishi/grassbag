@@ -634,10 +634,15 @@ class PhoneControlDaemon(
                             lastToolDoneAtMs = System.currentTimeMillis()
                             if (inFlightToolCalls.decrementAndGet() <= 0 && lastReportedActiveTurns == 0) {
                                 // If turn-end arrived just as the final tool finished, sweep immediately!
-                                pool.execute {
-                                    runCatching { Thread.sleep(450) }
-                                    if (lastReportedActiveTurns == 0 && inFlightToolCalls.get() == 0) {
-                                        finalizeOrphanedPhoneHudIfIdle("completed")
+                                val exec = pool
+                                if (running.get() && !exec.isShutdown) {
+                                    runCatching {
+                                        exec.execute {
+                                            runCatching { Thread.sleep(450) }
+                                            if (running.get() && lastReportedActiveTurns == 0 && inFlightToolCalls.get() == 0) {
+                                                finalizeOrphanedPhoneHudIfIdle("completed")
+                                            }
+                                        }
                                     }
                                 }
                             }

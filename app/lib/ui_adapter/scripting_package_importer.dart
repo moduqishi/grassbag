@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import '../ui/common/archive_preview_utils.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
+import 'mini_app_theme.dart';
 import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 import 'ui_protocol.dart';
@@ -528,6 +529,9 @@ abstract final class ScriptingPackageImporter {
           final meta = decoded['scriptJson'] is Map
               ? Map<String, dynamic>.from(decoded['scriptJson'] as Map)
               : Map<String, dynamic>.from(decoded);
+          if (meta['theme'] == null && decoded['theme'] is Map) {
+            meta['theme'] = decoded['theme'];
+          }
           final entry = _pickEntryFile(files, manifest: meta);
           if (entry == null) return _failure('请指定非空、有效的源码入口');
           {
@@ -765,6 +769,11 @@ abstract final class ScriptingPackageImporter {
     if (pkg.permissions.isNotEmpty) {
       base['permissions'] = pkg.permissions;
     }
+    if (pkg.theme != null) {
+      base['theme'] = pkg.theme!.toJson();
+    } else {
+      base.remove('theme');
+    }
     return base;
   }
 
@@ -839,12 +848,14 @@ abstract final class ScriptingPackageImporter {
 
     // Ensure script.json is included in files map for Studio IDE multi-file editing
     final enrichedFiles = Map<String, String>.from(files);
+    final parsedTheme = MiniAppThemeConfig.tryParse(scriptMeta['theme']);
     final draftPkg = GbMiniAppPackage(
       id: slug,
       name: name,
       subtitle: subtitle,
       icon: rawIcon.isNotEmpty ? rawIcon : 'sparkles',
       accent: rawAccent,
+      theme: parsedTheme,
       version: version,
       author: author,
       initialPage: 'home',

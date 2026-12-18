@@ -321,7 +321,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       if (!mounted || _completed) return;
       if (ref.read(appProvider).isAccountSignedIn) {
         _lastKnownSignedIn = true;
-        _completed = true;
+        setState(() => _completed = true);
         _scheduleSafePop(haptic: true);
         return;
       }
@@ -373,7 +373,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         if (!mounted) return;
         if (ref.read(appProvider).isAccountSignedIn) {
           _lastKnownSignedIn = true;
-          _completed = true;
+          setState(() => _completed = true);
           _progress.value = 1.0;
           _scheduleSafePop(haptic: true);
           return;
@@ -457,7 +457,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       (prev, next) {
         _lastKnownSignedIn = next;
         if (next && !_completed && !_popped && !_popScheduled && mounted) {
-          _completed = true;
+          setState(() => _completed = true);
           _scheduleSafePop(haptic: true);
         }
       },

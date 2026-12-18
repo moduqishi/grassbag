@@ -653,6 +653,74 @@ void main() {
     );
 
     testWidgets(
+      'Pad spatial depth transition uses FadeTransition instead of full-screen Opacity and matches exact forward/reverse curves',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1194, 834);
+        addTearDown(tester.view.reset);
+
+        final navKey = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(size: Size(1194, 834)),
+            child: MaterialApp(
+              navigatorKey: navKey,
+              theme: _buildTheme(Brightness.dark),
+              home: const Scaffold(body: Center(child: Text('Fade Base'))),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final padRoute = GrassBagAdaptivePageRoute<void>(
+          builder: (_) => const Scaffold(body: Center(child: Text('Fade Detail'))),
+        );
+        navKey.currentState!.push(padRoute);
+
+        // Early forward frame (inside kPadIncomingFadeCutoff window)
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 36));
+        final forwardT = padRoute.animation!.value;
+        final expectedForwardOpacity = GrassBagPageTransitionsBuilder.evaluateIncomingOpacity(forwardT);
+        expect(expectedForwardOpacity, greaterThan(0.0));
+        expect(expectedForwardOpacity, lessThan(1.0));
+
+        final detailText = find.text('Fade Detail');
+        final fadeFinder = find.ancestor(of: detailText, matching: find.byType(FadeTransition));
+        expect(fadeFinder, findsWidgets);
+        final closestFade = tester.widget<FadeTransition>(fadeFinder.first);
+        expect(closestFade.opacity.value, closeTo(expectedForwardOpacity, 1e-6));
+
+        // No Opacity widget wrapping the pushed page inside the transition
+        final opacityFinder = find.ancestor(of: detailText, matching: find.byType(Opacity));
+        expect(opacityFinder, findsNothing);
+
+        await tester.pumpAndSettle();
+        expect(tester.widget<FadeTransition>(fadeFinder.first).opacity.value, closeTo(1.0, 1e-6));
+
+        // Reverse frame near dismissal (inside kPadIncomingFadeCutoff window)
+        navKey.currentState!.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 260));
+        final reverseT = padRoute.animation!.value;
+        final expectedReverseOpacity = GrassBagPageTransitionsBuilder.evaluateIncomingOpacity(
+          reverseT,
+          reverse: true,
+        );
+        expect(expectedReverseOpacity, greaterThan(0.0));
+        expect(expectedReverseOpacity, lessThan(1.0));
+        expect(
+          tester.widget<FadeTransition>(fadeFinder.first).opacity.value,
+          closeTo(expectedReverseOpacity, 1e-6),
+        );
+
+        await tester.pumpAndSettle();
+        expect(find.text('Fade Detail'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'GrassBagPadSheetRoute supports Form/Page Sheet sizing, pull-down drag dismiss, Esc key dismiss, and Phone fallback',
       (tester) async {
         tester.view.devicePixelRatio = 1.0;

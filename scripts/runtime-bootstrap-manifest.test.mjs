@@ -4,8 +4,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-const script = new URL('../runtime/scripts/build-runtime-bundle.sh', import.meta.url).pathname;
+const script = fileURLToPath(
+  new URL('../runtime/scripts/build-runtime-bundle.sh', import.meta.url),
+);
 
 const run = (dir, env, ...args) => {
   const out = join(dir, 'must-not-exist');

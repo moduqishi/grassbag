@@ -696,12 +696,12 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
         '',
       ].join('\n'),
     );
-    // Allowlisted legacy file introducing a NEW forbidden literal must still fail
+    // Previously allowlisted file (now cleared in A7) must reject ALL forbidden literals
     writeFixtureFile(
       dir,
       'app/lib/ui/chat/composer_bar.dart',
       [
-        "const allowedLegacy = 'ui-conversation';",
+        "const reintroducedLegacy = 'ui-conversation';",
         "const newlyIntroduced = 'agent-preset-registry';",
         '',
       ].join('\n'),
@@ -747,13 +747,16 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
       violations.some(
         (v) =>
           v.file === 'app/lib/ui/chat/composer_bar.dart' &&
-          v.line === 2 &&
-          /agent-preset-registry/.test(v.message),
+          v.line === 1 &&
+          /ui-conversation/.test(v.message),
       ),
     );
     assert.ok(
-      !violations.some(
-        (v) => v.file === 'app/lib/ui/chat/composer_bar.dart' && /ui-conversation/.test(v.message),
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui/chat/composer_bar.dart' &&
+          v.line === 2 &&
+          /agent-preset-registry/.test(v.message),
       ),
     );
     assert.ok(
@@ -777,17 +780,21 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
   }
 });
 
-test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5/R5-A6 decoupled files and rejects re-introduced literals', () => {
-  const remaining = [...LEGACY_KERNEL_LITERAL_ALLOWLIST.keys()].sort();
-  assert.deepEqual(remaining, [
-    'app/lib/ui/chat/composer_bar.dart',
-  ]);
+test('LEGACY_KERNEL_LITERAL_ALLOWLIST is permanently zero (A7 milestone) and rejects re-introduced literals', () => {
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.size, 0);
+  assert.deepEqual([...LEGACY_KERNEL_LITERAL_ALLOWLIST.keys()], []);
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/chat/composer_bar.dart'), false);
   assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/settings/settings_page.dart'), false);
   assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/chat/turn_process_widget.dart'), false);
   assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/services/native_bridge.dart'), false);
 
   const dir = createValidRepoFixture();
   try {
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/chat/composer_bar.dart',
+      "const convNs = 'ui-conversation';\n",
+    );
     writeFixtureFile(
       dir,
       'app/lib/ui/common/grassbag_sheets.dart',
@@ -836,6 +843,11 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5/R5-A6 decoupled files
     );
 
     const violations = checkKernelBoundary(dir);
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/chat/composer_bar.dart' && /ui-conversation/.test(v.message),
+      ),
+    );
     assert.ok(
       violations.some(
         (v) => v.file === 'app/lib/ui/common/grassbag_sheets.dart' && /~\/\.dsh\//.test(v.message),

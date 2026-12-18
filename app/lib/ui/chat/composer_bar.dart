@@ -3820,10 +3820,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
 
     if (snap.isStreaming && hasText) {
-      final conv = snap.dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
-      final busyMode = conv?.value['busyEnter']?.toString().trim().toLowerCase() == 'steer'
-          ? 'steer'
-          : 'queue';
+      final convNsKey = snap.kernel.conversationSettingsNamespace;
+      final conv =
+          snap.dshNamespaces.where((n) => n.ns == convNsKey).firstOrNull;
+      final busyMode =
+          snap.kernel.resolveConversationBusyEnterMode(conv?.value);
       return GrassBagLongPressMenuSpec(
         headerTitle: '生成中发送方式',
         menuWidth: 244.0,

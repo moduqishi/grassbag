@@ -1253,18 +1253,14 @@ export const LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST = new Map([
 ]);
 
 /**
- * 尚未迁移的既有文件按字面量精确登记白名单（按文件+字面量收紧，
- * 既保护当前 main CI，又防止白名单文件新增任何新的私有协议耦合）。
+ * 尚未迁移的既有文件按字面量精确登记白名单（按文件+字面量收紧）。
+ *
+ * 历史里程碑（A7 清零）：经过 Phase 1–5 与 A7 终局收官，全仓 `app/lib/ui/**`、
+ * `app/lib/state/**`、`app/lib/services/**` 与内核抽象契约文件已达成 100% 零
+ * DSH/Cordis 私有协议字面量硬编码（`LEGACY_KERNEL_LITERAL_ALLOWLIST.size === 0`）；
+ * 严禁向此表回填任何新条目。
  */
-export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
-  [
-    'app/lib/ui/chat/composer_bar.dart',
-    {
-      literals: new Set(['ui-conversation']),
-      reason: '待收口：读取对话偏好命名空间待迁移至 KernelSettingsPort',
-    },
-  ],
-]);
+export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map();
 
 function walkDartFiles(absDir, out = []) {
   if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {

@@ -59,6 +59,7 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: 'Raycast', regex: /\braycast\b/i },
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
+  { label: '颠覆', regex: /颠覆/ },
 ];
 
 function extractVisibleTextFromHtml(html) {
@@ -184,6 +185,7 @@ function verifySiteDirectory(siteDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
+    'atmosphere.js',
     '404.html',
     'assets/grassbag-app-icon.svg',
     'assets/brand-mark.svg',
@@ -295,12 +297,14 @@ function verifySiteDirectory(siteDir, errors) {
     }
   }
 
-  const appJsPath = path.join(siteDir, 'app.js');
-  if (fs.existsSync(appJsPath)) {
-    const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(appJsPath, 'utf8'));
-    for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
-      if (regex.test(jsLiterals)) {
-        errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/app.js`);
+  for (const jsRel of ['app.js', 'atmosphere.js']) {
+    const jsPath = path.join(siteDir, jsRel);
+    if (fs.existsSync(jsPath)) {
+      const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(jsPath, 'utf8'));
+      for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
+        if (regex.test(jsLiterals)) {
+          errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/${jsRel}`);
+        }
       }
     }
   }
@@ -313,6 +317,7 @@ function verifyDistDirectory(distDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
+    'atmosphere.js',
     '404.html',
     '.nojekyll',
     'data/latest-release.json',

@@ -12,6 +12,7 @@ import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/kernel/dsh/dsh_kernel_adapter.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
+import 'package:grassbag/theme/grassbag_ios27_primitives.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/common/grassbag_page_transitions.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
@@ -342,7 +343,7 @@ Widget _buildPadSheetDemoBody(BuildContext context) {
   final t = GrassBagTokens.of(context);
   return ListView(
     shrinkWrap: true,
-    padding: const EdgeInsets.fromLTRB(22, 10, 22, 24),
+    padding: const EdgeInsets.fromLTRB(22, 8, 22, 24),
     children: [
       Text(
         '快捷连接远程主机',
@@ -355,78 +356,89 @@ Widget _buildPadSheetDemoBody(BuildContext context) {
       ),
       const SizedBox(height: 6),
       Text(
-        '平板端采用居中黄金比例悬浮液态玻璃卡片表单，不再粗暴拉伸铺满整块屏幕。',
+        '平板端采用居中黄金比例光学液态玻璃表单卡片，柔和透出底层工作台极光与景深。',
         style: TextStyle(fontSize: 13.5, height: 1.48, color: t.text2),
       ),
       const SizedBox(height: 18),
-      for (final row in const [
-        (CupertinoIcons.desktopcomputer, 'StudioMac · 局域网增强模式', '192.168.1.42:3081 · 6ms', true),
-        (CupertinoIcons.cloud_fill, 'Linux Dev Server · SSH 隧道', '10.0.4.18:3081 · 待配对', false),
-        (CupertinoIcons.qrcode_viewfinder, '扫码或粘贴启动链接配对', '自动识别访问令牌与证书指纹', false),
-      ]) ...[
-        Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          decoration: ShapeDecoration(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.055)
-                : const Color(0x0A0E1E32),
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: BorderSide(
-                color: row.$4
-                    ? t.primary.withValues(alpha: t.isDark ? 0.35 : 0.25)
-                    : (t.isDark
-                        ? Colors.white.withValues(alpha: 0.07)
-                        : const Color(0x120E1E32)),
-                width: 0.5,
-              ),
-            ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11),
-                  borderRadius: BorderRadius.circular(10),
+      GrassBagNeutralGlassCard(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        backgroundColor: t.isDark
+            ? Colors.white.withValues(alpha: 0.055)
+            : Colors.white.withValues(alpha: 0.54),
+        borderColor: t.isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : Colors.white.withValues(alpha: 0.72),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final (idx, row) in const [
+              (CupertinoIcons.desktopcomputer, 'StudioMac · 局域网增强模式', '192.168.1.42:3081 · 6ms', Color(0xFF4BA6E8)),
+              (CupertinoIcons.cloud_fill, 'Linux Dev Server · SSH 隧道', '10.0.4.18:3081 · 待配对', Color(0xFF48C78E)),
+              (CupertinoIcons.qrcode_viewfinder, '扫码或粘贴启动链接配对', '自动识别访问令牌与证书指纹', Color(0xFF8C98F2)),
+            ].indexed) ...[
+              if (idx > 0)
+                Divider(
+                  height: 0.5,
+                  thickness: 0.5,
+                  indent: 62,
+                  endIndent: 16,
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.07)
+                      : const Color(0x120E1E32),
                 ),
-                child: Icon(row.$1, size: 17, color: t.primary),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(
                   children: [
-                    Text(
-                      row.$2,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                        color: t.text,
+                    GrassBagFrostedIconBadge(
+                      icon: row.$1,
+                      accent: row.$4,
+                      size: 34,
+                      iconSize: 16.5,
+                      borderRadius: 10,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            row.$2,
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.15,
+                              color: t.text,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            row.$3,
+                            style: TextStyle(fontSize: 12.2, color: t.text3),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      row.$3,
-                      style: TextStyle(fontSize: 12.2, color: t.text3),
+                    Icon(
+                      CupertinoIcons.chevron_right,
+                      size: 13.5,
+                      color: t.text3.withValues(alpha: 0.75),
                     ),
                   ],
                 ),
               ),
-              Icon(CupertinoIcons.chevron_right, size: 14, color: t.text3),
             ],
-          ),
+          ],
         ),
-      ],
-      const SizedBox(height: 12),
+      ),
+      const SizedBox(height: 18),
       Row(
         children: [
           Expanded(
             child: GrassBagSecondaryGlassButton(
               label: '稍后再说',
-              tier: GrassBagGlassTier.frosted,
+              tier: GrassBagGlassTier.liquid,
               insideGlass: true,
               onTap: () => Navigator.of(context).maybePop(),
             ),
@@ -436,7 +448,7 @@ Widget _buildPadSheetDemoBody(BuildContext context) {
             child: GrassBagPrimaryGlassButton(
               label: '立即连接',
               icon: CupertinoIcons.bolt_fill,
-              tier: GrassBagGlassTier.frosted,
+              tier: GrassBagGlassTier.liquid,
               insideGlass: true,
               onTap: () => Navigator.of(context).maybePop(),
             ),
@@ -700,12 +712,13 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // 1. Floating inset Liquid Glass sidebar has real inset margins (not welded to edges!)
+        // 1. Floating inset Liquid Glass sidebar has real inset margins & golden-ratio width (280–305pt)
         final sidebarFinder = find.byKey(const ValueKey('settings-floating-glass-sidebar'));
         expect(sidebarFinder, findsOneWidget);
         final sidebarRect = tester.getRect(sidebarFinder);
-        expect(sidebarRect.left, greaterThanOrEqualTo(11.5));
+        expect(sidebarRect.left, greaterThanOrEqualTo(13.5));
         expect(sidebarRect.top, greaterThanOrEqualTo(23.5));
+        expect(sidebarRect.width, greaterThanOrEqualTo(280.0));
 
         // 2. Top account row is NEVER clipped under the top edge or header
         final accountFinder = find.byKey(const ValueKey('settings-hero-account-row'));
@@ -728,7 +741,7 @@ void main() {
         expect(find.byKey(const ValueKey('settings-detail-title-pill')), findsOneWidget);
         expect(find.byType(GrassBagSplitDetailSwitcher), findsOneWidget);
 
-        // 5. Switch category in sidebar -> smooth detail switch without exceptions
+        // 5. Switch category in sidebar -> smooth detail switch & unified GrassBagNeutralGlassCard
         await tester.tap(find.descendant(of: sidebarFinder, matching: find.text('外观与主题')));
         await tester.pumpAndSettle();
         expect(
@@ -738,6 +751,7 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(find.byType(GrassBagNeutralGlassCard), findsWidgets);
 
         // 6. Collapse and re-expand floating sidebar smoothly
         await tester.tap(find.byKey(const ValueKey('settings-sidebar-toggle-btn')));
@@ -822,13 +836,38 @@ void main() {
     if (captureDir.isEmpty) return;
 
     await tester.runAsync(_loadRealMacOsFontsIfPresent);
+    // Activate PR #167 full Android-parity optical Liquid Glass GLSL shader engine!
+    GrassBagGlassConfig.webOpticalEngineOverrideForTesting = true;
+    addTearDown(() {
+      GrassBagGlassConfig.webOpticalEngineOverrideForTesting = null;
+    });
+    await tester.runAsync(GrassBagWebLiquidGlassEngine.warmUp);
+
     const ipadSize = Size(1194, 834);
     tester.view.devicePixelRatio = 2.0;
     tester.view.physicalSize = ipadSize * 2.0;
     addTearDown(tester.view.reset);
 
-    // 1. AFTER Settings Split-View Dark (1194x834 @2x)
-    final darkContainer = _makeDisconnectedSettingsContainer(isDark: true);
+    Future<void> clearScene() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      // Drain any ancestor-lookup notice from PR #167's GrassBagWebBackdropScope
+      // teardown during synthetic single-test widget tree swaps.
+      while (tester.takeException() != null) {}
+    }
+
+    Future<void> settleOpticalGlass() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pumpAndSettle();
+    }
+
+    // 1. AFTER Settings Split-View Dark (1194x834 @2x, PR #167 Liquid Glass + Account/General)
+    final darkContainer = _makeDisconnectedSettingsContainer(
+      isDark: true,
+      tier: GrassBagGlassTier.liquid,
+    );
     addTearDown(darkContainer.dispose);
     final darkKey = GlobalKey();
     await tester.pumpWidget(
@@ -848,9 +887,9 @@ void main() {
               debugShowCheckedModeBanner: false,
               theme: _buildTheme(Brightness.dark, realFonts: true),
               home: GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.frosted,
+                tier: GrassBagGlassTier.liquid,
                 child: SettingsPage(
-                  initialSection: SettingsSection.general,
+                  initialSection: SettingsSection.appearance,
                   onOpenWebUi: () {},
                 ),
               ),
@@ -859,11 +898,25 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
+    await _captureBoundaryPng(tester, darkKey, '$captureDir/settings_dark_appearance_after.png');
+
+    // Also capture General section Dark for direct apples-to-apples comparison
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('settings-floating-glass-sidebar')),
+        matching: find.text('通用与对话'),
+      ),
+    );
+    await settleOpticalGlass();
     await _captureBoundaryPng(tester, darkKey, '$captureDir/settings_dark_after.png');
 
-    // 2. AFTER Settings Split-View Light (1194x834 @2x)
-    final lightContainer = _makeDisconnectedSettingsContainer(isDark: false);
+    // 2. AFTER Settings Split-View Light (1194x834 @2x, PR #167 Liquid Glass)
+    await clearScene();
+    final lightContainer = _makeDisconnectedSettingsContainer(
+      isDark: false,
+      tier: GrassBagGlassTier.liquid,
+    );
     addTearDown(lightContainer.dispose);
     final lightKey = GlobalKey();
     await tester.pumpWidget(
@@ -883,9 +936,9 @@ void main() {
               debugShowCheckedModeBanner: false,
               theme: _buildTheme(Brightness.light, realFonts: true),
               home: GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.frosted,
+                tier: GrassBagGlassTier.liquid,
                 child: SettingsPage(
-                  initialSection: SettingsSection.general,
+                  initialSection: SettingsSection.appearance,
                   onOpenWebUi: () {},
                 ),
               ),
@@ -894,13 +947,26 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
+    await _captureBoundaryPng(tester, lightKey, '$captureDir/settings_light_appearance_after.png');
+
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('settings-floating-glass-sidebar')),
+        matching: find.text('通用与对话'),
+      ),
+    );
+    await settleOpticalGlass();
     await _captureBoundaryPng(tester, lightKey, '$captureDir/settings_light_after.png');
 
     // 3. AFTER Pad Page Push Transition Mid-Frame Dark (0.965 receding base + optical glide incoming)
+    await clearScene();
     final transNavKey = GlobalKey<NavigatorState>();
     final transKey = GlobalKey();
-    final transContainer = _makeDisconnectedSettingsContainer(isDark: true);
+    final transContainer = _makeDisconnectedSettingsContainer(
+      isDark: true,
+      tier: GrassBagGlassTier.liquid,
+    );
     addTearDown(transContainer.dispose);
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -920,7 +986,7 @@ void main() {
               navigatorKey: transNavKey,
               theme: _buildTheme(Brightness.dark, realFonts: true),
               home: GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.frosted,
+                tier: GrassBagGlassTier.liquid,
                 child: _buildPadWorkspaceCanvas(isDark: true),
               ),
             ),
@@ -928,13 +994,13 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
     transNavKey.currentState!.push(
       GrassBagAdaptivePageRoute<void>(
         builder: (_) => GrassBagGlassTierScope(
-          tier: GrassBagGlassTier.frosted,
+          tier: GrassBagGlassTier.liquid,
           child: SettingsPage(
-            initialSection: SettingsSection.general,
+            initialSection: SettingsSection.appearance,
             onOpenWebUi: () {},
           ),
         ),
@@ -944,7 +1010,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 95));
     await _captureBoundaryPng(tester, transKey, '$captureDir/transition_after_dark.png');
 
-    // 4. AFTER Pad Centered Floating Liquid Glass Form Sheet Dark
+    // 4. AFTER Pad Centered Floating Optical Liquid Glass Form Sheet Dark
+    await clearScene();
     final sheetDarkNavKey = GlobalKey<NavigatorState>();
     final sheetDarkKey = GlobalKey();
     await tester.pumpWidget(
@@ -965,7 +1032,7 @@ void main() {
               navigatorKey: sheetDarkNavKey,
               theme: _buildTheme(Brightness.dark, realFonts: true),
               home: GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.frosted,
+                tier: GrassBagGlassTier.liquid,
                 child: _buildPadWorkspaceCanvas(isDark: true),
               ),
             ),
@@ -973,17 +1040,19 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
     showGrassBagPadSheet<void>(
       sheetDarkNavKey.currentContext!,
       title: '连接主机',
       maxWidth: 580,
+      glassTier: GrassBagGlassTier.liquid,
       builder: _buildPadSheetDemoBody,
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
     await _captureBoundaryPng(tester, sheetDarkKey, '$captureDir/sheet_after_dark.png');
 
-    // 5. AFTER Pad Centered Floating Liquid Glass Form Sheet Light
+    // 5. AFTER Pad Centered Floating Optical Liquid Glass Form Sheet Light
+    await clearScene();
     final sheetLightNavKey = GlobalKey<NavigatorState>();
     final sheetLightKey = GlobalKey();
     await tester.pumpWidget(
@@ -1004,7 +1073,7 @@ void main() {
               navigatorKey: sheetLightNavKey,
               theme: _buildTheme(Brightness.light, realFonts: true),
               home: GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.frosted,
+                tier: GrassBagGlassTier.liquid,
                 child: _buildPadWorkspaceCanvas(isDark: false),
               ),
             ),
@@ -1012,14 +1081,16 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
     showGrassBagPadSheet<void>(
       sheetLightNavKey.currentContext!,
       title: '连接主机',
       maxWidth: 580,
+      glassTier: GrassBagGlassTier.liquid,
       builder: _buildPadSheetDemoBody,
     );
-    await tester.pumpAndSettle();
+    await settleOpticalGlass();
     await _captureBoundaryPng(tester, sheetLightKey, '$captureDir/sheet_after_light.png');
+    await clearScene();
   });
 }

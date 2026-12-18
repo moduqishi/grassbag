@@ -250,10 +250,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               Row(
                 children: [
                   // Left Settings Navigation — authentic Apple iPadOS 27 Floating Inset
-                  // Liquid Glass Sidebar with smooth spring collapse/expand!
+                  // Liquid Glass Sidebar with golden-ratio width (280–302pt panel) & smooth spring fold!
                   _AnimatedSettingsSidebarSlot(
                     open: _sidebarOpen,
-                    width: metrics.settingsNavWidth,
+                    width: metrics.isMacOs
+                        ? metrics.settingsNavWidth
+                        : (metrics.size.width * 0.285).clamp(296.0, 328.0),
                     child: _SettingsFloatingGlassSidebar(
                       tier: state.glassTier,
                       metrics: metrics,
@@ -278,7 +280,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ),
 
                   // Right Live Secondary Detail View — preserved floating Liquid Glass header,
-                  // comfortable reading width (maxWidth: 740pt) & silky 240ms glide switcher!
+                  // balanced 780pt reading column & silky 240ms glide switcher!
                   Expanded(
                     child: GrassBagScrollProgressHost(
                       builder: (context, rightScroll) {
@@ -297,14 +299,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   key: PageStorageKey('settings-pane-${_selected.name}-${_hostDetailId ?? ''}'),
                                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                                   padding: EdgeInsets.fromLTRB(
-                                    28,
-                                    rightMetrics.contentTopClearance + 8.0,
-                                    28,
-                                    44 + rightBotPad,
+                                    26,
+                                    rightMetrics.contentTopClearance + 10.0,
+                                    26,
+                                    48 + rightBotPad,
                                   ),
                                   child: Center(
                                     child: ConstrainedBox(
-                                      constraints: const BoxConstraints(maxWidth: 740),
+                                      constraints: const BoxConstraints(maxWidth: 780),
                                       child: _SettingsDetailBody(
                                         section: _selected,
                                         hostDetailId: _hostDetailId,
@@ -381,7 +383,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                                     size: 40,
                                                     iconSize: 17,
                                                     tier: state.glassTier,
-                                                    useOwnLayer: false,
+                                                    useOwnLayer: true,
                                                     onTap: () =>
                                                         setState(() => _sidebarOpen = true),
                                                   ),
@@ -393,7 +395,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                                     size: 40,
                                                     iconSize: 18,
                                                     tier: state.glassTier,
-                                                    useOwnLayer: false,
+                                                    useOwnLayer: true,
                                                     onTap: () {
                                                       setState(() {
                                                         _paneDirection = -1;
@@ -411,10 +413,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                             child: GrassBagGlass(
                                               key: const ValueKey('settings-detail-title-pill'),
                                               tier: state.glassTier,
-                                              useOwnLayer: false,
+                                              useOwnLayer: true,
+                                              elevated: true,
                                               borderRadius: 999,
-                                              height: 40,
-                                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                                              height: 42,
+                                              padding: const EdgeInsets.symmetric(horizontal: 20),
                                               child: Row(
                                                 mainAxisSize: MainAxisSize.min,
                                                 children: [
@@ -450,7 +453,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                               icon: CupertinoIcons.refresh,
                                               tooltip: '重新检测所有权限',
                                               tier: state.glassTier,
-                                              useOwnLayer: false,
+                                              useOwnLayer: true,
                                               onTap: () => unawaited(
                                                 ref.read(appProvider.notifier).refreshPermissionsOnly(),
                                               ),
@@ -1133,8 +1136,14 @@ class _SettingsNavList extends ConsumerWidget {
             if (isSplit) {
               final accountSelected = selected == SettingsSection.account;
               final selBg = t.isDark
-                  ? t.primary.withValues(alpha: 0.20)
-                  : Colors.white.withValues(alpha: 0.86);
+                  ? Color.alphaBlend(
+                      t.primary.withValues(alpha: 0.22),
+                      Colors.white.withValues(alpha: 0.08),
+                    )
+                  : Color.alphaBlend(
+                      t.primary.withValues(alpha: 0.05),
+                      Colors.white.withValues(alpha: 0.90),
+                    );
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1150,18 +1159,26 @@ class _SettingsNavList extends ConsumerWidget {
                         const Duration(milliseconds: 160),
                       ),
                       curve: Curves.easeOutCubic,
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                       decoration: ShapeDecoration(
                         color: accountSelected ? selBg : Colors.transparent,
                         shape: RoundedSuperellipseBorder(
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(15),
+                          side: accountSelected
+                              ? BorderSide(
+                                  color: t.isDark
+                                      ? Colors.white.withValues(alpha: 0.14)
+                                      : Colors.white.withValues(alpha: 0.90),
+                                  width: 0.5,
+                                )
+                              : BorderSide.none,
                         ),
                         shadows: (!t.isDark && accountSelected)
                             ? const [
                                 BoxShadow(
-                                  color: Color(0x0E0E2238),
-                                  blurRadius: 10,
-                                  offset: Offset(0, 2),
+                                  color: Color(0x120E2238),
+                                  blurRadius: 12,
+                                  offset: Offset(0, 3),
                                 ),
                               ]
                             : null,
@@ -1170,44 +1187,56 @@ class _SettingsNavList extends ConsumerWidget {
                         children: [
                           SizedBox(
                             key: const ValueKey('settings-hero-avatar-badge'),
-                            width: 38,
-                            height: 38,
+                            width: 40,
+                            height: 40,
                             child: Stack(
                               clipBehavior: Clip.none,
                               children: [
                                 Container(
-                                  width: 38,
-                                  height: 38,
+                                  width: 40,
+                                  height: 40,
                                   decoration: BoxDecoration(
-                                    color: t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14),
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                      colors: [
+                                        t.primaryHi.withValues(alpha: t.isDark ? 0.90 : 0.92),
+                                        t.primary.withValues(alpha: t.isDark ? 0.86 : 0.96),
+                                      ],
+                                    ),
                                     shape: BoxShape.circle,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.20),
+                                        blurRadius: 10,
+                                        offset: const Offset(0, 3),
+                                      ),
+                                    ],
                                   ),
                                   alignment: Alignment.center,
                                   child: Text(
                                     kernel.accountBadgeLabel,
                                     style: TextStyle(
-                                      fontSize: 13.5,
+                                      fontSize: 14,
                                       fontWeight: FontWeight.w700,
                                       letterSpacing: -0.25,
-                                      color: t.isDark
-                                          ? Color.lerp(t.primary, Colors.white, 0.35)
-                                          : t.primary,
+                                      color: t.onPrimary,
                                     ),
                                   ),
                                 ),
                                 Positioned(
-                                  right: 0,
-                                  bottom: 0,
+                                  right: -0.5,
+                                  bottom: -0.5,
                                   child: Container(
                                     key: const ValueKey('settings-hero-online-dot'),
-                                    width: 10,
-                                    height: 10,
+                                    width: 11,
+                                    height: 11,
                                     decoration: BoxDecoration(
                                       color: heroStatusColor,
                                       shape: BoxShape.circle,
                                       border: Border.all(
                                         color: t.isDark
-                                            ? const Color(0xFF131823)
+                                            ? const Color(0xFF162133)
                                             : Colors.white,
                                         width: 1.8,
                                       ),
@@ -1217,7 +1246,7 @@ class _SettingsNavList extends ConsumerWidget {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 11),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1228,20 +1257,20 @@ class _SettingsNavList extends ConsumerWidget {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 14.5,
+                                    fontSize: 15,
                                     fontWeight: FontWeight.w600,
-                                    letterSpacing: -0.2,
+                                    letterSpacing: -0.22,
                                     color: t.text,
                                   ),
                                 ),
-                                const SizedBox(height: 1.5),
+                                const SizedBox(height: 2),
                                 Text(
                                   accountSummary,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: t.text3,
+                                    fontSize: 12,
+                                    color: t.text2.withValues(alpha: 0.85),
                                   ),
                                 ),
                               ],
@@ -1260,7 +1289,7 @@ class _SettingsNavList extends ConsumerWidget {
                       enablePointerGlow: false,
                       haptic: true,
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
                         child: Row(
                           children: [
                             Expanded(
@@ -1280,7 +1309,7 @@ class _SettingsNavList extends ConsumerWidget {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 12,
+                                        fontSize: 12.2,
                                         fontWeight: FontWeight.w500,
                                         color: t.text2,
                                       ),
@@ -1293,7 +1322,7 @@ class _SettingsNavList extends ConsumerWidget {
                             Icon(
                               CupertinoIcons.chevron_right,
                               size: 11.5,
-                              color: t.text3.withValues(alpha: 0.7),
+                              color: t.text3.withValues(alpha: 0.72),
                             ),
                           ],
                         ),
@@ -1301,11 +1330,11 @@ class _SettingsNavList extends ConsumerWidget {
                     ),
                   ],
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
                     child: Container(
                       height: 0.5,
                       color: t.isDark
-                          ? Colors.white.withValues(alpha: 0.065)
+                          ? Colors.white.withValues(alpha: 0.08)
                           : const Color(0x120E1E32),
                     ),
                   ),
@@ -1957,8 +1986,8 @@ class _SettingsDetailBody extends ConsumerWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            GrassBagCard(
-              borderRadius: 26,
+            GrassBagNeutralGlassCard(
+              borderRadius: 24,
               padding: const EdgeInsets.all(20),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2184,14 +2213,14 @@ class _SettingsDetailBody extends ConsumerWidget {
               ),
             ),
             const SizedBox(height: 18),
-            GrassBagGroupedSection(
+            _SettingsNeutralGroupCard(
               header: '渠道与同步',
               dividerIndent: 58,
               children: [
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.lock_fill,
-                    color: t.isDark ? const Color(0xFF63B4E4) : const Color(0xFF236185),
+                    accent: t.isDark ? const Color(0xFF63B4E4) : const Color(0xFF236185),
                     size: 32,
                     iconSize: 15,
                   ),
@@ -2211,9 +2240,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                 ),
                 if (links['usageUrl'] is String)
                   GrassBagListTile(
-                    leading: GrassBagSquircleIcon(
+                    leading: GrassBagFrostedIconBadge(
                       icon: CupertinoIcons.chart_bar_fill,
-                      color: t.isDark ? const Color(0xFF4AC885) : t.ok,
+                      accent: t.isDark ? const Color(0xFF4AC885) : t.ok,
                       size: 32,
                       iconSize: 15,
                     ),
@@ -2240,9 +2269,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                     },
                   ),
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.cloud_fill,
-                    color: t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
+                    accent: t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8),
                     size: 32,
                     iconSize: 15,
                   ),
@@ -2309,7 +2338,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                   ctrl.setGlassOpticalStrength(v, persistImmediately: true),
             ),
             const SizedBox(height: 18),
-            GrassBagGroupedSection(
+            _SettingsNeutralGroupCard(
               header: '色彩与触感',
               footer: state.effectiveThermalReliefLevel >= 3
                   ? '设备过热，已临时切换为纯色模式，降温后自动恢复。'
@@ -2320,11 +2349,11 @@ class _SettingsDetailBody extends ConsumerWidget {
                           : null)),
               children: [
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: state.isDark
                         ? CupertinoIcons.moon_stars_fill
                         : CupertinoIcons.sun_max_fill,
-                    color: state.isDark ? const Color(0xFF8A97EE) : const Color(0xFFD98618),
+                    accent: state.isDark ? const Color(0xFF8A97EE) : const Color(0xFFD98618),
                     size: 32,
                     iconSize: 16,
                   ),
@@ -2336,9 +2365,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                   ),
                 ),
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.hand_draw_fill,
-                    color: t.primary,
+                    accent: t.primary,
                     size: 32,
                     iconSize: 16,
                   ),
@@ -2352,13 +2381,13 @@ class _SettingsDetailBody extends ConsumerWidget {
               ],
             ),
             const SizedBox(height: 18),
-            GrassBagGroupedSection(
+            _SettingsNeutralGroupCard(
               header: '字号',
               children: [
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.textformat_size,
-                    color: t.primary,
+                    accent: t.primary,
                     size: 32,
                     iconSize: 16,
                   ),
@@ -2402,9 +2431,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                   ),
                 ),
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                    color: t.dusk,
+                    accent: t.dusk,
                     size: 32,
                     iconSize: 15.5,
                   ),
@@ -2453,9 +2482,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                   child: (state.chatFontSize == 14 && state.codeFontSize == 12)
                       ? const SizedBox.shrink()
                       : GrassBagListTile(
-                          leading: GrassBagSquircleIcon(
+                          leading: GrassBagFrostedIconBadge(
                             icon: CupertinoIcons.arrow_counterclockwise,
-                            color: t.text2,
+                            accent: t.text2,
                             size: 32,
                             iconSize: 15,
                           ),
@@ -2478,8 +2507,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                 style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text3),
               ),
             ),
-            GrassBagCard(
-              borderRadius: 24,
+            GrassBagNeutralGlassCard(
+              borderRadius: 22,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
               child: Column(
                 children: [
@@ -2622,14 +2651,14 @@ class _SettingsDetailBody extends ConsumerWidget {
             ),
             if (GrassBagAppleNativeUi.isApplePlatform) ...[
               const SizedBox(height: 16),
-              GrassBagGroupedSection(
+              _SettingsNeutralGroupCard(
                 header: 'Apple 原生界面',
                 footer: '开启后，设置、表单与支持的页面优先使用系统原生组件。',
                 children: [
                   GrassBagListTile(
-                    leading: GrassBagSquircleIcon(
+                    leading: GrassBagFrostedIconBadge(
                       icon: CupertinoIcons.sparkles,
-                      color: t.primary,
+                      accent: t.primary,
                       size: 34,
                       iconSize: 17,
                     ),
@@ -2996,15 +3025,15 @@ class _SettingsDetailBody extends ConsumerWidget {
               ),
             ],
             const SizedBox(height: 14),
-            GrassBagGroupedSection(
+            _SettingsNeutralGroupCard(
               header: '高级诊断工具',
               dividerIndent: 56,
               children: [
                 GrassBagListTile(
                   key: const ValueKey('copy-diagnostics-report-tile'),
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.doc_on_clipboard,
-                    color: t.ok,
+                    accent: t.ok,
                     size: 32,
                     iconSize: 15,
                   ),
@@ -3014,9 +3043,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                   onTap: () => unawaited(_copyRedactedDiagnosticsReport(state, ctrl)),
                 ),
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.chart_bar_alt_fill,
-                    color: t.primary,
+                    accent: t.primary,
                     size: 32,
                     iconSize: 15,
                   ),
@@ -3032,9 +3061,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                   ),
                 ),
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: GrassBagFrostedIconBadge(
                     icon: CupertinoIcons.slider_horizontal_3,
-                    color: t.text2,
+                    accent: t.text2,
                     size: 32,
                     iconSize: 15,
                   ),
@@ -3438,9 +3467,10 @@ class _AnimatedSettingsSidebarSlotState extends State<_AnimatedSettingsSidebarSl
 
 /// Authentic Apple iPadOS 27 Floating Inset Liquid Glass Sidebar panel for Settings.
 ///
-/// Floats with generous safe-area inset margins, `24pt` continuous superellipse corners,
-/// real frosted backdrop blur, whisper-thin `0.5px` optical rim, and pinned non-clipping
-/// header + search capsule so top account content is NEVER clipped!
+/// Floats with generous safe-area inset margins (`14pt`), `26pt` continuous superellipse
+/// corners, genuine optical Liquid Glass refraction (powered by PR #167 / Kyant0 shader
+/// in Liquid tier and luminous `GrassBagFresnelGlassSurface` + backdrop blur in Frosted tier),
+/// independent circular Liquid Glass top controls, and a full-pill search capsule.
 class _SettingsFloatingGlassSidebar extends StatelessWidget {
   const _SettingsFloatingGlassSidebar({
     required this.tier,
@@ -3470,35 +3500,21 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
         tier == GrassBagGlassTier.solid ||
         highContrast;
 
-    final topInset = math.max(metrics.effectiveTopInset, 12.0);
-    final bottomInset = math.max(metrics.bottomSafeInset, 12.0);
-
-    final Color panelBg;
-    final Color panelRim;
-    if (reduceTransparency) {
-      panelBg = t.cardSolid;
-      panelRim = highContrast ? t.sepStrong : t.sep;
-    } else if (t.isDark) {
-      // Velvet Apple iPadOS 27 midnight frosted glass: translucent slate + subtle white luminance
-      panelBg = Color.alphaBlend(
-        Colors.white.withValues(alpha: 0.045),
-        const Color(0xBD10151F),
-      );
-      panelRim = Colors.white.withValues(alpha: 0.08);
-    } else {
-      // Airy ice-white frosted glass over light aurora canvas
-      panelBg = Colors.white.withValues(alpha: 0.74);
-      panelRim = const Color(0x160E1E32);
-    }
+    final topInset = math.max(metrics.effectiveTopInset, 14.0);
+    final bottomInset = math.max(metrics.bottomSafeInset, 14.0);
+    final outerPadding = metrics.isMacOs
+        ? EdgeInsets.fromLTRB(12.0, math.max(metrics.effectiveTopInset, 12.0), 4.0,
+            math.max(metrics.bottomSafeInset, 12.0))
+        : EdgeInsets.fromLTRB(14.0, topInset, 12.0, bottomInset);
 
     final panelInner = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Pinned floating Liquid Glass sidebar header (Back + Title + Collapse)
+        // Pinned floating Liquid Glass sidebar header (independent circular glass < & collapse)
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+          padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
           child: SizedBox(
-            height: 38,
+            height: 40,
             child: GrassBagGlassBarLayer(
               tier: tier,
               child: Row(
@@ -3506,20 +3522,20 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
                   GrassBagGlassCircleButton(
                     icon: CupertinoIcons.chevron_back,
                     tooltip: '返回',
-                    size: 36,
-                    iconSize: 16,
+                    size: 38,
+                    iconSize: 16.5,
                     tier: tier,
-                    useOwnLayer: false,
+                    useOwnLayer: true,
                     onTap: onBack,
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 11),
                   Expanded(
                     child: Text(
                       '设置',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 17,
+                        fontSize: 17.5,
                         fontWeight: FontWeight.w600,
                         letterSpacing: -0.35,
                         color: t.text,
@@ -3530,10 +3546,10 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
                     key: const ValueKey('settings-sidebar-toggle-btn'),
                     icon: CupertinoIcons.sidebar_left,
                     tooltip: '收起侧边栏',
-                    size: 36,
-                    iconSize: 15.5,
+                    size: 38,
+                    iconSize: 16,
                     tier: tier,
-                    useOwnLayer: false,
+                    useOwnLayer: true,
                     onTap: onCollapse,
                   ),
                 ],
@@ -3541,31 +3557,25 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
             ),
           ),
         ),
-        // Whisper-clean compact search capsule pinned cleanly below header
+        // Luminous Apple iPadOS 27 full-pill Liquid Glass search capsule
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-          child: Container(
-            height: 36,
-            decoration: ShapeDecoration(
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.06)
-                  : const Color(0x0B0E1E32),
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(12),
-                side: highContrast
-                    ? BorderSide(color: t.sepStrong, width: 1.0)
-                    : BorderSide.none,
-              ),
-            ),
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+          child: GrassBagFresnelGlassSurface(
+            isPill: true,
+            innerWell: true,
+            height: 38,
+            tintColor: t.isDark
+                ? Colors.white.withValues(alpha: 0.085)
+                : const Color(0x0E0E1E32),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
               children: [
-                const SizedBox(width: 10),
                 Icon(
                   CupertinoIcons.search,
                   size: 14.5,
                   color: t.text3.withValues(alpha: 0.85),
                 ),
-                const SizedBox(width: 7),
+                const SizedBox(width: 8),
                 Expanded(
                   child: CupertinoTextField(
                     controller: searchCtrl,
@@ -3586,7 +3596,7 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
                 ValueListenableBuilder<String>(
                   valueListenable: queryNotifier,
                   builder: (_, query, __) {
-                    if (query.isEmpty) return const SizedBox(width: 8);
+                    if (query.isEmpty) return const SizedBox.shrink();
                     return GestureDetector(
                       onTap: () {
                         searchCtrl.clear();
@@ -3594,7 +3604,7 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
                       },
                       behavior: HitTestBehavior.opaque,
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        padding: const EdgeInsets.only(left: 6),
                         child: Icon(
                           CupertinoIcons.xmark_circle_fill,
                           size: 15,
@@ -3612,56 +3622,89 @@ class _SettingsFloatingGlassSidebar extends StatelessWidget {
       ],
     );
 
-    Widget glassBody = DecoratedBox(
-      decoration: ShapeDecoration(
-        color: panelBg,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(24.0),
-          side: BorderSide(color: panelRim, width: highContrast ? 1.0 : 0.5),
+    final Widget floatingSurface;
+    if (reduceTransparency) {
+      floatingSurface = DecoratedBox(
+        decoration: ShapeDecoration(
+          color: t.cardSolid,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(26.0),
+            side: BorderSide(
+              color: highContrast ? t.sepStrong : t.sep,
+              width: highContrast ? 1.0 : 0.5,
+            ),
+          ),
         ),
-      ),
-      child: panelInner,
-    );
-
-    if (!reduceTransparency) {
-      glassBody = BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-        child: glassBody,
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(26.0),
+          child: panelInner,
+        ),
+      );
+    } else if (tier == GrassBagGlassTier.liquid) {
+      // Genuine PR #167 / Kyant0 optical Liquid Glass floating sidebar panel
+      floatingSurface = GrassBagGlass(
+        tier: tier,
+        borderRadius: 26.0,
+        useSheetSettings: true,
+        isDialog: false,
+        elevated: true,
+        interactiveGlow: false,
+        tintColor: t.isDark
+            ? const Color(0xFF172438).withValues(alpha: 0.44)
+            : Colors.white.withValues(alpha: 0.56),
+        clipBehavior: Clip.antiAlias,
+        child: panelInner,
+      );
+    } else {
+      // Luminous translucent frosted glass with real backdrop blur + Fresnel rim
+      floatingSurface = ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(26.0),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+          child: GrassBagFresnelGlassSurface(
+            borderRadius: 26.0,
+            elevated: true,
+            paintTopSheen: true,
+            tintColor: t.isDark
+                ? const Color(0xFF152032).withValues(alpha: 0.58)
+                : Colors.white.withValues(alpha: 0.66),
+            clipBehavior: Clip.antiAlias,
+            child: panelInner,
+          ),
+        ),
       );
     }
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(12.0, topInset, 4.0, bottomInset),
+      padding: outerPadding,
       child: DecoratedBox(
         key: const ValueKey('settings-floating-glass-sidebar'),
         decoration: ShapeDecoration(
           shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(24.0),
+            borderRadius: BorderRadius.circular(26.0),
           ),
           shadows: [
             BoxShadow(
               color: t.isDark
-                  ? const Color(0x38040812)
+                  ? const Color(0x3A040914)
                   : const Color(0x160E2238),
-              blurRadius: 28,
+              blurRadius: 32,
               spreadRadius: -4,
-              offset: const Offset(0, 10),
+              offset: const Offset(0, 12),
             ),
           ],
         ),
-        child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(24.0),
-          child: glassBody,
-        ),
+        child: floatingSurface,
       ),
     );
   }
 }
 
 /// Minimalist Apple iPadOS 27 single-line split-sidebar navigation row:
-/// - Borderless translucent selection highlight capsule (zero box-in-box hard border!)
-/// - Clean `28pt` frosted superellipse icon badge (`GrassBagFrostedIconBadge`)
-/// - Single-line crisp title with breathing room and quiet semantic dot only when alerting.
+/// - Generous `44pt` breathing height & `30pt` frosted superellipse icon badge
+/// - Luminous crystal translucent selection capsule (light: elevated ice-white glow;
+///   dark: soft luminous glass tint with whisper 0.5px top specular edge)
+/// - Ultra-restrained warm accent indicator & quiet semantic dot only when alerting.
 class _SettingsSplitNavRow extends StatefulWidget {
   const _SettingsSplitNavRow({
     required this.section,
@@ -3696,18 +3739,24 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
     final selected = widget.selected;
     final animDur = GrassBagMotion.duration(
       context,
-      const Duration(milliseconds: 140),
+      const Duration(milliseconds: 150),
     );
 
     final Color rowBg;
     if (selected) {
       rowBg = t.isDark
-          ? t.primary.withValues(alpha: 0.20)
-          : Colors.white.withValues(alpha: 0.88);
+          ? Color.alphaBlend(
+              t.primary.withValues(alpha: 0.22),
+              Colors.white.withValues(alpha: 0.09),
+            )
+          : Color.alphaBlend(
+              t.primary.withValues(alpha: 0.085),
+              Colors.white.withValues(alpha: 0.94),
+            );
     } else if (_hovering) {
       rowBg = t.isDark
-          ? Colors.white.withValues(alpha: 0.055)
-          : const Color(0x0A0E1E32);
+          ? Colors.white.withValues(alpha: 0.06)
+          : const Color(0x0B0E1E32);
     } else {
       rowBg = Colors.transparent;
     }
@@ -3717,7 +3766,7 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
     final showExternalGlyph = widget.section == SettingsSection.webui;
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1.5),
+      padding: const EdgeInsets.symmetric(vertical: 2.0),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovering = true),
@@ -3730,19 +3779,29 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
           child: AnimatedContainer(
             duration: animDur,
             curve: Curves.easeOutCubic,
-            constraints: const BoxConstraints(minHeight: 42),
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
             decoration: ShapeDecoration(
               color: rowBg,
               shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(13),
+                borderRadius: BorderRadius.circular(14),
+                side: selected
+                    ? BorderSide(
+                        color: t.isDark
+                            ? Colors.white.withValues(alpha: 0.14)
+                            : Colors.white.withValues(alpha: 0.92),
+                        width: 0.5,
+                      )
+                    : BorderSide.none,
               ),
-              shadows: (!t.isDark && selected)
-                  ? const [
+              shadows: selected
+                  ? [
                       BoxShadow(
-                        color: Color(0x100E2238),
-                        blurRadius: 10,
-                        offset: Offset(0, 2),
+                        color: t.isDark
+                            ? t.primary.withValues(alpha: 0.14)
+                            : const Color(0x140E2238),
+                        blurRadius: 12,
+                        offset: const Offset(0, 3),
                       ),
                     ]
                   : null,
@@ -3753,31 +3812,33 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
                   key: selected ? const ValueKey('settings-split-selected-rail') : null,
                   duration: animDur,
                   curve: Curves.easeOutCubic,
-                  width: 3,
-                  height: selected ? 16 : 0,
-                  margin: const EdgeInsets.only(right: 7),
+                  width: selected ? 2.5 : 0.0,
+                  height: selected ? 14 : 0,
+                  margin: EdgeInsets.only(right: selected ? 7.5 : 0.0),
                   decoration: BoxDecoration(
-                    color: selected ? t.primary : Colors.transparent,
+                    color: selected
+                        ? t.primary.withValues(alpha: t.isDark ? 0.88 : 0.78)
+                        : Colors.transparent,
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
                 GrassBagFrostedIconBadge(
                   icon: widget.icon,
                   accent: selected ? t.primary : widget.iconColor,
-                  size: 28,
-                  iconSize: 14.5,
-                  borderRadius: 8.5,
+                  size: 30,
+                  iconSize: 15.5,
+                  borderRadius: 9.5,
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 10.5),
                 Expanded(
                   child: Text(
                     widget.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 14.2,
+                      fontSize: 14.5,
                       fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                      letterSpacing: -0.18,
+                      letterSpacing: -0.2,
                       color: t.text,
                     ),
                   ),
@@ -3818,6 +3879,84 @@ class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Restrained Apple iPadOS 27 neutral translucent grouped platter for Settings detail
+/// sections, powered by [GrassBagNeutralGlassCard] with zero heavy plastic outer frames.
+class _SettingsNeutralGroupCard extends StatelessWidget {
+  const _SettingsNeutralGroupCard({
+    required this.children,
+    this.header,
+    this.footer,
+    this.dividerIndent = 58.0,
+  });
+
+  final List<Widget> children;
+  final String? header;
+  final String? footer;
+  final double dividerIndent;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final rows = <Widget>[];
+    for (var i = 0; i < children.length; i++) {
+      rows.add(children[i]);
+      if (i < children.length - 1) {
+        rows.add(
+          Divider(
+            height: 0.5,
+            thickness: 0.5,
+            indent: dividerIndent,
+            endIndent: 16,
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.065)
+                : const Color(0x120E1E32),
+          ),
+        );
+      }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (header != null && header!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 7),
+            child: Text(
+              header!,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                letterSpacing: 0.1,
+                color: t.text3.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
+        GrassBagNeutralGlassCard(
+          borderRadius: 22,
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
+        ),
+        if (footer != null && footer!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 7, 14, 0),
+            child: Text(
+              footer!,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: t.text3.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

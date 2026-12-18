@@ -700,14 +700,14 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                     : GrassBagPageTransitionsBuilder.kPadForwardCurve)
                 .transform(raw);
 
-        final scrimAlpha = (t.isDark ? 0.44 : 0.24) * curved;
-        final blurSigma = (!reduceTransparency && curved > 0.02) ? 12.0 * curved : 0.0;
+        final scrimAlpha = (t.isDark ? 0.34 : 0.16) * curved;
+        final blurSigma = (!reduceTransparency && curved > 0.02) ? 16.0 * curved : 0.0;
 
         Widget backdrop = GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: dismissible ? () => Navigator.of(context).maybePop() : null,
           child: ColoredBox(
-            color: (t.isDark ? const Color(0xFF050810) : const Color(0xFF0A1624))
+            color: (t.isDark ? const Color(0xFF060A12) : const Color(0xFF102238))
                 .withValues(alpha: scrimAlpha),
           ),
         );
@@ -718,17 +718,11 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
           );
         }
 
-        final surfaceFill = reduceTransparency
-            ? t.cardSolid
-            : (t.isDark
-                ? Color.lerp(const Color(0xFF10151F), t.cardSolid, 0.32)!
-                    .withValues(alpha: 0.84)
-                : Colors.white.withValues(alpha: 0.86));
         final surfaceRim = highContrast
             ? t.sepStrong
             : (t.isDark
-                ? Colors.white.withValues(alpha: 0.095)
-                : const Color(0x180E1E32));
+                ? Colors.white.withValues(alpha: 0.11)
+                : Colors.white.withValues(alpha: 0.65));
 
         if (isPad) {
           final sheetScale = reduceMotion
@@ -739,38 +733,108 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
                   curved,
                 )!;
           final liftY = reduceMotion ? 0.0 : 18.0 * (1.0 - curved);
-          final sheetOpacity = (curved / 0.58).clamp(0.0, 1.0);
+          final sheetOpacity = (curved / 0.52).clamp(0.0, 1.0);
 
-          Widget card = Container(
+          final Widget glassSurface;
+          if (reduceTransparency) {
+            glassSurface = DecoratedBox(
+              decoration: ShapeDecoration(
+                color: t.cardSolid,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(borderRadius),
+                  side: BorderSide(color: surfaceRim, width: highContrast ? 1.0 : 0.5),
+                ),
+              ),
+              child: ClipRSuperellipse(
+                borderRadius: BorderRadius.circular(borderRadius),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: cachedBody!,
+                ),
+              ),
+            );
+          } else if (tier == GrassBagGlassTier.liquid) {
+            // Genuine PR #167 / Kyant0 optical Liquid Glass centered floating sheet
+            glassSurface = DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(borderRadius),
+                ),
+                shadows: [
+                  BoxShadow(
+                    color: t.isDark
+                        ? const Color(0x48030710)
+                        : const Color(0x1C0E2238),
+                    blurRadius: 42,
+                    spreadRadius: -6,
+                    offset: const Offset(0, 18),
+                  ),
+                ],
+              ),
+              child: GrassBagGlass(
+                tier: tier,
+                borderRadius: borderRadius,
+                useSheetSettings: true,
+                isDialog: true,
+                elevated: true,
+                interactiveGlow: false,
+                tintColor: t.isDark
+                    ? const Color(0xFF141E30).withValues(alpha: 0.74)
+                    : Colors.white.withValues(alpha: 0.78),
+                clipBehavior: Clip.antiAlias,
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: cachedBody!,
+                ),
+              ),
+            );
+          } else {
+            // Luminous frosted translucent glass sheet with real backdrop blur + Fresnel rim
+            glassSurface = DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(borderRadius),
+                ),
+                shadows: [
+                  BoxShadow(
+                    color: t.isDark
+                        ? const Color(0x48030710)
+                        : const Color(0x1A0E2238),
+                    blurRadius: 38,
+                    spreadRadius: -6,
+                    offset: const Offset(0, 16),
+                  ),
+                ],
+              ),
+              child: ClipRSuperellipse(
+                borderRadius: BorderRadius.circular(borderRadius),
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                  child: GrassBagFresnelGlassSurface(
+                    borderRadius: borderRadius,
+                    elevated: true,
+                    paintTopSheen: true,
+                    tintColor: t.isDark
+                        ? const Color(0xFF141E2F).withValues(alpha: 0.60)
+                        : Colors.white.withValues(alpha: 0.66),
+                    clipBehavior: Clip.antiAlias,
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: cachedBody!,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          Widget card = ConstrainedBox(
             key: const ValueKey('grassbag-pad-sheet-surface'),
             constraints: BoxConstraints(
               maxWidth: resolvedMaxW,
               maxHeight: resolvedMaxH,
             ),
-            decoration: ShapeDecoration(
-              color: surfaceFill,
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(borderRadius),
-                side: BorderSide(color: surfaceRim, width: highContrast ? 1.0 : 0.5),
-              ),
-              shadows: [
-                BoxShadow(
-                  color: t.isDark
-                      ? const Color(0x52040812)
-                      : const Color(0x220E2238),
-                  blurRadius: 40,
-                  spreadRadius: -6,
-                  offset: const Offset(0, 18),
-                ),
-              ],
-            ),
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(borderRadius),
-              child: Material(
-                type: MaterialType.transparency,
-                child: cachedBody!,
-              ),
-            ),
+            child: glassSurface,
           );
 
           card = Opacity(
@@ -802,6 +866,11 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
         }
 
         // Phone fallback: smooth bottom-anchored rounded sheet
+        final phoneSurfaceFill = reduceTransparency
+            ? t.cardSolid
+            : (t.isDark
+                ? const Color(0xFF141D2D).withValues(alpha: 0.84)
+                : Colors.white.withValues(alpha: 0.86));
         final slideY = reduceMotion ? 0.0 : (1.0 - curved);
         Widget phoneSheet = Align(
           alignment: Alignment.bottomCenter,
@@ -813,7 +882,7 @@ class GrassBagPadSheetRoute<T> extends PopupRoute<T> {
             child: DecoratedBox(
               key: const ValueKey('grassbag-pad-sheet-surface'),
               decoration: ShapeDecoration(
-                color: surfaceFill,
+                color: phoneSurfaceFill,
                 shape: RoundedSuperellipseBorder(
                   borderRadius: BorderRadius.vertical(
                     top: Radius.circular(math.min(borderRadius, 26.0)),
@@ -890,10 +959,11 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 52),
                     child: GrassBagGlass(
                       tier: tier,
-                      useOwnLayer: false,
+                      useOwnLayer: true,
+                      elevated: true,
                       borderRadius: 999,
                       height: 38,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
                       child: Center(
                         widthFactor: 1.0,
                         child: Text(
@@ -919,7 +989,7 @@ class _PadSheetChromeWrapper extends StatelessWidget {
                           iconSize: 16,
                           tooltip: '关闭',
                           tier: tier,
-                          useOwnLayer: false,
+                          useOwnLayer: true,
                           onTap: () => Navigator.of(context).maybePop(),
                         ),
                   ),

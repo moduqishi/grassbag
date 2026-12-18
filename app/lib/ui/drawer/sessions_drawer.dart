@@ -2539,9 +2539,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     );
 
     if (widget.isTabletDocked) {
-      // Apple iPadOS 27 Floating Inset Liquid Glass Sidebar for Tablet & Desktop:
-      // floats with clean inset margins, 24pt superellipse corners, and velvet frosted depth
-      // instead of a flat opaque wall welded to the left edge.
+      // Apple iPadOS 27 Floating Inset Optical Liquid Glass Sidebar for Tablet & Desktop:
+      // floats with clean inset margins, 26pt superellipse corners, and genuine optical
+      // Liquid Glass refraction instead of a flat opaque wall welded to the left edge.
       final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
       final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
       final reduceTransparency =
@@ -2550,66 +2550,84 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           highContrast;
       final floatTop = GrassBagAppleNativeUi.isMacOs
           ? 8.0
-          : math.max(topInset, 10.0);
-      final floatBottom = math.max(botInset, 10.0);
-      final Color dockFill;
-      final Color dockRim;
+          : math.max(topInset, 12.0);
+      final floatBottom = math.max(botInset, 12.0);
+
+      final Widget dockSurface;
       if (reduceTransparency) {
-        dockFill = t.cardSolid;
-        dockRim = highContrast ? t.sepStrong : t.sep;
-      } else if (t.isDark) {
-        dockFill = Color.alphaBlend(
-          Colors.white.withValues(alpha: 0.045),
-          const Color(0xBC10151F),
-        );
-        dockRim = Colors.white.withValues(alpha: 0.08);
-      } else {
-        dockFill = Colors.white.withValues(alpha: 0.74);
-        dockRim = const Color(0x160E1E32);
-      }
-
-      Widget dockBody = DecoratedBox(
-        decoration: ShapeDecoration(
-          color: dockFill,
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(24.0),
-            side: BorderSide(color: dockRim, width: highContrast ? 1.0 : 0.5),
+        dockSurface = DecoratedBox(
+          decoration: ShapeDecoration(
+            color: t.cardSolid,
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(26.0),
+              side: BorderSide(
+                color: highContrast ? t.sepStrong : t.sep,
+                width: highContrast ? 1.0 : 0.5,
+              ),
+            ),
           ),
-        ),
-        child: RepaintBoundary(child: content),
-      );
-      if (!reduceTransparency && !GrassBagGlassConfig.useKyantLiquidEngine) {
-        dockBody = BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-          child: dockBody,
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(26.0),
+            child: RepaintBoundary(child: content),
+          ),
+        );
+      } else if (effectiveTier == GrassBagGlassTier.liquid) {
+        dockSurface = GrassBagGlass(
+          tier: state.glassTier,
+          borderRadius: 26.0,
+          useSheetSettings: true,
+          isDialog: false,
+          elevated: true,
+          interactiveGlow: false,
+          tintColor: t.isDark
+              ? const Color(0xFF172438).withValues(alpha: 0.44)
+              : Colors.white.withValues(alpha: 0.56),
+          clipBehavior: Clip.antiAlias,
+          child: RepaintBoundary(child: content),
+        );
+      } else {
+        dockSurface = ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(26.0),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+            child: GrassBagFresnelGlassSurface(
+              borderRadius: 26.0,
+              elevated: true,
+              paintTopSheen: true,
+              tintColor: t.isDark
+                  ? const Color(0xFF152032).withValues(alpha: 0.58)
+                  : Colors.white.withValues(alpha: 0.66),
+              clipBehavior: Clip.antiAlias,
+              child: RepaintBoundary(child: content),
+            ),
+          ),
         );
       }
 
+      final floatLeft = widget.dockedWidth <= 252.0 ? 6.0 : 10.0;
+      final floatRight = widget.dockedWidth <= 252.0 ? 4.0 : 6.0;
       return SizedBox(
         width: widget.dockedWidth,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(8.0, floatTop, 4.0, floatBottom),
+          padding: EdgeInsets.fromLTRB(floatLeft, floatTop, floatRight, floatBottom),
           child: DecoratedBox(
             key: const ValueKey('sessions-floating-docked-sidebar'),
             decoration: ShapeDecoration(
               shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(24.0),
+                borderRadius: BorderRadius.circular(26.0),
               ),
               shadows: [
                 BoxShadow(
                   color: t.isDark
-                      ? const Color(0x36040812)
-                      : const Color(0x140E2238),
-                  blurRadius: 26,
+                      ? const Color(0x38040914)
+                      : const Color(0x160E2238),
+                  blurRadius: 30,
                   spreadRadius: -4,
-                  offset: const Offset(0, 10),
+                  offset: const Offset(0, 12),
                 ),
               ],
             ),
-            child: ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(24.0),
-              child: dockBody,
-            ),
+            child: dockSurface,
           ),
         ),
       );

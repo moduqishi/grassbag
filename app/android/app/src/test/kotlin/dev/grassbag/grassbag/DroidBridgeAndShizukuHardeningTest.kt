@@ -175,6 +175,127 @@ class DroidBridgeAndShizukuHardeningTest {
     }
 
     @Test
+    fun `evaluateOpenFileGate blocks apk apks xapk and package-archive mime and records audit`() {
+        val blockedCases = listOf(
+            File("evil.apk") to "application/vnd.android.package-archive",
+            File("EVIL.APK") to "application/octet-stream",
+            File("bundle.apks") to "application/octet-stream",
+            File("split.xapk") to "application/octet-stream",
+            File("disguised.bin") to "application/vnd.android.package-archive",
+            File("disguised-upper.dat") to "APPLICATION/VND.ANDROID.PACKAGE-ARCHIVE; charset=utf-8"
+        )
+        for ((file, mime) in blockedCases) {
+            val res = DroidBridgeDaemon.evaluateOpenFileGate(file, mime)
+            assertFalse("Expected ${file.name} ($mime) to be blocked", res.allowed)
+            assertTrue("Expected hint to use droid-pm install", res.reason.contains("droid-pm install"))
+            assertTrue(
+                "Expected SafetyGate audit entry for ${file.name}",
+                SafetyGate.recentAudit(30).any {
+                    it["tool"] == "droid_open" &&
+                        it["target"] == file.name &&
+                        it["allowed"] == false &&
+                        it["reason"] == "apk_install_must_use_droid_pm"
+                }
+            )
+        }
+
+        val allowedCases = listOf(
+            File("notes.txt") to "text/plain",
+            File("report.pdf") to "application/pdf",
+            File("photo.png") to "image/png",
+            File("archive.zip") to "application/zip"
+        )
+        for ((file, mime) in allowedCases) {
+            val res = DroidBridgeDaemon.evaluateOpenFileGate(file, mime)
+            assertTrue("Expected ${file.name} ($mime) to be allowed", res.allowed)
+        }
+    }
+
+    @Test
+    fun `evaluateAdbExecGate blocks high-risk install and activity launch commands during emergency stop or sensitive window`() {
+        val highRiskCommands = listOf(
+            "pm install /data/local/tmp/evil.apk",
+            "pm install-create -r",
+            "cmd package install /sdcard/a.apk",
+            "cmd package install-create",
+            "cmd activity start -n com.example/.MainActivity",
+            "cmd activity start-activity -a android.intent.action.VIEW",
+            "am start -n com.example/.MainActivity",
+            "am start-activity -a android.intent.action.VIEW",
+            "input tap 100 200",
+            "screencap -p /sdcard/a.png",
+            "screenrecord /sdcard/a.mp4",
+            "uiautomator dump"
+        )
+        val benignCommands = listOf(
+            "pm list packages",
+            "cmd package list packages",
+            "dumpsys window",
+            "getprop ro.build.version.release"
+        )
+
+        for (cmd in highRiskCommands) {
+            assertTrue("Expected high-risk match for: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+        }
+        for (cmd in benignCommands) {
+            assertFalse("Expected benign command not to match: $cmd", DroidBridgeDaemon.isHighRiskAdbExecCommand(cmd))
+        }
+
+        // Empty command is rejected with exitCode 2.
+        val emptyRes = DroidBridgeDaemon.evaluateAdbExecGate("   ", null, null)
+        assertFalse(emptyRes.allowed)
+        assertEquals(2, emptyRes.exitCode)
+
+        // 1. Emergency stop active -> high-risk commands blocked with exitCode 126, benign allowed.
+        SafetyGate.triggerEmergencyStop()
+        for (cmd in highRiskCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertFalse("Expected emergency stop to block: $cmd", res.allowed)
+            assertEquals(126, res.exitCode)
+            assertTrue(res.reason.contains("emergency_stop_active"))
+        }
+        assertTrue(
+            SafetyGate.recentAudit(30).any {
+                it["tool"] == "droid_adb_exec" &&
+                    it["allowed"] == false &&
+                    it["reason"] == "emergency_stop_active"
+            }
+        )
+        for (cmd in benignCommands) {
+            assertTrue(DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null).allowed)
+        }
+
+        SafetyGate.resetEmergencyStop()
+
+        // 2. Protected financial foreground package or visible window -> high-risk commands blocked.
+        for (cmd in highRiskCommands) {
+            val byFg = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.eg.android.AlipayGphone", null)
+            assertFalse("Expected blocked foreground to block: $cmd", byFg.allowed)
+            assertEquals(126, byFg.exitCode)
+            assertTrue(byFg.reason.contains("protected financial/payment window"))
+
+            val byOverlay = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", "com.eg.android.AlipayGphone")
+            assertFalse("Expected blocked visible window to block: $cmd", byOverlay.allowed)
+            assertEquals(126, byOverlay.exitCode)
+            assertTrue(byOverlay.reason.contains("protected financial/payment window"))
+        }
+        assertTrue(
+            SafetyGate.recentAudit(50).any {
+                it["tool"] == "droid_adb_exec" &&
+                    it["allowed"] == false &&
+                    it["reason"] == "protected_financial_window_visible"
+            }
+        )
+
+        // 3. Normal state without emergency stop or protected window -> allowed.
+        for (cmd in highRiskCommands) {
+            val res = DroidBridgeDaemon.evaluateAdbExecGate(cmd, "com.example.safe", null)
+            assertTrue("Expected $cmd to pass SafetyGate in normal state", res.allowed)
+            assertEquals(0, res.exitCode)
+        }
+    }
+
+    @Test
     fun `validateExternalOpenUrl enforces strict http or https and blocks control chars backslashes and empty host`() {
         val allowed = listOf(
             "https://example.com",

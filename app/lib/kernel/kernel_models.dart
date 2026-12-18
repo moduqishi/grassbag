@@ -156,17 +156,20 @@ class KernelRuntimeDescriptor {
     required this.installGuide,
     this.shortName = '',
     this.versionSpec = '',
+    this.defaultCoreVersion = '',
     this.defaultPort = 3080,
     this.supportsLocalContainer = false,
     this.bridgePackageName = '',
     this.lanTokenPathHint = '',
     this.presetPatchYamlPlaceholder = '',
+    this.accountDisplayName = '',
   });
 
   final String kernelId;
   final String displayName;
   final String shortName;
   final String versionSpec;
+  final String defaultCoreVersion;
   final String configPathHint;
   final String installGuide;
   final int defaultPort;
@@ -174,9 +177,56 @@ class KernelRuntimeDescriptor {
   final String bridgePackageName;
   final String lanTokenPathHint;
   final String presetPatchYamlPlaceholder;
+  final String accountDisplayName;
 
   String get effectiveShortName =>
       shortName.trim().isNotEmpty ? shortName.trim() : displayName;
+
+  /// User-facing account/brand label used in sign-in actions
+  /// (falls back to [effectiveShortName] when omitted).
+  String get effectiveAccountDisplayName =>
+      accountDisplayName.trim().isNotEmpty
+          ? accountDisplayName.trim()
+          : effectiveShortName;
+
+  /// Localized action button label prompting the user to re-authenticate.
+  String get signInActionLabel => '重新登录 $effectiveAccountDisplayName';
+
+  /// Resolved fallback core version string when native/host metadata omits one.
+  ///
+  /// Prefers explicit [defaultCoreVersion] and falls back to an `@<version>`
+  /// suffix in [versionSpec] when present.
+  String get effectiveDefaultCoreVersion {
+    final explicit = defaultCoreVersion.trim();
+    if (explicit.isNotEmpty) return explicit;
+    final spec = versionSpec.trim();
+    if (spec.isEmpty) return '';
+    final pkg = effectivePackageName;
+    if (spec.length > pkg.length + 1 && spec.startsWith('$pkg@')) {
+      return spec.substring(pkg.length + 1).trim();
+    }
+    return '';
+  }
+
+  /// Formats the planned bootstrap core target label for this kernel
+  /// (e.g. `AgentCore` or `AgentCore v1.0.0`).
+  String formatBootstrapCoreLabel([String? bootstrapVersion]) {
+    final ver = (bootstrapVersion ?? '').trim();
+    final label = effectiveShortName;
+    return ver.isEmpty ? label : '$label v$ver';
+  }
+
+  /// Localized unsupported-platform error when requesting macOS CLI core install.
+  String formatMacCliInstallUnsupportedMessage() =>
+      '仅 macOS 客户端支持本机一键安装 $effectiveShortName 命令行核心';
+
+  /// Localized waiting-for-user status text for an interactive turn pause.
+  String formatWaitingInteractionLabel(InteractionKind kind) => switch (kind) {
+        InteractionKind.toolApproval => '等待你授权执行操作…',
+        InteractionKind.userQuestions => '助手正在等待你回答问题…',
+        InteractionKind.runtimeModuleApproval => '等待确认动态扩展运行…',
+        InteractionKind.unknown => '等待你确认操作…',
+      };
 
   /// Directory prefix derived from [configPathHint] (e.g. `~/.agent-runtime`).
   String get configDirHint {
@@ -244,13 +294,15 @@ class KernelRuntimeDescriptor {
           displayName == other.displayName &&
           shortName == other.shortName &&
           versionSpec == other.versionSpec &&
+          defaultCoreVersion == other.defaultCoreVersion &&
           configPathHint == other.configPathHint &&
           installGuide == other.installGuide &&
           defaultPort == other.defaultPort &&
           supportsLocalContainer == other.supportsLocalContainer &&
           bridgePackageName == other.bridgePackageName &&
           lanTokenPathHint == other.lanTokenPathHint &&
-          presetPatchYamlPlaceholder == other.presetPatchYamlPlaceholder;
+          presetPatchYamlPlaceholder == other.presetPatchYamlPlaceholder &&
+          accountDisplayName == other.accountDisplayName;
 
   @override
   int get hashCode => Object.hash(
@@ -258,6 +310,7 @@ class KernelRuntimeDescriptor {
         displayName,
         shortName,
         versionSpec,
+        defaultCoreVersion,
         configPathHint,
         installGuide,
         defaultPort,
@@ -265,6 +318,7 @@ class KernelRuntimeDescriptor {
         bridgePackageName,
         lanTokenPathHint,
         presetPatchYamlPlaceholder,
+        accountDisplayName,
       );
 }
 

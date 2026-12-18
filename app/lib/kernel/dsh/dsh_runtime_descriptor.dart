@@ -6,6 +6,7 @@ const KernelRuntimeDescriptor kDshRuntimeDescriptor = KernelRuntimeDescriptor(
   displayName: 'DeepSeek Harness (DSH)',
   shortName: 'DSH',
   versionSpec: '@deepseek-ai/dsh',
+  defaultCoreVersion: '0.2.2-rc.5',
   configPathHint: '~/.dsh/settings.json',
   installGuide: 'npm install -g @deepseek-ai/dsh && dsh web',
   defaultPort: 3080,
@@ -14,6 +15,7 @@ const KernelRuntimeDescriptor kDshRuntimeDescriptor = KernelRuntimeDescriptor(
   lanTokenPathHint: '~/.dsh/gbridge-lan-token',
   presetPatchYamlPlaceholder:
       '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...',
+  accountDisplayName: 'DeepSeek',
 );
 
 /// Full capability matrix advertised by the DSH adapter so the App unlocks all
@@ -29,6 +31,9 @@ class DshRuntimeDescriptor {
 
   /// Canonical npm package scope for DSH core.
   static const String packageName = '@deepseek-ai/dsh';
+
+  /// Fallback core version when native/host metadata omits one.
+  static const String defaultCoreVersion = '0.2.2-rc.5';
 
   /// Canonical companion bridge package name.
   static const String bridgePackageName = 'dsh-gbridge';

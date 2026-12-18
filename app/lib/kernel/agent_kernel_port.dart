@@ -382,4 +382,22 @@ extension AgentKernelPortHelpers on AgentKernelPort {
   /// Example YAML patch placeholder shown in the advanced preset editor.
   String get presetPatchYamlPlaceholder =>
       descriptor.effectivePresetPatchYamlPlaceholder;
+
+  /// Fallback core runtime version string when native/host metadata omits one.
+  String get defaultCoreVersion => descriptor.effectiveDefaultCoreVersion;
+
+  /// Localized action label prompting the user to re-authenticate.
+  String get signInActionLabel => descriptor.signInActionLabel;
+
+  /// Formats the planned bootstrap core target label for this kernel.
+  String formatBootstrapCoreLabel([String? bootstrapVersion]) =>
+      descriptor.formatBootstrapCoreLabel(bootstrapVersion);
+
+  /// Localized unsupported-platform error for macOS one-click CLI core install.
+  String formatMacCliInstallUnsupportedMessage() =>
+      descriptor.formatMacCliInstallUnsupportedMessage();
+
+  /// Localized waiting-for-user status text for an interactive turn pause.
+  String formatWaitingInteractionLabel(InteractionKind kind) =>
+      descriptor.formatWaitingInteractionLabel(kind);
 }

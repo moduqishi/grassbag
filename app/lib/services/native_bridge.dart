@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../data/grassbag_storage.dart';
+import '../kernel/agent_kernel_port.dart';
+import '../kernel/kernel_models.dart';
+import '../state/app_state.dart' show kDefaultAgentKernel;
 import '../ui/web/web_embed.dart';
 import 'temporary_photo.dart';
 
@@ -51,7 +54,7 @@ class NativeRuntimeStatus {
     this.activeSlot = 'slot-a',
     this.lkgSlot = 'slot-a',
     this.canRollback = false,
-    this.dshVersion = '0.2.2-rc.5',
+    String? dshVersion,
     this.dshBootstrapVersion = '',
     this.dshPrevVersion = '',
     this.bridgeVersion = '0.1.0',
@@ -90,9 +93,16 @@ class NativeRuntimeStatus {
     this.toolkitInventoryComplete = false,
     this.deviceAbi = 'arm64-v8a',
     this.sdkInt = 35,
-  }) : _reportedDownloadBytes = runtimeDownloadBytes;
+  })  : _dshVersion = dshVersion,
+        _reportedDownloadBytes = runtimeDownloadBytes;
 
-  factory NativeRuntimeStatus.fromMap(Map<Object?, Object?> m) {
+  factory NativeRuntimeStatus.fromMap(
+    Map<Object?, Object?> m, {
+    AgentKernelPort? kernel,
+    KernelRuntimeDescriptor? descriptor,
+  }) {
+    final resolvedDescriptor =
+        descriptor ?? kernel?.descriptor ?? kDefaultAgentKernel.descriptor;
     final rawToolkits = m['installedToolkits'];
     final toolkits = rawToolkits is List
         ? rawToolkits.map((e) => e?.toString() ?? '').where((s) => s.isNotEmpty).toList(growable: false)
@@ -126,7 +136,8 @@ class NativeRuntimeStatus {
       activeSlot: m['activeSlot']?.toString() ?? 'slot-a',
       lkgSlot: m['lkgSlot']?.toString() ?? 'slot-a',
       canRollback: m['canRollback'] == true,
-      dshVersion: m['dshVersion']?.toString() ?? '0.2.2-rc.5',
+      dshVersion:
+          m['dshVersion']?.toString() ?? resolvedDescriptor.effectiveDefaultCoreVersion,
       dshBootstrapVersion: m['dshBootstrapVersion']?.toString() ?? '',
       dshPrevVersion: m['dshPrevVersion']?.toString() ?? '',
       bridgeVersion: m['bridgeVersion']?.toString() ?? '0.1.0',
@@ -198,7 +209,9 @@ class NativeRuntimeStatus {
   final String activeSlot;
   final String lkgSlot;
   final bool canRollback;
-  final String dshVersion;
+  final String? _dshVersion;
+  String get dshVersion =>
+      _dshVersion ?? kDefaultAgentKernel.descriptor.effectiveDefaultCoreVersion;
   final String dshBootstrapVersion;
   final String dshPrevVersion;
   final String bridgeVersion;
@@ -259,10 +272,20 @@ class NativeRuntimeStatus {
   final int sdkInt;
 
   /// Planned deployment target, kept distinct from the installed core.
-  String get bootstrapCoreLabel =>
-      dshBootstrapVersion.isEmpty ? 'DSH' : 'DSH v$dshBootstrapVersion';
+  String get bootstrapCoreLabel => formatBootstrapCoreLabel();
 
-  /// True when the thin APK requires downloading container/DSH bundles online.
+  /// Planned deployment target formatted for [descriptor] / [kernel]
+  /// (defaults to [kDefaultAgentKernel]).
+  String formatBootstrapCoreLabel({
+    AgentKernelPort? kernel,
+    KernelRuntimeDescriptor? descriptor,
+  }) {
+    final resolved =
+        descriptor ?? kernel?.descriptor ?? kDefaultAgentKernel.descriptor;
+    return resolved.formatBootstrapCoreLabel(dshBootstrapVersion);
+  }
+
+  /// True when the thin APK requires downloading container/kernel bundles online.
   bool get requiresOnlineDownload => !hasBundledRuntimePayloads && runtimeDownloadBytes > 0;
 
   // Repair of an installed slot can also fetch a replacement rootfs. This
@@ -360,7 +383,7 @@ class NativeRuntimeStatus {
       activeSlot: activeSlot,
       lkgSlot: lkgSlot,
       canRollback: canRollback,
-      dshVersion: dshVersion ?? this.dshVersion,
+      dshVersion: dshVersion ?? _dshVersion,
       dshBootstrapVersion: dshBootstrapVersion,
       dshPrevVersion: dshPrevVersion,
       bridgeVersion: bridgeVersion,
@@ -2506,7 +2529,7 @@ class GrassBagNativeBridge {
   }
 
   // ---------------------------------------------------------------------------
-  // Apple Native UIKit / AppKit Menus, Alerts, Vision QR, Window Chrome & Mac DSH Discovery
+  // Apple Native UIKit / AppKit Menus, Alerts, Vision QR, Window Chrome & Mac Local Kernel Discovery
   // ---------------------------------------------------------------------------
 
   Future<String?> showAppleNativeContextMenu(Map<String, dynamic> payload) async {
@@ -2581,11 +2604,18 @@ class GrassBagNativeBridge {
     return res.map((k, v) => MapEntry(k.toString(), v));
   }
 
-  Future<Map<String, dynamic>> installMacDshCliCore() => _safeInvokeMap(
-        'mac.installCliCore',
-        null,
-        '仅 macOS 客户端支持本机一键安装 DSH 命令行核心',
-      );
+  Future<Map<String, dynamic>> installMacDshCliCore({
+    AgentKernelPort? kernel,
+    KernelRuntimeDescriptor? descriptor,
+  }) {
+    final resolved =
+        descriptor ?? kernel?.descriptor ?? kDefaultAgentKernel.descriptor;
+    return _safeInvokeMap(
+      'mac.installCliCore',
+      null,
+      resolved.formatMacCliInstallUnsupportedMessage(),
+    );
+  }
 }
 
 class IncomingSharedPayload {

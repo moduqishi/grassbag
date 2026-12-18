@@ -1253,7 +1253,7 @@ export const LEGACY_KERNEL_DSH_IMPORT_ALLOWLIST = new Map([
 ]);
 
 /**
- * 三期清理前尚未迁移的既有文件按字面量精确登记白名单（按文件+字面量收紧，
+ * 尚未迁移的既有文件按字面量精确登记白名单（按文件+字面量收紧，
  * 既保护当前 main CI，又防止白名单文件新增任何新的私有协议耦合）。
  */
 export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
@@ -1261,21 +1261,14 @@ export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
     'app/lib/ui/chat/composer_bar.dart',
     {
       literals: new Set(['ui-conversation']),
-      reason: '三期待收口：读取对话偏好命名空间待迁移至 KernelSettingsPort',
-    },
-  ],
-  [
-    'app/lib/ui/chat/turn_process_widget.dart',
-    {
-      literals: new Set(['@deepseek-ai/dsh', 'ui-chat']),
-      reason: '三期待收口：注释中提及上游包名，待清理',
+      reason: '待收口：读取对话偏好命名空间待迁移至 KernelSettingsPort',
     },
   ],
   [
     'app/lib/ui/settings/settings_page.dart',
     {
       literals: new Set(['@deepseek-ai/dsh', 'mcp-manager', 'agent-loop', '~/.dsh/']),
-      reason: '三期待收口：主设置页残留命名空间/安装提示待迁移至 AgentKernelPort',
+      reason: '待收口：主设置页残留命名空间/安装提示待迁移至 AgentKernelPort',
     },
   ],
 ]);

@@ -1,7 +1,10 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/kernel/agent_kernel_port.dart';
 import 'package:grassbag/kernel/dsh/dsh_auth_policy.dart';
 import 'package:grassbag/kernel/dsh/dsh_bundle_policy.dart';
@@ -13,10 +16,12 @@ import 'package:grassbag/kernel/dsh/dsh_schema_normalizer.dart';
 import 'package:grassbag/kernel/dsh/dsh_settings_port.dart';
 import 'package:grassbag/kernel/kernel_models.dart';
 import 'package:grassbag/services/diagnostics_report.dart';
+import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart'
-    show DshSettingsNamespace, PluginItem;
+    show ActiveCordisRunRequest, DshSettingsNamespace, PluginItem, appProvider;
 import 'package:grassbag/state/dsh_catalog.dart' as compat_catalog;
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/chat/turn_process_widget.dart';
 import 'package:grassbag/ui/features/plugin_detail_page.dart';
 import 'package:grassbag/ui/sdui/schemastery_form.dart';
 import 'package:grassbag/ui/web/web_ssl_utils.dart';
@@ -31,6 +36,8 @@ class _MockAltKernelAdapter implements AgentKernelPort {
         kernelId: 'alt-agent',
         displayName: 'Alt Agent Runtime',
         shortName: 'AltAgent',
+        versionSpec: '@acme/alt-agent',
+        defaultCoreVersion: '1.4.0-alt',
         configPathHint: '~/.alt-agent/config.toml',
         installGuide: 'brew install alt-agent',
         bridgePackageName: 'alt-bridge',
@@ -135,6 +142,18 @@ void main() {
       expect(adapter.descriptor, equals(kDshRuntimeDescriptor));
       expect(adapter.descriptor.kernelId, 'dsh');
       expect(adapter.descriptor.effectiveShortName, 'DSH');
+      expect(adapter.defaultCoreVersion, '0.2.2-rc.5');
+      expect(adapter.signInActionLabel, '重新登录 DeepSeek');
+      expect(adapter.formatBootstrapCoreLabel(), 'DSH');
+      expect(adapter.formatBootstrapCoreLabel('0.3.0-rc.2'), 'DSH v0.3.0-rc.2');
+      expect(
+        adapter.formatMacCliInstallUnsupportedMessage(),
+        '仅 macOS 客户端支持本机一键安装 DSH 命令行核心',
+      );
+      expect(
+        adapter.formatWaitingInteractionLabel(InteractionKind.runtimeModuleApproval),
+        '等待确认动态扩展运行…',
+      );
       expect(adapter.descriptor.configPathHint, isNotEmpty);
       expect(adapter.descriptor.configDirHint, '~/.dsh');
       expect(adapter.descriptor.effectiveLanTokenPathHint, '~/.dsh/gbridge-lan-token');
@@ -152,6 +171,14 @@ void main() {
 
       const AgentKernelPort altPort = _MockAltKernelAdapter();
       expect(altPort.descriptor.configDirHint, '~/.alt-agent');
+      expect(altPort.defaultCoreVersion, '1.4.0-alt');
+      expect(altPort.signInActionLabel, '重新登录 AltAgent');
+      expect(altPort.formatBootstrapCoreLabel(), 'AltAgent');
+      expect(altPort.formatBootstrapCoreLabel('2.0.0'), 'AltAgent v2.0.0');
+      expect(
+        altPort.formatMacCliInstallUnsupportedMessage(),
+        '仅 macOS 客户端支持本机一键安装 AltAgent 命令行核心',
+      );
       expect(altPort.lanTokenPathHint, '~/.alt-agent/lan-token');
       expect(altPort.presetPatchYamlPlaceholder, contains('alt-preset'));
       expect(altPort.isBridgePlugin('alt-bridge'), isTrue);
@@ -160,9 +187,12 @@ void main() {
       const minimalDescriptor = KernelRuntimeDescriptor(
         kernelId: 'bare',
         displayName: 'Bare Runtime',
+        versionSpec: '@acme/bare-core@2.5.1',
         configPathHint: '~/.bare/config.json',
         installGuide: 'bare init',
       );
+      expect(minimalDescriptor.effectiveDefaultCoreVersion, '2.5.1');
+      expect(minimalDescriptor.signInActionLabel, '重新登录 Bare Runtime');
       expect(minimalDescriptor.effectiveLanTokenPathHint, '~/.bare/config.json');
       expect(minimalDescriptor.effectivePresetPatchYamlPlaceholder, contains('preset-my-agent'));
       expect(minimalDescriptor.isBridgePlugin('dsh-gbridge'), isFalse);
@@ -1046,16 +1076,134 @@ void main() {
     });
   });
 
-  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4)', () {
-    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) guarded files: kernel-agnostic contracts,
-    /// core state/models, settings/model UI, sheets, presets/plugin detail, web auth,
-    /// inbox, and diagnostics redaction.
+  group('Phase 4 (R4-A5) turn_process_widget & native_bridge kernel decoupling', () {
+    test('NativeRuntimeStatus and GrassBagNativeBridge delegate labels & fallback version to AgentKernelPort', () async {
+      // Default DSH descriptor preserves 100% existing behavior
+      const defaultStatus = NativeRuntimeStatus();
+      expect(defaultStatus.dshVersion, '0.2.2-rc.5');
+      expect(defaultStatus.bootstrapCoreLabel, 'DSH');
+      expect(
+        const NativeRuntimeStatus(dshBootstrapVersion: '0.3.0-rc.2').bootstrapCoreLabel,
+        'DSH v0.3.0-rc.2',
+      );
+      expect(
+        defaultStatus == const NativeRuntimeStatus(dshVersion: '0.2.2-rc.5'),
+        isTrue,
+      );
+      expect(
+        defaultStatus.hashCode,
+        const NativeRuntimeStatus(dshVersion: '0.2.2-rc.5').hashCode,
+      );
+
+      // Custom non-DSH kernel produces zero DSH copy or version fallback leakage
+      const AgentKernelPort altPort = _MockAltKernelAdapter();
+      final altStatus = NativeRuntimeStatus.fromMap(
+        const {'dshBootstrapVersion': '2.1.0'},
+        kernel: altPort,
+      );
+      expect(altStatus.dshVersion, '1.4.0-alt');
+      expect(altStatus.formatBootstrapCoreLabel(kernel: altPort), 'AltAgent v2.1.0');
+      expect(
+        const NativeRuntimeStatus().formatBootstrapCoreLabel(kernel: altPort),
+        'AltAgent',
+      );
+      expect(altStatus.copyWith(engineRunning: true).dshVersion, '1.4.0-alt');
+
+      final prevPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      try {
+        final defaultErr = await GrassBagNativeBridge.instance.installMacDshCliCore();
+        expect(defaultErr['ok'], isFalse);
+        expect(defaultErr['error'], '仅 macOS 客户端支持本机一键安装 DSH 命令行核心');
+
+        final altErr = await GrassBagNativeBridge.instance.installMacDshCliCore(
+          kernel: altPort,
+        );
+        expect(altErr['ok'], isFalse);
+        expect(altErr['error'], '仅 macOS 客户端支持本机一键安装 AltAgent 命令行核心');
+        expect(altErr['error'].toString().contains('DSH'), isFalse);
+      } finally {
+        debugDefaultTargetPlatformOverride = prevPlatform;
+      }
+    });
+
+    testWidgets('TurnView delegates error sign-in action and waiting labels to active AgentKernelPort', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(appProvider.notifier);
+
+      const errorTurn = NormalizedTurn(
+        turnId: 'turn-auth-err',
+        status: 'error',
+        errorCode: 'account_signed_out',
+        errorMessage: 'account_signed_out',
+        userMessage: null,
+        steps: [],
+        assistantText: '',
+      );
+
+      Widget buildHarness(NormalizedTurn turn) {
+        return UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: TurnView(
+                  turn: turn,
+                  onOpenTerminal: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Default DSH kernel renders existing DSH sign-in button copy identically
+      await tester.pumpWidget(buildHarness(errorTurn));
+      await tester.pump();
+      expect(find.text('重新登录 DeepSeek'), findsOneWidget);
+
+      // Switching state.kernel to a custom non-DSH kernel updates button label with zero DSH/DeepSeek residual
+      ctrl.state = ctrl.state.copyWith(kernel: const _MockAltKernelAdapter());
+      await tester.pump();
+      expect(find.text('重新登录 AltAgent'), findsOneWidget);
+      expect(find.text('重新登录 DeepSeek'), findsNothing);
+
+      // Runtime module approval pause routes through InteractionKind.runtimeModuleApproval
+      const streamingTurn = NormalizedTurn(
+        turnId: 'turn-runtime-mod',
+        status: 'streaming',
+        userMessage: null,
+        steps: [],
+        assistantText: '',
+      );
+      ctrl.state = ctrl.state.copyWith(
+        isStreaming: true,
+        activeCordisRequest: const ActiveCordisRunRequest(
+          interactionId: 'int-alt-1',
+          pluginName: 'alt-mod',
+          summary: '运行扩展模块',
+          codePreview: '',
+        ),
+      );
+      await tester.pumpWidget(buildHarness(streamingTurn));
+      await tester.pump();
+      expect(find.text('等待确认动态扩展运行…'), findsOneWidget);
+    });
+  });
+
+  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4 + R4-A5)', () {
+    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) + Phase 4 (R4-A5) guarded files:
+    /// kernel-agnostic contracts, core state/models, settings/model UI, sheets,
+    /// presets/plugin detail, web auth, inbox, diagnostics, turn_process_widget,
+    /// and native_bridge.
     ///
-    /// Remaining Phase 3 follow-up files (deferred until parallel UI/bot:dot branches settle):
+    /// Remaining follow-up files (Rule 5 allowlist compressed to 2 entries):
     ///   - [ ] `lib/ui/chat/composer_bar.dart`
-    ///   - [ ] `lib/ui/chat/turn_process_widget.dart`
     ///   - [ ] `lib/ui/settings/settings_page.dart`
-    ///   - [ ] `lib/ui/features/plugins_center_page.dart`
+    ///   - [x] `lib/ui/chat/turn_process_widget.dart`
+    ///   - [x] `lib/services/native_bridge.dart`
     ///   - [x] `lib/ui/features/presets_manager_page.dart`
     ///   - [x] `lib/ui/features/plugin_detail_page.dart`
     ///   - [x] `lib/ui/common/grassbag_sheets.dart`
@@ -1073,11 +1221,13 @@ void main() {
       'lib/ui/settings/dsh_settings_sheets.dart',
       'lib/ui/common/grassbag_sheets.dart',
       'lib/ui/common/pending_inbox_sheet.dart',
+      'lib/ui/chat/turn_process_widget.dart',
       'lib/ui/features/presets_manager_page.dart',
       'lib/ui/features/plugin_detail_page.dart',
       'lib/ui/web/remote_web_login_page.dart',
       'lib/ui/web/web_ssl_utils.dart',
       'lib/services/diagnostics_report.dart',
+      'lib/services/native_bridge.dart',
     ];
 
     const forbiddenProtocolLiterals = [
@@ -1129,7 +1279,7 @@ void main() {
       }
     });
 
-    test('kernel contracts and decoupled Phase 2/3 UI/service/model files never import concrete DSH adapters', () {
+    test('kernel contracts and decoupled Phase 2/3/4 UI/service/model files never import concrete DSH adapters', () {
       for (final relPath in const [
         'lib/kernel/agent_kernel_port.dart',
         'lib/kernel/kernel_models.dart',
@@ -1140,11 +1290,13 @@ void main() {
         'lib/ui/settings/dsh_settings_sheets.dart',
         'lib/ui/common/grassbag_sheets.dart',
         'lib/ui/common/pending_inbox_sheet.dart',
+        'lib/ui/chat/turn_process_widget.dart',
         'lib/ui/features/presets_manager_page.dart',
         'lib/ui/features/plugin_detail_page.dart',
         'lib/ui/web/remote_web_login_page.dart',
         'lib/ui/web/web_ssl_utils.dart',
         'lib/services/diagnostics_report.dart',
+        'lib/services/native_bridge.dart',
       ]) {
         final content = resolveAppFile(relPath);
         expect(
@@ -1153,6 +1305,23 @@ void main() {
           reason: '$relPath must program strictly against AgentKernelPort and never import kernel/dsh/.',
         );
       }
+    });
+
+    test('turn_process_widget and native_bridge avoid hardcoded DSH display copy while keeping native channel contracts', () {
+      final turnWidgetSrc = resolveAppFile('lib/ui/chat/turn_process_widget.dart');
+      expect(turnWidgetSrc.contains('重新登录 DeepSeek'), isFalse);
+      expect(turnWidgetSrc.contains("'cordis'"), isFalse);
+      expect(turnWidgetSrc.contains('signInActionLabel'), isTrue);
+      expect(turnWidgetSrc.contains('formatWaitingInteractionLabel'), isTrue);
+
+      final nativeBridgeSrc = resolveAppFile('lib/services/native_bridge.dart');
+      expect(nativeBridgeSrc.contains("'DSH'"), isFalse);
+      expect(nativeBridgeSrc.contains("'DSH v"), isFalse);
+      expect(nativeBridgeSrc.contains("'0.2.2-rc.5'"), isFalse);
+      expect(nativeBridgeSrc.contains('安装 DSH 命令行核心'), isFalse);
+      // Native MethodChannel contracts MUST remain intact
+      expect(nativeBridgeSrc.contains("'mac.discoverLocalDsh'"), isTrue);
+      expect(nativeBridgeSrc.contains("'mac.installCliCore'"), isTrue);
     });
 
     test('plugin_detail_page never hardcodes bridge package identifier directly', () {

@@ -777,13 +777,14 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
   }
 });
 
-test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4 decoupled files and rejects re-introduced literals', () => {
+test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4/R4-A5 decoupled files and rejects re-introduced literals', () => {
   const remaining = [...LEGACY_KERNEL_LITERAL_ALLOWLIST.keys()].sort();
   assert.deepEqual(remaining, [
     'app/lib/ui/chat/composer_bar.dart',
-    'app/lib/ui/chat/turn_process_widget.dart',
     'app/lib/ui/settings/settings_page.dart',
   ]);
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/ui/chat/turn_process_widget.dart'), false);
+  assert.equal(LEGACY_KERNEL_LITERAL_ALLOWLIST.has('app/lib/services/native_bridge.dart'), false);
 
   const dir = createValidRepoFixture();
   try {
@@ -811,6 +812,16 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4 decoupled files and rejects
       dir,
       'app/lib/state/domain_models.dart',
       "/// @deepseek-ai/dsh mcp-manager\nclass DomainModel {}\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/chat/turn_process_widget.dart',
+      "/// @deepseek-ai/dsh-client-ui-chat\nclass TurnProcessWidget {}\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/services/native_bridge.dart',
+      "const pkg = '@deepseek-ai/dsh';\n",
     );
 
     const violations = checkKernelBoundary(dir);
@@ -842,6 +853,21 @@ test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4 decoupled files and rejects
     assert.ok(
       violations.some(
         (v) => v.file === 'app/lib/state/domain_models.dart' && /mcp-manager/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/chat/turn_process_widget.dart' && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/chat/turn_process_widget.dart' && /ui-chat/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/services/native_bridge.dart' && /@deepseek-ai\/dsh/.test(v.message),
       ),
     );
   } finally {

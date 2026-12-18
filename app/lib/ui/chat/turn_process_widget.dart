@@ -17183,6 +17183,7 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
   late bool _softWrap;
   bool _showSearch = false;
   bool _copiedFlash = false;
+  int _privateCopyAttempt = 0;
   Timer? _copyTimer;
   double _fontSize = 12.2;
   String _searchQuery = '';
@@ -17247,6 +17248,45 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
         curve: Curves.easeOutCubic,
       );
     }
+  }
+
+  Future<void> _copyCode() async {
+    if (!mounted) return;
+    final privateScopeIsLive = widget.privateExportAlive;
+    final route = privateScopeIsLive == null ? null : ModalRoute.of(context);
+    bool isLive() => mounted &&
+        (privateScopeIsLive == null ||
+            (route?.isCurrent == true && privateScopeIsLive()));
+
+    if (!isLive()) return;
+    HapticFeedback.selectionClick();
+    if (!isLive()) return;
+    if (privateScopeIsLive == null) {
+      // Ordinary viewers keep their immediate feedback.
+      unawaited(Clipboard.setData(ClipboardData(text: widget.code)));
+    } else {
+      final attempt = ++_privateCopyAttempt;
+      bool canReport() => attempt == _privateCopyAttempt && isLive();
+      try {
+        await Clipboard.setData(ClipboardData(text: widget.code));
+      } catch (_) {
+        if (canReport()) {
+          _copyTimer?.cancel();
+          if (_copiedFlash) setState(() => _copiedFlash = false);
+          ref.read(appProvider.notifier).showToast('复制失败', tone: ToastTone.warn);
+        }
+        return;
+      }
+      // A submitted system write cannot be undone. Ignore only stale feedback.
+      if (!canReport()) return;
+    }
+
+    ref.read(appProvider.notifier).showToast('已复制代码');
+    _copyTimer?.cancel();
+    setState(() => _copiedFlash = true);
+    _copyTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _copiedFlash = false);
+    });
   }
 
   Future<void> _exportCode() async {
@@ -17693,16 +17733,7 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
                 height: 38,
                 tier: tier,
                 insideGlass: true,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  Clipboard.setData(ClipboardData(text: widget.code));
-                  ref.read(appProvider.notifier).showToast('已复制代码');
-                  _copyTimer?.cancel();
-                  setState(() => _copiedFlash = true);
-                  _copyTimer = Timer(const Duration(milliseconds: 1600), () {
-                    if (mounted) setState(() => _copiedFlash = false);
-                  });
-                },
+                onTap: _copyCode,
               ),
             ),
           ],

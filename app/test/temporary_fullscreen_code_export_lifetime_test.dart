@@ -35,6 +35,8 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final calls = <MethodCall>[];
+  final clipboardWrites = <String>[];
+  Completer<void>? clipboardReply;
   late _ScopeController controller;
   late ProviderContainer container;
   bool acceptFile = true;
@@ -42,6 +44,8 @@ void main() {
 
   setUp(() {
     calls.clear();
+    clipboardWrites.clear();
+    clipboardReply = null;
     acceptFile = true;
     delayedFileReply = null;
     SharedPreferences.setMockInitialValues({});
@@ -55,6 +59,13 @@ void main() {
       final delayed = delayedFileReply;
       return delayed != null ? await delayed.future : acceptFile;
     });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboardWrites.add((call.arguments as Map)['text'] as String);
+        await clipboardReply?.future;
+      }
+      return null;
+    });
     controller = _ScopeController();
     container = ProviderContainer(
         overrides: [appProvider.overrideWith((_) => controller)]);
@@ -63,6 +74,7 @@ void main() {
   });
 
   tearDown(() {
+    messenger.setMockMethodCallHandler(SystemChannels.platform, null);
     messenger.setMockMethodCallHandler(_native, null);
     messenger.setMockMethodCallHandler(_events, null);
     GrassBagController.disableAutoAppUpdateCheck = false;
@@ -105,6 +117,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('分享 / 导出'), findsOneWidget);
   }
+
+  final copy = find.text('复制代码');
+  final copied = find.text('已复制');
+
+  VoidCallback currentCopyAction(WidgetTester tester) => tester
+      .widget<GrassBagPrimaryGlassButton>(find.ancestor(
+        of: copy,
+        matching: find.byType(GrassBagPrimaryGlassButton),
+      ))
+      .onTap!;
 
   for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
     final variant = TargetPlatformVariant.only(platform);
@@ -239,5 +261,116 @@ void main() {
       expect(calls.first.arguments['filename'], 'grassbag-snippet.py');
       expect(calls.every((c) => c.arguments['temporary'] == null), isTrue);
     }, variant: variant);
+
+    testWidgets(
+        '$platform copy guard: old same-ID generation does not dispatch',
+        (tester) async {
+      await mountViewer(tester, true);
+      final stale = currentCopyAction(tester);
+      controller.showScope('fixture', temporary: true);
+      stale();
+      await tester.pump(const Duration(seconds: 5));
+      expect(clipboardWrites, isEmpty);
+      expect(container.read(appProvider).toast?.text, isNot('已复制代码'));
+    }, variant: variant);
+
+    testWidgets(
+        '$platform copy guard: popped view cannot dispatch before disposal',
+        (tester) async {
+      await mountViewer(tester, true);
+      final stale = currentCopyAction(tester);
+      grassBagNavigatorKey.currentState!.pop();
+      expect(copy, findsOneWidget);
+      stale();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 5));
+      expect(clipboardWrites, isEmpty);
+    }, variant: variant);
+
+    testWidgets(
+        '$platform copy guard: no early success or late feedback after exit',
+        (tester) async {
+      final pending = Completer<void>();
+      clipboardReply = pending;
+      await mountViewer(tester, true);
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      final early = container.read(appProvider).toast?.text;
+      controller.showScope('after-copy', temporary: false);
+      pending.complete();
+      await tester.pumpAndSettle();
+      final late = container.read(appProvider).toast?.text;
+      await tester.pump(const Duration(seconds: 5));
+      expect(clipboardWrites, hasLength(1));
+      expect(early, isNot('已复制代码'));
+      expect(late, isNot('已复制代码'));
+      expect(copied, findsNothing);
+    }, variant: variant);
+
+    for (final temporary in [false, true]) {
+      testWidgets(
+          '$platform copy guard: active temporary=$temporary can copy',
+          (tester) async {
+        await mountViewer(tester, temporary);
+        await tester.tap(copy);
+        await tester.pumpAndSettle();
+        expect(clipboardWrites.single, contains('print(17)'));
+        expect(container.read(appProvider).toast?.text, '已复制代码');
+        expect(copied, findsOneWidget);
+        await tester.pump(const Duration(seconds: 5));
+      }, variant: variant);
+    }
+
+    testWidgets('$platform copy: live refusal is not success', (tester) async {
+      final pending = Completer<void>();
+      clipboardReply = pending;
+      await mountViewer(tester, true);
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      pending.completeError(PlatformException(code: 'synthetic-copy-refused'));
+      await tester.pumpAndSettle();
+      expect(clipboardWrites, hasLength(1));
+      expect(container.read(appProvider).toast?.text, '复制失败');
+      expect(copied, findsNothing);
+      await tester.pump(const Duration(seconds: 5));
+    }, variant: variant);
+
+    for (final latestSucceeded in [false, true]) {
+      testWidgets(
+          '$platform copy: latest receipt wins (success=$latestSucceeded)',
+          (tester) async {
+        final older = Completer<void>();
+        final newer = Completer<void>();
+        await mountViewer(tester, true);
+        clipboardReply = older;
+        await tester.tap(copy);
+        await tester.pump();
+        clipboardReply = newer;
+        await tester.tap(copy);
+        await tester.pump();
+        expect(clipboardWrites, hasLength(2));
+        expect(copied, findsNothing);
+
+        void finish(Completer<void> receipt, {required bool succeeded}) {
+          if (succeeded) {
+            receipt.complete();
+          } else {
+            receipt.completeError(PlatformException(code: 'synthetic-copy-refused'));
+          }
+        }
+
+        final expected = latestSucceeded ? '已复制代码' : '复制失败';
+        finish(newer, succeeded: latestSucceeded);
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).toast?.text, expected);
+        expect(copied, latestSucceeded ? findsOneWidget : findsNothing);
+        finish(older, succeeded: !latestSucceeded);
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).toast?.text, expected);
+        expect(copied, latestSucceeded ? findsOneWidget : findsNothing);
+        expect(clipboardWrites, hasLength(2)); // No undo or clipboard clearing.
+        await tester.pump(const Duration(seconds: 5));
+      }, variant: variant);
+    }
   }
 }

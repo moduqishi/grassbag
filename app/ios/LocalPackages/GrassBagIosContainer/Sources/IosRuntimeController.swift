@@ -405,6 +405,8 @@ public final class IosRuntimeController {
     }
     let mainNested = Bundle.main.bundleURL.appendingPathComponent("GrassBagIosRuntime.bundle/\(filename)")
     if fm.fileExists(atPath: mainNested.path) { return mainNested }
+    let mainRuntimeNested = Bundle.main.bundleURL.appendingPathComponent("GrassBagIosRuntime.bundle/runtime/\(filename)")
+    if fm.fileExists(atPath: mainRuntimeNested.path) { return mainRuntimeNested }
     return nil
   }
 
@@ -815,44 +817,29 @@ public final class IosRuntimeController {
     }
   }
 
+  private func availableDiskBytes(for url: URL) -> Int64? {
+    if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+       let cap = vals.volumeAvailableCapacityForImportantUsage,
+       cap > 0 {
+      return cap
+    }
+    if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+       let cap = vals.volumeAvailableCapacity,
+       cap > 0 {
+      return Int64(cap)
+    }
+    return nil
+  }
+
   private func candidateUrlsForArtifact(item: [String: Any], manifest: [String: Any]) -> [URL] {
-    let filename = (item["filename"] as? String) ?? ""
-    let repo = (manifest["githubRepo"] as? String) ?? "moduqishi/grassbag"
-    let tag = (manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1"
-    let directUrl = "https://github.com/\(repo)/releases/download/\(tag)/\(filename)"
-
     stateLock.lock()
-    let custom = customMirrorUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    let custom = customMirrorUrl
     stateLock.unlock()
-
-    var rawUrls: [String] = []
-    if !custom.isEmpty {
-      let clean = custom.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      if clean.contains("/releases/download/") || clean.hasPrefix("http://127.0.0.1:") {
-        rawUrls.append("\(clean)/\(filename)")
-      } else {
-        rawUrls.append("\(clean)/\(directUrl)")
-      }
-    }
-    if let urls = item["urls"] as? [String] {
-      rawUrls.append(contentsOf: urls)
-    } else {
-      rawUrls.append("https://gh-proxy.com/\(directUrl)")
-      rawUrls.append("https://ghfast.top/\(directUrl)")
-      rawUrls.append(directUrl)
-    }
-
-    var out: [URL] = []
-    var seen = Set<String>()
-    for s in rawUrls {
-      guard seen.insert(s).inserted, let u = URL(string: s) else { continue }
-      let scheme = (u.scheme ?? "").lowercased()
-      let isLoopbackHttp = (scheme == "http" && (u.host == "127.0.0.1" || u.host == "localhost"))
-      if scheme == "https" || isLoopbackHttp {
-        out.append(u)
-      }
-    }
-    return out
+    return IosRuntimeDownloadPolicy.candidateUrlsForArtifact(
+      item: item,
+      manifest: manifest,
+      customMirrorUrl: custom
+    )
   }
 
   private func acquireArtifactArchive(
@@ -867,6 +854,8 @@ public final class IosRuntimeController {
           let filename = item["filename"] as? String, !filename.isEmpty else {
       throw IosArchiveError.fileNotFound(key)
     }
+    let releaseTag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
     let expectedSha = ((item["sha256"] as? String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let expectedBytes = (item["bytes"] as? NSNumber)?.int64Value ?? 0
@@ -899,231 +888,500 @@ public final class IosRuntimeController {
     let partFile = cacheRoot.appendingPathComponent("\(filename).part")
 
     if fm.fileExists(atPath: destFile.path) {
-      if (try? IosTarGzExtractor.sha256Hex(of: destFile)) == expectedSha {
+      let cachedSize = (try? fm.attributesOfItem(atPath: destFile.path)[.size] as? NSNumber)?.int64Value ?? 0
+      if (expectedBytes <= 0 || cachedSize == expectedBytes),
+         (try? IosTarGzExtractor.sha256Hex(of: destFile)) == expectedSha {
+        try? fm.removeItem(at: partFile)
         return destFile
       }
       try? fm.removeItem(at: destFile)
     }
 
-    let urls = candidateUrlsForArtifact(item: item, manifest: manifest)
-    guard !urls.isEmpty else {
-      throw IosArchiveError.decompressionFailed("无可用的 HTTPS 下载源：\(filename)")
+    if expectedBytes > 0 {
+      let existingPartBytes: Int64
+      if fm.fileExists(atPath: partFile.path),
+         let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value,
+         sz > 0 && sz <= expectedBytes {
+        existingPartBytes = sz
+      } else {
+        existingPartBytes = 0
+      }
+      let headroomBytes: Int64 = 32 * 1024 * 1024
+      let neededBytes = max(0, expectedBytes - existingPartBytes) + headroomBytes
+      if let availableBytes = availableDiskBytes(for: cacheRoot), availableBytes < neededBytes {
+        let reqMB = max(1, (neededBytes + 1024 * 1024 - 1) / (1024 * 1024))
+        let availMB = max(0, availableBytes / (1024 * 1024))
+        throw IosDownloadError.insufficientDiskSpace(requiredMB: reqMB, availableMB: availMB)
+      }
     }
 
-    var lastErr: Error?
-    for candidateURL in urls {
+    let urls = candidateUrlsForArtifact(item: item, manifest: manifest)
+    guard !urls.isEmpty else {
+      throw IosDownloadError.noAvailableSource(filename: filename)
+    }
+
+    var failures: [(host: String, error: Error)] = []
+    for (idx, candidateURL) in urls.enumerated() {
       stateLock.lock()
       let cancelled = bootstrapCancelled
       stateLock.unlock()
       if cancelled {
-        throw NSError(domain: "GrassBagIosContainer", code: -999, userInfo: [NSLocalizedDescriptionKey: "已取消下载"])
+        throw IosDownloadError.cancelled
       }
 
-      do {
-        try downloadWithResume(
-          from: candidateURL,
-          partFile: partFile,
-          expectedTotalBytes: expectedBytes,
-          label: label,
-          pctStart: pctStart,
-          pctEnd: pctEnd - 2
-        )
+      let sourceLabel = IosRuntimeDownloadPolicy.shortSourceLabel(for: candidateURL)
+      let hostLabel = candidateURL.host ?? sourceLabel
+      var retriedResumedFromZero = false
+
+      while true {
+        let hadPartialBeforeAttempt = fm.fileExists(atPath: partFile.path)
+          && (((try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value ?? 0) > 0)
+
         emit("runtime_progress", [
-          "percent": pctEnd - 1,
-          "message": "正在校验 \(label) SHA-256…",
-          "stage": "verify_\(key)",
-          "canCancel": false,
+          "percent": max(1, pctStart),
+          "message": hadPartialBeforeAttempt
+            ? "正在连接 \(sourceLabel) 续传 \(label)…"
+            : "正在连接 \(sourceLabel) 下载 \(label)…",
+          "stage": "download",
+          "canCancel": true,
+          "currentMirror": sourceLabel,
         ])
-        if !expectedSha.isEmpty {
-          let actualSha = try IosTarGzExtractor.sha256Hex(of: partFile)
-          if actualSha != expectedSha {
-            try? fm.removeItem(at: partFile)
-            throw IosArchiveError.sha256Mismatch(expected: expectedSha, actual: actualSha)
+        appendLog("[grassbag-ios] 开始从 \(sourceLabel) (\(hostLabel)) 下载 \(filename)…")
+
+        do {
+          try downloadWithResume(
+            from: candidateURL,
+            partFile: partFile,
+            filename: filename,
+            releaseTag: releaseTag,
+            sourceLabel: sourceLabel,
+            expectedTotalBytes: expectedBytes,
+            label: label,
+            pctStart: pctStart,
+            pctEnd: pctEnd - 2
+          )
+          emit("runtime_progress", [
+            "percent": pctEnd - 1,
+            "message": "正在校验 \(label) SHA-256…",
+            "stage": "verify_\(key)",
+            "canCancel": false,
+          ])
+          if !expectedSha.isEmpty {
+            let actualSha = try IosTarGzExtractor.sha256Hex(of: partFile)
+            if actualSha != expectedSha {
+              try? fm.removeItem(at: partFile)
+              if hadPartialBeforeAttempt && !retriedResumedFromZero {
+                retriedResumedFromZero = true
+                appendLog("[grassbag-ios] \(sourceLabel) 断点续传校验异常，自动从零重新下载 \(filename)…")
+                continue
+              }
+              throw IosArchiveError.sha256Mismatch(expected: expectedSha, actual: actualSha)
+            }
           }
+          try? fm.removeItem(at: destFile)
+          try fm.moveItem(at: partFile, to: destFile)
+          appendLog("[grassbag-ios] 已通过 \(sourceLabel) 校验完成 \(filename)")
+          return destFile
+        } catch {
+          stateLock.lock()
+          let wasCancelled = bootstrapCancelled
+          stateLock.unlock()
+          if wasCancelled {
+            throw IosDownloadError.cancelled
+          }
+          if let dlErr = error as? IosDownloadError, dlErr == .cancelled {
+            throw dlErr
+          }
+          let classified: Error
+          if error is IosDownloadError || error is IosArchiveError {
+            classified = error
+          } else {
+            classified = IosRuntimeDownloadPolicy.classifyTransportError(error, host: hostLabel)
+          }
+          if let dlErr = classified as? IosDownloadError, dlErr.isDiskSpaceError {
+            throw dlErr
+          }
+          failures.append((host: hostLabel, error: classified))
+          appendLog("[grassbag-ios] 下载源 \(hostLabel) 失败：\(classified.localizedDescription)")
+          if idx < urls.count - 1 {
+            emit("runtime_progress", [
+              "percent": max(1, pctStart),
+              "message": "\(sourceLabel) 不可用，正在自动切换下一镜像源…",
+              "stage": "download",
+              "canCancel": true,
+            ])
+          }
+          break
         }
-        try? fm.removeItem(at: destFile)
-        try fm.moveItem(at: partFile, to: destFile)
-        return destFile
-      } catch {
-        lastErr = error
-        stateLock.lock()
-        let wasCancelled = bootstrapCancelled
-        stateLock.unlock()
-        if wasCancelled { throw error }
-        appendLog("[grassbag-ios] 下载源 \(candidateURL.host ?? "") 失败：\(error.localizedDescription)，尝试下一镜像…")
       }
     }
 
-    throw lastErr ?? IosArchiveError.decompressionFailed("下载 \(label) 失败")
+    throw IosRuntimeDownloadPolicy.summarizeMirrorFailures(failures, label: label, releaseTag: releaseTag)
   }
 
   private func downloadWithResume(
     from url: URL,
     partFile: URL,
+    filename: String,
+    releaseTag: String,
+    sourceLabel: String,
     expectedTotalBytes: Int64,
     label: String,
     pctStart: Int,
     pctEnd: Int
   ) throws {
-    let existingOffset: Int64
-    if fm.fileExists(atPath: partFile.path),
-       let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value,
-       sz > 0 && (expectedTotalBytes <= 0 || sz < expectedTotalBytes) {
-      existingOffset = sz
-    } else {
-      if existingOffsetNeededReset(partFile: partFile, expectedTotalBytes: expectedTotalBytes) {
-        return
-      }
-      try? fm.removeItem(at: partFile)
-      existingOffset = 0
-    }
+    let restartFile = partFile
+      .deletingLastPathComponent()
+      .appendingPathComponent("\(partFile.lastPathComponent).restart")
+    try? fm.removeItem(at: restartFile)
 
-    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
-    if existingOffset > 0 {
-      req.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
-    }
+    let host = url.host ?? sourceLabel
+    let expectGzip = IosRuntimeDownloadPolicy.expectsGzipMagic(for: filename)
+    var forceFreshAttempt = false
 
-    let sem = DispatchSemaphore(value: 0)
-    var streamError: Error?
-
-    final class StreamDelegate: NSObject, URLSessionDataDelegate {
-      let partFile: URL
-      let initialOffset: Int64
-      let expectedTotal: Int64
-      let onProgress: (Int64, Int64) -> Void
-      let onFinish: (Error?) -> Void
-      var handle: FileHandle?
-      var written: Int64 = 0
-      var totalBytes: Int64 = 0
-      var failed: Error?
-
-      init(
-        partFile: URL,
-        initialOffset: Int64,
-        expectedTotal: Int64,
-        onProgress: @escaping (Int64, Int64) -> Void,
-        onFinish: @escaping (Error?) -> Void
-      ) {
-        self.partFile = partFile
-        self.initialOffset = initialOffset
-        self.expectedTotal = expectedTotal
-        self.onProgress = onProgress
-        self.onFinish = onFinish
-      }
-
-      func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-      ) {
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-          let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-          failed = IosArchiveError.decompressionFailed("HTTP \(code)")
-          completionHandler(.cancel)
+    for attempt in 0..<2 {
+      let existingOffset: Int64
+      if !forceFreshAttempt,
+         fm.fileExists(atPath: partFile.path),
+         let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value,
+         sz > 0 {
+        if expectedTotalBytes > 0 && sz == expectedTotalBytes {
           return
         }
-        let fm = FileManager.default
-        do {
-          if http.statusCode == 206 && initialOffset > 0 {
-            handle = try FileHandle(forWritingTo: partFile)
-            try handle?.seekToEnd()
-            written = initialOffset
-            totalBytes = expectedTotal > 0 ? expectedTotal : (initialOffset + max(0, response.expectedContentLength))
-          } else {
-            try? fm.removeItem(at: partFile)
-            fm.createFile(atPath: partFile.path, contents: nil)
-            handle = try FileHandle(forWritingTo: partFile)
-            written = 0
-            totalBytes = expectedTotal > 0 ? expectedTotal : max(0, response.expectedContentLength)
+        if expectedTotalBytes > 0 && sz > expectedTotalBytes {
+          try? fm.removeItem(at: partFile)
+          existingOffset = 0
+        } else {
+          existingOffset = sz
+        }
+      } else {
+        existingOffset = 0
+      }
+
+      let useRestartStaging = fm.fileExists(atPath: partFile.path)
+        && (((try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value ?? 0) > 0)
+
+      var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+      req.setValue("GrassBag-iOS/1.0", forHTTPHeaderField: "User-Agent")
+      req.setValue("application/octet-stream, */*", forHTTPHeaderField: "Accept")
+      req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+      if existingOffset > 0 {
+        req.setValue("bytes=\(existingOffset)-", forHTTPHeaderField: "Range")
+      }
+
+      let sem = DispatchSemaphore(value: 0)
+      var streamError: Error?
+      var retryFromZeroOn416 = false
+      var wroteToRestartFile = false
+
+      final class StreamDelegate: NSObject, URLSessionDataDelegate {
+        let partFile: URL
+        let restartFile: URL
+        let useRestartStaging: Bool
+        let initialOffset: Int64
+        let expectedTotal: Int64
+        let host: String
+        let filename: String
+        let releaseTag: String
+        let expectGzip: Bool
+        let onProgress: (Int64, Int64) -> Void
+        let onFinish: (Error?, Bool, Bool) -> Void
+
+        var handle: FileHandle?
+        var activeWriteFile: URL?
+        var wroteToRestart = false
+        var written: Int64 = 0
+        var resumeOffset: Int64 = 0
+        var totalBytes: Int64 = 0
+        var redirectHops = 0
+        var magicBytes: [UInt8] = []
+        var failed: Error?
+        var received416 = false
+
+        init(
+          partFile: URL,
+          restartFile: URL,
+          useRestartStaging: Bool,
+          initialOffset: Int64,
+          expectedTotal: Int64,
+          host: String,
+          filename: String,
+          releaseTag: String,
+          expectGzip: Bool,
+          onProgress: @escaping (Int64, Int64) -> Void,
+          onFinish: @escaping (Error?, Bool, Bool) -> Void
+        ) {
+          self.partFile = partFile
+          self.restartFile = restartFile
+          self.useRestartStaging = useRestartStaging
+          self.initialOffset = initialOffset
+          self.expectedTotal = expectedTotal
+          self.host = host
+          self.filename = filename
+          self.releaseTag = releaseTag
+          self.expectGzip = expectGzip
+          self.onProgress = onProgress
+          self.onFinish = onFinish
+        }
+
+        func urlSession(
+          _ session: URLSession,
+          task: URLSessionTask,
+          willPerformHTTPRedirection response: HTTPURLResponse,
+          newRequest request: URLRequest,
+          completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+          redirectHops += 1
+          if redirectHops > IosRuntimeDownloadPolicy.maxRedirectHops {
+            failed = IosDownloadError.invalidResponse(host: host, reason: "下载重定向次数过多")
+            completionHandler(nil)
+            return
           }
-          completionHandler(.allow)
-        } catch {
-          failed = error
-          completionHandler(.cancel)
+          guard let currentURL = response.url ?? task.currentRequest?.url,
+                let nextURL = request.url,
+                IosRuntimeDownloadPolicy.isSafeRedirect(from: currentURL, to: nextURL) else {
+            failed = IosDownloadError.invalidResponse(host: host, reason: "拒绝不安全的降级或跨协议重定向")
+            completionHandler(nil)
+            return
+          }
+          var forwarded = request
+          forwarded.setValue("GrassBag-iOS/1.0", forHTTPHeaderField: "User-Agent")
+          forwarded.setValue("application/octet-stream, */*", forHTTPHeaderField: "Accept")
+          forwarded.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+          if initialOffset > 0 {
+            forwarded.setValue("bytes=\(initialOffset)-", forHTTPHeaderField: "Range")
+          }
+          completionHandler(forwarded)
+        }
+
+        func urlSession(
+          _ session: URLSession,
+          dataTask: URLSessionDataTask,
+          didReceive response: URLResponse,
+          completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+          guard let http = response as? HTTPURLResponse else {
+            failed = IosDownloadError.invalidResponse(host: host, reason: "未收到有效 HTTP 响应")
+            completionHandler(.cancel)
+            return
+          }
+          if http.statusCode == 416 && initialOffset > 0 {
+            received416 = true
+            completionHandler(.cancel)
+            return
+          }
+          guard http.statusCode == 200 || http.statusCode == 206 else {
+            failed = IosRuntimeDownloadPolicy.classifyHttpStatus(
+              http.statusCode,
+              host: host,
+              releaseTag: releaseTag,
+              artifactName: filename
+            )
+            completionHandler(.cancel)
+            return
+          }
+          if IosRuntimeDownloadPolicy.isHtmlContentType(http.value(forHTTPHeaderField: "Content-Type")) {
+            failed = IosDownloadError.invalidResponse(host: host, reason: "返回了 HTML 错误页")
+            completionHandler(.cancel)
+            return
+          }
+
+          let fm = FileManager.default
+          do {
+            if http.statusCode == 206 {
+              guard initialOffset > 0 else {
+                failed = IosDownloadError.invalidResponse(host: host, reason: "非续传请求意外收到 HTTP 206")
+                completionHandler(.cancel)
+                return
+              }
+              let cr = http.value(forHTTPHeaderField: "Content-Range")
+              guard IosRuntimeDownloadPolicy.validateContentRange(
+                cr,
+                expectedOffset: initialOffset,
+                expectedTotal: expectedTotal
+              ) else {
+                failed = IosDownloadError.invalidResponse(host: host, reason: "HTTP 206 Content-Range 校验不匹配")
+                completionHandler(.cancel)
+                return
+              }
+              if expectedTotal > 0 && response.expectedContentLength > 0
+                  && (initialOffset + response.expectedContentLength) != expectedTotal {
+                failed = IosDownloadError.invalidResponse(
+                  host: host,
+                  reason: "分片体积异常（\(initialOffset + response.expectedContentLength) / \(expectedTotal) 字节）"
+                )
+                completionHandler(.cancel)
+                return
+              }
+              handle = try FileHandle(forWritingTo: partFile)
+              try handle?.seekToEnd()
+              activeWriteFile = partFile
+              wroteToRestart = false
+              resumeOffset = initialOffset
+              written = initialOffset
+              totalBytes = expectedTotal > 0 ? expectedTotal : (initialOffset + max(0, response.expectedContentLength))
+            } else {
+              if expectedTotal > 0 && response.expectedContentLength > 0
+                  && response.expectedContentLength != expectedTotal {
+                failed = IosDownloadError.invalidResponse(
+                  host: host,
+                  reason: "返回文件大小异常（\(response.expectedContentLength) / \(expectedTotal) 字节）"
+                )
+                completionHandler(.cancel)
+                return
+              }
+              let target = useRestartStaging ? restartFile : partFile
+              try? fm.removeItem(at: target)
+              fm.createFile(atPath: target.path, contents: nil)
+              handle = try FileHandle(forWritingTo: target)
+              activeWriteFile = target
+              wroteToRestart = (target == restartFile)
+              resumeOffset = 0
+              written = 0
+              totalBytes = expectedTotal > 0 ? expectedTotal : max(0, response.expectedContentLength)
+            }
+            completionHandler(.allow)
+          } catch {
+            failed = IosRuntimeDownloadPolicy.classifyTransportError(error, host: host)
+            completionHandler(.cancel)
+          }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+          guard failed == nil else { return }
+          let hardMax = expectedTotal > 0 ? expectedTotal : IosRuntimeDownloadPolicy.maxArchiveBytes
+          if written + Int64(data.count) > hardMax {
+            failed = IosDownloadError.invalidResponse(host: host, reason: "下载数据超出预期安全上限")
+            dataTask.cancel()
+            return
+          }
+          if expectGzip && resumeOffset == 0 && magicBytes.count < 2 {
+            let needed = 2 - magicBytes.count
+            magicBytes.append(contentsOf: data.prefix(needed))
+            if magicBytes.count == 2 && !IosRuntimeDownloadPolicy.hasValidGzipMagic(magicBytes) {
+              try? handle?.close()
+              handle = nil
+              if let wf = activeWriteFile {
+                try? FileManager.default.removeItem(at: wf)
+              }
+              failed = IosDownloadError.invalidResponse(host: host, reason: "返回了非 gzip 数据（可能为镜像拦截页）")
+              dataTask.cancel()
+              return
+            }
+          }
+          do {
+            try handle?.write(contentsOf: data)
+            written += Int64(data.count)
+            onProgress(written, totalBytes)
+          } catch {
+            failed = IosRuntimeDownloadPolicy.classifyTransportError(error, host: host)
+            dataTask.cancel()
+          }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+          try? handle?.close()
+          handle = nil
+          if received416 {
+            onFinish(nil, true, false)
+            return
+          }
+          if let f = failed {
+            onFinish(f, false, wroteToRestart)
+            return
+          }
+          if let err = error {
+            onFinish(IosRuntimeDownloadPolicy.classifyTransportError(err, host: host), false, wroteToRestart)
+            return
+          }
+          if expectedTotal > 0 && written != expectedTotal {
+            if wroteToRestart, let wf = activeWriteFile {
+              try? FileManager.default.removeItem(at: wf)
+            }
+            onFinish(
+              IosDownloadError.invalidResponse(host: host, reason: "下载不完整（\(written) / \(expectedTotal) 字节）"),
+              false,
+              false
+            )
+            return
+          }
+          onFinish(nil, false, wroteToRestart)
         }
       }
 
-      func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard failed == nil else { return }
-        if written + Int64(data.count) > 512 * 1024 * 1024 {
-          failed = IosArchiveError.decompressionFailed("运行时下载超出 512 MiB 安全上限")
-          dataTask.cancel()
-          return
+      var lastReportTime = Date.distantPast
+      let delegate = StreamDelegate(
+        partFile: partFile,
+        restartFile: restartFile,
+        useRestartStaging: useRestartStaging,
+        initialOffset: existingOffset,
+        expectedTotal: expectedTotalBytes,
+        host: host,
+        filename: filename,
+        releaseTag: releaseTag,
+        expectGzip: expectGzip,
+        onProgress: { [weak self] cur, tot in
+          guard let self else { return }
+          let now = Date()
+          if now.timeIntervalSince(lastReportTime) < 0.18 && cur < tot { return }
+          lastReportTime = now
+          let ratio = tot > 0 ? min(1.0, Double(cur) / Double(tot)) : 0.5
+          let pct = pctStart + Int(Double(max(1, pctEnd - pctStart)) * ratio)
+          let curMb = String(format: "%.1f", Double(cur) / (1024.0 * 1024.0))
+          let totMb = tot > 0 ? String(format: "%.1f", Double(tot) / (1024.0 * 1024.0)) : "?"
+          self.emit("runtime_progress", [
+            "percent": min(99, max(1, pct)),
+            "message": "正在从 \(sourceLabel) 下载 \(label)（\(curMb) / \(totMb) MB）…",
+            "stage": "download",
+            "canCancel": true,
+            "currentMirror": sourceLabel,
+          ])
+        },
+        onFinish: { err, is416, usedRestart in
+          streamError = err
+          retryFromZeroOn416 = is416
+          wroteToRestartFile = usedRestart
+          sem.signal()
         }
-        do {
-          try handle?.write(contentsOf: data)
-          written += Int64(data.count)
-          onProgress(written, totalBytes)
-        } catch {
-          failed = error
-          dataTask.cancel()
+      )
+
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.timeoutIntervalForRequest = 25
+      cfg.timeoutIntervalForResource = 900
+      let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+      defer { session.finishTasksAndInvalidate() }
+
+      let task = session.dataTask(with: req)
+      stateLock.lock()
+      activeDownloadTask = task
+      stateLock.unlock()
+      task.resume()
+      sem.wait()
+
+      stateLock.lock()
+      if activeDownloadTask === task { activeDownloadTask = nil }
+      stateLock.unlock()
+
+      if retryFromZeroOn416 && attempt == 0 {
+        try? fm.removeItem(at: restartFile)
+        forceFreshAttempt = true
+        appendLog("[grassbag-ios] \(sourceLabel) 返回 HTTP 416，正在保留原断点并尝试从零下载 \(filename)…")
+        continue
+      }
+
+      if let err = streamError {
+        if wroteToRestartFile {
+          try? fm.removeItem(at: restartFile)
         }
+        throw err
       }
 
-      func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        try? handle?.close()
-        handle = nil
-        onFinish(failed ?? error)
+      if wroteToRestartFile && fm.fileExists(atPath: restartFile.path) {
+        try? fm.removeItem(at: partFile)
+        try fm.moveItem(at: restartFile, to: partFile)
       }
+      return
     }
-
-    var lastReportTime = Date.distantPast
-    let delegate = StreamDelegate(
-      partFile: partFile,
-      initialOffset: existingOffset,
-      expectedTotal: expectedTotalBytes,
-      onProgress: { [weak self] cur, tot in
-        guard let self else { return }
-        let now = Date()
-        if now.timeIntervalSince(lastReportTime) < 0.18 && cur < tot { return }
-        lastReportTime = now
-        let ratio = tot > 0 ? min(1.0, Double(cur) / Double(tot)) : 0.5
-        let pct = pctStart + Int(Double(max(1, pctEnd - pctStart)) * ratio)
-        let curMb = String(format: "%.1f", Double(cur) / (1024.0 * 1024.0))
-        let totMb = tot > 0 ? String(format: "%.1f", Double(tot) / (1024.0 * 1024.0)) : "?"
-        self.emit("runtime_progress", [
-          "percent": min(99, max(1, pct)),
-          "message": "正在下载 \(label)（\(curMb) / \(totMb) MB）…",
-          "stage": "download",
-          "canCancel": true,
-        ])
-      },
-      onFinish: { err in
-        streamError = err
-        sem.signal()
-      }
-    )
-
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 30
-    cfg.timeoutIntervalForResource = 900
-    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-    defer { session.finishTasksAndInvalidate() }
-
-    let task = session.dataTask(with: req)
-    stateLock.lock()
-    activeDownloadTask = task
-    stateLock.unlock()
-    task.resume()
-    sem.wait()
-
-    stateLock.lock()
-    if activeDownloadTask === task { activeDownloadTask = nil }
-    stateLock.unlock()
-
-    if let err = streamError {
-      throw err
-    }
-  }
-
-  private func existingOffsetNeededReset(partFile: URL, expectedTotalBytes: Int64) -> Bool {
-    guard expectedTotalBytes > 0,
-          fm.fileExists(atPath: partFile.path),
-          let sz = (try? fm.attributesOfItem(atPath: partFile.path)[.size] as? NSNumber)?.int64Value else {
-      return false
-    }
-    return sz == expectedTotalBytes
   }
 
   public func bootstrapRuntime(completion: @escaping ([String: Any]) -> Void) {
@@ -1137,24 +1395,46 @@ public final class IosRuntimeController {
 
   public func cancelBootstrap() -> [String: Any] {
     stateLock.lock()
-    bootstrapCancelled = true
+    let wasActive = bootstrapActive || activeDownloadTask != nil
+    if wasActive {
+      bootstrapCancelled = true
+    }
     let task = activeDownloadTask
     activeDownloadTask = nil
     stateLock.unlock()
     task?.cancel()
-    emit("runtime_progress", ["percent": 0, "message": "已取消部署下载", "stage": "", "canCancel": false])
-    emitRuntimeState()
-    return ["ok": true, "cancelled": true]
+    if wasActive {
+      emit("runtime_progress", ["percent": 0, "message": "正在暂停下载，将保留断点进度…", "stage": "", "canCancel": false])
+      emitRuntimeState()
+    }
+    return IosRuntimeDownloadPolicy.buildCancelBootstrapResult(wasActive: wasActive)
   }
 
   public func setRuntimeMirrorUrl(_ url: String) -> [String: Any] {
-    let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-    stateLock.lock()
-    customMirrorUrl = trimmed
-    savePersistedState()
-    stateLock.unlock()
-    emitRuntimeState()
-    return ["ok": true, "url": trimmed, "status": getStatus()]
+    switch IosRuntimeDownloadPolicy.validateAndNormalizeCustomMirrorUrl(url) {
+    case let .failure(err):
+      stateLock.lock()
+      let current = customMirrorUrl
+      stateLock.unlock()
+      return IosRuntimeDownloadPolicy.buildSetMirrorResult(
+        ok: false,
+        normalizedUrl: current,
+        error: err.localizedDescription,
+        status: getStatus()
+      )
+    case let .success(normalized):
+      stateLock.lock()
+      customMirrorUrl = normalized
+      savePersistedState()
+      stateLock.unlock()
+      emitRuntimeState()
+      return IosRuntimeDownloadPolicy.buildSetMirrorResult(
+        ok: true,
+        normalizedUrl: normalized,
+        error: nil,
+        status: getStatus()
+      )
+    }
   }
 
   private func performBootstrapSync(forceExtractContainer: Bool, forceExtractSlot: Bool) -> [String: Any] {
@@ -1707,7 +1987,17 @@ public final class IosRuntimeController {
             self.emit("runtime_progress", ["percent": 20, "message": "正在下载更新包…", "stage": "upgrade_download", "canCancel": false])
             let tmpArchive = self.cacheRoot.appendingPathComponent("upgrade-\(UUID().uuidString).tgz")
             defer { try? self.fm.removeItem(at: tmpArchive) }
-            try self.downloadWithResume(from: u, partFile: tmpArchive, expectedTotalBytes: 0, label: "更新包", pctStart: 20, pctEnd: 70)
+            try self.downloadWithResume(
+              from: u,
+              partFile: tmpArchive,
+              filename: tmpArchive.lastPathComponent,
+              releaseTag: (manifest?["runtimeTag"] as? String) ?? "",
+              sourceLabel: IosRuntimeDownloadPolicy.shortSourceLabel(for: u),
+              expectedTotalBytes: 0,
+              label: "更新包",
+              pctStart: 20,
+              pctEnd: 70
+            )
             let sha = try IosTarGzExtractor.sha256Hex(of: tmpArchive)
             guard sha == requiredSha else {
               throw IosArchiveError.sha256Mismatch(expected: requiredSha, actual: sha)

@@ -20,6 +20,29 @@ import '../web/deepseek_signin_page.dart';
 import '../web/official_web_page.dart';
 import 'launch_splash_overlay.dart';
 
+/// Filters raw local filesystem paths from native iOS/iPadOS runtime diagnostics
+/// so readable download/network/storage error classifications can be surfaced
+/// safely without leaking private sandbox paths.
+@visibleForTesting
+String? sanitizeIosRuntimeErrorMessage(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  final lower = trimmed.toLowerCase();
+  if (trimmed.startsWith('/') ||
+      lower.contains('file://') ||
+      lower.contains('/private/') ||
+      lower.contains('/var/') ||
+      lower.contains('/users/') ||
+      lower.contains('/library/') ||
+      lower.contains('/containers/') ||
+      lower.contains('/system/') ||
+      lower.contains('/tmp/') ||
+      RegExp(r'[A-Za-z]:\\').hasMatch(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 /// Luxury 3-step Liquid Glass first-launch & replayable onboarding flow:
 /// - Page 0: Kinetic GrassBag logo welcome + 3 staggered frosted value cards
 /// - Page 1: Interactive mode chooser — Local Offline Container vs Remote PC/Server (embeds redesigned `RemoteHostConnectCard`)
@@ -330,11 +353,12 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           tone: GrassBagBannerTone.error,
           icon: CupertinoIcons.exclamationmark_triangle_fill,
           title: rt.initialized ? '本机引擎启动失败' : '本机环境部署失败',
-          message: !_isIosDevice && error.isNotEmpty
-              ? error
-              : rt.initialized
+          message: (_isIosDevice
+                  ? sanitizeIosRuntimeErrorMessage(error)
+                  : (error.isNotEmpty ? error : null)) ??
+              (rt.initialized
                   ? '重试启动即可，无需重新下载。'
-                  : '请检查网络和存储空间后重试。',
+                  : '请检查网络和存储空间后重试。'),
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -963,6 +987,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final localStarting = localStep == _LocalStep.starting;
     final desktopLocalConnected =
         !_isMobileContainerDevice && activeHost.isLocal && liveConnection;
+    final kernel = ref.watch(appProvider.select((s) => s.kernel));
+    final kernelShortName = kernel.kernelShortName;
     final mirrorCaption = Text(
       '下载源：${rt.runtimeMirrorDisplayLabel} · 切换镜像',
       style: TextStyle(fontSize: 11.5, color: t.text3),
@@ -1017,7 +1043,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
                   subtitle: _isMobileContainerDevice
                       ? mobileLocalSubtitle
-                      : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
+                      : (GrassBagAppleNativeUi.isMacOs ? '${kernel.desktopCoreLabel} / 3080' : '127.0.0.1:3080'),
                   badge: showLocalReady
                       ? '已就绪'
                       : (_isMobileContainerDevice && !localInstalled &&
@@ -1124,7 +1150,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                                 ? '已缓存，校验失败将重新下载。'
                                                 : '支持断点续传与完整性校验。')
                                             : '首次使用将解压内置运行环境，无需下载。')
-                                    : '可连接本机 dsh web，或在右侧接入远程主机。',
+                                    : '可连接本机 ${kernel.cliWebCommand}，或在右侧接入远程主机。',
                                   style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                                 ),
                               ],
@@ -1225,6 +1251,31 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                       ),
                                     ],
                                   )
+                                else if (localHasError && isRemoteThin && !isBootstrappingNow)
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: GrassBagPrimaryGlassButton(
+                                          label: '重试部署',
+                                          icon: CupertinoIcons.arrow_clockwise,
+                                          height: 44,
+                                          tier: tier,
+                                          insideGlass: true,
+                                          onTap: _startLocalBootstrap,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      GrassBagSecondaryGlassButton(
+                                        label: '切换下载源',
+                                        icon: CupertinoIcons.globe,
+                                        height: 44,
+                                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                                        tier: tier,
+                                        insideGlass: true,
+                                        onTap: () => showRuntimeMirrorSheet(context, ref),
+                                      ),
+                                    ],
+                                  )
                                 else
                                   GrassBagPrimaryGlassButton(
                                     label: isBootstrappingNow
@@ -1280,7 +1331,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                             activeHost.isLocal
                                         ? '正在探测并连接本机服务…'
                                         : (GrassBagAppleNativeUi.isMacOs
-                                            ? '自动探测并连接本机 Mac DSH'
+                                            ? '自动探测并连接本机 Mac $kernelShortName'
                                             : '连接本机 127.0.0.1:3080'),
                                     icon: CupertinoIcons.link,
                                     height: 44,

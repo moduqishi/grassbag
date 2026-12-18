@@ -101,9 +101,11 @@ class ChatEmptyState extends ConsumerWidget {
           runtimeProgressPct: s.runtimeProgressPct,
           runtimeProgressMsg: s.runtimeProgressMsg,
           isTemporaryChat: s.isTemporaryChat,
+          kernelShortName: s.kernel.kernelShortName,
         ),
       ),
     );
+    final kernelShortName = state.kernelShortName;
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final tip = kEmptyTips[state.tipIndex % kEmptyTips.length];
@@ -469,7 +471,7 @@ class ChatEmptyState extends ConsumerWidget {
                           ? ((isLocalTransientBooting ||
                                   isHostTransientConnecting ||
                                   state.hydratingDomains)
-                              ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
+                              ? (state.hostIsLocal ? '正在连接本机 $kernelShortName…' : '正在连接「${state.hostName}」…')
                               : '选择工作区')
                           : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}'),
                   maxLines: 1,
@@ -586,6 +588,7 @@ class ChatEmptyState extends ConsumerWidget {
                         step: step,
                         fallbackError: state.hostLastError,
                         tier: state.glassTier,
+                        kernelShortName: kernelShortName,
                         onOpenDiagnostics: onOpenDiagnostics,
                       ),
                     ),
@@ -655,10 +658,10 @@ class ChatEmptyState extends ConsumerWidget {
                                 isIosOrIpad
                                     ? '未连接远程电脑'
                                     : (localNeedsAuth
-                                        ? '本机 DSH 待授权'
+                                        ? '本机 $kernelShortName 待授权'
                                         : (GrassBagAppleNativeUi.isMacOs
-                                            ? '未检测到本机 DSH'
-                                            : '未连接本机 DSH')),
+                                            ? '未检测到本机 $kernelShortName'
+                                            : '未连接本机 $kernelShortName')),
                                 style: TextStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w600,
@@ -671,7 +674,7 @@ class ChatEmptyState extends ConsumerWidget {
                                     ? '扫码或粘贴连接链接即可接入'
                                     : (localNeedsAuth
                                         ? '完成一次授权后即可自动连接'
-                                        : '请启动 DSH，或切换其他主机'),
+                                        : '请启动 $kernelShortName，或切换其他主机'),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
@@ -1326,6 +1329,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
     required this.step,
     this.fallbackError,
     required this.tier,
+    required this.kernelShortName,
     this.onOpenDiagnostics,
   });
 
@@ -1335,6 +1339,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
   final AndroidRuntimeStep step;
   final String? fallbackError;
   final GrassBagGlassTier tier;
+  final String kernelShortName;
   final VoidCallback? onOpenDiagnostics;
 
   @override
@@ -1350,7 +1355,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
     final String title;
     final String subtitle;
     if (deploying) {
-      title = step.updatingCore ? '正在更新本机 DSH' : '$progressTitle本机运行环境$progressLabel';
+      title = step.updatingCore ? '正在更新本机 $kernelShortName' : '$progressTitle本机运行环境$progressLabel';
       subtitle = progressMsg.isNotEmpty ? progressMsg :
           (step.updatingCore ? '正在准备新版核心…' : '正在准备本机运行环境…');
     } else if (!rt.initialized) {
@@ -1359,7 +1364,10 @@ class _LocalRuntimeBanner extends StatelessWidget {
         final note = rt.cachedRuntimePendingVerification
             ? '校验失败可能重新下载'
             : (rt.isMeteredNetwork ? '按流量计费' : '支持断点续传');
-        subtitle = '${rt.runtimeDownloadSummary} · $note\nUbuntu 24.04 · Node 24 · ${rt.bootstrapCoreLabel}';
+        final runtimeEnvLabel = GrassBagNativeBridge.instance.isIosNative
+            ? 'Alpine 3.21 · NodeMobile 24'
+            : 'Ubuntu 24.04 · Node 24';
+        subtitle = '${rt.runtimeDownloadSummary} · $note\n$runtimeEnvLabel · ${rt.bootstrapCoreLabel}';
       } else {
         title = '本机环境待部署';
         subtitle = '已内置运行环境，无需下载';
@@ -1422,7 +1430,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
         child: LayoutBuilder(
           builder: (context, bounds) {
             final compact = bounds.maxWidth < 310 || scaler.scale(13.5) > 16;
-            final summary = deploying ? '$progressTitle$progressLabel' : '本机 DSH';
+            final summary = deploying ? '$progressTitle$progressLabel' : '本机 $kernelShortName';
             return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,

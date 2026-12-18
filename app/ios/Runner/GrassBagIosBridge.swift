@@ -178,6 +178,58 @@ private func gbIsPathStrictlyInsideDirectory(candidateURL: URL, rootDirectoryURL
   return candPath.hasPrefix(rootPrefix)
 }
 
+private enum GbOpenUrlValidationResult: Equatable {
+  case allowed(URL)
+  case rejected(reason: String)
+}
+
+private func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationResult {
+  guard let raw = raw else {
+    return .rejected(reason: "Blocked empty URL")
+  }
+  for scalar in raw.unicodeScalars {
+    if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return .rejected(reason: "Blocked URL containing illegal control characters")
+    }
+  }
+  let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+  guard !trimmed.isEmpty else {
+    return .rejected(reason: "Blocked empty URL")
+  }
+  guard let url = URL(string: trimmed),
+        let scheme = url.scheme?.lowercased(),
+        !scheme.isEmpty else {
+    return .rejected(reason: "Blocked URL with missing or invalid scheme")
+  }
+  let allowedSchemes: Set<String> = ["http", "https", "mailto", "tel", "sms"]
+  guard allowedSchemes.contains(scheme) else {
+    return .rejected(reason: "Blocked disallowed URL scheme: \(scheme)")
+  }
+  if scheme == "http" || scheme == "https" {
+    guard let comps = URLComponents(string: trimmed),
+          let compHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !compHost.isEmpty,
+          let urlHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !urlHost.isEmpty,
+          !compHost.contains("/"),
+          !compHost.contains("\\") else {
+      return .rejected(reason: "Blocked \(scheme) URL with empty or invalid host")
+    }
+  }
+  return .allowed(url)
+}
+
+private func gbSanitizeStoreKey(_ raw: String) -> String {
+  var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
+  while safe.contains("..") {
+    safe = safe.replacingOccurrences(of: "..", with: "_")
+  }
+  while safe.hasPrefix(".") {
+    safe.removeFirst()
+  }
+  return safe.isEmpty ? "default" : safe
+}
+
 private func gbCookieMatches(
   domain: String,
   path: String,
@@ -710,6 +762,9 @@ final class GrassBagIosBridge: NSObject,
   private var pdfDocs: [String: PDFDocument] = [:]
   private var pdfDocOrder: [String] = []
 
+  // Serialized off-main-thread JSON store queue
+  private let jsonStoreQueue = DispatchQueue(label: "dev.grassbag.ios.json-store", qos: .userInitiated)
+
   // LAN scan cancellation
   private let lanScanLock = NSLock()
   private var activeLanScanToken: LanScanCancelToken?
@@ -937,21 +992,37 @@ final class GrassBagIosBridge: NSObject,
       }
       result(true)
 
-    // 4. Off-NSUserDefaults JSON File Store
+    // 4. Off-NSUserDefaults JSON File Store (serialized background I/O, main-thread callback)
     case "storage.readJson":
       guard let name = args["name"] as? String else { result(nil); return }
-      result(readJsonStore(name: name))
+      jsonStoreQueue.async { [weak self] in
+        let value = self?.readJsonStore(name: name)
+        DispatchQueue.main.async {
+          result(value)
+        }
+      }
     case "storage.writeJson":
       guard let name = args["name"] as? String, let data = args["data"] as? String else {
         result(false)
         return
       }
-      result(writeJsonStore(name: name, data: data))
-    case "storage.deleteJson":
-      if let name = args["name"] as? String {
-        deleteJsonStore(name: name)
+      jsonStoreQueue.async { [weak self] in
+        let ok = self?.writeJsonStore(name: name, data: data) ?? false
+        DispatchQueue.main.async {
+          result(ok)
+        }
       }
-      result(true)
+    case "storage.deleteJson":
+      guard let name = args["name"] as? String else {
+        result(true)
+        return
+      }
+      jsonStoreQueue.async { [weak self] in
+        self?.deleteJsonStore(name: name)
+        DispatchQueue.main.async {
+          result(true)
+        }
+      }
 
     // 5. Pickers, Camera, Share (iPad Popover Safe!), Save Image, Clipboard, QR Vision & PDFKit
     case "picker.pickFile":
@@ -959,12 +1030,13 @@ final class GrassBagIosBridge: NSObject,
     case "picker.takePhoto":
       takePhotoIos(result: result)
     case "device.openUrl":
-      guard let raw = args["url"] as? String, let url = URL(string: raw) else {
-        result(false)
-        return
-      }
-      UIApplication.shared.open(url, options: [:]) { ok in
-        result(ok)
+      switch gbValidateExternalOpenUrl(args["url"] as? String) {
+      case .allowed(let url):
+        UIApplication.shared.open(url, options: [:]) { ok in
+          result(ok)
+        }
+      case .rejected(let reason):
+        result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
       }
     case "device.shareText":
       let text = (args["text"] as? String) ?? ""
@@ -1500,12 +1572,21 @@ final class GrassBagIosBridge: NSObject,
 
   // MARK: - JSON Store
 
+  private static func sanitizeStoreKey(_ raw: String) -> String {
+    return gbSanitizeStoreKey(raw)
+  }
+
   private func jsonStoreURL(name: String) -> URL {
-    let safe = name.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
-    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-    let dir = base.appendingPathComponent("json_store", isDirectory: true)
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    let dir = base.appendingPathComponent("json_store", isDirectory: true).standardizedFileURL
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir.appendingPathComponent("\(safe).json")
+    let safe = Self.sanitizeStoreKey(name)
+    let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL
+    if gbIsPathStrictlyInsideDirectory(candidateURL: candidate, rootDirectoryURL: dir) {
+      return candidate
+    }
+    return dir.appendingPathComponent("default.json")
   }
 
   private func readJsonStore(name: String) -> String? {

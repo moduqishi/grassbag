@@ -43,6 +43,260 @@ private func gbClearMethodChannel(_ channel: FlutterMethodChannel) {
   }
 }
 
+internal let gbSpeechRmsMinIntervalNs: UInt64 = 60_000_000 // ~16Hz
+
+internal enum GbOpenUrlValidationResult: Equatable {
+  case allowed(URL)
+  case rejected(reason: String)
+}
+
+internal func gbValidateExternalOpenUrl(_ raw: String?) -> GbOpenUrlValidationResult {
+  guard let raw = raw else {
+    return .rejected(reason: "Blocked empty URL")
+  }
+  for scalar in raw.unicodeScalars {
+    if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.controlCharacters.contains(scalar) {
+      return .rejected(reason: "Blocked URL containing illegal control characters")
+    }
+  }
+  let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+  guard !trimmed.isEmpty else {
+    return .rejected(reason: "Blocked empty URL")
+  }
+  guard let url = URL(string: trimmed),
+        let scheme = url.scheme?.lowercased(),
+        !scheme.isEmpty else {
+    return .rejected(reason: "Blocked URL with missing or invalid scheme")
+  }
+  let allowedSchemes: Set<String> = ["http", "https", "mailto", "tel", "sms"]
+  guard allowedSchemes.contains(scheme) else {
+    return .rejected(reason: "Blocked disallowed URL scheme: \(scheme)")
+  }
+  if scheme == "http" || scheme == "https" {
+    guard let comps = URLComponents(string: trimmed),
+          let compHost = comps.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !compHost.isEmpty,
+          let urlHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !urlHost.isEmpty,
+          !compHost.contains("/"),
+          !compHost.contains("\\") else {
+      return .rejected(reason: "Blocked \(scheme) URL with empty or invalid host")
+    }
+  }
+  return .allowed(url)
+}
+
+internal func gbCookieMatches(
+  domain: String,
+  path: String,
+  isSecure: Bool,
+  expiresDate: Date?,
+  requestHost: String,
+  requestPath: String,
+  requestScheme: String,
+  now: Date = Date()
+) -> Bool {
+  if let expires = expiresDate, expires <= now {
+    return false
+  }
+  if isSecure && requestScheme.lowercased() != "https" {
+    return false
+  }
+  let host = requestHost.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+  let dom = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+  guard !host.isEmpty, !dom.isEmpty, host == dom || host.hasSuffix(".\(dom)") else {
+    return false
+  }
+  let reqPath = requestPath.isEmpty ? "/" : requestPath
+  let cookiePath = path.isEmpty ? "/" : path
+  if reqPath == cookiePath {
+    return true
+  }
+  guard reqPath.hasPrefix(cookiePath) else {
+    return false
+  }
+  if cookiePath.hasSuffix("/") {
+    return true
+  }
+  return reqPath[cookiePath.endIndex] == "/"
+}
+
+internal func gbSanitizeStoreKey(_ raw: String) -> String {
+  var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
+  while safe.contains("..") {
+    safe = safe.replacingOccurrences(of: "..", with: "_")
+  }
+  while safe.hasPrefix(".") {
+    safe.removeFirst()
+  }
+  return safe.isEmpty ? "default" : safe
+}
+
+internal func gbResolveJsonStoreURL(name: String, baseDirectory: URL) -> URL {
+  let dir = baseDirectory.standardizedFileURL.resolvingSymlinksInPath()
+  let safe = gbSanitizeStoreKey(name)
+  let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL.resolvingSymlinksInPath()
+  let dirPrefix = dir.path.hasSuffix("/") ? dir.path : (dir.path + "/")
+  if candidate.path != dir.path && candidate.path.hasPrefix(dirPrefix) {
+    return candidate
+  }
+  return dir.appendingPathComponent("default.json")
+}
+
+internal func gbSafeChildProcessGroupToSignal(childPid: pid_t, childPgid: pid_t, parentPgid: pid_t) -> pid_t? {
+  guard childPid > 0, childPgid > 0, parentPgid > 0 else { return nil }
+  guard childPgid != parentPgid else { return nil }
+  return childPgid
+}
+
+internal struct GbUtf8StreamDecoder {
+  private(set) var utf8Remainder: [UInt8] = []
+
+  mutating func decode(_ data: Data) -> String {
+    if data.isEmpty { return "" }
+    return decode(Array(data))
+  }
+
+  mutating func decode(_ bytes: [UInt8]) -> String {
+    if bytes.isEmpty { return "" }
+    var combined: [UInt8]
+    if utf8Remainder.isEmpty {
+      combined = bytes
+    } else {
+      combined = utf8Remainder
+      combined.append(contentsOf: bytes)
+      utf8Remainder.removeAll(keepingCapacity: true)
+    }
+
+    let trailing = Self.incompleteTrailingByteCount(combined)
+    let splitIndex = combined.count - trailing
+    if trailing > 0 {
+      utf8Remainder = Array(combined[splitIndex...])
+    }
+    guard splitIndex > 0 else { return "" }
+    return String(decoding: combined[0..<splitIndex], as: UTF8.self)
+  }
+
+  mutating func flush() -> String {
+    guard !utf8Remainder.isEmpty else { return "" }
+    let text = String(decoding: utf8Remainder, as: UTF8.self)
+    utf8Remainder.removeAll(keepingCapacity: false)
+    return text
+  }
+
+  /// Returns 0...3: number of bytes at the end of `bytes` that form a valid,
+  /// incomplete UTF-8 multi-byte prefix according to RFC 3629.
+  static func incompleteTrailingByteCount(_ bytes: [UInt8]) -> Int {
+    let n = bytes.count
+    guard n > 0 else { return 0 }
+
+    let bLast = bytes[n - 1]
+    if bLast < 0x80 { return 0 }
+
+    if (bLast >= 0xC2 && bLast <= 0xDF)
+      || (bLast >= 0xE0 && bLast <= 0xEF)
+      || (bLast >= 0xF0 && bLast <= 0xF4) {
+      return 1
+    }
+
+    guard bLast >= 0x80 && bLast <= 0xBF else { return 0 }
+
+    if n >= 2 {
+      let bPrev = bytes[n - 2]
+      if bPrev >= 0xE0 && bPrev <= 0xEF {
+        if (bPrev == 0xE0 && bLast < 0xA0) || (bPrev == 0xED && bLast > 0x9F) {
+          return 0
+        }
+        return 2
+      }
+      if bPrev >= 0xF0 && bPrev <= 0xF4 {
+        if (bPrev == 0xF0 && bLast < 0x90) || (bPrev == 0xF4 && bLast > 0x8F) {
+          return 0
+        }
+        return 2
+      }
+      guard bPrev >= 0x80 && bPrev <= 0xBF else { return 0 }
+
+      if n >= 3 {
+        let bLead = bytes[n - 3]
+        if bLead >= 0xF0 && bLead <= 0xF4 {
+          if (bLead == 0xF0 && bPrev < 0x90) || (bLead == 0xF4 && bPrev > 0x8F) {
+            return 0
+          }
+          return 3
+        }
+      }
+    }
+
+    return 0
+  }
+}
+
+private final class ManagedPipeHandleBox {
+  private let lock = NSLock()
+  private let handle: FileHandle
+  private var closed = false
+
+  init(_ handle: FileHandle) {
+    self.handle = handle
+    let fd = handle.fileDescriptor
+    if fd >= 0 {
+      let flags = fcntl(fd, F_GETFL)
+      if flags >= 0 {
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+      }
+    }
+  }
+
+  /// Non-blocking drain up to 64 KiB. Returns nil if already closed or EAGAIN with 0 bytes.
+  func readAvailableNonBlocking() -> (data: Data, eof: Bool)? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !closed else { return nil }
+    let fd = handle.fileDescriptor
+    guard fd >= 0 else { return (Data(), true) }
+
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 8192)
+    var hitEof = false
+    while out.count < 65536 {
+      let n = Darwin.read(fd, &buf, buf.count)
+      if n > 0 {
+        out.append(buf, count: n)
+        continue
+      }
+      if n == 0 {
+        hitEof = true
+        break
+      }
+      if errno == EINTR {
+        continue
+      }
+      if errno == EAGAIN || errno == EWOULDBLOCK {
+        break
+      }
+      hitEof = true
+      break
+    }
+    if out.isEmpty && !hitEof {
+      return nil
+    }
+    return (out, hitEof)
+  }
+
+  func closeSafely() {
+    lock.lock()
+    if closed {
+      lock.unlock()
+      return
+    }
+    closed = true
+    handle.readabilityHandler = nil
+    try? handle.close()
+    lock.unlock()
+  }
+}
+
 // MARK: - Native AppKit PlatformViews (Apple Native Controls & Liquid Glass)
 
 private final class MacGlassContainerView: NSView {
@@ -528,16 +782,17 @@ private final class MacLocalPtySession {
   private var childReaped = false
   private var suppressExitCallback = false
   private var exitReported = false
-  private let onData: (String) -> Void
-  private let onExit: (Int32) -> Void
+  private var utf8Decoder = GbUtf8StreamDecoder()
+  private let onData: (MacLocalPtySession, String) -> Void
+  private let onExit: (MacLocalPtySession, Int32) -> Void
 
   init(
     tabId: String,
     cwd: String?,
     cols: Int,
     rows: Int,
-    onData: @escaping (String) -> Void,
-    onExit: @escaping (Int32) -> Void
+    onData: @escaping (MacLocalPtySession, String) -> Void,
+    onExit: @escaping (MacLocalPtySession, Int32) -> Void
   ) throws {
     self.tabId = tabId
     self.onData = onData
@@ -678,7 +933,7 @@ private final class MacLocalPtySession {
     close()
   }
 
-  private func handleReadEvent() {
+  private func handleReadEvent(flushRemainder: Bool = false) {
     var dataBytes: [UInt8] = []
     var buf = [UInt8](repeating: 0, count: 8192)
     var shouldCancel = false
@@ -712,11 +967,15 @@ private final class MacLocalPtySession {
       break
     }
 
-    if !dataBytes.isEmpty {
-      let text = String(decoding: dataBytes, as: UTF8.self)
+    var text = utf8Decoder.decode(dataBytes)
+    if shouldCancel || flushRemainder {
+      text += utf8Decoder.flush()
+    }
+    if !text.isEmpty {
       let callback = onData
-      DispatchQueue.main.async {
-        callback(text)
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        callback(self, text)
       }
     }
 
@@ -773,7 +1032,7 @@ private final class MacLocalPtySession {
     }
 
     // Drain any buffered output from the PTY before emitting exit.
-    handleReadEvent()
+    handleReadEvent(flushRemainder: true)
     cancelReadSource()
 
     stateLock.lock()
@@ -790,8 +1049,9 @@ private final class MacLocalPtySession {
     if shouldEmit {
       let exitCode = Self.decodeExitCode(status)
       let callback = onExit
-      DispatchQueue.main.async {
-        callback(exitCode)
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        callback(self, exitCode)
       }
     }
   }
@@ -1070,6 +1330,9 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // Local PTY sessions
   private var ptySessions: [String: MacLocalPtySession] = [:]
 
+  // Serialized off-main-thread JSON store queue
+  private let jsonStoreQueue = DispatchQueue(label: "dev.grassbag.mac.json-store", qos: .userInitiated)
+
   // Cached local Mac host environment info
   private let hostInfoLock = NSLock()
   private var cachedNodeVersion: String?
@@ -1081,6 +1344,8 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private let managedEngineLock = NSLock()
   private var managedProcess: Process?
   private var managedStdinPipe: Pipe?
+  private var managedStdoutBox: ManagedPipeHandleBox?
+  private var managedStderrBox: ManagedPipeHandleBox?
   private var managedEngineState: String = "stopped" // stopped | starting | running | error
   private var managedEngineError: String?
   private var managedBridgeUrl: String = ""
@@ -1379,21 +1644,37 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       }
       result(true)
 
-    // 4. Off-NSUserDefaults JSON File Store
+    // 4. Off-NSUserDefaults JSON File Store (serialized background I/O, main-thread callback)
     case "storage.readJson":
       guard let name = args["name"] as? String else { result(nil); return }
-      result(readJsonStore(name: name))
+      jsonStoreQueue.async { [weak self] in
+        let value = self?.readJsonStore(name: name)
+        DispatchQueue.main.async {
+          result(value)
+        }
+      }
     case "storage.writeJson":
       guard let name = args["name"] as? String, let data = args["data"] as? String else {
         result(false)
         return
       }
-      result(writeJsonStore(name: name, data: data))
-    case "storage.deleteJson":
-      if let name = args["name"] as? String {
-        deleteJsonStore(name: name)
+      jsonStoreQueue.async { [weak self] in
+        let ok = self?.writeJsonStore(name: name, data: data) ?? false
+        DispatchQueue.main.async {
+          result(ok)
+        }
       }
-      result(true)
+    case "storage.deleteJson":
+      guard let name = args["name"] as? String else {
+        result(true)
+        return
+      }
+      jsonStoreQueue.async { [weak self] in
+        self?.deleteJsonStore(name: name)
+        DispatchQueue.main.async {
+          result(true)
+        }
+      }
 
     // 5. Pickers, Save, Share, External URL, Clipboard, QR Vision & PDFKit
     case "picker.pickFile":
@@ -1401,11 +1682,12 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     case "picker.takePhoto":
       result(["error": "macOS 请直接选择图片文件或粘贴截图（⌘V）"])
     case "device.openUrl":
-      guard let raw = args["url"] as? String, let url = URL(string: raw) else {
-        result(false)
-        return
+      switch gbValidateExternalOpenUrl(args["url"] as? String) {
+      case .allowed(let url):
+        result(NSWorkspace.shared.open(url))
+      case .rejected(let reason):
+        result(FlutterError(code: "URL_SCHEME_BLOCKED", message: reason, details: nil))
       }
-      result(NSWorkspace.shared.open(url))
     case "device.shareText":
       let text = (args["text"] as? String) ?? ""
       shareItemsMac([text], args: args, result: result)
@@ -1863,14 +2145,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // MARK: - JSON Store
 
   private static func sanitizeStoreKey(_ raw: String) -> String {
-    var safe = raw.replacingOccurrences(of: "[^A-Za-z0-9_.-]", with: "_", options: .regularExpression)
-    while safe.contains("..") {
-      safe = safe.replacingOccurrences(of: "..", with: "_")
-    }
-    while safe.hasPrefix(".") {
-      safe.removeFirst()
-    }
-    return safe.isEmpty ? "default" : safe
+    return gbSanitizeStoreKey(raw)
   }
 
   private static func sanitizeFilename(_ raw: String?, fallback: String) -> String {
@@ -1905,13 +2180,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private func jsonStoreURL(name: String) -> URL {
     let dir = appSupportDir().appendingPathComponent("json_store", isDirectory: true).standardizedFileURL
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let safe = Self.sanitizeStoreKey(name)
-    let candidate = dir.appendingPathComponent("\(safe).json").standardizedFileURL
-    let dirPrefix = dir.path.hasSuffix("/") ? dir.path : dir.path + "/"
-    if candidate.path.hasPrefix(dirPrefix) {
-      return candidate
-    }
-    return dir.appendingPathComponent("default.json")
+    return gbResolveJsonStoreURL(name: name, baseDirectory: dir)
   }
 
   private func readJsonStore(name: String) -> String? {
@@ -3771,8 +4040,12 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private func stopManagedProcessLockedSync() {
     let proc = managedProcess
     let stdinPipe = managedStdinPipe
+    let stdoutBox = managedStdoutBox
+    let stderrBox = managedStderrBox
     managedProcess = nil
     managedStdinPipe = nil
+    managedStdoutBox = nil
+    managedStderrBox = nil
     managedEngineGen += 1
     managedEngineState = "stopped"
     managedEngineError = nil
@@ -3783,16 +4056,52 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     managedEngineLock.unlock()
 
     try? stdinPipe?.fileHandleForWriting.close()
-    if let p = proc, p.isRunning {
-      p.terminate()
-      let deadline = Date().addingTimeInterval(2.5)
-      while p.isRunning && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.05)
-      }
+    if let p = proc {
+      let pid = p.processIdentifier
+      let myPgid = getpgid(getpid())
+      let childPgid = pid > 0 ? getpgid(pid) : -1
+      let safeGroupPgid = gbSafeChildProcessGroupToSignal(
+        childPid: pid,
+        childPgid: childPgid,
+        parentPgid: myPgid
+      )
+
       if p.isRunning {
-        kill(p.processIdentifier, SIGKILL)
+        if let pgid = safeGroupPgid {
+          _ = kill(-pgid, SIGTERM)
+        }
+        p.terminate()
+        let deadline = Date().addingTimeInterval(2.5)
+        while p.isRunning && Date() < deadline {
+          Thread.sleep(forTimeInterval: 0.05)
+        }
+        if p.isRunning {
+          if let pgid = safeGroupPgid {
+            _ = kill(-pgid, SIGKILL)
+          }
+          if pid > 0 {
+            _ = kill(pid, SIGKILL)
+          }
+        }
+      } else if let pgid = safeGroupPgid {
+        _ = kill(-pgid, SIGTERM)
+      }
+
+      if pid > 0 {
+        let exitSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+          p.waitUntilExit()
+          exitSem.signal()
+        }
+        _ = exitSem.wait(timeout: .now() + 2.0)
+      }
+
+      if let pgid = safeGroupPgid {
+        _ = kill(-pgid, SIGKILL)
       }
     }
+    stdoutBox?.closeSafely()
+    stderrBox?.closeSafely()
     managedEngineLock.lock()
   }
 
@@ -4043,12 +4352,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     proc.standardInput = stdinPipe
     proc.standardOutput = stdoutPipe
     proc.standardError = stderrPipe
+    let stdoutBox = ManagedPipeHandleBox(stdoutPipe.fileHandleForReading)
+    let stderrBox = ManagedPipeHandleBox(stderrPipe.fileHandleForReading)
 
     managedEngineLock.lock()
     managedEngineGen += 1
     let myGen = managedEngineGen
     managedProcess = proc
     managedStdinPipe = stdinPipe
+    managedStdoutBox = stdoutBox
+    managedStderrBox = stderrBox
     managedEngineState = "starting"
     managedEngineError = nil
     managedBridgeUrl = ""
@@ -4074,64 +4387,113 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       if shouldSignal { readySem.signal() }
     }
 
+    let pipeQueue = DispatchQueue(label: "dev.grassbag.mac.dsh.engine.pipe.\(myGen)", qos: .utility)
+    var stdoutDecoder = GbUtf8StreamDecoder()
     var stdoutRemainder = ""
-    stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-      let data = handle.availableData
-      if data.isEmpty {
-        handle.readabilityHandler = nil
-        return
-      }
-      guard let text = String(data: data, encoding: .utf8) else { return }
-      let combined = stdoutRemainder + text
-      let lines = combined.components(separatedBy: .newlines)
-      stdoutRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
-      let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
-      for i in 0..<completeCount {
-        let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
-        if line.isEmpty { continue }
-        if line.hasPrefix("GRASSBAG_READY ") {
-          let jsonPart = String(line.dropFirst("GRASSBAG_READY ".count))
-          if let jData = jsonPart.data(using: .utf8),
-             let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] {
-            readyLock.lock()
-            readyPayload = obj
-            readyLock.unlock()
-            self?.appendManagedLog("[grassbag] 核心已就绪：\(obj["url"] ?? "")")
-            signalOnce()
-          }
-        } else {
-          self?.appendManagedLog(line)
+    var stderrDecoder = GbUtf8StreamDecoder()
+    var stderrRemainder = ""
+
+    func handleStdoutLine(_ rawLine: String, bridge: GrassBagMacBridge?) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty { return }
+      if line.hasPrefix("GRASSBAG_READY ") {
+        let jsonPart = String(line.dropFirst("GRASSBAG_READY ".count))
+        if let jData = jsonPart.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] {
+          readyLock.lock()
+          readyPayload = obj
+          readyLock.unlock()
+          bridge?.appendManagedLog("[grassbag] 核心已就绪：\(obj["url"] ?? "")")
+          signalOnce()
         }
+      } else {
+        bridge?.appendManagedLog(line)
       }
     }
 
-    var stderrRemainder = ""
-    stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-      let data = handle.availableData
-      if data.isEmpty {
-        handle.readabilityHandler = nil
-        return
+    func handleStderrLine(_ rawLine: String, bridge: GrassBagMacBridge?) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.isEmpty { return }
+      bridge?.appendManagedLog("[stderr] \(line)")
+      if line.lowercased().contains("error") || line.lowercased().contains("fatal") {
+        readyLock.lock()
+        lastFatalLine = line
+        readyLock.unlock()
       }
-      guard let text = String(data: data, encoding: .utf8) else { return }
-      let combined = stderrRemainder + text
-      let lines = combined.components(separatedBy: .newlines)
-      stderrRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
-      let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
-      for i in 0..<completeCount {
-        let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
-        if line.isEmpty { continue }
-        self?.appendManagedLog("[stderr] \(line)")
-        if line.lowercased().contains("error") || line.lowercased().contains("fatal") {
-          readyLock.lock()
-          lastFatalLine = line
-          readyLock.unlock()
+    }
+
+    func ingestStdoutChunk(_ data: Data, eof: Bool, bridge: GrassBagMacBridge?) {
+      var text = stdoutDecoder.decode(data)
+      if eof {
+        text += stdoutDecoder.flush()
+      }
+      if !text.isEmpty {
+        let combined = (stdoutRemainder + text).replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = combined.components(separatedBy: "\n")
+        stdoutRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
+        let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
+        for i in 0..<completeCount {
+          handleStdoutLine(lines[i], bridge: bridge)
         }
+      }
+      if eof && !stdoutRemainder.isEmpty {
+        let rem = stdoutRemainder
+        stdoutRemainder = ""
+        handleStdoutLine(rem, bridge: bridge)
+      }
+    }
+
+    func ingestStderrChunk(_ data: Data, eof: Bool, bridge: GrassBagMacBridge?) {
+      var text = stderrDecoder.decode(data)
+      if eof {
+        text += stderrDecoder.flush()
+      }
+      if !text.isEmpty {
+        let combined = (stderrRemainder + text).replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = combined.components(separatedBy: "\n")
+        stderrRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
+        let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
+        for i in 0..<completeCount {
+          handleStderrLine(lines[i], bridge: bridge)
+        }
+      }
+      if eof && !stderrRemainder.isEmpty {
+        let rem = stderrRemainder
+        stderrRemainder = ""
+        handleStderrLine(rem, bridge: bridge)
+      }
+    }
+
+    stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] _ in
+      guard let chunk = stdoutBox.readAvailableNonBlocking() else { return }
+      if chunk.eof {
+        stdoutBox.closeSafely()
+      }
+      pipeQueue.async { [weak self] in
+        ingestStdoutChunk(chunk.data, eof: chunk.eof, bridge: self)
+      }
+    }
+
+    stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] _ in
+      guard let chunk = stderrBox.readAvailableNonBlocking() else { return }
+      if chunk.eof {
+        stderrBox.closeSafely()
+      }
+      pipeQueue.async { [weak self] in
+        ingestStderrChunk(chunk.data, eof: chunk.eof, bridge: self)
       }
     }
 
     proc.terminationHandler = { [weak self] finished in
-      stdoutPipe.fileHandleForReading.readabilityHandler = nil
-      stderrPipe.fileHandleForReading.readabilityHandler = nil
+      let finalOut = stdoutBox.readAvailableNonBlocking()
+      stdoutBox.closeSafely()
+      let finalErr = stderrBox.readAvailableNonBlocking()
+      stderrBox.closeSafely()
+      pipeQueue.sync {
+        ingestStdoutChunk(finalOut?.data ?? Data(), eof: true, bridge: self)
+        ingestStderrChunk(finalErr?.data ?? Data(), eof: true, bridge: self)
+      }
+
       guard let self = self else { return }
       self.managedEngineLock.lock()
       let isCurrent = (self.managedEngineGen == myGen)
@@ -4139,6 +4501,8 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         let wasRunning = self.managedEngineState == "running"
         self.managedProcess = nil
         self.managedStdinPipe = nil
+        self.managedStdoutBox = nil
+        self.managedStderrBox = nil
         self.managedBridgeUrl = ""
         if finished.terminationStatus != 0 {
           self.managedEngineState = "error"
@@ -4165,11 +4529,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     do {
       try proc.run()
     } catch {
+      stdoutBox.closeSafely()
+      stderrBox.closeSafely()
+      try? stdinPipe.fileHandleForWriting.close()
       let msg = "无法拉起本机 DSH 核心进程：\(error.localizedDescription)"
       managedEngineLock.lock()
       if managedEngineGen == myGen {
         managedProcess = nil
         managedStdinPipe = nil
+        managedStdoutBox = nil
+        managedStderrBox = nil
         managedEngineState = "error"
         managedEngineError = msg
       }
@@ -4308,12 +4677,14 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         cwd: rawCwd,
         cols: cols,
         rows: rows,
-        onData: { [weak self] chunk in
-          self?.emitEvent("local_term_data", data: ["tabId": tabId, "data": chunk])
+        onData: { [weak self] session, chunk in
+          guard let self = self, self.ptySessions[tabId] === session else { return }
+          self.emitEvent("local_term_data", data: ["tabId": tabId, "data": chunk])
         },
-        onExit: { [weak self] code in
-          self?.ptySessions.removeValue(forKey: tabId)
-          self?.emitEvent("local_term_exit", data: ["tabId": tabId, "exitCode": Int(code)])
+        onExit: { [weak self] session, code in
+          guard let self = self, self.ptySessions[tabId] === session else { return }
+          self.ptySessions.removeValue(forKey: tabId)
+          self.emitEvent("local_term_exit", data: ["tabId": tabId, "exitCode": Int(code)])
         }
       )
       ptySessions[tabId] = sess
@@ -4337,17 +4708,34 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // MARK: - WKWebView Cookies
 
   private func getWebViewCookies(for url: URL, result: @escaping FlutterResult) {
-    let host = url.host?.lowercased() ?? ""
+    let reqHost = url.host ?? ""
+    guard !reqHost.isEmpty else {
+      result(nil)
+      return
+    }
+    let reqPath = url.path.isEmpty ? "/" : url.path
+    let reqScheme = url.scheme ?? ""
+    let now = Date()
     WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
       let matched = cookies.filter { c in
-        let dom = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return host == dom || host.hasSuffix(".\(dom)")
+        gbCookieMatches(
+          domain: c.domain,
+          path: c.path,
+          isSecure: c.isSecure,
+          expiresDate: c.expiresDate,
+          requestHost: reqHost,
+          requestPath: reqPath,
+          requestScheme: reqScheme,
+          now: now
+        )
       }
-      if matched.isEmpty {
-        result(nil)
-      } else {
-        let header = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        result(header)
+      DispatchQueue.main.async {
+        if matched.isEmpty {
+          result(nil)
+        } else {
+          let header = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+          result(header)
+        }
       }
     }
   }
@@ -4424,11 +4812,15 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     let inputNode = engine.inputNode
     let format = inputNode.outputFormat(forBus: 0)
     inputNode.removeTap(onBus: 0)
+    var lastRmsEmitNs: UInt64 = 0
     inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
       req.append(buffer)
+      let nowNs = DispatchTime.now().uptimeNanoseconds
+      guard lastRmsEmitNs == 0 || nowNs &- lastRmsEmitNs >= gbSpeechRmsMinIntervalNs else { return }
       if let ch = buffer.floatChannelData?[0] {
         let len = Int(buffer.frameLength)
         if len > 0 {
+          lastRmsEmitNs = nowNs
           var sum: Float = 0
           for i in 0..<len { sum += ch[i] * ch[i] }
           let rms = sqrt(sum / Float(len))

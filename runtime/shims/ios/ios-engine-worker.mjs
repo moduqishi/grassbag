@@ -2,9 +2,10 @@
  * GrassBag iOS DSH Engine Worker (`ios-engine-worker.mjs`)
  * Runs inside a replaceable `node:worker_threads` Worker under `ios-node-supervisor.mjs`.
  *
- * Prepares the DSH profile & `ios.patch.yml` overlay, binds `dsh-gbridge` +
- * `ios-ish-subprocess-plugin.mjs` + `ios-sandbox-plugin.mjs`, picks a free
- * loopback port (13080..13095), and boots `@deepseek-ai/dsh` (`dsh web`).
+ * Prepares the DSH profile & `ios.patch.yml` overlay (Slim Native mode by default,
+ * matching Android `RuntimeController.kt` to disable 70+ browser/UI/HMR/telemetry plugins),
+ * binds `dsh-gbridge` + `ios-ish-subprocess-plugin.mjs` + `ios-sandbox-plugin.mjs`,
+ * picks a free loopback port (13080..13095), and boots `@deepseek-ai/dsh` (`dsh web`).
  */
 import fs from 'node:fs';
 import net from 'node:net';
@@ -13,23 +14,150 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parentPort, workerData } from 'node:worker_threads';
 
 const shimsDir = path.dirname(fileURLToPath(import.meta.url));
-const cfg = workerData || {};
-const engineDir = cfg.engineDir;
-const dshHome = cfg.dshHome;
-const homeDir = cfg.homeDir;
-const workspaceDir = cfg.workspaceDir;
-const documentsDir = cfg.documentsDir;
-const gbridgeDir = cfg.gbridgeDir;
-const preferredWebPort = Number(cfg.webPort) || 13080;
-const preferredBridgePort = Number(cfg.bridgePort) || 13180;
 
-fs.mkdirSync(dshHome, { recursive: true });
-fs.mkdirSync(workspaceDir, { recursive: true });
-if (documentsDir) fs.mkdirSync(documentsDir, { recursive: true });
+/**
+ * Plugins always disabled on iOS regardless of Slim vs Full WebUI mode:
+ * - `subprocess` / `sandbox` are replaced by iOS dual-layer `subprocess-ios` / `sandbox-ios`.
+ * - Telemetry, HMR, desktop office/PowerShell/picker plugins burn CPU/RAM on `--jitless` iOS.
+ */
+export const ALWAYS_DISABLED_IOS_PLUGINS = Object.freeze([
+  'subprocess',
+  'sandbox',
+  'otel',
+  'session-telemetry-otel',
+  'desktop-product-telemetry',
+  'product-analytics',
+  'session-log-deepseek',
+  'office-kit',
+  'skill-office',
+  'client-hmr',
+  'hmr',
+  'pwsh-sandbox',
+  'open-in-app',
+  'ui-open-in-app',
+  'harness-dev-context',
+  'directory-picker',
+]);
 
-try {
-  process.chdir(workspaceDir);
-} catch {}
+/**
+ * Slim native iOS profile (mirrors Android `SLIM_NATIVE_DISABLED_BROWSER_PLUGINS` in
+ * `RuntimeController.kt`): disables browser-only UI modules plus heavy desktop-only subtrees
+ * (`modules` 9.29 MB browser bundle hash, `resources`, `cordis-client-runner`,
+ * `cordis-inspect-providers`, `preset-cordis`, `preset-ptc`, and all `ui-*` plugins)
+ * while preserving `ptc-runtime` and 100% of DSH core, DeepSeek account, Agent, MCP,
+ * Skills, MiniApps, deliverables, schedules, and `dsh-gbridge` functionality.
+ * Set `GB_IOS_FULL_WEBUI=1` to re-enable these plugins for local WebUI debugging.
+ */
+export const SLIM_DISABLED_IOS_PLUGINS = Object.freeze([
+  'modules',
+  'resources',
+  'cordis-client-runner',
+  'cordis-inspect-providers',
+  'preset-cordis',
+  'preset-ptc',
+  'message-quotes',
+  'entry-customization',
+  'ui-agent-preset',
+  'ui-agent-team',
+  'ui-account-notifications',
+  'ui-approval',
+  'ui-attachment',
+  'ui-brand-official',
+  'ui-commands',
+  'ui-context-menu',
+  'ui-cordis',
+  'ui-file-actions',
+  'ui-file-drag',
+  'ui-goal',
+  'ui-input-trigger',
+  'ui-jobs',
+  'ui-layout',
+  'ui-message-feedback',
+  'ui-model-selection',
+  'ui-permission',
+  'ui-plan',
+  'ui-reference',
+  'ui-renderer',
+  'ui-schedule',
+  'ui-secret-mask',
+  'ui-session',
+  'ui-settings',
+  'ui-settings-agent-loop',
+  'ui-settings-models',
+  'ui-settings-plugin-inventory',
+  'ui-settings-plugins',
+  'ui-settings-session-log',
+  'ui-settings-shell',
+  'ui-settings-subagent',
+  'ui-settings-web-search',
+  'ui-shortcuts',
+  'ui-sidebar',
+  'ui-sidebar-browser',
+  'ui-sidebar-documentpreview',
+  'ui-sidebar-files',
+  'ui-sidebar-right',
+  'ui-sidebar-terminal',
+  'ui-skill',
+  'ui-subagent',
+  'ui-theme',
+  'ui-tool',
+  'ui-trajectory',
+  'ui-user-questions',
+  'ui-workflow-run',
+  'ui-workspace',
+]);
+
+export function isIosFullWebUiEnabled(env = process.env, cfgObj = null) {
+  if (cfgObj && typeof cfgObj.fullWebUi === 'boolean') {
+    return cfgObj.fullWebUi;
+  }
+  const src = env || {};
+  return src.GB_IOS_FULL_WEBUI === '1' || src.GRASSBAG_IOS_FULL_WEBUI === '1';
+}
+
+export function getIosDisabledPlugins({ fullWebUi = isIosFullWebUiEnabled() } = {}) {
+  const list = fullWebUi
+    ? ALWAYS_DISABLED_IOS_PLUGINS
+    : [...ALWAYS_DISABLED_IOS_PLUGINS, ...SLIM_DISABLED_IOS_PLUGINS];
+  return [...new Set(list)];
+}
+
+export function buildIosCordisPatchYaml({
+  subprocessPluginPath,
+  sandboxPluginPath,
+  bridgePluginPath,
+  documentsDir,
+  workspaceDir,
+  fullWebUi = isIosFullWebUiEnabled(),
+} = {}) {
+  const esc = (s) => JSON.stringify(String(s));
+  const disabledPlugins = getIosDisabledPlugins({ fullWebUi });
+  const lines = [
+    `# Auto-generated GrassBag iOS Dual-Layer Container Cordis Overlay (${fullWebUi ? 'full-webui' : 'slim'})`,
+  ];
+  for (const pluginId of disabledPlugins) {
+    lines.push(`- id: ${pluginId}`);
+    lines.push('  disabled: true');
+  }
+  lines.push(
+    '- id: workspace-controller',
+    '  config:',
+    `    documentsDirectory: ${esc(documentsDir || workspaceDir || '')}`,
+    '- id: attachment-local',
+    '  config:',
+    '    imageCompressionConcurrency: 1',
+    '- insert:',
+    '    - id: sandbox-ios',
+    `      name: ${esc(sandboxPluginPath)}`,
+    '    - id: subprocess-ios',
+    `      name: ${esc(subprocessPluginPath)}`,
+  );
+  if (bridgePluginPath && fs.existsSync(bridgePluginPath)) {
+    lines.push('    - id: dsh-gbridge');
+    lines.push(`      name: ${esc(bridgePluginPath)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
 
 function isPortFree(port) {
   return new Promise((resolve) => {
@@ -48,115 +176,122 @@ async function pickLoopbackPort(startPort, exclude = new Set()) {
   return 0;
 }
 
-function buildIosCordisPatchYaml({ subprocessPluginPath, sandboxPluginPath, bridgePluginPath }) {
-  const esc = (s) => JSON.stringify(String(s));
-  const lines = [
-    '# Auto-generated GrassBag iOS Dual-Layer Container Cordis Overlay',
-    '- id: subprocess',
-    '  disabled: true',
-    '- id: sandbox',
-    '  disabled: true',
-    '- id: office-kit',
-    '  disabled: true',
-    '- id: skill-office',
-    '  disabled: true',
-    '- id: harness-dev-context',
-    '  disabled: true',
-    '- id: session-log-deepseek',
-    '  disabled: true',
-    '- id: product-analytics',
-    '  disabled: true',
-    '- id: session-telemetry-otel',
-    '  disabled: true',
-    '- id: workspace-controller',
-    '  config:',
-    `    documentsDirectory: ${esc(documentsDir || workspaceDir)}`,
-    '- id: attachment-local',
-    '  config:',
-    '    imageCompressionConcurrency: 1',
-    '- insert:',
-    '    - id: sandbox-ios',
-    `      name: ${esc(sandboxPluginPath)}`,
-    '    - id: subprocess-ios',
-    `      name: ${esc(subprocessPluginPath)}`,
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(selfPath);
+  }
+}
+
+function shouldBootWorker() {
+  if (!workerData || typeof workerData !== 'object' || !workerData.engineDir || !workerData.dshHome) {
+    return false;
+  }
+  return parentPort !== null || isExecutedDirectly();
+}
+
+async function bootIosEngineWorker() {
+  const cfg = workerData || {};
+  const engineDir = cfg.engineDir;
+  const dshHome = cfg.dshHome;
+  const homeDir = cfg.homeDir;
+  const workspaceDir = cfg.workspaceDir;
+  const documentsDir = cfg.documentsDir;
+  const gbridgeDir = cfg.gbridgeDir;
+  const preferredWebPort = Number(cfg.webPort) || 13080;
+  const preferredBridgePort = Number(cfg.bridgePort) || 13180;
+  const fullWebUi = isIosFullWebUiEnabled(process.env, cfg);
+
+  fs.mkdirSync(dshHome, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  if (documentsDir) fs.mkdirSync(documentsDir, { recursive: true });
+
+  try {
+    process.chdir(workspaceDir);
+  } catch {}
+
+  parentPort?.on('message', (msg) => {
+    if (msg && msg.type === 'shutdown') {
+      process.exit(0);
+    }
+  });
+
+  const webPort = await pickLoopbackPort(preferredWebPort);
+  const bridgePort = await pickLoopbackPort(preferredBridgePort, new Set([webPort]));
+  const patchPath = path.join(dshHome, '.grassbag-ios.patch.yml');
+  const subprocessPluginPath = path.join(shimsDir, 'ios-ish-subprocess-plugin.mjs');
+  const sandboxPluginPath = path.join(shimsDir, 'ios-sandbox-plugin.mjs');
+  const bridgeEntry = gbridgeDir && fs.existsSync(path.join(gbridgeDir, 'lib', 'index.js'))
+    ? path.join(gbridgeDir, 'lib', 'index.js')
+    : (fs.existsSync(path.join(engineDir, 'dsh-gbridge', 'lib', 'index.js'))
+        ? path.join(engineDir, 'dsh-gbridge', 'lib', 'index.js')
+        : '');
+
+  fs.writeFileSync(
+    patchPath,
+    buildIosCordisPatchYaml({
+      subprocessPluginPath,
+      sandboxPluginPath,
+      bridgePluginPath: bridgeEntry,
+      documentsDir,
+      workspaceDir,
+      fullWebUi,
+    }),
+    'utf8',
+  );
+
+  const binJsPath = path.join(engineDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+  if (!fs.existsSync(binJsPath)) {
+    throw new Error(`Missing @deepseek-ai/dsh entry point at ${binJsPath}`);
+  }
+
+  const resolvedBridgeToken = cfg.bridgeToken || process.env.GBRIDGE_TOKEN || '';
+  process.env.HOME = homeDir;
+  process.env.DSH_HOME = dshHome;
+  process.env.DSH_IOS_DOCUMENTS = documentsDir || workspaceDir;
+  process.env.GRASSBAG_IOS_HOST_HOME = homeDir;
+  process.env.GRASSBAG_IOS_ENGINE_DIR = engineDir;
+  process.env.GBRIDGE_LOCAL_IOS = '1';
+  process.env.GBRIDGE_LOCAL_ANDROID = '1';
+  process.env.GBRIDGE_TOKEN = resolvedBridgeToken;
+  process.env.GBRIDGE_LAN_ENABLED = '1';
+  process.env.GBRIDGE_LAN_HOST = '127.0.0.1';
+  process.env.GBRIDGE_LAN_PORT = String(bridgePort);
+  process.env.GBRIDGE_LAN_TOKEN = resolvedBridgeToken;
+  process.env.GBRIDGE_MDNS = '0';
+
+  parentPort?.postMessage({
+    type: 'booting',
+    port: bridgePort,
+    webPort,
+    dshHome,
+    engineDir,
+    bridgeEntry,
+    slimMode: !fullWebUi,
+  });
+
+  process.argv = [
+    process.execPath,
+    binJsPath,
+    'web',
+    '--patch',
+    patchPath,
+    '--no-open',
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(webPort),
   ];
-  if (bridgePluginPath && fs.existsSync(bridgePluginPath)) {
-    lines.push('    - id: dsh-gbridge');
-    lines.push(`      name: ${esc(bridgePluginPath)}`);
+
+  const mod = await import(pathToFileURL(binJsPath).href);
+  if (typeof mod.runCli === 'function') {
+    await mod.runCli();
   }
-  return `${lines.join('\n')}\n`;
 }
 
-parentPort?.on('message', (msg) => {
-  if (msg && msg.type === 'shutdown') {
-    process.exit(0);
-  }
-});
-
-const webPort = await pickLoopbackPort(preferredWebPort);
-const bridgePort = await pickLoopbackPort(preferredBridgePort, new Set([webPort]));
-const patchPath = path.join(dshHome, '.grassbag-ios.patch.yml');
-const subprocessPluginPath = path.join(shimsDir, 'ios-ish-subprocess-plugin.mjs');
-const sandboxPluginPath = path.join(shimsDir, 'ios-sandbox-plugin.mjs');
-const bridgeEntry = gbridgeDir && fs.existsSync(path.join(gbridgeDir, 'lib', 'index.js'))
-  ? path.join(gbridgeDir, 'lib', 'index.js')
-  : (fs.existsSync(path.join(engineDir, 'dsh-gbridge', 'lib', 'index.js'))
-      ? path.join(engineDir, 'dsh-gbridge', 'lib', 'index.js')
-      : '');
-
-fs.writeFileSync(
-  patchPath,
-  buildIosCordisPatchYaml({
-    subprocessPluginPath,
-    sandboxPluginPath,
-    bridgePluginPath: bridgeEntry,
-  }),
-  'utf8',
-);
-
-const binJsPath = path.join(engineDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
-if (!fs.existsSync(binJsPath)) {
-  throw new Error(`Missing @deepseek-ai/dsh entry point at ${binJsPath}`);
-}
-
-const resolvedBridgeToken = cfg.bridgeToken || process.env.GBRIDGE_TOKEN || '';
-process.env.HOME = homeDir;
-process.env.DSH_HOME = dshHome;
-process.env.DSH_IOS_DOCUMENTS = documentsDir || workspaceDir;
-process.env.GRASSBAG_IOS_HOST_HOME = homeDir;
-process.env.GRASSBAG_IOS_ENGINE_DIR = engineDir;
-process.env.GBRIDGE_LOCAL_IOS = '1';
-process.env.GBRIDGE_LOCAL_ANDROID = '1';
-process.env.GBRIDGE_TOKEN = resolvedBridgeToken;
-process.env.GBRIDGE_LAN_ENABLED = '1';
-process.env.GBRIDGE_LAN_HOST = '127.0.0.1';
-process.env.GBRIDGE_LAN_PORT = String(bridgePort);
-process.env.GBRIDGE_LAN_TOKEN = resolvedBridgeToken;
-process.env.GBRIDGE_MDNS = '0';
-
-parentPort?.postMessage({
-  type: 'booting',
-  port: bridgePort,
-  webPort,
-  dshHome,
-  engineDir,
-  bridgeEntry,
-});
-
-process.argv = [
-  process.execPath,
-  binJsPath,
-  'web',
-  '--patch',
-  patchPath,
-  '--no-open',
-  '--host',
-  '127.0.0.1',
-  '--port',
-  String(webPort),
-];
-
-const mod = await import(pathToFileURL(binJsPath).href);
-if (typeof mod.runCli === 'function') {
-  await mod.runCli();
+if (shouldBootWorker()) {
+  await bootIosEngineWorker();
 }

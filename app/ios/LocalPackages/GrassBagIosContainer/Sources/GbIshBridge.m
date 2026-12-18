@@ -18,6 +18,11 @@
 
 #if defined(GRASSBAG_HAS_ISH) && GRASSBAG_HAS_ISH
 
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#endif
+
 #define ISH_INTERNAL 1
 #include "ish/kernel/init.h"
 #include "ish/kernel/calls.h"
@@ -48,6 +53,29 @@ static void gb_ish_embedded_die_handler(const char *msg) {
   __builtin_unreachable();
 }
 
+@class GbIshExecContext;
+@class GbIshPtySession;
+
+static NSLock *g_registryLock = nil;
+static NSMutableDictionary<NSNumber *, GbIshExecContext *> *g_activeExecs = nil;
+static NSMutableDictionary<NSString *, GbIshPtySession *> *g_activePtys = nil;
+
+// Serializes all iSH guest task creation (`become_new_init_child` -> fd/tty setup -> `do_execve` -> `task_start`)
+// so concurrent HTTP RPC / PTY threads never corrupt iSH's process table or fakefs state.
+static pthread_mutex_t g_spawnMutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Protects on-demand memory governor timer state (strictly balanced GCD suspend/resume).
+// Lock ordering invariant: never acquire g_governorMutex while holding g_registryLock or g_spawnMutex.
+static pthread_mutex_t g_governorMutex = PTHREAD_MUTEX_INITIALIZER;
+static dispatch_source_t g_memTimer = nil;
+static dispatch_source_t g_memPressure = nil;
+static BOOL g_memTimerRunning = NO;
+static BOOL g_appInBackground = NO;
+
+static const uint64_t kGbIshMaxAnonBytes = 384ULL * 1024ULL * 1024ULL; // 384 MiB hard ceiling
+static const uint64_t kGbIshMemPollIntervalNs = 1500ULL * NSEC_PER_MSEC; // 1.5s (< 2s iSH stale window)
+static const uint64_t kGbIshMemPollLeewayNs = 100ULL * NSEC_PER_MSEC;
+
 static void gb_ish_memory_governor_tick(bool critical) {
   task_vm_info_data_t info;
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -63,6 +91,36 @@ static void gb_ish_memory_governor_tick(bool critical) {
   ish_set_memory_status(footprint + avail, avail, critical);
 }
 
+static void gb_ish_sync_memory_governor_timer(void) {
+  BOOL shouldTickNow = NO;
+  pthread_mutex_lock(&g_governorMutex);
+  if (g_memTimer != nil) {
+    [g_registryLock lock];
+    BOOL hasActiveWorkloads = (g_activeExecs.count > 0 || g_activePtys.count > 0);
+    [g_registryLock unlock];
+
+    BOOL shouldRun = hasActiveWorkloads && !g_appInBackground;
+    if (shouldRun && !g_memTimerRunning) {
+      dispatch_source_set_timer(
+        g_memTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)kGbIshMemPollIntervalNs),
+        kGbIshMemPollIntervalNs,
+        kGbIshMemPollLeewayNs
+      );
+      dispatch_resume(g_memTimer);
+      g_memTimerRunning = YES;
+      shouldTickNow = YES;
+    } else if (!shouldRun && g_memTimerRunning) {
+      dispatch_suspend(g_memTimer);
+      g_memTimerRunning = NO;
+    }
+  }
+  pthread_mutex_unlock(&g_governorMutex);
+  if (shouldTickNow) {
+    gb_ish_memory_governor_tick(false);
+  }
+}
+
 static void gb_ish_start_memory_governor(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -72,34 +130,125 @@ static void gb_ish_start_memory_governor(void) {
       avail = os_proc_available_memory();
     }
     if (avail > 0 && hostPage > 0) {
-      long pages = (long)((double)avail * 0.72 / (double)hostPage);
+      uint64_t scaledBytes = (uint64_t)((double)avail * 0.30);
+      uint64_t cappedBytes = scaledBytes < kGbIshMaxAnonBytes ? scaledBytes : kGbIshMaxAnonBytes;
+      long pages = (long)(cappedBytes / (uint64_t)hostPage);
       if (pages > 0) {
         ish_set_anon_page_limit(pages);
       }
     }
+
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    static dispatch_source_t timer;
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
+    pthread_mutex_lock(&g_governorMutex);
+    // Created suspended by GCD; resumed on-demand only when foreground + active exec/PTY > 0.
+    g_memTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(
+      g_memTimer,
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)kGbIshMemPollIntervalNs),
+      kGbIshMemPollIntervalNs,
+      kGbIshMemPollLeewayNs
+    );
+    dispatch_source_set_event_handler(g_memTimer, ^{
       gb_ish_memory_governor_tick(false);
     });
-    dispatch_resume(timer);
+    g_memTimerRunning = NO;
+    pthread_mutex_unlock(&g_governorMutex);
 
-    static dispatch_source_t pressure;
-    pressure = dispatch_source_create(
+    g_memPressure = dispatch_source_create(
       DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,
       0,
       DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
       q
     );
-    dispatch_source_set_event_handler(pressure, ^{
-      bool crit = (dispatch_source_get_data(pressure) & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+    dispatch_source_set_event_handler(g_memPressure, ^{
+      bool crit = (dispatch_source_get_data(g_memPressure) & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
       gb_ish_memory_governor_tick(crit);
     });
-    dispatch_resume(pressure);
+    dispatch_resume(g_memPressure);
+
+#if TARGET_OS_IPHONE
+    static id g_bgObserver = nil;
+    static id g_fgObserver = nil;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    g_bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                   object:nil
+                                    queue:nil
+                               usingBlock:^(__unused NSNotification *note) {
+      pthread_mutex_lock(&g_governorMutex);
+      g_appInBackground = YES;
+      pthread_mutex_unlock(&g_governorMutex);
+      gb_ish_sync_memory_governor_timer();
+    }];
+    g_fgObserver = [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                                   object:nil
+                                    queue:nil
+                               usingBlock:^(__unused NSNotification *note) {
+      pthread_mutex_lock(&g_governorMutex);
+      g_appInBackground = NO;
+      pthread_mutex_unlock(&g_governorMutex);
+      gb_ish_sync_memory_governor_timer();
+    }];
+    (void)g_bgObserver;
+    (void)g_fgObserver;
+#endif
   });
   gb_ish_memory_governor_tick(false);
+  gb_ish_sync_memory_governor_timer();
+}
+
+// Completely tears down a `struct task` created by `become_new_init_child()` whose
+// host pthread was never started (error path cleanup for adhoc_fd / pty / do_execve / task_start).
+static void gb_ish_destroy_unstarted_task(struct task *task) {
+  if (task == NULL) return;
+  if (task->mm != NULL) {
+    lock(&task->general_lock);
+    struct mm *mm = task->mm;
+    task->mm = NULL;
+    task->mem = NULL;
+    unlock(&task->general_lock);
+    mm_release(mm);
+  }
+  if (task->files != NULL) {
+    fdtable_release(task->files);
+    task->files = NULL;
+  }
+  if (task->fs != NULL) {
+    fs_info_release(task->fs);
+    task->fs = NULL;
+  }
+  if (task->futex_pipe[0] != -1) {
+    close(task->futex_pipe[0]);
+    task->futex_pipe[0] = -1;
+  }
+  if (task->futex_pipe[1] != -1) {
+    close(task->futex_pipe[1]);
+    task->futex_pipe[1] = -1;
+  }
+
+  lock(&pids_lock);
+  if (task->sighand != NULL) {
+    sighand_release(task->sighand);
+    task->sighand = NULL;
+  }
+  struct tgroup *group = task->group;
+  if (group != NULL) {
+    list_remove_safe(&task->group_links);
+    if (list_empty(&group->threads)) {
+      lock(&group->lock);
+      task_leave_session(task);
+      list_remove_safe(&group->pgroup);
+      unlock(&group->lock);
+      cond_destroy(&group->child_exit);
+      cond_destroy(&group->stopped_cond);
+      free(group);
+      atomic_fetch_sub_explicit(&ish_live_guest_procs, 1, memory_order_relaxed);
+    }
+    task->group = NULL;
+  }
+  cond_destroy(&task->pause);
+  cond_destroy(&task->ptrace.cond);
+  task_destroy(task);
+  unlock(&pids_lock);
 }
 
 static int gb_linux_signal_from_name(NSString *name) {
@@ -206,10 +355,6 @@ static const struct tty_driver_ops gb_pty_ops = {
   .cleanup = gb_pty_tty_cleanup,
 };
 
-static NSLock *g_registryLock = nil;
-static NSMutableDictionary<NSNumber *, GbIshExecContext *> *g_activeExecs = nil;
-static NSMutableDictionary<NSString *, GbIshPtySession *> *g_activePtys = nil;
-
 static void gb_try_finish_exec(GbIshExecContext *ctx) {
   if (!ctx) return;
   if (atomic_load(&ctx->_openStreams) > 0 || !atomic_load(&ctx->_hasExitCode)) {
@@ -221,6 +366,7 @@ static void gb_try_finish_exec(GbIshExecContext *ctx) {
   [g_registryLock lock];
   [g_activeExecs removeObjectForKey:@(ctx.guestPid)];
   [g_registryLock unlock];
+  gb_ish_sync_memory_governor_timer();
 
   int code = atomic_load(&ctx->_exitCode);
   GbIshExitCallback cb = ctx.onExit;
@@ -251,6 +397,9 @@ static void gb_ish_process_exit_hook(struct task *task, int code) {
     [g_activePtys removeObjectForKey:sess.tabId];
   }
   [g_registryLock unlock];
+  if (exitedPtys.count > 0) {
+    gb_ish_sync_memory_governor_timer();
+  }
 
   if (execCtx) {
     // Extract normal exit status vs signal termination
@@ -644,10 +793,15 @@ static void gb_build_envp_buffer(
   ctx.onStderr = onStderr;
   ctx.onExit = onExit;
 
+  // Refresh iSH footprint stamp immediately before spawning so do_execve never hits stale brake.
+  gb_ish_memory_governor_tick(false);
+
+  pthread_mutex_lock(&g_spawnMutex);
   struct task *saved_current = current;
   int err = become_new_init_child();
   if (err < 0) {
     current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
     free(argv_buf); free(envp_buf);
     close(outPipe[0]); close(outPipe[1]);
     close(errPipe[0]); close(errPipe[1]);
@@ -658,18 +812,23 @@ static void gb_build_envp_buffer(
   struct task *task = current;
   task_setsid(task);
 
-  struct fd *fd0 = adhoc_fd_create(&realfs_fdops);
-  struct fd *fd1 = adhoc_fd_create(&realfs_fdops);
-  struct fd *fd2 = adhoc_fd_create(&realfs_fdops);
   int realIn = hasStdin ? dup(inPipe[0]) : open("/dev/null", O_RDONLY);
   int realOut = dup(outPipe[1]);
   int realErr = dup(errPipe[1]);
+  struct fd *fd0 = (realIn >= 0) ? adhoc_fd_create(&realfs_fdops) : NULL;
+  struct fd *fd1 = (realOut >= 0) ? adhoc_fd_create(&realfs_fdops) : NULL;
+  struct fd *fd2 = (realErr >= 0) ? adhoc_fd_create(&realfs_fdops) : NULL;
 
   if (!fd0 || !fd1 || !fd2 || realIn < 0 || realOut < 0 || realErr < 0) {
+    if (fd0) { fd0->real_fd = -1; fd_close(fd0); }
+    if (fd1) { fd1->real_fd = -1; fd_close(fd1); }
+    if (fd2) { fd2->real_fd = -1; fd_close(fd2); }
     if (realIn >= 0) close(realIn);
     if (realOut >= 0) close(realOut);
     if (realErr >= 0) close(realErr);
+    gb_ish_destroy_unstarted_task(task);
     current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
     free(argv_buf); free(envp_buf);
     close(outPipe[0]); close(outPipe[1]);
     close(errPipe[0]); close(errPipe[1]);
@@ -693,7 +852,9 @@ static void gb_build_envp_buffer(
   free(envp_buf);
 
   if (err < 0) {
+    gb_ish_destroy_unstarted_task(task);
     current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
     close(outPipe[0]);
     close(errPipe[0]);
     if (hasStdin) close(inPipe[1]);
@@ -707,16 +868,22 @@ static void gb_build_envp_buffer(
   [g_registryLock unlock];
 
   int startErr = task_start(task);
-  current = saved_current;
   if (startErr < 0) {
     [g_registryLock lock];
     [g_activeExecs removeObjectForKey:@(guestPid)];
     [g_registryLock unlock];
+    gb_ish_destroy_unstarted_task(task);
+    current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
+    gb_ish_sync_memory_governor_timer();
     close(outPipe[0]);
     close(errPipe[0]);
     if (hasStdin) close(inPipe[1]);
     return -1;
   }
+  current = saved_current;
+  pthread_mutex_unlock(&g_spawnMutex);
+  gb_ish_sync_memory_governor_timer();
 
   if (hasStdin) {
     int writeFd = inPipe[1];
@@ -824,40 +991,6 @@ static void gb_build_envp_buffer(
   sess.onExit = onExit;
   sess->_driver.ops = &gb_pty_ops;
 
-  struct task *saved_current = current;
-  int err = become_new_init_child();
-  if (err < 0) {
-    current = saved_current;
-    return NO;
-  }
-
-  struct tty *tty = pty_open_fake(&sess->_driver);
-  if (IS_ERR(tty) || tty == NULL) {
-    current = saved_current;
-    return NO;
-  }
-  sess->_tty = tty;
-  tty->data = (__bridge void *)sess;
-
-  struct winsize_ ws = {
-    .row = (word_t)MAX(8, MIN(200, rows)),
-    .col = (word_t)MAX(20, MIN(400, cols)),
-    .xpixel = 0,
-    .ypixel = 0,
-  };
-  lock(&tty->lock);
-  tty_set_winsize(tty, ws);
-  unlock(&tty->lock);
-
-  struct task *task = current;
-  NSString *ptsPath = [NSString stringWithFormat:@"/dev/pts/%d", tty->num];
-  err = create_stdio(ptsPath.fileSystemRepresentation, TTY_PSEUDO_SLAVE_MAJOR, tty->num);
-  if (err < 0) {
-    tty->data = NULL;
-    current = saved_current;
-    return NO;
-  }
-
   NSString *targetCwd = guestCwd.length > 0 ? guestCwd : @"/root/workspace";
   NSArray<NSString *> *cmd = @[
     @"/bin/sh",
@@ -883,10 +1016,63 @@ static void gb_build_envp_buffer(
   char envp_buf[16384];
   gb_build_envp_buffer(environment, envp_buf, sizeof(envp_buf));
 
+  struct winsize_ ws = {
+    .row = (word_t)MAX(8, MIN(200, rows)),
+    .col = (word_t)MAX(20, MIN(400, cols)),
+    .xpixel = 0,
+    .ypixel = 0,
+  };
+
+  gb_ish_memory_governor_tick(false);
+
+  pthread_mutex_lock(&g_spawnMutex);
+  struct task *saved_current = current;
+  int err = become_new_init_child();
+  if (err < 0) {
+    current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
+    return NO;
+  }
+
+  struct task *task = current;
+  struct tty *tty = pty_open_fake(&sess->_driver);
+  if (IS_ERR(tty) || tty == NULL) {
+    gb_ish_destroy_unstarted_task(task);
+    current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
+    return NO;
+  }
+  sess->_tty = tty;
+  tty->data = (__bridge void *)sess;
+
+  lock(&tty->lock);
+  tty_set_winsize(tty, ws);
+  unlock(&tty->lock);
+
+  NSString *ptsPath = [NSString stringWithFormat:@"/dev/pts/%d", tty->num];
+  err = create_stdio(ptsPath.fileSystemRepresentation, TTY_PSEUDO_SLAVE_MAJOR, tty->num);
+  if (err < 0) {
+    tty->data = NULL;
+    sess->_tty = NULL;
+    gb_ish_destroy_unstarted_task(task);
+    lock(&ttys_lock);
+    tty_release(tty);
+    unlock(&ttys_lock);
+    current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
+    return NO;
+  }
+
   err = do_execve("/bin/sh", argc, argv_buf, envp_buf);
   if (err < 0) {
     tty->data = NULL;
+    sess->_tty = NULL;
+    gb_ish_destroy_unstarted_task(task);
+    lock(&ttys_lock);
+    tty_release(tty);
+    unlock(&ttys_lock);
     current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
     return NO;
   }
 
@@ -896,14 +1082,24 @@ static void gb_build_envp_buffer(
   [g_registryLock unlock];
 
   int startErr = task_start(task);
-  current = saved_current;
   if (startErr < 0) {
     [g_registryLock lock];
     [g_activePtys removeObjectForKey:tabId];
     [g_registryLock unlock];
     tty->data = NULL;
+    sess->_tty = NULL;
+    gb_ish_destroy_unstarted_task(task);
+    lock(&ttys_lock);
+    tty_release(tty);
+    unlock(&ttys_lock);
+    current = saved_current;
+    pthread_mutex_unlock(&g_spawnMutex);
+    gb_ish_sync_memory_governor_timer();
     return NO;
   }
+  current = saved_current;
+  pthread_mutex_unlock(&g_spawnMutex);
+  gb_ish_sync_memory_governor_timer();
   return YES;
 #else
   (void)tabId; (void)guestCwd; (void)cols; (void)rows;
@@ -994,6 +1190,7 @@ static void gb_build_envp_buffer(
   if (sess) [g_activePtys removeObjectForKey:tabId];
   [g_registryLock unlock];
   if (!sess) return;
+  gb_ish_sync_memory_governor_timer();
 
   atomic_store(&sess->_closed, true);
   struct tty *tty = sess->_tty;

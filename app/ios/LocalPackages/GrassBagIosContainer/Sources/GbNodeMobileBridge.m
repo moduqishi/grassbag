@@ -180,7 +180,8 @@ static void *gb_nodemobile_thread_main(void *ctx) {
     @"node",
     @"--jitless",
     @"--expose-internals",
-    @"--max-old-space-size=768",
+    @"--expose-gc",
+    @"--max-old-space-size=128",
     scriptPath
   ];
 

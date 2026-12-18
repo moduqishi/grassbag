@@ -1,3 +1,4 @@
+import 'mini_app_theme.dart';
 import 'surface_tree.dart';
 import 'ui_expression.dart';
 import 'ui_protocol.dart';
@@ -32,11 +33,24 @@ final class GbDeclarativeSurface {
     List<GbElementNode> prefix = const [],
     bool compact = false,
     void Function()? onRefresh,
+    MiniAppThemeConfig? themeConfig,
+    MiniAppThemeData? themeData,
   }) {
+    if (!GbSurfaceThemeMeta.canRenderNatively(
+      themeConfig,
+      resolvedTheme: themeData,
+    )) {
+      return null;
+    }
+    final themeMeta = GbSurfaceThemeMeta.resolve(
+      config: themeConfig,
+      resolvedTheme: themeData,
+    );
     _visits = 0;
     try {
       final body = _node(node, 'body', expression, 0, compact);
-      return GbSurfaceTree(GbElementNode(
+      return GbSurfaceTree(
+        GbElementNode(
           id: const GbNodeId('declared'),
           kind: GbElement.page,
           handlers: {
@@ -44,8 +58,11 @@ final class GbDeclarativeSurface {
           },
           children: [
             ...prefix,
-            if (body != null) body
-          ]));
+            if (body != null) body,
+          ],
+        ),
+        theme: themeMeta,
+      );
     } on FormatException {
       return null;
     } on TypeError {
@@ -66,6 +83,11 @@ final class GbDeclarativeSurface {
   GbElementNode? _node(Map<String, dynamic> node, String path,
       GbExpressionContext e, int depth, bool compact) {
     if (depth > 24 || ++_visits > 512) _reject();
+    if (node['style'] is Map ||
+        node['surfaceStyle'] != null ||
+        node['theme'] != null) {
+      _reject();
+    }
     final raw = node['type']?.toString() ?? 'text';
     final type = _literal ? raw : raw.trim().toLowerCase();
     if (!_literal &&

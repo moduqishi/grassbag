@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'mini_app_theme.dart';
 import 'scripting_runtime.dart';
 import 'surface_tree.dart';
 
@@ -10,10 +11,30 @@ final class ScriptingSurface {
   final ScriptingEngine engine;
   int _remaining = 512;
 
-  static GbSurfaceTree? compile(ScriptingVNode root, ScriptingEngine engine) {
+  static const _unsupportedThemeTags = {'ThemeProvider', 'ErrorBoundary'};
+
+  static GbSurfaceTree? compile(
+    ScriptingVNode root,
+    ScriptingEngine engine, {
+    MiniAppThemeConfig? themeConfig,
+    MiniAppThemeData? themeData,
+  }) {
     if (engine.disposed) return null;
+    if (!GbSurfaceThemeMeta.canRenderNatively(
+      themeConfig,
+      resolvedTheme: themeData,
+    )) {
+      return null;
+    }
+    final themeMeta = GbSurfaceThemeMeta.resolve(
+      config: themeConfig,
+      resolvedTheme: themeData,
+    );
     try {
-      return GbSurfaceTree(ScriptingSurface._(engine)._lower(root, '', 0, 0));
+      return GbSurfaceTree(
+        ScriptingSurface._(engine)._lower(root, '', 0, 0),
+        theme: themeMeta,
+      );
     } on FormatException {
       return null; // Whole-page compatibility renderer, never a partial tree.
     }
@@ -115,6 +136,18 @@ final class ScriptingSurface {
   GbElementNode _lower(
       ScriptingVNode node, String parent, int index, int depth) {
     if (--_remaining < 0 || depth > 32 || (engine.restrictedPreview && !node.previewSafe)) _unsupported();
+    if (!node.isFragment && _unsupportedThemeTags.contains(node.tag)) {
+      _unsupported();
+    }
+    if (node.props['__gb_theme_provider__'] == true ||
+        node.props['__gb_error_boundary__'] == true) {
+      _unsupported();
+    }
+    if (node.props['style'] is Map) _unsupported();
+    if (node.props.containsKey('surfaceStyle') &&
+        node.props['surfaceStyle'] != null) {
+      _unsupported();
+    }
     final kind =
         node.isFragment ? GbElement.column : _tags[node.tag] ?? _unsupported();
     final props = Map<String, Object?>.of(node.props)..remove('key');

@@ -265,6 +265,7 @@ for file in icon.svg cordis.patch.yml; do
     cp "$ROOT_DIR/packages/dsh-gbridge/$file" "$BRIDGE_STAGE/$file"
   fi
 done
+find "$BRIDGE_STAGE" \( -name '.DS_Store' -o -name '._*' \) -delete
 [[ -d "$BRIDGE_STAGE/lib" && -f "$BRIDGE_STAGE/lib/index.js" ]] ||
   fail "bundled lib/index.js missing from iOS gbridge stage"
 [[ -d "$BRIDGE_STAGE/presets" && -f "$BRIDGE_STAGE/presets/xiaomajiang/cordis.patch.yml" ]] ||

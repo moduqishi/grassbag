@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from urllib.error import HTTPError
@@ -269,6 +270,86 @@ class RuntimeValidationTest(unittest.TestCase):
             with self.assertRaises(guard.ValidationError) as shape_ctx:
                 guard.verified_output(out, lock)
             self.assertEqual(shape_ctx.exception.reason, "unexpected candidate manifest")
+
+    def test_verified_output_summarizes_engine_archive_and_sanitizes_toolchain(self):
+        lock = example()[0]
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "secret-dir" / "out"
+            out.parent.mkdir()
+            manifest = make_output(out, lock)
+            engine_path = out / guard.PAYLOADS["engineInit"]
+            with tarfile.open(engine_path, "w:gz") as tf:
+                def add_bytes(name, payload):
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+
+                add_bytes("dsh-gbridge/lib/secret-named-file.js", b"0123456789ab")
+                add_bytes("./dsh-gbridge/package.json", b"abcdefgh")
+                add_bytes("node_modules/pkg/index.js", b"x" * 20)
+                add_bytes("package.json", b"y" * 15)
+                add_bytes("stray-secret.txt", b"z" * 5)
+                sym = tarfile.TarInfo(name="node_modules/.bin/cli")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "../pkg/index.js"
+                tf.addfile(sym)
+                lnk = tarfile.TarInfo(name="node_modules/pkg/hardlink.js")
+                lnk.type = tarfile.LNKTYPE
+                lnk.linkname = "node_modules/pkg/index.js"
+                tf.addfile(lnk)
+
+            raw = engine_path.read_bytes()
+            manifest["artifacts"]["engineInit"]["bytes"] = len(raw)
+            manifest["artifacts"]["engineInit"]["sha256"] = digest(raw)
+            (out / "runtime-manifest.json").write_text(json.dumps(manifest))
+
+            def fake_run(args, **kwargs):
+                if args == ["node", "--version"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="v24.24.0\n")
+                if args == ["npm", "--version"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="11.21.3\n")
+                if args == ["python3", "--version"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="Python 3.12.3\n")
+                raise AssertionError(f"unexpected cmd: {args}")
+
+            with patch.object(guard.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(guard.ValidationError) as ctx:
+                    guard.verified_output(out, lock, env={"PATH": "/usr/bin"})
+
+            rendered = guard.format_failure("ephemeral build", "verify-output", ctx.exception)
+            self.assertIn(
+                "engineInit_summary: dsh_gbridge_files=2 dsh_gbridge_bytes=20 "
+                "node_modules_files=1 node_modules_bytes=20 package_json_bytes=15 "
+                "other_files=1 other_bytes=5 hardlinks=1 symlinks=1 total_members=7",
+                rendered,
+            )
+            self.assertIn("engineInit_toolchain: node=v24.24.0 npm=11.21.3 python3=3.12.3", rendered)
+            for forbidden in ("secret-named-file", "stray-secret", "secret-dir", "ios-engine-init.gbag", str(temp)):
+                self.assertNotIn(forbidden, rendered)
+
+            # Unsafe/leaky tool output must be redacted to 'unknown'.
+            with patch.object(
+                guard.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["node", "--version"], 0, stdout="/Users/secret/node v24\n"),
+            ):
+                self.assertEqual(guard._safe_tool_version(["node", "--version"]), "unknown")
+            with patch.object(guard.subprocess, "run", side_effect=FileNotFoundError("no such file /secret")):
+                self.assertEqual(guard._safe_tool_version(["missing", "--version"]), "unknown")
+
+            # baseRootfs-only mismatch must not emit engineInit summary or invoke subprocesses.
+            engine_path.write_bytes(DATA["engineInit"])
+            manifest["artifacts"]["engineInit"]["bytes"] = len(DATA["engineInit"])
+            manifest["artifacts"]["engineInit"]["sha256"] = digest(DATA["engineInit"])
+            (out / "runtime-manifest.json").write_text(json.dumps(manifest))
+            (out / guard.PAYLOADS["baseRootfs"]).write_bytes(b"b" * len(DATA["baseRootfs"]))
+            with patch.object(guard.subprocess, "run") as run_mock:
+                with self.assertRaises(guard.ValidationError) as base_ctx:
+                    guard.verified_output(out, lock, env={"PATH": "/usr/bin"})
+                run_mock.assert_not_called()
+            base_rendered = guard.format_failure("ephemeral build", "verify-output", base_ctx.exception)
+            self.assertNotIn("engineInit_summary:", base_rendered)
+            self.assertNotIn("engineInit_toolchain:", base_rendered)
 
     def test_format_failure_redacts_commands_paths_env_and_external_bodies(self):
         secret = "TOP_SECRET_TOKEN_VALUE"

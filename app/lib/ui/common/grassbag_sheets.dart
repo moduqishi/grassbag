@@ -936,40 +936,57 @@ Future<bool> showGrassBagConfirmDialog(
                             Flexible(
                               child: SingleChildScrollView(
                                 physics: const BouncingScrollPhysics(),
-                                padding: const EdgeInsets.fromLTRB(24, 22, 24, 4),
+                                padding: const EdgeInsets.fromLTRB(22, 20, 22, 4),
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Row(
-                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                      crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
-                                        Icon(
-                                          badgeIcon,
-                                          size: 19,
-                                          color: dialogBadgeColor,
+                                        Container(
+                                          width: 30,
+                                          height: 30,
+                                          margin: const EdgeInsets.only(top: 1),
+                                          alignment: Alignment.center,
+                                          decoration: ShapeDecoration(
+                                            color: dialogBadgeColor.withValues(
+                                              alpha: dt.isDark ? 0.20 : 0.12,
+                                            ),
+                                            shape: RoundedSuperellipseBorder(
+                                              borderRadius: BorderRadius.circular(9.5),
+                                            ),
+                                          ),
+                                          child: Icon(
+                                            badgeIcon,
+                                            size: 16.5,
+                                            color: dialogBadgeColor,
+                                          ),
                                         ),
-                                        const SizedBox(width: 8),
+                                        const SizedBox(width: 11),
                                         Expanded(
-                                          child: Text(
-                                            title,
-                                            style: TextStyle(
-                                              fontSize: 17.5,
-                                              fontWeight: FontWeight.w600,
-                                              letterSpacing: -0.35,
-                                              height: 1.25,
-                                              color: dt.text,
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(top: 3),
+                                            child: Text(
+                                              title,
+                                              style: TextStyle(
+                                                fontSize: 17,
+                                                fontWeight: FontWeight.w600,
+                                                letterSpacing: -0.35,
+                                                height: 1.28,
+                                                color: dt.text,
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ],
                                     ),
                                     if (message.trim().isNotEmpty) ...[
-                                      const SizedBox(height: 8),
+                                      const SizedBox(height: 10),
                                       Text(
                                         message,
                                         style: TextStyle(
-                                          fontSize: 14.5,
+                                          fontSize: 14.2,
                                           height: 1.48,
                                           color: dt.text2,
                                         ),
@@ -980,7 +997,7 @@ Future<bool> showGrassBagConfirmDialog(
                               ),
                             ),
                             Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
+                              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
                               child: LayoutBuilder(
                                 builder: (btnCtx, constraints) {
                                   final labelMaxW = (constraints.maxWidth - 8) / 2 - 32;
@@ -1516,7 +1533,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       clipBehavior: Clip.antiAlias,
       padding: widget.compactChrome
           ? const EdgeInsets.fromLTRB(12, 2, 12, 8)
-          : EdgeInsets.fromLTRB(16, isDesktopDialog ? 16 : 10, 16, 16),
+          : EdgeInsets.fromLTRB(16, isDesktopDialog ? 14 : 7, 16, 14),
       child: Material(
         type: MaterialType.transparency,
         child: Column(
@@ -1539,18 +1556,18 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                       behavior: HitTestBehavior.opaque,
                       onDoubleTap: widget.expandable ? _toggleExpanded : null,
                       child: Padding(
-                        padding: const EdgeInsets.only(top: 2, bottom: 11),
+                        padding: const EdgeInsets.only(top: 1, bottom: 7),
                         child: Center(
                           child: ListenableBuilder(
                             listenable: Listenable.merge([_draggingNotifier, _dragSpring]),
                             builder: (_, __) {
                               final dragging = _draggingNotifier.value;
                               final pull = (_dragSpring.value.abs() / 72.0).clamp(0.0, 1.0);
-                              final w = dragging ? (44.0 + 10.0 * pull) : (38.0 + 12.0 * pull);
+                              final w = dragging ? (42.0 + 10.0 * pull) : (36.0 + 12.0 * pull);
                               final boost = dragging ? (0.35 + 0.65 * pull) : (0.5 * pull);
                               return Container(
                                 width: w,
-                                height: 4,
+                                height: 3.5,
                                 decoration: BoxDecoration(
                                   gradient: LinearGradient(
                                     begin: Alignment.topCenter,
@@ -1578,6 +1595,8 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                     _AndroidReadableSheetHeader(
                       title: widget.title,
                       subtitle: widget.subtitle,
+                      icon: widget.icon,
+                      iconColor: widget.iconColor,
                       onClose: () => unawaited(_requestDismiss()),
                     )
                   else if (widget.compactChrome)
@@ -1603,7 +1622,14 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                         IconButton(
                           tooltip: '关闭',
                           constraints: const BoxConstraints.tightFor(width: 48, height: 48),
-                          icon: Icon(CupertinoIcons.xmark, size: 16, color: t.text2),
+                          icon: GrassBagFresnelGlassSurface(
+                            isCircle: true,
+                            innerWell: true,
+                            width: 28,
+                            height: 28,
+                            alignment: Alignment.center,
+                            child: Icon(CupertinoIcons.xmark, size: 12.5, color: t.text2),
+                          ),
                           onPressed: () => unawaited(_requestDismiss()),
                         ),
                       ],
@@ -1620,9 +1646,9 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                       return Padding(
                         padding: EdgeInsets.fromLTRB(
                           4,
-                          4.0 * keepFactor,
+                          2.0 * keepFactor,
                           0,
-                          8.0 + 6.0 * keepFactor,
+                          6.0 + 4.0 * keepFactor,
                         ),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.center,
@@ -1636,12 +1662,12 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                   child: GrassBagControlledOpacity(
                                     opacity: keepFactor,
                                     child: Padding(
-                                      padding: const EdgeInsets.only(right: 11),
+                                      padding: const EdgeInsets.only(right: 10),
                                       child: GrassBagSquircleIcon(
                                         icon: widget.icon!,
                                         color: widget.iconColor ?? t.primary,
-                                        size: 36,
-                                        iconSize: 17.5,
+                                        size: 34,
+                                        iconSize: 16.5,
                                       ),
                                     ),
                                   ),
@@ -1712,15 +1738,15 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                     minHitWidth: 44,
                                     minHitHeight: 44,
                                     child: SizedBox(
-                                      width: 42,
-                                      height: 40,
+                                      width: 38,
+                                      height: 38,
                                       child: Center(
                                         child: GrassBagFresnelGlassSurface(
                                           isCircle: true,
                                           innerWell: true,
                                           interactive: true,
-                                          width: 32,
-                                          height: 32,
+                                          width: 31,
+                                          height: 31,
                                           alignment: Alignment.center,
                                           child: AnimatedSwitcher(
                                             duration: GrassBagMotion.duration(
@@ -1742,7 +1768,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                                   ? CupertinoIcons.arrow_down_right_arrow_up_left
                                                   : CupertinoIcons.arrow_up_left_arrow_down_right,
                                               key: ValueKey(_expanded),
-                                              size: 13,
+                                              size: 12.5,
                                               color: t.text2,
                                             ),
                                           ),
@@ -1752,7 +1778,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 10),
+                              const SizedBox(width: 4),
                             ],
                             Tooltip(
                               message: '关闭',
@@ -1769,19 +1795,19 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                   minHitWidth: 44,
                                   minHitHeight: 44,
                                   child: SizedBox(
-                                    width: 42,
-                                    height: 40,
+                                    width: 38,
+                                    height: 38,
                                     child: Center(
                                       child: GrassBagFresnelGlassSurface(
                                         isCircle: true,
                                         innerWell: true,
                                         interactive: true,
-                                        width: 32,
-                                        height: 32,
+                                        width: 31,
+                                        height: 31,
                                         alignment: Alignment.center,
                                         child: Icon(
                                           CupertinoIcons.xmark,
-                                          size: 13.5,
+                                          size: 13,
                                           color: t.text2,
                                         ),
                                       ),
@@ -1798,9 +1824,10 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                   ],
                 ),
               ),
-              // In a compact list, a fixed separate rule is enough. Standard sheets
-              // retain the existing scroll-coupled header.
-              if (widget.compactChrome || widget.androidReadableSurface)
+              // In compact lists, a subtle hairline separates the pinned header.
+              // Android readable sheets now share the concentric card language, so
+              // they use the clean scroll-coupled hairline instead of a stark full rule.
+              if (widget.compactChrome)
                 Divider(height: 1, thickness: 0.65, color: t.sep)
               else if (widget.scrollableBody)
                 ValueListenableBuilder<double>(
@@ -1857,6 +1884,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       expanded: _expanded,
       wideLayout: widget.wideLayout,
       preferredHeight: widget.preferredHeight,
+      scrollableBody: widget.scrollableBody,
       compactChrome: widget.compactChrome,
       child: ListenableBuilder(
         listenable: _dragSpring,
@@ -2113,6 +2141,7 @@ class _SheetKeyboardFrame extends StatefulWidget {
     this.expanded = false,
     this.wideLayout = false,
     this.preferredHeight,
+    this.scrollableBody = true,
     this.compactChrome = false,
   });
 
@@ -2122,6 +2151,7 @@ class _SheetKeyboardFrame extends StatefulWidget {
   final bool expanded;
   final bool wideLayout;
   final double? preferredHeight;
+  final bool scrollableBody;
   final bool compactChrome;
   final Widget child;
 
@@ -2203,7 +2233,9 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
         ? 420.0
         : (widget.isDesktopDialog ? 700.0 : 660.0);
     final hintedCapH = widget.preferredHeight != null
-        ? math.max(defaultCapH, widget.preferredHeight!)
+        ? (widget.scrollableBody
+            ? math.max(defaultCapH, widget.preferredHeight!)
+            : widget.preferredHeight!)
         : defaultCapH;
     final expandedCapH = math.max(hintedCapH, widget.size.height - topMargin - baseMargin);
     final kbVisible = kbInset > 40.0;
@@ -2530,21 +2562,44 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
               ? _SheetSectionCard(
                   children: [
                     Padding(
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            alignment: Alignment.center,
+                            decoration: ShapeDecoration(
+                              color: (state.activeHostNeedsAuth ? t.warn : t.primary)
+                                  .withValues(alpha: t.isDark ? 0.18 : 0.10),
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: Icon(
+                              state.activeHostNeedsAuth
+                                  ? CupertinoIcons.lock_shield_fill
+                                  : (state.connectionPhase != ConnectionPhase.connected
+                                      ? CupertinoIcons.wifi_slash
+                                      : CupertinoIcons.folder),
+                              size: 19,
+                              color: state.activeHostNeedsAuth ? t.warn : t.primary,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
                           Text(
                             state.activeHostNeedsAuth
-                                ? '需先完成主机「${state.activeHost.name}」授权才能浏览目录。'
+                                ? '需先完成主机「${state.activeHost.name}」授权才能浏览目录'
                                 : (state.connectionPhase != ConnectionPhase.connected
-                                    ? '未连接主机，连接后可同步工作区。'
-                                    : '暂无工作区，可在下方挂载项目目录。'),
-                            style: TextStyle(fontSize: 13, height: 1.45, color: t.text3),
+                                    ? '未连接主机，连接后可同步工作区'
+                                    : '暂无工作区，可在下方挂载项目目录'),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 13, height: 1.42, color: t.text2),
                           ),
                           if (state.activeHostNeedsAuth) ...[
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
                             GrassBagPrimaryGlassButton(
                               label: '立即授权',
                               icon: CupertinoIcons.lock_shield_fill,
@@ -2561,14 +2616,15 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
                               },
                             ),
                           ] else if (state.connectionPhase != ConnectionPhase.connected) ...[
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
                             GrassBagSecondaryGlassButton(
                               label: '重试连接',
                               icon: CupertinoIcons.refresh,
-                              height: 36,
+                              height: 34,
+                              padding: const EdgeInsets.symmetric(horizontal: 18),
                               tier: state.glassTier,
                               insideGlass: true,
-                              accentForeground: true,
+                              accentForeground: false,
                               onTap: () => ctrl.probeAndRefreshHost(state.activeHost.id),
                             ),
                           ],
@@ -2736,6 +2792,7 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
               return GrassBagSecondaryGlassButton(
                 label: blockedByAuth ? '请先完成主机授权后再浏览目录' : '浏览与挂载新工作区目录',
                 icon: CupertinoIcons.plus_circle,
+                height: 40,
                 tier: state.glassTier,
                 insideGlass: true,
                 accentForeground: !blockedByAuth,
@@ -3443,6 +3500,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
         final presets = state.presets;
         final hasLockedTurns = state.hasLockedTurns;
         return Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (hasLockedTurns) ...[
@@ -3493,8 +3551,11 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     trailingExtra: IconButton(
                       tooltip: '查看预设详情与系统提示词',
                       enableFeedback: false,
+                      constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
                       icon: const Icon(CupertinoIcons.info_circle),
-                      iconSize: 16,
+                      iconSize: 16.5,
                       color: t.text3,
                       onPressed: () {
                         final targetPreset = presets[i];
@@ -3535,7 +3596,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                   child: GrassBagSecondaryGlassButton(
                     label: '导入本地预设',
                     icon: CupertinoIcons.tray_arrow_down_fill,
-                    height: 38,
+                    height: 40,
                     tier: state.glassTier,
                     insideGlass: true,
                     accentForeground: true,
@@ -3550,7 +3611,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                   child: GrassBagSecondaryGlassButton(
                     label: '管理全部预设',
                     icon: CupertinoIcons.slider_horizontal_3,
-                    height: 38,
+                    height: 40,
                     tier: state.glassTier,
                     insideGlass: true,
                     onTap: () {
@@ -3688,6 +3749,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
               ? _AndroidPermissionTierRow(
                   tier: tier,
                   icon: visual.$1,
+                  iconColor: visual.$2,
                   selected: isSelected,
                   onTap: () => selectTier(tier),
                 )
@@ -3709,8 +3771,9 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             if (i < permTiers.length - 1)
               Divider(
                 height: 0.5,
-                indent: useAndroidList ? 42 : 62,
-                endIndent: useAndroidList ? 8 : 14,
+                thickness: 0.5,
+                indent: 62,
+                endIndent: 14,
                 color: t.sep,
               ),
           ],
@@ -3719,26 +3782,52 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (state.stagedCopy case final copy?)
-              Padding(
-                padding: const EdgeInsetsDirectional.fromSTEB(6, 0, 6, 10),
-                child: Semantics(
-                  key: const ValueKey('ordinary-staged-permission-summary'),
-                  container: true,
-                  liveRegion: true,
-                  child: Text(
-                    '${copy.current}\n${copy.next}',
-                    style: TextStyle(fontSize: 12.5, height: 1.35, color: t.text2),
+            if (state.stagedCopy case final copy?) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                decoration: ShapeDecoration(
+                  color: t.primarySoft.withValues(alpha: t.isDark ? 0.65 : 0.78),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(12),
                   ),
                 ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1.5),
+                      child: Icon(
+                        CupertinoIcons.info_circle_fill,
+                        size: 14,
+                        color: t.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Semantics(
+                        key: const ValueKey('ordinary-staged-permission-summary'),
+                        container: true,
+                        liveRegion: true,
+                        child: Text(
+                          '${copy.current}\n${copy.next}',
+                          style: TextStyle(fontSize: 12.2, height: 1.38, color: t.text2),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            if (useAndroidList) ...tierRows else _SheetSectionCard(children: tierRows),
-            if (prefixes.isNotEmpty && useAndroidList)
+              const SizedBox(height: 10),
+            ],
+            _SheetSectionCard(children: tierRows),
+            if (prefixes.isNotEmpty && useAndroidList) ...[
+              const SizedBox(height: 10),
               _AndroidPermissionRules(
                 prefixes: prefixes,
                 clear: clearPrefixes,
                 revoke: ctrl.revokeAllowedCommandPrefix,
               ),
+            ],
             if (prefixes.isNotEmpty && !useAndroidList) ...[
               const SizedBox(height: 12),
               _SheetSectionCard(
@@ -3836,49 +3925,82 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
   );
 }
 
-/// Flat controls inside one optical shell. The Android route retains the
-/// same keyboard frame, drag/dismiss handling and permission callbacks.
+/// Unified flagship sheet header with Android TalkBack semantics separation.
+/// Keeps the same concentric squircle icon + circular glass close control as
+/// standard sheets while preserving distinct title/close accessibility nodes.
 class _AndroidReadableSheetHeader extends StatelessWidget {
   const _AndroidReadableSheetHeader({
     required this.title,
     required this.subtitle,
+    this.icon,
+    this.iconColor,
     required this.onClose,
   });
 
   final String title;
   final String? subtitle;
+  final IconData? icon;
+  final Color? iconColor;
   final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final hasSubtitle = subtitle != null && subtitle!.isNotEmpty;
     return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(6, 1, 0, 12),
+      padding: const EdgeInsetsDirectional.fromSTEB(4, 0, 0, 8),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: hasSubtitle ? CrossAxisAlignment.start : CrossAxisAlignment.center,
         children: [
+          if (icon != null) ...[
+            Padding(
+              padding: EdgeInsets.only(top: hasSubtitle ? 6 : 0),
+              child: GrassBagSquircleIcon(
+                icon: icon!,
+                color: iconColor ?? t.primary,
+                size: 34,
+                iconSize: 16.5,
+              ),
+            ),
+            const SizedBox(width: 10),
+          ],
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Semantics(
-                  key: const ValueKey('android-readable-sheet-title'),
-                  container: true,
-                  header: true,
-                  child: Text(
-                    title,
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.text),
+            child: Padding(
+              padding: EdgeInsets.only(top: hasSubtitle ? 4 : 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Semantics(
+                    key: const ValueKey('android-readable-sheet-title'),
+                    container: true,
+                    header: true,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.35,
+                        color: t.text,
+                      ),
+                    ),
                   ),
-                ),
-                if (subtitle != null && subtitle!.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Text(subtitle!, style: TextStyle(fontSize: 12.5, height: 1.35, color: t.text2)),
+                  if (hasSubtitle) ...[
+                    const SizedBox(height: 2.5),
+                    Text(
+                      subtitle!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.2, height: 1.35, color: t.text3),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           Semantics(
             key: const ValueKey('android-readable-sheet-close'),
             container: true,
@@ -3886,11 +4008,37 @@ class _AndroidReadableSheetHeader extends StatelessWidget {
             button: true,
             label: '关闭',
             onTap: onClose,
-            child: IconButton(
-              tooltip: '关闭',
-              constraints: const BoxConstraints.tightFor(width: 48, height: 48),
-              onPressed: onClose,
-              icon: Icon(CupertinoIcons.xmark, color: t.text2, size: 16),
+            child: Tooltip(
+              message: '关闭',
+              excludeFromSemantics: true,
+              child: GrassBagSpringTap(
+                onTap: onClose,
+                pressedScale: 0.88,
+                isCircle: true,
+                enablePointerGlow: false,
+                haptic: true,
+                minHitWidth: 48,
+                minHitHeight: 48,
+                child: SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Center(
+                    child: GrassBagFresnelGlassSurface(
+                      isCircle: true,
+                      innerWell: true,
+                      interactive: true,
+                      width: 31,
+                      height: 31,
+                      alignment: Alignment.center,
+                      child: Icon(
+                        CupertinoIcons.xmark,
+                        size: 13,
+                        color: t.text2,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         ],
@@ -3903,19 +4051,23 @@ class _AndroidPermissionTierRow extends StatelessWidget {
   const _AndroidPermissionTierRow({
     required this.tier,
     required this.icon,
+    required this.iconColor,
     required this.selected,
     required this.onTap,
   });
 
   final PermissionTier tier;
   final IconData icon;
+  final Color iconColor;
   final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final accent = tier.risky ? iconColor : t.primary;
     final meta = [if (tier.isDefault) '默认', if (tier.risky) '高权限'];
+    final badgeLabel = tier.isDefault ? '默认' : (tier.risky ? '高权限' : null);
     return Semantics(
       key: ValueKey('android-permission-tier-${tier.id}'),
       container: true,
@@ -3924,61 +4076,108 @@ class _AndroidPermissionTierRow extends StatelessWidget {
       inMutuallyExclusiveGroup: true,
       label: [tier.name, ...meta, if (tier.desc.isNotEmpty) tier.desc].join('\n'),
       onTap: onTap,
-      child: GrassBagSpringTap(
-        onTap: onTap,
-        pressedScale: 0.993,
-        haptic: true,
-        minHitHeight: 48,
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 6, 10),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 24,
-                child: Icon(
-                  icon,
-                  size: 19,
-                  color: tier.risky ? t.warn : t.text2,
-                ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: GrassBagSpringTap(
+          onTap: onTap,
+          pressedScale: 0.985,
+          enablePointerGlow: false,
+          haptic: true,
+          borderRadius: 12,
+          minHitHeight: 48,
+          child: AnimatedContainer(
+            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
+            curve: Curves.easeOutCubic,
+            decoration: ShapeDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: selected
+                    ? [
+                        accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
+                        accent.withValues(alpha: t.isDark ? 0.11 : 0.055),
+                      ]
+                    : [
+                        accent.withValues(alpha: 0.0),
+                        accent.withValues(alpha: 0.0),
+                      ],
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          tier.name,
-                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text),
-                        ),
-                        if (meta.isNotEmpty)
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10.5),
+            child: Row(
+              children: [
+                GrassBagSquircleIcon(
+                  icon: icon,
+                  color: iconColor,
+                  size: 36,
+                  iconSize: 17,
+                  filled: selected,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 7,
+                        runSpacing: 3,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
                           Text(
-                            meta.join(' · '),
+                            tier.name,
                             style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: tier.risky ? t.warn : t.text2,
+                              fontSize: 14.5,
+                              fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                              letterSpacing: -0.2,
+                              color: t.text,
                             ),
                           ),
+                          if (badgeLabel != null)
+                            GrassBagFresnelGlassSurface(
+                              isPill: true,
+                              innerWell: true,
+                              tintColor: tier.risky
+                                  ? t.warnSoft
+                                  : iconColor.withValues(alpha: t.isDark ? 0.22 : 0.13),
+                              padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
+                              child: Text(
+                                badgeLabel,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: tier.risky ? t.warn : iconColor,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      if (tier.desc.isNotEmpty) ...[
+                        const SizedBox(height: 2.5),
+                        Text(
+                          tier.desc,
+                          style: TextStyle(
+                            fontSize: 12.2,
+                            height: 1.32,
+                            color: selected ? t.text2 : t.text3,
+                          ),
+                        ),
                       ],
-                    ),
-                    if (tier.desc.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(tier.desc, style: TextStyle(fontSize: 12.5, height: 1.36, color: t.text2)),
                     ],
-                  ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 22,
-                child: selected ? Icon(CupertinoIcons.check_mark, size: 17, color: t.primary) : null,
-              ),
-            ],
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 24,
+                  height: 21,
+                  child: selected
+                      ? Icon(CupertinoIcons.checkmark_circle_fill, size: 20.5, color: accent)
+                      : null,
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -3996,64 +4195,95 @@ class _AndroidPermissionRules extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    return _SheetSectionCard(
       children: [
-        const SizedBox(height: 6),
-        Divider(height: 1, indent: 6, endIndent: 6, color: t.sep),
         Padding(
-          padding: const EdgeInsetsDirectional.only(start: 6),
-          child: Row(
+          padding: const EdgeInsets.fromLTRB(14, 6, 6, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Expanded(
-                child: Semantics(
-                  header: true,
-                  child: Text(
-                    '本会话已自动放行 (${prefixes.length})',
-                    style: TextStyle(fontSize: 13, color: t.text, fontWeight: FontWeight.w600),
+              Row(
+                children: [
+                  Icon(CupertinoIcons.checkmark_shield_fill, size: 15, color: t.ok),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        '本会话已自动放行 (${prefixes.length})',
+                        style: TextStyle(
+                          fontSize: 12.8,
+                          color: t.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: t.err,
+                      minimumSize: const Size(48, 40),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                    onPressed: clear,
+                    child: const Text('全部撤销'),
+                  ),
+                ],
               ),
-              TextButton(
-                style: TextButton.styleFrom(
-                  foregroundColor: t.err,
-                  minimumSize: const Size(48, 48),
-                ),
-                onPressed: clear,
-                child: const Text('全部撤销'),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final prefix in prefixes)
+                    Semantics(
+                      container: true,
+                      excludeSemantics: true,
+                      button: true,
+                      label: '撤销自动放行：$prefix',
+                      onTap: () => revoke(prefix),
+                      child: GrassBagSpringTap(
+                        onTap: () => revoke(prefix),
+                        pressedScale: 0.94,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        minHitHeight: 36,
+                        child: GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          interactive: true,
+                          padding: const EdgeInsets.fromLTRB(10, 6, 7, 6),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  prefix,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 11.5,
+                                    color: t.text,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Icon(
+                                CupertinoIcons.xmark_circle_fill,
+                                size: 14.5,
+                                color: t.text3,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ],
           ),
         ),
-        for (final prefix in prefixes)
-          Semantics(
-            container: true,
-            excludeSemantics: true,
-            button: true,
-            label: '撤销自动放行：$prefix',
-            onTap: () => revoke(prefix),
-            child: GrassBagSpringTap(
-              onTap: () => revoke(prefix),
-              pressedScale: 0.993,
-              haptic: true,
-              minHitHeight: 48,
-              child: Padding(
-                padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 6, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        prefix,
-                        style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text2),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Icon(CupertinoIcons.xmark, size: 15, color: t.text2),
-                  ],
-                ),
-              ),
-            ),
-          ),
       ],
     );
   }
@@ -5221,20 +5451,22 @@ void showHostQuickSheet(
               ],
             ),
             if (state.hosts.length <= 1) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
                 child: Text(
                   '可免插件直连局域网桌面端或主机服务',
+                  textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 11.5, color: t.text3),
                 ),
               ),
             ],
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             GrassBagPrimaryGlassButton(
               key: const ValueKey('host-sheet-connect-computer-btn'),
               label: '连接电脑',
               icon: CupertinoIcons.desktopcomputer,
+              height: 42,
               tier: state.glassTier,
               insideGlass: true,
               onTap: () {
@@ -5251,7 +5483,7 @@ void showHostQuickSheet(
               },
             ),
             if (onOpenHostSettings != null) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               GrassBagSpringTap(
                 enablePointerGlow: false,
                 haptic: true,
@@ -7814,7 +8046,7 @@ class _SheetOptionRow extends StatelessWidget {
           builder: (context) => DecoratedBox(
             position: DecorationPosition.foreground,
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(12),
               border: Focus.of(context).hasPrimaryFocus ? Border.all(color: accent, width: 2) : null,
             ),
             child: row,

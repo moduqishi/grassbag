@@ -6,7 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/main.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _RecordingPermissions extends GrassBagController {
@@ -243,4 +245,84 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
+  testWidgets(
+    'Android permission sheet uses compact header geometry and concentric card without dead top band',
+    (t) async {
+      await _openApp(t);
+      try {
+        await _menu(t);
+        final closeRect = t.getRect(_close);
+        final firstTierRect = t.getRect(_tier(kPermissionTiers.first.id));
+        // Header-to-first-row vertical gap must stay compact (no dead empty top band).
+        expect(firstTierRect.top - closeRect.bottom, lessThanOrEqualTo(24));
+        // Must wrap tiers inside GrassBagSheetSection concentric well.
+        expect(
+          find.ancestor(
+            of: _tier(kPermissionTiers.first.id),
+            matching: find.byType(GrassBagSheetSection),
+          ),
+          findsOneWidget,
+        );
+        // Must show crisp pill badge text for default and risky tiers.
+        expect(find.text('默认'), findsOneWidget);
+        expect(find.text('高权限'), findsOneWidget);
+        expect(t.takeException(), isNull);
+      } finally {
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump(const Duration(seconds: 12));
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
+    'showGrassBagSheet honors preferredHeight for non-scrollable sheets instead of inflating to 660dp',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(412, 915);
+      addTearDown(t.view.reset);
+      final ctrl = _RecordingPermissions();
+      ctrl.state = ctrl.state.copyWith(
+        onboardingCompleted: true,
+        glassTier: GrassBagGlassTier.solid,
+      );
+      await t.pumpWidget(ProviderScope(
+        overrides: [appProvider.overrideWith((_) => ctrl)],
+        child: MaterialApp(
+          theme: ThemeData.dark(),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  key: const ValueKey('open-nonscroll-sheet'),
+                  onPressed: () => showGrassBagSheet<void>(
+                    ctx,
+                    title: '紧凑大纲',
+                    preferredHeight: 280,
+                    scrollableBody: false,
+                    bodyBuilder: (_) => const SizedBox.expand(
+                      key: ValueKey('nonscroll-sheet-body'),
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+      await t.pumpAndSettle();
+      try {
+        await t.tap(_key('open-nonscroll-sheet'));
+        await t.pumpAndSettle();
+        final bodyRect = t.getRect(_key('nonscroll-sheet-body'));
+        // Previously max(660, 280) stretched body to ~580dp; now it stays bounded by 280dp.
+        expect(bodyRect.height, lessThanOrEqualTo(280));
+        expect(t.takeException(), isNull);
+      } finally {
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump(const Duration(seconds: 2));
+      }
+    },
+  );
 }

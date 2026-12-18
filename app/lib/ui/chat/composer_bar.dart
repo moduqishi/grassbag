@@ -4077,13 +4077,33 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           final tier = sheetRef.watch(appProvider.select((s) => s.glassTier));
           final ctrl = sheetRef.read(appProvider.notifier);
           if (prefixes.isEmpty) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Text(
-                '暂无已放行的命令前缀。',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: t.text3),
-              ),
+            return GrassBagSheetSection(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+              children: [
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      alignment: Alignment.center,
+                      decoration: ShapeDecoration(
+                        color: t.ok.withValues(alpha: t.isDark ? 0.18 : 0.10),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: BorderRadius.circular(11.5),
+                        ),
+                      ),
+                      child: Icon(CupertinoIcons.checkmark_shield, size: 18, color: t.ok),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '暂无已放行的命令前缀',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 13, color: t.text2),
+                    ),
+                  ],
+                ),
+              ],
             );
           }
           return Column(
@@ -13645,56 +13665,66 @@ class _InteractivePlanApprovalSheetBodyState extends State<_InteractivePlanAppro
           ),
           const SizedBox(height: 8),
           ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 210),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < steps.length; i++) ...[
-                    if (i > 0) const SizedBox(height: 6),
-                    GrassBagSpringTap(
-                      haptic: true,
-                      onTap: () => setState(() => _checked[i] = !_checked[i]),
-                      child: GrassBagFresnelGlassSurface(
-                        borderRadius: 12,
-                        innerWell: true,
-                        tintColor: _checked[i] ? t.primarySoft : t.fill1,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 1),
-                              child: Icon(
-                                _checked[i]
-                                    ? CupertinoIcons.checkmark_circle_fill
-                                    : CupertinoIcons.circle,
-                                size: 16.5,
-                                color: _checked[i] ? t.primary : t.text3,
+            constraints: const BoxConstraints(maxHeight: 220),
+            child: GrassBagSheetSection(
+              padding: const EdgeInsets.all(6),
+              showDividers: false,
+              children: [
+                SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < steps.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 5),
+                        GrassBagSpringTap(
+                          haptic: true,
+                          borderRadius: 11,
+                          onTap: () => setState(() => _checked[i] = !_checked[i]),
+                          child: Container(
+                            decoration: ShapeDecoration(
+                              color: _checked[i] ? t.primarySoft : Colors.transparent,
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: BorderRadius.circular(11),
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                '${i + 1}. ${steps[i]}',
-                                style: TextStyle(
-                                  fontSize: 12.8,
-                                  height: 1.38,
-                                  fontWeight:
-                                      _checked[i] ? FontWeight.w600 : FontWeight.w400,
-                                  color: _checked[i] ? t.text : t.text3,
-                                  decoration:
-                                      _checked[i] ? null : TextDecoration.lineThrough,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8.5),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: Icon(
+                                    _checked[i]
+                                        ? CupertinoIcons.checkmark_circle_fill
+                                        : CupertinoIcons.circle,
+                                    size: 16.5,
+                                    color: _checked[i] ? t.primary : t.text3,
+                                  ),
                                 ),
-                              ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    '${i + 1}. ${steps[i]}',
+                                    style: TextStyle(
+                                      fontSize: 12.8,
+                                      height: 1.38,
+                                      fontWeight:
+                                          _checked[i] ? FontWeight.w600 : FontWeight.w400,
+                                      color: _checked[i] ? t.text : t.text3,
+                                      decoration:
+                                          _checked[i] ? null : TextDecoration.lineThrough,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 10),

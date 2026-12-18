@@ -57,8 +57,8 @@ import kotlin.math.roundToInt
  * GrassBag Liquid Glass Virtual Screen Mini-Phone PiP & Edge Capsule Overlay.
  *
  * Unified Design & Stability Architecture:
- *  - Shares [LiquidGlassOverlayKit] 135° directional paraxial glass optics, real-time Android 12+
- *    `FLAG_BLUR_BEHIND` backdrop blur, concentric geometry, and semantic status tokens with
+ *  - Shares [LiquidGlassOverlayKit] 135° directional paraxial glass optics, self-contained
+ *    translucent glass plates (zero window-level blur), concentric geometry, and semantic status tokens with
  *    [PhoneOverlayController].
  *  - Keeps its live [TextureView] mounted continuously across dock/undock and resize transitions,
  *    eliminating black-frame flashes and `previewEpoch` churn during active agent steps.
@@ -480,8 +480,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             fxOverlay?.updatePalette(palette)
             (standbyOverlay as? StandbyShimmerView)?.updatePalette(palette)
             layoutParams?.let { lp ->
-                LiquidGlassOverlayKit.applyWindowBackdropBlur(appContext, lp, palette)
-                attachedWm?.let { wm -> runCatching { wm.updateViewLayout(root, lp) } }
+                LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
             }
             refreshChromeState()
         }
@@ -783,7 +782,7 @@ class VirtualDisplayMonitorOverlay private constructor(private val appContext: C
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-            LiquidGlassOverlayKit.applyWindowBackdropBlur(target.context, this, palette)
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
         }
 
         container = root

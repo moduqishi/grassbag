@@ -4,6 +4,7 @@ name: Quality Gate
 #   1. node_and_invariants: 离线仓库不变量守卫 + Node 脚本/桥接/垫片单测 + iOS 运行时离线 Python 校验
 #   2. dart_client:         packages/gbridge-client-dart 静态分析与单元测试
 #   3. flutter_analyze:     app Flutter 静态分析
+#   4. flutter_core_tests:  app 核心离线回归单元测试（零 Golden / 零字体 / 零外网依赖）
 on:
   push:
     branches:
@@ -117,3 +118,43 @@ jobs:
         run: |
           flutter pub get
           flutter analyze
+
+  flutter_core_tests:
+    name: Flutter Core Tests (app)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
+
+      - name: Run core offline Flutter unit & widget regression tests
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter test \
+            test/kernel_adapter_decoupling_test.dart \
+            test/dsh_provider_diff_patch_test.dart \
+            test/sdui_runtime_hardening_test.dart \
+            test/latex_and_declarative_resilience_test.dart \
+            test/services_security_and_swr_test.dart \
+            test/miniapp_sandbox_security_test.dart \
+            test/live_port_preview_security_test.dart \
+            test/live_port_proxy_io_test.dart \
+            test/file_preview_security_memory_test.dart \
+            test/webview_auth_qr_safety_test.dart \
+            test/diagnostics_report_test.dart \
+            test/session_markdown_exporter_test.dart \
+            test/command_palette_test.dart \
+            test/state_lifecycle_and_git_race_test.dart \
+            test/network_isolation_test.dart \
+            test/shell_search_and_composer_leak_test.dart

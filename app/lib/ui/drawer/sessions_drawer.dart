@@ -47,6 +47,9 @@ typedef _BranchBadgeMeta = ({
   Set<String> familyIds,
 });
 
+const double _kHostCardHorizontalPadding = 6.0;
+const double _kSwipeActionVerticalInset = 2.0;
+
 /// Refined `dsh-Go × iPadOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: full-height flush sidebar).
 class SessionsSidebar extends ConsumerStatefulWidget {
   const SessionsSidebar({
@@ -2839,6 +2842,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     return _SessionListRow(
                       key: ValueKey('row-${s.id}'),
                       session: s,
+                      isTabletDocked: widget.isTabletDocked,
                       snippet: snippet,
                       searchQuery: state.searchQuery,
                       workspaceLabel: combinedMetaLabel,
@@ -2931,6 +2935,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               : EdgeInsets.fromLTRB(10, 4, 10, botPad > 0 ? botPad + 4 : 10),
           child: LayoutBuilder(
             builder: (context, box) {
+              final padHostButtonRadius = GrassBagPageTransitionsBuilder.concentricRadius(
+                GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius,
+                _kHostCardHorizontalPadding,
+              );
               final compact = MediaQuery.sizeOf(context).height < 490 && box.maxWidth >= 230;
               final title = host.name;
               final showMode =
@@ -2958,11 +2966,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 button: true,
                 hint: '切换或管理主机',
                 child: GrassBagSpringTap(
+                  key: widget.isTabletDocked
+                      ? const ValueKey('pad-sidebar-host-button')
+                      : null,
                   pressedScale: 0.97,
                   minHitHeight: 48,
-                  borderRadius: widget.isTabletDocked
-                      ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
-                      : 16,
+                  borderRadius: widget.isTabletDocked ? padHostButtonRadius : 16,
                   haptic: true,
                   onTap: () {
                     _drawerActionGen++;
@@ -3085,8 +3094,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 },
               );
               // Light, airy frosted Apple Liquid Glass footer:
-              // On Pad Floating Sidebar, zero extra inner inset and exact concentric `14pt`
-              // superellipse (`26 - 12 = 14pt`) so bottom corners run perfectly parallel!
+              // On Pad docked sidebar, use `kPadSidebarInnerRadius` (`13pt`) with zero extra inner inset.
               return Padding(
                 padding: widget.isTabletDocked
                     ? EdgeInsets.zero
@@ -3107,7 +3115,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             innerWell: true,
                             elevated: false,
                             paintTopSheen: false,
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: _kHostCardHorizontalPadding,
+                              vertical: 3,
+                            ),
                             child: hostButton,
                           ),
                           const SizedBox(height: 8),
@@ -3272,6 +3283,7 @@ class _SessionListRow extends StatefulWidget {
     this.onToggleArchive,
     this.onRequestDelete,
     this.glassTier = GrassBagGlassTier.liquid,
+    this.isTabletDocked = false,
     this.longPressMenuBuilder,
     this.snippet,
     this.searchQuery = '',
@@ -3303,6 +3315,7 @@ class _SessionListRow extends StatefulWidget {
   final VoidCallback? onRequestDelete;
   final void Function(Offset? anchor, Rect? targetRect) onMoreActions;
   final GrassBagGlassTier glassTier;
+  final bool isTabletDocked;
   final GrassBagLongPressMenuSpec? Function(BuildContext context)? longPressMenuBuilder;
   final bool multiSelectMode;
   final bool selected;
@@ -3922,6 +3935,18 @@ class _SessionListRowState extends State<_SessionListRow>
     );
 
     final hasScrubMenu = widget.longPressMenuBuilder != null;
+    final rowCardRadius = widget.isTabletDocked
+        ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
+        : 14.0;
+    final rowClipRadius = widget.isTabletDocked
+        ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
+        : 18.0;
+    final actionCapsuleRadius = widget.isTabletDocked
+        ? GrassBagPageTransitionsBuilder.concentricRadius(
+            rowClipRadius,
+            _kSwipeActionVerticalInset,
+          )
+        : 15.0;
     final rowCard = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapDown: (_) => _schedulePress(),
@@ -3990,7 +4015,7 @@ class _SessionListRowState extends State<_SessionListRow>
                             ? t.fill2
                             : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0))),
                     shape: RoundedSuperellipseBorder(
-                      borderRadius: BorderRadius.circular(14),
+                      borderRadius: BorderRadius.circular(rowCardRadius),
                       side: BorderSide(
                         color: highlighted
                             ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
@@ -4014,7 +4039,7 @@ class _SessionListRowState extends State<_SessionListRow>
         ? GrassBagGlassLongPressTrigger(
             tier: widget.glassTier,
             enabled: !widget.multiSelectMode,
-            anticipationBorderRadius: 18.0,
+            anticipationBorderRadius: rowClipRadius,
             onWillOpen: _clearPress,
             liftedBuilder: (_) => IgnorePointer(child: rowCard),
             menuBuilder: (ctx) {
@@ -4086,7 +4111,7 @@ class _SessionListRowState extends State<_SessionListRow>
           onEnter: (_) => setState(() => _hovered = true),
           onExit: (_) => setState(() => _hovered = false),
           child: ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(rowClipRadius),
             child: ListenableBuilder(
               listenable: _swipeSpring,
               child: interactiveCard,
@@ -4122,8 +4147,8 @@ class _SessionListRowState extends State<_SessionListRow>
                   children: [
                     if (rightPinW > 0.5)
                       Positioned(
-                        top: 2,
-                        bottom: 2,
+                        top: _kSwipeActionVerticalInset,
+                        bottom: _kSwipeActionVerticalInset,
                         left: 0,
                         width: rightPinW,
                         child: DecoratedBox(
@@ -4132,7 +4157,7 @@ class _SessionListRowState extends State<_SessionListRow>
                                 ? t.primary
                                 : t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14),
                             shape: RoundedSuperellipseBorder(
-                              borderRadius: BorderRadius.circular(15),
+                              borderRadius: BorderRadius.circular(actionCapsuleRadius),
                             ),
                           ),
                           child: Center(
@@ -4150,8 +4175,8 @@ class _SessionListRowState extends State<_SessionListRow>
                       ),
                     if (leftRevealedW > 0.5 && (hasArchive || hasDelete))
                       Positioned(
-                        top: 2,
-                        bottom: 2,
+                        top: _kSwipeActionVerticalInset,
+                        bottom: _kSwipeActionVerticalInset,
                         right: 0,
                         width: leftRevealedW,
                         child: Row(
@@ -4173,7 +4198,7 @@ class _SessionListRowState extends State<_SessionListRow>
                                     decoration: ShapeDecoration(
                                       color: archivePillColor,
                                       shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(15),
+                                        borderRadius: BorderRadius.circular(actionCapsuleRadius),
                                       ),
                                     ),
                                     child: Center(
@@ -4204,7 +4229,7 @@ class _SessionListRowState extends State<_SessionListRow>
                                     decoration: ShapeDecoration(
                                       color: t.err,
                                       shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(15),
+                                        borderRadius: BorderRadius.circular(actionCapsuleRadius),
                                       ),
                                     ),
                                     child: Center(
@@ -4231,7 +4256,7 @@ class _SessionListRowState extends State<_SessionListRow>
                                   alpha: (absDx / 5.0).clamp(0.0, 1.0),
                                 ),
                                 shape: RoundedSuperellipseBorder(
-                                  borderRadius: BorderRadius.circular(18),
+                                  borderRadius: BorderRadius.circular(rowClipRadius),
                                 ),
                                 shadows: [
                                   BoxShadow(

@@ -442,10 +442,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
     // Smooth 30fps medallion breathing clock while HUD is visible
     private var pulseChoreographerActive = false
-    private val pulseFrameCallback = object : Choreographer.FrameCallback {
+    private val pulseFrameCallback: Choreographer.FrameCallback = object : Choreographer.FrameCallback {
         private var lastTickNs = 0L
         override fun doFrame(frameTimeNanos: Long) {
-            if (!hudAttached || hiddenForScreenshot) {
+            if (!pulseLoopGate.beginFrame(hudAttached && !hiddenForScreenshot)) {
                 pulseChoreographerActive = false
                 return
             }
@@ -456,9 +456,13 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 cardHeaderMedallion?.pulsePhase = phase
                 orbMedallion?.pulsePhase = phase
             }
-            Choreographer.getInstance().postFrameCallback(this)
+            pulseChoreographerActive = pulseLoopGate.finishFrame(hudAttached && !hiddenForScreenshot)
         }
     }
+    private val pulseLoopGate = OverlayPulseLoopGate(
+        postFrame = { Choreographer.getInstance().postFrameCallback(pulseFrameCallback) },
+        removeFrame = { runCatching { Choreographer.getInstance().removeFrameCallback(pulseFrameCallback) } }
+    )
 
     private val holdToStop = PhoneOverlayGeometry.HoldToStopTracker(holdDurationMs = 950L)
     private var holdStopPollRunnable: Runnable? = null
@@ -3437,9 +3441,13 @@ class PhoneOverlayController private constructor(private val appContext: Context
     }
 
     private fun ensurePulseLoopRunning() {
-        if (pulseChoreographerActive || !hudAttached || hiddenForScreenshot) return
-        pulseChoreographerActive = true
-        Choreographer.getInstance().postFrameCallback(pulseFrameCallback)
+        pulseLoopGate.start(hudAttached && !hiddenForScreenshot)
+        pulseChoreographerActive = pulseLoopGate.isRunning
+    }
+
+    private fun stopPulseLoopRunning() {
+        pulseLoopGate.stop()
+        pulseChoreographerActive = false
     }
 
     private fun animateAndRemoveHudWindow() {
@@ -3461,6 +3469,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     }
 
     private fun removeHudWindowImmediate() {
+        stopPulseLoopRunning()
         dismissSupplementInputOnMain(FloatingCapsuleInputController.DismissReason.HIDE_OR_DESTROY)
         supplementFeedbackClearRunnable?.let { mainHandler.removeCallbacks(it) }
         supplementFeedbackClearRunnable = null

@@ -319,4 +319,121 @@ class VirtualDisplayMonitorUiAndLifecycleTest {
         )
         assertTrue(LiquidGlassOverlayKit.Glyph.entries.containsAll(required))
     }
+
+    @Test
+    fun `pulse predicate pauses only when container absent or rimGlow NONE with standby hidden`() {
+        assertFalse(shouldRunVirtualMonitorPulse(false, LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING, true))
+        assertFalse(shouldRunVirtualMonitorPulse(false, LiquidGlassOverlayKit.RimGlowMode.NONE, false))
+
+        assertTrue(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING, false))
+        assertTrue(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING, true))
+        assertTrue(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.TAKEOVER_AMBER, false))
+        assertTrue(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.TAKEOVER_AMBER, true))
+
+        assertTrue(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.NONE, true))
+        assertFalse(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.NONE, false))
+
+        // Completed and emergency-stopped states resolve to NONE and therefore stop when standby is hidden
+        val completedMode = VirtualMonitorUiPolicy.resolveRimGlowMode(
+            stopped = false, paused = false, takeoverNeeded = false, interactive = false, completed = true
+        )
+        assertFalse(shouldRunVirtualMonitorPulse(true, completedMode, standbyVisible = false))
+        assertTrue(shouldRunVirtualMonitorPulse(true, completedMode, standbyVisible = true))
+
+        val stoppedMode = VirtualMonitorUiPolicy.resolveRimGlowMode(
+            stopped = true, paused = false, takeoverNeeded = false, interactive = false, completed = false
+        )
+        assertFalse(shouldRunVirtualMonitorPulse(true, stoppedMode, standbyVisible = false))
+    }
+
+    @Test
+    fun `OverlayPulseLoopGate unregisters on stop and avoids lost or duplicate callbacks on same-frame recreate`() {
+        var posts = 0
+        var removes = 0
+        var pending = 0
+        val gate = OverlayPulseLoopGate(
+            postFrame = { posts++; pending++ },
+            removeFrame = { removes++; if (pending > 0) pending-- }
+        )
+
+        // Start while idle is a no-op
+        assertFalse(gate.start(shouldRun = false))
+        assertFalse(gate.isRunning)
+        assertEquals(0, posts)
+
+        // Single-flight start
+        assertTrue(gate.start(shouldRun = true))
+        assertFalse(gate.start(shouldRun = true))
+        assertTrue(gate.isRunning)
+        assertEquals(1, posts)
+        assertEquals(1, pending)
+
+        // Explicit unregister on stop, idempotent on repeat
+        assertTrue(gate.stop())
+        assertFalse(gate.isRunning)
+        assertEquals(1, removes)
+        assertEquals(0, pending)
+        assertFalse(gate.stop())
+        assertEquals(1, removes)
+
+        // Same-frame recreate after teardown re-registers cleanly with exactly 1 pending callback
+        assertTrue(gate.start(shouldRun = true))
+        assertTrue(gate.isRunning)
+        assertEquals(2, posts)
+        assertEquals(1, pending)
+    }
+
+    @Test
+    fun `OverlayPulseLoopGate pauses when idle, wakes on demand, and guards stale or re-entrant frames`() {
+        var posts = 0
+        var removes = 0
+        var pending = 0
+        val gate = OverlayPulseLoopGate(
+            postFrame = { posts++; pending++ },
+            removeFrame = { removes++; if (pending > 0) pending-- }
+        )
+
+        // Active running -> starts clock
+        gate.sync(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.SIRI_RUNNING, false))
+        assertTrue(gate.isRunning)
+        assertEquals(1, posts)
+
+        // Transition to NONE with standby hidden -> pauses & removes callback
+        gate.sync(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.NONE, false))
+        assertFalse(gate.isRunning)
+        assertEquals(1, removes)
+        assertEquals(0, pending)
+
+        // Stale frame callback delivered after stop is ignored and never re-posts
+        assertFalse(gate.beginFrame(shouldRun = true))
+        assertFalse(gate.finishFrame(shouldRun = true))
+        assertEquals(1, posts)
+
+        // Standby becomes visible -> wakes clock on demand
+        gate.sync(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.NONE, true))
+        assertTrue(gate.isRunning)
+        assertEquals(2, posts)
+        assertEquals(1, pending)
+
+        // Switching to TAKEOVER_AMBER while already running does not double-post
+        gate.sync(shouldRunVirtualMonitorPulse(true, LiquidGlassOverlayKit.RimGlowMode.TAKEOVER_AMBER, false))
+        assertEquals(2, posts)
+        assertEquals(1, pending)
+
+        // Normal frame tick consumes pending and re-posts when still active
+        pending--
+        assertTrue(gate.beginFrame(shouldRun = true))
+        assertTrue(gate.finishFrame(shouldRun = true))
+        assertTrue(gate.isRunning)
+        assertEquals(3, posts)
+        assertEquals(1, pending)
+
+        // Re-entrant stop during frame body suppresses finishFrame reschedule
+        pending--
+        assertTrue(gate.beginFrame(shouldRun = true))
+        gate.stop()
+        assertFalse(gate.finishFrame(shouldRun = true))
+        assertFalse(gate.isRunning)
+        assertEquals(3, posts)
+    }
 }

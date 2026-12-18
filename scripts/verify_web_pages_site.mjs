@@ -207,6 +207,12 @@ function verifySiteDirectory(siteDir, errors) {
     'assets/renders/device-phone.webp',
     'assets/renders/device-laptop.webp',
     'assets/renders/studio-cyclorama.webp',
+    'assets/renders/screen-phone-connected.webp',
+    'assets/renders/screen-phone-detached.webp',
+    'assets/renders/screen-phone-home-empty.webp',
+    'assets/renders/screen-phone-home.webp',
+    'assets/renders/screen-laptop-workspace.webp',
+    'assets/renders/screen-laptop-detached.webp',
     'data/latest-release.json',
   ];
 

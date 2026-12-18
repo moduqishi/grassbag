@@ -9,11 +9,15 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
 
 class SafetyGateAndTarExtractorTest {
 
@@ -152,5 +156,161 @@ class SafetyGateAndTarExtractorTest {
         } catch (_: IOException) {
             // expected
         }
+    }
+
+    @Test
+    fun `TarGzExtractor verifies directory containment before creating directories through escaping symlinks`() {
+        val sandboxRoot = Files.createTempDirectory("targz-escape-test").toFile()
+        try {
+            val destDir = File(sandboxRoot, "dest").apply { mkdirs() }
+            val outsideDir = File(sandboxRoot, "outside").apply { mkdirs() }
+
+            // Pre-existing symlink pointing to an external directory.
+            Files.createSymbolicLink(File(destDir, "escape").toPath(), outsideDir.toPath())
+            // Pre-existing dangling symlink pointing to a non-existent external path.
+            val outsideDanglingTarget = File(outsideDir, "dangling_target")
+            Files.createSymbolicLink(File(destDir, "dangling").toPath(), outsideDanglingTarget.toPath())
+
+            // 1. Directory entry under escaping symlink must throw without creating outside/sub.
+            val dirEscapeArchive = buildTarGz(
+                listOf(TarTestEntry(name = "escape/sub/", typeFlag = '5'))
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(dirEscapeArchive), destDir)
+                fail("Expected IOException for directory entry under escaping symlink")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertFalse(
+                "Escaping directory entry must not create directory outside destDir",
+                File(outsideDir, "sub").exists()
+            )
+
+            // 2. Regular file entry nested under escaping symlink must throw without creating outside/nested.
+            val fileEscapeArchive = buildTarGz(
+                listOf(
+                    TarTestEntry(
+                        name = "escape/nested/pwn.txt",
+                        typeFlag = '0',
+                        content = "escaped".toByteArray(Charsets.UTF_8)
+                    )
+                )
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(fileEscapeArchive), destDir)
+                fail("Expected IOException for file entry under escaping symlink")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertFalse(
+                "Escaping file entry must not create parent directory outside destDir",
+                File(outsideDir, "nested").exists()
+            )
+            assertFalse(File(outsideDir, "nested/pwn.txt").exists())
+
+            // 3. Directory entry targeting dangling escaping symlink directly or below it must not create target.
+            val danglingDirectArchive = buildTarGz(
+                listOf(TarTestEntry(name = "dangling", typeFlag = '5'))
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(danglingDirectArchive), destDir)
+                fail("Expected IOException for directory entry matching escaping symlink")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertFalse(outsideDanglingTarget.exists())
+
+            val danglingChildArchive = buildTarGz(
+                listOf(TarTestEntry(name = "dangling/child/", typeFlag = '5'))
+            )
+            try {
+                TarGzExtractor.extractStream(ByteArrayInputStream(danglingChildArchive), destDir)
+                fail("Expected IOException for directory entry under dangling escaping symlink")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertFalse(outsideDanglingTarget.exists())
+
+            // 4. Legitimate nested directory and regular file inside destDir extract normally.
+            val safeArchive = buildTarGz(
+                listOf(
+                    TarTestEntry(name = "safe/dir/", typeFlag = '5'),
+                    TarTestEntry(
+                        name = "safe/dir/ok.txt",
+                        typeFlag = '0',
+                        content = "ok".toByteArray(Charsets.UTF_8)
+                    )
+                )
+            )
+            TarGzExtractor.extractStream(ByteArrayInputStream(safeArchive), destDir)
+            val extracted = File(destDir, "safe/dir/ok.txt")
+            assertTrue(extracted.isFile)
+            assertEquals("ok", extracted.readText(Charsets.UTF_8))
+        } finally {
+            deleteRecursivelyNoFollow(sandboxRoot)
+        }
+    }
+
+    private data class TarTestEntry(
+        val name: String,
+        val typeFlag: Char,
+        val content: ByteArray = ByteArray(0),
+        val linkName: String = ""
+    )
+
+    private fun buildTarGz(entries: List<TarTestEntry>): ByteArray {
+        val tarOut = ByteArrayOutputStream()
+        for (entry in entries) {
+            val header = ByteArray(512)
+            writeAscii(header, 0, 100, entry.name)
+            writeAscii(header, 100, 8, if (entry.typeFlag == '5') "0000755\u0000" else "0000644\u0000")
+            writeAscii(header, 108, 8, "0000000\u0000")
+            writeAscii(header, 116, 8, "0000000\u0000")
+            val sizeOctal = entry.content.size.toLong().toString(8).padStart(11, '0') + "\u0000"
+            writeAscii(header, 124, 12, sizeOctal)
+            writeAscii(header, 136, 12, "00000000000\u0000")
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = entry.typeFlag.code.toByte()
+            if (entry.linkName.isNotEmpty()) {
+                writeAscii(header, 157, 100, entry.linkName)
+            }
+            writeAscii(header, 257, 6, "ustar\u0000")
+            writeAscii(header, 263, 2, "00")
+
+            var checksum = 0
+            for (b in header) checksum += (b.toInt() and 0xFF)
+            val checksumStr = checksum.toString(8).padStart(6, '0') + "\u0000 "
+            writeAscii(header, 148, 8, checksumStr)
+
+            tarOut.write(header)
+            if (entry.content.isNotEmpty()) {
+                tarOut.write(entry.content)
+                val rem = entry.content.size % 512
+                if (rem != 0) {
+                    tarOut.write(ByteArray(512 - rem))
+                }
+            }
+        }
+        // Two 512-byte zero blocks mark end-of-archive.
+        tarOut.write(ByteArray(1024))
+
+        val gzOut = ByteArrayOutputStream()
+        GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+        return gzOut.toByteArray()
+    }
+
+    private fun writeAscii(buf: ByteArray, off: Int, maxLen: Int, value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        val count = minOf(bytes.size, maxLen)
+        System.arraycopy(bytes, 0, buf, off, count)
+    }
+
+    private fun deleteRecursivelyNoFollow(file: File) {
+        val path = file.toPath()
+        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        if (!Files.isSymbolicLink(path) && Files.isDirectory(path)) {
+            file.listFiles()?.forEach { deleteRecursivelyNoFollow(it) }
+        }
+        Files.deleteIfExists(path)
     }
 }

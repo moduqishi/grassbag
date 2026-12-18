@@ -9,6 +9,9 @@ import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
@@ -160,39 +163,100 @@ object TarGzExtractor {
                     }
 
                     val targetFile = File(canonicalRoot, effectiveName)
-                    fun verifyParentContained(file: File, requireDirExists: Boolean = false) {
-                        val parent = file.parentFile ?: return
-                        val parentRawPath = parent.path
-                        if (verifiedParents.contains(parentRawPath) && (!requireDirExists || (freshDir && createdSymlinks.isEmpty()) || parent.isDirectory)) {
+                    fun isWithinRoot(canon: File): Boolean =
+                        canon.path == canonicalRoot.path || canon.path.startsWith(rootPrefix)
+
+                    fun resolveCanonicalPath(path: Path, depth: Int = 0): File {
+                        if (depth > 40) {
+                            throw IOException("Too many symbolic links while resolving tar entry: $effectiveName")
+                        }
+                        if (Files.isSymbolicLink(path)) {
+                            val linkTarget = Files.readSymbolicLink(path)
+                            val resolved = if (linkTarget.isAbsolute) {
+                                linkTarget.normalize()
+                            } else {
+                                (path.parent ?: path).resolve(linkTarget).normalize()
+                            }
+                            return resolveCanonicalPath(resolved, depth + 1)
+                        }
+                        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                            return path.toFile().canonicalFile
+                        }
+                        val parent = path.parent ?: return path.toFile().canonicalFile
+                        val resolvedParent = resolveCanonicalPath(parent, depth)
+                        val fileName = path.fileName?.toString() ?: return resolvedParent
+                        return File(resolvedParent, fileName)
+                    }
+
+                    fun ensureContainedDirectory(
+                        dir: File,
+                        createIfMissing: Boolean,
+                        escapeMessage: String
+                    ) {
+                        val dirRawPath = dir.path
+                        if (verifiedParents.contains(dirRawPath) &&
+                            (!createIfMissing || (freshDir && createdSymlinks.isEmpty()) || dir.isDirectory)
+                        ) {
                             return
                         }
-                        if (requireDirExists && !parent.isDirectory) {
-                            parent.mkdirs()
+                        if (dirRawPath != canonicalRoot.path && !dirRawPath.startsWith(rootPrefix)) {
+                            if (!isWithinRoot(resolveCanonicalPath(dir.toPath()))) {
+                                throw IOException(escapeMessage)
+                            }
+                            return
                         }
-                        val parentCanon = parent.canonicalFile
-                        if (parentCanon.path != canonicalRoot.path &&
-                            !parentCanon.path.startsWith(rootPrefix)
-                        ) {
-                            throw IOException("Tar entry parent escapes destination: $effectiveName")
+                        val relPath = if (dirRawPath == canonicalRoot.path) "" else dirRawPath.removePrefix(rootPrefix)
+                        if (relPath.isEmpty()) {
+                            return
                         }
-                        if (parent.isDirectory && parentCanon.path == parentRawPath) {
-                            verifiedParents.add(parentRawPath)
-                            createdDirs.add(parentRawPath)
+                        var current = canonicalRoot
+                        for (segment in relPath.split(File.separatorChar)) {
+                            if (segment.isEmpty()) continue
+                            current = File(current, segment)
+                            val currentRawPath = current.path
+                            if (verifiedParents.contains(currentRawPath) &&
+                                ((freshDir && createdSymlinks.isEmpty()) || current.isDirectory)
+                            ) {
+                                continue
+                            }
+                            val beforeCanon = resolveCanonicalPath(current.toPath())
+                            if (!isWithinRoot(beforeCanon)) {
+                                throw IOException(escapeMessage)
+                            }
+                            if (createIfMissing && !current.isDirectory) {
+                                current.mkdir()
+                                val afterCanon = resolveCanonicalPath(current.toPath())
+                                if (!isWithinRoot(afterCanon)) {
+                                    throw IOException(escapeMessage)
+                                }
+                                if (current.isDirectory && afterCanon.path == currentRawPath) {
+                                    verifiedParents.add(currentRawPath)
+                                    createdDirs.add(currentRawPath)
+                                }
+                            } else if (current.isDirectory && beforeCanon.path == currentRawPath) {
+                                verifiedParents.add(currentRawPath)
+                                createdDirs.add(currentRawPath)
+                            }
                         }
+                    }
+
+                    fun verifyParentContained(file: File, requireDirExists: Boolean = false) {
+                        val parent = file.parentFile ?: return
+                        ensureContainedDirectory(
+                            dir = parent,
+                            createIfMissing = requireDirExists,
+                            escapeMessage = "Tar entry parent escapes destination: $effectiveName"
+                        )
                     }
                     verifyParentContained(targetFile)
 
                     when (typeFlag) {
                         '5' -> {
-                            targetFile.mkdirs()
-                            val targetCanon = targetFile.canonicalFile
-                            if (targetCanon.path != canonicalRoot.path && !targetCanon.path.startsWith(rootPrefix)) {
-                                throw IOException("Tar directory escapes destination: $effectiveName")
-                            }
-                            if (targetFile.isDirectory && targetCanon.path == targetFile.path) {
-                                verifiedParents.add(targetFile.path)
-                                createdDirs.add(targetFile.path)
-                            }
+                            ensureContainedDirectory(
+                                dir = targetFile,
+                                createIfMissing = true,
+                                escapeMessage = "Tar directory escapes destination: $effectiveName"
+                            )
                             if (!freshDir || (mode and 0xE00) != 0) {
                                 runCatching { Os.chmod(targetFile.absolutePath, (mode and 0xFFF) or 0x1C0) }
                             }

@@ -15243,12 +15243,32 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
   }
 
   void _openFullscreenCode(BuildContext context, int lineCount) {
+    if (!context.mounted) return;
+    final container = ProviderScope.containerOf(context, listen: false);
+    final ownerProvider = appProvider.select((state) => state.chatScope);
+    final live = container.read(ownerProvider);
+    final privateOwner =
+        context.getInheritedWidgetOfExactType<_ModelTurnOrigin>()?.privateOwner ??
+        (live.temporary ? live : null);
+    if (privateOwner != null && privateOwner != live) return;
+
+    // The originating temporary chat cannot reacquire this viewer after it
+    // leaves, even if the same identity is restored before the next frame.
+    var retired = false;
+    final ownerSubscription = privateOwner == null
+        ? null
+        : container.listen(ownerProvider, (_, current) {
+            if (current != privateOwner) retired = true;
+          });
+    final privateContent = privateOwner == null
+        ? null
+        : (code: widget.code, softWrap: _softWrap);
     final meta = _parsedFenceMeta;
     final cleanLang = meta.lang;
     final label = meta.filePath != null
         ? '${meta.filePath} · $lineCount 行'
         : (cleanLang.isEmpty ? '代码查看' : '$cleanLang · $lineCount 行');
-    showGrassBagSheet(
+    unawaited(showGrassBagSheet<void>(
       context,
       title: label,
       subtitle: '支持行号、搜索、字号缩放、自动换行与导出',
@@ -15258,11 +15278,17 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
       wideLayout: true,
       scrollableBody: false,
       bodyBuilder: (_) => _FullscreenCodeViewer(
-        code: widget.code,
+        code: privateContent?.code ?? widget.code,
         lang: cleanLang,
-        initialSoftWrap: _softWrap,
+        initialSoftWrap: privateContent?.softWrap ?? _softWrap,
+        privateExportAlive: privateOwner == null
+            ? null
+            : () => !retired && container.read(ownerProvider) == privateOwner,
       ),
-    );
+    ).whenComplete(() {
+      retired = true;
+      ownerSubscription?.close();
+    }));
   }
 
   void _openFullscreenPreview(BuildContext context, String previewKind) {
@@ -16801,11 +16827,13 @@ class _FullscreenCodeViewer extends ConsumerStatefulWidget {
     required this.code,
     required this.lang,
     this.initialSoftWrap = false,
+    this.privateExportAlive,
   });
 
   final String code;
   final String lang;
   final bool initialSoftWrap;
+  final bool Function()? privateExportAlive;
 
   @override
   ConsumerState<_FullscreenCodeViewer> createState() => _FullscreenCodeViewerState();
@@ -16891,6 +16919,12 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
   }
 
   Future<void> _exportCode() async {
+    if (!mounted) return;
+    final privateExportAlive = widget.privateExportAlive;
+    final exportRoute = privateExportAlive == null ? null : ModalRoute.of(context);
+    bool canExport() => privateExportAlive == null ||
+        (mounted && exportRoute?.isCurrent == true && privateExportAlive());
+    if (!canExport()) return;
     HapticFeedback.selectionClick();
     final ext = switch (widget.lang.trim().toLowerCase()) {
       'dart' => 'dart',
@@ -16919,7 +16953,9 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
         filename: filename,
         mimeType: 'text/plain',
       );
-      if (!ok) await GrassBagNativeBridge.instance.shareText(widget.code);
+      if (!ok && canExport()) {
+        await GrassBagNativeBridge.instance.shareText(widget.code);
+      }
     } else if (downloadWebBytes(
       filename,
       Uint8List.fromList(utf8.encode(widget.code)),
@@ -16928,7 +16964,7 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
       ctrl.showToast(kIsWeb ? '已下载 $filename' : '已保存至下载目录 · $filename');
     } else {
       await Clipboard.setData(ClipboardData(text: widget.code));
-      ctrl.showToast('已复制代码到剪贴板');
+      if (canExport()) ctrl.showToast('已复制代码到剪贴板');
     }
   }
 

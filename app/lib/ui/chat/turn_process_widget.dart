@@ -16699,7 +16699,7 @@ class _StreamingBlockInkRevealState extends State<_StreamingBlockInkReveal>
   }
 }
 
-/// Stateful inline Markdown image card with smooth shimmer placeholder, 180ms fade-in,
+/// Stateful inline Markdown image card with calm frosted placeholder, 180ms fade-in,
 /// zero duplicate alt-text on error, one-tap retry with imageCache eviction, external open,
 /// and swipeable gallery lightbox launch.
 class _MarkdownImageCard extends ConsumerStatefulWidget {
@@ -16977,15 +16977,14 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                     width: 248,
                     height: 144,
                     alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          t.fill1,
-                          t.fill2,
-                          t.fill1,
-                        ],
+                    decoration: ShapeDecoration(
+                      color: t.fill1,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: Colors.white.withValues(alpha: t.isDark ? 0.12 : 0.65),
+                          width: 0.55,
+                        ),
                       ),
                     ),
                     child: Column(
@@ -17003,14 +17002,18 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                             ),
                           )
                         else
-                          GrassBagActivityIndicator(radius: 9, color: t.text3),
-                        const SizedBox(height: 7),
+                          GrassBagActivityIndicator(
+                            radius: 9.5,
+                            color: t.text2.withValues(alpha: t.isDark ? 0.85 : 0.78),
+                          ),
+                        const SizedBox(height: 8),
                         Text(
                           pct != null ? '加载图片 ${(pct * 100).round()}%' : '加载图片中…',
                           style: TextStyle(
                             fontSize: 11,
+                            fontWeight: FontWeight.w500,
                             fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.text3,
+                            color: t.text2.withValues(alpha: t.isDark ? 0.82 : 0.78),
                           ),
                         ),
                       ],

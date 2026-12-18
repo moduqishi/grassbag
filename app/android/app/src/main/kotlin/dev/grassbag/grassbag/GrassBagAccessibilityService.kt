@@ -28,6 +28,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -132,10 +133,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 return
             }
             val now = android.os.SystemClock.elapsedRealtime()
-            val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching { ev.displayId }.getOrNull() ?: return
-            } else {
-                Display.DEFAULT_DISPLAY
+            val dispId = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                    runCatching { ev.displayId }.getOrNull() ?: return
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                    resolveEventDisplayIdApi30(ev) ?: return
+                else ->
+                    Display.DEFAULT_DISPLAY
             }
             val safeDispId = dispId.takeIf { it >= 0 } ?: return
             lastUiEventAtByDisplay[safeDispId] = now
@@ -158,6 +162,24 @@ class GrassBagAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         // Keep active task intact on system feedback interrupt (matches dsh-Go).
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun resolveEventDisplayIdApi30(ev: AccessibilityEvent): Int? {
+        val all = runCatching { windowsOnAllDisplays }.getOrNull() ?: return null
+        if (all.size() == 1 && all.keyAt(0) == Display.DEFAULT_DISPLAY) {
+            return Display.DEFAULT_DISPLAY
+        }
+        val winId = ev.windowId
+        if (winId >= 0) {
+            for (i in 0 until all.size()) {
+                val windows = all.valueAt(i) ?: continue
+                if (windows.any { it.id == winId }) {
+                    return all.keyAt(i)
+                }
+            }
+        }
+        return null
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

@@ -37,6 +37,8 @@
         android:name=".GrassBagApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
         android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="true"
         android:requestLegacyExternalStorage="true"
@@ -96,8 +98,11 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" android:mimeType="*/*" android:pathPattern=".*\\.scripting" />
-                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.scripting" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.scripting" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

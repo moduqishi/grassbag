@@ -185,6 +185,11 @@ void main() {
     await tester.tap(retry);
     await _settle(tester);
     expect(actions, ['runtime.bootstrap']);
+    expect(find.textContaining(_privateDiagnostic), findsNothing);
+    expect(
+      ctrl.state.recentErrors.every((e) => !e.detail.contains(_privateDiagnostic)),
+      isTrue,
+    );
     expect(tester.takeException(), isNull);
     await finish(tester);
   });

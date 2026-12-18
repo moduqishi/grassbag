@@ -92,6 +92,36 @@ class ScriptingVNodeRenderer extends StatefulWidget {
     return false;
   }
 
+  /// Strict Dart-layer allowlist for external `<VideoPlayer>` playback URLs
+  /// (defense-in-depth alongside Apple native `device.openUrl` filtering).
+  ///
+  /// Only permits valid `http` / `https` URLs with a non-empty host and no
+  /// ASCII/C1 control characters; explicitly blocks `file:`, `smb:`, `ssh:`,
+  /// `afp:`, `javascript:`, `data:`, empty scheme, empty host, and control chars.
+  static bool isAllowedExternalVideoUrl(String? rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty) return false;
+    for (final unit in rawUrl.codeUnits) {
+      if (unit < 0x20 || unit == 0x7F || (unit >= 0x80 && unit <= 0x9F)) {
+        return false;
+      }
+    }
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    if (!trimmed.toLowerCase().startsWith('$scheme://')) return false;
+    final host = uri.host.trim();
+    if (host.isEmpty ||
+        host.contains('/') ||
+        host.contains('\\') ||
+        RegExp(r'\s').hasMatch(host)) {
+      return false;
+    }
+    return true;
+  }
+
   @override
   State<ScriptingVNodeRenderer> createState() => _ScriptingVNodeRendererState();
 }
@@ -1510,7 +1540,9 @@ class _ScNodeWidget extends StatelessWidget {
 
   Widget _buildVideoPlaybackView(BuildContext context, GrassBagTokens t, GbUiRenderBackend backend) {
     final ctrl = props['controller'] ?? props['player'];
-    final url = (props['url'] ?? (ctrl is Map ? ctrl['url'] : null) ?? '').toString().trim();
+    final rawUrl = (props['url'] ?? (ctrl is Map ? ctrl['url'] : null) ?? '').toString();
+    final url = rawUrl.trim();
+    final canOpenExternal = ScriptingVNodeRenderer.isAllowedExternalVideoUrl(rawUrl);
     final state = (ctrl is Map ? ctrl['state'] : null)?.toString() ?? 'idle';
     final title = (props['title'] ?? (url.isNotEmpty ? url.split('/').last : '视频播放器')).toString();
     return backend.buildCard(
@@ -1546,12 +1578,19 @@ class _ScNodeWidget extends StatelessWidget {
             const SizedBox(height: 10),
             backend.buildButton(
               context,
-              label: '使用系统/外部播放器打开',
-              icon: CupertinoIcons.arrow_up_right_square,
-              variant: GbButtonVariant.primary,
+              label: canOpenExternal ? '使用系统/外部播放器打开' : '链接协议受限（仅支持 http/https）',
+              icon: canOpenExternal
+                  ? CupertinoIcons.arrow_up_right_square
+                  : CupertinoIcons.exclamationmark_shield,
+              variant: canOpenExternal ? GbButtonVariant.primary : GbButtonVariant.secondary,
               height: 36,
               tier: tier,
-              onTap: () => unawaited(GrassBagNativeBridge.instance.openExternalUrl(url)),
+              onTap: canOpenExternal
+                  ? () {
+                      if (!ScriptingVNodeRenderer.isAllowedExternalVideoUrl(rawUrl)) return;
+                      unawaited(GrassBagNativeBridge.instance.openExternalUrl(url));
+                    }
+                  : null,
             ),
           ] else ...[
             const SizedBox(height: 8),

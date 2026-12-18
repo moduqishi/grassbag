@@ -12,6 +12,47 @@ import '../../theme/grassbag_theme.dart';
 import 'archive_preview_utils.dart';
 import 'preview_highlight_utils.dart';
 
+const int kDefaultPreviewImageMaxCacheWidth = 2048;
+const int kZoomedPreviewImageMaxCacheWidth = 3072;
+const int kMinPreviewImageCacheWidth = 64;
+
+/// Computes a bounded GPU decode `cacheWidth` (in physical pixels) for
+/// `Image.memory` previews so high-resolution bitmaps cannot trigger OOM.
+///
+/// Always returns a safe positive integer clamped to `[minPixels, maxPixels]`,
+/// safely handling `<= 0`, `NaN`, and `Infinity` inputs.
+int computePreviewImageCacheWidth(
+  double logicalWidth,
+  double devicePixelRatio, {
+  int maxPixels = kDefaultPreviewImageMaxCacheWidth,
+  int minPixels = kMinPreviewImageCacheWidth,
+}) {
+  final safeMax = maxPixels > 0 ? maxPixels : kDefaultPreviewImageMaxCacheWidth;
+  final safeMin = minPixels > 0 ? math.min(minPixels, safeMax) : 1;
+
+  if (logicalWidth == double.infinity) {
+    return safeMax;
+  }
+  if (!logicalWidth.isFinite || logicalWidth <= 0) {
+    return math.min(1024, safeMax).clamp(safeMin, safeMax);
+  }
+
+  if (devicePixelRatio == double.infinity) {
+    return safeMax;
+  }
+  final safeDpr =
+      (!devicePixelRatio.isFinite || devicePixelRatio <= 0) ? 1.0 : devicePixelRatio;
+
+  final rawPixels = logicalWidth * safeDpr;
+  if (!rawPixels.isFinite || rawPixels <= 0) {
+    return math.min(1024, safeMax).clamp(safeMin, safeMax);
+  }
+  if (rawPixels >= safeMax) {
+    return safeMax;
+  }
+  return rawPixels.round().clamp(safeMin, safeMax);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. Archive Browser Pane (ZIP / TAR / TAR.GZ / GZIP)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -42,9 +83,25 @@ class _ArchiveBrowserPreviewPaneState extends State<ArchiveBrowserPreviewPane> {
   String _query = '';
   String? _extractingPath;
   String? _extractError;
+  int _loadSeq = 0;
+
+  @override
+  void didUpdateWidget(covariant ArchiveBrowserPreviewPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.listing, widget.listing) ||
+        oldWidget.archiveName != widget.archiveName) {
+      _loadSeq++;
+      _currentDir = '';
+      _query = '';
+      _filterCtrl.clear();
+      _extractingPath = null;
+      _extractError = null;
+    }
+  }
 
   @override
   void dispose() {
+    _loadSeq++;
     _filterCtrl.dispose();
     super.dispose();
   }
@@ -63,6 +120,7 @@ class _ArchiveBrowserPreviewPaneState extends State<ArchiveBrowserPreviewPane> {
       return;
     }
     if (_extractingPath != null) return;
+    final seq = ++_loadSeq;
     HapticFeedback.selectionClick();
     setState(() {
       _extractingPath = entry.path;
@@ -70,7 +128,7 @@ class _ArchiveBrowserPreviewPaneState extends State<ArchiveBrowserPreviewPane> {
     });
     try {
       final bytes = await widget.onExtractEntry(entry);
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() => _extractingPath = null);
       if (bytes == null) {
         setState(() => _extractError = '无法解压「${entry.name}」（可能超过 8 MB 预览上限或压缩算法不受支持）');
@@ -78,7 +136,7 @@ class _ArchiveBrowserPreviewPaneState extends State<ArchiveBrowserPreviewPane> {
       }
       widget.onOpenExtracted(entry, bytes);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _extractingPath = null;
         _extractError = '解压失败：$e';
@@ -564,6 +622,7 @@ class NativePdfPreviewPane extends StatefulWidget {
 class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   String? _handleId;
   int _pageCount = 0;
+  int _loadSeq = 0;
   bool _opening = false;
   bool _nativeFailed = false;
   final LinkedHashMap<int, Uint8List> _pageCache = LinkedHashMap<int, Uint8List>();
@@ -592,9 +651,40 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   }
 
   @override
+  void didUpdateWidget(covariant NativePdfPreviewPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.pdfBytes, widget.pdfBytes)) {
+      _loadSeq++;
+      final oldHandle = _handleId;
+      _handleId = null;
+      _pageCount = 0;
+      _pageCache.clear();
+      _inFlight.clear();
+      _failedPages.clear();
+      _isZoomed = false;
+      _transformCtrl.value = Matrix4.identity();
+      if (oldHandle != null) {
+        unawaited(GrassBagNativeBridge.instance.closeNativePdf(oldHandle));
+      }
+      if (GrassBagNativeBridge.instance.hasNativeChannel && widget.pdfBytes.isNotEmpty) {
+        unawaited(_openNative());
+      } else {
+        setState(() {
+          _opening = false;
+          _nativeFailed = true;
+        });
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _loadSeq++;
     _transformCtrl.removeListener(_onTransformChanged);
     _transformCtrl.dispose();
+    _pageCache.clear();
+    _inFlight.clear();
+    _failedPages.clear();
     final hid = _handleId;
     _handleId = null;
     if (hid != null) {
@@ -604,13 +694,14 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   }
 
   Future<void> _openNative() async {
+    final seq = ++_loadSeq;
     setState(() {
       _opening = true;
       _nativeFailed = false;
     });
     final res = await GrassBagNativeBridge.instance.openNativePdf(widget.pdfBytes);
     final docId = res.docId;
-    if (!mounted) {
+    if (!mounted || seq != _loadSeq) {
       if (docId != null && docId.isNotEmpty) {
         unawaited(GrassBagNativeBridge.instance.closeNativePdf(docId));
       }
@@ -631,6 +722,7 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   }
 
   Future<void> _ensurePageRendered(int pageIndex, int targetWidthPx, {bool forceRetry = false}) async {
+    final seq = _loadSeq;
     final hid = _handleId;
     if (hid == null || _pageCache.containsKey(pageIndex) || _inFlight.contains(pageIndex)) {
       return;
@@ -644,7 +736,7 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
         pageIndex: pageIndex,
         widthPx: targetWidthPx,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq || hid != _handleId) return;
       if (png == null || png.isEmpty) {
         setState(() => _failedPages.add(pageIndex));
         return;
@@ -656,11 +748,13 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
       }
       setState(() {});
     } catch (_) {
-      if (mounted) {
+      if (mounted && seq == _loadSeq && hid == _handleId) {
         setState(() => _failedPages.add(pageIndex));
       }
     } finally {
-      _inFlight.remove(pageIndex);
+      if (seq == _loadSeq) {
+        _inFlight.remove(pageIndex);
+      }
     }
   }
 
@@ -721,10 +815,17 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
 
     return LayoutBuilder(
       builder: (ctx, box) {
-        final dpr = MediaQuery.devicePixelRatioOf(ctx).clamp(1.0, 2.5);
-        final widthPx = ((box.maxWidth.isFinite ? box.maxWidth : 360.0) * dpr)
-            .round()
-            .clamp(720, 1800);
+        final rawDpr = MediaQuery.devicePixelRatioOf(ctx);
+        final dpr = rawDpr.clamp(1.0, 2.5);
+        final logicalWidth = box.maxWidth.isFinite ? box.maxWidth : 360.0;
+        final widthPx = (logicalWidth * dpr).round().clamp(720, 1800);
+        final pageCacheWidth = computePreviewImageCacheWidth(
+          logicalWidth,
+          rawDpr,
+          maxPixels: _isZoomed
+              ? kZoomedPreviewImageMaxCacheWidth
+              : kDefaultPreviewImageMaxCacheWidth,
+        );
         final placeholderH = (((box.maxWidth.isFinite ? box.maxWidth : 340.0) - 20.0) * 1.35)
             .clamp(260.0, 520.0);
         return Stack(
@@ -768,6 +869,8 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
                               ? Image.memory(
                                   bytes,
                                   fit: BoxFit.fitWidth,
+                                  cacheWidth: pageCacheWidth,
+                                  filterQuality: FilterQuality.medium,
                                   gaplessPlayback: true,
                                 )
                               : (failed

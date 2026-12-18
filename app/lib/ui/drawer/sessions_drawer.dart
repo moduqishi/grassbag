@@ -19,6 +19,34 @@ import '../common/grassbag_page_transitions.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 
+/// Read-only diagnostics snapshot for verifying drawer memoization cache hits
+/// without changing runtime layout or widget constructor signatures.
+@visibleForTesting
+class SessionsSidebarCacheMetrics {
+  int scopedCounterRebuilds = 0;
+  int baseFilterAndBranchRebuilds = 0;
+  int branchGroupingRebuilds = 0;
+  int flatListRebuilds = 0;
+
+  void reset() {
+    scopedCounterRebuilds = 0;
+    baseFilterAndBranchRebuilds = 0;
+    branchGroupingRebuilds = 0;
+    flatListRebuilds = 0;
+  }
+}
+
+typedef _BranchBadgeMeta = ({
+  String rootId,
+  int count,
+  bool expanded,
+  String? originTag,
+  bool siblingPending,
+  bool siblingRunning,
+  bool siblingUnread,
+  Set<String> familyIds,
+});
+
 /// Refined `dsh-Go × iPadOS` Left Sidebar (Phone: rounded frosted drawer · Tablet: full-height flush sidebar).
 class SessionsSidebar extends ConsumerStatefulWidget {
   const SessionsSidebar({
@@ -33,6 +61,11 @@ class SessionsSidebar extends ConsumerStatefulWidget {
     required this.onOpenSettings,
     required this.onOpenHostsSettings,
   });
+
+  /// Optional testing hook to observe cache recomputation counts without
+  /// altering any runtime widget tree or constructor arguments.
+  @visibleForTesting
+  static SessionsSidebarCacheMetrics? debugCacheMetrics;
 
   final bool isTabletDocked;
   final double dockedWidth;
@@ -68,33 +101,58 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
   int _expandedBranchRootsVersion = 0;
   String? _lastHostId;
 
-  // Memoized sidebar list cache so streaming tokens or session clicks do ZERO O(N log N) regrouping!
+  // Monotonic guards against cross-host / temp-chat exit / stale modal races.
+  int _hostSwitchGen = 0;
+  int _drawerActionGen = 0;
+  bool _pendingTempExitDialog = false;
+
+  // Stage 0 cache: workspace-scoped filter pill counters (independent of activeSessionId).
+  List<ChatSessionItem>? _scopedCacheSessions;
+  List<WorkspaceItem>? _scopedCacheWorkspaces;
+  String? _scopedCacheWsFilter;
+  WorkspaceItem? _cachedChipWsItem;
+  int _cachedScopedRunningCount = 0;
+  int _cachedScopedPendingCount = 0;
+  int _cachedScopedUnreadCount = 0;
+  bool _cachedScopedHasPending = false;
+  int _cachedCrossWorkspacePendingCount = 0;
+
+  // Stage 1 cache: filtered & sorted base list + O(N + B) branch family index
+  // (completely independent of activeSessionId, groupMode, and collapse state!).
   List<ChatSessionItem>? _cacheSessions;
   List<WorkspaceItem>? _cacheWorkspaces;
   Map<String, SessionBranchNode>? _cacheSessionBranches;
-  Map<
-      String,
-      ({
-        String rootId,
-        int count,
-        bool expanded,
-        String? originTag,
-        bool siblingPending,
-        bool siblingRunning,
-        bool siblingUnread,
-        Set<String> familyIds,
-      })> _cachedBranchBadgeBySessionId = const {};
   String? _cacheWsFilter;
   String? _cacheSearchQuery;
+  String _cacheSearchQueryTrimmed = '';
   Map<String, String>? _cacheSearchSnippets;
   SessionFilter? _cacheFilter;
-  SessionGroupMode? _cacheGroupMode;
-  String? _cacheActiveSessionId;
-  int _cacheCollapsedVer = -1;
-  int _cacheExpandedBranchVer = -1;
   bool? _cacheMultiSelect;
-  List<Object> _cachedFlatItems = const [];
+  int _baseStageVersion = 0;
+  List<ChatSessionItem> _cachedMatchedSorted = const [];
+  Map<String, List<ChatSessionItem>> _cachedMultiMemberFamilies = const {};
+  Map<String, String> _cachedSessionToFamilyRoot = const {};
+  Map<String, String> _cachedDefaultRepByFamilyRoot = const {};
+
+  // Stage 2 cache: branch badges & grouped sections
+  // (only depends on Stage 1 + groupMode + expanded branches + non-default collapsed-branch active override).
+  int _groupCacheBaseVer = -1;
+  SessionGroupMode? _cacheGroupMode;
+  int _cacheExpandedBranchVer = -1;
+  String? _cacheCollapsedBranchActiveOverride;
+  int _groupStageVersion = 0;
+  Map<String, _BranchBadgeMeta> _cachedBranchBadgeBySessionId = const {};
+  List<_SidebarGroupSection> _cachedSections = const [];
+  Map<String, String> _cachedGroupKeyBySessionId = const {};
   int _cachedUngroupedWithCwdCount = 0;
+
+  // Stage 3 cache: flattened sliver list & visible session IDs
+  // (only depends on Stage 2 + collapsed groups + whether search forces expansion).
+  int _flatCacheGroupStageVer = -1;
+  int _flatCacheCollapsedVer = -1;
+  bool? _flatCacheSearchActive;
+  List<Object> _cachedFlatItems = const [];
+  Set<String> _cachedVisibleSessionIds = const <String>{};
 
   static String _normalizeDirPath(String path) {
     final trimmed = path.trim();
@@ -129,7 +187,79 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         (normCwd.isNotEmpty && _basenamePath(normCwd) == wsFilter);
   }
 
-  void _ensureFlatItems({
+  static WorkspaceItem? _findWorkspaceForFilter(
+    List<WorkspaceItem> workspaces,
+    String wsFilter,
+    String normWsFilter,
+  ) {
+    if (wsFilter.isEmpty) return null;
+    for (final w in workspaces) {
+      if (w.id == wsFilter ||
+          w.name == wsFilter ||
+          w.path == wsFilter ||
+          (w.path.isNotEmpty && _normalizeDirPath(w.path) == normWsFilter)) {
+        return w;
+      }
+    }
+    return null;
+  }
+
+  void _ensureScopedCounters({
+    required List<ChatSessionItem> sessions,
+    required List<WorkspaceItem> workspaces,
+    required String? sidebarWorkspaceFilter,
+  }) {
+    if (identical(_scopedCacheSessions, sessions) &&
+        identical(_scopedCacheWorkspaces, workspaces) &&
+        _scopedCacheWsFilter == sidebarWorkspaceFilter) {
+      return;
+    }
+
+    _scopedCacheSessions = sessions;
+    _scopedCacheWorkspaces = workspaces;
+    _scopedCacheWsFilter = sidebarWorkspaceFilter;
+    SessionsSidebar.debugCacheMetrics?.scopedCounterRebuilds++;
+
+    final wsFilterTrim = sidebarWorkspaceFilter?.trim() ?? '';
+    final normWsFilter = wsFilterTrim.isNotEmpty ? _normalizeDirPath(wsFilterTrim) : '';
+    final chipWsItem = _findWorkspaceForFilter(workspaces, wsFilterTrim, normWsFilter);
+    final normChipItemPath = (chipWsItem != null && chipWsItem.path.isNotEmpty)
+        ? _normalizeDirPath(chipWsItem.path)
+        : '';
+
+    var runningCnt = 0;
+    var pendingCnt = 0;
+    var unreadCnt = 0;
+    var crossPendingCnt = 0;
+    final hasWsFilter = sidebarWorkspaceFilter != null;
+
+    for (final s in sessions) {
+      if (s.archived) continue;
+      final inScope = _sessionMatchesWorkspaceFilter(
+        s,
+        wsFilterTrim,
+        normWsFilter,
+        chipWsItem,
+        normChipItemPath,
+      );
+      if (inScope) {
+        if (s.running) runningCnt++;
+        if (s.pendingApproval) pendingCnt++;
+        if (s.unread) unreadCnt++;
+      } else if (hasWsFilter && s.pendingApproval) {
+        crossPendingCnt++;
+      }
+    }
+
+    _cachedChipWsItem = chipWsItem;
+    _cachedScopedRunningCount = runningCnt;
+    _cachedScopedPendingCount = pendingCnt;
+    _cachedScopedUnreadCount = unreadCnt;
+    _cachedScopedHasPending = pendingCnt > 0;
+    _cachedCrossWorkspacePendingCount = crossPendingCnt;
+  }
+
+  void _ensureBaseFilteredAndBranches({
     required List<ChatSessionItem> sessions,
     required List<WorkspaceItem> workspaces,
     required Map<String, SessionBranchNode> sessionBranches,
@@ -137,8 +267,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     required String searchQuery,
     required Map<String, String> searchSnippets,
     required SessionFilter filter,
-    required SessionGroupMode groupMode,
-    required String? activeSessionId,
   }) {
     if (identical(_cacheSessions, sessions) &&
         identical(_cacheWorkspaces, workspaces) &&
@@ -147,10 +275,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         _cacheSearchQuery == searchQuery &&
         identical(_cacheSearchSnippets, searchSnippets) &&
         _cacheFilter == filter &&
-        _cacheGroupMode == groupMode &&
-        _cacheActiveSessionId == activeSessionId &&
-        _cacheCollapsedVer == _collapsedGroupsVersion &&
-        _cacheExpandedBranchVer == _expandedBranchRootsVersion &&
         _cacheMultiSelect == _multiSelectMode) {
       return;
     }
@@ -162,33 +286,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     _cacheSearchQuery = searchQuery;
     _cacheSearchSnippets = searchSnippets;
     _cacheFilter = filter;
-    _cacheGroupMode = groupMode;
-    _cacheActiveSessionId = activeSessionId;
-    _cacheCollapsedVer = _collapsedGroupsVersion;
-    _cacheExpandedBranchVer = _expandedBranchRootsVersion;
     _cacheMultiSelect = _multiSelectMode;
+    _baseStageVersion++;
+    SessionsSidebar.debugCacheMetrics?.baseFilterAndBranchRebuilds++;
 
     final q = searchQuery.trim().toLowerCase();
+    _cacheSearchQueryTrimmed = q;
     final wsFilter = sidebarWorkspaceFilter?.trim() ?? '';
     final normWsFilter = wsFilter.isNotEmpty ? _normalizeDirPath(wsFilter) : '';
-    WorkspaceItem? filterWsItem;
-    if (wsFilter.isNotEmpty) {
-      for (final w in workspaces) {
-        if (w.id == wsFilter ||
-            w.name == wsFilter ||
-            w.path == wsFilter ||
-            (w.path.isNotEmpty && _normalizeDirPath(w.path) == normWsFilter)) {
-          filterWsItem = w;
-          break;
-        }
-      }
-    }
+    final filterWsItem = _findWorkspaceForFilter(workspaces, wsFilter, normWsFilter);
     final normFilterItemPath =
         (filterWsItem != null && filterWsItem.path.isNotEmpty)
             ? _normalizeDirPath(filterWsItem.path)
             : '';
 
-    final matched = sessions.where((s) {
+    final matched = <ChatSessionItem>[];
+    for (final s in sessions) {
       if (!_sessionMatchesWorkspaceFilter(
         s,
         wsFilter,
@@ -196,75 +309,166 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         filterWsItem,
         normFilterItemPath,
       )) {
-        return false;
+        continue;
       }
       if (q.isNotEmpty &&
           !s.title.toLowerCase().contains(q) &&
           !(s.workspaceName?.toLowerCase().contains(q) ?? false) &&
           !(s.cwd?.toLowerCase().contains(q) ?? false) &&
           !searchSnippets.containsKey(s.id)) {
-        return false;
+        continue;
       }
-      return switch (filter) {
+      final matchesFilter = switch (filter) {
         SessionFilter.all => !s.archived,
         SessionFilter.running => !s.archived && s.running,
         SessionFilter.pending => !s.archived && s.pendingApproval,
         SessionFilter.unread => !s.archived && s.unread,
         SessionFilter.archived => s.archived,
       };
-    }).toList();
+      if (matchesFilter) {
+        matched.add(s);
+      }
+    }
     matched.sort((a, b) {
       final pinCmp = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
       if (pinCmp != 0) return pinCmp;
       final tsCmp = (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0);
       return tsCmp != 0 ? tsCmp : a.id.compareTo(b.id);
     });
+    _cachedMatchedSorted = matched;
 
-    final branchBadgeMap = <
-        String,
-        ({
-          String rootId,
-          int count,
-          bool expanded,
-          String? originTag,
-          bool siblingPending,
-          bool siblingRunning,
-          bool siblingUnread,
-          Set<String> familyIds,
-        })>{};
+    // O(N + B) hash-indexed branch family resolution (replaces prior O(N × B) scan).
     if (q.isEmpty && !_multiSelectMode && sessionBranches.isNotEmpty && matched.length >= 2) {
+      final branchParticipantIds = <String>{};
+      for (final entry in sessionBranches.entries) {
+        branchParticipantIds.add(entry.key);
+        final node = entry.value;
+        final parentId = node.parentSessionId;
+        if (parentId != null && parentId.isNotEmpty) {
+          branchParticipantIds.add(parentId);
+        }
+        if (node.rootSessionId.isNotEmpty) {
+          branchParticipantIds.add(node.rootSessionId);
+        }
+      }
+
+      final resolvedRoots = <String, String>{};
       String resolveRoot(String sid) {
+        final cached = resolvedRoots[sid];
+        if (cached != null) return cached;
         final directRoot = sessionBranches[sid]?.rootSessionId;
-        if (directRoot != null && directRoot.isNotEmpty) return directRoot;
+        if (directRoot != null && directRoot.isNotEmpty) {
+          resolvedRoots[sid] = directRoot;
+          return directRoot;
+        }
         var cur = sid;
+        final path = <String>[cur];
         final seen = <String>{cur};
+        String root = cur;
         while (true) {
           final p = sessionBranches[cur]?.parentSessionId;
-          if (p == null || p.isEmpty || !seen.add(p)) break;
+          if (p == null || p.isEmpty || !seen.add(p)) {
+            root = cur;
+            break;
+          }
+          final pCached = resolvedRoots[p];
+          if (pCached != null) {
+            root = pCached;
+            break;
+          }
           final pRoot = sessionBranches[p]?.rootSessionId;
-          if (pRoot != null && pRoot.isNotEmpty) return pRoot;
+          if (pRoot != null && pRoot.isNotEmpty) {
+            root = pRoot;
+            break;
+          }
+          path.add(p);
           cur = p;
         }
-        return cur;
+        for (final id in path) {
+          resolvedRoots[id] = root;
+        }
+        return root;
       }
 
       final families = <String, List<ChatSessionItem>>{};
       for (final s in matched) {
-        if (!sessionBranches.containsKey(s.id) &&
-            !sessionBranches.values.any(
-              (n) => n.parentSessionId == s.id || n.rootSessionId == s.id,
-            )) {
-          continue;
-        }
+        if (!branchParticipantIds.contains(s.id)) continue;
         final root = resolveRoot(s.id);
         families.putIfAbsent(root, () => <ChatSessionItem>[]).add(s);
       }
 
-      final hiddenSiblingIds = <String>{};
+      final multiMemberFamilies = <String, List<ChatSessionItem>>{};
+      final sessionToFamilyRoot = <String, String>{};
+      final defaultRepByFamilyRoot = <String, String>{};
       for (final entry in families.entries) {
         final members = entry.value;
         if (members.length < 2) continue;
         final rootId = entry.key;
+        multiMemberFamilies[rootId] = members;
+        ChatSessionItem? busyMatch;
+        for (final m in members) {
+          sessionToFamilyRoot[m.id] = rootId;
+          if (busyMatch == null && (m.pendingApproval || m.running)) {
+            busyMatch = m;
+          }
+        }
+        defaultRepByFamilyRoot[rootId] = (busyMatch ?? members.first).id;
+      }
+      _cachedMultiMemberFamilies = multiMemberFamilies;
+      _cachedSessionToFamilyRoot = sessionToFamilyRoot;
+      _cachedDefaultRepByFamilyRoot = defaultRepByFamilyRoot;
+    } else {
+      _cachedMultiMemberFamilies = const {};
+      _cachedSessionToFamilyRoot = const {};
+      _cachedDefaultRepByFamilyRoot = const {};
+    }
+  }
+
+  /// Returns [activeSessionId] ONLY when it belongs to a collapsed multi-member
+  /// branch family AND differs from that family's default representative.
+  /// For all regular sessions, expanded branches, and default representatives,
+  /// this returns `null` so switching sessions triggers ZERO regrouping!
+  String? _resolveCollapsedBranchActiveOverride(String? activeSessionId) {
+    if (activeSessionId == null || _cachedMultiMemberFamilies.isEmpty) {
+      return null;
+    }
+    final rootId = _cachedSessionToFamilyRoot[activeSessionId];
+    if (rootId == null || _expandedBranchRoots.contains(rootId)) {
+      return null;
+    }
+    if (_cachedDefaultRepByFamilyRoot[rootId] == activeSessionId) {
+      return null;
+    }
+    return activeSessionId;
+  }
+
+  void _ensureGroupedSections({
+    required List<WorkspaceItem> workspaces,
+    required Map<String, SessionBranchNode> sessionBranches,
+    required SessionGroupMode groupMode,
+    required String? activeSessionId,
+  }) {
+    final activeOverride = _resolveCollapsedBranchActiveOverride(activeSessionId);
+    if (_groupCacheBaseVer == _baseStageVersion &&
+        _cacheGroupMode == groupMode &&
+        _cacheExpandedBranchVer == _expandedBranchRootsVersion &&
+        _cacheCollapsedBranchActiveOverride == activeOverride) {
+      return;
+    }
+
+    _groupCacheBaseVer = _baseStageVersion;
+    _cacheGroupMode = groupMode;
+    _cacheExpandedBranchVer = _expandedBranchRootsVersion;
+    _cacheCollapsedBranchActiveOverride = activeOverride;
+    _groupStageVersion++;
+    SessionsSidebar.debugCacheMetrics?.branchGroupingRebuilds++;
+
+    final branchBadgeMap = <String, _BranchBadgeMeta>{};
+    final hiddenSiblingIds = <String>{};
+    if (_cachedMultiMemberFamilies.isNotEmpty) {
+      for (final entry in _cachedMultiMemberFamilies.entries) {
+        final rootId = entry.key;
+        final members = entry.value;
         final familyIdSet = {for (final m in members) m.id};
         final isExpanded = _expandedBranchRoots.contains(rootId);
         if (isExpanded) {
@@ -290,42 +494,66 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             );
           }
         } else {
-          final rep = members.where((m) => m.id == activeSessionId).firstOrNull ??
-              members.where((m) => m.pendingApproval || m.running).firstOrNull ??
-              members.first;
+          ChatSessionItem? rep;
+          if (activeOverride != null) {
+            for (final m in members) {
+              if (m.id == activeOverride) {
+                rep = m;
+                break;
+              }
+            }
+          }
+          if (rep == null) {
+            final defaultRepId = _cachedDefaultRepByFamilyRoot[rootId];
+            for (final m in members) {
+              if (m.id == defaultRepId) {
+                rep = m;
+                break;
+              }
+            }
+            rep ??= members.first;
+          }
+          var siblingPending = false;
+          var siblingRunning = false;
+          var siblingUnread = false;
+          for (final m in members) {
+            if (m.id == rep.id) continue;
+            hiddenSiblingIds.add(m.id);
+            if (m.pendingApproval) siblingPending = true;
+            if (m.running) siblingRunning = true;
+            if (m.unread) siblingUnread = true;
+          }
           branchBadgeMap[rep.id] = (
             rootId: rootId,
             count: members.length,
             expanded: false,
             originTag: null,
-            siblingPending: members.any((m) => m.id != rep.id && m.pendingApproval),
-            siblingRunning: members.any((m) => m.id != rep.id && m.running),
-            siblingUnread: members.any((m) => m.id != rep.id && m.unread),
+            siblingPending: siblingPending,
+            siblingRunning: siblingRunning,
+            siblingUnread: siblingUnread,
             familyIds: familyIdSet,
           );
-          for (final m in members) {
-            if (m.id != rep.id) hiddenSiblingIds.add(m.id);
-          }
         }
-      }
-      if (hiddenSiblingIds.isNotEmpty) {
-        matched.removeWhere((s) => hiddenSiblingIds.contains(s.id));
       }
     }
     _cachedBranchBadgeBySessionId = branchBadgeMap;
 
-    final wsById = {for (final w in workspaces) w.id: w};
-    final wsByPath = {
-      for (final w in workspaces)
-        if (w.path.isNotEmpty) _normalizeDirPath(w.path): w,
-    };
-    final flatItems = <Object>[];
-    final grouped = <String, List<ChatSessionItem>>{};
-    int ungroupedWithCwdCount = 0;
+    final sections = <_SidebarGroupSection>[];
+    final groupKeyBySessionId = <String, String>{};
+    var ungroupedWithCwdCount = 0;
 
     if (groupMode == SessionGroupMode.workspace) {
-      final groupLabels = <String, (String, bool, String?)>{};
-      for (final s in matched) {
+      final wsById = {for (final w in workspaces) w.id: w};
+      final wsByPath = {
+        for (final w in workspaces)
+          if (w.path.isNotEmpty) _normalizeDirPath(w.path): w,
+      };
+      final buckets = <String, _MutableWorkspaceGroupBucket>{};
+
+      for (final s in _cachedMatchedSorted) {
+        if (hiddenSiblingIds.isNotEmpty && hiddenSiblingIds.contains(s.id)) {
+          continue;
+        }
         String key;
         String label;
         bool explicit = false;
@@ -359,133 +587,190 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           key = 'ungrouped';
           label = '未分组';
         }
-        groupLabels[key] = (label, explicit, dirPath);
-        grouped.putIfAbsent(key, () => []).add(s);
+        final bucket = buckets.putIfAbsent(
+          key,
+          () => _MutableWorkspaceGroupBucket(
+            key: key,
+            label: label,
+            explicit: explicit,
+            dirPath: dirPath,
+          ),
+        );
+        bucket.label = label;
+        bucket.explicit = explicit;
+        bucket.dirPath = dirPath;
+        bucket.sessions.add(s);
+        if (s.pinned) bucket.hasPinned = true;
+        final ts = s.updatedAt ?? 0;
+        if (ts > bucket.maxUpdated) bucket.maxUpdated = ts;
+        if (s.pendingApproval) bucket.pendingCount++;
+        if (s.running) bucket.runningCount++;
+        if (s.unread) bucket.unreadCount++;
+        groupKeyBySessionId[s.id] = key;
       }
 
-      int maxUpdated(List<ChatSessionItem> list) {
-        var best = 0;
-        for (final s in list) {
-          final ts = s.updatedAt ?? 0;
-          if (ts > best) best = ts;
-        }
-        return best;
-      }
-
-      final orderedKeys = grouped.keys.toList()
+      final orderedBuckets = buckets.values.toList()
         ..sort((a, b) {
-          if (a == 'ungrouped') return 1;
-          if (b == 'ungrouped') return -1;
-          final aList = grouped[a]!;
-          final bList = grouped[b]!;
-          final aHasPinned = aList.any((s) => s.pinned) ? 0 : 1;
-          final bHasPinned = bList.any((s) => s.pinned) ? 0 : 1;
+          if (a.key == b.key) return 0;
+          if (a.key == 'ungrouped') return 1;
+          if (b.key == 'ungrouped') return -1;
+          final aHasPinned = a.hasPinned ? 0 : 1;
+          final bHasPinned = b.hasPinned ? 0 : 1;
           if (aHasPinned != bHasPinned) return aHasPinned.compareTo(bHasPinned);
-          final timeCmp = maxUpdated(bList).compareTo(maxUpdated(aList));
+          final timeCmp = b.maxUpdated.compareTo(a.maxUpdated);
           if (timeCmp != 0) return timeCmp;
-          final ea = groupLabels[a]!.$2 ? 0 : 1;
-          final eb = groupLabels[b]!.$2 ? 0 : 1;
+          final ea = a.explicit ? 0 : 1;
+          final eb = b.explicit ? 0 : 1;
           return ea.compareTo(eb);
         });
 
-      for (final k in orderedKeys) {
-        final list = grouped[k]!;
-        final meta = groupLabels[k]!;
-        final containsActive =
-            activeSessionId != null && list.any((s) => s.id == activeSessionId);
-        if (containsActive &&
-            activeSessionId != _lastAutoExpandedSessionId &&
-            _collapsedGroups.remove(k)) {
-          _lastAutoExpandedSessionId = activeSessionId;
-          final hostKey = _lastHostId;
-          if (hostKey != null) {
-            _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
-          }
-        }
-        final collapsed = q.isEmpty && _collapsedGroups.contains(k);
-        var pendingCnt = 0;
-        var runningCnt = 0;
-        var unreadCnt = 0;
-        for (final s in list) {
-          if (s.pendingApproval) pendingCnt++;
-          if (s.running) runningCnt++;
-          if (s.unread) unreadCnt++;
-        }
-        flatItems.add(_SidebarGroupHeader(
-          groupKey: k,
-          title: meta.$1,
-          count: list.length,
+      for (final bucket in orderedBuckets) {
+        sections.add(_SidebarGroupSection(
+          groupKey: bucket.key,
+          title: bucket.label,
           isWorkspace: true,
-          isExplicitWorkspace: meta.$2,
-          dirPath: meta.$3,
-          collapsed: collapsed,
-          pendingCount: pendingCnt,
-          runningCount: runningCnt,
-          unreadCount: unreadCnt,
-          hasActiveSession: containsActive,
+          isExplicitWorkspace: bucket.explicit,
+          dirPath: bucket.dirPath,
+          pendingCount: bucket.pendingCount,
+          runningCount: bucket.runningCount,
+          unreadCount: bucket.unreadCount,
+          sessions: bucket.sessions,
         ));
-        if (!collapsed) {
-          flatItems.addAll(list);
-        }
       }
     } else {
-      for (final s in matched) {
-        grouped.putIfAbsent(s.group, () => []).add(s);
+      final dateBuckets = <String, _MutableWorkspaceGroupBucket>{};
+      for (final s in _cachedMatchedSorted) {
+        if (hiddenSiblingIds.isNotEmpty && hiddenSiblingIds.contains(s.id)) {
+          continue;
+        }
+        final key = 'date:${s.group}';
+        final bucket = dateBuckets.putIfAbsent(
+          s.group,
+          () => _MutableWorkspaceGroupBucket(
+            key: key,
+            label: s.group,
+            explicit: false,
+            dirPath: null,
+          ),
+        );
+        bucket.sessions.add(s);
+        if (s.pendingApproval) bucket.pendingCount++;
+        if (s.running) bucket.runningCount++;
+        if (s.unread) bucket.unreadCount++;
+        groupKeyBySessionId[s.id] = key;
       }
+
       const groupOrder = ['今天', '昨天', '本周', '更早'];
-      void emitDateGroup(String title, List<ChatSessionItem> list) {
-        final key = 'date:$title';
-        final containsActive =
-            activeSessionId != null && list.any((s) => s.id == activeSessionId);
-        if (containsActive &&
-            activeSessionId != _lastAutoExpandedSessionId &&
-            _collapsedGroups.remove(key)) {
-          _lastAutoExpandedSessionId = activeSessionId;
-          final hostKey = _lastHostId;
-          if (hostKey != null) {
-            _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
-          }
-        }
-        final collapsed = q.isEmpty && _collapsedGroups.contains(key);
-        var pendingCnt = 0;
-        var runningCnt = 0;
-        var unreadCnt = 0;
-        for (final s in list) {
-          if (s.pendingApproval) pendingCnt++;
-          if (s.running) runningCnt++;
-          if (s.unread) unreadCnt++;
-        }
-        flatItems.add(_SidebarGroupHeader(
-          groupKey: key,
-          title: title,
-          count: list.length,
+      void emitDateBucket(_MutableWorkspaceGroupBucket bucket) {
+        sections.add(_SidebarGroupSection(
+          groupKey: bucket.key,
+          title: bucket.label,
           isWorkspace: false,
           isExplicitWorkspace: false,
-          collapsed: collapsed,
-          pendingCount: pendingCnt,
-          runningCount: runningCnt,
-          unreadCount: unreadCnt,
-          hasActiveSession: containsActive,
+          pendingCount: bucket.pendingCount,
+          runningCount: bucket.runningCount,
+          unreadCount: bucket.unreadCount,
+          sessions: bucket.sessions,
         ));
-        if (!collapsed) {
-          flatItems.addAll(list);
-        }
       }
+
       for (final g in groupOrder) {
-        final list = grouped[g];
-        if (list != null && list.isNotEmpty) {
-          emitDateGroup(g, list);
+        final bucket = dateBuckets[g];
+        if (bucket != null && bucket.sessions.isNotEmpty) {
+          emitDateBucket(bucket);
         }
       }
-      for (final entry in grouped.entries) {
-        if (!groupOrder.contains(entry.key) && entry.value.isNotEmpty) {
-          emitDateGroup(entry.key, entry.value);
+      for (final entry in dateBuckets.entries) {
+        if (!groupOrder.contains(entry.key) && entry.value.sessions.isNotEmpty) {
+          emitDateBucket(entry.value);
+        }
+      }
+    }
+
+    _cachedSections = sections;
+    _cachedGroupKeyBySessionId = groupKeyBySessionId;
+    _cachedUngroupedWithCwdCount = ungroupedWithCwdCount;
+  }
+
+  void _ensureFlatItems({
+    required List<ChatSessionItem> sessions,
+    required List<WorkspaceItem> workspaces,
+    required Map<String, SessionBranchNode> sessionBranches,
+    required String? sidebarWorkspaceFilter,
+    required String searchQuery,
+    required Map<String, String> searchSnippets,
+    required SessionFilter filter,
+    required SessionGroupMode groupMode,
+    required String? activeSessionId,
+  }) {
+    _ensureBaseFilteredAndBranches(
+      sessions: sessions,
+      workspaces: workspaces,
+      sessionBranches: sessionBranches,
+      sidebarWorkspaceFilter: sidebarWorkspaceFilter,
+      searchQuery: searchQuery,
+      searchSnippets: searchSnippets,
+      filter: filter,
+    );
+    _ensureGroupedSections(
+      workspaces: workspaces,
+      sessionBranches: sessionBranches,
+      groupMode: groupMode,
+      activeSessionId: activeSessionId,
+    );
+
+    // O(1) auto-expand if the newly active session sits inside a collapsed group.
+    final activeGroupKey =
+        activeSessionId != null ? _cachedGroupKeyBySessionId[activeSessionId] : null;
+    if (activeGroupKey != null &&
+        activeSessionId != _lastAutoExpandedSessionId &&
+        _collapsedGroups.remove(activeGroupKey)) {
+      _lastAutoExpandedSessionId = activeSessionId;
+      final hostKey = _lastHostId;
+      if (hostKey != null) {
+        _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
+      }
+      _collapsedGroupsVersion++;
+    }
+
+    final searchActive = _cacheSearchQueryTrimmed.isNotEmpty;
+    if (_flatCacheGroupStageVer == _groupStageVersion &&
+        _flatCacheCollapsedVer == _collapsedGroupsVersion &&
+        _flatCacheSearchActive == searchActive) {
+      return;
+    }
+
+    _flatCacheGroupStageVer = _groupStageVersion;
+    _flatCacheCollapsedVer = _collapsedGroupsVersion;
+    _flatCacheSearchActive = searchActive;
+    SessionsSidebar.debugCacheMetrics?.flatListRebuilds++;
+
+    final flatItems = <Object>[];
+    final visibleSessionIds = <String>{};
+    for (final sec in _cachedSections) {
+      final collapsed = !searchActive && _collapsedGroups.contains(sec.groupKey);
+      flatItems.add(_SidebarGroupHeader(
+        groupKey: sec.groupKey,
+        title: sec.title,
+        count: sec.sessions.length,
+        isWorkspace: sec.isWorkspace,
+        isExplicitWorkspace: sec.isExplicitWorkspace,
+        dirPath: sec.dirPath,
+        collapsed: collapsed,
+        pendingCount: sec.pendingCount,
+        runningCount: sec.runningCount,
+        unreadCount: sec.unreadCount,
+      ));
+      if (!collapsed) {
+        flatItems.addAll(sec.sessions);
+        for (final s in sec.sessions) {
+          visibleSessionIds.add(s.id);
         }
       }
     }
 
     _cachedFlatItems = flatItems;
-    _cachedUngroupedWithCwdCount = ungroupedWithCwdCount;
+    _cachedVisibleSessionIds = visibleSessionIds;
   }
 
   void _exitMultiSelectRestoringCollapsed() {
@@ -559,26 +844,86 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     super.dispose();
   }
 
+  bool _isSameHostAndSessionStillPresent({
+    required String hostId,
+    required int hostGen,
+    String? sessionId,
+  }) {
+    if (!mounted) return false;
+    if (_hostSwitchGen != hostGen) return false;
+    final latest = ref.read(appProvider);
+    if (latest.activeHostId != hostId) return false;
+    if (sessionId != null && !latest.sessions.any((item) => item.id == sessionId)) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _isSameTemporaryChatContext({
+    required String hostIdBefore,
+    required int hostGenBefore,
+    required String? sessionIdBefore,
+    required int sessionRenderGenBefore,
+    required int actionGen,
+  }) {
+    if (!mounted) return false;
+    if (_drawerActionGen != actionGen || _hostSwitchGen != hostGenBefore) {
+      return false;
+    }
+    final latest = ref.read(appProvider);
+    if (latest.activeHostId != hostIdBefore) return false;
+    if (!latest.isTemporaryChat) return false;
+    if (latest.sessionRenderGen != sessionRenderGenBefore) return false;
+    if (sessionIdBefore != null && latest.activeSessionId != sessionIdBefore) {
+      return false;
+    }
+    return true;
+  }
+
   void _openRenameSheet(BuildContext context, ChatSessionItem s) {
     showRenameSessionSheet(context, ref, s);
   }
 
-  Future<void> _confirmAndDeleteSession(BuildContext context, ChatSessionItem s) async {
+  Future<void> _confirmAndDeleteSession(
+    BuildContext context,
+    ChatSessionItem s, {
+    String? expectedHostId,
+    int? expectedHostGen,
+    int? expectedActionGen,
+  }) async {
     final ctrl = ref.read(appProvider.notifier);
-    final hostIdBefore = ref.read(appProvider).activeHostId;
-    if (!mounted || !context.mounted) return;
+    final hostIdBefore = expectedHostId ?? ref.read(appProvider).activeHostId;
+    final hostGenBefore = expectedHostGen ?? _hostSwitchGen;
+    final actionGen = expectedActionGen ?? ++_drawerActionGen;
+    if (!mounted ||
+        !context.mounted ||
+        _drawerActionGen != actionGen ||
+        !_isSameHostAndSessionStillPresent(
+          hostId: hostIdBefore,
+          hostGen: hostGenBefore,
+          sessionId: s.id,
+        )) {
+      return;
+    }
     final branchMeta = _cachedBranchBadgeBySessionId[s.id];
     final hasSiblings = (branchMeta?.familyIds.length ?? 0) >= 2;
+    final kernelShortName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
     final ok = await showGrassBagConfirmDialog(
       context,
       title: hasSiblings ? '删除当前分支「${s.title}」？' : '删除「${s.title}」？',
       message: hasSiblings
           ? '仅删除当前分支对话，其余 ${branchMeta!.familyIds.length - 1} 个同源分支将予以保留。'
-          : '删除后该对话历史将从当前 DSH 主机移除，不可恢复。',
+          : '删除后该对话历史将从当前 $kernelShortName 主机移除，不可恢复。',
       confirmLabel: '删除',
       isDestructive: true,
     );
-    if (ok && mounted && ref.read(appProvider).activeHostId == hostIdBefore) {
+    if (ok &&
+        _drawerActionGen == actionGen &&
+        _isSameHostAndSessionStillPresent(
+          hostId: hostIdBefore,
+          hostGen: hostGenBefore,
+          sessionId: s.id,
+        )) {
       ctrl.deleteSessionsBatch({s.id});
     }
   }
@@ -588,16 +933,84 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     final ctrl = ref.read(appProvider.notifier);
     final targetWs = workspace ?? snap.sidebarWorkspaceFilter;
     if (snap.isTemporaryChat && !snap.isEmptyChat) {
-      final ok = await showGrassBagConfirmDialog(
-        context,
-        title: '退出并新建对话？',
-        message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
-        confirmLabel: '退出并新建',
-        isDestructive: true,
-      );
-      if (ok != true || !mounted) return;
+      if (_pendingTempExitDialog) return;
+      final hostIdBefore = snap.activeHostId;
+      final hostGenBefore = _hostSwitchGen;
+      final sessionIdBefore = snap.activeSessionId;
+      final sessionRenderGenBefore = snap.sessionRenderGen;
+      final actionGen = ++_drawerActionGen;
+      _pendingTempExitDialog = true;
+      final bool ok;
+      try {
+        ok = await showGrassBagConfirmDialog(
+          context,
+          title: '退出并新建对话？',
+          message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
+          confirmLabel: '退出并新建',
+          isDestructive: true,
+        );
+      } finally {
+        _pendingTempExitDialog = false;
+      }
+      if (!ok ||
+          !_isSameTemporaryChatContext(
+            hostIdBefore: hostIdBefore,
+            hostGenBefore: hostGenBefore,
+            sessionIdBefore: sessionIdBefore,
+            sessionRenderGenBefore: sessionRenderGenBefore,
+            actionGen: actionGen,
+          )) {
+        return;
+      }
+    } else {
+      _drawerActionGen++;
     }
     ctrl.startNewChat(workspace: targetWs);
+    widget.onCloseDrawer?.call();
+  }
+
+  Future<void> _toggleTemporaryChatFromDrawer() async {
+    final snap = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    if (snap.isTemporaryChat) {
+      if (!snap.isEmptyChat) {
+        if (_pendingTempExitDialog) return;
+        final hostIdBefore = snap.activeHostId;
+        final hostGenBefore = _hostSwitchGen;
+        final sessionIdBefore = snap.activeSessionId;
+        final sessionRenderGenBefore = snap.sessionRenderGen;
+        final actionGen = ++_drawerActionGen;
+        _pendingTempExitDialog = true;
+        final bool ok;
+        try {
+          ok = await showGrassBagConfirmDialog(
+            context,
+            title: '退出临时聊天？',
+            message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
+            confirmLabel: '退出并清理',
+            isDestructive: true,
+          );
+        } finally {
+          _pendingTempExitDialog = false;
+        }
+        if (!ok ||
+            !_isSameTemporaryChatContext(
+              hostIdBefore: hostIdBefore,
+              hostGenBefore: hostGenBefore,
+              sessionIdBefore: sessionIdBefore,
+              sessionRenderGenBefore: sessionRenderGenBefore,
+              actionGen: actionGen,
+            )) {
+          return;
+        }
+      } else {
+        _drawerActionGen++;
+      }
+      ctrl.exitTemporaryChat();
+    } else {
+      _drawerActionGen++;
+      ctrl.startTemporaryChat();
+    }
     widget.onCloseDrawer?.call();
   }
 
@@ -606,6 +1019,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     ChatSessionItem s,
   ) {
     final ctrl = ref.read(appProvider.notifier);
+    final hostIdAtMenuOpen = ref.read(appProvider).activeHostId;
+    final hostGenAtMenuOpen = _hostSwitchGen;
     return GrassBagLongPressMenuSpec(
       headerTitle: s.title,
       menuWidth: 248.0,
@@ -614,21 +1029,51 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           label: s.pinned ? '取消置顶' : '置顶',
           icon: s.pinned ? CupertinoIcons.pin_slash_fill : CupertinoIcons.pin_fill,
           selected: s.pinned,
-          onTap: () => ctrl.togglePinSession(s.id),
+          onTap: () {
+            if (!_isSameHostAndSessionStillPresent(
+              hostId: hostIdAtMenuOpen,
+              hostGen: hostGenAtMenuOpen,
+              sessionId: s.id,
+            )) {
+              return;
+            }
+            _drawerActionGen++;
+            ctrl.togglePinSession(s.id);
+          },
         ),
         GrassBagContextMenuQuickAction(
           label: '重命名',
           icon: CupertinoIcons.pencil,
           onTap: () async {
+            final actionGen = ++_drawerActionGen;
             await Future<void>.delayed(const Duration(milliseconds: 90));
-            if (!mounted || !context.mounted) return;
+            if (!mounted ||
+                !context.mounted ||
+                _drawerActionGen != actionGen ||
+                !_isSameHostAndSessionStillPresent(
+                  hostId: hostIdAtMenuOpen,
+                  hostGen: hostGenAtMenuOpen,
+                  sessionId: s.id,
+                )) {
+              return;
+            }
             _openRenameSheet(context, s);
           },
         ),
         GrassBagContextMenuQuickAction(
           label: s.archived ? '还原' : '归档',
           icon: CupertinoIcons.archivebox_fill,
-          onTap: () => ctrl.toggleArchiveSession(s.id),
+          onTap: () {
+            if (!_isSameHostAndSessionStillPresent(
+              hostId: hostIdAtMenuOpen,
+              hostGen: hostGenAtMenuOpen,
+              sessionId: s.id,
+            )) {
+              return;
+            }
+            _drawerActionGen++;
+            ctrl.toggleArchiveSession(s.id);
+          },
         ),
       ],
       items: [
@@ -636,6 +1081,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           label: '多选批量管理',
           icon: CupertinoIcons.checkmark_circle,
           onTap: () {
+            if (!_isSameHostAndSessionStillPresent(
+              hostId: hostIdAtMenuOpen,
+              hostGen: hostGenAtMenuOpen,
+              sessionId: s.id,
+            )) {
+              return;
+            }
+            _drawerActionGen++;
             setState(() {
               if (!_multiSelectMode) {
                 _collapsedBeforeMultiSelect = Set<String>.of(_collapsedGroups);
@@ -652,10 +1105,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             label: '移入工作区…',
             icon: CupertinoIcons.folder_badge_plus,
             onTap: () async {
+              final actionGen = ++_drawerActionGen;
               await Future<void>.delayed(const Duration(milliseconds: 90));
-              if (!mounted || !context.mounted) return;
+              if (!mounted ||
+                  !context.mounted ||
+                  _drawerActionGen != actionGen ||
+                  !_isSameHostAndSessionStillPresent(
+                    hostId: hostIdAtMenuOpen,
+                    hostGen: hostGenAtMenuOpen,
+                    sessionId: s.id,
+                  )) {
+                return;
+              }
               final snap = ref.read(appProvider);
-              showGrassBagSheet<void>(
+              if (snap.workspaces.isEmpty) return;
+              var moveDispatched = false;
+              await showGrassBagSheet<void>(
                 context,
                 title: '移入工作区',
                 subtitle: '将「${s.title}」归入指定项目工作区',
@@ -678,7 +1143,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               ? Icon(CupertinoIcons.checkmark_alt, size: 16, color: t.ok)
                               : null,
                           onTap: () async {
+                            if (moveDispatched) return;
+                            moveDispatched = true;
                             Navigator.of(sheetCtx).pop();
+                            if (_drawerActionGen != actionGen ||
+                                !_isSameHostAndSessionStillPresent(
+                                  hostId: hostIdAtMenuOpen,
+                                  hostGen: hostGenAtMenuOpen,
+                                  sessionId: s.id,
+                                )) {
+                              return;
+                            }
+                            final latestWorkspaces = ref.read(appProvider).workspaces;
+                            final wsStillValid = latestWorkspaces.any(
+                              (w) => w.id == ws.id && w.path == ws.path,
+                            );
+                            if (!wsStillValid) return;
                             await ctrl.moveSessionToWorkspace(s.id, ws);
                           },
                         ),
@@ -696,9 +1176,16 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           destructive: true,
           dividerBefore: true,
           onTap: () async {
+            final actionGen = ++_drawerActionGen;
             await Future<void>.delayed(const Duration(milliseconds: 90));
-            if (!mounted || !context.mounted) return;
-            await _confirmAndDeleteSession(context, s);
+            if (!mounted || !context.mounted || _drawerActionGen != actionGen) return;
+            await _confirmAndDeleteSession(
+              context,
+              s,
+              expectedHostId: hostIdAtMenuOpen,
+              expectedHostGen: hostGenAtMenuOpen,
+              expectedActionGen: actionGen,
+            );
           },
         ),
         if (_cachedBranchBadgeBySessionId[s.id] != null &&
@@ -709,10 +1196,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             icon: CupertinoIcons.trash,
             destructive: true,
             onTap: () async {
-              final hostIdBefore = ref.read(appProvider).activeHostId;
               final familyIds = Set<String>.of(_cachedBranchBadgeBySessionId[s.id]!.familyIds);
+              final actionGen = ++_drawerActionGen;
               await Future<void>.delayed(const Duration(milliseconds: 90));
-              if (!mounted || !context.mounted || ref.read(appProvider).activeHostId != hostIdBefore) {
+              if (!mounted ||
+                  !context.mounted ||
+                  _drawerActionGen != actionGen ||
+                  !_isSameHostAndSessionStillPresent(
+                    hostId: hostIdAtMenuOpen,
+                    hostGen: hostGenAtMenuOpen,
+                    sessionId: s.id,
+                  )) {
                 return;
               }
               final ok = await showGrassBagConfirmDialog(
@@ -722,8 +1216,18 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 confirmLabel: '全部删除',
                 isDestructive: true,
               );
-              if (ok && mounted && ref.read(appProvider).activeHostId == hostIdBefore) {
-                ctrl.deleteSessionsBatch(familyIds);
+              if (ok &&
+                  _drawerActionGen == actionGen &&
+                  _isSameHostAndSessionStillPresent(
+                    hostId: hostIdAtMenuOpen,
+                    hostGen: hostGenAtMenuOpen,
+                    sessionId: s.id,
+                  )) {
+                final existingIds = {for (final item in ref.read(appProvider).sessions) item.id};
+                final validFamilyIds = familyIds.intersection(existingIds);
+                if (validFamilyIds.isNotEmpty) {
+                  ctrl.deleteSessionsBatch(validFamilyIds);
+                }
               }
             },
           ),
@@ -786,11 +1290,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           connectionPhase: s.connectionPhase,
           glassTier: s.glassTier,
           isTemporaryChat: s.isTemporaryChat,
+          kernelShortName: s.kernel.descriptor.effectiveShortName,
         ),
       ),
     );
     if (_lastHostId != state.activeHostId) {
       _lastHostId = state.activeHostId;
+      _hostSwitchGen++;
+      _drawerActionGen++;
       _multiSelectMode = false;
       _collapsedBeforeMultiSelect = null;
       _lastAutoExpandedSessionId = null;
@@ -827,6 +1334,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     final dockedMacBarH = GrassBagAppleNativeUi.isMacOs ? dockMetrics.macTitlebarHeight : 0.0;
     final dockedHeaderTopPad = math.max(0.0, dockMetrics.headerTopOffset - dockedMacBarH);
 
+    _ensureScopedCounters(
+      sessions: state.sessions,
+      workspaces: state.workspaces,
+      sidebarWorkspaceFilter: state.sidebarWorkspaceFilter,
+    );
     _ensureFlatItems(
       sessions: state.sessions,
       workspaces: state.workspaces,
@@ -840,10 +1352,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     );
     final flatItems = _cachedFlatItems;
     final ungroupedWithCwdCount = _cachedUngroupedWithCwdCount;
-    final allVisibleSessionIds = <String>{
-      for (final item in flatItems)
-        if (item is ChatSessionItem) item.id,
-    };
+    final allVisibleSessionIds = _cachedVisibleSessionIds;
+    final activeGroupKey = state.activeSessionId != null
+        ? _cachedGroupKeyBySessionId[state.activeSessionId!]
+        : null;
 
     if (_selectedIds.isNotEmpty) {
       _selectedIds.removeWhere((id) => !allVisibleSessionIds.contains(id));
@@ -852,39 +1364,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     final host = state.activeHost;
     final localStep = state.localStep;
     final dockHasAction = widget.isTabletDocked;
-    final wsFilterTrim = state.sidebarWorkspaceFilter?.trim() ?? '';
-    final normWsFilterChip = wsFilterTrim.isNotEmpty ? _normalizeDirPath(wsFilterTrim) : '';
-    WorkspaceItem? chipWsItem;
-    if (wsFilterTrim.isNotEmpty) {
-      for (final w in state.workspaces) {
-        if (w.id == wsFilterTrim ||
-            w.name == wsFilterTrim ||
-            w.path == wsFilterTrim ||
-            (w.path.isNotEmpty && _normalizeDirPath(w.path) == normWsFilterChip)) {
-          chipWsItem = w;
-          break;
-        }
-      }
-    }
-    final normChipItemPath = (chipWsItem != null && chipWsItem.path.isNotEmpty)
-        ? _normalizeDirPath(chipWsItem.path)
-        : '';
-    final scopedNonArchived = state.sessions.where((s) =>
-        !s.archived &&
-        _sessionMatchesWorkspaceFilter(
-          s,
-          wsFilterTrim,
-          normWsFilterChip,
-          chipWsItem,
-          normChipItemPath,
-        ));
-    final scopedIds = {for (final s in scopedNonArchived) s.id};
-    final crossWorkspacePendingCount = state.sidebarWorkspaceFilter == null
-        ? 0
-        : state.sessions
-            .where((s) => !s.archived && s.pendingApproval && !scopedIds.contains(s.id))
-            .length;
-    final hasPending = scopedNonArchived.any((s) => s.pendingApproval);
+    final chipWsItem = _cachedChipWsItem;
+    final crossWorkspacePendingCount = _cachedCrossWorkspacePendingCount;
+    final hasPending = _cachedScopedHasPending;
 
     final content = Column(
       children: [
@@ -976,24 +1458,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         key: const ValueKey('drawer-temp-chat-btn'),
                         minHitWidth: iconBtnHitW,
                         minHitHeight: iconBtnHitH,
-                        onTap: () async {
-                          if (state.isTemporaryChat) {
-                            if (!ref.read(appProvider).isEmptyChat) {
-                              final ok = await showGrassBagConfirmDialog(
-                                context,
-                                title: '退出临时聊天？',
-                                message: '退出时清理聊天、附件和临时工作区。原件不删，工作区外的修改不撤回。',
-                                confirmLabel: '退出并清理',
-                                isDestructive: true,
-                              );
-                              if (ok != true || !mounted) return;
-                            }
-                            ctrl.exitTemporaryChat();
-                          } else {
-                            ctrl.startTemporaryChat();
-                          }
-                          widget.onCloseDrawer?.call();
-                        },
+                        onTap: () => unawaited(_toggleTemporaryChatFromDrawer()),
                         pressedScale: 0.92,
                         isCircle: true,
                         enablePointerGlow: false,
@@ -1243,9 +1708,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         // Horizontal Editorial Filter Pills with workspace-scoped live counts & right-edge fade cue
         Builder(
           builder: (_) {
-            final runningCnt = scopedNonArchived.where((s) => s.running).length;
-            final pendingCnt = scopedNonArchived.where((s) => s.pendingApproval).length;
-            final unreadCnt = scopedNonArchived.where((s) => s.unread).length;
+            final runningCnt = _cachedScopedRunningCount;
+            final pendingCnt = _cachedScopedPendingCount;
+            final unreadCnt = _cachedScopedUnreadCount;
             String chipLabel(SessionFilter f) {
               return switch (f) {
                 SessionFilter.running when runningCnt > 0 => '${f.label} $runningCnt',
@@ -1547,7 +2012,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
             child: GrassBagSpringTap(
-              onTap: () => ctrl.organizeWorkspacesByCwd(),
+              onTap: () {
+                if (ref.read(appProvider).activeHostId != state.activeHostId) return;
+                _drawerActionGen++;
+                ctrl.organizeWorkspacesByCwd();
+              },
               pressedScale: 0.98,
               haptic: true,
               child: GrassBagFresnelGlassSurface(
@@ -1640,6 +2109,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             enablePointerGlow: false,
                             haptic: true,
                             onTap: () {
+                              if (ref.read(appProvider).activeHostId != state.activeHostId) return;
+                              _drawerActionGen++;
                               final ids = Set<String>.of(_selectedIds);
                               final targetArchived = state.filter != SessionFilter.archived;
                               ctrl.archiveSessionsBatch(ids, archived: targetArchived);
@@ -1661,18 +2132,32 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             haptic: true,
                             onTap: () async {
                               final hostIdBefore = ref.read(appProvider).activeHostId;
+                              final hostGenBefore = _hostSwitchGen;
+                              final actionGen = ++_drawerActionGen;
                               final ids = Set<String>.of(_selectedIds);
+                              final kernelShortName =
+                                  ref.read(appProvider).kernel.descriptor.effectiveShortName;
                               final ok = await showGrassBagConfirmDialog(
                                 context,
                                 title: '删除已选 ${ids.length} 条对话？',
-                                message: '删除后所选对话历史将从当前 DSH 主机永久移除，不可恢复。',
+                                message: '删除后所选对话历史将从当前 $kernelShortName 主机永久移除，不可恢复。',
                                 confirmLabel: '删除 (${ids.length})',
                                 isDestructive: true,
                               );
-                              if (!ok || !mounted || ref.read(appProvider).activeHostId != hostIdBefore) {
+                              if (!ok ||
+                                  !mounted ||
+                                  _drawerActionGen != actionGen ||
+                                  _hostSwitchGen != hostGenBefore ||
+                                  ref.read(appProvider).activeHostId != hostIdBefore) {
                                 return;
                               }
-                              ctrl.deleteSessionsBatch(ids);
+                              final existingIds = {
+                                for (final item in ref.read(appProvider).sessions) item.id,
+                              };
+                              final validIds = ids.intersection(existingIds);
+                              if (validIds.isNotEmpty) {
+                                ctrl.deleteSessionsBatch(validIds);
+                              }
                               setState(_exitMultiSelectRestoringCollapsed);
                             },
                             child: GrassBagFresnelGlassSurface(
@@ -2156,6 +2641,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     final item = flatItems[idx];
                     if (item is _SidebarGroupHeader) {
                       final isFirstGroup = idx == 0;
+                      final hasActiveSession =
+                          activeGroupKey != null && activeGroupKey == item.groupKey;
                       return Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2274,7 +2761,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
                                     decoration: ShapeDecoration(
-                                      color: item.hasActiveSession
+                                      color: hasActiveSession
                                           ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
                                           : (t.isDark
                                               ? Colors.white.withValues(alpha: 0.07)
@@ -2287,7 +2774,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                         fontSize: 10.2,
                                         fontWeight: FontWeight.w600,
                                         fontFeatures: const [FontFeature.tabularFigures()],
-                                        color: item.hasActiveSession
+                                        color: hasActiveSession
                                             ? (t.isDark ? t.primaryHi : t.primary)
                                             : t.text3,
                                       ),
@@ -2370,7 +2857,6 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   _expandedBranchRoots.remove(branchMeta.rootId);
                                 }
                                 _expandedBranchRootsVersion++;
-                                _collapsedGroupsVersion++;
                               });
                             },
                       isLoadingActive: widget.isTabletDocked &&
@@ -2387,13 +2873,30 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             if (!_selectedIds.add(s.id)) _selectedIds.remove(s.id);
                           });
                         } else {
+                          if (ref.read(appProvider).activeHostId != state.activeHostId) return;
+                          _drawerActionGen++;
                           ctrl.selectSession(s.id);
                           widget.onCloseDrawer?.call();
                         }
                       },
-                      onTogglePin: () => ctrl.togglePinSession(s.id),
-                      onToggleArchive: () => ctrl.toggleArchiveSession(s.id),
-                      onRequestDelete: () => unawaited(_confirmAndDeleteSession(context, s)),
+                      onTogglePin: () {
+                        if (ref.read(appProvider).activeHostId != state.activeHostId) return;
+                        _drawerActionGen++;
+                        ctrl.togglePinSession(s.id);
+                      },
+                      onToggleArchive: () {
+                        if (ref.read(appProvider).activeHostId != state.activeHostId) return;
+                        _drawerActionGen++;
+                        ctrl.toggleArchiveSession(s.id);
+                      },
+                      onRequestDelete: () => unawaited(
+                        _confirmAndDeleteSession(
+                          context,
+                          s,
+                          expectedHostId: state.activeHostId,
+                          expectedHostGen: _hostSwitchGen,
+                        ),
+                      ),
                       onMoreActions: (anchor, rect) =>
                           _openSessionActionsSheet(context, s, anchor: anchor, targetRect: rect),
                       glassTier: state.glassTier,
@@ -2444,7 +2947,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       AndroidRuntimeStep.checking => '状态待确认',
                       AndroidRuntimeStep.deploying => '部署中',
                       AndroidRuntimeStep.pausable => '下载中',
-                      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '更新 DSH 中',
+                      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => '更新 ${state.kernelShortName} 中',
                       AndroidRuntimeStep.starting => '启动中',
                       AndroidRuntimeStep.connecting => '连接中',
                       AndroidRuntimeStep.reconnect => '连接中断',
@@ -2461,15 +2964,20 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       ? GrassBagPageTransitionsBuilder.kPadSidebarInnerRadius
                       : 16,
                   haptic: true,
-                  onTap: () => showHostQuickSheet(
-                    context,
-                    ref,
-                    onConnected: widget.onCloseDrawer,
-                    onOpenHostSettings: () {
-                      widget.onCloseDrawer?.call();
-                      widget.onOpenHostsSettings();
-                    },
-                  ),
+                  onTap: () {
+                    _drawerActionGen++;
+                    showHostQuickSheet(
+                      context,
+                      ref,
+                      onConnected: () {
+                        if (mounted) widget.onCloseDrawer?.call();
+                      },
+                      onOpenHostSettings: () {
+                        widget.onCloseDrawer?.call();
+                        widget.onOpenHostsSettings();
+                      },
+                    );
+                  },
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                     child: Row(
@@ -3852,6 +4360,51 @@ class _FooterIconButton extends StatelessWidget {
 }
 
 @immutable
+class _SidebarGroupSection {
+  const _SidebarGroupSection({
+    required this.groupKey,
+    required this.title,
+    required this.isWorkspace,
+    required this.isExplicitWorkspace,
+    this.dirPath,
+    required this.pendingCount,
+    required this.runningCount,
+    required this.unreadCount,
+    required this.sessions,
+  });
+
+  final String groupKey;
+  final String title;
+  final bool isWorkspace;
+  final bool isExplicitWorkspace;
+  final String? dirPath;
+  final int pendingCount;
+  final int runningCount;
+  final int unreadCount;
+  final List<ChatSessionItem> sessions;
+}
+
+class _MutableWorkspaceGroupBucket {
+  _MutableWorkspaceGroupBucket({
+    required this.key,
+    required this.label,
+    required this.explicit,
+    required this.dirPath,
+  });
+
+  final String key;
+  String label;
+  bool explicit;
+  String? dirPath;
+  bool hasPinned = false;
+  int maxUpdated = 0;
+  int pendingCount = 0;
+  int runningCount = 0;
+  int unreadCount = 0;
+  final List<ChatSessionItem> sessions = <ChatSessionItem>[];
+}
+
+@immutable
 class _SidebarGroupHeader {
   const _SidebarGroupHeader({
     required this.groupKey,
@@ -3864,7 +4417,6 @@ class _SidebarGroupHeader {
     this.pendingCount = 0,
     this.runningCount = 0,
     this.unreadCount = 0,
-    this.hasActiveSession = false,
   });
 
   final String groupKey;
@@ -3877,7 +4429,6 @@ class _SidebarGroupHeader {
   final int pendingCount;
   final int runningCount;
   final int unreadCount;
-  final bool hasActiveSession;
 }
 
 /// Mounts ONLY while the drawer search box has focus so `SessionsSidebar` holds
@@ -3925,16 +4476,17 @@ class _LocalDrawerStatus extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = GrassBagTokens.of(context);
-    final (estimate, pct, msg, core) = ref.watch(appProvider.select((s) => (
+    final (estimate, pct, msg, core, kernelShortName) = ref.watch(appProvider.select((s) => (
       s.nativeRuntimeStatus.runtimeDownloadSummary, s.runtimeProgressPct,
       s.runtimeProgressMsg, s.nativeRuntimeStatus.bootstrapCoreLabel,
+      s.kernel.descriptor.effectiveShortName,
     )));
     final progress = pct > 0 && pct < 100 ? ' $pct%' : '…';
     final (title, detail) = switch (step) {
       AndroidRuntimeStep.checking => ('等待本机环境信息', ''),
       AndroidRuntimeStep.pausable => ('正在下载本机环境$progress', '暂停后可以继续下载'),
       AndroidRuntimeStep.deploying => ('正在部署本机环境$progress', ''),
-      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => ('正在更新本机 DSH', msg),
+      AndroidRuntimeStep.upgrading || AndroidRuntimeStep.switchingCore => ('正在更新本机 $kernelShortName', msg),
       AndroidRuntimeStep.download => ('尚未部署本机环境', '$estimate · 部署后可运行 $core'),
       AndroidRuntimeStep.resume => ('本机环境下载已暂停', '$estimate · 已下载的部分会保留'),
       AndroidRuntimeStep.verifyCache => ('本机环境已缓存', '校验失败可能重新下载'),

@@ -250,14 +250,14 @@ private final class GBEditorWire {
   func close() {
     guard !closed else { return }
     closed = true
-    channel.setMethodCallHandler(nil)
+    gbClearMethodChannelOnMain(channel)
     endpoint?.erase()
     lastEdit = nil
     style = nil
     endpoint = nil
   }
 
-  deinit { channel.setMethodCallHandler(nil) }
+  deinit { gbClearMethodChannelOnMain(channel) }
 }
 
 #if os(iOS)

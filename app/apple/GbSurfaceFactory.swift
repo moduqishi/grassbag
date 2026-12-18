@@ -7,6 +7,18 @@ import FlutterMacOS
 import AppKit
 #endif
 
+/// Main-thread-safe method channel teardown so deinit on a background queue
+/// never trips Flutter's main-thread channel assertion.
+func gbClearMethodChannelOnMain(_ channel: FlutterMethodChannel) {
+  if Thread.isMainThread {
+    channel.setMethodCallHandler(nil)
+  } else {
+    DispatchQueue.main.async {
+      channel.setMethodCallHandler(nil)
+    }
+  }
+}
+
 /// One shared SwiftUI hierarchy, hosted by UIKit or AppKit. Controls, focus,
 /// scrolling, selection, accessibility and animations stay on the Apple side.
 final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
@@ -29,7 +41,7 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
   }
 
   deinit {
-    probe.setMethodCallHandler(nil)
+    gbClearMethodChannelOnMain(probe)
   }
 
   #if os(iOS)
@@ -46,7 +58,25 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
   }
   func create(withViewIdentifier viewId: Int64, arguments args: Any?) -> NSView {
     let store = GBSurfaceStore(messenger: messenger, id: viewId, initial: args)
-    return NSHostingView(rootView: GBSurfaceRoot(store: store))
+    let hostingView = NSHostingView(rootView: GBSurfaceRoot(store: store))
+    let applyAppearance: (Bool?) -> Void = { [weak hostingView] isDark in
+      let update = {
+        guard let hostingView else { return }
+        if let isDark {
+          hostingView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        } else {
+          hostingView.appearance = nil
+        }
+      }
+      if Thread.isMainThread {
+        update()
+      } else {
+        DispatchQueue.main.async(execute: update)
+      }
+    }
+    applyAppearance(store.isDarkAppearance)
+    store.onAppearanceChange = applyAppearance
+    return hostingView
   }
   #endif
 }
@@ -63,14 +93,41 @@ private final class GBSurfacePlatformView: NSObject, FlutterPlatformView {
 
 private final class GBSurfaceContainer: UIView {
   private let host: UIHostingController<GBSurfaceRoot>
+  private let store: GBSurfaceStore
+
   init(frame: CGRect, store: GBSurfaceStore) {
+    self.store = store
     host = UIHostingController(rootView: GBSurfaceRoot(store: store))
     super.init(frame: frame)
     host.view.backgroundColor = .clear
     host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     clipsToBounds = true
+    applyAppearance(store.isDarkAppearance)
+    store.onAppearanceChange = { [weak self] isDark in
+      self?.applyAppearance(isDark)
+    }
   }
   required init?(coder: NSCoder) { nil }
+
+  private func applyAppearance(_ isDark: Bool?) {
+    let update = { [weak self] in
+      guard let self else { return }
+      let style: UIUserInterfaceStyle
+      if let isDark {
+        style = isDark ? .dark : .light
+      } else {
+        style = .unspecified
+      }
+      self.overrideUserInterfaceStyle = style
+      self.host.overrideUserInterfaceStyle = style
+      self.host.view.overrideUserInterfaceStyle = style
+    }
+    if Thread.isMainThread {
+      update()
+    } else {
+      DispatchQueue.main.async(execute: update)
+    }
+  }
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
@@ -88,13 +145,24 @@ private final class GBSurfaceContainer: UIView {
       host.view.frame = bounds
       addSubview(host.view)
       if let parent = parent { host.didMove(toParent: parent) }
+      applyAppearance(store.isDarkAppearance)
     }
   }
 }
 #endif
 
 private final class GBSurfaceStore: ObservableObject {
-  @Published private(set) var frame: GBFrame?
+  @Published private(set) var frame: GBFrame? {
+    didSet {
+      onAppearanceChange?(isDarkAppearance)
+    }
+  }
+  var onAppearanceChange: ((Bool?) -> Void)?
+  var isDarkAppearance: Bool? {
+    guard let frame else { return nil }
+    return (frame.style["dark"] as? Bool) == true
+  }
+
   private let channel: FlutterMethodChannel
   private var nextSequence = 0
   private var closed = false
@@ -119,7 +187,7 @@ private final class GBSurfaceStore: ObservableObject {
       case "dispose":
         self.closed = true
         self.frame = nil
-        self.channel.setMethodCallHandler(nil)
+        gbClearMethodChannelOnMain(self.channel)
         result(nil)
       default:
         result(FlutterMethodNotImplemented)
@@ -127,7 +195,7 @@ private final class GBSurfaceStore: ObservableObject {
     }
   }
 
-  deinit { channel.setMethodCallHandler(nil) }
+  deinit { gbClearMethodChannelOnMain(channel) }
 
   @discardableResult
   func send(_ node: GBNode, _ event: String, value: Any? = nil,

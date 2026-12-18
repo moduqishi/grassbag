@@ -14,6 +14,7 @@ import Foundation
 
 private final class FixesTestMessenger: NSObject, FlutterBinaryMessenger {
   var handlers: [String: FlutterBinaryMessageHandler] = [:]
+  var clearedOnMainThread: [String: Bool] = [:]
   private var connection: FlutterBinaryMessengerConnection = 0
   private var connections: [String: FlutterBinaryMessengerConnection] = [:]
   private let codec = FlutterStandardMethodCodec.sharedInstance()
@@ -38,6 +39,7 @@ private final class FixesTestMessenger: NSObject, FlutterBinaryMessenger {
     if let handler {
       handlers[channel] = handler
     } else {
+      clearedOnMainThread[channel] = Thread.isMainThread
       handlers.removeValue(forKey: channel)
     }
     connection += 1
@@ -47,6 +49,7 @@ private final class FixesTestMessenger: NSObject, FlutterBinaryMessenger {
 
   func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) {
     guard let channel = connections.first(where: { $0.value == connection })?.key else { return }
+    clearedOnMainThread[channel] = Thread.isMainThread
     connections.removeValue(forKey: channel)
     handlers.removeValue(forKey: channel)
   }
@@ -220,6 +223,199 @@ private func testCookieMatches(
   return reqPath[cookiePath.endIndex] == "/"
 }
 
+// Mirrors IosRuntimeController.BackgroundTaskBox one-shot locking contract
+private final class TestBackgroundTaskBox {
+  private let lock = NSLock()
+  private var taskId: Int = 0 // 0 == .invalid
+  private var ended = false
+  private let onEnd: (Int) -> Void
+
+  init(onEnd: @escaping (Int) -> Void) {
+    self.onEnd = onEnd
+  }
+
+  func assign(_ id: Int) {
+    var immediateEnd = 0
+    lock.lock()
+    if ended {
+      immediateEnd = id
+    } else {
+      taskId = id
+    }
+    lock.unlock()
+    if immediateEnd != 0 {
+      onEnd(immediateEnd)
+    }
+  }
+
+  @discardableResult
+  func takeForEnd() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !ended else { return 0 }
+    ended = true
+    let id = taskId
+    taskId = 0
+    return id
+  }
+
+  func endOnce() {
+    let id = takeForEnd()
+    guard id != 0 else { return }
+    onEnd(id)
+  }
+}
+
+private enum TestBoundedFileReadResult {
+  case ok(Data)
+  case tooLarge(size: Int64, maxBytes: Int)
+  case notRegularFile
+  case unreadable(Error?)
+}
+
+private func testReadBoundedFileData(at url: URL, maxBytes: Int) -> TestBoundedFileReadResult {
+  guard maxBytes > 0 else { return .tooLarge(size: 0, maxBytes: maxBytes) }
+  let fm = FileManager.default
+  let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+
+  if let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) {
+    if values.isDirectory == true || values.isRegularFile == false {
+      return .notRegularFile
+    }
+    if let fileSize = values.fileSize, Int64(fileSize) > Int64(maxBytes) {
+      return .tooLarge(size: Int64(fileSize), maxBytes: maxBytes)
+    }
+  } else if let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path) {
+    if let fileType = attrs[.type] as? FileAttributeType, fileType != .typeRegular {
+      return .notRegularFile
+    }
+    if let sizeNum = attrs[.size] as? NSNumber, sizeNum.int64Value > Int64(maxBytes) {
+      return .tooLarge(size: sizeNum.int64Value, maxBytes: maxBytes)
+    }
+  }
+
+  var st = stat()
+  if stat(resolvedURL.path, &st) == 0 {
+    let modeType = st.st_mode & S_IFMT
+    if modeType != S_IFREG {
+      return .notRegularFile
+    }
+    if Int64(st.st_size) > Int64(maxBytes) {
+      return .tooLarge(size: Int64(st.st_size), maxBytes: maxBytes)
+    }
+  }
+
+  do {
+    let handle = try FileHandle(forReadingFrom: resolvedURL)
+    defer { try? handle.close() }
+    var buffer = Data()
+    let chunkSize = 256 * 1024
+    while true {
+      let remaining = (maxBytes + 1) - buffer.count
+      guard remaining > 0 else { break }
+      let toRead = min(chunkSize, remaining)
+      guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+        break
+      }
+      buffer.append(chunk)
+      if buffer.count > maxBytes {
+        return .tooLarge(size: Int64(buffer.count), maxBytes: maxBytes)
+      }
+    }
+    return .ok(buffer)
+  } catch {
+    return .unreadable(error)
+  }
+}
+
+private func testStripPathPrefix(_ path: String, prefixDir: String) -> String? {
+  let cleanPrefix = prefixDir.count > 1 && prefixDir.hasSuffix("/")
+    ? String(prefixDir.dropLast())
+    : prefixDir
+  if path == cleanPrefix { return "" }
+  let prefixWithSlash = cleanPrefix.hasSuffix("/") ? cleanPrefix : (cleanPrefix + "/")
+  guard path.hasPrefix(prefixWithSlash) else { return nil }
+  return String(path.dropFirst(prefixWithSlash.count))
+}
+
+private func testCollectSafeBackupFiles(
+  homeDir: URL,
+  maxSingleFileBytes: Int = 16 * 1024 * 1024,
+  maxTotalBytes: Int = 64 * 1024 * 1024
+) -> (files: [String: Int], totalBytes: Int) {
+  let fm = FileManager.default
+  let canonicalHomeDir = homeDir.resolvingSymlinksInPath().standardizedFileURL.path
+  var files: [String: Int] = [:]
+  var totalBytes = 0
+  guard let enumerator = fm.enumerator(
+    at: homeDir,
+    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+  ) else {
+    return (files, totalBytes)
+  }
+  for case let fileURL as URL in enumerator {
+    autoreleasepool {
+      guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+            vals.isSymbolicLink == false,
+            vals.isRegularFile == true else {
+        return
+      }
+      var lst = stat()
+      guard lstat(fileURL.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+        return
+      }
+      let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+      guard let rel = testStripPathPrefix(fileCanonPath, prefixDir: canonicalHomeDir),
+            !rel.isEmpty else {
+        return
+      }
+      if rel == ".cache" || rel.hasPrefix(".cache/") || rel == "node_modules" || rel.hasPrefix("node_modules/") || rel.contains("/node_modules/") {
+        return
+      }
+      let remaining = maxTotalBytes - totalBytes
+      guard remaining >= 0 else { return }
+      let size = vals.fileSize ?? Int(lst.st_size)
+      guard size >= 0, size <= maxSingleFileBytes, size <= remaining else {
+        return
+      }
+      totalBytes += size
+      files[rel] = size
+    }
+  }
+  return (files, totalBytes)
+}
+
+private func testValidateBackupArchiveForRead(
+  path: String,
+  backupsDir: URL,
+  maxArchiveBytes: Int = 96 * 1024 * 1024
+) -> Bool {
+  guard !path.isEmpty, !path.contains("\0") else { return false }
+  let candidateURL = URL(fileURLWithPath: path)
+  if (try? candidateURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+    return false
+  }
+  var lst = stat()
+  if lstat(candidateURL.path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+    return false
+  }
+  let canonicalBackupsDir = backupsDir.resolvingSymlinksInPath().standardizedFileURL.path
+  let canonicalCandidateURL = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+  guard let rel = testStripPathPrefix(canonicalCandidateURL.path, prefixDir: canonicalBackupsDir),
+        !rel.isEmpty else {
+    return false
+  }
+  guard let vals = try? canonicalCandidateURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+        vals.isSymbolicLink != true,
+        vals.isRegularFile == true,
+        let size = vals.fileSize,
+        size >= 0,
+        size <= maxArchiveBytes else {
+    return false
+  }
+  return true
+}
+
 // MARK: - Test Runner
 
 @main
@@ -228,10 +424,14 @@ private enum AppleNativeFixesTests {
     NSApplication.shared.setActivationPolicy(.prohibited)
 
     testRunOnMainSyncNoDeadlock()
+    testBackgroundTaskBoxConcurrentOneShotEnd()
     testPdfClampAndLru()
     testShareFilenameAndBackupPathConfinement()
+    testBackupExportAndReadSecurityAndLimits()
+    testReadBoundedFileDataChunkedAndRejections()
     testRfc6265CookieFiltering()
     testSurfaceFactoryDeinitAndProgressClamp()
+    testMainThreadSafeChannelTeardownAndSurfaceAppearanceSync()
     testComposerSelectionAndPasteAndAsyncLayout()
 
     print("All Apple native P0/P1/P2 offline unit tests passed!")
@@ -258,6 +458,205 @@ private enum AppleNativeFixesTests {
       RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     precondition(bgExecutedOnMain)
+  }
+
+  private static func testBackgroundTaskBoxConcurrentOneShotEnd() {
+    // 1. Concurrent expiration + finish across 16 threads must call end strictly once per task
+    let countLock = NSLock()
+    let concurrentQueue = DispatchQueue(label: "test.bgtask.race", attributes: .concurrent)
+    for iter in 1...120 {
+      var endCalls: [Int] = []
+      let box = TestBackgroundTaskBox { endedId in
+        countLock.lock()
+        endCalls.append(endedId)
+        countLock.unlock()
+      }
+      box.assign(iter)
+
+      let group = DispatchGroup()
+      for _ in 0..<16 {
+        group.enter()
+        concurrentQueue.async {
+          box.endOnce()
+          group.leave()
+        }
+      }
+      precondition(group.wait(timeout: .now() + 5.0) == .success)
+      countLock.lock()
+      let snapshot = endCalls
+      countLock.unlock()
+      precondition(snapshot == [iter], "Expected strictly one endBackgroundTask call, got \(snapshot)")
+    }
+
+    // 2. endOnce() called before assign(id) immediately ends on assign and never double-ends
+    var earlyEndCalls: [Int] = []
+    let earlyBox = TestBackgroundTaskBox { earlyEndCalls.append($0) }
+    earlyBox.endOnce()
+    precondition(earlyEndCalls.isEmpty)
+    earlyBox.assign(77)
+    precondition(earlyEndCalls == [77])
+    earlyBox.endOnce()
+    precondition(earlyEndCalls == [77])
+
+    // 3. Invalid ID (0) never triggers end handler
+    var invalidCalls = 0
+    let invalidBox = TestBackgroundTaskBox { _ in invalidCalls += 1 }
+    invalidBox.assign(0)
+    invalidBox.endOnce()
+    precondition(invalidCalls == 0)
+  }
+
+  private static func testBackupExportAndReadSecurityAndLimits() {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gb_r5b3_backup_\(UUID().uuidString)", isDirectory: true)
+    let home = root.appendingPathComponent("home", isDirectory: true)
+    let sub = home.appendingPathComponent("workspace", isDirectory: true)
+    let cache = home.appendingPathComponent(".cache", isDirectory: true)
+    let outside = root.appendingPathComponent("outside", isDirectory: true)
+    let backups = root.appendingPathComponent("GrassBagBackups", isDirectory: true)
+    let siblingBackups = root.appendingPathComponent("GrassBagBackups2", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    try! fm.createDirectory(at: sub, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: cache, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: backups, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: siblingBackups, withIntermediateDirectories: true)
+
+    func createSparseFile(_ url: URL, size: Int64) {
+      fm.createFile(atPath: url.path, contents: nil)
+      let fd = open(url.path, O_WRONLY)
+      precondition(fd >= 0)
+      precondition(ftruncate(fd, off_t(size)) == 0)
+      close(fd)
+    }
+
+    let okFile = sub.appendingPathComponent("note.txt")
+    let cacheFile = cache.appendingPathComponent("skip.bin")
+    let secretFile = outside.appendingPathComponent("preferences.plist")
+    let escapeLink = home.appendingPathComponent("escape.plist")
+    let internalLink = home.appendingPathComponent("internal_link.txt")
+    let escapeDirLink = home.appendingPathComponent("outside_dir")
+    let overSingleLimit = home.appendingPathComponent("huge_17mb.bin")
+
+    try! Data("hello".utf8).write(to: okFile)
+    try! Data("cached".utf8).write(to: cacheFile)
+    try! Data("SECRET_TOKEN".utf8).write(to: secretFile)
+    try! fm.createSymbolicLink(at: escapeLink, withDestinationURL: secretFile)
+    try! fm.createSymbolicLink(at: internalLink, withDestinationURL: okFile)
+    try! fm.createSymbolicLink(at: escapeDirLink, withDestinationURL: outside)
+    createSparseFile(overSingleLimit, size: 16 * 1024 * 1024 + 1)
+
+    // Symlink escapes, internal symlinks, caches, and >16MB files must all be rejected
+    let scan1 = testCollectSafeBackupFiles(homeDir: home)
+    precondition(scan1.files.keys.contains("workspace/note.txt"))
+    precondition(!scan1.files.keys.contains("escape.plist"), "Symlink pointing outside home must be rejected")
+    precondition(!scan1.files.keys.contains("internal_link.txt"), "Symlinks inside home must be rejected")
+    precondition(!scan1.files.keys.contains("outside_dir/preferences.plist"), "Symlink directory escape must be rejected")
+    precondition(!scan1.files.keys.contains(".cache/skip.bin"), "Cache directory must be excluded")
+    precondition(!scan1.files.keys.contains("huge_17mb.bin"), "Single file > 16MB must be rejected")
+    precondition(scan1.files.count == 1 && scan1.totalBytes == 5)
+
+    // Cumulative total uncompressed limit (> 64 MB) must be enforced
+    let budgetHome = root.appendingPathComponent("budget_home", isDirectory: true)
+    try! fm.createDirectory(at: budgetHome, withIntermediateDirectories: true)
+    for i in 1...5 {
+      createSparseFile(budgetHome.appendingPathComponent("chunk_\(i).bin"), size: 15 * 1024 * 1024)
+    }
+    let scanBudget = testCollectSafeBackupFiles(homeDir: budgetHome)
+    precondition(scanBudget.files.count == 4, "Expected 4x15MB=60MB accepted before 64MB cap, got \(scanBudget.files.count)")
+    precondition(scanBudget.totalBytes == 60 * 1024 * 1024)
+    precondition(scanBudget.totalBytes <= 64 * 1024 * 1024)
+
+    // Preview/Restore archive confinement (strictly inside backupsDir & <= 96 MB)
+    let validArchive = backups.appendingPathComponent("GrassBag-iOS-Backup-1.gbag.enc")
+    let oversizedArchive = backups.appendingPathComponent("GrassBag-iOS-Backup-oversized.gbag.enc")
+    let symlinkArchive = backups.appendingPathComponent("symlink.enc")
+    let siblingArchive = siblingBackups.appendingPathComponent("other.enc")
+    let subdirInBackups = backups.appendingPathComponent("subdir", isDirectory: true)
+    try! Data("encrypted".utf8).write(to: validArchive)
+    createSparseFile(oversizedArchive, size: 96 * 1024 * 1024 + 1)
+    try! fm.createSymbolicLink(at: symlinkArchive, withDestinationURL: secretFile)
+    try! Data("sibling".utf8).write(to: siblingArchive)
+    try! fm.createDirectory(at: subdirInBackups, withIntermediateDirectories: true)
+
+    precondition(testValidateBackupArchiveForRead(path: validArchive.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(path: oversizedArchive.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(path: symlinkArchive.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(path: secretFile.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(path: siblingArchive.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(
+      path: backups.appendingPathComponent("../outside/preferences.plist").path,
+      backupsDir: backups
+    ))
+    precondition(!testValidateBackupArchiveForRead(path: subdirInBackups.path, backupsDir: backups))
+    precondition(!testValidateBackupArchiveForRead(path: backups.path, backupsDir: backups))
+  }
+
+  private static func testReadBoundedFileDataChunkedAndRejections() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("gb_r5b3_bounded_\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: dir) }
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    // 1. Multi-chunk normal read (600 KB across 3 chunks of 256 KB)
+    let chunkedFile = dir.appendingPathComponent("multi_chunk.bin")
+    var expected = Data(count: 600 * 1024)
+    for i in 0..<expected.count {
+      expected[i] = UInt8((i * 31) & 0xFF)
+    }
+    try! expected.write(to: chunkedFile)
+    switch testReadBoundedFileData(at: chunkedFile, maxBytes: 1024 * 1024) {
+    case .ok(let actual):
+      precondition(actual == expected, "Chunked bounded read data mismatch")
+    default:
+      fatalError("Expected .ok for 600 KB file within 1 MB bound")
+    }
+
+    // 2. Exact boundary match
+    switch testReadBoundedFileData(at: chunkedFile, maxBytes: expected.count) {
+    case .ok(let actual):
+      precondition(actual.count == expected.count)
+    default:
+      fatalError("Expected .ok for exact boundary match")
+    }
+
+    // 3. Exceeds bound by 1 byte -> .tooLarge
+    switch testReadBoundedFileData(at: chunkedFile, maxBytes: expected.count - 1) {
+    case .tooLarge(let size, let maxBytes):
+      precondition(size == Int64(expected.count) && maxBytes == expected.count - 1)
+    default:
+      fatalError("Expected .tooLarge when file exceeds bound by 1 byte")
+    }
+
+    // 4. Huge 64 MB sparse file rejected via pre-flight size check without OOM
+    let hugeFile = dir.appendingPathComponent("proraw_64mb.dng")
+    fm.createFile(atPath: hugeFile.path, contents: nil)
+    let fd = open(hugeFile.path, O_WRONLY)
+    precondition(fd >= 0 && ftruncate(fd, off_t(64 * 1024 * 1024)) == 0)
+    close(fd)
+    switch testReadBoundedFileData(at: hugeFile, maxBytes: 32 * 1024 * 1024) {
+    case .tooLarge(let size, let maxBytes):
+      precondition(size == 64 * 1024 * 1024 && maxBytes == 32 * 1024 * 1024)
+    default:
+      fatalError("Expected .tooLarge for 64 MB file with 32 MB cap")
+    }
+
+    // 5. Directory -> .notRegularFile
+    switch testReadBoundedFileData(at: dir, maxBytes: 1024) {
+    case .notRegularFile:
+      break
+    default:
+      fatalError("Expected .notRegularFile for directory URL")
+    }
+
+    // 6. Missing file -> .unreadable
+    switch testReadBoundedFileData(at: dir.appendingPathComponent("missing.bin"), maxBytes: 1024) {
+    case .unreadable:
+      break
+    default:
+      fatalError("Expected .unreadable for nonexistent file")
+    }
   }
 
   private static func testPdfClampAndLru() {
@@ -430,6 +829,101 @@ private enum AppleNativeFixesTests {
     }
     // GBSurfaceFactory deinit must clear probe handler!
     precondition(messenger.handlers[GBSurfaceFactory.name] == nil)
+  }
+
+  @MainActor private static func testMainThreadSafeChannelTeardownAndSurfaceAppearanceSync() {
+    // 1. Direct gbClearMethodChannelOnMain on main thread clears synchronously on main thread
+    let messenger = FixesTestMessenger()
+    let mainChName = "dev.grassbag/test_main_clear"
+    let mainCh = FlutterMethodChannel(name: mainChName, binaryMessenger: messenger)
+    mainCh.setMethodCallHandler { _, result in result(true) }
+    precondition(messenger.handlers[mainChName] != nil)
+    gbClearMethodChannelOnMain(mainCh)
+    precondition(messenger.handlers[mainChName] == nil)
+    precondition(messenger.clearedOnMainThread[mainChName] == true)
+
+    // 2. gbClearMethodChannelOnMain called from background queue hops onto main thread
+    let bgChName = "dev.grassbag/test_bg_clear"
+    let bgCh = FlutterMethodChannel(name: bgChName, binaryMessenger: messenger)
+    bgCh.setMethodCallHandler { _, result in result(true) }
+    precondition(messenger.handlers[bgChName] != nil)
+
+    let bgDone = DispatchGroup()
+    bgDone.enter()
+    struct UncheckedSendable<T>: @unchecked Sendable { let value: T }
+    let bgChBox = UncheckedSendable(value: bgCh)
+    DispatchQueue.global(qos: .userInitiated).async {
+      precondition(!Thread.isMainThread)
+      gbClearMethodChannelOnMain(bgChBox.value)
+      bgDone.leave()
+    }
+    precondition(bgDone.wait(timeout: .now() + 2.0) == .success)
+    let deadline = Date().addingTimeInterval(2.0)
+    while messenger.handlers[bgChName] != nil {
+      precondition(Date() < deadline, "Background channel teardown did not execute on main queue")
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(messenger.clearedOnMainThread[bgChName] == true, "Channel teardown must run on main thread")
+
+    // 3. Releasing GBSurfaceFactory on a background queue tears down probe on main thread safely
+    let bgFactoryMessenger = FixesTestMessenger()
+    final class MutableSendableBox<T>: @unchecked Sendable {
+      var value: T?
+      init(_ value: T) { self.value = value }
+    }
+    let factoryHolder = MutableSendableBox(GBSurfaceFactory(messenger: bgFactoryMessenger))
+    precondition(bgFactoryMessenger.handlers[GBSurfaceFactory.name] != nil)
+    let deinitDone = DispatchGroup()
+    deinitDone.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      precondition(!Thread.isMainThread)
+      factoryHolder.value = nil // drops last strong reference on background thread
+      deinitDone.leave()
+    }
+    precondition(deinitDone.wait(timeout: .now() + 2.0) == .success)
+    let deinitDeadline = Date().addingTimeInterval(2.0)
+    while bgFactoryMessenger.handlers[GBSurfaceFactory.name] != nil {
+      precondition(Date() < deinitDeadline, "GBSurfaceFactory background deinit did not clear probe on main")
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(bgFactoryMessenger.clearedOnMainThread[GBSurfaceFactory.name] == true)
+
+    // 4. GBSurfaceFactory NSHostingView.appearance stays synchronized with style["dark"]
+    let surfaceMessenger = FixesTestMessenger()
+    let factory = GBSurfaceFactory(messenger: surfaceMessenger)
+    let page: GBProps = ["id": "root", "kind": "page", "events": [], "props": GBProps(), "children": []]
+    let lightFrame: GBProps = [
+      "version": 1, "token": 31, "revision": 1, "ack": 0,
+      "style": ["dark": false], "tree": page,
+    ]
+    let darkPatch: GBProps = [
+      "version": 1, "token": 31, "revision": 2, "ack": 1,
+      "props": GBProps(), "style": ["dark": true],
+    ]
+    let lightPatch: GBProps = [
+      "version": 1, "token": 31, "revision": 3, "ack": 2,
+      "props": GBProps(), "style": ["dark": false],
+    ]
+
+    let seededView = factory.create(withViewIdentifier: 201, arguments: lightFrame)
+    precondition(seededView.appearance?.name == .aqua, "Expected .aqua on initial light frame")
+    let ch201 = GBSurfaceFactory.name + "/201"
+    precondition(surfaceMessenger.call(ch201, "apply", darkPatch) as? Bool == true)
+    precondition(seededView.appearance?.name == .darkAqua, "Expected .darkAqua after dark patch")
+    precondition(surfaceMessenger.call(ch201, "apply", lightPatch) as? Bool == true)
+    precondition(seededView.appearance?.name == .aqua, "Expected .aqua after light patch")
+    _ = surfaceMessenger.call(ch201, "dispose")
+
+    let unseededView = factory.create(withViewIdentifier: 202, arguments: nil)
+    precondition(unseededView.appearance == nil)
+    let ch202 = GBSurfaceFactory.name + "/202"
+    let darkFrame: GBProps = [
+      "version": 1, "token": 32, "revision": 1, "ack": 0,
+      "style": ["dark": true], "tree": page,
+    ]
+    precondition(surfaceMessenger.call(ch202, "apply", darkFrame) as? Bool == true)
+    precondition(unseededView.appearance?.name == .darkAqua, "Expected .darkAqua after dark frame apply")
+    _ = surfaceMessenger.call(ch202, "dispose")
   }
 
   @MainActor private static func testComposerSelectionAndPasteAndAsyncLayout() {

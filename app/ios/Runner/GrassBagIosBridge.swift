@@ -75,11 +75,19 @@ private func runOnMainSync<T>(_ block: () -> T) -> T {
 }
 
 private let gbMaxAttachmentBytes = 32 * 1024 * 1024
+private let gbMaxIncomingScriptBytes = 24 * 1024 * 1024
 private let gbMaxShareFileBytes = 64 * 1024 * 1024
 private let gbPdfMaxDocs = 8
 private let gbPdfMaxDimension = 4096
 private let gbPdfMaxPixels = 16_000_000
 private let gbSpeechRmsMinIntervalNs: UInt64 = 60_000_000 // ~16Hz
+
+private enum BoundedFileReadResult {
+  case ok(Data)
+  case tooLarge(size: Int64, maxBytes: Int)
+  case notRegularFile
+  case unreadable(Error?)
+}
 
 private func gbComputePdfRenderSize(
   boxWidth: CGFloat,
@@ -715,6 +723,7 @@ final class GrassBagIosBridge: NSObject,
   private var speechGeneration: UInt64 = 0
   private let ttsSynth = AVSpeechSynthesizer()
   private var activeUtteranceId: String?
+  private var activeTtsUtterance: AVSpeechUtterance?
 
   private override init() {
     super.init()
@@ -805,21 +814,26 @@ final class GrassBagIosBridge: NSObject,
       let ext = url.pathExtension.lowercased()
       if ["scripting", "zip", "tsx", "ts", "jsx", "js"].contains(ext) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          let accessed = url.startAccessingSecurityScopedResource()
-          defer {
-            if accessed { url.stopAccessingSecurityScopedResource() }
-          }
-          guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 24 * 1024 * 1024 else {
-            return
-          }
-          let payload: [String: Any] = [
-            "kind": "file",
-            "name": url.lastPathComponent,
-            "uri": raw,
-            "bytes": FlutterStandardTypedData(bytes: data),
-          ]
-          DispatchQueue.main.async {
-            self?.enqueueScriptingImport(payload)
+          autoreleasepool {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+              if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            guard case .ok(let data) = Self.readBoundedFileData(
+              at: url,
+              maxBytes: gbMaxIncomingScriptBytes
+            ), !data.isEmpty else {
+              return
+            }
+            let payload: [String: Any] = [
+              "kind": "file",
+              "name": url.lastPathComponent,
+              "uri": raw,
+              "bytes": FlutterStandardTypedData(bytes: data),
+            ]
+            DispatchQueue.main.async {
+              self?.enqueueScriptingImport(payload)
+            }
           }
         }
         return
@@ -1029,7 +1043,7 @@ final class GrassBagIosBridge: NSObject,
       speakTts(text: (args["text"] as? String) ?? "", utteranceId: (args["utteranceId"] as? String) ?? UUID().uuidString)
       result(true)
     case "tts.stop":
-      ttsSynth.stopSpeaking(at: .immediate)
+      stopTts()
       result(true)
     case "audio.play":
       playAudioIos(args: args, result: result)
@@ -1520,6 +1534,64 @@ final class GrassBagIosBridge: NSObject,
     return "application/octet-stream"
   }
 
+  private static func readBoundedFileData(at url: URL, maxBytes: Int) -> BoundedFileReadResult {
+    guard maxBytes > 0 else { return .tooLarge(size: 0, maxBytes: maxBytes) }
+    let fm = FileManager.default
+    let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+
+    // 1. Pre-flight metadata check before allocating or reading bytes
+    if let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) {
+      if values.isDirectory == true || values.isRegularFile == false {
+        return .notRegularFile
+      }
+      if let fileSize = values.fileSize, Int64(fileSize) > Int64(maxBytes) {
+        return .tooLarge(size: Int64(fileSize), maxBytes: maxBytes)
+      }
+    } else if let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path) {
+      if let fileType = attrs[.type] as? FileAttributeType, fileType != .typeRegular {
+        return .notRegularFile
+      }
+      if let sizeNum = attrs[.size] as? NSNumber, sizeNum.int64Value > Int64(maxBytes) {
+        return .tooLarge(size: sizeNum.int64Value, maxBytes: maxBytes)
+      }
+    }
+
+    // POSIX stat follows symlinks, rejects FIFOs/devices/directories, and provides exact 64-bit size
+    var st = stat()
+    if stat(resolvedURL.path, &st) == 0 {
+      let modeType = st.st_mode & S_IFMT
+      if modeType != S_IFREG {
+        return .notRegularFile
+      }
+      if Int64(st.st_size) > Int64(maxBytes) {
+        return .tooLarge(size: Int64(st.st_size), maxBytes: maxBytes)
+      }
+    }
+
+    // 2. Bounded streaming read so even growing or virtual files cannot allocate beyond maxBytes + 1
+    do {
+      let handle = try FileHandle(forReadingFrom: resolvedURL)
+      defer { try? handle.close() }
+      var buffer = Data()
+      let chunkSize = 256 * 1024
+      while true {
+        let remaining = (maxBytes + 1) - buffer.count
+        guard remaining > 0 else { break }
+        let toRead = min(chunkSize, remaining)
+        guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+          break
+        }
+        buffer.append(chunk)
+        if buffer.count > maxBytes {
+          return .tooLarge(size: Int64(buffer.count), maxBytes: maxBytes)
+        }
+      }
+      return .ok(buffer)
+    } catch {
+      return .unreadable(error)
+    }
+  }
+
   private func pickFileIos(mime: String, result: @escaping FlutterResult) {
     guard let topVC = gbTopViewController() else {
       result(nil)
@@ -1555,35 +1627,68 @@ final class GrassBagIosBridge: NSObject,
     let provider = first.itemProvider
     let suggested = provider.suggestedName ?? "photo-\(Int(Date().timeIntervalSince1970))"
     if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-      provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, err in
-        if let url = url, let data = try? Data(contentsOf: url) {
-          let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
-          let name = suggested.hasSuffix(".\(ext)") ? suggested : "\(suggested).\(ext)"
-          let mime = self.mimeForURL(url)
-          DispatchQueue.main.async {
-            cb([
-              "name": name,
-              "mimeType": mime.hasPrefix("image/") ? mime : "image/jpeg",
-              "size": data.count,
-              "bytes": FlutterStandardTypedData(bytes: data),
-            ])
-          }
+      provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, err in
+        guard let self = self else {
+          DispatchQueue.main.async { cb(nil) }
           return
         }
-        provider.loadObject(ofClass: UIImage.self) { obj, _ in
-          guard let img = obj as? UIImage, let jpg = img.jpegData(compressionQuality: 0.90) else {
+        var shouldFallbackToUIImage = true
+        autoreleasepool {
+          guard let url = url else { return }
+          switch Self.readBoundedFileData(at: url, maxBytes: gbMaxAttachmentBytes) {
+          case .ok(let data):
+            shouldFallbackToUIImage = false
+            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
+            let name = suggested.hasSuffix(".\(ext)") ? suggested : "\(suggested).\(ext)"
+            let mime = self.mimeForURL(url)
             DispatchQueue.main.async {
-              cb(["error": err?.localizedDescription ?? "无法读取所选相册图片"])
+              cb([
+                "name": name,
+                "mimeType": mime.hasPrefix("image/") ? mime : "image/jpeg",
+                "size": data.count,
+                "bytes": FlutterStandardTypedData(bytes: data),
+              ])
             }
-            return
+          case .tooLarge:
+            shouldFallbackToUIImage = false
+            DispatchQueue.main.async {
+              cb(["error": "所选图片超过 32 MB 限制，请压缩后再试"])
+            }
+          case .notRegularFile, .unreadable:
+            shouldFallbackToUIImage = true
           }
-          DispatchQueue.main.async {
-            cb([
-              "name": "\(suggested).jpg",
-              "mimeType": "image/jpeg",
-              "size": jpg.count,
-              "bytes": FlutterStandardTypedData(bytes: jpg),
-            ])
+        }
+        guard shouldFallbackToUIImage else { return }
+        provider.loadObject(ofClass: UIImage.self) { obj, _ in
+          autoreleasepool {
+            guard let img = obj as? UIImage else {
+              DispatchQueue.main.async {
+                cb(["error": err?.localizedDescription ?? "无法读取所选相册图片"])
+              }
+              return
+            }
+            let encoded: Data?
+            if let jpg = img.jpegData(compressionQuality: 0.90), jpg.count <= gbMaxAttachmentBytes {
+              encoded = jpg
+            } else if let fallback = img.jpegData(compressionQuality: 0.72), fallback.count <= gbMaxAttachmentBytes {
+              encoded = fallback
+            } else {
+              encoded = nil
+            }
+            guard let jpg = encoded else {
+              DispatchQueue.main.async {
+                cb(["error": "所选图片超过 32 MB 限制，请压缩后再试"])
+              }
+              return
+            }
+            DispatchQueue.main.async {
+              cb([
+                "name": "\(suggested).jpg",
+                "mimeType": "image/jpeg",
+                "size": jpg.count,
+                "bytes": FlutterStandardTypedData(bytes: jpg),
+              ])
+            }
           }
         }
       }
@@ -1606,36 +1711,33 @@ final class GrassBagIosBridge: NSObject,
       return
     }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let scoped = url.startAccessingSecurityScopedResource()
-      defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-      do {
-        if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-           fileSize > gbMaxAttachmentBytes {
+      autoreleasepool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        switch Self.readBoundedFileData(at: url, maxBytes: gbMaxAttachmentBytes) {
+        case .ok(let data):
+          let mime = self?.mimeForURL(url) ?? "application/octet-stream"
+          let name = url.lastPathComponent
+          DispatchQueue.main.async {
+            cb?([
+              "name": name,
+              "mimeType": mime,
+              "size": data.count,
+              "bytes": FlutterStandardTypedData(bytes: data),
+            ])
+          }
+        case .tooLarge:
           DispatchQueue.main.async {
             cb?(["error": "所选文件超过 32 MB 限制，请压缩后再试"])
           }
-          return
-        }
-        let data = try Data(contentsOf: url)
-        guard data.count <= gbMaxAttachmentBytes else {
+        case .notRegularFile:
           DispatchQueue.main.async {
-            cb?(["error": "所选文件超过 32 MB 限制，请压缩后再试"])
+            cb?(["error": "所选目标不是有效的普通文件"])
           }
-          return
-        }
-        let mime = self?.mimeForURL(url) ?? "application/octet-stream"
-        let name = url.lastPathComponent
-        DispatchQueue.main.async {
-          cb?([
-            "name": name,
-            "mimeType": mime,
-            "size": data.count,
-            "bytes": FlutterStandardTypedData(bytes: data),
-          ])
-        }
-      } catch {
-        DispatchQueue.main.async {
-          cb?(["error": "读取文件失败：\(error.localizedDescription)"])
+        case .unreadable(let error):
+          DispatchQueue.main.async {
+            cb?(["error": "读取文件失败：\(error?.localizedDescription ?? "无法读取")"])
+          }
         }
       }
     }
@@ -2639,29 +2741,39 @@ final class GrassBagIosBridge: NSObject,
     wavRecordURL = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     DispatchQueue.global(qos: .userInitiated).async {
-      defer { try? FileManager.default.removeItem(at: url) }
-      if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-         fileSize > gbMaxAttachmentBytes {
-        DispatchQueue.main.async { result(nil) }
-        return
-      }
-      if let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= gbMaxAttachmentBytes {
+      autoreleasepool {
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard case .ok(let data) = Self.readBoundedFileData(at: url, maxBytes: gbMaxAttachmentBytes),
+              !data.isEmpty else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
         let typed = FlutterStandardTypedData(bytes: data)
         DispatchQueue.main.async { result(typed) }
-      } else {
-        DispatchQueue.main.async { result(nil) }
       }
     }
   }
 
+  private func deactivateTtsAudioSession() {
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
+
+  private func stopTts() {
+    activeTtsUtterance = nil
+    activeUtteranceId = nil
+    ttsSynth.stopSpeaking(at: .immediate)
+    deactivateTtsAudioSession()
+  }
+
   private func speakTts(text: String, utteranceId: String) {
     guard !text.isEmpty else { return }
-    ttsSynth.stopSpeaking(at: .immediate)
-    activeUtteranceId = utteranceId
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-    try? AVAudioSession.sharedInstance().setActive(true)
     let utt = AVSpeechUtterance(string: text)
     utt.rate = AVSpeechUtteranceDefaultSpeechRate
+    activeTtsUtterance = utt
+    activeUtteranceId = utteranceId
+    ttsSynth.stopSpeaking(at: .immediate)
+    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+    try? AVAudioSession.sharedInstance().setActive(true)
     ttsSynth.speak(utt)
   }
 
@@ -2671,10 +2783,22 @@ final class GrassBagIosBridge: NSObject,
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
     emitEvent("tts.state", data: ["state": "done", "utteranceId": activeUtteranceId ?? ""])
+    if activeTtsUtterance === utterance || !synthesizer.isSpeaking {
+      if activeTtsUtterance === utterance {
+        activeTtsUtterance = nil
+      }
+      deactivateTtsAudioSession()
+    }
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     emitEvent("tts.state", data: ["state": "stopped", "utteranceId": activeUtteranceId ?? ""])
+    if activeTtsUtterance === utterance || !synthesizer.isSpeaking {
+      if activeTtsUtterance === utterance {
+        activeTtsUtterance = nil
+      }
+      deactivateTtsAudioSession()
+    }
   }
 
   // MARK: - Notifications, Power/Thermal & Permissions

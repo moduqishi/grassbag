@@ -13,6 +13,38 @@ Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
 
 String _encodeJsonTopLevel(Object? value) => jsonEncode(value);
 
+Object? _deepCopyJsonValue(Object? value) {
+  if (value == null || value is num || value is bool || value is String) {
+    return value;
+  }
+  if (value is Map) {
+    final copy = <String, dynamic>{};
+    for (final entry in value.entries) {
+      copy[entry.key.toString()] = _deepCopyJsonValue(entry.value);
+    }
+    return Map<String, dynamic>.unmodifiable(copy);
+  }
+  if (value is List) {
+    return List<dynamic>.unmodifiable(
+      value.map<Object?>(_deepCopyJsonValue),
+    );
+  }
+  if (value is Set) {
+    return List<dynamic>.unmodifiable(
+      value.map<Object?>(_deepCopyJsonValue),
+    );
+  }
+  return value;
+}
+
+Map<String, dynamic> _deepCopyJsonMap(Map<String, dynamic> source) {
+  final copy = <String, dynamic>{};
+  for (final entry in source.entries) {
+    copy[entry.key] = _deepCopyJsonValue(entry.value);
+  }
+  return Map<String, dynamic>.unmodifiable(copy);
+}
+
 int _estimateNestedComplexity(Map<String, dynamic> map) {
   var score = map.length;
   for (final v in map.values) {
@@ -426,7 +458,7 @@ class GrassBagStorage {
 
   Future<void> saveOfflineHistory(Map<String, dynamic> history) {
     final myEpoch = _resetEpoch;
-    final snapshotCopy = Map<String, dynamic>.from(history);
+    final snapshotCopy = _deepCopyJsonMap(history);
     return _serializeOfflineHistoryWrite(() async {
       if (myEpoch != _resetEpoch) return;
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
@@ -439,6 +471,12 @@ class GrassBagStorage {
           if (myEpoch == _resetEpoch && p != null && p.containsKey(_kOfflineHistoryKey)) {
             await p.remove(_kOfflineHistoryKey);
           }
+          return;
+        }
+        if (native.isPluginVerified) {
+          debugPrint(
+            '[GrassBagStorage] native writeCacheJson($_kOfflineHistoryFile) failed; skipping SharedPreferences fallback',
+          );
           return;
         }
       }
@@ -506,7 +544,7 @@ class GrassBagStorage {
 
   Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) {
     final myEpoch = _resetEpoch;
-    final snapshotCopy = Map<String, dynamic>.from(snapshot);
+    final snapshotCopy = _deepCopyJsonMap(snapshot);
     return _serializeStartupSnapshotWrite(() async {
       if (myEpoch != _resetEpoch) return;
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
@@ -519,6 +557,12 @@ class GrassBagStorage {
           if (myEpoch == _resetEpoch && p != null && p.containsKey(_kStartupSnapshotKey)) {
             await p.remove(_kStartupSnapshotKey);
           }
+          return;
+        }
+        if (native.isPluginVerified) {
+          debugPrint(
+            '[GrassBagStorage] native writeCacheJson($_kStartupSnapshotFile) failed; skipping SharedPreferences fallback',
+          );
           return;
         }
       }

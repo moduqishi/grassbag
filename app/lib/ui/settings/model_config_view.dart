@@ -257,6 +257,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
 
     final codec = state.kernel.providerCodec;
     final settingsPort = state.kernel.settingsPort;
+    final kernelShortName = state.kernel.descriptor.effectiveShortName;
     final piAiNs = state.effectiveDshNamespaces
         .where((n) => codec.isMultiProviderNamespace(n.ns))
         .firstOrNull;
@@ -279,39 +280,206 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
         .toList(growable: false);
     final isConnected = state.connectionPhase == ConnectionPhase.connected;
 
+    final hideTopEmptyHeroForAllModelsTab = _tabIndex == 1 && groups.isEmpty;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!isConnected) ...[
-          GrassBagCard(
-            borderRadius: 20,
-            padding: const EdgeInsets.all(14),
+        // 1. Default Model & Effort Hero OR Frameless Floating Offline / Empty Hero
+        if (!hasUsableModel) ...[
+          if (!hideTopEmptyHeroForAllModelsTab) ...[
+            if (!isConnected)
+              _ModelFramelessEmptyHero(
+                badgeKey: const ValueKey('model-config-offline-hero-badge'),
+                icon: CupertinoIcons.wifi_exclamationmark,
+                accent: t.warn,
+                title: '等待连接 $kernelShortName 核心',
+                statusTag: state.hydratingDomains ? '正在同步模型目录…' : '尚未配置可用模型',
+                subtitle: '模型与密钥由连接的 $kernelShortName 主机统一管理。',
+                loading: state.hydratingDomains,
+                topPadding: 14,
+                bottomPadding: 18,
+                actions: [
+                  GrassBagSecondaryGlassButton(
+                    label: '重试连接',
+                    icon: CupertinoIcons.refresh,
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    tier: state.glassTier,
+                    accentForeground: true,
+                    onTap: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
+                  ),
+                  if (widget.onOpenHostSettings != null)
+                    GrassBagSecondaryGlassButton(
+                      label: '前往主机管理',
+                      icon: CupertinoIcons.tray_2_fill,
+                      height: 38,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      tier: state.glassTier,
+                      onTap: widget.onOpenHostSettings,
+                    ),
+                ],
+              )
+            else
+              _ModelFramelessEmptyHero(
+                badgeKey: const ValueKey('model-config-empty-hero-badge'),
+                icon: CupertinoIcons.sparkles,
+                accent: t.primary,
+                title: state.hydratingDomains ? '正在同步模型目录…' : '尚未配置可用模型',
+                subtitle: '登录 DeepSeek 或添加自定义渠道即可开始',
+                loading: state.hydratingDomains,
+                topPadding: 14,
+                bottomPadding: 18,
+                actions: state.hydratingDomains
+                    ? const []
+                    : [
+                        GrassBagPrimaryGlassButton(
+                          label: '登录 DeepSeek',
+                          icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          tier: state.glassTier,
+                          onTap: () => unawaited(launchDeepSeekSignInFlow(context, ref)),
+                        ),
+                        GrassBagSecondaryGlassButton(
+                          label: '添加自定义渠道',
+                          icon: CupertinoIcons.plus_circle,
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 15),
+                          tier: state.glassTier,
+                          accentForeground: true,
+                          onTap: () => showVisualProviderEditorSheet(
+                            context,
+                            providerId: '',
+                            settingsNs: codec.multiProviderNamespace,
+                            initialDisplayName: '',
+                            initialBaseUrl: '',
+                            initialEnvRef: '',
+                            initialProtocol: 'openai-completions',
+                            isCustomNew: true,
+                          ),
+                        ),
+                      ],
+              ),
+            const SizedBox(height: 14),
+          ],
+        ] else ...[
+          if (!isConnected) ...[
+            _ModelFlatPlatter(
+              borderRadius: 20,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      _ModelFrostedIconBadge(
+                        icon: CupertinoIcons.wifi_exclamationmark,
+                        accent: t.warn,
+                        size: 36,
+                        radius: 11,
+                        iconSize: 17,
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '等待连接 $kernelShortName 核心',
+                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '模型与密钥由连接的 $kernelShortName 主机统一管理。',
+                              style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: GrassBagSecondaryGlassButton(
+                          label: '重试连接',
+                          icon: CupertinoIcons.refresh,
+                          height: 34,
+                          tier: state.glassTier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          onTap: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
+                        ),
+                      ),
+                      if (widget.onOpenHostSettings != null) ...[
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: GrassBagSecondaryGlassButton(
+                            label: '前往主机管理',
+                            icon: CupertinoIcons.tray_2_fill,
+                            height: 34,
+                            tier: state.glassTier,
+                            insideGlass: true,
+                            onTap: widget.onOpenHostSettings,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          _ModelFlatPlatter(
+            borderRadius: 22,
+            padding: const EdgeInsets.all(15),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   children: [
-                    GrassBagSquircleIcon(
-                      icon: CupertinoIcons.wifi_exclamationmark,
-                      color: t.warn,
-                      size: 36,
-                      iconSize: 17,
+                    _ModelFrostedIconBadge(
+                      icon: CupertinoIcons.sparkles,
+                      accent: t.primary,
+                      size: 38,
+                      radius: 11.5,
+                      iconSize: 18,
                     ),
                     const SizedBox(width: 11),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '等待连接 DSH 核心',
-                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '模型与密钥由连接的 DSH 主机统一管理。',
-                            style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
-                          ),
-                        ],
+                      child: Text(
+                        effectiveModelName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.25,
+                          color: t.text,
+                        ),
+                      ),
+                    ),
+                    if (isConnected && !state.activeHost.directMode) ...[
+                      const SizedBox(width: 6),
+                      Tooltip(
+                        message: '从 models.dev 一键补全自定义模型参数',
+                        child: _ModelIconCircleButton(
+                          onTap: _autoCompleteAllModels,
+                          loading: _autoCompleting,
+                          icon: CupertinoIcons.wand_stars,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: '刷新模型目录',
+                      child: _ModelIconCircleButton(
+                        onTap: _refreshCatalog,
+                        loading: _refreshing,
+                        icon: CupertinoIcons.refresh,
                       ),
                     ),
                   ],
@@ -319,275 +487,118 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                 const SizedBox(height: 10),
                 Row(
                   children: [
+                    if (activeEntry.providerName.isNotEmpty) ...[
+                      Flexible(
+                        flex: 0,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 118),
+                          child: _ModelNeutralPill(
+                            accent: t.primary,
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                            child: Text(
+                              activeEntry.providerName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.isDark
+                                    ? Color.lerp(t.primary, Colors.white, 0.24)!
+                                    : t.primary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                    ],
                     Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '重试连接',
-                        icon: CupertinoIcons.refresh,
-                        height: 34,
+                      child: Text(
+                        '$effectiveProviderId / $effectiveModelId',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11.2,
+                          color: t.text3,
+                        ),
+                      ),
+                    ),
+                    if (totalModels > 0) ...[
+                      const SizedBox(width: 8),
+                      GrassBagSecondaryGlassButton(
+                        label: '切换',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
                         tier: state.glassTier,
                         insideGlass: true,
                         accentForeground: true,
-                        onTap: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
-                      ),
-                    ),
-                    if (widget.onOpenHostSettings != null) ...[
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: GrassBagSecondaryGlassButton(
-                          label: '前往主机管理',
-                          icon: CupertinoIcons.tray_2_fill,
-                          height: 34,
-                          tier: state.glassTier,
-                          insideGlass: true,
-                          onTap: widget.onOpenHostSettings,
-                        ),
+                        onTap: () => showModelSheet(context, ref),
                       ),
                     ],
                   ],
+                ),
+                AnimatedSize(
+                  duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (supportsReasoning) ...[
+                        const SizedBox(height: 13),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 2, bottom: 6),
+                          child: Text(
+                            '默认推理思考深度',
+                            style: TextStyle(fontSize: 11.5, color: t.text3),
+                          ),
+                        ),
+                        GrassBagSegmentedControl(
+                          labels: [for (final e in effortOpts) e.zhLabel],
+                          selectedIndex: curEffortIdx,
+                          tier: state.glassTier,
+                          height: 36,
+                          onSelected: (idx) {
+                            final picked = effortOpts[idx];
+                            ctrl.setModel(
+                              effectiveModelName,
+                              effectiveModelShort,
+                              provider: effectiveProviderId,
+                              modelId: effectiveModelId,
+                              effort: picked.zhLabel,
+                              effortId: picked.id,
+                            );
+                          },
+                        ),
+                      ] else ...[
+                        const SizedBox(height: 11),
+                        _ModelInsetWell(
+                          borderRadius: 12,
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                          child: Row(
+                            children: [
+                              Icon(CupertinoIcons.info_circle, size: 14, color: t.text3),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  '当前模型不支持调节思考深度',
+                                  style: TextStyle(fontSize: 12, color: t.text3),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
         ],
-        // 1. Default Model & Effort Hero Card (1-glance status + 1-tap quick switch)
-        // Uses GrassBagCard instead of GrassBagGlass so scrolling stays 120fps AND
-        // inner GrassBagSegmentedControl never nests inside a refractive glass layer!
-        GrassBagCard(
-          borderRadius: 24,
-          padding: const EdgeInsets.all(15),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  GrassBagSquircleIcon(
-                    icon: CupertinoIcons.sparkles,
-                    color: t.primary,
-                    size: 38,
-                    iconSize: 18,
-                    filled: true,
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          !hasUsableModel
-                              ? (state.hydratingDomains ? '正在同步模型目录…' : '尚未配置可用模型')
-                              : effectiveModelName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w600,
-                            color: t.text,
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Row(
-                          children: [
-                            if (activeEntry != null && activeEntry.providerName.isNotEmpty) ...[
-                              Flexible(
-                                flex: 0,
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 112),
-                                  child: GrassBagFresnelGlassSurface(
-                                    isPill: true,
-                                    innerWell: true,
-                                    tintColor: t.primarySoft,
-                                    padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
-                                    child: Text(
-                                      activeEntry.providerName,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w600,
-                                        color: t.primary,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Expanded(
-                              child: Text(
-                                hasUsableModel
-                                    ? '$effectiveProviderId / $effectiveModelId'
-                                    : '登录 DeepSeek 或添加自定义渠道即可开始',
-                                maxLines: hasUsableModel ? 1 : 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: hasUsableModel ? 'monospace' : null,
-                                  fontSize: 11.2,
-                                  color: t.text3,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  if (totalModels > 0)
-                    GrassBagSecondaryGlassButton(
-                      label: '切换',
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 11),
-                      tier: state.glassTier,
-                      insideGlass: true,
-                      accentForeground: true,
-                      onTap: () => showModelSheet(context, ref),
-                    ),
-                  const SizedBox(width: 6),
-                  if (isConnected && !state.activeHost.directMode)
-                    Tooltip(
-                      message: '从 models.dev 一键补全自定义模型参数',
-                      child: GrassBagSpringTap(
-                        onTap: _autoCompleteAllModels,
-                        pressedScale: 0.88,
-                        enablePointerGlow: false,
-                        haptic: true,
-                        child: GrassBagFresnelGlassSurface(
-                          isCircle: true,
-                          innerWell: true,
-                          interactive: true,
-                          width: 34,
-                          height: 34,
-                          alignment: Alignment.center,
-                          child: _autoCompleting
-                              ? Center(child: GrassBagActivityIndicator(radius: 7, color: t.primary))
-                              : Icon(CupertinoIcons.wand_stars, size: 15, color: t.text2),
-                        ),
-                      ),
-                    ),
-                  const SizedBox(width: 6),
-                  Tooltip(
-                    message: '刷新模型目录',
-                    child: GrassBagSpringTap(
-                      onTap: _refreshCatalog,
-                      pressedScale: 0.88,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      child: GrassBagFresnelGlassSurface(
-                        isCircle: true,
-                        innerWell: true,
-                        interactive: true,
-                        width: 34,
-                        height: 34,
-                        alignment: Alignment.center,
-                        child: _refreshing
-                            ? Center(child: GrassBagActivityIndicator(radius: 7, color: t.primary))
-                            : Icon(CupertinoIcons.refresh, size: 15, color: t.text2),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              AnimatedSize(
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.topCenter,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (!hasUsableModel && isConnected && !state.hydratingDomains) ...[
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: GrassBagPrimaryGlassButton(
-                              label: '登录 DeepSeek',
-                              icon: CupertinoIcons.person_crop_circle_badge_checkmark,
-                              height: 36,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
-                              tier: state.glassTier,
-                              insideGlass: true,
-                              onTap: () => unawaited(launchDeepSeekSignInFlow(context, ref)),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: GrassBagSecondaryGlassButton(
-                              label: '添加自定义渠道',
-                              icon: CupertinoIcons.plus_circle,
-                              height: 36,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
-                              tier: state.glassTier,
-                              insideGlass: true,
-                              accentForeground: true,
-                              onTap: () => showVisualProviderEditorSheet(
-                                context,
-                                providerId: '',
-                                settingsNs: codec.multiProviderNamespace,
-                                initialDisplayName: '',
-                                initialBaseUrl: '',
-                                initialEnvRef: '',
-                                initialProtocol: 'openai-completions',
-                                isCustomNew: true,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ] else if (hasUsableModel && supportsReasoning) ...[
-                      const SizedBox(height: 13),
-                      Padding(
-                        padding: const EdgeInsets.only(left: 2, bottom: 6),
-                        child: Text(
-                          '默认推理思考深度',
-                          style: TextStyle(fontSize: 11.5, color: t.text3),
-                        ),
-                      ),
-                      GrassBagSegmentedControl(
-                        labels: [for (final e in effortOpts) e.zhLabel],
-                        selectedIndex: curEffortIdx,
-                        tier: state.glassTier,
-                        height: 36,
-                        onSelected: (idx) {
-                          final picked = effortOpts[idx];
-                          ctrl.setModel(
-                            effectiveModelName,
-                            effectiveModelShort,
-                            provider: effectiveProviderId,
-                            modelId: effectiveModelId,
-                            effort: picked.zhLabel,
-                            effortId: picked.id,
-                          );
-                        },
-                      ),
-                    ] else if (hasUsableModel) ...[
-                      const SizedBox(height: 11),
-                      GrassBagFresnelGlassSurface(
-                        borderRadius: 12,
-                        innerWell: true,
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                        child: Row(
-                          children: [
-                            Icon(CupertinoIcons.info_circle, size: 14, color: t.text3),
-                            const SizedBox(width: 7),
-                            Expanded(
-                              child: Text(
-                                '当前模型不支持调节思考深度',
-                                style: TextStyle(fontSize: 12, color: t.text3),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
 
         // 2. Clean 2-Tab Switcher: Providers vs All Models
         GrassBagSegmentedControl(
@@ -668,7 +679,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
       children: [
         // A. Configured / Active Providers (Always right at top!)
         if (matchedConfigured.isNotEmpty) ...[
-          GrassBagGroupedSection(
+          _ModelGroupedPlatter(
             header: pq.isEmpty
                 ? '已启用渠道 (${configured.length})'
                 : '已启用渠道匹配 (${matchedConfigured.length})',
@@ -676,16 +687,16 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
             children: [
               for (final p in matchedConfigured)
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: _ModelFrostedIconBadge(
                     icon: p.id == 'deepseek-official' || p.id == 'deepseek-account'
                         ? CupertinoIcons.sparkles
                         : (piAiProviders.containsKey(p.id)
                             ? CupertinoIcons.bolt_horizontal_circle_fill
                             : CupertinoIcons.checkmark_seal_fill),
-                    color: t.ok,
+                    accent: t.ok,
                     size: 36,
+                    radius: 11,
                     iconSize: 17,
-                    filled: true,
                   ),
                   title: Row(
                     children: [
@@ -699,14 +710,18 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                       ),
                       const SizedBox(width: 6),
                       if (p.modelsCount > 0)
-                        GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          tintColor: t.okSoft,
-                          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                        _ModelNeutralPill(
+                          accent: t.ok,
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
                           child: Text(
                             '${p.modelsCount} 模型',
-                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.ok),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.isDark
+                                  ? Color.lerp(t.ok, Colors.white, 0.22)!
+                                  : t.ok,
+                            ),
                           ),
                         ),
                     ],
@@ -836,21 +851,20 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                     );
                   }
                 },
-                child: GrassBagCard(
+                child: _ModelFlatPlatter(
                   borderRadius: 18,
-                  interactive: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 11),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      GrassBagSquircleIcon(
+                      _ModelFrostedIconBadge(
                         icon: spec.icon,
-                        color: spec.color,
-                        size: 32,
-                        iconSize: 15,
-                        filled: false,
+                        accent: spec.color,
+                        size: 30,
+                        radius: 9.5,
+                        iconSize: 14.5,
                       ),
-                      const SizedBox(width: 9),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -864,24 +878,25 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 13,
+                                      fontSize: 12.6,
                                       fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.2,
                                       color: t.text,
                                     ),
                                   ),
                                 ),
                                 if (isConfigured) ...[
                                   const SizedBox(width: 4),
-                                  Icon(CupertinoIcons.checkmark_circle_fill, size: 13, color: t.ok),
+                                  Icon(CupertinoIcons.checkmark_circle_fill, size: 12.5, color: t.ok),
                                 ],
                               ],
                             ),
-                            const SizedBox(height: 1.5),
+                            const SizedBox(height: 2),
                             Text(
                               spec.subtitle,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 11, height: 1.28, color: t.text3),
+                              style: TextStyle(fontSize: 10.8, height: 1.28, color: t.text3),
                             ),
                           ],
                         ),
@@ -927,17 +942,18 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
 
         // C. Collapsible & Searchable All Other Built-in Providers (Zero visual clutter!)
         if (unconfigured.isNotEmpty) ...[
-          GrassBagCard(
-            borderRadius: 24,
+          _ModelFlatPlatter(
+            borderRadius: 22,
             padding: const EdgeInsets.symmetric(vertical: 3),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: _ModelFrostedIconBadge(
                     icon: CupertinoIcons.search,
-                    color: t.text2,
+                    accent: t.text2,
                     size: 32,
+                    radius: 10,
                     iconSize: 15,
                   ),
                   title: Text(
@@ -1059,14 +1075,18 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            trailing: GrassBagFresnelGlassSurface(
-                              isPill: true,
-                              innerWell: true,
-                              tintColor: t.primarySoft,
+                            trailing: _ModelNeutralPill(
+                              accent: t.primary,
                               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                               child: Text(
                                 '配置',
-                                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.isDark
+                                      ? Color.lerp(t.primary, Colors.white, 0.24)!
+                                      : t.primary,
+                                ),
                               ),
                             ),
                             onTap: () {
@@ -1131,19 +1151,20 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
           const SizedBox(height: 14),
         ],
 
-        // D. Low-level Raw DSH Engine Schemas (Tucked cleanly at bottom for power users)
+        // D. Low-level Raw Engine Schemas (Tucked cleanly at bottom for power users)
         if (llmNamespaces.isNotEmpty)
-          GrassBagCard(
-            borderRadius: 24,
+          _ModelFlatPlatter(
+            borderRadius: 22,
             padding: const EdgeInsets.symmetric(vertical: 3),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
+                  leading: _ModelFrostedIconBadge(
                     icon: CupertinoIcons.slider_horizontal_3,
-                    color: t.text3,
+                    accent: t.text3,
                     size: 30,
+                    radius: 9.5,
                     iconSize: 14,
                   ),
                   title: Text(
@@ -1201,32 +1222,48 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
     required List<ModelCatalogGroup> groups,
     required int totalModels,
   }) {
+    final kernelShortName = state.kernel.descriptor.effectiveShortName;
     if (groups.isEmpty) {
-      return GrassBagEmptyStateCard(
-        icon: CupertinoIcons.sparkles,
-        title: state.connectionPhase == ConnectionPhase.connected
-            ? '暂未加载到可用模型'
-            : '尚未连接到 DSH 主机',
-        subtitle: state.connectionPhase == ConnectionPhase.connected
-            ? '请先在「模型渠道」中配置 DeepSeek、OpenAI、Claude 或自定义中转站的 API Key，保存后自动加载模型。'
-            : '连接运行中的 DSH 主机后将自动同步全部可用模型目录。',
-        actionLabel: state.connectionPhase == ConnectionPhase.connected
-            ? '去配置模型渠道'
-            : '重新探测主机',
-        actionIcon: state.connectionPhase == ConnectionPhase.connected
-            ? CupertinoIcons.plus_circle
-            : CupertinoIcons.refresh,
-        tier: state.glassTier,
-        onAction: () {
-          if (state.connectionPhase == ConnectionPhase.connected) {
-            setState(() {
-              _prevTabIndex = _tabIndex;
-              _tabIndex = 0;
-            });
-          } else {
-            ctrl.probeAndRefreshHost(state.activeHostId);
-          }
-        },
+      final connected = state.connectionPhase == ConnectionPhase.connected;
+      return _ModelFramelessEmptyHero(
+        badgeKey: const ValueKey('model-config-all-models-empty-badge'),
+        icon: connected ? CupertinoIcons.sparkles : CupertinoIcons.wifi_exclamationmark,
+        accent: connected ? t.primary : t.warn,
+        title: connected ? '暂未加载到可用模型' : '尚未连接到 $kernelShortName 主机',
+        subtitle: connected
+            ? '在「模型渠道」配置 DeepSeek、OpenAI、Claude 或中转站密钥，保存后自动同步。'
+            : '连接运行中的 $kernelShortName 主机后将自动同步全部可用模型目录。',
+        topPadding: 96,
+        bottomPadding: 48,
+        actions: [
+          GrassBagSecondaryGlassButton(
+            label: connected ? '去配置模型渠道' : '重新探测主机',
+            icon: connected ? CupertinoIcons.plus_circle : CupertinoIcons.refresh,
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            tier: state.glassTier,
+            accentForeground: true,
+            onTap: () {
+              if (connected) {
+                setState(() {
+                  _prevTabIndex = _tabIndex;
+                  _tabIndex = 0;
+                });
+              } else {
+                ctrl.probeAndRefreshHost(state.activeHostId);
+              }
+            },
+          ),
+          if (!connected && widget.onOpenHostSettings != null)
+            GrassBagSecondaryGlassButton(
+              label: '前往主机管理',
+              icon: CupertinoIcons.tray_2_fill,
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              tier: state.glassTier,
+              onTap: widget.onOpenHostSettings,
+            ),
+        ],
       );
     }
 
@@ -1289,60 +1326,74 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
         ),
         if (groups.length > 1) ...[
           const SizedBox(height: 10),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            clipBehavior: Clip.none,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: [
-                _FilterPill(
-                  label: '全部 ($totalModels)',
-                  active: activeGroupFilter == null,
-                  onTap: () => setState(() {
-                    _modelGroupFilter = null;
-                    _allModelsLimit = 60;
-                  }),
-                ),
-                for (final g in groups) ...[
-                  const SizedBox(width: 6),
+          _ModelEdgeFadeMask(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.hardEdge,
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.only(right: 22),
+              child: Row(
+                children: [
                   _FilterPill(
-                    label: '${g.name} (${g.models.length})',
-                    active: activeGroupFilter == g.id,
+                    label: '全部 ($totalModels)',
+                    active: activeGroupFilter == null,
                     onTap: () => setState(() {
-                      _modelGroupFilter = g.id;
+                      _modelGroupFilter = null;
                       _allModelsLimit = 60;
                     }),
                   ),
+                  for (final g in groups) ...[
+                    const SizedBox(width: 6),
+                    _FilterPill(
+                      label: '${g.name} (${g.models.length})',
+                      active: activeGroupFilter == g.id,
+                      onTap: () => setState(() {
+                        _modelGroupFilter = g.id;
+                        _allModelsLimit = 60;
+                      }),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ],
         const SizedBox(height: 12),
         if (visibleEntries.isEmpty)
-          GrassBagEmptyStateCard(
+          _ModelFramelessEmptyHero(
+            badgeKey: const ValueKey('model-config-search-empty-badge'),
             icon: CupertinoIcons.search,
+            accent: t.text2,
             title: _modelSearch.trim().isNotEmpty
                 ? '未找到匹配「$_modelSearch」的模型'
                 : '当前筛选下暂无可用模型',
             subtitle: '请尝试其他关键词，或清除当前筛选条件查看全部模型。',
-            actionLabel: '清除搜索与筛选',
-            actionIcon: CupertinoIcons.clear_circled,
-            tier: state.glassTier,
-            onAction: () {
-              _modelSearchTimer?.cancel();
-              _modelSearchCtrl.clear();
-              setState(() {
-                _modelSearch = '';
-                _modelGroupFilter = null;
-                _allModelsLimit = 60;
-              });
-            },
+            topPadding: 24,
+            bottomPadding: 30,
+            actions: [
+              GrassBagSecondaryGlassButton(
+                label: '清除搜索与筛选',
+                icon: CupertinoIcons.clear_circled,
+                height: 38,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                tier: state.glassTier,
+                accentForeground: true,
+                onTap: () {
+                  _modelSearchTimer?.cancel();
+                  _modelSearchCtrl.clear();
+                  setState(() {
+                    _modelSearch = '';
+                    _modelGroupFilter = null;
+                    _allModelsLimit = 60;
+                  });
+                },
+              ),
+            ],
           )
         else
-          GrassBagCard(
-            borderRadius: 24,
-            padding: const EdgeInsets.symmetric(vertical: 3),
+          _ModelFlatPlatter(
+            borderRadius: 22,
+            padding: const EdgeInsets.symmetric(vertical: 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1362,8 +1413,11 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                           !cred.isPluginManaged &&
                           !cred.isAccountManaged;
                       final ctxTag = _formatCtxWindow(m.contextWindow);
+                      final activeTint = t.isDark
+                          ? Color.lerp(t.primary, Colors.white, 0.24)!
+                          : t.primary;
                       return GrassBagListTile(
-                        selected: selected,
+                        selected: false,
                         contentPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
                         title: Text(
                           m.name,
@@ -1372,14 +1426,15 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                            color: selected ? t.primary : t.text,
+                            letterSpacing: -0.15,
+                            color: selected ? activeTint : t.text,
                           ),
                         ),
                         subtitle: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const SizedBox(height: 3),
+                            const SizedBox(height: 4),
                             Wrap(
                               spacing: 5,
                               runSpacing: 4,
@@ -1387,11 +1442,9 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               children: [
                                 ConstrainedBox(
                                   constraints: const BoxConstraints(maxWidth: 120),
-                                  child: GrassBagFresnelGlassSurface(
-                                    isPill: true,
-                                    innerWell: true,
-                                    tintColor: selected ? t.primarySoft : null,
-                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                                  child: _ModelNeutralPill(
+                                    accent: selected ? t.primary : null,
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
                                     child: Text(
                                       g.name,
                                       maxLines: 1,
@@ -1399,37 +1452,52 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                                       style: TextStyle(
                                         fontSize: 10.5,
                                         fontWeight: FontWeight.w500,
-                                        color: selected ? t.primary : t.text3,
+                                        color: selected ? activeTint : t.text2,
                                       ),
                                     ),
                                   ),
                                 ),
                                 if (!isRoutable)
-                                  GrassBagFresnelGlassSurface(
-                                    isPill: true,
-                                    innerWell: true,
-                                    tintColor: t.warnSoft,
-                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                  _ModelNeutralPill(
+                                    accent: t.warn,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
                                     child: Text(
                                       '需配置密钥',
                                       style: TextStyle(
                                         fontSize: 10,
                                         fontWeight: FontWeight.w600,
-                                        color: t.warn,
+                                        color: t.isDark
+                                            ? Color.lerp(t.warn, Colors.white, 0.2)!
+                                            : t.warn,
                                       ),
                                     ),
                                   )
                                 else if (ctxTag.isNotEmpty)
-                                  Text(ctxTag, style: TextStyle(fontSize: 10.5, color: t.text3)),
+                                  _ModelNeutralPill(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                                    child: Text(
+                                      ctxTag,
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w500,
+                                        color: t.text3,
+                                      ),
+                                    ),
+                                  ),
                               ],
                             ),
-                            const SizedBox(height: 2.5),
+                            const SizedBox(height: 3.5),
                             Text(
                               m.description.isNotEmpty
                                   ? m.description
                                   : '${m.id}${m.supportsReasoning ? ' · 支持思考深度' : ''}${m.supportsImage ? ' · 识图' : ''}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: t.text3,
+                              ),
                             ),
                           ],
                         ),
@@ -2563,6 +2631,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     final t = GrassBagTokens.of(context);
     final tier = state.glassTier;
     final codec = state.kernel.providerCodec;
+    final kernelShortName = state.kernel.descriptor.effectiveShortName;
     final isPiAi = codec.isMultiProviderNamespace(widget.settingsNs);
     final isBuiltinOfficial = codec.isBuiltinOfficialNamespace(widget.settingsNs);
 
@@ -2602,10 +2671,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
         if (!isPiAi && _probeSuccessMsg != null) ...[
-          GrassBagFresnelGlassSurface(
+          _ModelInsetWell(
             borderRadius: 13,
-            innerWell: true,
-            tintColor: t.okSoft,
+            accent: t.ok,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(
               children: [
@@ -2678,10 +2746,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             pressedScale: 0.985,
             enablePointerGlow: false,
             haptic: true,
-            child: GrassBagFresnelGlassSurface(
+            child: _ModelInsetWell(
               borderRadius: 14,
-              innerWell: true,
-              interactive: true,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               child: Row(
                 children: [
@@ -2821,18 +2887,17 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                           });
                           _markDirty();
                         },
-                        child: GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          interactive: true,
-                          tintColor: t.primarySoft,
+                        child: _ModelNeutralPill(
+                          accent: t.primary,
                           padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
                           child: Text(
                             '补全 /v1',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
-                              color: t.primary,
+                              color: t.isDark
+                                  ? Color.lerp(t.primary, Colors.white, 0.24)!
+                                  : t.primary,
                             ),
                           ),
                         ),
@@ -2851,12 +2916,17 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             Text('API 密钥 (Key)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.text2)),
             const SizedBox(width: 8),
             if (alreadyHasKey)
-              GrassBagFresnelGlassSurface(
-                isPill: true,
-                innerWell: true,
-                tintColor: t.okSoft,
+              _ModelNeutralPill(
+                accent: t.ok,
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
-                child: Text('已配置', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.ok)),
+                child: Text(
+                  '已配置',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: t.isDark ? Color.lerp(t.ok, Colors.white, 0.22)! : t.ok,
+                  ),
+                ),
               ),
             const Spacer(),
             GrassBagSpringTap(
@@ -2906,15 +2976,19 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                 },
                 child: Padding(
                   padding: const EdgeInsets.only(right: 6),
-                  child: GrassBagFresnelGlassSurface(
+                  child: _ModelNeutralPill(
                     borderRadius: 8,
-                    innerWell: true,
-                    interactive: true,
-                    tintColor: t.primarySoft,
+                    accent: t.primary,
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
                     child: Text(
                       '粘贴',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: t.isDark
+                            ? Color.lerp(t.primary, Colors.white, 0.24)!
+                            : t.primary,
+                      ),
                     ),
                   ),
                 ),
@@ -2992,9 +3066,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text2),
           ),
           const SizedBox(height: 6),
-          GrassBagFresnelGlassSurface(
+          _ModelInsetWell(
             borderRadius: 15,
-            innerWell: true,
             child: Column(
               children: [
                 for (int i = 0; i < liveGroup.models.length && i < 6; i++) ...[
@@ -3016,14 +3089,18 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                         subtitle: Text(m.id, style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text3)),
                         trailing: isDefault
                             ? Icon(CupertinoIcons.checkmark_circle_fill, size: 17, color: t.primary)
-                            : GrassBagFresnelGlassSurface(
-                                isPill: true,
-                                innerWell: true,
-                                tintColor: t.primarySoft,
+                            : _ModelNeutralPill(
+                                accent: t.primary,
                                 padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3),
                                 child: Text(
                                   '设为默认',
-                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.isDark
+                                        ? Color.lerp(t.primary, Colors.white, 0.24)!
+                                        : t.primary,
+                                  ),
                                 ),
                               ),
                         onTap: () => ctrl.setModel(
@@ -3106,11 +3183,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                 pressedScale: 0.94,
                 enablePointerGlow: false,
                 haptic: true,
-                child: GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  interactive: true,
-                  tintColor: _showAddModel ? null : t.primarySoft,
+                child: _ModelNeutralPill(
+                  accent: _showAddModel ? null : t.primary,
                   padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5.5),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -3118,7 +3192,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                       Icon(
                         _showAddModel ? CupertinoIcons.minus_circle : CupertinoIcons.plus_circle_fill,
                         size: 13.5,
-                        color: _showAddModel ? t.text2 : t.primary,
+                        color: _showAddModel
+                            ? t.text2
+                            : (t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary),
                       ),
                       const SizedBox(width: 4),
                       Text(
@@ -3126,7 +3202,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: _showAddModel ? t.text2 : t.primary,
+                          color: _showAddModel
+                              ? t.text2
+                              : (t.isDark ? Color.lerp(t.primary, Colors.white, 0.24)! : t.primary),
                         ),
                       ),
                     ],
@@ -3137,10 +3215,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ),
           const SizedBox(height: 6),
           if (_probeSuccessMsg != null) ...[
-            GrassBagFresnelGlassSurface(
+            _ModelInsetWell(
               borderRadius: 13,
-              innerWell: true,
-              tintColor: t.okSoft,
+              accent: t.ok,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Row(
                 children: [
@@ -3155,9 +3232,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             const SizedBox(height: 8),
           ],
           if (_models.isNotEmpty)
-            GrassBagFresnelGlassSurface(
+            _ModelInsetWell(
               borderRadius: 15,
-              innerWell: true,
               child: Column(
                 children: [
                   for (int i = 0; i < _models.length; i++) ...[
@@ -3266,18 +3342,19 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                       effortId: catalogEntry?.defaultEffort ?? fallbackEffort,
                                     );
                                   },
-                                  child: GrassBagFresnelGlassSurface(
-                                    isPill: true,
-                                    innerWell: true,
-                                    interactive: true,
-                                    tintColor: isDefault ? t.primarySoft : null,
+                                  child: _ModelNeutralPill(
+                                    accent: isDefault ? t.primary : null,
                                     padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4.5),
                                     child: Text(
                                       isDefault ? '当前默认' : '设为默认',
                                       style: TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.w600,
-                                        color: isDefault ? t.primary : t.text2,
+                                        color: isDefault
+                                            ? (t.isDark
+                                                ? Color.lerp(t.primary, Colors.white, 0.24)!
+                                                : t.primary)
+                                            : t.text2,
                                       ),
                                     ),
                                   ),
@@ -3358,10 +3435,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             ),
           if (_discoveredPool.isNotEmpty) ...[
             const SizedBox(height: 8),
-            GrassBagFresnelGlassSurface(
+            _ModelInsetWell(
               borderRadius: 15,
-              innerWell: true,
-              tintColor: t.okSoft.withValues(alpha: t.isDark ? 0.42 : 0.45),
+              accent: t.ok,
               padding: const EdgeInsets.all(11),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3512,9 +3588,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ],
           if (_showAddModel) ...[
             const SizedBox(height: 8),
-            GrassBagFresnelGlassSurface(
+            _ModelInsetWell(
               borderRadius: 15,
-              innerWell: true,
               padding: const EdgeInsets.all(11),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3750,10 +3825,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         Divider(height: 0.5, color: t.sep),
         const SizedBox(height: 10),
         if (_errorMsg != null) ...[
-          GrassBagFresnelGlassSurface(
+          _ModelInsetWell(
             borderRadius: 13,
-            innerWell: true,
-            tintColor: t.errSoft,
+            accent: t.err,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
             child: Text(_errorMsg!, style: TextStyle(fontSize: 12.5, color: t.err)),
           ),
@@ -3762,9 +3836,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         if (isPiAi || isBuiltinOfficial)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
-            child: GrassBagFresnelGlassSurface(
+            child: _ModelInsetWell(
               borderRadius: 14,
-              innerWell: true,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Row(
                 children: [
@@ -3850,7 +3923,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                           ? '重置「${widget.initialDisplayName}」为默认配置？'
                           : '移除渠道「${widget.initialDisplayName}」？',
                       message: isBuiltin
-                          ? '将清除此内置渠道的自定义接口地址与模型覆盖，恢复 DSH 默认配置。'
+                          ? '将清除此内置渠道的自定义接口地址与模型覆盖，恢复 $kernelShortName 默认配置。'
                           : codec.formatDeleteCustomProviderMessage(),
                       confirmLabel: isBuiltin ? '重置' : '移除',
                       isDestructive: true,
@@ -3868,7 +3941,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     child: Text(
-                      isBuiltin ? '重置为 DSH 默认渠道配置' : '删除此自定义渠道',
+                      isBuiltin ? '重置为 $kernelShortName 默认渠道配置' : '删除此自定义渠道',
                       style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: t.err),
                     ),
                   ),
@@ -3890,6 +3963,11 @@ void showModelParamsEditorSheet(
   required ModelCatalogEntry entry,
 }) {
   final dirty = _DirtyTracker();
+  final kernelShortName = ProviderScope.containerOf(context, listen: false)
+      .read(appProvider)
+      .kernel
+      .descriptor
+      .effectiveShortName;
   showGrassBagSheet<void>(
     context,
     title: '编辑模型参数',
@@ -3901,7 +3979,7 @@ void showModelParamsEditorSheet(
       return showGrassBagConfirmDialog(
         context,
         title: '放弃未保存的模型参数？',
-        message: '你修改的模型参数尚未写入 DSH，现在关闭将会丢失。',
+        message: '你修改的模型参数尚未写入 $kernelShortName，现在关闭将会丢失。',
         confirmLabel: '放弃修改',
         isDestructive: true,
       );
@@ -4366,7 +4444,11 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
         ],
         const SizedBox(height: 14),
         GrassBagPrimaryGlassButton(
-          label: _saving ? '正在写入 DSH…' : '保存模型参数',
+          label: ref.read(appProvider).kernel.formatSavingLabel(
+                saving: _saving,
+                dirty: false,
+                submitLabel: '保存模型参数',
+              ),
           icon: CupertinoIcons.checkmark_alt,
           tier: tier,
           insideGlass: true,
@@ -4408,10 +4490,9 @@ class _ModelsDevMatchedChip extends StatelessWidget {
       if (spec.reasoning) '深度思考',
       if (spec.supportsImage) '识图',
     ];
-    return GrassBagFresnelGlassSurface(
+    return _ModelInsetWell(
       borderRadius: 12,
-      innerWell: true,
-      tintColor: t.okSoft,
+      accent: t.ok,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       child: Row(
         children: [
@@ -4440,7 +4521,7 @@ class _ModelsDevMatchedChip extends StatelessWidget {
   }
 }
 
-/// Interactive editor for DSH `reasoningEfforts` offering all 7 canonical tiers
+/// Interactive editor for canonical `reasoningEfforts` offering all 7 tiers
 /// (`off | minimal | low | medium | high | xhigh | max`) plus per-tier customizable
 /// wire parameter values (e.g., `max -> ultra`, `off -> null`).
 class _ReasoningEffortsEditor extends StatefulWidget {
@@ -4653,6 +4734,464 @@ class _WireValueFieldState extends State<_WireValueField> {
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6.5),
       placeholder: widget.levelKey == 'off' ? '留空（不发送）' : '默认 ${widget.levelKey}（如 ultra）',
       onChanged: widget.onChanged,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Modern Apple iOS 27 Minimalist Flat-Translucent Primitives (Model Config)
+// ---------------------------------------------------------------------------
+
+/// Restrained translucent liquid frosted platter aligned with approved R4-U6:
+/// uses native [GrassBagFresnelGlassSurface] with soft translucent tint,
+/// `elevated: false` (zero dirty shadows), and `paintTopSheen: false`
+/// (zero old skeuomorphic white top specular arcs). Inner pills/wells/badges
+/// never nest [GrassBagFresnelGlassSurface], eliminating all glass-on-glass.
+class _ModelFlatPlatter extends StatelessWidget {
+  const _ModelFlatPlatter({
+    required this.child,
+    this.borderRadius = 22.0,
+    this.padding,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Color.lerp(t.cardSolid, Colors.white, 0.04)!.withValues(alpha: 0.70)
+            : Colors.white.withValues(alpha: 0.78));
+
+    if (highContrast) {
+      return DecoratedBox(
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius),
+            side: BorderSide(color: t.sepStrong, width: 1.0),
+          ),
+        ),
+        child: padding != null ? Padding(padding: padding!, child: child) : child,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      padding: padding,
+      elevated: false,
+      paintTopSheen: false,
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+}
+
+/// Restrained iOS 27 grouped section built on [_ModelFlatPlatter] with crisp
+/// 0.5px indented hairline dividers and calm section header typography.
+class _ModelGroupedPlatter extends StatelessWidget {
+  const _ModelGroupedPlatter({
+    required this.children,
+    this.header,
+    this.dividerIndent = 60.0,
+  });
+
+  final List<Widget> children;
+  final String? header;
+  final double dividerIndent;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final rows = <Widget>[];
+    for (var i = 0; i < children.length; i++) {
+      rows.add(children[i]);
+      if (i < children.length - 1) {
+        rows.add(
+          Divider(
+            height: 0.5,
+            thickness: 0.5,
+            indent: dividerIndent,
+            endIndent: 16,
+            color: t.sep,
+          ),
+        );
+      }
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (header != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 12, right: 12, bottom: 8),
+            child: Text(
+              header!,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.12,
+                color: t.text3,
+              ),
+            ),
+          ),
+        _ModelFlatPlatter(
+          borderRadius: 22,
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Low-contrast flat-translucent inset well nested inside platters or sheets
+/// (zero nested glass, zero Fresnel rim, zero shadow).
+class _ModelInsetWell extends StatelessWidget {
+  const _ModelInsetWell({
+    required this.child,
+    this.borderRadius = 14.0,
+    this.accent,
+    this.padding,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final Color? accent;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final Color fill;
+    final Color borderColor;
+    if (accent != null) {
+      fill = accent!.withValues(alpha: t.isDark ? 0.13 : 0.085);
+      borderColor = accent!.withValues(alpha: t.isDark ? 0.22 : 0.16);
+    } else {
+      fill = t.isDark
+          ? Colors.white.withValues(alpha: 0.052)
+          : const Color(0xFF0F2236).withValues(alpha: 0.038);
+      borderColor = t.isDark
+          ? Colors.white.withValues(alpha: 0.075)
+          : const Color(0xFF0F2236).withValues(alpha: 0.06);
+    }
+
+    return Container(
+      padding: padding,
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(borderRadius),
+          side: BorderSide(
+            color: highContrast ? t.sepStrong : borderColor,
+            width: highContrast ? 1.0 : 0.5,
+          ),
+        ),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// Calm low-contrast flat-translucent pill/tag for inside cards and rows
+/// (zero nested glass or specular Fresnel rims).
+class _ModelNeutralPill extends StatelessWidget {
+  const _ModelNeutralPill({
+    required this.child,
+    this.accent,
+    this.borderRadius,
+    this.padding = const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
+  });
+
+  final Widget child;
+  final Color? accent;
+  final double? borderRadius;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final Color fill;
+    final Color borderColor;
+    if (accent != null) {
+      fill = accent!.withValues(alpha: t.isDark ? 0.15 : 0.095);
+      borderColor = accent!.withValues(alpha: t.isDark ? 0.24 : 0.15);
+    } else {
+      fill = t.isDark
+          ? Colors.white.withValues(alpha: 0.072)
+          : const Color(0xFF0F2236).withValues(alpha: 0.05);
+      borderColor = t.isDark
+          ? Colors.white.withValues(alpha: 0.085)
+          : const Color(0xFF0F2236).withValues(alpha: 0.065);
+    }
+    final side = BorderSide(
+      color: highContrast ? t.sepStrong : borderColor,
+      width: highContrast ? 0.9 : 0.5,
+    );
+    final ShapeBorder shape = borderRadius != null
+        ? RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(borderRadius!),
+            side: side,
+          )
+        : StadiumBorder(side: side);
+
+    return Container(
+      padding: padding,
+      decoration: ShapeDecoration(color: fill, shape: shape),
+      child: child,
+    );
+  }
+}
+
+/// Restrained circular neutral icon button (flat translucent + 0.5px hairline)
+/// using native `CupertinoActivityIndicator` when loading.
+class _ModelIconCircleButton extends StatelessWidget {
+  const _ModelIconCircleButton({
+    required this.onTap,
+    required this.icon,
+    this.loading = false,
+  });
+
+  final VoidCallback onTap;
+  final IconData icon;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final fill = t.isDark
+        ? Colors.white.withValues(alpha: 0.075)
+        : const Color(0xFF0F2236).withValues(alpha: 0.048);
+    final borderColor = highContrast
+        ? t.sepStrong
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.095)
+            : const Color(0xFF0F2236).withValues(alpha: 0.07));
+
+    return GrassBagSpringTap(
+      onTap: onTap,
+      pressedScale: 0.88,
+      enablePointerGlow: false,
+      haptic: true,
+      child: Container(
+        width: 32,
+        height: 32,
+        alignment: Alignment.center,
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: CircleBorder(
+            side: BorderSide(
+              color: borderColor,
+              width: highContrast ? 1.0 : 0.5,
+            ),
+          ),
+        ),
+        child: loading
+            ? GrassBagActivityIndicator(radius: 7, color: t.primary)
+            : Icon(icon, size: 15, color: t.text2),
+      ),
+    );
+  }
+}
+
+/// Crisp flat-translucent superellipse icon badge aligned with modern iOS 27
+/// restrained styling (subtle tinted translucency + uniform 0.5px hairline).
+class _ModelFrostedIconBadge extends StatelessWidget {
+  const _ModelFrostedIconBadge({
+    required this.icon,
+    required this.accent,
+    this.size = 36.0,
+    this.radius = 11.0,
+    this.iconSize = 17.0,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final double size;
+  final double radius;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fg = t.isDark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
+    final bg = accent.withValues(alpha: t.isDark ? 0.16 : 0.10);
+    final rim = accent.withValues(alpha: t.isDark ? 0.24 : 0.16);
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: BorderSide(color: rim, width: 0.5),
+        ),
+      ),
+      child: Icon(icon, size: iconSize, color: fg),
+    );
+  }
+}
+
+/// Frameless Apple iOS 27 floating empty & offline hero rendered directly on the
+/// ambient page canvas with zero enclosing box: 70dp soft micro-frosted squircle
+/// icon + crisp title + calm subtitle + floating translucent action capsules.
+class _ModelFramelessEmptyHero extends StatelessWidget {
+  const _ModelFramelessEmptyHero({
+    this.badgeKey,
+    required this.icon,
+    required this.accent,
+    required this.title,
+    required this.subtitle,
+    this.statusTag,
+    this.loading = false,
+    this.topPadding = 24.0,
+    this.bottomPadding = 28.0,
+    this.actions = const [],
+  });
+
+  final Key? badgeKey;
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final String subtitle;
+  final String? statusTag;
+  final bool loading;
+  final double topPadding;
+  final double bottomPadding;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isSolid = resolveAmbientGlassTier(context) == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final badgeFill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? Colors.white.withValues(alpha: 0.075)
+            : Colors.white.withValues(alpha: 0.82));
+    final badgeBorder = highContrast
+        ? BorderSide(color: t.sepStrong, width: 1.0)
+        : BorderSide(
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.11)
+                : const Color(0x180E1E32),
+            width: 0.5,
+          );
+    final iconColor =
+        t.isDark ? Color.lerp(accent, Colors.white, 0.22)! : accent;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, topPadding, 16, bottomPadding),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              key: badgeKey,
+              width: 70,
+              height: 70,
+              alignment: Alignment.center,
+              decoration: ShapeDecoration(
+                color: badgeFill,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(21),
+                  side: badgeBorder,
+                ),
+              ),
+              child: loading
+                  ? GrassBagActivityIndicator(radius: 11, color: iconColor)
+                  : Icon(icon, size: 30, color: iconColor),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 17.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.3,
+                color: t.text,
+              ),
+            ),
+            if (statusTag != null && statusTag!.isNotEmpty) ...[
+              const SizedBox(height: 7),
+              _ModelNeutralPill(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2.5),
+                child: Text(
+                  statusTag!,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: t.text2,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 7),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 292),
+              child: Text(
+                subtitle,
+                textAlign: TextAlign.center,
+                maxLines: 3,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.44,
+                  color: t.text3,
+                ),
+              ),
+            ),
+            if (actions.isNotEmpty) ...[
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: actions,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Pure alpha [ShaderMask] fading horizontal scroll overflow at the trailing edge.
+class _ModelEdgeFadeMask extends StatelessWidget {
+  const _ModelEdgeFadeMask({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) => const LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [Colors.white, Colors.white, Colors.transparent],
+        stops: [0.0, 0.90, 1.0],
+      ).createShader(bounds),
+      child: child,
     );
   }
 }

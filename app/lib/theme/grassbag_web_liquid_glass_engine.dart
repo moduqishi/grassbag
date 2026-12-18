@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, kIsWeb, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
@@ -25,7 +26,7 @@ abstract final class GrassBagWebBackdropCaptureContext {
 /// Immutable captured backdrop texture snapshot shared by all optical glass
 /// surfaces inside (or overlaid above) a [GrassBagWebBackdropScope].
 class GrassBagWebBackdropSnapshot {
-  const GrassBagWebBackdropSnapshot({
+  GrassBagWebBackdropSnapshot({
     required this.image,
     required this.hostGlobalOrigin,
     required this.hostLogicalSize,
@@ -37,11 +38,61 @@ class GrassBagWebBackdropSnapshot {
   final Size hostLogicalSize;
   final int generation;
 
-  bool get isValid =>
-      hostLogicalSize.width > 1.0 &&
-      hostLogicalSize.height > 1.0 &&
-      image.width > 1 &&
-      image.height > 1;
+  bool _disposed = false;
+  bool _imageReleased = false;
+
+  /// Whether this snapshot has been invalidated by its owning controller.
+  bool get isDisposed => _disposed;
+
+  /// Marks this snapshot invalid immediately so no new paint pass can bind
+  /// [image] to a shader sampler while in-flight rasterization finishes.
+  void markDisposed() {
+    _disposed = true;
+  }
+
+  /// Marks this snapshot disposed and releases the underlying GPU [ui.Image]
+  /// safely (idempotent across debug and release builds).
+  void disposeImage() {
+    _disposed = true;
+    if (_imageReleased) return;
+    _imageReleased = true;
+    var alreadyDisposed = false;
+    assert(() {
+      try {
+        alreadyDisposed = image.debugDisposed;
+      } catch (_) {
+        alreadyDisposed = true;
+      }
+      return true;
+    }());
+    if (!alreadyDisposed) {
+      try {
+        image.dispose();
+      } catch (_) {}
+    }
+  }
+
+  bool get isValid {
+    if (_disposed) return false;
+    if (hostLogicalSize.width <= 1.0 || hostLogicalSize.height <= 1.0) {
+      return false;
+    }
+    var debugDisposed = false;
+    assert(() {
+      try {
+        debugDisposed = image.debugDisposed;
+      } catch (_) {
+        debugDisposed = true;
+      }
+      return true;
+    }());
+    if (debugDisposed) return false;
+    try {
+      return image.width > 1 && image.height > 1;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 
 /// Global registry of active page-level [GrassBagWebBackdropController]s so
@@ -489,29 +540,70 @@ class GrassBagWebBackdropController extends ChangeNotifier {
   double capturePixelRatio;
   final int minIntervalMs;
 
+  static const Duration _selfTimingSuppressionWindow =
+      Duration(milliseconds: 250);
+
   RenderRepaintBoundary? _boundary;
   GrassBagWebBackdropSnapshot? _snapshot;
-  final List<ui.Image> _deferredDispose = <ui.Image>[];
+  final List<GrassBagWebBackdropSnapshot> _deferredDispose =
+      <GrassBagWebBackdropSnapshot>[];
   int _generation = 0;
   int _lastCaptureMs = 0;
   bool _captureScheduled = false;
   bool _pendingTrailing = false;
   bool _disposed = false;
-  bool _suppressNextTiming = false;
+  int _suppressTimingCount = 0;
+  bool _awaitingSelfRepaintFrame = false;
+  int _selfRepaintToken = 0;
+  Duration? _suppressStartStamp;
   Timer? _throttleTimer;
 
   GrassBagWebBackdropSnapshot? get snapshot => _snapshot;
 
+  /// Total number of successful backdrop captures performed by this controller.
+  int get captureCount => _generation;
+
+  /// Whether [dispose] has been called on this controller.
+  bool get isDisposed => _disposed;
+
   /// Called by `SchedulerBinding.addTimingsCallback` on Web when any frame
-  /// finishes rasterizing. Ignores the frame produced by our own backdrop
-  /// capture so idle pages do zero work while live chat streams & hover changes
-  /// refresh the backdrop smoothly!
-  void onFrameTimingsObserved() {
+  /// finishes rasterizing. Suppresses BOTH the capture frame (Frame K) and the
+  /// glass self-repaint frame triggered by [notifyListeners] (Frame K+1) so
+  /// idle pages settle to 0 FPS while live chat streams & hover changes still
+  /// refresh the backdrop smoothly.
+  void onFrameTimingsObserved([List<FrameTiming>? timings]) {
     if (_disposed) return;
-    if (_suppressNextTiming) {
-      _suppressNextTiming = false;
+    final observedCount =
+        (timings != null && timings.isNotEmpty) ? timings.length : 1;
+    final now = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+    final windowActive = _suppressStartStamp == null ||
+        now < _suppressStartStamp! ||
+        (now - _suppressStartStamp!) <= _selfTimingSuppressionWindow;
+
+    if (!windowActive) {
+      _suppressTimingCount = 0;
+      _awaitingSelfRepaintFrame = false;
+      _suppressStartStamp = null;
+    }
+
+    if (_suppressTimingCount > 0) {
+      if (observedCount <= _suppressTimingCount) {
+        _suppressTimingCount -= observedCount;
+        if (_suppressTimingCount == 0 && !_awaitingSelfRepaintFrame) {
+          _suppressStartStamp = null;
+        }
+        return;
+      }
+      // Batch contained more frames than our self-caused budget: consume the
+      // budget and treat the extra frame(s) as real scene updates.
+      _suppressTimingCount = 0;
+      _suppressStartStamp = null;
+    }
+
+    if (_awaitingSelfRepaintFrame) {
       return;
     }
+
     markDirty();
   }
 
@@ -609,10 +701,9 @@ class GrassBagWebBackdropController extends ChangeNotifier {
       return false;
     }
 
-    final previous = _snapshot?.image;
+    final previous = _snapshot;
     _generation += 1;
     _lastCaptureMs = DateTime.now().millisecondsSinceEpoch;
-    _suppressNextTiming = true;
     _snapshot = GrassBagWebBackdropSnapshot(
       image: captured,
       hostGlobalOrigin: origin,
@@ -621,42 +712,130 @@ class GrassBagWebBackdropController extends ChangeNotifier {
     );
 
     if (previous != null) {
+      previous.markDisposed();
       _deferredDispose.add(previous);
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        _flushDeferredDisposals();
-      });
     }
 
+    final inActiveFrame =
+        SchedulerBinding.instance.schedulerPhase != SchedulerPhase.idle;
+
     notifyListeners();
+
+    final scheduledSelfRepaint = SchedulerBinding.instance.hasScheduledFrame;
+    _suppressTimingCount =
+        (inActiveFrame ? 1 : 0) + (scheduledSelfRepaint ? 1 : 0);
+    _suppressStartStamp = _suppressTimingCount > 0
+        ? SchedulerBinding.instance.currentSystemFrameTimeStamp
+        : null;
+    if (scheduledSelfRepaint) {
+      _awaitingSelfRepaintFrame = true;
+      final token = ++_selfRepaintToken;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed && _selfRepaintToken == token) {
+          _awaitingSelfRepaintFrame = false;
+          if (_suppressTimingCount == 0) {
+            _suppressStartStamp = null;
+          }
+        }
+      });
+    } else {
+      _awaitingSelfRepaintFrame = false;
+    }
+
+    if (previous != null) {
+      _scheduleDeferredSnapshotRelease(
+        <GrassBagWebBackdropSnapshot>[previous],
+        remainingHops: 1,
+        ensureFrameOnNextHop: false,
+        onDisposed: () => _deferredDispose.remove(previous),
+      );
+    }
+
     return true;
   }
 
-  void _flushDeferredDisposals() {
-    if (_deferredDispose.isEmpty) return;
-    final batch = List<ui.Image>.of(_deferredDispose);
-    _deferredDispose.clear();
-    for (final img in batch) {
-      try {
-        img.dispose();
-      } catch (_) {}
+  static void _scheduleDeferredSnapshotRelease(
+    List<GrassBagWebBackdropSnapshot> batch, {
+    required int remainingHops,
+    required bool ensureFrameOnNextHop,
+    VoidCallback? onDisposed,
+  }) {
+    if (batch.isEmpty) return;
+    if (remainingHops <= 0) {
+      for (final snap in batch) {
+        snap.disposeImage();
+      }
+      onDisposed?.call();
+      return;
+    }
+    final binding = SchedulerBinding.instance;
+    binding.addPostFrameCallback((_) {
+      if (remainingHops == 1) {
+        for (final snap in batch) {
+          snap.disposeImage();
+        }
+        onDisposed?.call();
+      } else {
+        _scheduleDeferredSnapshotRelease(
+          batch,
+          remainingHops: remainingHops - 1,
+          ensureFrameOnNextHop: ensureFrameOnNextHop,
+          onDisposed: onDisposed,
+        );
+        if (ensureFrameOnNextHop) {
+          binding.ensureVisualUpdate();
+        }
+      }
+    });
+    if (remainingHops == 1 && ensureFrameOnNextHop) {
+      binding.ensureVisualUpdate();
     }
   }
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _throttleTimer?.cancel();
     _throttleTimer = null;
     _boundary = null;
-    final img = _snapshot?.image;
+    _suppressTimingCount = 0;
+    _awaitingSelfRepaintFrame = false;
+    _suppressStartStamp = null;
+
+    final batch = <GrassBagWebBackdropSnapshot>[];
+    final current = _snapshot;
     _snapshot = null;
-    if (img != null) {
-      try {
-        img.dispose();
-      } catch (_) {}
+    if (current != null) {
+      current.markDisposed();
+      batch.add(current);
     }
-    _flushDeferredDisposals();
+    if (_deferredDispose.isNotEmpty) {
+      for (final snap in _deferredDispose) {
+        snap.markDisposed();
+        batch.add(snap);
+      }
+      _deferredDispose.clear();
+    }
+
+    // Clear all active listener snapshot references BEFORE calling
+    // super.dispose(), and defer GPU ui.Image disposal across the next
+    // rasterization cycle (using SchedulerBinding post-frame hops with zero
+    // lingering Timers so both production Web overlays and flutter test stay
+    // 100% UAF-free and leak-free).
+    notifyListeners();
     super.dispose();
+
+    if (batch.isNotEmpty) {
+      final phase = SchedulerBinding.instance.schedulerPhase;
+      final inActiveFrame =
+          phase != SchedulerPhase.idle && phase != SchedulerPhase.postFrameCallbacks;
+      _scheduleDeferredSnapshotRelease(
+        batch,
+        remainingHops: inActiveFrame ? 2 : 1,
+        ensureFrameOnNextHop: true,
+      );
+    }
   }
 }
 
@@ -688,6 +867,19 @@ class GrassBagWebBackdropScope extends StatefulWidget {
   final bool registerGlobally;
   final bool enabled;
 
+  /// Test-only override to exercise Web `SchedulerBinding.addTimingsCallback`
+  /// registration/unregistration and idle convergence under headless VM tests.
+  @visibleForTesting
+  static bool? observeFrameTimingsOverrideForTesting;
+
+  static int _activeTimingsObserverCount = 0;
+
+  /// Number of live [GrassBagWebBackdropScope] instances currently registered
+  /// with `SchedulerBinding.addTimingsCallback`.
+  @visibleForTesting
+  static int get debugActiveTimingsObserverCount =>
+      _activeTimingsObserverCount;
+
   static GrassBagWebBackdropController? maybeOf(BuildContext context) {
     final local = context
         .dependOnInheritedWidgetOfExactType<_WebBackdropInherited>()
@@ -704,10 +896,30 @@ class _GrassBagWebBackdropScopeState extends State<GrassBagWebBackdropScope>
     with WidgetsBindingObserver {
   late final GrassBagWebBackdropController _controller;
   int _lastThemeSignature = 0;
+  bool _timingsRegistered = false;
 
-  void _onTimings(List<FrameTiming> _) {
+  bool get _shouldObserveTimings =>
+      (GrassBagWebBackdropScope.observeFrameTimingsOverrideForTesting ??
+          kIsWeb) &&
+      widget.registerGlobally;
+
+  void _syncTimingsCallback() {
+    final want = _shouldObserveTimings;
+    if (want == _timingsRegistered) return;
+    if (want) {
+      SchedulerBinding.instance.addTimingsCallback(_onTimings);
+      _timingsRegistered = true;
+      GrassBagWebBackdropScope._activeTimingsObserverCount += 1;
+    } else {
+      SchedulerBinding.instance.removeTimingsCallback(_onTimings);
+      _timingsRegistered = false;
+      GrassBagWebBackdropScope._activeTimingsObserverCount -= 1;
+    }
+  }
+
+  void _onTimings(List<FrameTiming> timings) {
     if (mounted && widget.enabled) {
-      _controller.onFrameTimingsObserved();
+      _controller.onFrameTimingsObserved(timings);
     }
   }
 
@@ -719,9 +931,7 @@ class _GrassBagWebBackdropScopeState extends State<GrassBagWebBackdropScope>
       minIntervalMs: kIsWeb ? 64 : 16,
     );
     WidgetsBinding.instance.addObserver(this);
-    if (kIsWeb && widget.registerGlobally) {
-      SchedulerBinding.instance.addTimingsCallback(_onTimings);
-    }
+    _syncTimingsCallback();
     unawaited(GrassBagWebLiquidGlassEngine.warmUp());
     if (widget.registerGlobally && widget.enabled) {
       GrassBagWebBackdropRegistry.register(_controller);
@@ -752,9 +962,10 @@ class _GrassBagWebBackdropScopeState extends State<GrassBagWebBackdropScope>
   @override
   void didUpdateWidget(covariant GrassBagWebBackdropScope oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _syncTimingsCallback();
     if (widget.registerGlobally && widget.enabled) {
       GrassBagWebBackdropRegistry.register(_controller);
-    } else if (oldWidget.registerGlobally) {
+    } else if (oldWidget.registerGlobally || !widget.enabled) {
       GrassBagWebBackdropRegistry.unregister(_controller);
     }
     if (widget.enabled && !oldWidget.enabled) {
@@ -772,12 +983,12 @@ class _GrassBagWebBackdropScopeState extends State<GrassBagWebBackdropScope>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    if (kIsWeb && widget.registerGlobally) {
+    if (_timingsRegistered) {
       SchedulerBinding.instance.removeTimingsCallback(_onTimings);
+      _timingsRegistered = false;
+      GrassBagWebBackdropScope._activeTimingsObserverCount -= 1;
     }
-    if (widget.registerGlobally) {
-      GrassBagWebBackdropRegistry.unregister(_controller);
-    }
+    GrassBagWebBackdropRegistry.unregister(_controller);
     _controller.dispose();
     super.dispose();
   }
@@ -965,16 +1176,35 @@ class GrassBagWebLiquidGlass extends StatefulWidget {
 }
 
 class _GrassBagWebLiquidGlassState extends State<GrassBagWebLiquidGlass> {
-  GrassBagWebBackdropController? _backdropCtrl;
+  final ValueNotifier<GrassBagWebBackdropController?> _backdropCtrlNotifier =
+      ValueNotifier<GrassBagWebBackdropController?>(null);
+  bool _listeningToEngine = false;
+
+  void _syncEngineSubscription() {
+    final want = widget.enabled && GrassBagWebLiquidGlassEngine.program == null;
+    if (want && !_listeningToEngine) {
+      unawaited(GrassBagWebLiquidGlassEngine.warmUp());
+      GrassBagWebLiquidGlassEngine.readyListenable
+          .addListener(_onEngineUpdate);
+      _listeningToEngine = true;
+    } else if (!want && _listeningToEngine) {
+      GrassBagWebLiquidGlassEngine.readyListenable
+          .removeListener(_onEngineUpdate);
+      _listeningToEngine = false;
+    }
+  }
+
+  GrassBagWebBackdropController? _resolveBackdropControllerWithoutDepend() {
+    return context
+            .getInheritedWidgetOfExactType<_WebBackdropInherited>()
+            ?.controller ??
+        GrassBagWebBackdropRegistry.current;
+  }
 
   @override
   void initState() {
     super.initState();
-    if (widget.enabled && GrassBagWebLiquidGlassEngine.program == null) {
-      unawaited(GrassBagWebLiquidGlassEngine.warmUp());
-      GrassBagWebLiquidGlassEngine.readyListenable
-          .addListener(_onEngineUpdate);
-    }
+    _syncEngineSubscription();
     GrassBagWebBackdropRegistry.activeListenable
         .addListener(_onRegistryChanged);
   }
@@ -982,41 +1212,44 @@ class _GrassBagWebLiquidGlassState extends State<GrassBagWebLiquidGlass> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncBackdropController();
+    _backdropCtrlNotifier.value = GrassBagWebBackdropScope.maybeOf(context);
   }
 
-  void _syncBackdropController() {
-    final next = GrassBagWebBackdropScope.maybeOf(context);
-    if (identical(next, _backdropCtrl)) return;
-    _backdropCtrl?.removeListener(_onBackdropUpdated);
-    _backdropCtrl = next;
-    _backdropCtrl?.addListener(_onBackdropUpdated);
+  @override
+  void didUpdateWidget(covariant GrassBagWebLiquidGlass oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled != oldWidget.enabled) {
+      _syncEngineSubscription();
+      if (widget.enabled) {
+        _backdropCtrlNotifier.value = _resolveBackdropControllerWithoutDepend();
+      }
+    }
   }
 
   void _onRegistryChanged() {
-    if (!mounted) return;
-    _syncBackdropController();
-    setState(() {});
-  }
-
-  void _onBackdropUpdated() {
-    if (mounted) setState(() {});
+    if (!mounted || !widget.enabled) return;
+    _backdropCtrlNotifier.value = _resolveBackdropControllerWithoutDepend();
   }
 
   void _onEngineUpdate() {
-    GrassBagWebLiquidGlassEngine.readyListenable
-        .removeListener(_onEngineUpdate);
+    if (_listeningToEngine) {
+      GrassBagWebLiquidGlassEngine.readyListenable
+          .removeListener(_onEngineUpdate);
+      _listeningToEngine = false;
+    }
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    GrassBagWebLiquidGlassEngine.readyListenable
-        .removeListener(_onEngineUpdate);
+    if (_listeningToEngine) {
+      GrassBagWebLiquidGlassEngine.readyListenable
+          .removeListener(_onEngineUpdate);
+      _listeningToEngine = false;
+    }
     GrassBagWebBackdropRegistry.activeListenable
         .removeListener(_onRegistryChanged);
-    _backdropCtrl?.removeListener(_onBackdropUpdated);
-    _backdropCtrl = null;
+    _backdropCtrlNotifier.dispose();
     super.dispose();
   }
 
@@ -1029,14 +1262,13 @@ class _GrassBagWebLiquidGlassState extends State<GrassBagWebLiquidGlass> {
     final t = GrassBagTokens.of(context);
     final style = widget.style.tuned(AndroidGlassTuningScope.of(context));
     final program = GrassBagWebLiquidGlassEngine.program;
-    final snapshot = _backdropCtrl?.snapshot;
     final Widget scopedChild = widget.markAsGlassAncestor
         ? KyantGlassAncestorScope(child: widget.child)
         : widget.child;
 
     return _WebLiquidGlassShaderBox(
       program: program,
-      snapshot: snapshot,
+      controllerListenable: _backdropCtrlNotifier,
       style: style,
       borderRadius: widget.borderRadius,
       isCapsule: widget.isCapsule,
@@ -1055,7 +1287,7 @@ class _GrassBagWebLiquidGlassState extends State<GrassBagWebLiquidGlass> {
 class _WebLiquidGlassShaderBox extends SingleChildRenderObjectWidget {
   const _WebLiquidGlassShaderBox({
     required this.program,
-    required this.snapshot,
+    required this.controllerListenable,
     required this.style,
     required this.borderRadius,
     required this.isCapsule,
@@ -1070,7 +1302,7 @@ class _WebLiquidGlassShaderBox extends SingleChildRenderObjectWidget {
   });
 
   final ui.FragmentProgram? program;
-  final GrassBagWebBackdropSnapshot? snapshot;
+  final ValueListenable<GrassBagWebBackdropController?> controllerListenable;
   final KyantLiquidGlassStyle style;
   final BorderRadius borderRadius;
   final bool isCapsule;
@@ -1086,7 +1318,7 @@ class _WebLiquidGlassShaderBox extends SingleChildRenderObjectWidget {
   RenderObject createRenderObject(BuildContext context) {
     return _RenderWebLiquidGlass(
       program: program,
-      snapshot: snapshot,
+      controllerListenable: controllerListenable,
       style: style,
       borderRadius: borderRadius,
       isCapsule: isCapsule,
@@ -1107,7 +1339,7 @@ class _WebLiquidGlassShaderBox extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..program = program
-      ..snapshot = snapshot
+      ..controllerListenable = controllerListenable
       ..style = style
       ..borderRadius = borderRadius
       ..isCapsule = isCapsule
@@ -1124,7 +1356,8 @@ class _WebLiquidGlassShaderBox extends SingleChildRenderObjectWidget {
 class _RenderWebLiquidGlass extends RenderProxyBox {
   _RenderWebLiquidGlass({
     required ui.FragmentProgram? program,
-    required GrassBagWebBackdropSnapshot? snapshot,
+    required ValueListenable<GrassBagWebBackdropController?>
+        controllerListenable,
     required KyantLiquidGlassStyle style,
     required BorderRadius borderRadius,
     required bool isCapsule,
@@ -1137,7 +1370,9 @@ class _RenderWebLiquidGlass extends RenderProxyBox {
     required bool excludeFromBackdrop,
   })  : _program = program,
         _shader = program?.fragmentShader(),
-        _snapshot = snapshot,
+        _controllerListenable = controllerListenable,
+        _controller = controllerListenable.value,
+        _snapshot = controllerListenable.value?.snapshot,
         _style = style,
         _borderRadius = borderRadius,
         _isCapsule = isCapsule,
@@ -1159,11 +1394,68 @@ class _RenderWebLiquidGlass extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  ValueListenable<GrassBagWebBackdropController?> _controllerListenable;
+  GrassBagWebBackdropController? _controller;
   GrassBagWebBackdropSnapshot? _snapshot;
-  set snapshot(GrassBagWebBackdropSnapshot? value) {
-    if (identical(_snapshot, value)) return;
-    _snapshot = value;
-    markNeedsPaint();
+
+  set controllerListenable(
+    ValueListenable<GrassBagWebBackdropController?> value,
+  ) {
+    if (identical(_controllerListenable, value)) return;
+    if (attached) {
+      _controllerListenable.removeListener(_handleControllerLinkChanged);
+    }
+    _controllerListenable = value;
+    if (attached) {
+      _controllerListenable.addListener(_handleControllerLinkChanged);
+    }
+    _handleControllerLinkChanged();
+  }
+
+  void _handleControllerLinkChanged() {
+    final nextCtrl = _controllerListenable.value;
+    if (!identical(_controller, nextCtrl)) {
+      if (attached) {
+        _controller?.removeListener(_handleBackdropChanged);
+      }
+      _controller = nextCtrl;
+      if (attached && nextCtrl != null && !nextCtrl.isDisposed) {
+        nextCtrl.addListener(_handleBackdropChanged);
+      }
+    }
+    _handleBackdropChanged();
+  }
+
+  void _handleBackdropChanged() {
+    final next = _controller?.snapshot;
+    if (identical(_snapshot, next)) return;
+    _snapshot = next;
+    if (attached) {
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _controllerListenable.addListener(_handleControllerLinkChanged);
+    _controller = _controllerListenable.value;
+    final ctrl = _controller;
+    if (ctrl != null && !ctrl.isDisposed) {
+      ctrl.addListener(_handleBackdropChanged);
+    }
+    final next = ctrl?.snapshot;
+    if (!identical(_snapshot, next)) {
+      _snapshot = next;
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  void detach() {
+    _controllerListenable.removeListener(_handleControllerLinkChanged);
+    _controller?.removeListener(_handleBackdropChanged);
+    super.detach();
   }
 
   KyantLiquidGlassStyle _style;
@@ -1266,6 +1558,10 @@ class _RenderWebLiquidGlass extends RenderProxyBox {
 
   @override
   void dispose() {
+    _controllerListenable.removeListener(_handleControllerLinkChanged);
+    _controller?.removeListener(_handleBackdropChanged);
+    _controller = null;
+    _snapshot = null;
     _excludeLayerHandle.layer = null;
     _pathBClipHandle.layer = null;
     _pathBSuperClipHandle.layer = null;
@@ -1413,18 +1709,28 @@ class _RenderWebLiquidGlass extends RenderProxyBox {
     var bgLogicalSize = Size.zero;
     var texelStepX = 1.0;
     var texelStepY = 1.0;
-    ui.Image samplerImage = GrassBagWebLiquidGlassEngine.dummyImage;
+    final dummy = GrassBagWebLiquidGlassEngine.dummyImage;
+    ui.Image samplerImage = dummy;
 
     if (validSnapshot != null && validSnapshot.isValid) {
       try {
-        final widgetGlobal = localToGlobal(Offset.zero);
-        bgOffset = widgetGlobal - validSnapshot.hostGlobalOrigin;
-        bgLogicalSize = validSnapshot.hostLogicalSize;
-        texelStepX = 1.0 / validSnapshot.image.width.toDouble();
-        texelStepY = 1.0 / validSnapshot.image.height.toDouble();
-        samplerImage = validSnapshot.image;
+        final img = validSnapshot.image;
+        final imgW = img.width;
+        final imgH = img.height;
+        if (validSnapshot.isValid && imgW > 1 && imgH > 1) {
+          final widgetGlobal = localToGlobal(Offset.zero);
+          bgOffset = widgetGlobal - validSnapshot.hostGlobalOrigin;
+          bgLogicalSize = validSnapshot.hostLogicalSize;
+          texelStepX = 1.0 / imgW.toDouble();
+          texelStepY = 1.0 / imgH.toDouble();
+          samplerImage = img;
+        }
       } catch (_) {
+        bgOffset = Offset.zero;
         bgLogicalSize = Size.zero;
+        texelStepX = 1.0;
+        texelStepY = 1.0;
+        samplerImage = dummy;
       }
     }
 
@@ -1496,11 +1802,42 @@ class _RenderWebLiquidGlass extends RenderProxyBox {
     shader.setFloat(48, s.regularFieldRadius(size.shortestSide * 0.5));
     shader.setFloat(49, s.regularBodyReads.toDouble());
 
-    shader.setImageSampler(
-      0,
-      samplerImage,
-      filterQuality: ui.FilterQuality.low,
-    );
+    final bindLiveBackdrop = !identical(samplerImage, dummy) &&
+        validSnapshot != null &&
+        validSnapshot.isValid;
+    if (!bindLiveBackdrop && !identical(samplerImage, dummy)) {
+      samplerImage = dummy;
+      shader.setFloat(10, 0.0);
+      shader.setFloat(11, 0.0);
+      shader.setFloat(12, 0.0);
+      shader.setFloat(13, 0.0);
+      shader.setFloat(14, 1.0);
+      shader.setFloat(15, 1.0);
+    }
+
+    try {
+      shader.setImageSampler(
+        0,
+        samplerImage,
+        filterQuality: ui.FilterQuality.low,
+      );
+    } catch (_) {
+      if (!identical(samplerImage, dummy)) {
+        shader.setFloat(10, 0.0);
+        shader.setFloat(11, 0.0);
+        shader.setFloat(12, 0.0);
+        shader.setFloat(13, 0.0);
+        shader.setFloat(14, 1.0);
+        shader.setFloat(15, 1.0);
+        shader.setImageSampler(
+          0,
+          dummy,
+          filterQuality: ui.FilterQuality.low,
+        );
+      } else {
+        rethrow;
+      }
+    }
 
     canvas.drawRect(offset & size, Paint()..shader = shader);
   }
@@ -1726,15 +2063,19 @@ class _GrassBagWebInteractiveGlassSurfaceState
 
   AnimationController? _pressCtrl;
   final ValueNotifier<Offset> _touchPos = ValueNotifier<Offset>(Offset.zero);
+  final ChangeNotifier _bus = ChangeNotifier();
   late Listenable _merged;
 
   void _rebuildMerged() {
-    final items = <Listenable>[_touchPos];
-    if (_pressCtrl != null) items.add(_pressCtrl!);
-    if (widget.materializeAnimation != null) {
-      items.add(widget.materializeAnimation!);
-    }
-    _merged = Listenable.merge(items);
+    final matAnim = widget.materializeAnimation;
+    _merged = matAnim != null
+        ? Listenable.merge(<Listenable>[_bus, _touchPos, matAnim])
+        : Listenable.merge(<Listenable>[_bus, _touchPos]);
+  }
+
+  void _notifyBus() {
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    _bus.notifyListeners();
   }
 
   @override
@@ -1745,8 +2086,8 @@ class _GrassBagWebInteractiveGlassSurfaceState
 
   void _ensurePressCtrl() {
     if (_pressCtrl != null) return;
-    _pressCtrl = AnimationController.unbounded(vsync: this, value: 0.0);
-    _rebuildMerged();
+    _pressCtrl = AnimationController.unbounded(vsync: this, value: 0.0)
+      ..addListener(_notifyBus);
   }
 
   void _animatePress(double target) {
@@ -1773,12 +2114,18 @@ class _GrassBagWebInteractiveGlassSurfaceState
     if (oldWidget.materializeAnimation != widget.materializeAnimation) {
       _rebuildMerged();
     }
+    if (oldWidget.interactiveGlow && !widget.interactiveGlow) {
+      _pressCtrl?.stop();
+      _pressCtrl?.value = 0.0;
+    }
   }
 
   @override
   void dispose() {
+    _pressCtrl?.removeListener(_notifyBus);
     _pressCtrl?.dispose();
     _touchPos.dispose();
+    _bus.dispose();
     super.dispose();
   }
 
@@ -2646,14 +2993,17 @@ class _GrassBagWebLiquidSegmentedControlState
     with SingleTickerProviderStateMixin {
   late final KyantDampedDragController _drag;
 
+  int get _maxIdx => math.max(0, widget.labels.length - 1);
+
   @override
   void initState() {
     super.initState();
+    final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
     _drag = KyantDampedDragController(
       vsync: this,
-      initialValue: widget.selectedIndex.toDouble(),
+      initialValue: safeIdx.toDouble(),
       minValue: 0.0,
-      maxValue: math.max(0, widget.labels.length - 1).toDouble(),
+      maxValue: _maxIdx.toDouble(),
       initialScale: 1.0,
       pressedScale: 1.12,
     );
@@ -2664,10 +3014,19 @@ class _GrassBagWebLiquidSegmentedControlState
   @override
   void didUpdateWidget(covariant GrassBagWebLiquidSegmentedControl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.selectedIndex != widget.selectedIndex && !_dragging) {
+    final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    if (oldWidget.labels.length != widget.labels.length) {
+      _drag.updateRange(
+        0.0,
+        _maxIdx.toDouble(),
+        safeIdx.toDouble(),
+        reduceMotion: reduce,
+      );
+    } else if (oldWidget.selectedIndex != widget.selectedIndex && !_dragging) {
       _drag.updateValue(
-        widget.selectedIndex.toDouble(),
-        reduceMotion: MediaQuery.disableAnimationsOf(context),
+        safeIdx.toDouble(),
+        reduceMotion: reduce,
         trackVelocity: false,
       );
     }
@@ -2723,7 +3082,7 @@ class _GrassBagWebLiquidSegmentedControlState
             onHorizontalDragCancel: () {
               _dragging = false;
               _drag.settleTo(
-                widget.selectedIndex.toDouble(),
+                widget.selectedIndex.clamp(0, count - 1).toDouble(),
                 reduceMotion: MediaQuery.disableAnimationsOf(context),
               );
             },
@@ -2805,7 +3164,9 @@ class _GrassBagWebLiquidSegmentedControlState
                                           widget.labels[i],
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: i == widget.selectedIndex
+                                          style: i ==
+                                                  widget.selectedIndex
+                                                      .clamp(0, count - 1)
                                               ? widget.selectedStyle
                                               : widget.unselectedStyle,
                                         ),

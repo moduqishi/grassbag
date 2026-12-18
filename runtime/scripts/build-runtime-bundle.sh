@@ -519,7 +519,7 @@ EOF
         dshVersion: process.argv[7],
         dshSpec: process.argv[8],
         ...(process.argv[13] ? { engineInstallPolicy: process.argv[13] } : {}),
-        mirrorPrefixes: ['https://gh-proxy.com/', 'https://ghfast.top/'],
+        mirrorPrefixes: ['https://gh-proxy.com/', 'https://gh-proxy.org/'],
         artifacts: {
           baseRootfs: {
             filename: 'base-arm64.gbag',
@@ -550,7 +550,7 @@ node -e "
     gbridgeSha, gbridgeBytes, baseSha, baseBytes, engineSha, engineBytes, engineInstallPolicy, payloadsOnly,
   ] = process.argv.slice(1);
 
-  let mirrorPrefixes = ['https://gh-proxy.com/', 'https://ghfast.top/'];
+  let mirrorPrefixes = ['https://gh-proxy.com/', 'https://gh-proxy.org/'];
   if (fs.existsSync(lockFile)) {
     try {
       const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));

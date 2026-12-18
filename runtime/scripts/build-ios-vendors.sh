@@ -104,7 +104,7 @@ download_with_mirrors() {
   fi
   local candidates=(
     "https://gh-proxy.com/$url"
-    "https://ghfast.top/$url"
+    "https://gh-proxy.org/$url"
     "$url"
   )
   for candidate in "${candidates[@]}"; do

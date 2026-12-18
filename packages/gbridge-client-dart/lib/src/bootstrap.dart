@@ -33,7 +33,7 @@ const String kOfficialDesktopPairingGuideUrl =
 /// Ordered fallback list tried automatically when installing the official `dsh-gbridge` plugin.
 const List<String> kOfficialGbridgeInstallSpecs = [
   kOfficialGbridgeAcceleratedUrl,
-  'https://ghfast.top/https://github.com/moduqishi/grassbag/releases/latest/download/dsh-gbridge.tgz',
+  'https://gh-proxy.org/https://github.com/moduqishi/grassbag/releases/latest/download/dsh-gbridge.tgz',
   kOfficialGbridgeDirectUrl,
 ];
 

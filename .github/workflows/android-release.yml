@@ -455,6 +455,16 @@ jobs:
           test -s "${ios_rt_dir}/gbridge.gbag"
           test ! -e "${ios_rt_dir}/ios-alpine-arm64.gbag"
           test ! -e "${ios_rt_dir}/ios-engine-init.gbag"
+          if ! test -f "${ios_app}/Frameworks/NodeMobile.framework/NodeMobile"; then
+            echo "ERROR: Missing embedded NodeMobile binary at ${ios_app}/Frameworks/NodeMobile.framework/NodeMobile" >&2
+            exit 1
+          fi
+          runner_deps="$(otool -L "${ios_app}/Runner")"
+          if printf '%s\n' "${runner_deps}" | grep -q "NodeMobile.framework"; then
+            echo "ERROR: ${ios_app}/Runner must not eagerly link NodeMobile.framework (preserves PR #237 dlopen-only contract)" >&2
+            printf '%s\n' "${runner_deps}" >&2
+            exit 1
+          fi
 
           mkdir -p "${RUNNER_TEMP}/apple-dist" "${RUNNER_TEMP}/ipa-stage/Payload"
           macos_name="grassbag-v${{ needs.prepare_release.outputs.version }}-macos-arm64.zip"

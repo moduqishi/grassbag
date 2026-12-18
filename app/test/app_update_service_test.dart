@@ -256,7 +256,7 @@ void main() {
       final candidates = buildAppUpdateDownloadCandidateUris(rawApkUrl);
       expect(candidates.map((u) => u.toString()).toList(), [
         'https://gh-proxy.com/$rawApkUrl',
-        'https://ghfast.top/$rawApkUrl',
+        'https://gh-proxy.org/$rawApkUrl',
         'https://cdn.gh-proxy.org/$rawApkUrl',
         'https://hk.gh-proxy.org/$rawApkUrl',
         'https://edgeone.gh-proxy.org/$rawApkUrl',
@@ -282,7 +282,7 @@ void main() {
         'http://192.168.1.9:8000/app.apk',
       ]);
 
-      // Simulate gh-proxy.com failure -> automatic failover to ghfast.top with source label updates
+      // Simulate gh-proxy.com failure -> automatic failover to gh-proxy.org with source label updates
       final tried = <String>[];
       final sources = <String>[];
       final dlService = AppUpdateService(
@@ -296,7 +296,7 @@ void main() {
           onAbortReady,
         }) async {
           tried.add(uri.toString());
-          if (uri.host.contains('gh-proxy')) {
+          if (uri.host == 'gh-proxy.com') {
             throw Exception('timeout');
           }
           return dest;
@@ -310,7 +310,7 @@ void main() {
       expect(saved, '/tmp/test-update.apk');
       expect(tried, [
         'https://gh-proxy.com/$rawApkUrl',
-        'https://ghfast.top/$rawApkUrl',
+        'https://gh-proxy.org/$rawApkUrl',
       ]);
       expect(sources, ['线路一', '线路二']);
     });
@@ -366,7 +366,7 @@ void main() {
               bytesSampled: 256 * 1024,
             );
           }
-          if (host == 'ghfast.top') {
+          if (host == 'gh-proxy.org') {
             return AppUpdateMirrorProbeResult(
               uri: uri,
               label: label,
@@ -700,7 +700,7 @@ void main() {
       await tester.tap(find.text('线路二'));
       await tester.pumpAndSettle();
       expect(find.text('手动指定'), findsOneWidget);
-      expect(container.read(appProvider).appUpdatePreferredMirrorUri, 'https://ghfast.top/$rawApkUrl');
+      expect(container.read(appProvider).appUpdatePreferredMirrorUri, 'https://gh-proxy.org/$rawApkUrl');
 
       ctrl.selectAppUpdateMirror(null);
       await tester.pump(const Duration(seconds: 3));

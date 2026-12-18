@@ -486,7 +486,7 @@ const List<String> kAppUpdateApiMirrorPrefixes = [
 /// Ordered China mirror prefixes tried alongside direct GitHub Releases when benchmarking / downloading APKs.
 const List<String> kAppUpdateDownloadMirrorPrefixes = [
   'https://gh-proxy.com/',
-  'https://ghfast.top/',
+  'https://gh-proxy.org/',
   'https://cdn.gh-proxy.org/',
   'https://hk.gh-proxy.org/',
   'https://edgeone.gh-proxy.org/',
@@ -578,7 +578,7 @@ List<Uri> buildAppUpdateApiCandidateUris(
 }
 
 /// Builds prioritized candidate URIs for APK downloads:
-/// custom mirror (if configured) → `gh-proxy.com` → `ghfast.top` → direct GitHub Releases.
+/// custom mirror (if configured) → `gh-proxy.com` → `gh-proxy.org` → direct GitHub Releases.
 List<Uri> buildAppUpdateDownloadCandidateUris(
   String rawDownloadUrl, {
   String? customMirrorUrl,

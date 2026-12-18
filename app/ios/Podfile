@@ -44,15 +44,18 @@ post_install do |installer|
         config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
       end
       config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386 x86_64'
+      # Keep NodeMobile.framework embedded in Frameworks/ via CocoaPods, but strip eager linker flags
+      # (both -framework and -weak_framework) so dyld never loads NodeMobile (minos 17.0, 61 MB,
+      # 246 C++ static constructors) before main(). GbNodeMobileBridge loads it via dlopen() on demand.
       ldflags = config.build_settings['OTHER_LDFLAGS']
       if ldflags.is_a?(String)
-        config.build_settings['OTHER_LDFLAGS'] = ldflags.gsub('-framework "NodeMobile"', '-weak_framework "NodeMobile"')
+        config.build_settings['OTHER_LDFLAGS'] = ldflags.gsub(/(?:-weak_framework|-framework)\s+"?NodeMobile"?/, '').squeeze(' ').strip
       elsif ldflags.is_a?(Array)
         fixed = []
         idx = 0
         while idx < ldflags.length
-          if ldflags[idx] == '-framework' && ldflags[idx + 1] == '"NodeMobile"'
-            fixed << '-weak_framework' << '"NodeMobile"'
+          if (ldflags[idx] == '-framework' || ldflags[idx] == '-weak_framework') &&
+             (ldflags[idx + 1] == '"NodeMobile"' || ldflags[idx + 1] == 'NodeMobile')
             idx += 2
           else
             fixed << ldflags[idx]
@@ -66,7 +69,7 @@ post_install do |installer|
 
   Dir.glob(File.join(__dir__, 'Pods', 'Target Support Files', '**', '*.xcconfig')).each do |xcconfig_path|
     text = File.read(xcconfig_path)
-    updated = text.gsub('-framework "NodeMobile"', '-weak_framework "NodeMobile"')
+    updated = text.gsub(/\s*(?:-weak_framework|-framework)\s+"?NodeMobile"?/, '')
     File.write(xcconfig_path, updated) if updated != text
   end
 end

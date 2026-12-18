@@ -1,7 +1,11 @@
 import 'dart:convert';
 
+import 'mini_app_theme.dart';
+
 /// Current schema version of the GrassBag UI Adapter & Mini-App declarative protocol.
-const int kGbUiProtocolVersion = 2;
+///
+/// Backward-compatible with v1/v2 packages without explicit `theme` declarations.
+const int kGbUiProtocolVersion = 3;
 
 /// Execution runtime mode of a GrassBag Mini-App package.
 enum GbMiniAppRuntimeKind {
@@ -133,6 +137,7 @@ class GbMiniAppPackage {
     this.subtitle = '',
     this.icon = 'sparkles',
     this.accent = 'teal',
+    this.theme,
     this.version = '1.0.0',
     this.author = 'GrassBag',
     this.builtIn = false,
@@ -154,6 +159,11 @@ class GbMiniAppPackage {
   final String subtitle;
   final String icon;
   final String accent;
+
+  /// Optional declarative theme configuration (defaults via [effectiveTheme] to
+  /// [MiniAppThemeConfig.liquidGlassDefault] with [accent] as fallback).
+  final MiniAppThemeConfig? theme;
+
   final String version;
   final String author;
   final bool builtIn;
@@ -182,6 +192,16 @@ class GbMiniAppPackage {
   bool get importedCopy => id.startsWith('gb-import-');
   bool get requiresSkillConsent => importedCopy || scriptingMeta['_gbAiReview'] == true;
 
+  /// Effective declarative theme configuration for this Mini-App.
+  ///
+  /// Defaults to [MiniAppThemeConfig.liquidGlassDefault] when [theme] is absent,
+  /// while always preserving legacy [accent] as fallback when no explicit
+  /// `theme.accentColor` is set.
+  MiniAppThemeConfig get effectiveTheme =>
+      (theme ?? MiniAppThemeConfig.liquidGlassDefault)
+          .sanitized()
+          .withFallbackAccent(accent);
+
   String get entrySource =>
       files[entryFile] ??
       files['index.tsx'] ??
@@ -198,6 +218,8 @@ class GbMiniAppPackage {
     String? subtitle,
     String? icon,
     String? accent,
+    MiniAppThemeConfig? theme,
+    bool clearTheme = false,
     String? version,
     String? author,
     bool? builtIn,
@@ -219,6 +241,7 @@ class GbMiniAppPackage {
       subtitle: subtitle ?? this.subtitle,
       icon: icon ?? this.icon,
       accent: accent ?? this.accent,
+      theme: clearTheme ? null : (theme ?? this.theme),
       version: version ?? this.version,
       author: author ?? this.author,
       builtIn: builtIn ?? this.builtIn,
@@ -285,6 +308,14 @@ class GbMiniAppPackage {
           if (p.toString().trim().isNotEmpty) p.toString().trim(),
     ];
     final rawMeta = raw['scriptingMeta'];
+    final scriptingMeta =
+        rawMeta is Map ? Map<String, dynamic>.from(rawMeta) : const <String, dynamic>{};
+    final accent = raw['accent']?.toString().trim().isNotEmpty == true
+        ? raw['accent'].toString().trim()
+        : 'teal';
+    final parsedTheme = MiniAppThemeConfig.tryParse(
+      raw['theme'] ?? scriptingMeta['theme'],
+    );
     final initialPageRaw = raw['initialPage']?.toString().trim() ?? '';
     final initialPage = pages.containsKey(initialPageRaw)
         ? initialPageRaw
@@ -303,9 +334,8 @@ class GbMiniAppPackage {
       icon: raw['icon']?.toString().trim().isNotEmpty == true
           ? raw['icon'].toString().trim()
           : 'sparkles',
-      accent: raw['accent']?.toString().trim().isNotEmpty == true
-          ? raw['accent'].toString().trim()
-          : 'teal',
+      accent: accent,
+      theme: parsedTheme,
       version: raw['version']?.toString().trim().isNotEmpty == true
           ? raw['version'].toString().trim()
           : '1.0.0',
@@ -325,7 +355,7 @@ class GbMiniAppPackage {
           : null,
       files: files,
       permissions: permissions,
-      scriptingMeta: rawMeta is Map ? Map<String, dynamic>.from(rawMeta) : const <String, dynamic>{},
+      scriptingMeta: scriptingMeta,
       updatedAtMs: (raw['updatedAtMs'] as num?)?.toInt() ?? 0,
     );
   }
@@ -337,6 +367,7 @@ class GbMiniAppPackage {
         'subtitle': subtitle,
         'icon': icon,
         'accent': accent,
+        if (theme != null) 'theme': theme!.toJson(),
         'version': version,
         'author': author,
         'runtimeKind': runtimeKind.name,

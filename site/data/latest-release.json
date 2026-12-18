@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repo": "moduqishi/grassbag",
-  "generatedAt": "2026-12-18T18:36:36.348Z",
+  "generatedAt": "2026-12-18T19:03:17.720Z",
   "source": "github-api",
   "release": {
     "tagName": "v2.2.4",
@@ -34,7 +34,7 @@
     "macos": {
       "id": "macos",
       "label": "macOS",
-      "arch": "Apple Silicon (arm64)",
+      "arch": "ARM64 (M 系列芯片)",
       "format": "ZIP",
       "requirement": "macOS 12+ · 原生 Swift 液态玻璃桌面端",
       "fileName": "grassbag-v2.2.4+215-macos-arm64.zip",

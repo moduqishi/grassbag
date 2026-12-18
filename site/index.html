@@ -1,681 +1,253 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>GrassBag — 随身 AI 工程工作台</title>
-  <meta name="description" content="把完整 AI 工程工作台装进每一块屏幕：实时插话与 Subagent 拓扑、随身 Pocket IDE 双行号 Diff 与实时正则、AI 3 步造独立原生小程序、Android Siri 级跨应用操控与免 Root 本机 Linux 容器。">
-  <meta name="theme-color" content="#06080C" id="theme-color-meta">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F7F6F3">
+  <title>GrassBag — 跨端原生 AI 开发与个人工作台</title>
+  <meta name="description" content="在手机与平板上运行免 Root Linux 容器、多代理协同写代码、用对话生成原生小程序并接管任意应用。支持 macOS、iOS / iPadOS、Android 与 Web。">
   <link rel="icon" type="image/svg+xml" href="./assets/grassbag-app-icon.svg">
-  <link rel="apple-touch-icon" href="./assets/app-icon-256.png">
+  <link rel="icon" type="image/png" sizes="256x256" href="./assets/app-icon-256.png">
   <link rel="stylesheet" href="./styles.css">
   <script>
     (function () {
       try {
         var saved = localStorage.getItem('grassbag-site-theme');
-        var prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-        var theme = saved === 'light' || saved === 'dark' ? saved : (prefersLight ? 'light' : 'dark');
-        document.documentElement.setAttribute('data-theme', theme);
-        var meta = document.getElementById('theme-color-meta');
-        if (meta) meta.setAttribute('content', theme === 'light' ? '#F8F9FB' : '#06080C');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
       } catch (_) {}
     })();
   </script>
 </head>
 <body>
-  <!-- ============================================================
-       NAVIGATION BAR (Apple / Linear Optical Glass Header + ⌘K Trigger)
-       ============================================================ -->
-  <header class="site-nav" id="site-nav">
-    <div class="nav-inner">
-      <a class="nav-brand" href="#hero" aria-label="GrassBag 首页">
-        <img class="nav-logo" src="./assets/grassbag-app-icon.svg" alt="" width="24" height="24">
-        <span class="nav-brand-name">GrassBag</span>
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="GrassBag 首页">
+        <img class="brand-icon" src="./assets/grassbag-app-icon.svg" alt="GrassBag" width="24" height="24">
+        <span class="brand-name">GrassBag</span>
       </a>
 
-      <nav class="nav-links" aria-label="主导航">
-        <a href="#orchestration">对话与拓扑</a>
-        <a href="#pocket-ide">Pocket IDE</a>
-        <a href="#miniapps">小程序工坊</a>
-        <a href="#phone-control">跨应用操控</a>
-        <a href="#runtime">本机容器</a>
+      <nav class="site-nav" aria-label="主导航">
+        <a href="#workbench">工作台</a>
+        <a href="#miniapps">小程序</a>
+        <a href="#control">操控与虚拟屏</a>
         <a href="#download">下载</a>
       </nav>
 
-      <div class="nav-actions">
-        <button class="cmdk-trigger" id="nav-cmdk-btn" type="button" aria-label="打开全站命令面板" title="打开命令面板 (⌘K)">
-          <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <circle cx="9" cy="9" r="5.5"/>
-            <path d="m13.5 13.5 3.5 3.5"/>
+      <div class="header-actions">
+        <button
+          class="icon-btn"
+          id="themeToggle"
+          type="button"
+          aria-label="切换深浅色主题"
+          title="切换深浅色主题"
+        >
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
           </svg>
-          <span>命令</span>
-          <kbd>⌘K</kbd>
-        </button>
-
-        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="切换浅色或深色外观" title="切换外观">
-          <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4.2"/>
-            <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56"/>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20.2 14.3A8.2 8.2 0 0 1 9.7 3.8a8.2 8.2 0 1 0 10.5 10.5Z"/>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
           </svg>
         </button>
-
-        <a class="nav-cta" href="./app/">在线体验</a>
+        <a class="nav-text-link" href="./app/">在线体验</a>
+        <a class="btn btn-primary btn-sm" href="#download">下载</a>
       </div>
     </div>
   </header>
 
   <main>
-    <!-- ============================================================
-         HERO: Breathing Interactive Panoramic Spatial Workbench
-         (ZERO 3D balls, ZERO fake phone bezels!)
-         ============================================================ -->
-    <section class="hero-section" id="hero">
-      <div class="hero-ambient" aria-hidden="true"></div>
-
-      <div class="hero-header">
-        <a class="hero-release-pill" href="#download">
-          <span class="live-dot"></span>
-          <span id="hero-version-text">GrassBag v2.2.3</span>
-          <span class="pill-sep">·</span>
-          <span>全平台原生免费开源</span>
-        </a>
-
-        <h1 class="hero-title">
-          <span class="title-row">把完整 AI 工程工作台，</span>
-          <span class="title-row title-gradient">优雅装进每一块屏幕。</span>
-        </h1>
-
-        <p class="hero-subtitle">
-          实时插话与 Subagent 并行拓扑、随身 Pocket IDE 双行号 Diff、AI 3 步造独立原生小程序、Android Siri 级跨应用操控与免 Root 本机 Linux 容器。
-        </p>
-
-        <div class="hero-cta-row">
-          <a class="btn-primary magnetic-btn" id="hero-download-btn" href="#download">
-            <span id="hero-download-label">下载最新版</span>
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10 3.5v9.5M6.2 9.5 10 13.3l3.8-3.8M4 16.5h12"/>
-            </svg>
-          </a>
-          <a class="btn-secondary magnetic-btn" href="./app/">
-            <span>在线体验 Web 版</span>
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5 10h10M11 6l4 4-4 4"/>
-            </svg>
-          </a>
-          <button class="hero-cmdk-hint" id="hero-cmdk-btn" type="button">
-            <span>按</span>
-            <kbd>⌘K</kbd>
-            <span>呼出全站命令面板</span>
-          </button>
+    <!-- 1. Hero & Curated Editorial Art Stage -->
+    <section class="hero-section" id="workbench">
+      <div class="container">
+        <div class="hero-copy reveal is-visible">
+          <h1 class="hero-title">把完整开发环境，<br>放进每一块屏幕。</h1>
+          <p class="hero-subtitle">
+            在手机与平板上运行免 Root Linux 容器、多代理协同写代码、用对话生成原生小程序并接管任意应用。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" id="heroDownloadBtn" href="#download">
+              <span id="heroDownloadLabel">下载 macOS 版</span>
+              <span class="btn-arrow" aria-hidden="true">↓</span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="./app/">
+              <span>在浏览器中体验</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+          <p class="hero-meta">
+            <span id="heroVersionText">v2.2.4</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>免费开源</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>支持 macOS、iOS / iPadOS、Android 与 Web</span>
+          </p>
         </div>
-      </div>
 
-      <!-- Panoramic Frameless Living Workbench (Scroll-Driven Perspective Flatten) -->
-      <div class="hero-workbench-wrap">
-        <div class="hero-workbench spotlight-card" id="hero-workbench">
-          <!-- Left Rail: Live Sessions & Workspace Host Status -->
-          <aside class="wb-col wb-sidebar spotlight-sub">
-            <div class="wb-brand-row">
-              <img src="./assets/grassbag-app-icon.svg" alt="" width="20" height="20">
-              <span>GrassBag 工作区</span>
-              <span class="wb-tag">3 个活跃</span>
-            </div>
-
-            <div class="wb-session-list" id="hero-wb-sessions" role="tablist" aria-label="切换全景工作台活跃会话">
-              <button class="wb-session is-active" type="button" role="tab" aria-selected="true" data-wb-session="0">
-                <span class="wb-s-dot is-ok"></span>
-                <div class="wb-s-text">
-                  <strong>重构专注计时器与周报统计</strong>
-                  <span>grassbag-core · 刚刚</span>
-                </div>
-              </button>
-              <button class="wb-session" type="button" role="tab" aria-selected="false" data-wb-session="1">
-                <span class="wb-s-dot is-accent"></span>
-                <div class="wb-s-text">
-                  <strong>Checkpoint 回滚与双行号 Diff</strong>
-                  <span>grassbag-core · 14 分钟前</span>
-                </div>
-              </button>
-              <button class="wb-session" type="button" role="tab" aria-selected="false" data-wb-session="2">
-                <span class="wb-s-dot is-indigo"></span>
-                <div class="wb-s-text">
-                  <strong>AI 生成独立专注周报小程序</strong>
-                  <span>focus-week · 38 分钟前</span>
-                </div>
-              </button>
-            </div>
-
-            <div class="wb-host-footer">
-              <span class="live-dot"></span>
-              <div>
-                <strong>Mac Studio · 增强模式</strong>
-                <span>LAN 加密直连 · 12ms · 断线续传</span>
-              </div>
-            </div>
-          </aside>
-
-          <!-- Center Stage: Live Streaming Code Answer + 37pt Floating Queue Pill -->
-          <div class="wb-col wb-center spotlight-sub">
-            <div class="wb-pane-head">
-              <span class="wb-pane-title" id="wb-center-title">重构专注计时器与周报统计</span>
-              <span class="wb-model-pill">Claude Sonnet 4</span>
-            </div>
-
-            <div class="wb-tool-trace" id="wb-tool-trace">
-              <span><i class="t-ok">✓</i> read_file <code>weekly_report.dart</code></span>
-              <span><i class="t-ok">✓</i> edit_file <code>+18 -4</code></span>
-              <span><i class="t-ok">✓</i> flutter test <code>16/16 passed</code></span>
-            </div>
-
-            <div class="wb-code-card">
-              <div class="wb-code-lang">
-                <span id="wb-code-file">lib/focus/weekly_report.dart</span>
-                <span>Dart · AST 已校验</span>
-              </div>
-              <pre class="wb-code-body" id="wb-code-body"><code><span class="tk-kw">final class</span> <span class="tk-ty">WeeklyFocusReport</span> {
-  <span class="tk-kw">const</span> <span class="tk-ty">WeeklyFocusReport</span>(<span class="tk-kw">this</span>.dailyMinutes, {<span class="tk-kw">this</span>.goal = <span class="tk-num">750</span>});
-  <span class="tk-kw">final</span> <span class="tk-ty">List</span>&lt;<span class="tk-ty">int</span>&gt; dailyMinutes;
-  <span class="tk-kw">final int</span> goal;
-
-  <span class="tk-ty">int</span> <span class="tk-kw">get</span> totalMinutes =&gt; dailyMinutes.<span class="tk-fn">fold</span>(<span class="tk-num">0</span>, (a, b) =&gt; a + b);
-  <span class="tk-ty">double</span> <span class="tk-kw">get</span> completionRate =&gt; (totalMinutes / goal).<span class="tk-fn">clamp</span>(<span class="tk-num">0.0</span>, <span class="tk-num">1.0</span>);
-}</code></pre>
-            </div>
-
-            <!-- 37pt Floating Glass Queue Capsule inside Hero Workbench -->
-            <div class="wb-queue-pill">
-              <span class="wb-q-badge">队列 1 / 3</span>
-              <span class="wb-q-text" id="wb-queue-preview">下一步：把 7 日周报封装成可交互独立小程序并热启动预览</span>
-              <span class="wb-q-live"><i class="live-dot"></i>流式就绪</span>
+        <div class="art-stage hero-stage reveal is-visible" id="heroStage">
+          <div class="art-stage-bar">
+            <span class="stage-caption" id="heroStageCaption">全高贴边双栏工作台 · 平板与桌面端原生界面</span>
+            <div class="segment-pill" role="tablist" aria-label="切换工作台画面">
+              <button
+                class="segment-btn is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-hero-view="workspace"
+              >工作台</button>
+              <button
+                class="segment-btn"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-hero-view="settings"
+              >外观材质</button>
             </div>
           </div>
 
-          <!-- Right Stage: Dual-Gutter Diff Preview + Subagent Green-Dot Live Cluster -->
-          <aside class="wb-col wb-right spotlight-sub">
-            <div class="wb-pane-head">
-              <span class="wb-pane-title">变更审阅 · Subagent</span>
-              <span class="wb-stat-pair"><em class="c-add">+60</em> <em class="c-del">-4</em></span>
-            </div>
-
-            <div class="wb-mini-diff">
-              <div class="wmd-row is-del"><span>41</span><span></span><b>-</b><code>total =&gt; reduce((a,b)=&gt;a+b);</code></div>
-              <div class="wmd-row is-add"><span></span><span>42</span><b>+</b><code>totalMinutes =&gt; fold(0, ...);</code></div>
-              <div class="wmd-row is-add"><span></span><span>43</span><b>+</b><code>completionRate =&gt; clamp(0,1);</code></div>
-            </div>
-
-            <div class="wb-sub-list">
-              <div class="wb-sub-head">
-                <span>并行子代理</span>
-                <span class="c-add">3 路运行中</span>
-              </div>
-              <div class="wb-sub-item">
-                <span class="live-dot"></span>
-                <div>
-                  <strong>架构与协议核查</strong>
-                  <span>DeepSeek R1 · wt/kernel-gate</span>
-                </div>
-              </div>
-              <div class="wb-sub-item">
-                <span class="live-dot"></span>
-                <div>
-                  <strong>边界单测全量回归</strong>
-                  <span>Sonnet 4 · 16/16 passed</span>
-                </div>
-              </div>
-              <div class="wb-sub-item">
-                <span class="live-dot"></span>
-                <div>
-                  <strong>Scripting TSX 离线校验</strong>
-                  <span>Sonnet 4 · 0 违规告警</span>
-                </div>
-              </div>
-            </div>
-          </aside>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================================================
-         STAGE 1: 实时插话、悬浮排队 & Subagent 动态拓扑
-         ============================================================ -->
-    <section class="stage-section stage-alt" id="orchestration">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">输出未完，也能随时插话、<br>排队与并行调度。</h2>
-          <p class="section-lead">AI 正在执行长任务时不必打断重来：点一下注入即时插话转向，用 37pt 悬浮排队条编排后续流水线，并在右侧 Subagent 拓扑树实时跟踪每条隔离分支的日志流。</p>
-        </div>
-
-        <div class="orch-grid spotlight-card reveal">
-          <!-- Left: Live Streaming + Spring Steer Chips + 37pt Queue Bar -->
-          <div class="orch-pane">
-            <div class="pane-head">
-              <span class="live-dot"></span>
-              <span class="pane-title">重构专注计时器与周报统计</span>
-              <span class="pane-meta">Claude Sonnet 4 · 流式输出</span>
-            </div>
-
-            <div class="stream-feed">
-              <div class="msg-bubble msg-user">
-                把专注计时统计拆成独立纯函数服务，补齐 7 日聚合单测并输出可交互周报。
-              </div>
-
-              <div class="msg-ai-card">
-                <div class="trace-line"><i class="t-ok">✓</i><span>读取 <code>lib/focus/timer_service.dart</code>（218 行）</span><em>42ms</em></div>
-                <div class="trace-line"><i class="t-ok">✓</i><span>修改 <code>lib/focus/weekly_report.dart</code>（+18 -4）</span><em>186ms</em></div>
-                <div class="stream-live-line" id="orch-live-reply">
-                  正在编写 <code>WeeklyFocusReport.completionRate</code> 边界保护与单测断言<span class="caret" aria-hidden="true"></span>
-                </div>
-              </div>
-
-              <div class="steer-toast-card" id="orch-steer-card">
-                <span class="steer-label">⚡ 即时插话已融入当前轮次</span>
-                <p id="orch-steer-text">「把 7 日柱状图改成可点击下钻单日明细，并补齐空数组边界单测。」</p>
-              </div>
-            </div>
-
-            <div class="steer-chips" id="steer-chips">
-              <span class="chips-label">点击注入插话：</span>
-              <button class="chip-btn is-active" type="button" data-steer="「把 7 日柱状图改成可点击下钻单日明细，并补齐空数组边界单测。」" data-ack="已吸收插话：补齐单日下钻回调与空数组保护断言">补齐空值单测</button>
-              <button class="chip-btn" type="button" data-steer="「统计结果顺手支持一键导出 CSV 与剪贴板复制反馈。」" data-ack="已吸收插话：追加 exportCsv() 与剪贴板复制提示">追加 CSV 导出</button>
-              <button class="chip-btn" type="button" data-steer="「单测全绿后直接封装为独立专注周报小程序并热重载。」" data-ack="已吸收插话：单测全绿后自动触发 Mini-App v3 封装">顺手造小程序</button>
-            </div>
-
-            <div class="queue-bar">
-              <div class="queue-left">
-                <span class="queue-counter" id="queue-counter">队列 1 / 3</span>
-                <span class="queue-desc" id="queue-text">运行 flutter test test/focus_weekly_test.dart 并确认 16/16 全绿</span>
-              </div>
-              <div class="queue-controls">
-                <button class="q-nav-btn" id="queue-prev" type="button" aria-label="上一条排队任务">‹</button>
-                <button class="q-nav-btn" id="queue-next" type="button" aria-label="下一条排队任务">›</button>
-              </div>
-              <div class="queue-progress"><span id="queue-fill"></span></div>
-            </div>
-          </div>
-
-          <!-- Right: High-Precision SVG Subagent Parallel Topology Tree -->
-          <div class="orch-pane">
-            <div class="pane-head">
-              <span class="pane-title">Subagent 父子并行拓扑</span>
-              <span class="pane-live"><i class="live-dot"></i>3 路并行</span>
-            </div>
-
-            <div class="topo-tree-wrap">
-              <div class="sub-root-node">
-                <span class="node-indicator is-root"></span>
-                <div>
-                  <strong>主代理 · 专注周报重构与封装</strong>
-                  <span>已派发 3 个隔离工作树并行推进</span>
-                </div>
-              </div>
-
-              <svg class="sub-svg-curves" viewBox="0 0 360 58" preserveAspectRatio="none" aria-hidden="true">
-                <path class="curve-base" d="M 180 0 C 180 30, 58 22, 58 58"/>
-                <path class="curve-base" d="M 180 0 C 180 28, 180 28, 180 58"/>
-                <path class="curve-base" d="M 180 0 C 180 30, 302 22, 302 58"/>
-                <path class="curve-pulse is-active" id="sub-pulse-0" d="M 180 0 C 180 30, 58 22, 58 58"/>
-                <path class="curve-pulse" id="sub-pulse-1" d="M 180 0 C 180 28, 180 28, 180 58"/>
-                <path class="curve-pulse" id="sub-pulse-2" d="M 180 0 C 180 30, 302 22, 302 58"/>
-              </svg>
-
-              <div class="sub-children" id="sub-nodes-grid" role="tablist" aria-label="切换 Subagent 实时日志节点">
-                <button class="sub-node is-active" type="button" role="tab" aria-selected="true" data-sub-idx="0">
-                  <div class="sub-node-row"><span class="node-indicator is-warn"></span><strong>架构分析</strong></div>
-                  <span>DeepSeek R1</span>
-                </button>
-                <button class="sub-node" type="button" role="tab" aria-selected="false" data-sub-idx="1">
-                  <div class="sub-node-row"><span class="node-indicator is-ok"></span><strong>单测校验</strong></div>
-                  <span>Sonnet 4</span>
-                </button>
-                <button class="sub-node" type="button" role="tab" aria-selected="false" data-sub-idx="2">
-                  <div class="sub-node-row"><span class="node-indicator is-accent"></span><strong>小程序构建</strong></div>
-                  <span>Sonnet 4</span>
-                </button>
-              </div>
-
-              <div class="sub-terminal" id="sub-terminal">
-                <div class="sub-term-scan" id="sub-term-scan" aria-hidden="true"></div>
-                <div class="sub-term-head">
-                  <span id="sub-tail-title">架构分析 · wt/kernel-gate</span>
-                  <span class="sub-term-ms" id="sub-tail-stat">运行中 · 14.2s</span>
-                </div>
-                <pre class="sub-term-code" id="sub-tail-code">[scan] 检索 app/lib/kernel/agent_kernel_port.dart ...
-[check] KernelCapabilities.subagentStreams 已验证就绪
-[think] 正在校验父子关系树环路保护与 120ms 尾窗节流...</pre>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================================================
-         STAGE 2: 随身 Pocket IDE（双行号 Diff + 真·实时正则搜索 + 交互终端）
-         ============================================================ -->
-    <section class="stage-section" id="pocket-ide">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">随身 Pocket IDE，<br>双行号 Diff 与毫秒级真正则。</h2>
-          <p class="section-lead">点击任意改动行即可弹出浮动「引用此补丁发给 AI」微胶囊；切到正则检索栏可真实键入任意关键词或正则表达式，实时计算命中数与毫秒耗时。</p>
-        </div>
-
-        <div class="ide-bench spotlight-card reveal" id="ide-bench">
-          <div class="ide-top-bar">
-            <div class="ide-tabs" id="ide-tabs" role="tablist" aria-label="切换 Pocket IDE 视图">
-              <button class="ide-tab is-active" type="button" role="tab" aria-selected="true" data-ide-tab="diff0">
-                <span>weekly_report.dart</span><em class="c-add">+18</em><em class="c-del">-4</em>
-              </button>
-              <button class="ide-tab" type="button" role="tab" aria-selected="false" data-ide-tab="diff1">
-                <span>workspace_search_pane.dart</span><em class="c-add">+42</em>
-              </button>
-              <button class="ide-tab" type="button" role="tab" aria-selected="false" data-ide-tab="regex">
-                <span>⌘ 实时正则搜索</span><em class="c-accent" id="ide-tab-regex-ms">1.4 ms</em>
-              </button>
-              <button class="ide-tab" type="button" role="tab" aria-selected="false" data-ide-tab="terminal">
-                <span>&gt;_ 交互终端</span>
-              </button>
-            </div>
-            <div class="ide-meta-right">
-              <span>main</span><span>·</span><span>Checkpoint R4-F2 就绪</span>
-            </div>
-          </div>
-
-          <!-- View 1: Clickable Dual-Line-Number Unified Diff -->
-          <div class="ide-panel is-active" id="ide-panel-diff">
-            <div class="ide-scan-line" id="ide-scan-line" aria-hidden="true"></div>
-            <div class="diff-hunk" id="diff-hunk">@@ -39,7 +39,11 @@ final class WeeklyFocusReport {</div>
-            <div class="diff-table" id="diff-table"></div>
-
-            <div class="diff-action-bar">
-              <span class="diff-selected-label" id="diff-selected-label">weekly_report.dart:42 已选中</span>
-              <div class="diff-action-right">
-                <span class="diff-sent-toast" id="diff-sent-toast">✓ 已附带上下文注入当前对话</span>
-                <button class="diff-quote-btn" id="diff-quote-btn" type="button">💬 引用此补丁发给 AI</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- View 2: REAL Typeable Live RegExp Search -->
-          <div class="ide-panel" id="ide-panel-regex">
-            <div class="regex-toolbar">
-              <div class="regex-input-box">
-                <span class="rx-slash">/</span>
-                <input
-                  class="regex-live-input"
-                  id="regex-live-input"
-                  type="text"
-                  value="LiquidGlass|Shader"
-                  placeholder="输入任意关键词或正则表达式..."
-                  aria-label="实时正则搜索输入框"
-                  autocomplete="off"
-                >
-                <span class="rx-slash">/gi</span>
-                <span class="rx-metrics" id="regex-metrics">1.4 ms · 6 matches</span>
-              </div>
-              <div class="regex-preset-bar" id="regex-presets">
-                <button class="rx-preset is-active" type="button" data-pattern="LiquidGlass|Shader">LiquidGlass|Shader</button>
-                <button class="rx-preset" type="button" data-pattern="WeeklyFocusReport">WeeklyFocusReport</button>
-                <button class="rx-preset" type="button" data-pattern="shouldEmit\(|throttle">shouldEmit\(|throttle</button>
-              </div>
-            </div>
-            <div class="regex-hits" id="regex-hits"></div>
-          </div>
-
-          <!-- View 3: Interactive Quick Terminal -->
-          <div class="ide-panel" id="ide-panel-terminal">
-            <div class="term-cmd-bar" id="term-cmd-bar">
-              <button class="term-cmd-btn is-active" type="button" data-cmd="0">flutter test test/focus_weekly_test.dart</button>
-              <button class="term-cmd-btn" type="button" data-cmd="1">git diff --stat HEAD</button>
-              <button class="term-cmd-btn" type="button" data-cmd="2">dsh status --json</button>
-            </div>
-            <div class="term-output-box">
-              <div class="term-out-head">
-                <span class="live-dot"></span>
-                <span>zsh · ~/grassbag</span>
-                <span class="c-add" id="term-exit-badge">✓ exit 0 · 2.1s</span>
-              </div>
-              <pre class="term-out-pre" id="term-out-pre">$ flutter test test/focus_weekly_test.dart
-00:02 +16: All tests passed!
-✓ 16/16 核心单测通过 · 覆盖率 98.4%</pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================================================
-         STAGE 3: AI 3 步造独立原生 App（1:1 Apple 第一方级活体组件！）
-         ============================================================ -->
-    <section class="stage-section stage-alt" id="miniapps">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">说一句话，<br>长出一款 Apple 第一方级原生 App。</h2>
-          <p class="section-lead">由 Scripting TSX 与声明式双引擎原生驱动。亲自在左侧切换 3 大材质与 5 大主题色，并在右侧体验弹性滚数、4px 拖拽播放条与实时波形、可重排列表及真光学液态玻璃底栏。</p>
-        </div>
-
-        <div class="miniapp-layout reveal">
-          <!-- Left: 3-Step Style & Color Controller -->
-          <div class="miniapp-ctrl-col">
-            <div class="ctrl-group">
-              <div class="ctrl-title">1 · 选择材质预设（320ms 弹簧全局变形）</div>
-              <div class="mat-tabs" id="mini-mat-tabs" role="tablist" aria-label="切换小程序材质预设">
-                <button class="mat-tab is-active" type="button" role="tab" aria-selected="true" data-material="liquid">液态玻璃 Liquid Glass</button>
-                <button class="mat-tab" type="button" role="tab" aria-selected="false" data-material="editorial">杂志暖纸 Editorial</button>
-                <button class="mat-tab" type="button" role="tab" aria-selected="false" data-material="minimal">极简平面 Minimal Flat</button>
-              </div>
-            </div>
-
-            <div class="ctrl-group">
-              <div class="ctrl-title">2 · 切换 Apple 强调色</div>
-              <div class="accent-dots" id="mini-accent-dots" role="radiogroup" aria-label="切换小程序全局强调色">
-                <button class="a-dot is-active" type="button" data-accent="#0A84FF" data-accent-2="#38BDF8" aria-label="蔚蓝" style="--c:#0A84FF"></button>
-                <button class="a-dot" type="button" data-accent="#5E5CE6" data-accent-2="#818CF8" aria-label="靛紫" style="--c:#5E5CE6"></button>
-                <button class="a-dot" type="button" data-accent="#30D158" data-accent-2="#34D399" aria-label="翡翠" style="--c:#30D158"></button>
-                <button class="a-dot" type="button" data-accent="#FF9F0A" data-accent-2="#FBBF24" aria-label="琥珀" style="--c:#FF9F0A"></button>
-                <button class="a-dot" type="button" data-accent="#FF375F" data-accent-2="#FB7185" aria-label="珊瑚" style="--c:#FF375F"></button>
-              </div>
-            </div>
-
-            <div class="ctrl-group">
-              <div class="ctrl-title">3 · 离线静态校验 · 零编译热启动</div>
-              <p class="ctrl-desc">内置现代高级组件库与统一 style 覆写管线（M2-D），AI 生成的小程序自动通过沙盒权限校验，直接调用原生音频、弹性数字、Inset Grouped 列表与持久化分片存储。</p>
-            </div>
-          </div>
-
-          <!-- Right: Living Mini-App Stage with 4 Interactive Star Components -->
-          <div class="miniapp-stage spotlight-card" id="miniapp-stage" data-material="liquid" style="--ma:#0A84FF; --ma2:#38BDF8;">
-            <div class="ma-backdrop-orbs" aria-hidden="true">
-              <span class="orb-1"></span>
-              <span class="orb-2"></span>
-            </div>
-
-            <div class="ma-grid">
-              <!-- Component 1: Apple Health Elastic Rolling Number + 7-Day Focus Chart -->
-              <div class="ma-card ma-health-card">
-                <div class="ma-health-top">
-                  <div>
-                    <span class="ma-eyebrow">Apple Health 级专注统计</span>
-                    <div class="ma-metric-num">
-                      <span id="ma-focus-num">1,284.5</span>
-                      <small>分钟</small>
-                    </div>
-                  </div>
-                  <button class="ma-add-btn" id="ma-plus-btn" type="button">+25 分钟</button>
-                </div>
-                <div class="ma-bars" aria-label="7 日专注柱状图">
-                  <div class="ma-bcol"><span style="--h:54%"></span><label>一</label></div>
-                  <div class="ma-bcol"><span style="--h:72%"></span><label>二</label></div>
-                  <div class="ma-bcol"><span style="--h:60%"></span><label>三</label></div>
-                  <div class="ma-bcol"><span style="--h:82%"></span><label>四</label></div>
-                  <div class="ma-bcol"><span style="--h:68%"></span><label>五</label></div>
-                  <div class="ma-bcol"><span style="--h:90%"></span><label>六</label></div>
-                  <div class="ma-bcol is-today"><span id="ma-today-bar" style="--h:76%"></span><label>今</label></div>
-                </div>
-              </div>
-
-              <!-- Component 2: Apple Music 4px Draggable Scrub Bar + Real Canvas Live Waveform -->
-              <div class="ma-card ma-music-card">
-                <div class="ma-music-head">
-                  <button class="ma-play-toggle" id="ma-play-toggle" type="button" aria-label="播放或暂停音频">❚❚</button>
-                  <div class="ma-track-meta">
-                    <strong>深海专注声景 · Spatial Audio</strong>
-                    <span id="ma-audio-time">04:14 / 14:20</span>
-                  </div>
-                  <canvas class="ma-wave-canvas" id="ma-wave-canvas" width="96" height="32" aria-hidden="true"></canvas>
-                </div>
-                <div class="ma-scrub-wrap">
-                  <input class="ma-scrub-range" id="ma-scrub-range" type="range" min="0" max="860" value="254" aria-label="拖动音频播放进度">
-                </div>
-              </div>
-
-              <!-- Component 3: Apple Reminders Inset Grouped FLIP Reorderable List -->
-              <div class="ma-card ma-reminders-card">
-                <div class="ma-rem-head">
-                  <span>Inset Grouped 可重排清单</span>
-                  <small>点击 ↑↓ 体验 FLIP 弹簧换位</small>
-                </div>
-                <ul class="ma-reorder-list" id="ma-reorder-list">
-                  <li class="ma-rem-row" data-rem-id="a">
-                    <span class="rem-check is-done">✓</span>
-                    <span class="rem-text">核查 Alpine 3.21.3 SHA-256 校验包</span>
-                    <div class="rem-arrows">
-                      <button type="button" data-move="up" aria-label="上移">↑</button>
-                      <button type="button" data-move="down" aria-label="下移">↓</button>
-                    </div>
-                  </li>
-                  <li class="ma-rem-row" data-rem-id="b">
-                    <span class="rem-check"></span>
-                    <span class="rem-text">审阅 Checkpoint 局部回滚 Diff 面板</span>
-                    <div class="rem-arrows">
-                      <button type="button" data-move="up" aria-label="上移">↑</button>
-                      <button type="button" data-move="down" aria-label="下移">↓</button>
-                    </div>
-                  </li>
-                  <li class="ma-rem-row" data-rem-id="c">
-                    <span class="rem-check"></span>
-                    <span class="rem-text">热启动独立专注周报 TSX 小程序</span>
-                    <div class="rem-arrows">
-                      <button type="button" data-move="up" aria-label="上移">↑</button>
-                      <button type="button" data-move="down" aria-label="下移">↓</button>
-                    </div>
-                  </li>
-                </ul>
-              </div>
-            </div>
-
-            <!-- Component 4: Bottom True backdrop-filter Optical Liquid Glass Action Bar -->
-            <div class="ma-glass-dock">
-              <button class="ma-dock-ghost" id="ma-reset-btn" type="button">重置状态</button>
-              <a class="ma-dock-primary" href="./app/">在 Web 版热启动预览 →</a>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================================================
-         STAGE 4: 跨应用 Siri 跑马灯 + 44dp 灵动岛胶囊 + 人工接管 + 可拖拽磁吸虚拟屏小窗
-         ============================================================ -->
-    <section class="stage-section" id="phone-control">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">跨应用接管屏幕，<br>随时插话、接力与画中画监控。</h2>
-          <p class="section-lead">60fps 5 色 Apple Intelligence Siri 有机流光环绕、顶部 44dp 光学液态玻璃胶囊一键切换暖金人工接管或 50dp 零遮挡补充输入；右下角虚拟屏小窗支持真实拖拽并自动磁吸四角。</p>
-        </div>
-
-        <div class="siri-controls-row reveal" id="siri-controls" role="tablist" aria-label="切换跨应用操控三态">
-          <button class="siri-tab is-active" type="button" role="tab" aria-selected="true" data-siri-mode="running">✨ AI 自动操控中</button>
-          <button class="siri-tab" type="button" role="tab" aria-selected="false" data-siri-mode="handover">🤝 AI 请求人工接管</button>
-          <button class="siri-tab" type="button" role="tab" aria-selected="false" data-siri-mode="input">⌨️ 贴底 50dp 玻璃键盘补充条</button>
-        </div>
-
-        <div class="siri-canvas-frame reveal" id="siri-canvas" data-state="running">
-          <div class="siri-ring" aria-hidden="true"></div>
-          <div class="siri-bloom" aria-hidden="true"></div>
-
-          <div class="siri-inner" id="siri-inner">
-            <!-- Top 44dp Dynamic-Island Optical Liquid Glass Capsule -->
-            <div class="island-capsule" id="island-capsule">
-              <div class="island-lead">
-                <span class="island-spinner" aria-hidden="true"></span>
-                <div class="island-copy">
-                  <strong id="island-title">AI 正在跨应用操控 · 筛选评分 4.8+ 并加入购物车</strong>
-                  <span id="island-sub">DSHGo 步骤 3 / 4 · 目标「Pro 主动降噪耳机」</span>
-                </div>
-              </div>
-              <div class="island-btns">
-                <button class="island-handback" id="island-handback" type="button">交还 AI 继续 →</button>
-                <button class="island-circle-btn" id="island-kbd-btn" type="button" aria-label="呼出底部补充输入框" title="呼出补充输入">
-                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="2.5" y="5" width="15" height="10" rx="2"/>
-                    <path d="M5.5 8.5h1M9.5 8.5h1M13.5 8.5h1M6.5 11.8h7"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <!-- Warm-Amber Handover Reason Card (visible in handover state) -->
-            <div class="handover-reason-card" id="handover-reason-card">
-              <span class="handover-icon" aria-hidden="true">⚠</span>
-              <div>
-                <strong>检测到敏感登录或支付验证界面</strong>
-                <p>AI 已安全暂停屏幕点击并将控制权交给你，验证完成后点击上方「交还 AI 继续」即可无缝续跑后续步骤。</p>
-              </div>
-            </div>
-
-            <!-- DSHGo Step Timeline -->
-            <div class="dshgo-timeline">
-              <div class="dsh-step is-done">
-                <span class="dsh-idx">01</span>
-                <div>
-                  <strong>解析跨应用无障碍语义树</strong>
-                  <p>定位 42 个可交互控件，识别搜索栏与商品卡片价格。</p>
-                </div>
-              </div>
-              <div class="dsh-step is-done">
-                <span class="dsh-idx">02</span>
-                <div>
-                  <strong>自动输入检索与条件筛选</strong>
-                  <p>输入「降噪蓝牙耳机 · 顺丰包邮」并点选「评分 4.8+」。</p>
-                </div>
-              </div>
-              <div class="dsh-step is-live" id="dsh-step-3">
-                <span class="dsh-idx">03</span>
-                <div>
-                  <strong id="dsh-step-3-title">正在点击「加入购物车」</strong>
-                  <p id="dsh-step-3-desc">实时监听页面回调，随时响应你的补充指令。</p>
-                </div>
-              </div>
-            </div>
-
-            <!-- Bottom 50dp Optical Glass Keyboard Supplement Bar -->
-            <form class="kbd-supplement-bar" id="kbd-supplement-form">
-              <input
-                class="kbd-input"
-                id="kbd-supplement-input"
-                type="text"
-                value="顺手对比一下两年质保和最终到手价"
-                aria-label="输入补充指令给正在操控手机的 AI"
-                autocomplete="off"
+          <div class="hero-frame-viewport" id="heroParallaxFrame">
+            <div class="hero-screen-stack">
+              <img
+                class="hero-screen is-active"
+                id="heroImgWorkspace"
+                src="./assets/real/real-pad-workspace-light.webp"
+                data-light="./assets/real/real-pad-workspace-light.webp"
+                data-dark="./assets/real/real-pad-workspace-dark.webp"
+                alt="GrassBag 全高贴边双栏工作台界面实拍"
+                width="1440"
+                height="1006"
+                decoding="async"
+                fetchpriority="high"
               >
-              <button class="kbd-send-btn" type="submit">发送补充</button>
-            </form>
-            <div class="kbd-receipt-toast" id="kbd-receipt-toast">✓ 已补充给 AI · 正在调整后续执行计划</div>
+              <img
+                class="hero-screen"
+                id="heroImgSettings"
+                src="./assets/real/real-pad-settings-light.webp"
+                data-light="./assets/real/real-pad-settings-light.webp"
+                data-dark="./assets/real/real-pad-settings-dark.webp"
+                alt="GrassBag 外观与主题光学材质实时调节界面实拍"
+                width="1440"
+                height="1006"
+                decoding="async"
+              >
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-            <!-- REAL Draggable & Corner-Snapping Virtual Screen PiP Window! -->
-            <div class="pip-window" id="pip-window" data-corner="br">
-              <div class="pip-bar" id="pip-drag-handle" title="按住拖拽并自动磁吸四角">
-                <span class="live-dot"></span>
-                <span>虚拟屏画中画</span>
-                <button class="pip-toggle-btn" id="pip-toggle-btn" type="button" aria-label="折叠或展开虚拟屏小窗">—</button>
+    <!-- 2. Asymmetric 12-Col Editorial Narrative: Miniapps & Real Optical Materials -->
+    <section class="section section-bordered" id="miniapps">
+      <div class="container">
+        <div class="editorial-split">
+          <div class="editorial-left reveal">
+            <p class="section-kicker">01 · 小程序引擎</p>
+            <h2 class="section-title">说一句话，<br>生成原生小程序。</h2>
+            <p class="section-lead">
+              告别网页套壳与塑料感界面。在对话中描述你想要的工具，GrassBag 将声明式组件交由本地图形管线实时渲染，呈现细腻的曲边折射与克制排版。
+            </p>
+
+            <div class="feature-list" role="tablist" aria-label="小程序能力展示" aria-orientation="vertical">
+              <button
+                class="feature-item is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                data-miniapp-tab="glass"
+              >
+                <span class="feature-item-title">真实液态玻璃组件</span>
+                <span class="feature-item-desc">由 Impeller Vulkan 管线实时计算的硬件曲边折射，胶囊、音频卡片与悬浮操作栏在任意背景上保持通透清晰。</span>
+              </button>
+
+              <button
+                class="feature-item"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-miniapp-tab="presets"
+              >
+                <span class="feature-item-title">三套原生材质预设</span>
+                <span class="feature-item-desc">内置「液态玻璃」「杂志暖纸」「极简平面」三种视觉体系，并支持单组件样式参数覆写，按场景自由切换。</span>
+              </button>
+
+              <button
+                class="feature-item"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                data-miniapp-tab="workflow"
+              >
+                <span class="feature-item-title">AI 对话三步生成</span>
+                <span class="feature-item-desc">提出想法、实时预览微调、保存为独立应用。同一套代码自动适配浅色与深色界面，随时离线打开使用。</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="editorial-right reveal">
+            <div class="art-stage miniapp-stage">
+              <div class="miniapp-canvas" id="miniappCanvas">
+                <!-- Panel 1: Single crisp real OnePlus glass render (theme-reactive) -->
+                <div class="miniapp-panel is-active" data-miniapp-panel="glass">
+                  <div class="device-shot device-shot-single">
+                    <img
+                      class="real-screen-img"
+                      id="miniappGlassImg"
+                      src="./assets/real/real-miniapp-light.webp"
+                      data-light="./assets/real/real-miniapp-light.webp"
+                      data-dark="./assets/real/real-miniapp-dark.webp"
+                      alt="一加 Ace 3 Pro 真机 Impeller Vulkan 原生液态玻璃小程序界面"
+                      width="900"
+                      height="1980"
+                      decoding="sync"
+                    >
+                  </div>
+                </div>
+
+                <!-- Panel 2: Three presets & real refraction close-up -->
+                <div class="miniapp-panel" data-miniapp-panel="presets">
+                  <div class="device-shot device-shot-single">
+                    <img
+                      class="real-screen-img"
+                      src="./assets/real/real-miniapp-presets-glass.webp"
+                      alt="液态玻璃、杂志暖纸、极简平面三套材质预设与硬件曲边折射特写"
+                      width="900"
+                      height="1980"
+                      decoding="sync"
+                    >
+                  </div>
+                </div>
+
+                <!-- Panel 3: Dual Light/Dark synchronized real renders -->
+                <div class="miniapp-panel" data-miniapp-panel="workflow">
+                  <div class="device-shot-pair">
+                    <div class="device-shot">
+                      <img
+                        class="real-screen-img"
+                        src="./assets/real/real-miniapp-light.webp"
+                        alt="浅色模式下原生小程序实机画面"
+                        width="900"
+                        height="1980"
+                        decoding="sync"
+                      >
+                    </div>
+                    <div class="device-shot device-shot-offset">
+                      <img
+                        class="real-screen-img"
+                        src="./assets/real/real-miniapp-dark.webp"
+                        alt="深色模式下原生小程序实机画面"
+                        width="900"
+                        height="1980"
+                        decoding="sync"
+                      >
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div class="pip-body">
-                <div class="pip-mini-line"><b>后台隔离屏</b><span>1080×2400 · 60fps</span></div>
-                <div class="pip-mini-status">AI 正在后台虚拟屏自动比价，前台刷视频零打扰</div>
-                <div class="pip-drag-tip">按住顶栏可拖拽 · 松手磁吸四角</div>
+
+              <div class="stage-footnote">
+                <span id="miniappCaption">实拍自一加 Ace 3 Pro · Impeller Vulkan 硬件曲边折射渲染</span>
               </div>
             </div>
           </div>
@@ -683,152 +255,309 @@
       </div>
     </section>
 
-    <!-- ============================================================
-         STAGE 5: 免 Root 本机 Linux 容器 ↔ 远程主机发光数据流舞台
-         ============================================================ -->
-    <section class="stage-section stage-alt" id="runtime">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">免 Root 装进本机 Linux，<br>也能 12ms 秒连桌面主机。</h2>
-          <p class="section-lead">出门没电脑时，手机本机 Ubuntu / Alpine 双层容器直接运行完整 CLI 与 Node 工具链；回到桌前一键直连 Mac Studio 或 Linux 开发机，会话与工作区无缝续传。</p>
-
-          <div class="runtime-toggle-bar" id="runtime-tabs" role="tablist" aria-label="切换本机容器与远程直连模式">
-            <button class="rt-tab is-active" type="button" role="tab" aria-selected="true" data-rt-mode="local">离线本机容器模式（免 Root / 免越狱）</button>
-            <button class="rt-tab" type="button" role="tab" aria-selected="false" data-rt-mode="remote">局域网 / 公网直连主机模式</button>
+    <!-- 3. Interactive Theater: Cross-App Control & Background Virtual Display -->
+    <section class="section section-bordered" id="control">
+      <div class="container">
+        <div class="section-header-row reveal">
+          <div class="section-header-main">
+            <p class="section-kicker">02 · 跨应用操控与后台虚拟屏</p>
+            <h2 class="section-title">让 AI 替你操作手机，<br>随时轻声插话或一键接管。</h2>
           </div>
+          <p class="section-header-aside">
+            任务可在独立虚拟屏画中画中静默执行，不打断当前使用；遇到验证码或关键确认自动暂停，操作完成后一键交还继续。
+          </p>
         </div>
 
-        <div class="dual-terminal-stage spotlight-card reveal" id="dual-terminal-stage" data-rt="local">
-          <!-- Left Terminal: On-Device Container -->
-          <div class="arch-card arch-left">
-            <div class="arch-card-head">
-              <span class="live-dot"></span>
-              <strong id="arch-left-title">手机本机 Ubuntu / Alpine 容器</strong>
-              <span class="arch-pill" id="arch-left-pill">免 Root</span>
-            </div>
-            <pre class="arch-code" id="arch-left-code">$ uname -a &amp;&amp; node -v
-Linux grassbag-sandbox 6.1 aarch64 Alpine 3.21.3
-v22.14.0 · git 2.47 · dsh-gbridge 0.2.11
-[local] 127.0.0.1:3080 回环监听就绪 (0.8ms)</pre>
-            <div class="arch-foot">
-              <span>飞行模式可读历史与运行本机工具链</span>
-              <span class="c-add">SHA-256 已验证</span>
+        <div class="underline-tabs reveal" role="tablist" aria-label="操控与虚拟屏真实场景">
+          <button class="u-tab is-active" type="button" role="tab" aria-selected="true" data-control-tab="pip">虚拟屏画中画</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="virtual-takeover">虚拟屏直接触控接管</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="takeover">人工接管与步骤时间线</button>
+          <button class="u-tab" type="button" role="tab" aria-selected="false" data-control-tab="keyboard">贴键盘零遮挡补充输入</button>
+        </div>
+
+        <div class="theater-frame reveal">
+          <div class="theater-visual art-stage">
+            <div class="theater-shot-stack">
+              <div class="theater-panel is-active" data-control-panel="pip">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    id="controlPipImg"
+                    src="./assets/real/real-virtual-pip-light.webp"
+                    data-light="./assets/real/real-virtual-pip-light.webp"
+                    data-dark="./assets/real/real-virtual-pip-dark.webp"
+                    alt="一加真机后台虚拟屏 34dp 同心圆角硬件模糊画中画实拍"
+                    width="900"
+                    height="1880"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="virtual-takeover">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    id="controlVirtualTakeoverImg"
+                    src="./assets/real/real-virtual-takeover-light.webp"
+                    data-light="./assets/real/real-virtual-takeover-light.webp"
+                    data-dark="./assets/real/real-virtual-takeover-dark.webp"
+                    alt="一加真机放大直触虚拟屏滑块验证码接管界面实拍"
+                    width="900"
+                    height="1880"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="takeover">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    src="./assets/real/real-control-takeover.webp"
+                    alt="一加真机跨应用人工接管与步骤时间线硬件模糊面板实拍"
+                    width="608"
+                    height="1248"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
+
+              <div class="theater-panel" data-control-panel="keyboard">
+                <div class="theater-shot">
+                  <img
+                    class="real-screen-img"
+                    src="./assets/real/real-control-keyboard.webp"
+                    alt="一加真机贴键盘 50dp 硬件模糊补充输入条实拍"
+                    width="608"
+                    height="1248"
+                    decoding="sync"
+                  >
+                </div>
+              </div>
             </div>
           </div>
 
-          <!-- Center Optical Fiber SVG Data Stream -->
-          <div class="arch-fiber-col">
-            <div class="fiber-badge">
-              <span class="live-dot"></span>
-              <span id="fiber-status-text">0.8ms · 本机回环零延迟</span>
+          <div class="theater-editorial">
+            <div class="theater-meta-top">
+              <span class="theater-index" id="controlIndex">01 / 04</span>
+              <div class="theater-arrows">
+                <button class="arrow-btn" id="controlPrev" type="button" aria-label="上一张实机画面">←</button>
+                <button class="arrow-btn" id="controlNext" type="button" aria-label="下一张实机画面">→</button>
+              </div>
             </div>
-            <svg class="fiber-svg" viewBox="0 0 220 76" aria-hidden="true">
-              <path class="fiber-track" d="M 4 20 C 66 20, 154 20, 216 20"/>
-              <path class="fiber-track" d="M 4 38 C 72 38, 148 38, 216 38"/>
-              <path class="fiber-track" d="M 4 56 C 66 56, 154 56, 216 56"/>
-              <path class="fiber-beam b1" d="M 4 20 C 66 20, 154 20, 216 20"/>
-              <path class="fiber-beam b2" d="M 216 38 C 148 38, 72 38, 4 38"/>
-              <path class="fiber-beam b3" d="M 4 56 C 66 56, 154 56, 216 56"/>
-            </svg>
-            <span class="fiber-caption" id="fiber-caption">加密帧同步 · 断线自动序列续传</span>
-          </div>
 
-          <!-- Right Terminal: Remote Mac Studio / Linux Host -->
-          <div class="arch-card arch-right">
-            <div class="arch-card-head">
-              <span class="live-dot"></span>
-              <strong id="arch-right-title">本地工作区与分片存储</strong>
-              <span class="arch-pill" id="arch-right-pill">沙盒隔离</span>
+            <div class="theater-copy">
+              <h3 class="theater-title" id="controlTitle">后台独立虚拟屏，不挡前台屏幕</h3>
+              <p class="theater-body" id="controlDesc1">
+                AI 在系统级虚拟显示层中执行目标应用操作，并以同心圆角硬件模糊画中画悬浮在屏幕一角，全程不抢占前台应用焦点。
+              </p>
+              <p class="theater-body" id="controlDesc2">
+                你可以照常处理消息、浏览资料或切换设置，实时观察任务进度，需要时轻点即可展开查看或随时暂停。
+              </p>
             </div>
-            <pre class="arch-code" id="arch-right-code">$ grassbag workspace status
-workspace: ~/grassbag (branch: main)
-checkpoints: 12 snapshots · 局部回滚就绪
-storage: 分片落盘 + 瞬态读保护已启用</pre>
-            <div class="arch-foot">
-              <span id="arch-right-foot">随时一键切换至局域网或公网主机</span>
-              <span class="c-accent" id="arch-right-rtt">在线</span>
-            </div>
+
+            <dl class="theater-specs">
+              <div class="spec-row">
+                <dt id="controlSpec1Key">运行隔离</dt>
+                <dd id="controlSpec1Val">独立虚拟显示层，前台交互零打断</dd>
+              </div>
+              <div class="spec-row">
+                <dt id="controlSpec2Key">界面形态</dt>
+                <dd id="controlSpec2Val">34dp 同心圆角画中画 · 实时硬件模糊</dd>
+              </div>
+            </dl>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ============================================================
-         FINALE: Luxury Spotlight Download Matrix (v2.2.3) + /app/ Banner
-         ============================================================ -->
-    <section class="download-section" id="download">
-      <div class="section-shell">
-        <div class="section-head reveal">
-          <h2 class="section-title">现在，握在手里。</h2>
-          <p class="section-lead" id="release-summary">GrassBag v2.2.3 · 全平台原生开源 · 自动同步最新 GitHub Release</p>
+    <!-- 4. Swiss Typographic Architecture Grid -->
+    <section class="section section-bordered" id="architecture">
+      <div class="container">
+        <div class="section-header-compact reveal">
+          <p class="section-kicker">03 · 工程基座</p>
+          <h2 class="section-title">面向真实开发场景的底层架构。</h2>
         </div>
 
-        <div class="dl-grid reveal" id="download-grid">
-          <article class="dl-card spotlight-card" data-platform="android">
-            <div class="dl-head">
-              <h3>Android</h3>
-              <span class="dl-rec" hidden>为你推荐</span>
-            </div>
-            <p class="dl-desc">arm64-v8a APK · 内置本机 Ubuntu 容器、Siri 流光跨应用操控与虚拟屏小窗</p>
-            <div class="dl-file">
-              <code id="dl-file-android">grassbag-v2.2.3-arm64-v8a.apk</code>
-              <span id="dl-size-android">—</span>
-            </div>
-            <a class="dl-btn" id="dl-link-android" href="https://github.com/moduqishi/grassbag/releases/latest">下载 Android 安装包</a>
+        <div class="swiss-grid reveal">
+          <article class="swiss-cell">
+            <span class="swiss-num">01</span>
+            <h3 class="swiss-title">免 Root 本机容器</h3>
+            <p class="swiss-desc">
+              Android 内置完整 Ubuntu 容器，iOS / iPadOS 提供双层离线沙盒。没有电脑随行，也能就地运行 Git、Node 与完整构建工具链。
+            </p>
           </article>
 
-          <article class="dl-card spotlight-card" data-platform="macos">
-            <div class="dl-head">
-              <h3>macOS</h3>
-              <span class="dl-rec" hidden>为你推荐</span>
-            </div>
-            <p class="dl-desc">Apple Silicon 原生客户端 · 完整桌面三栏工作台与本地 DSH 桥接</p>
-            <div class="dl-file">
-              <code id="dl-file-macos">grassbag-v2.2.3-macos-arm64.zip</code>
-              <span id="dl-size-macos">—</span>
-            </div>
-            <a class="dl-btn" id="dl-link-macos" href="https://github.com/moduqishi/grassbag/releases/latest">下载 macOS 客户端</a>
+          <article class="swiss-cell">
+            <span class="swiss-num">02</span>
+            <h3 class="swiss-title">局域网与公网直连</h3>
+            <p class="swiss-desc">
+              扫码即可配对 Mac 与 Linux 主机，会话历史、代码工作区与交互式终端在桌面端和移动端之间无缝续传。
+            </p>
           </article>
 
-          <article class="dl-card spotlight-card" data-platform="ios">
-            <div class="dl-head">
-              <h3>iOS / iPadOS</h3>
-              <span class="dl-rec" hidden>为你推荐</span>
-            </div>
-            <p class="dl-desc">未签名 IPA · 支持 iOS 17+ 双层本机容器与 AltStore / SideStore / 巨魔自签</p>
-            <div class="dl-file">
-              <code id="dl-file-ios">grassbag-v2.2.3-ios-ipados-unsigned.ipa</code>
-              <span id="dl-size-ios">—</span>
-            </div>
-            <a class="dl-btn" id="dl-link-ios" href="https://github.com/moduqishi/grassbag/releases/latest">下载 iOS / iPadOS IPA</a>
+          <article class="swiss-cell">
+            <span class="swiss-num">03</span>
+            <h3 class="swiss-title">独立内核适配层</h3>
+            <p class="swiss-desc">
+              界面与通用状态不与特定底层内核硬编码耦合，所有协议调用均收敛于独立适配边界，为长期演进与扩展保持开放。
+            </p>
+          </article>
+
+          <article class="swiss-cell">
+            <span class="swiss-num">04</span>
+            <h3 class="swiss-title">全平台免费开源</h3>
+            <p class="swiss-desc">
+              所有平台安装包均由公开 CI 流水线自动构建并附带 SHA-256 校验清单，代码、依赖与权限边界完全透明可审计。
+            </p>
           </article>
         </div>
+      </div>
+    </section>
 
-        <div class="dl-extras reveal">
-          <div class="dl-cli">
-            <span>桌面桥接插件</span>
-            <code>npm i -g dsh-gbridge</code>
-            <button class="copy-btn" id="copy-gbridge-cmd" type="button">复制命令</button>
-          </div>
-          <div class="dl-links">
-            <a id="dl-link-gbridge" href="https://github.com/moduqishi/grassbag/releases/latest">dsh-gbridge.tgz</a>
-            <span aria-hidden="true">·</span>
-            <a id="dl-link-checksums" href="https://github.com/moduqishi/grassbag/releases/latest">SHA-256 校验码</a>
-            <span aria-hidden="true">·</span>
-            <a id="dl-link-releases" href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener">全部历史版本</a>
-          </div>
-        </div>
-
-        <div class="experience-banner spotlight-card reveal" id="experience">
+    <!-- 5. Minimal Commercial Download Matrix & Web Entry -->
+    <section class="section section-bordered" id="download">
+      <div class="container">
+        <div class="download-head reveal">
           <div>
-            <h2>不想安装？在浏览器里，现在就试。</h2>
-            <p>打开即进入完整 GrassBag Web 应用：原汁原味光学液态玻璃引擎、自由配置任意主机与模型、零连接拦截。</p>
+            <p class="section-kicker">04 · 获取 GrassBag</p>
+            <h2 class="section-title">下载与在线体验</h2>
           </div>
-          <a class="btn-primary btn-exp magnetic-btn" href="./app/">
-            <span>启动 GrassBag 在线体验</span>
-            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M5 10h10M11 6l4 4-4 4"/>
-            </svg>
+          <div class="download-head-meta">
+            <span class="release-version-label" id="releaseVersionLabel">当前版本 v2.2.4</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a class="inline-link" id="checksumsLink" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA-256 校验</a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a class="inline-link" id="allReleasesLink" href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener noreferrer">全部版本 ↗</a>
+          </div>
+        </div>
+
+        <div class="download-matrix reveal" id="downloadMatrix">
+          <!-- macOS -->
+          <article class="download-col" data-platform-card="macos">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">macOS</h3>
+                <span class="current-device-tag" data-current-tag="macos" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="macos">macOS 12+ · 原生桌面端</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="macos">ARM64 (M 系列芯片)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="macos">grassbag-v2.2.4+215-macos-arm64.zip</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="macos">16.4 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="macos"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-macos-arm64.zip"
+              >下载 macOS 版 (.zip)</a>
+            </div>
+          </article>
+
+          <!-- iOS / iPadOS -->
+          <article class="download-col" data-platform-card="ios">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">iOS / iPadOS</h3>
+                <span class="current-device-tag" data-current-tag="ios" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="ios">iOS / iPadOS 15+ 远程 · 17+ 本机容器（需自签）</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="ios">arm64 (未签名 IPA)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="ios">grassbag-v2.2.4+215-ios-ipados-unsigned.ipa</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="ios">171.2 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="ios"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-ios-ipados-unsigned.ipa"
+              >下载 iOS / iPadOS 版 (.ipa)</a>
+            </div>
+          </article>
+
+          <!-- Android -->
+          <article class="download-col" data-platform-card="android">
+            <div class="download-col-top">
+              <div class="platform-heading">
+                <h3 class="platform-name">Android</h3>
+                <span class="current-device-tag" data-current-tag="android" hidden>当前设备</span>
+              </div>
+              <p class="platform-req" data-platform-req="android">Android 8.0+ · 内置本机 Ubuntu 容器</p>
+            </div>
+            <div class="download-col-meta">
+              <div class="meta-line">
+                <span class="meta-label">架构</span>
+                <span class="meta-val" data-platform-arch="android">ARM64 (arm64-v8a)</span>
+              </div>
+              <div class="meta-line meta-line-file">
+                <span class="meta-label">安装包</span>
+                <span class="meta-val mono" data-platform-file="android">grassbag-v2.2.4+215-arm64-v8a.apk</span>
+              </div>
+              <div class="meta-line">
+                <span class="meta-label">体积</span>
+                <span class="meta-val tabular" data-platform-size="android">44.9 MB</span>
+              </div>
+            </div>
+            <div class="download-col-action">
+              <a
+                class="btn btn-secondary btn-full"
+                data-platform-link="android"
+                href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-arm64-v8a.apk"
+              >下载 Android 版 (.apk)</a>
+            </div>
+          </article>
+        </div>
+
+        <!-- Companion CLI bar -->
+        <div class="cli-strip reveal">
+          <div class="cli-left">
+            <span class="cli-label">桌面端桥接插件（Mac / Linux）</span>
+            <code class="cli-command" id="gbridgeCmd">npm i -g dsh-gbridge</code>
+          </div>
+          <div class="cli-right">
+            <button class="btn-ghost-sm" id="copyCliBtn" type="button">复制命令</button>
+            <a
+              class="inline-link"
+              id="gbridgePkgLink"
+              href="https://github.com/moduqishi/grassbag/releases/download/v2.2.4/dsh-gbridge.tgz"
+            >离线包 (<span id="gbridgeSize">434 KB</span>)</a>
+          </div>
+        </div>
+
+        <!-- Restrained Full-Width Web App Banner -->
+        <div class="web-entry-bar reveal">
+          <div class="web-entry-copy">
+            <h3 class="web-entry-title">不想安装？直接在浏览器中打开 GrassBag Web</h3>
+            <p class="web-entry-desc">
+              零外部依赖加载，打开即可体验完整对话工作台与远程主机连接。
+            </p>
+          </div>
+          <a class="btn btn-primary btn-lg" href="./app/">
+            <span>启动在线体验</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
           </a>
         </div>
       </div>
@@ -836,48 +565,20 @@ storage: 分片落盘 + 瞬态读保护已启用</pre>
   </main>
 
   <footer class="site-footer">
-    <div class="footer-inner">
+    <div class="container footer-inner">
       <div class="footer-brand">
-        <img src="./assets/brand-mark.svg" alt="" width="20" height="20">
+        <img class="brand-icon" src="./assets/grassbag-app-icon.svg" alt="" width="20" height="20" aria-hidden="true">
         <span>GrassBag</span>
-        <span class="footer-ver" id="footer-version">v2.2.3</span>
+        <span class="footer-muted">· 开源跨端 AI 工作台</span>
       </div>
       <div class="footer-links">
-        <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener">Releases</a>
-        <a href="https://github.com/moduqishi/grassbag/issues" target="_blank" rel="noopener">Issues</a>
         <a href="./app/">在线体验</a>
+        <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a id="footerReleaseLink" href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener noreferrer">发布记录</a>
+        <a href="https://github.com/moduqishi/grassbag/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
       </div>
     </div>
   </footer>
-
-  <!-- ============================================================
-       REAL FULL-SITE ⌘K OPTICAL LIQUID GLASS COMMAND PALETTE
-       ============================================================ -->
-  <div class="cmdk-backdrop" id="cmdk-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-label="全站命令面板">
-    <div class="cmdk-dialog">
-      <div class="cmdk-search-row">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-          <circle cx="9" cy="9" r="5.5"/>
-          <path d="m13.5 13.5 3.5 3.5"/>
-        </svg>
-        <input
-          class="cmdk-input"
-          id="cmdk-input"
-          type="text"
-          placeholder="搜索功能舞台、下载平台、切换外观或启动在线体验..."
-          autocomplete="off"
-        >
-        <button class="cmdk-esc" id="cmdk-close" type="button">ESC</button>
-      </div>
-      <div class="cmdk-list" id="cmdk-list" role="listbox"></div>
-      <div class="cmdk-foot">
-        <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-        <span><kbd>↵</kbd> 执行</span>
-        <span><kbd>ESC</kbd> 关闭</span>
-      </div>
-    </div>
-  </div>
 
   <script src="./app.js" defer></script>
 </body>

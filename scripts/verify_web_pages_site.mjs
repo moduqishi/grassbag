@@ -49,6 +49,37 @@ const EXTERNAL_BLOCKING_TAG_PATTERNS = [
   /@import\s+(?:url\()?["']https?:\/\//i,
 ];
 
+const FORBIDDEN_BRAND_COPY_PATTERNS = [
+  { label: 'Apple', regex: /\bapple\b/i },
+  { label: 'Siri', regex: /\bsiri\b/i },
+  { label: 'iOS 27', regex: /\biOS\s*27\b/i },
+  { label: 'iPadOS 27', regex: /\biPadOS\s*27\b/i },
+  { label: 'WWDC', regex: /\bwwdc\b/i },
+  { label: 'Linear', regex: /\blinear\b/i },
+  { label: 'Raycast', regex: /\braycast\b/i },
+  { label: '炫技', regex: /炫技/ },
+  { label: '电影级', regex: /电影级/ },
+];
+
+function extractVisibleTextFromHtml(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+}
+
+function extractStringLiteralsFromJs(js) {
+  const withoutComments = js
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1 ');
+  const literals = [];
+  for (const m of withoutComments.matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)) {
+    literals.push(m[2]);
+  }
+  return literals.join('\n');
+}
+
 function parseArgs(argv) {
   const args = {
     siteDir: path.join(ROOT_DIR, 'site'),
@@ -220,8 +251,8 @@ function verifySiteDirectory(siteDir, errors) {
       ids.add(m[1]);
     }
 
-    // Verify every internal #anchor and relative href/src
-    for (const m of html.matchAll(/\b(?:href|src)\s*=\s*["']([^"']+)["']/g)) {
+    // Verify every internal #anchor and relative href/src/data-light/data-dark
+    for (const m of html.matchAll(/\b(?:href|src|data-light|data-dark)\s*=\s*["']([^"']+)["']/g)) {
       const target = m[1].trim();
       if (!target || target.startsWith('https://') || target.startsWith('http://') || target.startsWith('mailto:')) {
         continue;
@@ -241,6 +272,35 @@ function verifySiteDirectory(siteDir, errors) {
         if (!fs.existsSync(resolved)) {
           errors.push(`Broken relative asset reference "${target}" in index.html`);
         }
+      }
+    }
+  }
+
+  // Guard against third-party brand name-dropping or hype copy in user-visible text
+  const htmlCopyTargets = ['index.html', '404.html'];
+  for (const rel of htmlCopyTargets) {
+    const abs = path.join(siteDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const rawHtml = fs.readFileSync(abs, 'utf8');
+    const visibleText = extractVisibleTextFromHtml(rawHtml);
+    const attrCopy = [...rawHtml.matchAll(/\b(?:alt|title|aria-label|content|placeholder)\s*=\s*["']([^"']+)["']/gi)]
+      .filter((m) => !/apple-touch-icon|apple-mobile-web-app/i.test(m[0]))
+      .map((m) => m[1])
+      .join('\n');
+    const combined = `${visibleText}\n${attrCopy}`;
+    for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
+      if (regex.test(combined)) {
+        errors.push(`Forbidden brand/hype copy "${label}" found in visible text of site/${rel}`);
+      }
+    }
+  }
+
+  const appJsPath = path.join(siteDir, 'app.js');
+  if (fs.existsSync(appJsPath)) {
+    const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(appJsPath, 'utf8'));
+    for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
+      if (regex.test(jsLiterals)) {
+        errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/app.js`);
       }
     }
   }
@@ -302,6 +362,7 @@ function main() {
   console.log('  ✓ Zero gstatic.com / external blocking CDN references');
   console.log('  ✓ Official GrassBag app icon assets match app/assets/brand/* byte-for-byte');
   console.log('  ✓ All ./app/ online-experience links, internal anchors, and relative assets valid');
+  console.log('  ✓ Zero forbidden brand name-dropping or hype copy in visible site text');
   console.log('  ✓ latest-release.json schema v1 & multi-platform download links valid');
   if (args.distDir) {
     console.log('  ✓ Dual-layer Pages bundle (root showcase + /app/ Flutter Web with base-href /grassbag/app/) valid');

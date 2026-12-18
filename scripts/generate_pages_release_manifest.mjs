@@ -60,7 +60,7 @@ const BUILTIN_FALLBACK = {
     macos: {
       id: 'macos',
       label: 'macOS',
-      arch: 'Apple Silicon (arm64)',
+      arch: 'ARM64 (M 系列芯片)',
       format: 'ZIP',
       requirement: 'macOS 12+ · 原生 Swift 液态玻璃桌面端',
       fileName: 'grassbag-v2.1.9+210-macos-arm64.zip',
@@ -271,7 +271,7 @@ export function normalizeReleasePayload(payload, repo, fallbackManifest) {
           meta: {
             id: 'macos',
             label: 'macOS',
-            arch: 'Apple Silicon (arm64)',
+            arch: 'ARM64 (M 系列芯片)',
             format: 'ZIP',
             requirement: 'macOS 12+ · 原生 Swift 液态玻璃桌面端',
           },

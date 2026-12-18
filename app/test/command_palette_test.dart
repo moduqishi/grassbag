@@ -8,7 +8,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:grassbag/kernel/kernel_models.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';

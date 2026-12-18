@@ -9,13 +9,13 @@ import '../../kernel/agent_kernel_port.dart';
 // Phase 1 default kernel adapter & compatibility symbols for `part 'schema_surface.dart'`.
 // Phase 2 (R3-A2) will inject `AgentKernelPort` from Riverpod/DI and retire these direct imports.
 import '../../kernel/dsh/dsh_kernel_adapter.dart';
-import '../../kernel/dsh/dsh_schema_normalizer.dart';
 import '../../kernel/kernel_models.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/surface_host.dart';
 import '../../ui_adapter/surface_tree.dart';
 import '../common/grassbag_sheets.dart';
+import 'sdui_security.dart';
 
 export '../../kernel/dsh/dsh_schema_normalizer.dart'
     show
@@ -37,17 +37,8 @@ export '../../kernel/kernel_models.dart'
 
 part 'schema_surface.dart';
 
-dynamic _deepCopyDynamic(dynamic src) {
-  if (src is Map) {
-    return <String, dynamic>{
-      for (final e in src.entries) e.key.toString(): _deepCopyDynamic(e.value),
-    };
-  }
-  if (src is List) {
-    return [for (final item in src) _deepCopyDynamic(item)];
-  }
-  return src;
-}
+dynamic _deepCopyDynamic(dynamic src) =>
+    sduiSafeDeepCopy(src, maxDepth: kSduiMaxDepth, maxNodes: 2000);
 
 /// Complete Recursive Kernel-Agnostic Schema Form Renderer driven by [FormFieldSpec] IR.
 ///
@@ -81,6 +72,7 @@ class SchemasteryForm extends StatefulWidget {
     this.viewportPadding = EdgeInsets.zero,
     this.insideGlass = true,
     this.onDirtyChanged,
+    this.nestingDepth = 0,
   });
 
   /// Raw schema payload normalized through [schemaNormalizer] when [fieldSpec] is null.
@@ -122,6 +114,7 @@ class SchemasteryForm extends StatefulWidget {
   final EdgeInsets viewportPadding;
   final bool insideGlass;
   final ValueChanged<bool>? onDirtyChanged;
+  final int nestingDepth;
 
   @override
   State<SchemasteryForm> createState() => _SchemasteryFormState();
@@ -133,6 +126,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   late Map<String, dynamic> _projectedSchemaMap;
   bool _dirty = false;
   int _editSeq = 0;
+  int _saveGeneration = 0;
   bool _saving = false;
   bool _jsonMode = false;
   bool _userToggledJsonMode = false;
@@ -142,6 +136,8 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   final Map<String, String> _fieldErrors = <String, String>{};
   final Map<String, String> _pendingFieldErrors = <String, String>{};
   Timer? _jsonValidateTimer;
+  Timer? _copiedErrorTimer;
+  Timer? _pendingSheetTimer;
   final Map<String, Timer> _numValidateTimers = <String, Timer>{};
   final TextEditingController _jsonCtrl = TextEditingController();
   final FocusNode _jsonFocusNode = FocusNode();
@@ -151,8 +147,14 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
       widget.schemaNormalizer ?? _kernel.schemaNormalizer;
 
   void _syncRootSpec() {
-    _rootSpec = widget.fieldSpec ?? _normalizer.normalizeToFieldSpec(widget.schema);
-    _projectedSchemaMap = _rootSpec.toNormalizedSchemaMap();
+    try {
+      _rootSpec =
+          widget.fieldSpec ?? _normalizer.normalizeToFieldSpec(widget.schema);
+      _projectedSchemaMap = _rootSpec.toNormalizedSchemaMap();
+    } catch (_) {
+      _rootSpec = const FormFieldSpec(kind: FormFieldKind.any);
+      _projectedSchemaMap = const <String, dynamic>{};
+    }
   }
 
   void _cancelAllNumValidateTimers() {
@@ -178,10 +180,21 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   @override
   void didUpdateWidget(covariant SchemasteryForm oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.schema != widget.schema ||
+    final schemaChanged = oldWidget.schema != widget.schema ||
         oldWidget.fieldSpec != widget.fieldSpec ||
         oldWidget.kernel != widget.kernel ||
-        oldWidget.schemaNormalizer != widget.schemaNormalizer) {
+        oldWidget.schemaNormalizer != widget.schemaNormalizer ||
+        oldWidget.namespaceId != widget.namespaceId;
+    if (schemaChanged) {
+      _saveGeneration++;
+      _saving = false;
+      _saveError = null;
+      _copiedError = false;
+      _copiedErrorTimer?.cancel();
+      _cancelAllNumValidateTimers();
+      _jsonValidateTimer?.cancel();
+      _pendingFieldErrors.clear();
+      _fieldErrors.clear();
       _syncRootSpec();
       final hasStruct = _hasStructuredProperties();
       if (hasStruct && _jsonMode && !_userToggledJsonMode) {
@@ -195,6 +208,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     if (oldWidget.initialValues != widget.initialValues && !_dirty) {
       _values = _deepCopyMap(widget.initialValues);
       _cancelAllNumValidateTimers();
+      _jsonValidateTimer?.cancel();
       _pendingFieldErrors.clear();
       _fieldErrors.clear();
       if (_jsonMode && !_jsonFocusNode.hasFocus) _syncJsonText();
@@ -203,7 +217,10 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
 
   @override
   void dispose() {
+    _saveGeneration++;
     _jsonValidateTimer?.cancel();
+    _copiedErrorTimer?.cancel();
+    _pendingSheetTimer?.cancel();
     _cancelAllNumValidateTimers();
     _jsonFocusNode.dispose();
     _jsonCtrl.dispose();
@@ -223,7 +240,18 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   }
 
   void _syncJsonText({bool force = false}) {
-    final nextText = const JsonEncoder.withIndent('  ').convert(_values);
+    _jsonValidateTimer?.cancel();
+    String nextText;
+    try {
+      final safe = sduiToJsonEncodable(
+        _values,
+        maxDepth: kSduiMaxDepth,
+        maxNodes: 2000,
+      );
+      nextText = const JsonEncoder.withIndent('  ').convert(safe);
+    } catch (_) {
+      nextText = '{}';
+    }
     if (force || (!_jsonFocusNode.hasFocus && _jsonCtrl.text != nextText)) {
       _jsonCtrl.text = nextText;
     }
@@ -231,7 +259,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   }
 
   Map<String, dynamic> _deepCopyMap(Map<String, dynamic> src) {
-    return Map<String, dynamic>.from(_deepCopyDynamic(src) as Map);
+    return sduiToStringKeyMap(_deepCopyDynamic(src));
   }
 
   dynamic _readPath(List<String> path, dynamic fallback) {
@@ -258,7 +286,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     bool removeIfNull = false,
     bool rebuild = true,
   }) {
-    if (widget.readOnly || !mounted) return;
+    if (widget.readOnly || !mounted || path.isEmpty) return;
     void applyMutation() {
       _setDirty(true);
       _editSeq++;
@@ -268,7 +296,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
         final seg = path[i];
         if (cur[seg] is! Map<String, dynamic>) {
           cur[seg] = cur[seg] is Map
-              ? Map<String, dynamic>.from(cur[seg] as Map)
+              ? sduiToStringKeyMap(cur[seg])
               : <String, dynamic>{};
         }
         cur = cur[seg] as Map<String, dynamic>;
@@ -318,7 +346,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
           setState(() => _jsonParseError = '根节点必须为 JSON 对象 ({ ... })');
           return;
         }
-        _values = _deepCopyMap(Map<String, dynamic>.from(parsed));
+        _values = _deepCopyMap(sduiToStringKeyMap(parsed));
         _jsonParseError = null;
       } catch (e) {
         setState(() => _jsonParseError = 'JSON 语法错误：$e');
@@ -332,9 +360,12 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     }
     HapticFeedback.lightImpact();
     final seqAtSave = _editSeq;
+    final genAtSave = _saveGeneration;
     setState(() {
       _saving = true;
       _saveError = null;
+      _copiedError = false;
+      _copiedErrorTimer?.cancel();
     });
     String? err;
     try {
@@ -342,7 +373,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     } catch (e) {
       err = e.toString();
     } finally {
-      if (mounted) {
+      if (mounted && genAtSave == _saveGeneration) {
         setState(() {
           _saving = false;
           if (err == null) {
@@ -366,6 +397,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   void _selectEditorMode(int idx) {
     if (idx == 1 && !_jsonMode) {
       _cancelAllNumValidateTimers();
+      _jsonValidateTimer?.cancel();
       _pendingFieldErrors.clear();
       _fieldErrors.clear();
       _syncJsonText(force: true);
@@ -378,9 +410,10 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
         final parsed = jsonDecode(_jsonCtrl.text);
         if (parsed is Map) {
           _cancelAllNumValidateTimers();
+          _jsonValidateTimer?.cancel();
           _pendingFieldErrors.clear();
           setState(() {
-            _values = _deepCopyMap(Map<String, dynamic>.from(parsed));
+            _values = _deepCopyMap(sduiToStringKeyMap(parsed));
             _fieldErrors.clear();
             _jsonParseError = null;
             _userToggledJsonMode = true;
@@ -418,6 +451,8 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     final tree = _schemaSurface(
       widget,
       _projectedSchemaMap,
+      kernel: _kernel,
+      normalizer: _normalizer,
       read: _readPath,
       options: _lookupDynamicOptions,
       dirty: _dirty,
@@ -523,7 +558,8 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                       onTap: () {
                         Clipboard.setData(ClipboardData(text: _saveError!));
                         setState(() => _copiedError = true);
-                        Future<void>.delayed(const Duration(milliseconds: 1400), () {
+                        _copiedErrorTimer?.cancel();
+                        _copiedErrorTimer = Timer(const Duration(milliseconds: 1400), () {
                           if (mounted) setState(() => _copiedError = false);
                         });
                       },
@@ -684,9 +720,11 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     BuildContext context,
     List<FormFieldSpec> variants,
   ) {
+    if (variants.isEmpty) return const [];
     final t = GrassBagTokens.of(context);
     final (discKey, variantLabels) = _resolveVariantLabels(variants);
-    final activeIdx = _resolveActiveVariantIndex(variants, discKey, _values);
+    final activeIdx =
+        _resolveActiveVariantIndex(variants, discKey, _values).clamp(0, variants.length - 1);
     final activeVariant = variants[activeIdx];
     final discTitle = discKey != null
         ? _normalizer.resolveFieldTitle(discKey)
@@ -759,20 +797,49 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     BuildContext context,
     FormFieldSpec objectSpec,
   ) {
+    final t = GrassBagTokens.of(context);
     final sections = _normalizer.buildSections(objectSpec);
-    return [
-      for (final section in sections)
+    final budget = SduiRenderBudget(maxNodes: kSduiMaxNodes);
+    final out = <Widget>[];
+    var truncated = false;
+    for (final section in sections) {
+      if (budget.isExhausted) {
+        truncated = true;
+        break;
+      }
+      final children = <Widget>[];
+      for (final field in section.fields) {
+        if (!budget.tryConsume()) {
+          truncated = true;
+          break;
+        }
+        children.add(
+          _buildField(context, [...section.pathPrefix, field.key], field),
+        );
+      }
+      if (children.isEmpty) continue;
+      out.add(
         Padding(
           padding: const EdgeInsets.only(bottom: 14),
           child: _buildFormSection(
             header: section.title,
-            children: [
-              for (final field in section.fields)
-                _buildField(context, [...section.pathPrefix, field.key], field),
-            ],
+            children: children,
           ),
         ),
-    ];
+      );
+    }
+    if (truncated) {
+      out.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14, left: 4),
+          child: Text(
+            '（表单字段数量超过上限，其余字段已省略，可切换至 JSON 源码查看）',
+            style: TextStyle(fontSize: 12, color: t.text3),
+          ),
+        ),
+      );
+    }
+    return out;
   }
 
   Widget _buildFormSection({String? header, required List<Widget> children}) {
@@ -787,6 +854,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     List<String> path,
     FormFieldSpec spec,
   ) {
+    if (path.isEmpty) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
     final key = path.last;
     final title = spec.title.isNotEmpty
@@ -1071,16 +1139,18 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
 
     // 6. Number / Integer
     if (spec.isNumeric) {
-      final rawMin = spec.minimum?.toDouble();
-      final rawMax = spec.maximum?.toDouble();
-      final isBoundedSlider =
-          rawMin != null && rawMax != null && rawMax > rawMin && (rawMax - rawMin) <= 100;
-      if (isBoundedSlider) {
-        final rawNum = current is num
-            ? current.toDouble()
-            : double.tryParse(current?.toString() ?? '');
-        final numCur = (rawNum != null && rawNum.isFinite ? rawNum : rawMin).clamp(rawMin, rawMax);
-        final isInt = spec.kind == FormFieldKind.integer || spec.step == 1.0;
+      final isInt = spec.kind == FormFieldKind.integer || spec.step == 1.0;
+      final sliderBounds = sduiResolveSliderBounds(
+        minimum: spec.minimum,
+        maximum: spec.maximum,
+        isInteger: isInt,
+      );
+      if (sliderBounds != null) {
+        final numCur = sduiClampSliderValue(
+          current,
+          min: sliderBounds.min,
+          max: sliderBounds.max,
+        );
         return Padding(
           padding: const EdgeInsets.fromLTRB(15, 12, 15, 8),
           child: Column(
@@ -1118,29 +1188,43 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
               const SizedBox(height: 4),
               SizedBox(
                 width: double.infinity,
-                child: () {
-                  final divs = (rawMax - rawMin).round();
-                  return GrassBagGlassSlider(
-                    value: numCur,
-                    min: rawMin,
-                    max: rawMax,
-                    divisions: isInt && divs > 0 && divs <= 100 ? divs : null,
-                    tier: widget.tier,
-                    activeColor: t.primary,
-                    onChanged: widget.readOnly
-                        ? null
-                        : (v) => _writePath(
-                              path,
-                              isInt ? v.round() : double.parse(v.toStringAsFixed(2)),
-                            ),
-                  );
-                }(),
+                child: GrassBagGlassSlider(
+                  value: numCur,
+                  min: sliderBounds.min,
+                  max: sliderBounds.max,
+                  divisions: sliderBounds.divisions,
+                  tier: widget.tier,
+                  activeColor: t.primary,
+                  onChanged: widget.readOnly
+                      ? null
+                      : (v) {
+                          if (!v.isFinite) return;
+                          final clamped = v
+                              .clamp(sliderBounds.min, sliderBounds.max)
+                              .toDouble();
+                          _writePath(
+                            path,
+                            isInt
+                                ? clamped.round()
+                                : double.parse(clamped.toStringAsFixed(2)),
+                          );
+                        },
+                ),
               ),
             ],
           ),
         );
       }
 
+      final rawMin = spec.minimum?.toDouble();
+      final rawMax = spec.maximum?.toDouble();
+      var safeMin = (rawMin != null && rawMin.isFinite) ? rawMin : null;
+      var safeMax = (rawMax != null && rawMax.isFinite) ? rawMax : null;
+      if (safeMin != null && safeMax != null && safeMin > safeMax) {
+        // Ignore inverted/malformed min > max bounds rather than locking out all edits.
+        safeMin = null;
+        safeMax = null;
+      }
       final numPathKey = path.join('.');
       final rawInValues = _readPath(path, null);
       final fieldErr = _fieldErrors[numPathKey];
@@ -1202,10 +1286,10 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 String? pendingErr;
                 if (parsed == null) {
                   pendingErr = '$title 需要有效的${isIntegerField ? '整数' : '数字'}';
-                } else if (rawMin != null && parsed < rawMin) {
-                  pendingErr = '$title 不能小于 $rawMin';
-                } else if (rawMax != null && parsed > rawMax) {
-                  pendingErr = '$title 不能大于 $rawMax';
+                } else if (safeMin != null && parsed < safeMin) {
+                  pendingErr = '$title 不能小于 $safeMin';
+                } else if (safeMax != null && parsed > safeMax) {
+                  pendingErr = '$title 不能大于 $safeMax';
                 }
                 if (pendingErr == null) {
                   _pendingFieldErrors.remove(numPathKey);
@@ -1250,7 +1334,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
       final isAltConst = spec.altConsts.any((c) => rawCur == c);
       Widget buildStructuredBody() {
         if (spec.kind == FormFieldKind.object && spec.properties.isNotEmpty) {
-          final mapVal = current is Map ? Map<String, dynamic>.from(current) : <String, dynamic>{};
+          final mapVal = current is Map ? sduiToStringKeyMap(current) : <String, dynamic>{};
           return Padding(
             padding: const EdgeInsets.fromLTRB(15, 0, 15, 12),
             child: Row(
@@ -1347,7 +1431,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
 
     // 7. Nested Object (recursive!)
     if (spec.kind == FormFieldKind.object && spec.properties.isNotEmpty) {
-      final mapVal = current is Map ? Map<String, dynamic>.from(current) : <String, dynamic>{};
+      final mapVal = current is Map ? sduiToStringKeyMap(current) : <String, dynamic>{};
       return Padding(
         padding: const EdgeInsets.fromLTRB(15, 12, 15, 12),
         child: Column(
@@ -1495,10 +1579,11 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     final t = GrassBagTokens.of(context);
     final variants = spec.variants;
     if (variants.isEmpty) return const SizedBox.shrink();
-    final curMap = current is Map ? Map<String, dynamic>.from(current) : <String, dynamic>{};
+    final curMap = current is Map ? sduiToStringKeyMap(current) : <String, dynamic>{};
 
     final (discKey, variantLabels) = _resolveVariantLabels(variants);
-    final activeIdx = _resolveActiveVariantIndex(variants, discKey, curMap);
+    final activeIdx =
+        _resolveActiveVariantIndex(variants, discKey, curMap).clamp(0, variants.length - 1);
     final activeVariant = variants[activeIdx];
 
     return Padding(
@@ -1531,7 +1616,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                     if (curMap.isNotEmpty) return curMap;
                     final def = activeVariant.buildDefaultValue();
                     return def is Map
-                        ? Map<String, dynamic>.from(def)
+                        ? sduiToStringKeyMap(def)
                         : <String, dynamic>{};
                   }(),
                   pathPrefix: path,
@@ -1566,7 +1651,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                     final target = variants[i];
                     final fresh = target.buildDefaultValue();
                     final nextMap = fresh is Map
-                        ? Map<String, dynamic>.from(fresh)
+                        ? sduiToStringKeyMap(fresh)
                         : <String, dynamic>{};
                     for (final prop in target.properties) {
                       if (prop.kind == FormFieldKind.constant) {
@@ -1597,6 +1682,8 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     final t = GrassBagTokens.of(context);
     final itemSpec = spec.itemSpec ?? const FormFieldSpec(kind: FormFieldKind.string);
     final list = current is List ? List<dynamic>.from(current) : <dynamic>[];
+    final visibleCount = list.length > kSduiMaxNodes ? kSduiMaxNodes : list.length;
+    final truncatedItems = list.length - visibleCount;
 
     // Case A: array<object> / array<oneOf>
     if (itemSpec.kind == FormFieldKind.object || itemSpec.kind == FormFieldKind.oneOf) {
@@ -1631,15 +1718,15 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
                 child: Text('暂无条目，点击下方按钮添加', style: TextStyle(fontSize: 12.5, color: t.text3)),
               )
-            else
-              for (var i = 0; i < list.length; i++)
+            else ...[
+              for (var i = 0; i < visibleCount; i++)
                 _ComplexEntryTile(
                   title: _summarizeObjectItem(list[i], fallback: '条目 #${i + 1}'),
                   subtitle: _summarizeObjectMeta(list[i]),
                   deleteConfirmMessage: _kernel.formatDeleteEntryMessage(),
                   onTap: () {
                     final itemMap = list[i] is Map
-                        ? Map<String, dynamic>.from(list[i] as Map)
+                        ? sduiToStringKeyMap(list[i])
                         : <String, dynamic>{};
                     _openNestedObjectSheet(
                       context,
@@ -1664,6 +1751,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                   onDelete: widget.readOnly
                       ? null
                       : () {
+                          if (!mounted || widget.readOnly) return;
                           final rawCur = _readRawPath(path);
                           final next = rawCur is List
                               ? List<dynamic>.from(rawCur)
@@ -1674,6 +1762,15 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                           }
                         },
                 ),
+              if (truncatedItems > 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '（条目超过上限，已省略其余 $truncatedItems 项）',
+                    style: TextStyle(fontSize: 11.5, color: t.text3),
+                  ),
+                ),
+            ],
             if (!widget.readOnly) ...[
               const SizedBox(height: 8),
               Row(
@@ -1863,6 +1960,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
           if (!widget.readOnly && (itemEnums.isEmpty || itemSpec.allowCustom)) ...[
             const SizedBox(height: 9),
             _QuickAddChipInput(
+              key: ValueKey('${path.join('.')}_array_quick_add'),
               placeholder: isNumericItem ? '输入数值后点击添加…' : '输入后点击添加…',
               numeric: isNumericItem,
               onAdd: (val) {
@@ -1898,7 +1996,9 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
   ) {
     final t = GrassBagTokens.of(context);
     final valSpec = spec.valueSpec ?? const FormFieldSpec(kind: FormFieldKind.string);
-    final map = current is Map ? Map<String, dynamic>.from(current) : <String, dynamic>{};
+    final map = current is Map ? sduiToStringKeyMap(current) : <String, dynamic>{};
+    final visibleEntries = map.entries.take(kSduiMaxNodes).toList(growable: false);
+    final truncatedEntries = map.length - visibleEntries.length;
 
     // Case A: dict<object> / dict<oneOf>
     if (valSpec.kind == FormFieldKind.object || valSpec.kind == FormFieldKind.oneOf) {
@@ -1932,15 +2032,15 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
                 child: Text('暂未配置任何条目，点击下方新增', style: TextStyle(fontSize: 12.5, color: t.text3)),
               )
-            else
-              for (final entry in map.entries)
+            else ...[
+              for (final entry in visibleEntries)
                 _ComplexEntryTile(
                   title: entry.key,
                   subtitle: _summarizeObjectMeta(entry.value),
                   deleteConfirmMessage: _kernel.formatDeleteEntryMessage(),
                   onTap: () {
                     final itemMap = entry.value is Map
-                        ? Map<String, dynamic>.from(entry.value as Map)
+                        ? sduiToStringKeyMap(entry.value)
                         : <String, dynamic>{};
                     _openNestedObjectSheet(
                       context,
@@ -1952,7 +2052,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                       onApply: (updated) {
                         final rawCur = _readRawPath(path);
                         final next = rawCur is Map
-                            ? Map<String, dynamic>.from(rawCur)
+                            ? sduiToStringKeyMap(rawCur)
                             : Map<String, dynamic>.from(map);
                         next[entry.key] = updated;
                         _writePath(path, next);
@@ -1962,14 +2062,24 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                   onDelete: widget.readOnly
                       ? null
                       : () {
+                          if (!mounted || widget.readOnly) return;
                           final rawCur = _readRawPath(path);
                           final next = rawCur is Map
-                              ? Map<String, dynamic>.from(rawCur)
+                              ? sduiToStringKeyMap(rawCur)
                               : Map<String, dynamic>.from(map);
                           next.remove(entry.key);
                           _writePath(path, next);
                         },
                 ),
+              if (truncatedEntries > 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '（条目超过上限，已省略其余 $truncatedEntries 项）',
+                    style: TextStyle(fontSize: 11.5, color: t.text3),
+                  ),
+                ),
+            ],
             if (!widget.readOnly) ...[
               const SizedBox(height: 8),
               GrassBagSecondaryGlassButton(
@@ -2016,7 +2126,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 child: Text('暂无条目', style: TextStyle(fontSize: 12.5, color: t.text3)),
               )
             else
-              for (final entry in map.entries)
+              for (final entry in visibleEntries)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 7),
                   child: GrassBagFresnelGlassSurface(
@@ -2034,7 +2144,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                                     HapticFeedback.lightImpact();
                                     final rawCur = _readRawPath(path);
                                     final next = rawCur is Map
-                                        ? Map<String, dynamic>.from(rawCur)
+                                        ? sduiToStringKeyMap(rawCur)
                                         : Map<String, dynamic>.from(map);
                                     next[entry.key] = !(next[entry.key] == true);
                                     _writePath(path, next);
@@ -2056,7 +2166,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                               : (v) {
                                   final rawCur = _readRawPath(path);
                                   final next = rawCur is Map
-                                      ? Map<String, dynamic>.from(rawCur)
+                                      ? sduiToStringKeyMap(rawCur)
                                       : Map<String, dynamic>.from(map);
                                   next[entry.key] = v;
                                   _writePath(path, next);
@@ -2081,10 +2191,10 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                                     confirmLabel: '删除',
                                     isDestructive: true,
                                   );
-                                  if (!ok || !mounted) return;
+                                  if (!ok || !mounted || widget.readOnly) return;
                                   final rawCur = _readRawPath(path);
                                   final next = rawCur is Map
-                                      ? Map<String, dynamic>.from(rawCur)
+                                      ? sduiToStringKeyMap(rawCur)
                                       : Map<String, dynamic>.from(map);
                                   next.remove(entry.key);
                                   _writePath(path, next);
@@ -2106,12 +2216,13 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 ),
             if (!widget.readOnly)
               _QuickAddChipInput(
+                key: ValueKey('${path.join('.')}_dict_bool_quick_add'),
                 placeholder: '输入键名后添加开关…',
                 onAdd: (k) {
                   if (_normalizer.validateDictKey(k) != null) return false;
                   final rawCur = _readRawPath(path);
                   final next = rawCur is Map
-                      ? Map<String, dynamic>.from(rawCur)
+                      ? sduiToStringKeyMap(rawCur)
                       : Map<String, dynamic>.from(map);
                   next[k] = true;
                   _writePath(path, next);
@@ -2147,7 +2258,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
             Text(desc, style: TextStyle(fontSize: 12, color: t.text3)),
           ],
           const SizedBox(height: 9),
-          for (final entry in map.entries)
+          for (final entry in visibleEntries)
             Padding(
               padding: const EdgeInsets.only(bottom: 7),
               child: GrassBagFresnelGlassSurface(
@@ -2196,7 +2307,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                               HapticFeedback.selectionClick();
                               final rawCur = _readRawPath(path);
                               final next = rawCur is Map
-                                  ? Map<String, dynamic>.from(rawCur)
+                                  ? sduiToStringKeyMap(rawCur)
                                   : Map<String, dynamic>.from(map);
                               next.remove(entry.key);
                               _writePath(path, next);
@@ -2217,6 +2328,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
             ),
           if (!widget.readOnly)
             _QuickAddKeyValueInput(
+              key: ValueKey('${path.join('.')}_dict_kv_quick_add'),
               keyPlaceholder: '键名',
               valPlaceholder: isNumVal ? '数值' : '值',
               numericValue: isNumVal,
@@ -2225,7 +2337,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                 if (keyErr != null) return keyErr;
                 final rawCur = _readRawPath(path);
                 final next = rawCur is Map
-                    ? Map<String, dynamic>.from(rawCur)
+                    ? sduiToStringKeyMap(rawCur)
                     : Map<String, dynamic>.from(map);
                 if (isNumVal) {
                   final parsed = _normalizer.parseFiniteNumber(v, isInteger: isIntVal);
@@ -2272,6 +2384,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     required ValueChanged<Map<String, dynamic>> onApply,
     List<String> pathPrefix = const [],
   }) {
+    if (widget.nestingDepth >= kSduiMaxDepth) return;
     final nestedSecrets = _scopedSecretPaths(pathPrefix);
     var nestedDirty = false;
     showGrassBagSheet<void>(
@@ -2301,10 +2414,11 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
         submitLabel: '确定应用',
         dynamicOptions: widget.dynamicOptions,
         availableModels: widget.availableModels,
+        nestingDepth: widget.nestingDepth + 1,
         onDirtyChanged: (d) => nestedDirty = d,
         onSubmit: (updated) async {
           nestedDirty = false;
-          onApply(updated);
+          if (mounted) onApply(updated);
           if (ctx.mounted) Navigator.of(ctx).pop();
           return null;
         },
@@ -2333,8 +2447,9 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
         onNext: (k) {
           Navigator.of(ctx).pop();
           final fresh = valSpec.buildDefaultValue();
-          final initMap = fresh is Map<String, dynamic> ? fresh : <String, dynamic>{};
-          Future<void>.delayed(const Duration(milliseconds: 180), () {
+          final initMap = fresh is Map ? sduiToStringKeyMap(fresh) : <String, dynamic>{};
+          _pendingSheetTimer?.cancel();
+          _pendingSheetTimer = Timer(const Duration(milliseconds: 180), () {
             if (!mounted || !context.mounted) return;
             _openNestedObjectSheet(
               context,
@@ -2346,7 +2461,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
               onApply: (created) {
                 final rawCur = _readRawPath(path);
                 final next = rawCur is Map
-                    ? Map<String, dynamic>.from(rawCur)
+                    ? sduiToStringKeyMap(rawCur)
                     : Map<String, dynamic>.from(currentMap);
                 next[k] = created;
                 _writePath(path, next);
@@ -2543,7 +2658,7 @@ class _ComplexEntryTile extends StatelessWidget {
                           confirmLabel: '删除',
                           isDestructive: true,
                         );
-                        if (ok) onDelete!();
+                        if (ok && context.mounted) onDelete!();
                       },
                       child: SizedBox(
                         width: 40,
@@ -2770,6 +2885,7 @@ class _InlineTextInputState extends State<_InlineTextInput> {
 
 class _QuickAddChipInput extends StatefulWidget {
   const _QuickAddChipInput({
+    super.key,
     required this.placeholder,
     required this.onAdd,
     this.numeric = false,
@@ -2861,6 +2977,7 @@ class _QuickAddChipInputState extends State<_QuickAddChipInput> {
 
 class _QuickAddKeyValueInput extends StatefulWidget {
   const _QuickAddKeyValueInput({
+    super.key,
     required this.keyPlaceholder,
     required this.valPlaceholder,
     required this.onAdd,

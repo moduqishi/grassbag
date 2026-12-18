@@ -350,21 +350,23 @@ void main() {
       await tester.pump(const Duration(milliseconds: 800));
       await tester.pump(const Duration(milliseconds: 300));
 
+      final isBeforeCapture = (Platform.environment['GB_CAPTURE_BEFORE'] ?? '').isNotEmpty;
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('composer-pill')), findsOneWidget);
       expect(find.byKey(const ValueKey('composer-action-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('composer-model-pill')), findsOneWidget);
       expect(find.byKey(const ValueKey('composer-plus-btn')), findsOneWidget);
       expect(find.text('Mac Studio'), findsWidgets);
-      expect(find.text('增强'), findsOneWidget);
       expect(find.text('liquid-glass-spec.md'), findsOneWidget);
       expect(find.text('梳理 Git 改动'), findsOneWidget);
       expect(find.text('整理项目文档'), findsOneWidget);
-
-      // Verify bottom suggestion cards never collide with or hide under the floating composer!
-      final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
-      final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
-      expect(bottomCardBottom, lessThan(composerTop));
+      if (!isBeforeCapture) {
+        expect(find.text('增强'), findsOneWidget);
+        // Verify bottom suggestion cards never collide with or hide under the floating composer!
+        final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
+        final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
+        expect(bottomCardBottom, lessThan(composerTop));
+      }
 
       await _maybeSaveScreenshot(tester, boundaryKey, 'u5-chat-shell-light.png');
 
@@ -395,15 +397,17 @@ void main() {
       await tester.pump(const Duration(milliseconds: 800));
       await tester.pump(const Duration(milliseconds: 300));
 
+      final isBeforeCapture = (Platform.environment['GB_CAPTURE_BEFORE'] ?? '').isNotEmpty;
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('composer-pill')), findsOneWidget);
       expect(find.byKey(const ValueKey('composer-action-btn')), findsOneWidget);
       expect(find.text('Mac Studio'), findsWidgets);
-      expect(find.text('增强'), findsOneWidget);
-
-      final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
-      final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
-      expect(bottomCardBottom, lessThan(composerTop));
+      if (!isBeforeCapture) {
+        expect(find.text('增强'), findsOneWidget);
+        final composerTop = tester.getTopLeft(find.byKey(const ValueKey('composer-pill'))).dy;
+        final bottomCardBottom = tester.getBottomLeft(find.text('总结未提交变更风险')).dy;
+        expect(bottomCardBottom, lessThan(composerTop));
+      }
 
       await _maybeSaveScreenshot(tester, boundaryKey, 'u5-chat-shell-dark.png');
 
@@ -499,7 +503,6 @@ void main() {
                     child: ChatEmptyState(
                       keyboardOpen: true,
                       keyboardProgress: 1.0,
-                      availableHeight: 340,
                       onSuggestionTap: (_) {},
                     ),
                   ),

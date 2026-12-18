@@ -8276,17 +8276,43 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       child: c,
                                     ),
                                   ),
-                                  child: GrassBagGlass(
-                                    key: const ValueKey('composer-pill'),
-                                    tier: state.glassTier,
-                                    borderRadius: 28,
-                                    elevated: true,
-                                    // Keep live glass behind the editor's own ink.
-                                    androidForegroundLegibility: widget.immersiveBackdrop,
-                                    useCardQuality: false,
-                                    interactiveGlow: false,
-                                    padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
-                                    child: Column(
+                                  child: DecoratedBox(
+                                    decoration: ShapeDecoration(
+                                      shape: RoundedSuperellipseBorder(
+                                        borderRadius: BorderRadius.circular(28),
+                                      ),
+                                      shadows: [
+                                        BoxShadow(
+                                          color: t.isDark
+                                              ? t.primary.withValues(alpha: 0.09)
+                                              : const Color(0x1314446E),
+                                          blurRadius: 22,
+                                          offset: const Offset(0, 6),
+                                        ),
+                                      ],
+                                    ),
+                                    child: CustomPaint(
+                                      foregroundPainter: _ComposerOpticalRimPainter(
+                                        isDark: t.isDark,
+                                        borderRadius: 28,
+                                        accent: t.primaryHi,
+                                        prominentShell: true,
+                                      ),
+                                      child: GrassBagGlass(
+                                        key: const ValueKey('composer-pill'),
+                                        tier: state.glassTier,
+                                        borderRadius: 28,
+                                        elevated: true,
+                                        // Keep live glass behind the editor's own ink.
+                                        androidForegroundLegibility: widget.immersiveBackdrop,
+                                        useCardQuality: false,
+                                        interactiveGlow: false,
+                                        tintColor: t.isDark
+                                            ? Color.lerp(t.cardSolid, t.primary, 0.07)!
+                                                .withValues(alpha: 0.62)
+                                            : Colors.white.withValues(alpha: 0.72),
+                                        padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
+                                        child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     if ((widget.editingContextNotifier?.value == null
@@ -9052,17 +9078,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       final canPreviewBytes =
                                                           att.bytes != null && att.bytes!.isNotEmpty;
                                                       return Center(
-                                                        child: GrassBagFresnelGlassSurface(
+                                                        child: _ComposerOpticalPill(
                                                           isPill: true,
-                                                          innerWell: false,
-                                                          elevated: false,
-                                                          paintTopSheen: true,
-                                                          tintColor: t.isDark
-                                                              ? Color.lerp(t.cardSolid, t.primary, 0.16)!
-                                                                  .withValues(alpha: 0.62)
-                                                              : Color.lerp(Colors.white, t.primary, 0.08)!
-                                                                  .withValues(alpha: 0.78),
                                                           height: 32,
+                                                          accentTint: t.primary,
                                                           padding: const EdgeInsets.only(left: 10, right: 2),
                                                           child: Row(
                                                             mainAxisSize: MainAxisSize.min,
@@ -9586,20 +9605,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       color: _plusOpen ? t.primary : t.text2,
                                     ),
                                   );
-                                  return GrassBagFresnelGlassSurface(
+                                  return _ComposerOpticalPill(
                                     isCircle: true,
-                                    innerWell: false,
-                                    elevated: false,
-                                    interactive: true,
-                                    paintTopSheen: true,
                                     width: 36,
                                     height: 36,
                                     alignment: Alignment.center,
-                                    tintColor: _plusOpen
-                                        ? t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14)
-                                        : (t.isDark
-                                            ? Colors.white.withValues(alpha: 0.085)
-                                            : Colors.white.withValues(alpha: 0.64)),
+                                    accentTint: _plusOpen ? t.primary : null,
                                     child: plusIcon,
                                   );
                                 }
@@ -9760,15 +9771,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             ],
                                           ],
                                         );
-                                        return GrassBagFresnelGlassSurface(
+                                        return _ComposerOpticalPill(
                                           isPill: true,
-                                          innerWell: false,
-                                          elevated: false,
-                                          interactive: true,
-                                          paintTopSheen: true,
-                                          tintColor: t.isDark
-                                              ? Colors.white.withValues(alpha: 0.085)
-                                              : Colors.white.withValues(alpha: 0.64),
                                           height: 36,
                                           padding: EdgeInsets.symmetric(
                                             horizontal: ultraNarrowPill
@@ -9788,17 +9792,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         );
                                       }
                                       Widget buildEffortPillVisual() {
-                                        return GrassBagFresnelGlassSurface(
+                                        return _ComposerOpticalPill(
                                           isPill: true,
-                                          innerWell: false,
-                                          elevated: false,
-                                          interactive: true,
-                                          paintTopSheen: true,
                                           height: 36,
                                           alignment: Alignment.center,
-                                          tintColor: t.primary.withValues(
-                                            alpha: t.isDark ? 0.19 : 0.11,
-                                          ),
+                                          accentTint: t.primary,
                                           padding: EdgeInsets.symmetric(
                                             horizontal: tightRow ? 8.5 : 10,
                                           ),
@@ -10103,21 +10101,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   shadows: [
                                                     BoxShadow(
                                                       color: t.primary.withValues(
-                                                        alpha: (t.isDark ? 0.22 : 0.16) * alpha,
+                                                        alpha: (t.isDark ? 0.28 : 0.20) * alpha,
                                                       ),
-                                                      blurRadius: 7,
-                                                      offset: const Offset(0, 2),
+                                                      blurRadius: 10,
+                                                      offset: const Offset(0, 3),
                                                     ),
                                                   ],
                                                 ),
                                                 child: DecoratedBox(
                                                   decoration: ShapeDecoration(
                                                     gradient: RadialGradient(
-                                                      center: const Alignment(-0.38, -0.45),
-                                                      radius: 0.85,
+                                                      center: const Alignment(-0.35, -0.52),
+                                                      radius: 0.82,
                                                       colors: [
                                                         Colors.white.withValues(
-                                                          alpha: (t.isDark ? 0.24 : 0.30) * alpha,
+                                                          alpha: (t.isDark ? 0.34 : 0.42) * alpha,
                                                         ),
                                                         Colors.white.withValues(alpha: 0.0),
                                                       ],
@@ -10181,6 +10179,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         ],
                       ),
                     ),
+                                    ),
+                                  ),
                                 ),
                               ),
                   ),
@@ -10251,6 +10251,204 @@ class _ComposerAlphaFadeRail extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Optical Apple Liquid Glass secondary pill/orb inside the floating composer dock:
+/// translucent crystal fill + 135° specular top-left rim + soft top meniscus sheen.
+class _ComposerOpticalPill extends StatelessWidget {
+  const _ComposerOpticalPill({
+    required this.child,
+    this.isPill = false,
+    this.isCircle = false,
+    this.accentTint,
+    this.width,
+    this.height,
+    this.padding,
+    this.alignment,
+  });
+
+  final Widget child;
+  final bool isPill;
+  final bool isCircle;
+  final Color? accentTint;
+  final double? width;
+  final double? height;
+  final EdgeInsetsGeometry? padding;
+  final AlignmentGeometry? alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final isDark = t.isDark;
+    final ShapeBorder shape = isCircle ? const CircleBorder() : const StadiumBorder();
+    final Color? accent = accentTint;
+    final Gradient fillGradient = accent != null
+        ? LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: isDark
+                ? [
+                    Color.lerp(accent, Colors.white, 0.16)!.withValues(alpha: 0.25),
+                    accent.withValues(alpha: 0.13),
+                  ]
+                : [
+                    Color.lerp(Colors.white, accent, 0.10)!.withValues(alpha: 0.86),
+                    Color.lerp(const Color(0xFFEDF5FE), accent, 0.12)!.withValues(alpha: 0.72),
+                  ],
+          )
+        : LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: isDark
+                ? [
+                    Colors.white.withValues(alpha: 0.12),
+                    Colors.white.withValues(alpha: 0.055),
+                  ]
+                : [
+                    Colors.white.withValues(alpha: 0.84),
+                    const Color(0xFFF0F6FD).withValues(alpha: 0.64),
+                  ],
+          );
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        gradient: fillGradient,
+        shape: shape,
+      ),
+      child: CustomPaint(
+        foregroundPainter: _ComposerOpticalRimPainter(
+          isDark: isDark,
+          isPill: isPill,
+          isCircle: isCircle,
+          accent: accent ?? t.primaryHi,
+          prominentShell: false,
+        ),
+        child: Container(
+          width: width,
+          height: height,
+          padding: padding,
+          alignment: alignment,
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+class _ComposerOpticalRimPainter extends CustomPainter {
+  const _ComposerOpticalRimPainter({
+    required this.isDark,
+    this.borderRadius = 28.0,
+    this.isPill = false,
+    this.isCircle = false,
+    required this.accent,
+    this.prominentShell = false,
+  });
+
+  final bool isDark;
+  final double borderRadius;
+  final bool isPill;
+  final bool isCircle;
+  final Color accent;
+  final bool prominentShell;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 1.0 || size.height <= 1.0) return;
+    final rect = Offset.zero & size;
+    final side = (size.width + size.height) * 0.5;
+    final diagRect = Rect.fromCenter(center: rect.center, width: side, height: side);
+    final ShapeBorder shape = isCircle
+        ? const CircleBorder()
+        : (isPill
+            ? const StadiumBorder()
+            : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius)));
+
+    // 1. Curved top-edge liquid meniscus catchlight
+    final clipPath = shape.getOuterPath(rect);
+    canvas.save();
+    canvas.clipPath(clipPath);
+    final sheenH = math.min(size.height * (prominentShell ? 0.24 : 0.36), prominentShell ? 24.0 : 14.0);
+    final sheenRect = Rect.fromLTWH(0, 0, size.width, sheenH);
+    canvas.drawRect(
+      sheenRect,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(
+              alpha: isDark
+                  ? (prominentShell ? 0.14 : 0.11)
+                  : (prominentShell ? 0.62 : 0.50),
+            ),
+            Colors.white.withValues(alpha: isDark ? 0.02 : 0.10),
+            Colors.transparent,
+          ],
+          stops: const [0.0, 0.44, 1.0],
+        ).createShader(sheenRect),
+    );
+    canvas.restore();
+
+    // 2. Light-mode delicate cool refractive outer edge
+    if (!isDark) {
+      final outerPath = shape.getOuterPath(rect.deflate(0.3));
+      canvas.drawPath(
+        outerPath,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.6
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              const Color(0xFF164870).withValues(alpha: prominentShell ? 0.14 : 0.11),
+              const Color(0xFF164870).withValues(alpha: prominentShell ? 0.08 : 0.06),
+            ],
+          ).createShader(diagRect),
+      );
+    }
+
+    // 3. 135° directional Fresnel specular rim
+    final inset = isDark ? 0.45 : 0.85;
+    final rimPath = shape.getOuterPath(rect.deflate(inset));
+    final coolIce = Color.lerp(Colors.white, accent, isDark ? 0.24 : 0.08)!;
+    final colors = isDark
+        ? [
+            coolIce.withValues(alpha: prominentShell ? 0.38 : 0.28),
+            coolIce.withValues(alpha: prominentShell ? 0.16 : 0.11),
+            Colors.white.withValues(alpha: 0.025),
+            Colors.white.withValues(alpha: 0.03),
+            coolIce.withValues(alpha: prominentShell ? 0.16 : 0.11),
+          ]
+        : [
+            Colors.white.withValues(alpha: prominentShell ? 0.96 : 0.90),
+            const Color(0xFFEAF5FF).withValues(alpha: prominentShell ? 0.74 : 0.62),
+            Colors.white.withValues(alpha: 0.18),
+            Colors.white.withValues(alpha: 0.30),
+            const Color(0xFFE0F1FF).withValues(alpha: prominentShell ? 0.58 : 0.48),
+          ];
+    canvas.drawPath(
+      rimPath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = isDark ? (prominentShell ? 0.95 : 0.8) : (prominentShell ? 1.1 : 0.95)
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: colors,
+          stops: const [0.0, 0.24, 0.50, 0.78, 1.0],
+        ).createShader(diagRect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ComposerOpticalRimPainter oldDelegate) =>
+      oldDelegate.isDark != isDark ||
+      oldDelegate.borderRadius != borderRadius ||
+      oldDelegate.isPill != isPill ||
+      oldDelegate.isCircle != isCircle ||
+      oldDelegate.accent != accent ||
+      oldDelegate.prominentShell != prominentShell;
 }
 class _ComposerAccessorySpace extends StatelessWidget {
   const _ComposerAccessorySpace({required this.navigation, required this.child});

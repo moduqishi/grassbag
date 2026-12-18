@@ -301,17 +301,22 @@ class DroidBridgeDaemon(
                     val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
                     val fileObj = resolveContainerHomeFile(target)
                     if (fileObj != null) {
-                        val res = runCatching {
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
-                            val mime = guessMimeType(fileObj)
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, mime)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val mime = guessMimeType(fileObj)
+                        val openGate = evaluateOpenFileGate(fileObj, mime)
+                        if (!openGate.allowed) {
+                            JSONObject().put("ok", false).put("error", openGate.reason)
+                        } else {
+                            val res = runCatching {
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, mime)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                launchCtx.startActivity(intent)
                             }
-                            launchCtx.startActivity(intent)
+                            if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened ${fileObj.name}")
+                            else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_file_failed")
                         }
-                        if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened ${fileObj.name}")
-                        else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_file_failed")
                     } else if (target.startsWith("http://") || target.startsWith("https://")) {
                         val uri = target.toUri()
                         val resolvedPkg = context.packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, uri), 0)?.activityInfo?.packageName
@@ -617,13 +622,9 @@ class DroidBridgeDaemon(
                 val a11y = GrassBagAccessibilityService.current()
                 val fgPkg = a11y?.currentForegroundPackage()
                 val blockedWin = a11y?.findBlockedVisibleWindowPackage(ignoreSelf = true)
-                val touchesUiOrScreen = Regex("""\b(input|screencap|screenrecord|uiautomator|am\s+start)\b""").containsMatchIn(cmd)
-                if (cmd.isEmpty()) {
-                    JSONObject().put("ok", false).put("exitCode", 2).put("error", "empty adb shell command")
-                } else if (touchesUiOrScreen && SafetyGate.isEmergencyStopped()) {
-                    JSONObject().put("ok", false).put("exitCode", 126).put("error", "blocked by SafetyGate: emergency_stop_active")
-                } else if (touchesUiOrScreen && (SafetyGate.isPackageBlocked(fgPkg) || blockedWin != null)) {
-                    JSONObject().put("ok", false).put("exitCode", 126).put("error", "blocked by SafetyGate: protected financial/payment window is visible")
+                val gate = evaluateAdbExecGate(cmd, fgPkg, blockedWin)
+                if (!gate.allowed) {
+                    JSONObject().put("ok", false).put("exitCode", gate.exitCode).put("error", gate.reason)
                 } else {
                     val res = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 55_000L)
                     JSONObject()
@@ -643,9 +644,58 @@ class DroidBridgeDaemon(
     }
 
     internal data class PmInstallGateResult(val allowed: Boolean, val reason: String)
+    internal data class OpenFileGateResult(val allowed: Boolean, val reason: String)
+    internal data class AdbExecGateResult(val allowed: Boolean, val exitCode: Int, val reason: String)
 
     companion object {
         private val BLOCKED_HOME_SECRET_DIRS = setOf(".dsh", ".android", ".ssh", ".gnupg")
+        private val BLOCKED_OPEN_ARCHIVE_EXTENSIONS = setOf("apk", "apks", "xapk")
+        private const val ANDROID_PACKAGE_ARCHIVE_MIME = "application/vnd.android.package-archive"
+        private val HIGH_RISK_ADB_EXEC_REGEX = Regex(
+            """\b(input|screencap|screenrecord|uiautomator|am\s+start(?:-activity)?|pm\s+install|cmd\s+package\s+install|cmd\s+activity\s+start)\b"""
+        )
+
+        internal fun evaluateOpenFileGate(file: File, mime: String): OpenFileGateResult {
+            val ext = file.extension.lowercase(Locale.ROOT)
+            val normalizedMime = mime.trim().substringBefore(';').trim()
+            val isPackageArchive = ext in BLOCKED_OPEN_ARCHIVE_EXTENSIONS ||
+                normalizedMime.equals(ANDROID_PACKAGE_ARCHIVE_MIME, ignoreCase = true)
+            if (isPackageArchive) {
+                SafetyGate.recordAudit("droid_open", file.name, false, "apk_install_must_use_droid_pm")
+                return OpenFileGateResult(
+                    allowed = false,
+                    reason = "blocked by SafetyGate: APK package installation via droid-open is disabled; use 'droid-pm install <path>' instead"
+                )
+            }
+            return OpenFileGateResult(allowed = true, reason = "allowed")
+        }
+
+        internal fun isHighRiskAdbExecCommand(cmd: String): Boolean =
+            HIGH_RISK_ADB_EXEC_REGEX.containsMatchIn(cmd)
+
+        internal fun evaluateAdbExecGate(
+            cmd: String,
+            foregroundPackage: String?,
+            blockedVisibleWindow: String?
+        ): AdbExecGateResult {
+            if (cmd.isBlank()) {
+                return AdbExecGateResult(false, 2, "empty adb shell command")
+            }
+            val highRisk = isHighRiskAdbExecCommand(cmd)
+            if (highRisk && SafetyGate.isEmergencyStopped()) {
+                SafetyGate.recordAudit("droid_adb_exec", cmd.take(120), false, "emergency_stop_active")
+                return AdbExecGateResult(false, 126, "blocked by SafetyGate: emergency_stop_active")
+            }
+            if (highRisk && (SafetyGate.isPackageBlocked(foregroundPackage) || blockedVisibleWindow != null)) {
+                SafetyGate.recordAudit("droid_adb_exec", cmd.take(120), false, "protected_financial_window_visible")
+                return AdbExecGateResult(
+                    false,
+                    126,
+                    "blocked by SafetyGate: protected financial/payment window is visible"
+                )
+            }
+            return AdbExecGateResult(true, 0, "allowed")
+        }
 
         internal fun resolveContainerHomeFile(homeDirRaw: File, rawPath: String): File? {
             val clean = rawPath.trim()

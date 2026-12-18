@@ -24,7 +24,9 @@
 #   --out <dir> | <dir>      Output directory (default: app/ios/LocalPackages/GrassBagIosContainer/Resources/runtime)
 set -euo pipefail
 umask 022
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Append fallback tool paths without shadowing caller/CI-pinned toolchains (e.g. actions/setup-node
+# on GitHub Hosted ubuntu-24.04 where /usr/local/bin holds the pre-installed default Node/npm).
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin"
 export COPYFILE_DISABLE=1
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -459,17 +461,18 @@ EOF
   cp "$DSH_STAGE_CACHE/package.json" "$ENGINE_STAGE/"
   cp -R "$DSH_STAGE_CACHE/node_modules" "$ENGINE_STAGE/node_modules"
 
-  # Remove native desktop/Linux binary packages unused on iOS NodeMobile (handled by ios-shim.mjs & ImageIO/iSH)
+  # Remove npm hidden install state and native/desktop/WASM optional packages unused on iOS NodeMobile
+  # (handled by ios-shim.mjs & ImageIO/iSH) so output bytes are identical across host arch & npm versions.
   rm -rf \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/libreoffice-kit-wasm" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/libreoffice-kit-linux-arm64" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/libreoffice-kit-darwin-arm64" \
+    "$ENGINE_STAGE/node_modules/.package-lock.json" \
+    "$ENGINE_STAGE/node_modules/@deepseek-ai/libreoffice-kit-"* \
     "$ENGINE_STAGE/node_modules/@deepseek-ai/dsh-experimental-cua-macos" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/node-addon-system-darwin-arm64" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/node-addon-system-darwin-x64" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/node-addon-system-linux-arm64" \
-    "$ENGINE_STAGE/node_modules/@deepseek-ai/node-addon-system-linux-x64" \
+    "$ENGINE_STAGE/node_modules/@deepseek-ai/dsh-cua-macos" \
+    "$ENGINE_STAGE/node_modules/@deepseek-ai/dsh-cua-windows" \
+    "$ENGINE_STAGE/node_modules/@deepseek-ai/node-addon-system-"* \
     "$ENGINE_STAGE/node_modules/@img" \
+    "$ENGINE_STAGE/node_modules/@emnapi" \
+    "$ENGINE_STAGE/node_modules/@koromix" \
     "$ENGINE_STAGE/node_modules/@vscode/ripgrep/bin" \
     "$ENGINE_STAGE/node_modules/@vscode/ripgrep-"* \
     "$ENGINE_STAGE/node_modules/sherpa-onnx-"* \

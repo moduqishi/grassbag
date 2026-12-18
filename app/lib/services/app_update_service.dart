@@ -221,13 +221,17 @@ class AppReleaseInfo {
       RegExp(r'v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+|[-_.]b)(\d+)', caseSensitive: false);
   static final RegExp _kBodyBuildRegex = RegExp(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*\((\d+)\)');
 
+  static final RegExp _kRuntimeAssetTagRegex = RegExp(
+    r'^(?:(?:ios|android|macos)-)?runtime[-/]',
+    caseSensitive: false,
+  );
+
   static bool isRuntimeAssetTag(String tag) {
-    final lower = tag.trim().toLowerCase();
-    return lower.startsWith('runtime-') || lower.startsWith('runtime/');
+    return _kRuntimeAssetTagRegex.hasMatch(tag.trim());
   }
 
   static bool _isStandaloneAssetTag(String tag) {
-    final lower = tag.toLowerCase();
+    final lower = tag.trim().toLowerCase();
     return isRuntimeAssetTag(lower) ||
         lower.startsWith('gbridge-') ||
         lower.startsWith('gbridge/') ||
@@ -980,7 +984,7 @@ class AppUpdateService {
               for (final item in listDecoded.whereType<Map<String, dynamic>>()) {
                 final candidate = _publishedAppRelease(
                   item,
-                  requireApk: true,
+                  requireApk: requireAndroidApk,
                   metadataSourceUri: listAttempt.sourceUri,
                 );
                 if (candidate == null) continue;
@@ -1037,7 +1041,8 @@ class AppUpdateService {
       json,
       metadataSourceUri: metadataSourceUri,
     );
-    if (info == null || (requireApk && info.apkDownloadUrl == null)) return null;
+    if (info == null || parseAppVersion(info.tagName) == null) return null;
+    if (requireApk && info.apkDownloadUrl == null) return null;
     return info;
   }
 

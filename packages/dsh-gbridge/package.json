@@ -32,6 +32,10 @@
     "!test/gbridge.test.mjs",
     "!test/models-autocomplete.test.mjs",
     "!test/bootstrap-fast-start.test.mjs",
+    "!test/pairing-and-ui.test.mjs",
+    "!test/file-preview-archive.test.mjs",
+    "!test/remote-pc-fixes.test.mjs",
+    "!test/bundled-presets.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

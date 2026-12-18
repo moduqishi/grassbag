@@ -14,6 +14,7 @@ import 'state/app_state.dart';
 import 'theme/android_glass_tuning.dart';
 import 'theme/grassbag_glass.dart';
 import 'theme/grassbag_theme.dart';
+import 'ui/command/command_palette_shortcut.dart';
 import 'ui/common/grassbag_sheets.dart';
 import 'ui/onboarding/launch_splash_overlay.dart';
 import 'ui/shell/grassbag_shell.dart';
@@ -299,9 +300,12 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
                       final a11y = GlassAccessibilityData.of(ctx);
                       final highContrast = MediaQuery.highContrastOf(ctx);
                       final forceSolid = highContrast || a11y.reduceTransparency;
-                      final host = GbPageRoot(
-                        child: GrassBagGlobalToastHost(
-                          child: child ?? const SizedBox.shrink(),
+                      final host = CommandPaletteShortcutHost(
+                        navigatorKey: grassBagNavigatorKey,
+                        child: GbPageRoot(
+                          child: GrassBagGlobalToastHost(
+                            child: child ?? const SizedBox.shrink(),
+                          ),
                         ),
                       );
                       if (!forceSolid) {

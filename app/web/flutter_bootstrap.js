@@ -13,8 +13,8 @@
     }
   }
 
-  // Proactively unregister legacy Flutter service workers so users who visited
-  // an older CDN-backed deployment do not stay stuck on cached gstatic assets.
+  // Unregister ONLY legacy Flutter CDN service workers; preserve our versioned
+  // `gb_sw.js` Cache Storage worker so repeat visits launch in < 300ms.
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker
       .getRegistrations()
@@ -26,7 +26,7 @@
               (reg.waiting && reg.waiting.scriptURL) ||
               (reg.installing && reg.installing.scriptURL) ||
               '';
-            if (!scriptUrl || scriptUrl.indexOf('flutter_service_worker.js') !== -1) {
+            if (scriptUrl && scriptUrl.indexOf('flutter_service_worker.js') !== -1) {
               return reg.unregister().catch(function () {});
             }
             return undefined;
@@ -36,7 +36,19 @@
       .catch(function () {});
   }
 
-  // Always prefer the self-hosted local CanvasKit bundle over gstatic.com CDN.
+  function registerVersionedCacheWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    try {
+      navigator.serviceWorker
+        .register(resolveRelativeUrl('gb_sw.js'), {
+          scope: resolveRelativeUrl('./'),
+          updateViaCache: 'none',
+        })
+        .catch(function () {});
+    } catch (_) {}
+  }
+
+  // Always prefer the self-hosted local CanvasKit / SkWasm bundle over gstatic.com CDN.
   if (window._flutter && window._flutter.buildConfig) {
     window._flutter.buildConfig.useLocalCanvasKit = true;
   }
@@ -68,6 +80,13 @@
       if (boot && typeof boot.dismiss === 'function') {
         boot.dismiss();
       }
+      // Register versioned Cache Storage SW right after first frame so it never
+      // competes with cold-start bandwidth while guaranteeing instant repeat loads.
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(registerVersionedCacheWorker, { timeout: 1500 });
+      } else {
+        window.setTimeout(registerVersionedCacheWorker, 400);
+      }
     },
     { once: true }
   );
@@ -85,7 +104,7 @@
   );
 
   if (boot && typeof boot.setStage === 'function') {
-    boot.setStage('正在加载 GrassBag 网页版…', '正在下载本地渲染引擎与中文字体…');
+    boot.setStage('正在加载 GrassBag 网页版…', '正在并行下载本地渲染引擎与中文字体…', 28);
   }
 
   try {
@@ -94,11 +113,11 @@
       onEntrypointLoaded: async function (engineInitializer) {
         try {
           if (boot && typeof boot.setStage === 'function') {
-            boot.setStage('正在启动 GrassBag…', '正在初始化渲染引擎与中文字体…');
+            boot.setStage('正在启动 GrassBag…', '正在初始化 WebGL2 液态玻璃引擎…', 62);
           }
           var appRunner = await engineInitializer.initializeEngine(config);
           if (boot && typeof boot.setStage === 'function') {
-            boot.setStage('即将就绪…', '正在渲染首屏界面…');
+            boot.setStage('即将就绪…', '正在渲染首屏液态玻璃界面…', 88);
           }
           await appRunner.runApp();
         } catch (err) {

@@ -35,6 +35,50 @@
   <title>GrassBag</title>
   <link rel="manifest" href="manifest.json">
 
+  <!-- Parallel cold-start preloader: eliminates 4-stage serial waterfall by
+       starting runtime WASM, slim CJK font, icons, and optical shader fetches at T=0ms -->
+  <script>
+    (function () {
+      try {
+        var supportsWasmGc = false;
+        if (typeof WebAssembly === 'object' && typeof WebAssembly.validate === 'function') {
+          supportsWasmGc = WebAssembly.validate(
+            new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 95, 1, 120, 0])
+          );
+        }
+        var preloads = supportsWasmGc
+          ? [
+              { href: 'main.dart.wasm', as: 'fetch', cors: true },
+              { href: 'canvaskit/skwasm.wasm', as: 'fetch', cors: true },
+              { href: 'main.dart.mjs', as: 'script', cors: true },
+              { href: 'canvaskit/skwasm.js', as: 'script', cors: false },
+            ]
+          : [
+              { href: 'main.dart.js', as: 'script', cors: false },
+              { href: 'canvaskit/canvaskit.wasm', as: 'fetch', cors: true },
+              { href: 'canvaskit/canvaskit.js', as: 'script', cors: false },
+            ];
+        preloads.push(
+          { href: 'assets/FontManifest.json', as: 'fetch', cors: true },
+          { href: 'assets/fonts/NotoSansSC-Core.woff2', as: 'fetch', cors: true },
+          { href: 'assets/shaders/grassbag_liquid_glass_web.frag', as: 'fetch', cors: true },
+          { href: 'assets/packages/cupertino_icons/assets/CupertinoIcons.ttf', as: 'fetch', cors: true },
+          { href: 'assets/fonts/MaterialIcons-Regular.otf', as: 'fetch', cors: true }
+        );
+        var head = document.head;
+        for (var i = 0; i < preloads.length; i++) {
+          var item = preloads[i];
+          var link = document.createElement('link');
+          link.rel = 'preload';
+          link.href = item.href;
+          link.as = item.as;
+          if (item.cors) link.crossOrigin = 'anonymous';
+          head.appendChild(link);
+        }
+      } catch (_) {}
+    })();
+  </script>
+
   <style>
     :root {
       color-scheme: light dark;
@@ -197,6 +241,27 @@
       color: var(--gb-text2);
     }
 
+    .gb-progress-track {
+      width: 210px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--gb-primary-soft);
+      overflow: hidden;
+      margin-top: 16px;
+    }
+
+    .gb-progress-bar {
+      width: 14%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--gb-primary), var(--gb-primary-hi));
+      transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .gb-is-error .gb-progress-track {
+      display: none;
+    }
+
     .gb-slow-hint {
       margin-top: 14px;
       font-size: 12px;
@@ -353,7 +418,10 @@
         <span class="gb-spinner" aria-hidden="true"></span>
         <p id="gb-boot-title" class="gb-title">正在加载 GrassBag 网页版…</p>
       </div>
-      <p id="gb-boot-detail" class="gb-detail">正在准备本地渲染引擎与中文字体…</p>
+      <p id="gb-boot-detail" class="gb-detail">正在并行加载本地渲染引擎与中文字体…</p>
+      <div class="gb-progress-track" aria-hidden="true">
+        <div id="gb-boot-progress" class="gb-progress-bar"></div>
+      </div>
       <p id="gb-boot-slow" class="gb-slow-hint">首次加载需下载渲染引擎与中文字体，正在继续加载中…</p>
 
       <div id="gb-boot-error" class="gb-error-card" role="alert">
@@ -376,6 +444,7 @@
       var splash = document.getElementById('gb-boot-splash');
       var titleEl = document.getElementById('gb-boot-title');
       var detailEl = document.getElementById('gb-boot-detail');
+      var progressEl = document.getElementById('gb-boot-progress');
       var slowEl = document.getElementById('gb-boot-slow');
       var errorCard = document.getElementById('gb-boot-error');
       var errorMsg = document.getElementById('gb-boot-error-msg');
@@ -383,6 +452,23 @@
       var resetBtn = document.getElementById('gb-boot-reset');
       var dismissed = false;
       var failed = false;
+      var currentProgress = 14;
+
+      function applyProgress(pct) {
+        if (typeof pct !== 'number' || !progressEl) return;
+        currentProgress = Math.max(currentProgress, Math.min(100, pct));
+        progressEl.style.width = currentProgress.toFixed(0) + '%';
+      }
+
+      var trickleTimer = window.setInterval(function () {
+        if (dismissed || failed) {
+          window.clearInterval(trickleTimer);
+          return;
+        }
+        if (currentProgress < 88) {
+          applyProgress(currentProgress + Math.max(1.2, (90 - currentProgress) * 0.08));
+        }
+      }, 280);
 
       var slowTimer = window.setTimeout(function () {
         if (!dismissed && !failed && slowEl) {
@@ -402,6 +488,7 @@
       function clearTimers() {
         window.clearTimeout(slowTimer);
         window.clearTimeout(timeoutTimer);
+        window.clearInterval(trickleTimer);
       }
 
       if (retryBtn) {
@@ -436,10 +523,11 @@
       }
 
       var api = {
-        setStage: function (title, detail) {
+        setStage: function (title, detail, progressPct) {
           if (dismissed || failed) return;
           if (title && titleEl) titleEl.textContent = title;
           if (detail && detailEl) detailEl.textContent = detail;
+          if (typeof progressPct === 'number') applyProgress(progressPct);
         },
         showError: function (title, detail) {
           if (dismissed) return;
@@ -454,6 +542,7 @@
         },
         dismiss: function () {
           if (dismissed) return;
+          applyProgress(100);
           dismissed = true;
           clearTimers();
           if (!splash) return;

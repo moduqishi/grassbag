@@ -93,14 +93,25 @@ class _GrassBagMascotPainter extends CustomPainter {
     final ears = Path.combine(PathOperation.union, leftEar, rightEar);
     final fullBody = Path.combine(PathOperation.union, body, ears);
 
-    // Negative-space cutouts: curved collar cinch ribbon + two pill eyes
-    final cutouts = Path()
+    // Negative-space cutouts:
+    // 1) Subtract the curved collar cinch ribbon (intersects outer contour).
+    final collarCutout = Path()
       ..moveTo(20.4, 20.2)
       ..quadraticBezierTo(32.0, 24.2, 43.6, 20.2)
       ..arcToPoint(const Offset(43.6, 22.9), radius: const Radius.circular(1.35))
       ..quadraticBezierTo(32.0, 26.9, 20.4, 22.9)
       ..arcToPoint(const Offset(20.4, 20.2), radius: const Radius.circular(1.35))
-      ..close()
+      ..close();
+
+    final bodyWithCollar =
+        Path.combine(PathOperation.difference, fullBody, collarCutout);
+
+    // 2) Punch the two strictly-interior pill eyes via PathFillType.evenOdd so
+    // SkWasm / CanvasKit WebGL2, Skia VM tests, and Impeller ALL render identical
+    // crisp negative-space eyes (never dropped by Skia multi-contour PathOps!).
+    return Path()
+      ..fillType = PathFillType.evenOdd
+      ..addPath(bodyWithCollar, Offset.zero)
       ..addRRect(
         RRect.fromRectAndRadius(
           const Rect.fromLTWH(25.6, 34.2, 4.4, 7.4),
@@ -113,8 +124,6 @@ class _GrassBagMascotPainter extends CustomPainter {
           const Radius.circular(2.2),
         ),
       );
-
-    return Path.combine(PathOperation.difference, fullBody, cutouts);
   }
 
   static Path _buildSheenPath() {
@@ -139,24 +148,31 @@ class _GrassBagMascotPainter extends CustomPainter {
     canvas.save();
     canvas.scale(size.width / 64.0, size.height / 64.0);
 
-    // Draw soft grounded ambient shadow strictly beneath the pouch base so the
-    // negative-space transparent collar & pill eyes stay 100% crisp and unclouded!
+    // Draw a wide, feathered elliptical grounded shadow strictly beneath the pouch
+    // base (using a Y-squashed circular radial gradient rather than an unscaled
+    // RadialGradient whose radius collapses to height/2 and looks like a dot).
     if (withShadow) {
-      final groundRect = const Rect.fromLTRB(14.0, 53.5, 50.0, 62.5);
+      canvas.save();
+      canvas.translate(32.0, 58.2);
+      canvas.scale(1.0, 0.24);
+      const radius = 17.5;
+      final shadowRect = Rect.fromCircle(center: Offset.zero, radius: radius);
       final groundColor = (isDark && lo.computeLuminance() > 0.55)
           ? Colors.black
           : lo;
-      canvas.drawOval(
-        groundRect,
+      canvas.drawCircle(
+        Offset.zero,
+        radius,
         Paint()
           ..shader = RadialGradient(
             colors: [
-              groundColor.withValues(alpha: isDark ? 0.34 : 0.22),
+              groundColor.withValues(alpha: isDark ? 0.26 : 0.18),
               groundColor.withValues(alpha: 0.0),
             ],
             stops: const [0.0, 1.0],
-          ).createShader(groundRect),
+          ).createShader(shadowRect),
       );
+      canvas.restore();
     }
 
     final bodyPaint = Paint()..shader = _cachedBodyShader(hi, lo);

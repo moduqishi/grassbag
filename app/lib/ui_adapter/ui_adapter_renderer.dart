@@ -38,6 +38,8 @@ class GbUiNodeRenderer extends StatelessWidget {
   });
 
   static const int maxDepth = 24;
+  static const int maxForEachItems = 200;
+  static const int maxImageCacheDimensionPx = 2048;
 
   final Map<String, dynamic> node;
   final GrassBagGlassTier tier;
@@ -512,14 +514,32 @@ class GbUiNodeRenderer extends StatelessWidget {
     }
     if (template is! Map) return const SizedBox.shrink();
     final gap = exprContext.resolveDouble(node['gap'] ?? node['spacing'], fallback: 8.0).clamp(0.0, 48.0);
+    final requestedMax = exprContext.resolveInt(
+      node['maxItems'] ?? node['limit'],
+      fallback: maxForEachItems,
+    );
+    final effectiveMax = requestedMax.clamp(1, maxForEachItems);
+    final renderCount = math.min(rawItems.length, effectiveMax);
+    final truncatedCount = rawItems.length - renderCount;
     final tplMap = Map<String, dynamic>.from(template);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (var i = 0; i < rawItems.length; i++) ...[
+        for (var i = 0; i < renderCount; i++) ...[
           if (i > 0) SizedBox(height: gap),
           _childWidget(tplMap, ctxOverride: exprContext.withLoop(item: rawItems[i], index: i)),
+        ],
+        if (truncatedCount > 0) ...[
+          if (renderCount > 0) SizedBox(height: gap),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+            child: Text(
+              '列表条目过多，已安全截断，仅展示前 $renderCount 项（已省略 $truncatedCount 项）',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: GrassBagTokens.of(context).text3),
+            ),
+          ),
         ],
       ],
     );
@@ -1236,17 +1256,23 @@ class GbUiNodeRenderer extends StatelessWidget {
       final color = GrassBagUiAdapter.resolveColor(node['color'] ?? node['foregroundStyle'], t) ?? t.primary;
       return Icon(GrassBagUiAdapter.resolveIcon(sysName), size: sz, color: color);
     }
-    final url = exprContext.resolveString(node['url'] ?? node['src']);
+    final rawUrl = exprContext.resolveString(node['url'] ?? node['src']);
+    final safeUrl = sduiSanitizeExternalUrl(rawUrl);
     final w = node['width'] != null ? exprContext.resolveDouble(node['width']) : null;
     final h = node['height'] != null ? exprContext.resolveDouble(node['height']) : 160.0;
     final radius = exprContext.resolveDouble(node['cornerRadius'], fallback: 14.0);
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    if (safeUrl != null) {
+      final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+      final viewportW = MediaQuery.maybeSizeOf(context)?.width ?? 420.0;
+      final targetLogicalW = (w != null && w.isFinite && w > 0) ? w : viewportW;
+      final cacheW = (targetLogicalW * dpr).round().clamp(64, maxImageCacheDimensionPx);
       return ClipRRect(
         borderRadius: BorderRadius.circular(radius),
         child: Image.network(
-          url,
+          safeUrl,
           width: w,
           height: h,
+          cacheWidth: cacheW,
           fit: BoxFit.cover,
           errorBuilder: (_, __, ___) => Container(
             width: w,

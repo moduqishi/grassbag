@@ -217,29 +217,95 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
   static final GbMiniAppPermissionManager instance = GbMiniAppPermissionManager._();
 
   bool _loaded = false;
+  Future<void>? _loadFuture;
+  int _loadGeneration = 0;
+  Future<void>? _writeTail;
   final Map<String, Map<String, GbPermissionGrant>> _grants = {};
   final Map<String, Set<String>> _sessionOnceGrants = {};
+  final Map<String, Future<bool>> _inFlightPrompts = {};
 
   /// Test-only opt-in for legacy headless tests that exercise medium-risk capabilities
   /// without mounting a UI [BuildContext]. Production default is strictly fail-closed (`false`).
   @visibleForTesting
   bool allowHeadlessMediumRiskForTest = false;
 
+  @visibleForTesting
+  Future<Map<String, Map<String, String>>> Function()? loadAllOverrideForTest;
+
+  @visibleForTesting
+  Future<String> Function(
+    String appId,
+    String appName,
+    GbMiniAppPermission perm,
+    String? reason,
+  )? promptOverrideForTest;
+
+  @visibleForTesting
+  int get inFlightPromptCount => _inFlightPrompts.length;
+
   bool get loaded => _loaded;
 
-  Future<void> ensureLoaded({bool force = false}) async {
-    if (_loaded && !force) return;
-    final all = await GrassBagStorage.instance.loadAllMiniAppPermissions();
-    _grants.clear();
-    for (final entry in all.entries) {
-      final appMap = <String, GbPermissionGrant>{};
-      for (final p in entry.value.entries) {
-        appMap[p.key] = _parseGrant(p.value);
+  Future<void> ensureLoaded({bool force = false}) {
+    if (_loaded && !force) return Future<void>.value();
+    if (!force && _loadFuture != null) return _loadFuture!;
+    final gen = ++_loadGeneration;
+    final future = _runLoad(gen, force: force);
+    _loadFuture = future;
+    return future;
+  }
+
+  Future<void> _runLoad(int gen, {required bool force}) async {
+    try {
+      if (force) {
+        while (_writeTail != null) {
+          try {
+            await _writeTail;
+          } catch (_) {}
+        }
       }
-      _grants[entry.key] = appMap;
+      final loader = loadAllOverrideForTest ?? GrassBagStorage.instance.loadAllMiniAppPermissions;
+      final all = await loader();
+      if (gen != _loadGeneration) return;
+      _grants.clear();
+      for (final entry in all.entries) {
+        final appMap = <String, GbPermissionGrant>{};
+        for (final p in entry.value.entries) {
+          appMap[p.key] = _parseGrant(p.value);
+        }
+        _grants[entry.key] = appMap;
+      }
+      _loaded = true;
+      notifyListeners();
+    } finally {
+      if (gen == _loadGeneration) {
+        _loadFuture = null;
+      }
     }
-    _loaded = true;
-    notifyListeners();
+  }
+
+  Future<void> _enqueueWrite(Future<void> Function() task) {
+    final prior = _writeTail;
+    Future<void> run() async {
+      if (prior != null) {
+        try {
+          await prior;
+        } catch (_) {}
+      }
+      await task();
+    }
+
+    final result = run();
+    late final Future<void> tail;
+    tail = result.then(
+      (_) {
+        if (identical(_writeTail, tail)) _writeTail = null;
+      },
+      onError: (_) {
+        if (identical(_writeTail, tail)) _writeTail = null;
+      },
+    );
+    _writeTail = tail;
+    return result;
   }
 
   static GbPermissionGrant _parseGrant(String raw) {
@@ -293,20 +359,22 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
         await GrassBagNativeBridge.instance.retireMiniAppProgress(MiniAppHome.prefix(appId));
       }
     }
-    await GrassBagStorage.instance.saveMiniAppPermissions(
-      appId,
-      map.map((k, v) => MapEntry(k, _serializeGrant(v))),
-    );
+    final snapshot = map.map((k, v) => MapEntry(k, _serializeGrant(v)));
     notifyListeners();
+    await _enqueueWrite(
+      () => GrassBagStorage.instance.saveMiniAppPermissions(appId, snapshot),
+    );
   }
 
   Future<void> revokeAll(String appId) async {
     await ensureLoaded();
     _grants.remove(appId);
     _sessionOnceGrants.remove(appId);
-    await GrassBagNativeBridge.instance.retireMiniAppProgress(MiniAppHome.prefix(appId));
-    await GrassBagStorage.instance.clearMiniAppPermissions(appId);
     notifyListeners();
+    await _enqueueWrite(() async {
+      await GrassBagNativeBridge.instance.retireMiniAppProgress(MiniAppHome.prefix(appId));
+      await GrassBagStorage.instance.clearMiniAppPermissions(appId);
+    });
   }
 
   /// Ensures a permission is granted before executing a sensitive Mini-App / Scripting API.
@@ -315,6 +383,8 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
   /// - Medium & high-risk permissions prompt the user via a Liquid Glass consent sheet
   ///   offering "允许一次", "始终允许", or "拒绝", and forward OS runtime permissions
   ///   (notifications, camera, microphone, photos) via [GrassBagNativeBridge].
+  /// - Concurrent requests for the same `(appId, perm)` deduplicate into a single in-flight
+  ///   consent prompt so multiple parallel calls never stack duplicate modal sheets.
   /// - When called without a mounted [BuildContext] (headless or after widget unmount),
   ///   any non-granted (`ask`) permission fails closed (`false`) by default.
   Future<bool> ensurePermission(
@@ -325,6 +395,12 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
     String? reason,
   }) async {
     await ensureLoaded();
+    final key = '$appId:${perm.id}';
+    final inFlight = _inFlightPrompts[key];
+    if (inFlight != null) {
+      return inFlight;
+    }
+
     if (_sessionOnceGrants[appId]?.contains(perm.id) == true) return true;
     final current = grantState(appId, perm);
     if (current == GbPermissionGrant.granted) {
@@ -340,12 +416,42 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
       return false;
     }
 
-    final choice = await _showPermissionPromptDialog(
-      context,
+    final promptFuture = _promptAndApplyPermission(
+      appId: appId,
       appName: appName,
       perm: perm,
+      context: context,
       reason: reason,
     );
+    _inFlightPrompts[key] = promptFuture;
+    try {
+      return await promptFuture;
+    } finally {
+      if (identical(_inFlightPrompts[key], promptFuture)) {
+        _inFlightPrompts.remove(key);
+      }
+    }
+  }
+
+  Future<bool> _promptAndApplyPermission({
+    required String appId,
+    required String appName,
+    required GbMiniAppPermission perm,
+    required BuildContext context,
+    String? reason,
+  }) async {
+    final override = promptOverrideForTest;
+    final String choice;
+    if (override != null) {
+      choice = await override(appId, appName, perm, reason);
+    } else {
+      choice = await _showPermissionPromptDialog(
+        context,
+        appName: appName,
+        perm: perm,
+        reason: reason,
+      );
+    }
     if (choice == 'always') {
       await setGrant(appId, perm, GbPermissionGrant.granted);
       await _maybeRequestNativeOsPermission(perm);
@@ -538,10 +644,16 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
   }
 
   void resetForTest() {
+    _loadGeneration++;
+    _loadFuture = null;
+    _writeTail = null;
     _loaded = false;
     _grants.clear();
     _sessionOnceGrants.clear();
+    _inFlightPrompts.clear();
     allowHeadlessMediumRiskForTest = false;
+    loadAllOverrideForTest = null;
+    promptOverrideForTest = null;
   }
 }
 

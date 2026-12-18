@@ -174,10 +174,26 @@ export function spawnIshCommand({
         });
         res.on('end', () => {
           if (lineBuf.trim().length > 0) handleLine(lineBuf);
-          finish(
-            exitOutcome ||
-              (aborted ? { exitCode: null, signal: 'SIGTERM' } : { exitCode: 0, signal: null }),
-          );
+          if (exitOutcome) {
+            finish(exitOutcome);
+          } else if (aborted) {
+            finish({ exitCode: null, signal: 'SIGTERM' });
+          } else {
+            onStderr?.(Buffer.from('iSH stream ended unexpectedly without exit event\n', 'utf8'));
+            finish({ exitCode: 1, signal: null });
+          }
+        });
+        res.on('close', () => {
+          if (settled) return;
+          if (lineBuf.trim().length > 0) handleLine(lineBuf);
+          if (exitOutcome) {
+            finish(exitOutcome);
+          } else if (aborted) {
+            finish({ exitCode: null, signal: 'SIGTERM' });
+          } else {
+            onStderr?.(Buffer.from('iSH stream closed unexpectedly without exit event\n', 'utf8'));
+            finish({ exitCode: 1, signal: null });
+          }
         });
         res.on('error', (err) => {
           if (!aborted) {

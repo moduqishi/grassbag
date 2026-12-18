@@ -162,3 +162,199 @@ print("FAKEFS_SQLITE_OK")
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('ios-ish-rpc returns non-zero exit code when stream closes without exit event', async () => {
+  const token = 'test-ios-rpc-trunc-token';
+  let mode = 'eof';
+
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${token}`);
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/v1/ish/exec-stream') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson', Connection: 'close' });
+        res.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from('partial-out\n').toString('base64') })}\n`);
+        if (mode === 'eof') {
+          res.end();
+        } else {
+          setTimeout(() => res.socket?.destroy(), 20);
+        }
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    process.env.IOS_NATIVE_RPC_PORT = String(port);
+    process.env.IOS_NATIVE_RPC_TOKEN = token;
+
+    const { spawnIshCommand } = await import(`./ios-ish-rpc.mjs?trunc=${Date.now()}`);
+
+    // Case 1: clean HTTP EOF without an `exit` NDJSON event
+    mode = 'eof';
+    const out1 = [];
+    const err1 = [];
+    const h1 = spawnIshCommand({
+      argv: ['/bin/sh', '-c', 'echo partial'],
+      cwd: '/root/workspace',
+      onStdout: (b) => out1.push(b),
+      onStderr: (b) => err1.push(b),
+    });
+    const res1 = await h1.done;
+    assert.equal(Buffer.concat(out1).toString('utf8'), 'partial-out\n');
+    assert.equal(res1.exitCode, 1);
+    assert.match(Buffer.concat(err1).toString('utf8'), /without exit event/i);
+
+    // Case 2: abrupt TCP socket destroy without an `exit` NDJSON event
+    mode = 'destroy';
+    const err2 = [];
+    const h2 = spawnIshCommand({
+      argv: ['/bin/sh', '-c', 'echo partial'],
+      cwd: '/root/workspace',
+      onStderr: (b) => err2.push(b),
+    });
+    const res2 = await h2.done;
+    assert.equal(res2.exitCode, 1);
+    assert.ok(Buffer.concat(err2).toString('utf8').length > 0);
+  } finally {
+    if (prevPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevPort;
+    if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-node-supervisor runInlineNodeScript resolves cwd relative paths with special chars and delivers stdin', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-inline-'));
+  try {
+    const specialDir = path.join(tmp, 'dir with spaces #1 ?q %25');
+    fs.mkdirSync(specialDir, { recursive: true });
+    const scriptName = 'hello world #2 ?a=1 %20.mjs';
+    fs.writeFileSync(
+      path.join(specialDir, scriptName),
+      `
+        import fs from 'node:fs';
+        const chunks = [];
+        for await (const chunk of process.stdin) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const input = Buffer.concat(chunks).toString('utf8');
+        process.stdout.write(JSON.stringify({
+          arg1: process.argv[2] || '',
+          stdin: input,
+        }));
+      `,
+      'utf8',
+    );
+
+    const { runInlineNodeScript } = await import('./ios-node-supervisor.mjs');
+    const res = await runInlineNodeScript({
+      argv: [scriptName, 'flag-ok'],
+      cwd: specialDir,
+      stdinText: 'piped-stdin-payload-中文',
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stderr, '');
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.arg1, 'flag-ok');
+    assert.equal(parsed.stdin, 'piped-stdin-payload-中文');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ios-node-supervisor runInlineNodeScript strips internal supervisor and native RPC secrets from worker env', async () => {
+  const prevSupTok = process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN;
+  const prevSupPort = process.env.GRASSBAG_IOS_SUPERVISOR_PORT;
+  const prevRpcTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  const prevRpcPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevBridgeTok = process.env.GBRIDGE_TOKEN;
+  try {
+    process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN = 'super-secret-supervisor-tok';
+    process.env.GRASSBAG_IOS_SUPERVISOR_PORT = '19999';
+    process.env.IOS_NATIVE_RPC_TOKEN = 'super-secret-rpc-tok';
+    process.env.IOS_NATIVE_RPC_PORT = '19998';
+    process.env.GBRIDGE_TOKEN = 'super-secret-gbridge-tok';
+
+    const { runInlineNodeScript, sanitizeInlineWorkerEnv } = await import('./ios-node-supervisor.mjs');
+
+    const cleaned = sanitizeInlineWorkerEnv({
+      USER_SAFE_VAR: 'visible-value',
+      GRASSBAG_IOS_SUPERVISOR_TOKEN: 'injected-tok',
+      IOS_NATIVE_RPC_TOKEN: 'injected-rpc',
+    });
+    assert.equal(cleaned.USER_SAFE_VAR, 'visible-value');
+    assert.equal(cleaned.GRASSBAG_IOS_SUPERVISOR_TOKEN, undefined);
+    assert.equal(cleaned.GRASSBAG_IOS_SUPERVISOR_PORT, undefined);
+    assert.equal(cleaned.IOS_NATIVE_RPC_TOKEN, undefined);
+    assert.equal(cleaned.IOS_NATIVE_RPC_PORT, undefined);
+    assert.equal(cleaned.GBRIDGE_TOKEN, undefined);
+
+    const res = await runInlineNodeScript({
+      argv: [
+        '-e',
+        'process.stdout.write(JSON.stringify({ sup: process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN || null, rpc: process.env.IOS_NATIVE_RPC_TOKEN || null, bridge: process.env.GBRIDGE_TOKEN || null, safe: process.env.USER_SAFE_VAR || null }))',
+      ],
+      env: { USER_SAFE_VAR: 'hello-worker' },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.exitCode, 0);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out, {
+      sup: null,
+      rpc: null,
+      bridge: null,
+      safe: 'hello-worker',
+    });
+  } finally {
+    if (prevSupTok === undefined) delete process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN;
+    else process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN = prevSupTok;
+    if (prevSupPort === undefined) delete process.env.GRASSBAG_IOS_SUPERVISOR_PORT;
+    else process.env.GRASSBAG_IOS_SUPERVISOR_PORT = prevSupPort;
+    if (prevRpcTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevRpcTok;
+    if (prevRpcPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevRpcPort;
+    if (prevBridgeTok === undefined) delete process.env.GBRIDGE_TOKEN;
+    else process.env.GBRIDGE_TOKEN = prevBridgeTok;
+  }
+});
+
+test('ios-node-supervisor runInlineNodeScript terminates hung worker on timeout and caps output size', async () => {
+  const { runInlineNodeScript } = await import('./ios-node-supervisor.mjs');
+
+  const timeoutRes = await runInlineNodeScript({
+    argv: ['-e', 'setInterval(() => {}, 1000);'],
+    timeoutMs: 250,
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.timedOut, true);
+  assert.equal(timeoutRes.exitCode, 124);
+  assert.match(timeoutRes.stderr, /timed out/i);
+
+  const capRes = await runInlineNodeScript({
+    argv: [
+      '-e',
+      'process.stdout.write("A".repeat(4096)); process.stderr.write("E".repeat(4096));',
+    ],
+    maxOutputBytes: 512,
+  });
+  assert.equal(capRes.ok, true);
+  assert.equal(capRes.exitCode, 0);
+  assert.equal(capRes.stdoutTruncated, true);
+  assert.equal(capRes.stderrTruncated, true);
+  assert.match(capRes.stdout, /\[output truncated: exceeded 512 bytes\]/);
+  assert.match(capRes.stderr, /\[output truncated: exceeded 512 bytes\]/);
+  assert.ok(Buffer.byteLength(capRes.stdout, 'utf8') < 700);
+  assert.ok(Buffer.byteLength(capRes.stderr, 'utf8') < 700);
+});

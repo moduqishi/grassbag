@@ -78,9 +78,21 @@ public final class IosRuntimeController {
   private var engineLogs: [String] = []
   private let maxLogLines = 320
 
-  // Active iSH job ID -> guest PID mapping for `/v1/ish/exec-stream` & `/v1/ish/kill`
+  private struct IshJobEntry {
+    var pid: Int32?
+    var exited: Bool = false
+    var pendingSignal: String?
+  }
+
+  private static let allowedRemoteUpgradeHosts: Set<String> = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+  ]
+
+  // Active iSH job ID -> guest job entry for `/v1/ish/exec-stream` & `/v1/ish/kill`
   private let jobLock = NSLock()
-  private var activeIshJobs: [String: Int32] = [:]
+  private var activeIshJobs: [String: IshJobEntry] = [:]
 
   private init() {
     let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -129,8 +141,105 @@ public final class IosRuntimeController {
 
   private static func randomHexToken(byteCount: Int = 24) -> String {
     var bytes = [UInt8](repeating: 0, count: byteCount)
-    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    if status != errSecSuccess {
+      var rng = SystemRandomNumberGenerator()
+      for i in 0..<byteCount {
+        bytes[i] = UInt8.random(in: 0...UInt8.max, using: &rng)
+      }
+    }
     return bytes.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func isValidSha256Hex(_ value: String) -> Bool {
+    guard value.count == 64 else { return false }
+    for u in value.unicodeScalars {
+      let isDigit = (u.value >= 48 && u.value <= 57) // 0-9
+      let isLowerHex = (u.value >= 97 && u.value <= 102) // a-f
+      if !isDigit && !isLowerHex { return false }
+    }
+    return true
+  }
+
+  private static func isValidApkPackageName(_ name: String) -> Bool {
+    guard !name.isEmpty, name.count <= 128 else { return false }
+    let scalars = Array(name.unicodeScalars)
+    guard let first = scalars.first else { return false }
+    let isFirstValid =
+      (first.value >= 48 && first.value <= 57) || // 0-9
+      (first.value >= 65 && first.value <= 90) || // A-Z
+      (first.value >= 97 && first.value <= 122)   // a-z
+    if !isFirstValid { return false }
+    for u in scalars.dropFirst() {
+      let ok =
+        (u.value >= 48 && u.value <= 57) ||
+        (u.value >= 65 && u.value <= 90) ||
+        (u.value >= 97 && u.value <= 122) ||
+        u == "." || u == "_" || u == "+" || u == "-"
+      if !ok { return false }
+    }
+    return true
+  }
+
+  /// Directory-boundary-aware path prefix stripping.
+  /// Returns `""` on exact match, relative suffix when `path` is strictly under `prefixDir/`, or `nil`.
+  private static func stripPathPrefix(_ path: String, prefixDir: String) -> String? {
+    let cleanPrefix = prefixDir.count > 1 && prefixDir.hasSuffix("/")
+      ? String(prefixDir.dropLast())
+      : prefixDir
+    if path == cleanPrefix { return "" }
+    let prefixWithSlash = cleanPrefix.hasSuffix("/") ? cleanPrefix : (cleanPrefix + "/")
+    guard path.hasPrefix(prefixWithSlash) else { return nil }
+    return String(path.dropFirst(prefixWithSlash.count))
+  }
+
+  private func isAllowedRemoteUpgradeURL(_ url: URL, manifest: [String: Any]?) -> Bool {
+    guard url.scheme?.lowercased() == "https",
+          let host = url.host?.lowercased(),
+          Self.allowedRemoteUpgradeHosts.contains(host) else {
+      return false
+    }
+    if host == "github.com" {
+      let repo = ((manifest?["githubRepo"] as? String) ?? "moduqishi/grassbag")
+        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        .lowercased()
+      guard !repo.isEmpty else { return false }
+      return url.path.lowercased().hasPrefix("/\(repo)/")
+    }
+    return true
+  }
+
+  private func replaceDirectoryAtomically(from stagedURL: URL, to destinationURL: URL) throws {
+    let parent = destinationURL.deletingLastPathComponent()
+    let backupURL = parent.appendingPathComponent(".\(destinationURL.lastPathComponent).bak.\(UUID().uuidString)")
+    let hadOriginal = fm.fileExists(atPath: destinationURL.path)
+    if hadOriginal {
+      try fm.moveItem(at: destinationURL, to: backupURL)
+    }
+    do {
+      try fm.moveItem(at: stagedURL, to: destinationURL)
+    } catch {
+      if hadOriginal && fm.fileExists(atPath: backupURL.path) {
+        try? fm.moveItem(at: backupURL, to: destinationURL)
+      }
+      throw error
+    }
+    if hadOriginal {
+      try? fm.removeItem(at: backupURL)
+    }
+  }
+
+  private func activeRpcPort() -> UInt16 {
+    stateLock.lock()
+    let srv = rpcServer
+    stateLock.unlock()
+    return srv?.port ?? 0
+  }
+
+  private func currentSupervisorPort() -> UInt16 {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return supervisorPort
   }
 
   private static func allocateFreeLoopbackPort() -> UInt16 {
@@ -547,7 +656,8 @@ public final class IosRuntimeController {
     let arts = manifest?["artifacts"] as? [String: Any]
 
     if let shimsUrl = bundledAssetURL("ios-shims.gbag") {
-      let expectedSha = ((arts?["shims"] as? [String: Any])?["sha256"] as? String) ?? ""
+      let expectedSha = (((arts?["shims"] as? [String: Any])?["sha256"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let stampUrl = shimsDir.appendingPathComponent(".shims-sha256")
       let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if !fm.fileExists(atPath: shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path) ||
@@ -558,13 +668,13 @@ public final class IosRuntimeController {
         if !expectedSha.isEmpty {
           try expectedSha.write(to: stage.appendingPathComponent(".shims-sha256"), atomically: true, encoding: .utf8)
         }
-        try? fm.removeItem(at: shimsDir)
-        try fm.moveItem(at: stage, to: shimsDir)
+        try replaceDirectoryAtomically(from: stage, to: shimsDir)
       }
     }
 
     if let bridgeUrl = bundledAssetURL("gbridge.gbag") {
-      let expectedSha = ((arts?["gbridge"] as? [String: Any])?["sha256"] as? String) ?? ""
+      let expectedSha = (((arts?["gbridge"] as? [String: Any])?["sha256"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let stampUrl = gbridgeDir.appendingPathComponent(".gbridge-sha256")
       let curSha = ((try? String(contentsOf: stampUrl, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if !fm.fileExists(atPath: gbridgeDir.appendingPathComponent("lib/index.js").path) ||
@@ -575,8 +685,7 @@ public final class IosRuntimeController {
         if !expectedSha.isEmpty {
           try expectedSha.write(to: stage.appendingPathComponent(".gbridge-sha256"), atomically: true, encoding: .utf8)
         }
-        try? fm.removeItem(at: gbridgeDir)
-        try fm.moveItem(at: stage, to: gbridgeDir)
+        try replaceDirectoryAtomically(from: stage, to: gbridgeDir)
       }
     }
   }
@@ -633,7 +742,8 @@ public final class IosRuntimeController {
           let filename = item["filename"] as? String, !filename.isEmpty else {
       throw IosArchiveError.fileNotFound(key)
     }
-    let expectedSha = ((item["sha256"] as? String) ?? "").lowercased()
+    let expectedSha = ((item["sha256"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let expectedBytes = (item["bytes"] as? NSNumber)?.int64Value ?? 0
 
     if let bundled = bundledAssetURL(filename) {
@@ -644,6 +754,9 @@ public final class IosRuntimeController {
         "canCancel": false,
       ])
       if !expectedSha.isEmpty {
+        guard Self.isValidSha256Hex(expectedSha) else {
+          throw IosArchiveError.decompressionFailed("运行时清单中 \(label) 的 SHA-256 格式无效")
+        }
         let got = try IosTarGzExtractor.sha256Hex(of: bundled)
         if got != expectedSha {
           throw IosArchiveError.sha256Mismatch(expected: expectedSha, actual: got)
@@ -652,12 +765,16 @@ public final class IosRuntimeController {
       return bundled
     }
 
+    guard Self.isValidSha256Hex(expectedSha) else {
+      throw IosArchiveError.decompressionFailed("运行时清单缺少有效的 \(label) SHA-256 校验值，已拒绝远程下载")
+    }
+
     try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
     let destFile = cacheRoot.appendingPathComponent(filename)
     let partFile = cacheRoot.appendingPathComponent("\(filename).part")
 
     if fm.fileExists(atPath: destFile.path) {
-      if expectedSha.isEmpty || (try? IosTarGzExtractor.sha256Hex(of: destFile)) == expectedSha {
+      if (try? IosTarGzExtractor.sha256Hex(of: destFile)) == expectedSha {
         return destFile
       }
       try? fm.removeItem(at: destFile)
@@ -968,12 +1085,7 @@ public final class IosRuntimeController {
         let stage = runtimeRoot.appendingPathComponent("alpine.stage.\(UUID().uuidString)")
         defer { try? fm.removeItem(at: stage) }
         try IosTarGzExtractor.extractTarGz(from: alpineTar, to: stage)
-        if fm.fileExists(atPath: alpineRootfsDir.path) {
-          let trash = runtimeRoot.appendingPathComponent("alpine.old.\(UUID().uuidString)")
-          try? fm.moveItem(at: alpineRootfsDir, to: trash)
-          try? fm.removeItem(at: trash)
-        }
-        try fm.moveItem(at: stage, to: alpineRootfsDir)
+        try replaceDirectoryAtomically(from: stage, to: alpineRootfsDir)
         appendLog("[grassbag-ios] Alpine Linux ARM64 容器（fakefs）部署完成")
       }
 
@@ -990,12 +1102,7 @@ public final class IosRuntimeController {
         defer { try? fm.removeItem(at: stage) }
         try IosTarGzExtractor.extractTarGz(from: engineTar, to: stage)
         let destSlot = slotDirectory(targetSlot)
-        if fm.fileExists(atPath: destSlot.path) {
-          let trash = slotsDir.appendingPathComponent("\(targetSlot).old.\(UUID().uuidString)")
-          try? fm.moveItem(at: destSlot, to: trash)
-          try? fm.removeItem(at: trash)
-        }
-        try fm.moveItem(at: stage, to: destSlot)
+        try replaceDirectoryAtomically(from: stage, to: destSlot)
         appendLog("[grassbag-ios] DSH 核心槽位 \(targetSlot) 解包完成")
       }
 
@@ -1093,7 +1200,11 @@ public final class IosRuntimeController {
       return ["ok": false, "error": unsupported]
     }
 
-    if !isContainerExtracted() || !isSlotExtracted(activeSlot) {
+    stateLock.lock()
+    let initialSlot = activeSlot
+    stateLock.unlock()
+
+    if !isContainerExtracted() || !isSlotExtracted(initialSlot) {
       let boot = performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
       if (boot["ok"] as? Bool) != true {
         return boot
@@ -1124,21 +1235,24 @@ public final class IosRuntimeController {
 
     // 1. Ensure local Native RPC server is active & write `/etc/grassbag-rpc.env`
     startNativeRpcServer()
-    let rpcPort = rpcServer?.port ?? 0
+    let rpcPort = activeRpcPort()
     let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
     try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
 
     // 2. Boot NodeMobile 24 Supervisor thread once per process FIRST (before iSH installs its SIGUSR1 handler)
+    stateLock.lock()
     if supervisorPort == 0 {
       supervisorPort = Self.allocateFreeLoopbackPort()
     }
+    let supPort = supervisorPort
+    stateLock.unlock()
     let supScript = shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path
     do {
       try GbNodeMobileBridge.shared.startSupervisor(
         withScriptPath: supScript,
         homeDir: homeDir.path,
         tmpDir: sharedTmpDir.path,
-        supervisorPort: supervisorPort,
+        supervisorPort: supPort,
         supervisorToken: supervisorToken,
         nativeRpcPort: rpcPort,
         nativeRpcToken: nativeRpcToken
@@ -1281,7 +1395,7 @@ public final class IosRuntimeController {
     engineLifecycleLock.lock()
     defer { engineLifecycleLock.unlock() }
 
-    if GbNodeMobileBridge.shared.isStarted && supervisorPort > 0 {
+    if GbNodeMobileBridge.shared.isStarted && currentSupervisorPort() > 0 {
       _ = callSupervisor(method: "POST", path: "/v1/worker/stop", body: [:], timeoutSec: 5.0)
     }
     stateLock.lock()
@@ -1318,7 +1432,8 @@ public final class IosRuntimeController {
   }
 
   private func callSupervisor(method: String, path: String, body: [String: Any]?, timeoutSec: TimeInterval) -> [String: Any]? {
-    guard supervisorPort > 0, let url = URL(string: "http://127.0.0.1:\(supervisorPort)\(path)") else {
+    let supPort = currentSupervisorPort()
+    guard supPort > 0, let url = URL(string: "http://127.0.0.1:\(supPort)\(path)") else {
       return nil
     }
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
@@ -1389,7 +1504,10 @@ public final class IosRuntimeController {
 
   public func cleanCache() -> [String: Any] {
     var freedBytes: Int64 = 0
-    if !bootstrapActive {
+    stateLock.lock()
+    let isBootstrapping = bootstrapActive
+    stateLock.unlock()
+    if !isBootstrapping {
       freedBytes += directoryBytes(cacheRoot)
       try? fm.removeItem(at: cacheRoot)
       try? fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
@@ -1426,23 +1544,52 @@ public final class IosRuntimeController {
     }
   }
 
-  public func performAbUpgrade(version: String, remoteUrl: String?, completion: @escaping ([String: Any]) -> Void) {
+  public func performAbUpgrade(
+    version: String,
+    remoteUrl: String?,
+    expectedSha256: String? = nil,
+    completion: @escaping ([String: Any]) -> Void
+  ) {
     workerQueue.async {
       let res = self.withBackgroundTask(name: "GrassBagIosUpgrade") { () -> [String: Any] in
+        self.engineLifecycleLock.lock()
+        defer { self.engineLifecycleLock.unlock() }
+
+        let manifest = self.loadBundledManifest()
+
         // Fast bridge-only hot update if remoteUrl points to dsh-gbridge.tgz
         if let urlStr = remoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
-          guard let u = URL(string: urlStr), u.scheme?.lowercased() == "https" else {
-            return ["ok": false, "error": "仅允许通过 HTTPS 更新连接桥或引擎包"]
+          guard let u = URL(string: urlStr), self.isAllowedRemoteUpgradeURL(u, manifest: manifest) else {
+            return ["ok": false, "error": "仅允许从受信任的 HTTPS 官方发布源更新连接桥或引擎包"]
           }
+
+          let suppliedSha = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+          let manifestBridgeSha = (((manifest?["artifacts"] as? [String: Any])?["gbridge"] as? [String: Any])?["sha256"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let requiredSha: String
+          if !suppliedSha.isEmpty {
+            guard Self.isValidSha256Hex(suppliedSha) else {
+              return ["ok": false, "error": "传入的预期 SHA-256 校验值格式无效"]
+            }
+            requiredSha = suppliedSha
+          } else if Self.isValidSha256Hex(manifestBridgeSha) {
+            requiredSha = manifestBridgeSha
+          } else {
+            return ["ok": false, "error": "远程更新缺少有效的预期 SHA-256 校验值，已拒绝安装"]
+          }
+
           do {
             self.emit("runtime_progress", ["percent": 20, "message": "正在下载更新包…", "stage": "upgrade_download", "canCancel": false])
             let tmpArchive = self.cacheRoot.appendingPathComponent("upgrade-\(UUID().uuidString).tgz")
             defer { try? self.fm.removeItem(at: tmpArchive) }
             try self.downloadWithResume(from: u, partFile: tmpArchive, expectedTotalBytes: 0, label: "更新包", pctStart: 20, pctEnd: 70)
             let sha = try IosTarGzExtractor.sha256Hex(of: tmpArchive)
+            guard sha == requiredSha else {
+              throw IosArchiveError.sha256Mismatch(expected: requiredSha, actual: sha)
+            }
             let stage = self.runtimeRoot.appendingPathComponent("gbridge.upgrade.\(UUID().uuidString)")
             defer { try? self.fm.removeItem(at: stage) }
-            try IosTarGzExtractor.extractTarGz(from: tmpArchive, to: stage)
+            try IosTarGzExtractor.extractTarGz(from: tmpArchive, to: stage, expectedSha256: requiredSha)
             let pkgRoot = self.fm.fileExists(atPath: stage.appendingPathComponent("package/package.json").path)
               ? stage.appendingPathComponent("package")
               : stage
@@ -1450,10 +1597,12 @@ public final class IosRuntimeController {
               return ["ok": false, "error": "归档内未找到有效的 dsh-gbridge 插件结构"]
             }
             try sha.write(to: pkgRoot.appendingPathComponent(".gbridge-sha256"), atomically: true, encoding: .utf8)
-            try? self.fm.removeItem(at: self.gbridgeDir)
-            try self.fm.moveItem(at: pkgRoot, to: self.gbridgeDir)
+            try self.replaceDirectoryAtomically(from: pkgRoot, to: self.gbridgeDir)
             self.emit("runtime_progress", ["percent": 100, "message": "连接桥热更新完成", "stage": "", "canCancel": false])
-            if self.engineRunning {
+            self.stateLock.lock()
+            let wasRunning = self.engineRunning
+            self.stateLock.unlock()
+            if wasRunning {
               _ = self.stopEngineSync()
               return self.startEngineSync()
             }
@@ -1472,7 +1621,7 @@ public final class IosRuntimeController {
         self.stateLock.unlock()
 
         let prevVer = self.readInstalledDshVersion(slot: curSlot) ?? ""
-        guard let manifest = self.loadBundledManifest() else {
+        guard let manifest else {
           return ["ok": false, "error": "缺少运行时清单"]
         }
         do {
@@ -1488,8 +1637,7 @@ public final class IosRuntimeController {
           defer { try? self.fm.removeItem(at: stage) }
           try IosTarGzExtractor.extractTarGz(from: engineTar, to: stage)
           let dest = self.slotDirectory(nextSlot)
-          try? self.fm.removeItem(at: dest)
-          try self.fm.moveItem(at: stage, to: dest)
+          try self.replaceDirectoryAtomically(from: stage, to: dest)
 
           self.stateLock.lock()
           self.lkgSlot = curSlot
@@ -1497,10 +1645,11 @@ public final class IosRuntimeController {
           self.canRollback = true
           self.dshPrevVersion = prevVer
           self.savePersistedState()
+          let wasRunning = self.engineRunning
           self.stateLock.unlock()
 
           self.emit("runtime_progress", ["percent": 100, "message": "已切换至 \(nextSlot)", "stage": "", "canCancel": false])
-          if self.engineRunning {
+          if wasRunning {
             _ = self.stopEngineSync()
             return self.startEngineSync()
           }
@@ -1577,7 +1726,16 @@ public final class IosRuntimeController {
       for p in packages {
         let clean = p.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty { continue }
-        apkPkgs.append(apkMap[clean] ?? clean)
+        guard Self.isValidApkPackageName(clean) else {
+          completion(["ok": false, "error": "非法工具包名称：\(clean)"])
+          return
+        }
+        let mapped = apkMap[clean] ?? clean
+        guard Self.isValidApkPackageName(mapped) else {
+          completion(["ok": false, "error": "非法工具包名称：\(mapped)"])
+          return
+        }
+        apkPkgs.append(mapped)
       }
       if apkPkgs.isEmpty {
         apkPkgs = ["git", "curl", "jq", "ripgrep", "bash", "python3"]
@@ -1590,10 +1748,11 @@ public final class IosRuntimeController {
         "canCancel": false,
       ])
 
-      var argv = ["apk", "add", "--no-cache"]
+      var argv = ["apk", "add", "--no-cache", "--"]
       argv.append(contentsOf: apkPkgs)
 
       let sem = DispatchSemaphore(value: 0)
+      let outputLock = NSLock()
       var exitStatus: Int32 = -1
       var errText = ""
 
@@ -1602,19 +1761,25 @@ public final class IosRuntimeController {
         cwd: "/root",
         environment: nil,
         stdinData: nil,
-        onStdout: { [weak self] data in
+        onStdout: { [weak self = self] data in
           if let s = String(data: data, encoding: .utf8) {
             self?.appendLog("[apk] \(s)")
           }
         },
-        onStderr: { [weak self] data in
+        onStderr: { [weak self = self] data in
           if let s = String(data: data, encoding: .utf8) {
-            errText += s
+            outputLock.lock()
+            if errText.utf8.count < 64 * 1024 {
+              errText += s
+            }
+            outputLock.unlock()
             self?.appendLog("[apk] \(s)")
           }
         },
         onExit: { code in
+          outputLock.lock()
           exitStatus = code
+          outputLock.unlock()
           sem.signal()
         }
       )
@@ -1625,21 +1790,39 @@ public final class IosRuntimeController {
         return
       }
 
-      _ = sem.wait(timeout: .now() + 300)
+      let waitOutcome = sem.wait(timeout: .now() + 300)
+      if waitOutcome == .timedOut {
+        self.appendLog("[apk] 安装超时（300 秒），正在终止进程组 pid=\(pid)")
+        _ = GbIshBridge.shared.signalProcessGroup(pid, signalName: "SIGTERM")
+        if sem.wait(timeout: .now() + 3) == .timedOut {
+          _ = GbIshBridge.shared.signalProcessGroup(pid, signalName: "SIGKILL")
+          _ = sem.wait(timeout: .now() + 2)
+        }
+        self.emit("runtime_progress", ["percent": 0, "message": "工具包安装超时", "stage": "", "canCancel": false])
+        completion(["ok": false, "error": "apk 安装超时（超过 300 秒），已强制终止"])
+        return
+      }
+
       self.emit("runtime_progress", ["percent": 100, "message": "工具包安装结束", "stage": "", "canCancel": false])
 
-      if exitStatus == 0 {
+      outputLock.lock()
+      let finalExitStatus = exitStatus
+      let finalErrText = errText
+      outputLock.unlock()
+
+      if finalExitStatus == 0 {
         self.stateLock.lock()
         if !id.isEmpty && !self.installedToolkits.contains(id) {
           self.installedToolkits.append(id)
         }
         self.toolkitInventoryComplete = true
         self.savePersistedState()
+        let toolkitsSnapshot = self.installedToolkits
         self.stateLock.unlock()
         self.emitRuntimeState()
-        completion(["ok": true, "installedToolkits": self.installedToolkits, "status": self.getStatus()])
+        completion(["ok": true, "installedToolkits": toolkitsSnapshot, "status": self.getStatus()])
       } else {
-        completion(["ok": false, "error": errText.isEmpty ? "apk 安装失败 (exit=\(exitStatus))" : errText])
+        completion(["ok": false, "error": finalErrText.isEmpty ? "apk 安装失败 (exit=\(finalExitStatus))" : finalErrText])
       }
     }
   }
@@ -1653,10 +1836,18 @@ public final class IosRuntimeController {
     do {
       var filesDict: [String: String] = [:]
       var count = 0
+      let canonicalHomeDir = homeDir.resolvingSymlinksInPath().standardizedFileURL.path
       if let enumerator = fm.enumerator(at: homeDir, includingPropertiesForKeys: [.isRegularFileKey]) {
         for case let fileURL as URL in enumerator {
-          let rel = fileURL.path.replacingOccurrences(of: homeDir.path + "/", with: "")
-          if rel.hasPrefix(".cache/") || rel.contains("/node_modules/") { continue }
+          let fileCanonPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+          guard let rel = Self.stripPathPrefix(fileCanonPath, prefixDir: canonicalHomeDir)
+                  ?? Self.stripPathPrefix(fileURL.path, prefixDir: homeDir.path),
+                !rel.isEmpty else {
+            continue
+          }
+          if rel == ".cache" || rel.hasPrefix(".cache/") || rel == "node_modules" || rel.hasPrefix("node_modules/") || rel.contains("/node_modules/") {
+            continue
+          }
           if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
              vals.isRegularFile == true,
              let data = try? Data(contentsOf: fileURL),
@@ -1666,12 +1857,15 @@ public final class IosRuntimeController {
           }
         }
       }
+      stateLock.lock()
+      let curSlot = activeSlot
+      stateLock.unlock()
       let formatter = ISO8601DateFormatter()
       let payload: [String: Any] = [
         "format": "grassbag-ios-backup-v1",
         "createdAt": formatter.string(from: Date()),
         "fileCount": count,
-        "dshVersion": readInstalledDshVersion(slot: activeSlot) ?? "0.3.0-rc.2",
+        "dshVersion": readInstalledDshVersion(slot: curSlot) ?? "0.3.0-rc.2",
         "files": filesDict,
       ]
       let plain = try JSONSerialization.data(withJSONObject: payload)
@@ -1727,6 +1921,8 @@ public final class IosRuntimeController {
 
   public func restoreEncryptedBackup(path: String, passphrase: String, completion: @escaping ([String: Any]) -> Void) {
     workerQueue.async {
+      self.engineLifecycleLock.lock()
+      defer { self.engineLifecycleLock.unlock() }
       do {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let plain = try IosTarGzExtractor.decryptBackupBundle(encryptedData: data, passphrase: passphrase)
@@ -1735,14 +1931,48 @@ public final class IosRuntimeController {
           completion(["ok": false, "error": "备份内容无效"])
           return
         }
+        self.stateLock.lock()
         let wasRunning = self.engineRunning
+        self.stateLock.unlock()
         if wasRunning { _ = self.stopEngineSync() }
+
+        let canonicalHomeURL = self.homeDir.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalHomeDir = canonicalHomeURL.path
+        let homePrefix = canonicalHomeDir.hasSuffix("/") ? canonicalHomeDir : (canonicalHomeDir + "/")
+        func isWithinHome(_ candidatePath: String) -> Bool {
+          candidatePath == canonicalHomeDir || candidatePath.hasPrefix(homePrefix)
+        }
+
         var restored = 0
         for (rel, b64) in files {
-          if rel.contains("..") || rel.hasPrefix("/") { continue }
+          if rel.isEmpty || rel.hasPrefix("/") || rel.contains("\\") || rel.contains("\0") {
+            continue
+          }
+          let parts = rel.split(separator: "/", omittingEmptySubsequences: true)
+          if parts.isEmpty || parts.contains("..") {
+            continue
+          }
+          let cleanParts = parts.filter { $0 != "." }.map(String.init)
+          if cleanParts.isEmpty { continue }
+          let cleanRel = cleanParts.joined(separator: "/")
+
           guard let fileBytes = Data(base64Encoded: b64) else { continue }
-          let target = self.homeDir.appendingPathComponent(rel)
-          try self.fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+          let target = canonicalHomeURL.appendingPathComponent(cleanRel).standardizedFileURL
+          let parent = target.deletingLastPathComponent()
+          let preParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
+          guard isWithinHome(preParentCanon) else { continue }
+
+          try self.fm.createDirectory(at: parent, withIntermediateDirectories: true)
+          let postParentCanon = parent.resolvingSymlinksInPath().standardizedFileURL.path
+          guard isWithinHome(postParentCanon) else { continue }
+
+          var st = stat()
+          if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            continue
+          }
+          let targetCanon = target.resolvingSymlinksInPath().standardizedFileURL.path
+          guard isWithinHome(targetCanon) else { continue }
+
           try fileBytes.write(to: target, options: .atomic)
           restored += 1
         }
@@ -1763,7 +1993,7 @@ public final class IosRuntimeController {
       if !isContainerExtracted() {
         return ["ok": false, "error": "请先初始化并启动本机 DSH 容器"]
       }
-      let rpcPort = rpcServer?.port ?? 0
+      let rpcPort = activeRpcPort()
       let envText = "export IOS_NATIVE_RPC_PORT=\"\(rpcPort)\"\nexport IOS_NATIVE_RPC_TOKEN=\"\(nativeRpcToken)\"\n"
       try? envText.write(to: rpcEnvFile, atomically: true, encoding: .utf8)
       do {
@@ -1782,9 +2012,8 @@ public final class IosRuntimeController {
 
     let guestCwd: String
     if let rawCwd = cwd, !rawCwd.isEmpty {
-      if rawCwd.hasPrefix(homeDir.path) {
-        let suffix = String(rawCwd.dropFirst(homeDir.path.count))
-        guestCwd = "/root" + suffix
+      if let rel = Self.stripPathPrefix(rawCwd, prefixDir: homeDir.path) {
+        guestCwd = rel.isEmpty ? "/root" : "/root/\(rel)"
       } else if rawCwd.hasPrefix("/") {
         guestCwd = rawCwd
       } else {
@@ -1800,7 +2029,7 @@ public final class IosRuntimeController {
       cols: Int32(cols),
       rows: Int32(rows),
       environment: [
-        "IOS_NATIVE_RPC_PORT": "\(rpcServer?.port ?? 0)",
+        "IOS_NATIVE_RPC_PORT": "\(activeRpcPort())",
         "IOS_NATIVE_RPC_TOKEN": nativeRpcToken,
       ],
       onOutput: { [weak self] chunk in
@@ -1839,13 +2068,18 @@ public final class IosRuntimeController {
   // MARK: - Internal Native RPC Server (iSH Streaming, Sharp ImageIO & Native Offloads)
 
   private func startNativeRpcServer() {
-    if let srv = rpcServer, srv.port > 0 { return }
+    stateLock.lock()
+    if let srv = rpcServer, srv.port > 0 {
+      stateLock.unlock()
+      return
+    }
     let srv = IosLocalHttpServer(token: nativeRpcToken) { [weak self] req in
       guard let self else { return .json(500, ["ok": false, "error": "disposed"]) }
       return self.handleRpcRequest(req)
     }
     _ = srv.start()
     self.rpcServer = srv
+    stateLock.unlock()
   }
 
   private func handleRpcRequest(_ req: IosLocalHttpRequest) -> IosLocalHttpResponse {
@@ -1875,6 +2109,10 @@ public final class IosRuntimeController {
           writer.finish()
           return
         }
+        self.jobLock.lock()
+        self.activeIshJobs[jobId] = IshJobEntry()
+        self.jobLock.unlock()
+
         let pid = GbIshBridge.shared.executeArgv(
           argv,
           cwd: cwd,
@@ -1887,20 +2125,45 @@ public final class IosRuntimeController {
             writer.writeNdjson(["type": "stderr", "dataBase64": chunk.base64EncodedString()])
           },
           onExit: { [weak self] code in
-            self?.jobLock.lock()
-            self?.activeIshJobs.removeValue(forKey: jobId)
-            self?.jobLock.unlock()
+            if let self {
+              self.jobLock.lock()
+              if var entry = self.activeIshJobs[jobId] {
+                if entry.pid != nil {
+                  self.activeIshJobs.removeValue(forKey: jobId)
+                } else {
+                  entry.exited = true
+                  self.activeIshJobs[jobId] = entry
+                }
+              }
+              self.jobLock.unlock()
+            }
             writer.writeNdjson(["type": "exit", "exitCode": Int(code)])
             writer.finish()
           }
         )
         if pid < 0 {
+          self.jobLock.lock()
+          self.activeIshJobs.removeValue(forKey: jobId)
+          self.jobLock.unlock()
           writer.writeNdjson(["type": "error", "error": "Failed to spawn process in iSH-ARM64 Alpine container", "exitCode": 127])
           writer.finish()
         } else {
+          var pendingSig: String?
           self.jobLock.lock()
-          self.activeIshJobs[jobId] = pid
+          if var entry = self.activeIshJobs[jobId] {
+            if entry.exited {
+              self.activeIshJobs.removeValue(forKey: jobId)
+            } else {
+              entry.pid = pid
+              pendingSig = entry.pendingSignal
+              entry.pendingSignal = nil
+              self.activeIshJobs[jobId] = entry
+            }
+          }
           self.jobLock.unlock()
+          if let sig = pendingSig, pid > 1 {
+            _ = GbIshBridge.shared.signalProcessGroup(pid, signalName: sig)
+          }
         }
       }
 
@@ -1910,10 +2173,20 @@ public final class IosRuntimeController {
         return .json(400, ["ok": false])
       }
       let sig = (obj["signal"] as? String) ?? "SIGTERM"
+      var targetPid: Int32 = -1
+      var queuedPending = false
       jobLock.lock()
-      let pid = activeIshJobs[jobId] ?? -1
+      if var entry = activeIshJobs[jobId], !entry.exited {
+        if let pid = entry.pid {
+          targetPid = pid
+        } else {
+          entry.pendingSignal = sig
+          activeIshJobs[jobId] = entry
+          queuedPending = true
+        }
+      }
       jobLock.unlock()
-      let ok = pid > 1 ? GbIshBridge.shared.signalProcessGroup(pid, signalName: sig) : false
+      let ok = queuedPending || (targetPid > 1 ? GbIshBridge.shared.signalProcessGroup(targetPid, signalName: sig) : false)
       return .json(200, ["ok": ok])
 
     case ("POST", "/v1/ish/pty-stream"):
@@ -2093,10 +2366,10 @@ public final class IosRuntimeController {
     }
 
     let hostCwd: String
-    if guestCwd == "/root" || guestCwd.hasPrefix("/root/") {
-      hostCwd = homeDir.path + String(guestCwd.dropFirst("/root".count))
-    } else if guestCwd.hasPrefix("/var/grassbag/documents") {
-      hostCwd = sharedDocumentsDir.path + String(guestCwd.dropFirst("/var/grassbag/documents".count))
+    if let rel = Self.stripPathPrefix(guestCwd, prefixDir: "/root") {
+      hostCwd = rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
+    } else if let rel = Self.stripPathPrefix(guestCwd, prefixDir: "/var/grassbag/documents") {
+      hostCwd = rel.isEmpty ? sharedDocumentsDir.path : sharedDocumentsDir.appendingPathComponent(rel).path
     } else {
       hostCwd = workspaceDir.path
     }
@@ -2105,8 +2378,8 @@ public final class IosRuntimeController {
     case "node":
       // Delegate `node` inside Alpine directly to native ARM64 NodeMobile 24 Worker!
       let mappedArgs = args.map { a -> String in
-        if a.hasPrefix("/root/") {
-          return homeDir.path + String(a.dropFirst("/root".count))
+        if let rel = Self.stripPathPrefix(a, prefixDir: "/root") {
+          return rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
         }
         return a
       }
@@ -2201,9 +2474,14 @@ public final class IosRuntimeController {
       if !filesOnly && patternStr == nil {
         patternStr = a
       } else {
-        let mapped = a.hasPrefix("/root/")
-          ? (homeDir.path + String(a.dropFirst("/root".count)))
-          : (a.hasPrefix("/") ? a : URL(fileURLWithPath: cwd).appendingPathComponent(a).path)
+        let mapped: String
+        if let rel = Self.stripPathPrefix(a, prefixDir: "/root") {
+          mapped = rel.isEmpty ? homeDir.path : homeDir.appendingPathComponent(rel).path
+        } else if a.hasPrefix("/") {
+          mapped = a
+        } else {
+          mapped = URL(fileURLWithPath: cwd).appendingPathComponent(a).path
+        }
         searchPaths.append(mapped)
       }
     }
@@ -2222,9 +2500,12 @@ public final class IosRuntimeController {
         if lines.count >= 500 { break }
         if fileURL.path.contains("/node_modules/") || fileURL.path.contains("/.git/") { continue }
         guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
-        let displayPath = fileURL.path.hasPrefix(homeDir.path)
-          ? ("/root" + String(fileURL.path.dropFirst(homeDir.path.count)))
-          : fileURL.path
+        let displayPath: String
+        if let rel = Self.stripPathPrefix(fileURL.path, prefixDir: homeDir.path) {
+          displayPath = rel.isEmpty ? "/root" : "/root/\(rel)"
+        } else {
+          displayPath = fileURL.path
+        }
         if filesOnly {
           lines.append(displayPath)
           continue

@@ -26,6 +26,16 @@ import {
   isNativeRgCommand,
 } from './ios-shim.mjs';
 
+export const IOS_ISH_DISABLED_MESSAGE =
+  '当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机';
+
+export function isIshDisabled(env = process.env) {
+  return (
+    env?.GRASSBAG_IOS_ISH_AVAILABLE === '0' ||
+    env?.GRASSBAG_IOS_EXECUTOR_MODE === 'nodemobile-only'
+  );
+}
+
 class TailCollector {
   chunks = [];
   bytes = 0;
@@ -197,6 +207,10 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
             child.once('error', () => complete(1, null));
           });
         }
+        if (isIshDisabled(process.env)) {
+          err.write(Buffer.from(`${IOS_ISH_DISABLED_MESSAGE}\n`, 'utf8'));
+          return { exitCode: 127, signal: null };
+        }
         try {
           releaseSlot = await acquireIshSlot(abort.signal);
         } catch {
@@ -205,15 +219,24 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         if (abort.signal.aborted) {
           return { exitCode: null, signal: 'SIGTERM' };
         }
-        remoteHandle = spawnIshCommand({
-          argv,
-          cwd: spec.cwd || process.cwd(),
-          env,
-          stdinData: stdinBuf,
-          signal: abort.signal,
-          onStdout: (chunk) => out.write(chunk),
-          onStderr: (chunk) => err.write(chunk),
-        });
+        try {
+          remoteHandle = spawnIshCommand({
+            argv,
+            cwd: spec.cwd || process.cwd(),
+            env,
+            stdinData: stdinBuf,
+            signal: abort.signal,
+            onStdout: (chunk) => out.write(chunk),
+            onStderr: (chunk) => err.write(chunk),
+          });
+        } catch (spawnErr) {
+          const msg =
+            spawnErr instanceof Error && spawnErr.message
+              ? spawnErr.message
+              : IOS_ISH_DISABLED_MESSAGE;
+          err.write(Buffer.from(`${msg}\n`, 'utf8'));
+          return { exitCode: 127, signal: null };
+        }
         return await remoteHandle.done;
       } finally {
         releaseSlot?.();
@@ -272,7 +295,11 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
       resolveDone(outcome);
     };
 
-    if (port && token) {
+    const ishDisabled = isIshDisabled(process.env);
+    if (ishDisabled) {
+      output.write(`${IOS_ISH_DISABLED_MESSAGE}\r\n`);
+      finish({ exitCode: 127, signal: null });
+    } else if (port && token) {
       const payload = Buffer.from(
         JSON.stringify({ tabId, cwd: guestCwd, cols, rows, env: guestEnv }),
         'utf8',
@@ -304,6 +331,13 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
                 if (evt.type === 'data' && typeof evt.dataBase64 === 'string') {
                   revision += 1;
                   output.write(Buffer.from(evt.dataBase64, 'base64'));
+                } else if (evt.type === 'error') {
+                  const msg =
+                    typeof evt.error === 'string' && evt.error.trim()
+                      ? evt.error.trim()
+                      : IOS_ISH_DISABLED_MESSAGE;
+                  output.write(`${msg}\r\n`);
+                  finish({ exitCode: typeof evt.exitCode === 'number' ? evt.exitCode : 127, signal: null });
                 } else if (evt.type === 'exit') {
                   finish({ exitCode: evt.exitCode ?? 0, signal: null });
                 }
@@ -320,14 +354,16 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
       });
       req.end(payload);
     } else {
-      output.write('iOS iSH container RPC unavailable.\r\n');
-      finish({ exitCode: 1, signal: null });
+      output.write(`${IOS_ISH_DISABLED_MESSAGE}\r\n`);
+      finish({ exitCode: 127, signal: null });
     }
 
     spec.signal?.addEventListener(
       'abort',
       () => {
-        postNativeJson('/v1/ish/pty-close', { tabId }, 3_000).catch(() => {});
+        if (!closed && !ishDisabled) {
+          postNativeJson('/v1/ish/pty-close', { tabId }, 3_000).catch(() => {});
+        }
         finish({ exitCode: null, signal: 'SIGHUP' });
       },
       { once: true },
@@ -366,7 +402,9 @@ export class GrassBagIosIshSubprocessRuntime extends SubprocessRuntime {
         return 1;
       },
       async terminate() {
-        await postNativeJson('/v1/ish/pty-close', { tabId }, 4_000).catch(() => {});
+        if (!closed && !ishDisabled) {
+          await postNativeJson('/v1/ish/pty-close', { tabId }, 4_000).catch(() => {});
+        }
         finish({ exitCode: null, signal: 'SIGTERM' });
         await done;
       },

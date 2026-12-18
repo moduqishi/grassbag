@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Reproducibly prepare GrassBag iOS Dual-Layer Container native vendor dependencies:
+# Reproducibly prepare GrassBag iOS Container native vendor dependencies:
 #   1. NodeMobile.xcframework (ios-arm64 + ios-arm64-simulator, Node 24, --jitless + polywasm + node:sqlite)
-#   2. iSH-ARM64 static libraries (OpenMinis/ish-arm64@8a61cd5d3a6e226d6a56cfd556123b8658225f69):
+#   2. Optional iSH-ARM64 static libraries (skipped by default; opt-in via --with-ish):
+#      OpenMinis/ish-arm64@8a61cd5d3a6e226d6a56cfd556123b8658225f69
 #      - iphoneos/arm64:        libish.a, libish_emu.a, libfakefs.a
 #      - iphonesimulator/arm64: libish.a, libish_emu.a, libfakefs.a
 #      - include/ish/**         (including per-slice cpu-offsets.h)
@@ -11,8 +12,10 @@
 # Options:
 #   --install-build-tools      Install missing Homebrew formulas (ninja, meson, lld, libarchive)
 #   --build-node-from-source   Compile NodeMobile.xcframework from pinned Node 24 source (~35 min)
-#   --skip-node                Only build iSH-ARM64 static libraries & fakefsify
-#   --skip-ish                 Only stage NodeMobile.xcframework
+#   --skip-node                Skip staging NodeMobile.xcframework
+#   --skip-ish                 Skip building iSH-ARM64 static libraries (default, kept for compatibility)
+#   --with-ish                 Opt in to cross-compiling iSH-ARM64 static libraries (enables GRASSBAG_HAS_ISH=1)
+#   --dry-run                  Print resolved build plan (SKIP_NODE/SKIP_ISH/GRASSBAG_HAS_ISH) and exit
 #   --clean                    Remove staged vendor outputs and intermediate build directories
 set -euo pipefail
 
@@ -38,7 +41,8 @@ IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
 INSTALL_TOOLS=0
 BUILD_NODE_SOURCE=0
 SKIP_NODE=0
-SKIP_ISH=0
+SKIP_ISH=1
+DRY_RUN=0
 CLEAN=0
 
 while [[ $# -gt 0 ]]; do
@@ -47,9 +51,11 @@ while [[ $# -gt 0 ]]; do
     --build-node-from-source) BUILD_NODE_SOURCE=1; shift ;;
     --skip-node) SKIP_NODE=1; shift ;;
     --skip-ish) SKIP_ISH=1; shift ;;
+    --with-ish) SKIP_ISH=0; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     --clean) CLEAN=1; shift ;;
     -h|--help)
-      sed -n '2,18p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -58,6 +64,15 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "SKIP_NODE=${SKIP_NODE}"
+  echo "SKIP_ISH=${SKIP_ISH}"
+  echo "GRASSBAG_HAS_ISH=$((1 - SKIP_ISH))"
+  echo "BUILD_NODE_SOURCE=${BUILD_NODE_SOURCE}"
+  echo "CLEAN=${CLEAN}"
+  exit 0
+fi
 
 if [[ "$CLEAN" == "1" ]]; then
   rm -rf "$VENDOR_DIR" "$STAGING_DIR/ios-ish-src" "$STAGING_DIR/ios-ish-host" "$STAGING_DIR/ios-node-build"
@@ -319,4 +334,9 @@ EOF
 
   echo "${ISH_COMMIT}:${IOS_DEPLOYMENT_TARGET}" > "$ISH_OUT/.ish-stamp"
   echo "[GrassBag iOS Vendors] Successfully built iSH-ARM64 static libraries & host fakefsify!"
+else
+  echo "[GrassBag iOS Vendors] Skipping iSH-ARM64 build (default lightweight NodeMobile-only mode; pass --with-ish to enable)."
+  if [[ -d "$VENDOR_DIR/ish" ]]; then
+    echo "[GrassBag iOS Vendors] WARNING: Stale $VENDOR_DIR/ish detected; run with --clean if you want a pure NodeMobile-only build (GRASSBAG_HAS_ISH=0)." >&2
+  fi
 fi

@@ -681,7 +681,7 @@ static void gb_build_envp_buffer(
   if (outError) {
     *outError = [NSError errorWithDomain:@"GrassBagIosContainer"
                                     code:2000
-                                userInfo:@{NSLocalizedDescriptionKey: @"当前构建未链接 iSH-ARM64 静态库"}];
+                                userInfo:@{NSLocalizedDescriptionKey: @"当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机"}];
   }
   return NO;
 #endif

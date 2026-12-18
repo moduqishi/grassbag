@@ -424,7 +424,8 @@ jobs:
 
       - name: Build iOS container vendors & lean runtime overlays
         run: |
-          bash runtime/scripts/build-ios-vendors.sh
+          bash runtime/scripts/build-ios-vendors.sh --skip-ish
+          test ! -d "${FLUTTER_WORKDIR}/ios/LocalPackages/GrassBagIosContainer/Vendor/ish"
           bash runtime/scripts/build-ios-runtime-bundle.sh --thin --github-repo "${{ github.repository }}"
 
       - name: Build Universal iOS & iPadOS Release app (UIKit + Metal, unsigned)

@@ -852,7 +852,7 @@ void _collapseWithViewportAnchor({
 }
 
 /// Renders one `NormalizedTurn`: Apple iOS 26 luminous user bubble (with secret redaction
-/// & long-press [GlassContextMenu]), `dsh-Go`-grade borderless `StreamRow` + `StreamThread`
+/// & long-press [GlassContextMenu]), borderless `StreamRow` + `StreamThread`
 /// multi-step timeline, and rich inline-Markdown assistant reply + deliverable cards.
 /// Tracks the most recent pointer-down turn & section inside the root `SelectionArea` so
 /// cross-viewport text selection quotes (`引用回复`) preserve exact `turnId` & `sourceLabel`
@@ -1029,12 +1029,16 @@ class TurnView extends ConsumerWidget {
           uploadDoneCount: turn.isStreaming ? s.uploadDoneCount : 0,
           uploadTotalCount: turn.isStreaming ? s.uploadTotalCount : 0,
           streamStalled: turn.isStreaming ? s.streamStalled : false,
-          waitingInteractionKind: (turn.isStreaming || (isLastTurn && s.isStreaming))
+          waitingInteractionLabel: (turn.isStreaming || (isLastTurn && s.isStreaming))
               ? (s.pendingApprovalCommand != null
-                  ? 'approval'
+                  ? s.kernel.formatWaitingInteractionLabel(InteractionKind.toolApproval)
                   : (s.activeQuestion != null
-                      ? 'question'
-                      : (s.activeCordisRequest != null ? 'cordis' : null)))
+                      ? s.kernel.formatWaitingInteractionLabel(InteractionKind.userQuestions)
+                      : (s.activeCordisRequest != null
+                          ? s.kernel.formatWaitingInteractionLabel(
+                              InteractionKind.runtimeModuleApproval,
+                            )
+                          : null)))
               : null,
           isTemporaryChat: s.isTemporaryChat,
           totalTurnsCount: s.turns.length,
@@ -1237,7 +1241,7 @@ class TurnView extends ConsumerWidget {
               hasExpandedChild: segChildExpanded,
               isLiveSegment: isLiveSeg,
               isLastProcessSegment: isLastProcessSeg,
-              waitingInteractionKind: isLiveSeg ? slice.waitingInteractionKind : null,
+              waitingInteractionLabel: isLiveSeg ? slice.waitingInteractionLabel : null,
               onToggleOpen: () => ctrl.toggleTurnProcessFor(
                 seg.segmentKey,
                 currentlyOpen: segOpen,
@@ -1354,7 +1358,7 @@ class TurnView extends ConsumerWidget {
               uploadDone: slice.uploadDoneCount,
               uploadTotal: slice.uploadTotalCount,
               startedAtMs: turn.userMessage?.createdAt,
-              waitingInteractionKind: slice.waitingInteractionKind,
+              waitingInteractionLabel: slice.waitingInteractionLabel,
             ),
           ),
         ],
@@ -1769,7 +1773,7 @@ class _LiveAwaitingResponseRow extends ConsumerStatefulWidget {
     this.uploadDone = 0,
     this.uploadTotal = 0,
     this.startedAtMs,
-    this.waitingInteractionKind,
+    this.waitingInteractionLabel,
   });
 
   final bool isCreatingSession;
@@ -1777,7 +1781,7 @@ class _LiveAwaitingResponseRow extends ConsumerStatefulWidget {
   final int uploadDone;
   final int uploadTotal;
   final int? startedAtMs;
-  final String? waitingInteractionKind;
+  final String? waitingInteractionLabel;
 
   @override
   ConsumerState<_LiveAwaitingResponseRow> createState() => _LiveAwaitingResponseRowState();
@@ -1791,7 +1795,7 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
 
   void _syncTimer({bool forceRestart = false}) {
     final active = WidgetsBinding.instance is WidgetsFlutterBinding &&
-        widget.waitingInteractionKind == null &&
+        widget.waitingInteractionLabel == null &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     if (active) {
@@ -1804,7 +1808,7 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
       _timer = Timer.periodic(
         wantSlow ? const Duration(seconds: 1) : const Duration(milliseconds: 100),
         (_) {
-          if (!mounted || widget.waitingInteractionKind != null) return;
+          if (!mounted || widget.waitingInteractionLabel != null) return;
           final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
           if (!_slowTimerMode && tenths >= 100) {
             _syncTimer(forceRestart: true);
@@ -1839,7 +1843,7 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   @override
   void didUpdateWidget(covariant _LiveAwaitingResponseRow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.waitingInteractionKind != widget.waitingInteractionKind) {
+    if (oldWidget.waitingInteractionLabel != widget.waitingInteractionLabel) {
       _syncTimer();
     }
   }
@@ -1858,14 +1862,9 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   }
 
   String _phaseLabel(String? livePhase, int elapsedTenths) {
-    if (widget.waitingInteractionKind == 'approval') {
-      return '等待你授权执行操作…';
-    }
-    if (widget.waitingInteractionKind == 'question') {
-      return '助手正在等待你回答问题…';
-    }
-    if (widget.waitingInteractionKind == 'cordis') {
-      return '等待确认动态扩展运行…';
+    final waitingLabel = widget.waitingInteractionLabel;
+    if (waitingLabel != null && waitingLabel.isNotEmpty) {
+      return waitingLabel;
     }
     if (widget.isCreatingSession || widget.sendStage == SendStage.creatingSession) {
       return '正在创建对话并接入工作区…';
@@ -1892,7 +1891,7 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   Widget build(BuildContext context) {
     final livePhase = ref.watch(appProvider.select((s) => s.sessionTelemetry.livePhase));
     final t = GrassBagTokens.of(context);
-    final isWaitingUser = widget.waitingInteractionKind != null;
+    final isWaitingUser = widget.waitingInteractionLabel != null;
     final statusDotColor = isWaitingUser ? t.warn : t.primary;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
@@ -4322,7 +4321,7 @@ bool _segmentMaskBit(String mask, int idx) =>
   );
 }
 
-/// Borderless `dsh-Go` TurnProcess summary + `1px` vertical StreamThread rail (`x = 12px`).
+/// Borderless TurnProcess summary + `1px` vertical StreamThread rail (`x = 12px`).
 class _TurnProcessBlock extends StatefulWidget {
   const _TurnProcessBlock({
     super.key,
@@ -4334,7 +4333,7 @@ class _TurnProcessBlock extends StatefulWidget {
     this.hasExpandedChild = false,
     this.isLiveSegment = true,
     this.isLastProcessSegment = true,
-    this.waitingInteractionKind,
+    this.waitingInteractionLabel,
     required this.onToggleOpen,
     required this.onToggleStep,
     required this.onOpenTerminal,
@@ -4350,7 +4349,7 @@ class _TurnProcessBlock extends StatefulWidget {
   final bool hasExpandedChild;
   final bool isLiveSegment;
   final bool isLastProcessSegment;
-  final String? waitingInteractionKind;
+  final String? waitingInteractionLabel;
   final VoidCallback onToggleOpen;
   final ValueChanged<String> onToggleStep;
   final VoidCallback onOpenTerminal;
@@ -4535,7 +4534,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                   child: Center(
                     child: segStreaming
                         ? _BreathingStatusDot(
-                            color: widget.waitingInteractionKind != null ? t.warn : t.primary,
+                            color: widget.waitingInteractionLabel != null ? t.warn : t.primary,
                           )
                         : Icon(
                             hasSegmentError
@@ -4554,13 +4553,9 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                 Expanded(
                   child: SelectionContainer.disabled(
                     child: segStreaming
-                        ? (widget.waitingInteractionKind != null
+                        ? (widget.waitingInteractionLabel != null
                             ? Text(
-                                widget.waitingInteractionKind == 'approval'
-                                    ? '等待你授权执行操作…'
-                                    : (widget.waitingInteractionKind == 'question'
-                                        ? '助手正在等待你回答问题…'
-                                        : '等待确认动态扩展运行…'),
+                                widget.waitingInteractionLabel!,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -4592,7 +4587,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                   const SizedBox(width: 6),
                   _LiveElapsedClock(
                     startedAtMs: turn.userMessage?.createdAt,
-                    paused: widget.waitingInteractionKind != null,
+                    paused: widget.waitingInteractionLabel != null,
                   ),
                   const SizedBox(width: 6),
                 ] else if (errTools > 0) ...[
@@ -8568,8 +8563,8 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
   }
 }
 
-/// Unmistakable, always-visible Turn Error Banner Card matching `@deepseek-ai/dsh-client-ui-chat`'s
-/// `turn-error` display — never hidden inside collapsed steps, always selectable & copyable!
+/// Unmistakable, always-visible Turn Error Banner Card for failed turns —
+/// never hidden inside collapsed steps, always selectable & copyable!
 class _TurnErrorCard extends StatefulWidget {
   const _TurnErrorCard({
     required this.turn,
@@ -8961,6 +8956,7 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                       streaming: s.isStreaming,
                       compacting: s.isCompactingContext,
                       hasMultipleRoutableModels: routableCount > 1,
+                      signInActionLabel: s.kernel.signInActionLabel,
                     );
                   },
                 ),
@@ -9046,7 +9042,7 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                     ),
                   if (classified.actionKind == 'signin' && widget.onSignIn != null)
                     GrassBagSecondaryGlassButton(
-                      label: '重新登录 DeepSeek',
+                      label: errSlice.signInActionLabel,
                       icon: CupertinoIcons.person_crop_circle_badge_checkmark,
                       height: 34,
                       padding: const EdgeInsets.symmetric(horizontal: 12),

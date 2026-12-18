@@ -1356,7 +1356,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             softInputMode = OverlayFocusPolicy.compactSoftInputMode()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
             LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
@@ -4241,7 +4243,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
             if (host.windowType != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
                 alpha = 0.78f
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
             LiquidGlassOverlayKit.ensureClearOverlayWindow(this)

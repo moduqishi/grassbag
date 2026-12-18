@@ -23,6 +23,103 @@ void _safeSetWebViewBg(WebViewController? ctrl, Color color) {
   } catch (_) {}
 }
 
+void stopWebViewSafely(WebViewController? ctrl) {
+  if (ctrl == null) return;
+  try {
+    unawaited(ctrl.loadRequest(Uri.parse('about:blank')).catchError((_) {}));
+  } catch (_) {}
+}
+
+/// Pure navigation policy outcome for [HtmlWebPreviewPane].
+enum HtmlPreviewNavigationAction {
+  /// Safe inline navigation or same-origin navigation in remote URL mode.
+  allowInWebView,
+
+  /// External `http`/`https` navigation that requires explicit user confirmation.
+  promptExternalOpen,
+
+  /// Disallowed scheme or unsafe navigation target; block silently.
+  block,
+}
+
+final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
+
+/// Decides how [HtmlWebPreviewPane] should handle a WebView navigation request.
+///
+/// Untrusted local HTML must never silently open external URLs without an
+/// explicit user confirmation tap. Dangerous schemes (`javascript:`, `file:`,
+/// custom app schemes, etc.) are always blocked.
+HtmlPreviewNavigationAction decideHtmlPreviewNavigation({
+  required String rawUrl,
+  required bool hasRemoteUrl,
+  String? baseRemoteUrl,
+  bool isMainFrame = true,
+}) {
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty || _controlCharsPattern.hasMatch(trimmed)) {
+    return HtmlPreviewNavigationAction.block;
+  }
+
+  final lower = trimmed.toLowerCase();
+  if (lower == 'about:blank' ||
+      lower.startsWith('data:') ||
+      lower.startsWith('blob:') ||
+      trimmed.startsWith('#')) {
+    return HtmlPreviewNavigationAction.allowInWebView;
+  }
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || !uri.hasScheme) {
+    return HtmlPreviewNavigationAction.block;
+  }
+
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') {
+    return HtmlPreviewNavigationAction.block;
+  }
+  if (uri.host.trim().isEmpty) {
+    return HtmlPreviewNavigationAction.block;
+  }
+
+  if (hasRemoteUrl) {
+    final base = baseRemoteUrl == null ? null : Uri.tryParse(baseRemoteUrl.trim());
+    if (base != null &&
+        (base.scheme.toLowerCase() == 'http' || base.scheme.toLowerCase() == 'https') &&
+        base.host.trim().isNotEmpty &&
+        base.scheme.toLowerCase() == scheme &&
+        base.host.toLowerCase() == uri.host.toLowerCase() &&
+        base.port == uri.port) {
+      return HtmlPreviewNavigationAction.allowInWebView;
+    }
+    return isMainFrame
+        ? HtmlPreviewNavigationAction.promptExternalOpen
+        : HtmlPreviewNavigationAction.block;
+  }
+
+  return isMainFrame
+      ? HtmlPreviewNavigationAction.promptExternalOpen
+      : HtmlPreviewNavigationAction.block;
+}
+
+/// Formats a safe, spoofing-resistant domain summary (host and non-default port
+/// only, stripping credentials, query strings, and fragments) for display in
+/// the external-link confirmation banner.
+String formatExternalUrlSummary(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null || uri.host.trim().isEmpty) {
+    return '外部链接';
+  }
+  final scheme = uri.scheme.toLowerCase();
+  final host = uri.host.trim().toLowerCase();
+  final hasCustomPort = uri.hasPort &&
+      !((scheme == 'http' && uri.port == 80) || (scheme == 'https' && uri.port == 443));
+  final summary = hasCustomPort ? '$host:${uri.port}' : host;
+  if (summary.length > 64) {
+    return '${summary.substring(0, 61)}…';
+  }
+  return summary;
+}
+
 /// Safe inline HTML / URL previewer powered by `webview_flutter` on Android/iOS/macOS,
 /// real browser `<iframe>` on Flutter Web, and graceful readable fallback in headless tests.
 class HtmlWebPreviewPane extends StatefulWidget {
@@ -31,20 +128,23 @@ class HtmlWebPreviewPane extends StatefulWidget {
     required this.html,
     required this.isDark,
     this.url,
+    this.onOpenExternalUrl,
   });
 
   final String html;
   final bool isDark;
   final String? url;
+  final FutureOr<void> Function(String url)? onOpenExternalUrl;
 
   @override
-  State<HtmlWebPreviewPane> createState() => _HtmlWebPreviewPaneState();
+  State<HtmlWebPreviewPane> createState() => HtmlWebPreviewPaneState();
 }
 
-class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
+class HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   static int _webIframeSeq = 0;
   WebViewController? _controller;
   bool _loading = true;
+  String? _pendingExternalUrl;
   late final String _webViewType = 'gb-miniapp-web-${++_webIframeSeq}';
 
   bool get _hasRemoteUrl {
@@ -60,6 +160,9 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
 
   @override
   void dispose() {
+    final ctrl = _controller;
+    _controller = null;
+    stopWebViewSafely(ctrl);
     if (supportsWebIframeEmbed) {
       disposeWebIframe(_webViewType);
     }
@@ -69,6 +172,9 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   @override
   void didUpdateWidget(covariant HtmlWebPreviewPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.html != widget.html || oldWidget.url != widget.url) {
+      _pendingExternalUrl = null;
+    }
     if ((oldWidget.html != widget.html ||
             oldWidget.url != widget.url ||
             oldWidget.isDark != widget.isDark) &&
@@ -120,6 +226,131 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
     return trimmed;
   }
 
+  @visibleForTesting
+  NavigationDecision debugHandleNavigationRequest(NavigationRequest request) {
+    return _handleNavigationRequest(request);
+  }
+
+  NavigationDecision _handleNavigationRequest(NavigationRequest request) {
+    final action = decideHtmlPreviewNavigation(
+      rawUrl: request.url,
+      hasRemoteUrl: _hasRemoteUrl,
+      baseRemoteUrl: widget.url,
+      isMainFrame: request.isMainFrame,
+    );
+    switch (action) {
+      case HtmlPreviewNavigationAction.allowInWebView:
+        return NavigationDecision.navigate;
+      case HtmlPreviewNavigationAction.promptExternalOpen:
+        final targetUrl = request.url.trim();
+        if (mounted && _pendingExternalUrl != targetUrl) {
+          setState(() => _pendingExternalUrl = targetUrl);
+        }
+        return NavigationDecision.prevent;
+      case HtmlPreviewNavigationAction.block:
+        return NavigationDecision.prevent;
+    }
+  }
+
+  void _dismissPendingExternalUrl() {
+    if (_pendingExternalUrl == null) return;
+    setState(() => _pendingExternalUrl = null);
+  }
+
+  void _confirmOpenExternalUrl() {
+    final url = _pendingExternalUrl;
+    if (url == null) return;
+    setState(() => _pendingExternalUrl = null);
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null ||
+        (uri.scheme.toLowerCase() != 'http' && uri.scheme.toLowerCase() != 'https') ||
+        uri.host.trim().isEmpty) {
+      return;
+    }
+    final customHandler = widget.onOpenExternalUrl;
+    if (customHandler != null) {
+      final result = customHandler(url);
+      if (result is Future<void>) {
+        unawaited(result.catchError((_) {}));
+      }
+      return;
+    }
+    if (!openUrlInNewTab(url) && GrassBagNativeBridge.instance.hasNativeChannel) {
+      unawaited(GrassBagNativeBridge.instance.openExternalUrl(url));
+    }
+  }
+
+  Widget _buildExternalUrlConfirmBar(GrassBagTokens t, String pendingUrl) {
+    final hostSummary = formatExternalUrlSummary(pendingUrl);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: t.isDark ? t.cardSolid : t.fill2,
+        border: Border(
+          bottom: BorderSide(color: t.sep, width: 0.7),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(CupertinoIcons.link, size: 13.5, color: t.primary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '外链确认：$hostSummary',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.8,
+                fontWeight: FontWeight.w500,
+                color: t.text,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _dismissPendingExternalUrl,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Text(
+                '忽略',
+                style: TextStyle(
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w500,
+                  color: t.text2,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _confirmOpenExternalUrl,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                color: t.primarySoft,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: t.primary.withValues(alpha: 0.35),
+                  width: 0.7,
+                ),
+              ),
+              child: Text(
+                '外部打开',
+                style: TextStyle(
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w600,
+                  color: t.isDark ? t.primaryHi : t.primary,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _initController() {
     if (!_isWebViewPlatformReady) {
       _loading = false;
@@ -136,26 +367,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
             onWebResourceError: (_) {
               if (mounted) setState(() => _loading = false);
             },
-            onNavigationRequest: (request) {
-              final url = request.url.trim();
-              if (url == 'about:blank' ||
-                  url.startsWith('data:') ||
-                  url.startsWith('blob:') ||
-                  url.startsWith('#')) {
-                return NavigationDecision.navigate;
-              }
-              if (url.startsWith('http://') || url.startsWith('https://')) {
-                // Direct URL WebView mode allows normal interactive navigation inside the pane!
-                if (_hasRemoteUrl) {
-                  return NavigationDecision.navigate;
-                }
-                if (!openUrlInNewTab(url) && GrassBagNativeBridge.instance.hasNativeChannel) {
-                  GrassBagNativeBridge.instance.openExternalUrl(url);
-                }
-                return NavigationDecision.prevent;
-              }
-              return NavigationDecision.prevent;
-            },
+            onNavigationRequest: _handleNavigationRequest,
           ),
         );
       if (_hasRemoteUrl) {
@@ -198,66 +410,81 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final pendingUrl = _pendingExternalUrl;
+    Widget content;
     if (_controller == null) {
       if (supportsWebIframeEmbed) {
         if (_hasRemoteUrl) {
-          return buildWebIframeView(viewType: _webViewType, url: widget.url!.trim());
+          content = buildWebIframeView(viewType: _webViewType, url: widget.url!.trim());
+        } else {
+          content = buildWebHtmlIframeView(
+            viewType: _webViewType,
+            html: _prepareHtml(widget.html, isDark: widget.isDark),
+          );
         }
-        return buildWebHtmlIframeView(
-          viewType: _webViewType,
-          html: _prepareHtml(widget.html, isDark: widget.isDark),
+      } else {
+        final fallbackText = _hasRemoteUrl
+            ? widget.url!.trim()
+            : _extractReadableFallbackText(widget.html);
+        content = ListView(
+          padding: const EdgeInsets.all(14),
+          physics: const BouncingScrollPhysics(),
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              margin: const EdgeInsets.only(bottom: 10),
+              decoration: BoxDecoration(
+                color: t.primarySoft.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: t.primary.withValues(alpha: 0.25), width: 0.7),
+              ),
+              child: Row(
+                children: [
+                  Icon(CupertinoIcons.globe, size: 14, color: t.primary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _hasRemoteUrl
+                          ? '当前环境未挂载原生 WebView，点击下方链接可在浏览器中打开'
+                          : '当前环境未挂载原生 WebView，已展示 HTML 文本结构预览（可切换源码查看完整 HTML）',
+                      style: TextStyle(fontSize: 11.5, color: t.text2),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            SelectableText(
+              fallbackText,
+              style: TextStyle(fontSize: 13.5, height: 1.56, color: t.text),
+              contextMenuBuilder: buildGrassBagEditableContextMenu,
+            ),
+          ],
         );
       }
-      final fallbackText = _hasRemoteUrl
-          ? widget.url!.trim()
-          : _extractReadableFallbackText(widget.html);
-      return ListView(
-        padding: const EdgeInsets.all(14),
-        physics: const BouncingScrollPhysics(),
+    } else {
+      content = Stack(
+        fit: StackFit.expand,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            margin: const EdgeInsets.only(bottom: 10),
-            decoration: BoxDecoration(
-              color: t.primarySoft.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: t.primary.withValues(alpha: 0.25), width: 0.7),
+          WebViewWidget(controller: _controller!),
+          if (_loading)
+            Center(
+              child: GrassBagActivityIndicator(
+                radius: 10,
+                color: t.primary,
+              ),
             ),
-            child: Row(
-              children: [
-                Icon(CupertinoIcons.globe, size: 14, color: t.primary),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    _hasRemoteUrl
-                        ? '当前环境未挂载原生 WebView，点击下方链接可在浏览器中打开'
-                        : '当前环境未挂载原生 WebView，已展示 HTML 文本结构预览（可切换源码查看完整 HTML）',
-                    style: TextStyle(fontSize: 11.5, color: t.text2),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          SelectableText(
-            fallbackText,
-            style: TextStyle(fontSize: 13.5, height: 1.56, color: t.text),
-            contextMenuBuilder: buildGrassBagEditableContextMenu,
-          ),
         ],
       );
     }
 
-    return Stack(
-      fit: StackFit.expand,
+    if (pendingUrl == null) {
+      return content;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        WebViewWidget(controller: _controller!),
-        if (_loading)
-          Center(
-            child: GrassBagActivityIndicator(
-              radius: 10,
-              color: t.primary,
-            ),
-          ),
+        _buildExternalUrlConfirmBar(t, pendingUrl),
+        Expanded(child: content),
       ],
     );
   }
@@ -288,6 +515,14 @@ class _SvgVectorPreviewPaneState extends State<SvgVectorPreviewPane> {
   void initState() {
     super.initState();
     _initController();
+  }
+
+  @override
+  void dispose() {
+    final ctrl = _controller;
+    _controller = null;
+    stopWebViewSafely(ctrl);
+    super.dispose();
   }
 
   @override
@@ -461,8 +696,13 @@ class MediaWebPreviewPane extends StatefulWidget {
 class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
   static const int _maxInlineMediaBytes = 12 * 1024 * 1024;
   static const int _maxDataUriFallbackBytes = 3 * 1024 * 1024;
+  static final RegExp _safeMediaMimePattern = RegExp(
+    r'^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$',
+    caseSensitive: false,
+  );
   WebViewController? _controller;
   String? _tempMediaDirPath;
+  int _loadSeq = 0;
   bool _loading = true;
   bool _inlineSupported = false;
 
@@ -478,7 +718,12 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
     if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
     if (lower.endsWith('.webm')) return 'video/webm';
     if (lower.endsWith('.mov')) return 'video/quicktime';
-    if (hint != null && hint.trim().isNotEmpty) return hint.trim();
+    final trimmedHint = hint?.trim() ?? '';
+    if (trimmedHint.isNotEmpty &&
+        trimmedHint.length <= 128 &&
+        _safeMediaMimePattern.hasMatch(trimmedHint)) {
+      return trimmedHint.toLowerCase();
+    }
     return isVideo ? 'video/mp4' : 'audio/mpeg';
   }
 
@@ -513,6 +758,10 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
 
   @override
   void dispose() {
+    _loadSeq++;
+    final ctrl = _controller;
+    _controller = null;
+    stopWebViewSafely(ctrl);
     final dirToClean = _tempMediaDirPath;
     _tempMediaDirPath = null;
     unawaited(deleteTempPreviewMediaDir(dirToClean));
@@ -520,6 +769,7 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
   }
 
   Future<void> _initController() async {
+    final seq = ++_loadSeq;
     try {
       final mime = inferMediaMime(widget.filename, widget.mimeType, widget.isVideo);
       final safeName = const HtmlEscape().convert(widget.filename);
@@ -531,7 +781,7 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
         isDark: widget.isDark,
         escapedTitle: safeName,
       );
-      if (!mounted) {
+      if (!mounted || seq != _loadSeq) {
         if (bundle != null) {
           unawaited(deleteTempPreviewMediaDir(bundle.dirPath));
         }
@@ -587,10 +837,16 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
 </html>''';
         await ctrl.loadHtmlString(html);
       }
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) {
+        stopWebViewSafely(ctrl);
+        if (bundle != null) {
+          unawaited(deleteTempPreviewMediaDir(bundle.dirPath));
+        }
+        return;
+      }
       setState(() => _controller = ctrl);
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _controller = null;
         _loading = false;

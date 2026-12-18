@@ -60,6 +60,7 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   NSLock *_lock;
   BOOL _started;
   gb_node_start_fn _resolvedEntry;
+  NSString *_lastLoadError;
 }
 
 + (GbNodeMobileBridge *)shared {
@@ -80,6 +81,12 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   return self;
 }
 
+- (NSString *)embeddedNodeMobileBinaryPath {
+  NSString *fwDir = NSBundle.mainBundle.privateFrameworksPath;
+  if (fwDir.length == 0) return nil;
+  return [fwDir stringByAppendingPathComponent:@"NodeMobile.framework/NodeMobile"];
+}
+
 - (gb_node_start_fn)resolveNodeStartSymbol {
   if (_resolvedEntry != NULL) return _resolvedEntry;
   NSOperatingSystemVersion ver = NSProcessInfo.processInfo.operatingSystemVersion;
@@ -88,16 +95,25 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   }
   void *sym = dlsym(RTLD_DEFAULT, "node_start");
   if (!sym) {
-    NSString *fwDir = NSBundle.mainBundle.privateFrameworksPath;
-    if (fwDir.length > 0) {
-      NSString *dylib = [fwDir stringByAppendingPathComponent:@"NodeMobile.framework/NodeMobile"];
-      if ([NSFileManager.defaultManager fileExistsAtPath:dylib]) {
-        void *handle = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        if (handle) {
-          sym = dlsym(handle, "node_start");
+    NSString *dylib = [self embeddedNodeMobileBinaryPath];
+    if (dylib.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:dylib]) {
+      void *handle = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+      if (handle) {
+        sym = dlsym(handle, "node_start");
+        if (!sym) {
+          const char *err = dlerror();
+          _lastLoadError = err ? [NSString stringWithUTF8String:err] : @"node_start symbol missing";
+          NSLog(@"[GrassBagIosContainer] dlsym(node_start) failed: %@", _lastLoadError);
         }
+      } else {
+        const char *err = dlerror();
+        _lastLoadError = err ? [NSString stringWithUTF8String:err] : @"dlopen failed";
+        NSLog(@"[GrassBagIosContainer] dlopen(NodeMobile) failed: %@", _lastLoadError);
       }
     }
+  }
+  if (sym) {
+    _lastLoadError = nil;
   }
   _resolvedEntry = (gb_node_start_fn)sym;
   return _resolvedEntry;
@@ -105,9 +121,27 @@ static void *gb_nodemobile_thread_main(void *ctx) {
 
 - (BOOL)isSupported {
   [_lock lock];
-  gb_node_start_fn fn = [self resolveNodeStartSymbol];
+  if (_resolvedEntry != NULL) {
+    [_lock unlock];
+    return YES;
+  }
+  if (_lastLoadError != nil) {
+    [_lock unlock];
+    return NO;
+  }
+  NSOperatingSystemVersion ver = NSProcessInfo.processInfo.operatingSystemVersion;
+  if (ver.majorVersion < gb_minimum_mobile_os_major) {
+    [_lock unlock];
+    return NO;
+  }
+  // Keep eligibility checks lazy (no dlopen of 61 MB NodeMobile.framework on cold-launch status polls).
+  BOOL present = (dlsym(RTLD_DEFAULT, "node_start") != NULL);
+  if (!present) {
+    NSString *dylib = [self embeddedNodeMobileBinaryPath];
+    present = (dylib.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:dylib]);
+  }
   [_lock unlock];
-  return fn != NULL;
+  return present;
 }
 
 - (NSInteger)minimumOSMajor {
@@ -156,8 +190,11 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   }
   gb_node_start_fn entry = [self resolveNodeStartSymbol];
   if (entry == NULL) {
+    NSString *loadErr = _lastLoadError;
     [_lock unlock];
-    NSString *reason = self.unsupportedReason ?: @"NodeMobile.framework 不可用";
+    NSString *reason = loadErr.length > 0
+      ? [NSString stringWithFormat:@"NodeMobile.framework 加载失败：%@", loadErr]
+      : (self.unsupportedReason ?: @"NodeMobile.framework 不可用");
     if (outError) {
       *outError = [NSError errorWithDomain:@"GrassBagIosContainer"
                                       code:1001

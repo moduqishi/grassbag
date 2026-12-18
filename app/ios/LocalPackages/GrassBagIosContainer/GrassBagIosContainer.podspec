@@ -35,7 +35,9 @@ Pod::Spec.new do |s|
   if Dir.exist?(nodemobile_xc)
     s.vendored_frameworks = 'Vendor/NodeMobile.xcframework'
     preprocessor_defs << 'GRASSBAG_HAS_NODEMOBILE=1'
-    other_ldflags << '-weak_framework' << 'NodeMobile'
+    # Do NOT link NodeMobile eagerly (even via -weak_framework): GbNodeMobileBridge loads it
+    # lazily via dlopen() after verifying iOS >= 17, preventing dyld minos 17.0 crashes on iOS 15/16
+    # and avoiding 246 C++ static initializers of the 61 MB framework before main() on every launch.
   end
 
   ish_device_lib = File.join(__dir__, 'Vendor', 'ish', 'libs', 'iphoneos', 'libish.a')

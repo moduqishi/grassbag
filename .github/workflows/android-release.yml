@@ -465,6 +465,8 @@ jobs:
             "${RUNNER_TEMP}/apple-dist/${macos_name}"
 
           cp -R "${ios_app}" "${RUNNER_TEMP}/ipa-stage/Payload/Runner.app"
+          # Normalize bundle permissions (Flutter.framework arrives as 0700/0600 from Flutter cache)
+          chmod -R a+rX "${RUNNER_TEMP}/ipa-stage/Payload/Runner.app"
           (
             cd "${RUNNER_TEMP}/ipa-stage"
             ditto -c -k --sequesterRsrc --keepParent Payload "${RUNNER_TEMP}/apple-dist/${ios_name}"

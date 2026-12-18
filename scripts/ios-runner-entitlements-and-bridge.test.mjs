@@ -45,7 +45,7 @@ test('Runner.entitlements declares increased-memory-limit and extended-virtual-a
   }
 });
 
-test('Runner.xcodeproj mounts Runner.entitlements across Debug/Release/Profile without breaking unsigned builds', () => {
+test('Runner.xcodeproj gates Runner.entitlements behind ENABLE_EXTENDED_MEMORY_ENTITLEMENTS across Debug/Release/Profile', () => {
   const pbx = fs.readFileSync(PBXPROJ_PATH, 'utf8');
 
   // File reference exists and uses entitlements file type
@@ -76,7 +76,9 @@ test('Runner.xcodeproj mounts Runner.entitlements across Debug/Release/Profile w
     'Runner.entitlements must not be copied as a build file/resource',
   );
 
-  // All 3 Runner target build configs (Debug, Release, Profile) must set CODE_SIGN_ENTITLEMENTS
+  // All 3 Runner target build configs (Debug, Release, Profile) must gate CODE_SIGN_ENTITLEMENTS
+  // behind ENABLE_EXTENDED_MEMORY_ENTITLEMENTS (default NO) so free Personal Team / sideload
+  // builds do not fail AMFI with restricted kernel memory entitlements.
   const runnerConfigIds = [
     '97C147061CF9000F007C117D', // Debug
     '97C147071CF9000F007C117D', // Release
@@ -90,8 +92,23 @@ test('Runner.xcodeproj mounts Runner.entitlements across Debug/Release/Profile w
     assert.ok(cfgMatch, `Runner target build configuration ${cfgId} must exist`);
     assert.match(
       cfgMatch[1],
-      /CODE_SIGN_ENTITLEMENTS = Runner\/Runner\.entitlements;/,
-      `Runner target config ${cfgId} must set CODE_SIGN_ENTITLEMENTS`,
+      /ENABLE_EXTENDED_MEMORY_ENTITLEMENTS = NO;/,
+      `Runner target config ${cfgId} must default ENABLE_EXTENDED_MEMORY_ENTITLEMENTS to NO`,
+    );
+    assert.match(
+      cfgMatch[1],
+      /CODE_SIGN_ENTITLEMENTS_1 = Runner\/Runner\.entitlements;/,
+      `Runner target config ${cfgId} must enable Runner.entitlements when ENABLE_EXTENDED_MEMORY_ENTITLEMENTS=1`,
+    );
+    assert.match(
+      cfgMatch[1],
+      /CODE_SIGN_ENTITLEMENTS_YES = Runner\/Runner\.entitlements;/,
+      `Runner target config ${cfgId} must enable Runner.entitlements when ENABLE_EXTENDED_MEMORY_ENTITLEMENTS=YES`,
+    );
+    assert.match(
+      cfgMatch[1],
+      /CODE_SIGN_ENTITLEMENTS = "\$\(CODE_SIGN_ENTITLEMENTS_\$\(ENABLE_EXTENDED_MEMORY_ENTITLEMENTS\)\)";/,
+      `Runner target config ${cfgId} must expand CODE_SIGN_ENTITLEMENTS via ENABLE_EXTENDED_MEMORY_ENTITLEMENTS`,
     );
   }
 

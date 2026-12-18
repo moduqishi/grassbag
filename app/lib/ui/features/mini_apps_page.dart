@@ -1399,6 +1399,12 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
         final builtInApps = widget.showBuiltInExamples
             ? _applyFilter(_registry.builtInApps)
             : const <GbMiniAppPackage>[];
+        final flagshipApps = builtInApps
+            .where((a) => isFlagshipMiniAppId(a.id))
+            .toList(growable: false);
+        final otherBuiltInApps = builtInApps
+            .where((a) => !isFlagshipMiniAppId(a.id))
+            .toList(growable: false);
         final totalCount = _registry.customApps.length +
             (widget.showBuiltInExamples ? _registry.builtInApps.length : 0);
         final isEmptyCatalog = customApps.isEmpty && builtInApps.isEmpty;
@@ -1437,6 +1443,30 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 children: rows,
               );
             },
+          );
+        }
+
+        Widget buildFlagshipRow(List<GbMiniAppPackage> apps) {
+          final textScale = MediaQuery.textScalerOf(ctx).scale(14);
+          if (textScale > 18 || apps.length != 3) {
+            return buildAppGrid(apps);
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var i = 0; i < apps.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                Expanded(
+                  child: _MiniAppCard(
+                    package: apps[i],
+                    color: _accentColorFor(apps[i].accent, t),
+                    compactFlagship: true,
+                    onLaunch: () => _launchApp(apps[i]),
+                    onMore: () => _showAppMenu(apps[i]),
+                  ),
+                ),
+              ],
+            ],
           );
         }
 
@@ -1581,7 +1611,44 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                 buildAppGrid(customApps),
                               ],
 
-                              if (builtInApps.isNotEmpty) ...[
+                              if (flagshipApps.isNotEmpty) ...[
+                                const SizedBox(height: 18),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+                                  child: Row(
+                                    children: [
+                                      Text(
+                                        '官方标杆样板',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: -0.1,
+                                          color: t.text3,
+                                        ),
+                                      ),
+                                      if (MediaQuery.textScalerOf(ctx).scale(14) < 17) ...[
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            '液态玻璃 · 杂志暖纸 · 极简平面',
+                                            maxLines: 1,
+                                            textAlign: TextAlign.end,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w400,
+                                              color: t.text3,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                buildFlagshipRow(flagshipApps),
+                              ],
+
+                              if (otherBuiltInApps.isNotEmpty) ...[
                                 const SizedBox(height: 18),
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
@@ -1595,7 +1662,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                     ),
                                   ),
                                 ),
-                                buildAppGrid(builtInApps),
+                                buildAppGrid(otherBuiltInApps),
                               ],
                             ],
                           ),
@@ -1632,25 +1699,117 @@ class _MiniAppCard extends StatelessWidget {
     required this.color,
     required this.onLaunch,
     required this.onMore,
+    this.compactFlagship = false,
   });
 
   final GbMiniAppPackage package;
   final Color color;
   final VoidCallback onLaunch;
   final VoidCallback onMore;
+  final bool compactFlagship;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final permCount = GbMiniAppPermissionManager.detectPermissions(package).length;
-    final tagColor = package.isScripting
-        ? t.dusk
-        : (package.builtIn ? t.text2 : t.primary);
+    final flagshipMeta = flagshipMiniAppMetaForId(package.id);
+    final tagColor = flagshipMeta != null
+        ? color
+        : (package.isScripting
+            ? t.dusk
+            : (package.builtIn ? t.text2 : t.primary));
     final pillHairline = t.isDark
         ? Colors.white.withValues(alpha: 0.08)
         : const Color(0x140E1E32);
 
+    if (compactFlagship && flagshipMeta != null) {
+      return GrassBagSpringTap(
+        key: ValueKey('miniapp-card-${package.id}'),
+        pressedScale: 0.97,
+        haptic: true,
+        onTap: onLaunch,
+        child: GrassBagNeutralGlassCard(
+          borderRadius: 18,
+          padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  GrassBagFrostedIconBadge(
+                    icon: GrassBagUiAdapter.resolveIcon(package.icon),
+                    accent: color,
+                    size: 34,
+                    borderRadius: 10.5,
+                    iconSize: 16.5,
+                  ),
+                  const Spacer(),
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onMore,
+                    child: Semantics(
+                      button: true,
+                      label: '${package.name}的更多操作',
+                      child: SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: Center(
+                          child: Icon(
+                            CupertinoIcons.ellipsis,
+                            size: 15,
+                            color: t.text3,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                package.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.25,
+                  color: t.text,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                decoration: ShapeDecoration(
+                  color: color.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: color.withValues(alpha: t.isDark ? 0.24 : 0.18),
+                      width: 0.5,
+                    ),
+                  ),
+                ),
+                child: Text(
+                  flagshipMeta.presetLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.1,
+                    color: color,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return GrassBagSpringTap(
+      key: ValueKey('miniapp-card-${package.id}'),
       pressedScale: 0.975,
       haptic: true,
       onTap: onLaunch,
@@ -1681,26 +1840,32 @@ class _MiniAppCard extends StatelessWidget {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: ShapeDecoration(
-                          color: package.isScripting
-                              ? t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.10)
-                              : (package.builtIn
-                                  ? (t.isDark
-                                      ? Colors.white.withValues(alpha: 0.065)
-                                      : const Color(0x0D0E1E32))
-                                  : t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10)),
+                          color: flagshipMeta != null
+                              ? color.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                              : (package.isScripting
+                                  ? t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.10)
+                                  : (package.builtIn
+                                      ? (t.isDark
+                                          ? Colors.white.withValues(alpha: 0.065)
+                                          : const Color(0x0D0E1E32))
+                                      : t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10))),
                           shape: StadiumBorder(
                             side: BorderSide(
-                              color: package.isScripting
-                                  ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.16)
-                                  : pillHairline,
+                              color: flagshipMeta != null
+                                  ? color.withValues(alpha: t.isDark ? 0.24 : 0.18)
+                                  : (package.isScripting
+                                      ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.16)
+                                      : pillHairline),
                               width: 0.5,
                             ),
                           ),
                         ),
                         child: Text(
-                          package.isScripting
-                              ? 'TSX'
-                              : (package.builtIn ? '官方示例' : '自定义'),
+                          flagshipMeta != null
+                              ? flagshipMeta.presetLabel
+                              : (package.isScripting
+                                  ? 'TSX'
+                                  : (package.builtIn ? '官方示例' : '自定义')),
                           style: TextStyle(
                             fontSize: 10.5,
                             fontWeight: FontWeight.w600,

@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart' show Tooltip;
+import 'package:flutter/material.dart' show Colors, Tooltip;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
@@ -11,6 +11,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../settings/local_runtime_progress.dart';
 import '../web/remote_web_login_page.dart';
 import 'qr_pair_scanner_page.dart';
 
@@ -1322,7 +1323,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           key: const ValueKey('pair-failure-primary-cta'),
           label: '换成电脑上的连接链接',
           icon: CupertinoIcons.arrow_2_squarepath,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _focusReplaceLink,
@@ -1334,7 +1335,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 child: GrassBagSecondaryGlassButton(
                   label: '扫电脑二维码',
                   icon: CupertinoIcons.qrcode_viewfinder,
-                  height: 34,
+                  height: 36,
                   tier: tier,
                   insideGlass: true,
                   onTap: _scanQrCode,
@@ -1346,7 +1347,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               child: GrassBagSecondaryGlassButton(
                 label: '查看电脑准备说明',
                 icon: CupertinoIcons.question_circle,
-                height: 34,
+                height: 36,
                 tier: tier,
                 insideGlass: true,
                 onTap: () => setState(() => _showGuide = true),
@@ -1361,7 +1362,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           icon: _supportsQrScan
               ? CupertinoIcons.qrcode_viewfinder
               : CupertinoIcons.doc_on_clipboard,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _supportsQrScan ? _scanQrCode : _pasteFromClipboard,
@@ -1370,7 +1371,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           secondaryRow = GrassBagSecondaryGlassButton(
             label: '改为粘贴最新链接',
             icon: CupertinoIcons.doc_on_clipboard,
-            height: 34,
+            height: 36,
             tier: tier,
             insideGlass: true,
             onTap: _pasteFromClipboard,
@@ -1381,7 +1382,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           key: const ValueKey('pair-failure-primary-cta'),
           label: '重新连接',
           icon: CupertinoIcons.refresh,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _connectNow,
@@ -1393,7 +1394,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 child: GrassBagSecondaryGlassButton(
                   label: '重新扫码',
                   icon: CupertinoIcons.qrcode_viewfinder,
-                  height: 34,
+                  height: 36,
                   tier: tier,
                   insideGlass: true,
                   accentForeground: true,
@@ -1406,7 +1407,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               child: GrassBagSecondaryGlassButton(
                 label: '修改连接链接',
                 icon: CupertinoIcons.pencil,
-                height: 34,
+                height: 36,
                 tier: tier,
                 insideGlass: true,
                 onTap: _focusReplaceLink,
@@ -1421,7 +1422,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           icon: _supportsInAppWebLogin
               ? CupertinoIcons.globe
               : CupertinoIcons.doc_on_clipboard,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _supportsInAppWebLogin ? _openInAppWebLogin : _pasteFromClipboard,
@@ -1437,7 +1438,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               : (_supportsQrScan
                   ? CupertinoIcons.qrcode_viewfinder
                   : CupertinoIcons.doc_on_clipboard),
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _tokenCtrl.text.trim().isNotEmpty
@@ -1451,7 +1452,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 child: GrassBagSecondaryGlassButton(
                   label: '网页登录',
                   icon: CupertinoIcons.globe,
-                  height: 34,
+                  height: 36,
                   tier: tier,
                   insideGlass: true,
                   onTap: _openInAppWebLogin,
@@ -1463,7 +1464,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               child: GrassBagSecondaryGlassButton(
                 label: '手动填写令牌',
                 icon: CupertinoIcons.lock,
-                height: 34,
+                height: 36,
                 tier: tier,
                 insideGlass: true,
                 onTap: () {
@@ -1479,7 +1480,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           key: const ValueKey('pair-failure-primary-cta'),
           label: '信任自签名证书并连接',
           icon: CupertinoIcons.checkmark_shield_fill,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: () {
@@ -1492,7 +1493,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           key: const ValueKey('pair-failure-primary-cta'),
           label: '改用 HTTPS 连接',
           icon: CupertinoIcons.lock_shield_fill,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: () {
@@ -1507,7 +1508,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
         secondaryRow = GrassBagSecondaryGlassButton(
           label: '仍以明文继续',
           icon: CupertinoIcons.exclamationmark_triangle,
-          height: 34,
+          height: 36,
           tier: tier,
           insideGlass: true,
           onTap: () {
@@ -1522,7 +1523,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           icon: _supportsQrScan
               ? CupertinoIcons.qrcode_viewfinder
               : CupertinoIcons.doc_on_clipboard,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: _supportsQrScan ? _scanQrCode : _pasteFromClipboard,
@@ -1531,7 +1532,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           secondaryRow = GrassBagSecondaryGlassButton(
             label: '粘贴新链接',
             icon: CupertinoIcons.doc_on_clipboard,
-            height: 34,
+            height: 36,
             tier: tier,
             insideGlass: true,
             accentForeground: true,
@@ -1548,7 +1549,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           icon: diag.isLoopbackTarget
               ? CupertinoIcons.arrow_2_squarepath
               : CupertinoIcons.refresh,
-          height: 38,
+          height: 40,
           tier: tier,
           insideGlass: true,
           onTap: diag.isLoopbackTarget ? _focusReplaceLink : _connectNow,
@@ -1558,7 +1559,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             final guideBtn = GrassBagSecondaryGlassButton(
               label: _showGuide ? '已展开说明' : '查看连接引导',
               icon: CupertinoIcons.question_circle,
-              height: 38,
+              height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 8),
               tier: tier,
               insideGlass: true,
@@ -1567,7 +1568,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             final editBtn = GrassBagSecondaryGlassButton(
               label: '修改地址',
               icon: CupertinoIcons.pencil,
-              height: 38,
+              height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 8),
               tier: tier,
               insideGlass: true,
@@ -1583,7 +1584,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         child: GrassBagSecondaryGlassButton(
                           label: '重新扫码',
                           icon: CupertinoIcons.qrcode_viewfinder,
-                          height: 38,
+                          height: 36,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                           tier: tier,
                           insideGlass: true,
@@ -1607,7 +1608,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                     child: GrassBagSecondaryGlassButton(
                       label: '重新扫码',
                       icon: CupertinoIcons.qrcode_viewfinder,
-                      height: 38,
+                      height: 36,
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       tier: tier,
                       insideGlass: true,
@@ -1639,7 +1640,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
         ],
         primaryCta,
         if (secondaryRow != null) ...[
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
           secondaryRow,
         ],
         if (hasTechDetail) ...[
@@ -1809,12 +1810,18 @@ class _PairingProgressCard extends StatelessWidget {
     const steps = ['正在连接', '正在授权', '正在打开会话'];
     final activeIdx = _activeIdx;
 
-    return GrassBagFresnelGlassSurface(
+    return Container(
       key: const ValueKey('pair-progress-card'),
-      borderRadius: 18,
-      innerWell: true,
-      tintColor: t.primarySoft.withValues(alpha: 0.72),
       padding: const EdgeInsets.all(14),
+      decoration: ShapeDecoration(
+        color: t.isDark
+            ? Colors.white.withValues(alpha: 0.045)
+            : const Color(0x0A122436),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: t.sep, width: 0.5),
+        ),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1823,8 +1830,8 @@ class _PairingProgressCard extends StatelessWidget {
               GrassBagSquircleIcon(
                 icon: CupertinoIcons.desktopcomputer,
                 color: t.primary,
-                size: 38,
-                iconSize: 18,
+                size: 36,
+                iconSize: 17,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -1838,6 +1845,7 @@ class _PairingProgressCard extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.w700,
+                        letterSpacing: -0.2,
                         color: t.text,
                       ),
                     ),
@@ -1855,39 +1863,37 @@ class _PairingProgressCard extends StatelessWidget {
                   ],
                 ),
               ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                decoration: ShapeDecoration(
+                  color: t.primary.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
+                      width: 0.5,
+                    ),
+                  ),
+                ),
+                child: Text(
+                  '${activeIdx + 1} / ${steps.length}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.primary,
+                  ),
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 12),
-          for (int i = 0; i < steps.length; i++) ...[
-            if (i > 0) const SizedBox(height: 7),
-            Row(
-              children: [
-                SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: Center(
-                    child: i < activeIdx
-                        ? Icon(CupertinoIcons.checkmark_circle_fill, size: 15, color: t.ok)
-                        : (i == activeIdx
-                            ? GrassBagActivityIndicator(radius: 6.5, color: t.primary)
-                            : Icon(CupertinoIcons.circle, size: 13, color: t.text3)),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  steps[i],
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: i == activeIdx ? FontWeight.w600 : FontWeight.w500,
-                    color: i < activeIdx
-                        ? t.ok
-                        : (i == activeIdx ? t.text : t.text3),
-                  ),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
+          GrassBagThreeStageStepper(
+            key: const ValueKey('pair-stepper-track'),
+            steps: steps,
+            activeIndex: activeIdx,
+          ),
+          const SizedBox(height: 14),
           GrassBagSecondaryGlassButton(
             key: const ValueKey('pair-cancel-btn'),
             label: '取消',
@@ -1923,12 +1929,19 @@ class _PairingReadyCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    return GrassBagFresnelGlassSurface(
+    return Container(
       key: const ValueKey('pair-ready-card'),
-      borderRadius: 18,
-      innerWell: true,
-      tintColor: t.okSoft,
       padding: const EdgeInsets.all(14),
+      decoration: ShapeDecoration(
+        color: t.ok.withValues(alpha: t.isDark ? 0.08 : 0.045),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(
+            color: t.ok.withValues(alpha: t.isDark ? 0.22 : 0.14),
+            width: 0.5,
+          ),
+        ),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1937,8 +1950,8 @@ class _PairingReadyCard extends StatelessWidget {
               GrassBagSquircleIcon(
                 icon: CupertinoIcons.checkmark_alt,
                 color: t.ok,
-                size: 38,
-                iconSize: 18,
+                size: 36,
+                iconSize: 17,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -1952,6 +1965,7 @@ class _PairingReadyCard extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
+                        letterSpacing: -0.2,
                         color: t.text,
                       ),
                     ),
@@ -1964,6 +1978,13 @@ class _PairingReadyCard extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 12),
+          const GrassBagThreeStageStepper(
+            steps: ['正在连接', '正在授权', '正在打开会话'],
+            activeIndex: 2,
+            completedAll: true,
+            compact: true,
           ),
           const SizedBox(height: 12),
           GrassBagPrimaryGlassButton(

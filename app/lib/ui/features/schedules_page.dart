@@ -8,6 +8,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 /// Validates a standard 5-field Cron expression (supports named months JAN-DEC,
@@ -253,7 +254,7 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
   void _openCreateSheet(BuildContext context, {ScheduleTaskRecord? existing}) {
     if (!ref.read(appProvider).isDshConnected) {
       ref.read(appProvider.notifier).showToast(
-            '当前未连接到 DSH 主机，请先恢复连接后再管理定时任务',
+            '当前未连接主机，请先恢复连接后再管理定时任务',
             tone: ToastTone.warn,
           );
       return;
@@ -307,7 +308,6 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
-    final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
     final botPad = metrics.bottomSafeInset;
@@ -343,7 +343,12 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
                       slivers: [
                         SliverPadding(
-                          padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            topPad + 76,
+                            16,
+                            items.isEmpty ? 0 : 40 + botPad,
+                          ),
                           sliver: SliverMainAxisGroup(
                             slivers: [
                               SliverToBoxAdapter(
@@ -354,8 +359,8 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                                       GrassBagStatusBanner(
                                         tone: GrassBagBannerTone.warn,
                                         icon: CupertinoIcons.wifi_exclamationmark,
-                                        title: '未连接到 DSH 主机',
-                                        message: '定时任务由已连接的 DSH 引擎持久化与调度，恢复连接后自动同步。',
+                                        title: '未连接主机',
+                                        message: '定时任务由已连接主机持久调度，恢复连接后自动同步。',
                                         borderRadius: 18,
                                         padding: const EdgeInsets.all(12),
                                         trailing: GrassBagSecondaryGlassButton(
@@ -425,42 +430,7 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                                   ],
                                 ),
                               ),
-                              if (items.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
-                                  ),
-                                )
-                              else if (items.isEmpty)
-                                SliverToBoxAdapter(
-                                  child: GrassBagDirectionalTabSwitcher(
-                                    direction: _filterDirection,
-                                    duration: const Duration(milliseconds: 170),
-                                    child: GrassBagEmptyStateCard(
-                                      key: ValueKey('schedules-empty-$safeFilterIdx'),
-                                      icon: CupertinoIcons.clock,
-                                      title: safeFilterIdx == 0 ? '暂无定时任务' : '当前筛选下暂无定时任务',
-                                      subtitle: '创建按 Cron 计划唤醒助手的自动巡检或汇报任务',
-                                      actionLabel: safeFilterIdx == 0 ? '新建定时任务' : '显示全部任务',
-                                      actionIcon: safeFilterIdx == 0 ? CupertinoIcons.add : CupertinoIcons.list_bullet,
-                                      tier: state.glassTier,
-                                      onAction: () {
-                                        if (safeFilterIdx != 0) {
-                                          setState(() {
-                                            _filterDirection = -1;
-                                            _filterIdx = 0;
-                                          });
-                                        } else {
-                                          _openCreateSheet(context);
-                                        }
-                                      },
-                                    ),
-                                  ),
-                                )
-                              else
+                              if (items.isNotEmpty)
                                 SliverList.builder(
                                   itemCount: items.length,
                                   itemBuilder: (_, idx) {
@@ -523,6 +493,55 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                             ],
                           ),
                         ),
+                        if (items.isEmpty && _initialLoading)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: const Align(
+                                alignment: Alignment(0, -0.36),
+                                child: GrassBagFeatureSkeletonList(
+                                  preset: GrassBagFeatureSkeletonPreset.schedule,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (items.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: Align(
+                                alignment: const Alignment(0, -0.36),
+                                child: GrassBagDirectionalTabSwitcher(
+                                  direction: _filterDirection,
+                                  duration: const Duration(milliseconds: 170),
+                                  child: GrassBagFeatureEmptyCard(
+                                    key: ValueKey('schedules-empty-$safeFilterIdx'),
+                                    icon: CupertinoIcons.clock,
+                                    title: safeFilterIdx == 0 ? '暂无定时任务' : '当前筛选下暂无定时任务',
+                                    subtitle: '按 Cron 计划自动唤醒助手巡检或汇报',
+                                    actionLabel: safeFilterIdx == 0 ? '新建定时任务' : '显示全部任务',
+                                    actionIcon: safeFilterIdx == 0
+                                        ? CupertinoIcons.add
+                                        : CupertinoIcons.list_bullet,
+                                    primaryAction: safeFilterIdx == 0,
+                                    tier: state.glassTier,
+                                    onAction: () {
+                                      if (safeFilterIdx != 0) {
+                                        setState(() {
+                                          _filterDirection = -1;
+                                          _filterIdx = 0;
+                                        });
+                                      } else {
+                                        _openCreateSheet(context);
+                                      }
+                                    },
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -675,14 +694,9 @@ class _ScheduleCard extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               if (item.isEnded)
-                GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 4),
-                  child: Text(
-                    '已结束',
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.text3),
-                  ),
+                const GrassBagFeatureStatusPill(
+                  label: '已结束',
+                  tone: GrassBagFeatureStatusTone.neutral,
                 )
               else
                 GrassBagGlassSwitch(

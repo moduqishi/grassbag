@@ -9,6 +9,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 class _JobListSig {
@@ -205,7 +206,12 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
                       slivers: [
                         SliverPadding(
-                          padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            topPad + 76,
+                            16,
+                            state.jobs.isEmpty ? 0 : 40 + botPad,
+                          ),
                           sliver: SliverMainAxisGroup(
                             slivers: [
                               if (state.connectionPhase != ConnectionPhase.connected)
@@ -339,34 +345,45 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                   },
                                 ),
                               ],
-                              if (state.jobs.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
-                                  ),
-                                )
-                              else if (state.jobs.isEmpty)
-                                SliverToBoxAdapter(
-                                  child: GrassBagEmptyStateCard(
-                                    icon: CupertinoIcons.bolt_horizontal_circle,
-                                    title: '暂无后台任务',
-                                    subtitle: '适合持续监听日志、运行开发服务器或长耗时测试任务',
-                                    actionLabel: '启动一条后台命令',
-                                    actionIcon: CupertinoIcons.play_fill,
-                                    primaryAction: true,
-                                    onAction: () => _openLaunchSheet(context),
-                                    secondaryActionLabel: '刷新任务',
-                                    secondaryActionIcon: CupertinoIcons.refresh,
-                                    onSecondaryAction: () => unawaited(ctrl.refreshJobs()),
-                                    tier: state.glassTier,
-                                  ),
-                                ),
                             ],
                           ),
                         ),
+                        if (state.jobs.isEmpty && _initialLoading)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: const Align(
+                                alignment: Alignment(0, -0.34),
+                                child: GrassBagFeatureSkeletonList(
+                                  preset: GrassBagFeatureSkeletonPreset.job,
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (state.jobs.isEmpty)
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Padding(
+                              padding: EdgeInsets.only(bottom: 40 + botPad),
+                              child: Align(
+                                alignment: const Alignment(0, -0.34),
+                                child: GrassBagFeatureEmptyCard(
+                                  icon: CupertinoIcons.bolt_horizontal_circle,
+                                  title: '暂无后台任务',
+                                  subtitle: '监听日志、运行开发服务或长耗时任务',
+                                  actionLabel: '启动一条后台命令',
+                                  actionIcon: CupertinoIcons.play_fill,
+                                  primaryAction: true,
+                                  onAction: () => _openLaunchSheet(context),
+                                  secondaryActionLabel: '刷新任务',
+                                  secondaryActionIcon: CupertinoIcons.refresh,
+                                  onSecondaryAction: () => unawaited(ctrl.refreshJobs()),
+                                  tier: state.glassTier,
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -550,15 +567,15 @@ class _JobCard extends StatelessWidget {
                   ],
                 ),
               ),
-              GrassBagFresnelGlassSurface(
-                isPill: true,
-                innerWell: true,
-                tintColor: badgeColor.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3),
-                child: Text(
-                  badgeLabel,
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: badgeColor),
-                ),
+              GrassBagFeatureStatusPill(
+                label: badgeLabel,
+                tone: isRunning
+                    ? GrassBagFeatureStatusTone.success
+                    : (isFailed || isKilled
+                        ? GrassBagFeatureStatusTone.danger
+                        : GrassBagFeatureStatusTone.neutral),
+                showDot: isRunning,
+                pulsing: isRunning,
               ),
             ],
           ),
@@ -980,7 +997,7 @@ class _LaunchJobSheetBodyState extends ConsumerState<_LaunchJobSheetBody> {
       return;
     }
     if (ref.read(appProvider).connectionPhase != ConnectionPhase.connected) {
-      setState(() => _err = '当前未连接到 DSH 主机，请先恢复连接后再启动');
+      setState(() => _err = '当前未连接主机，请先恢复连接后再启动');
       return;
     }
     setState(() {

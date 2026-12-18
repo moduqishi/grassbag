@@ -252,7 +252,8 @@ class VanillaDshMuxEngine {
         _pendingWelcome = null;
         _closeCurrentSocket();
         final errText = err.toString().toLowerCase();
-        final isAuthRejected = (err is GbridgeException && (err.status == 401 || err.status == 403)) ||
+        final isAuthRejected = (err is GbridgeException &&
+                (err.status == 401 || err.status == 403 || err.code == 'gbridge/unauthorized')) ||
             RegExp(r'http status code:\s*(401|403)\b').hasMatch(errText) ||
             errText.contains('unauthorized') ||
             errText.contains('forbidden');
@@ -268,10 +269,6 @@ class VanillaDshMuxEngine {
               _reconnectAttempt = 0;
               _setPhase(ConnectionPhase.reconnecting);
               _scheduleReconnect(immediate: true);
-            } else if (_reconnectAttempt >= maxAutoReconnectAttempts) {
-              _reconnectTimer?.cancel();
-              _reconnectTimer = null;
-              _setPhase(ConnectionPhase.disconnected);
             } else {
               _setPhase(ConnectionPhase.reconnecting);
               if (_reconnectTimer == null) {
@@ -287,6 +284,16 @@ class VanillaDshMuxEngine {
       rethrow;
     } finally {
       _activeConnects = _activeConnects > 0 ? _activeConnects - 1 : 0;
+      if (_activeConnects == 0 && _pendingImmediateReconnect) {
+        _pendingImmediateReconnect = false;
+        if (!_disposed &&
+            !_manualDisconnect &&
+            !_reconnectPaused &&
+            _phase != ConnectionPhase.connected &&
+            _phase != ConnectionPhase.needsAuth) {
+          scheduleMicrotask(reconnectNow);
+        }
+      }
     }
   }
 
@@ -1597,8 +1604,7 @@ class VanillaDshMuxEngine {
     final willAutoReconnect = !_disposed &&
         !_manualDisconnect &&
         !_reconnectPaused &&
-        autoReconnect &&
-        _reconnectAttempt < maxAutoReconnectAttempts;
+        autoReconnect;
     _closeCurrentSocket(clearCordisRuns: !willAutoReconnect);
     final pending = _pendingWelcome;
     if (pending != null && !pending.isCompleted) {
@@ -1624,13 +1630,14 @@ class VanillaDshMuxEngine {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
-    if (!immediate && _reconnectAttempt >= maxAutoReconnectAttempts) {
-      _setPhase(ConnectionPhase.disconnected);
-      return;
-    }
     final int delayMs;
     if (immediate) {
       delayMs = 0;
+    } else if (_reconnectAttempt >= maxAutoReconnectAttempts) {
+      // Adaptive infinite slow-poll (30s +/- 20%) so transient Wi-Fi loss or desktop sleep
+      // automatically recovers without draining battery or permanently bricking the session.
+      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4;
+      delayMs = (30000 * jitterFactor).round().clamp(24000, 36000);
     } else {
       final baseMs = (700 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(700, 15000);
       final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
@@ -1660,6 +1667,7 @@ class VanillaDshMuxEngine {
   Future<void> disconnect() async {
     _manualDisconnect = true;
     _reconnectPaused = false;
+    _pendingImmediateReconnect = false;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;

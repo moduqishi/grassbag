@@ -154,7 +154,7 @@ class GbridgeHttpTransport {
           if (_cookieHeader != null && _cookieHeader!.isNotEmpty) {
             req.headers.set(HttpHeaders.cookieHeader, _cookieHeader!);
           }
-          final res = await req.close().timeout(remaining());
+          final res = await _closeRequestWithTimeout(req, remaining());
           final errHeader = res.headers.value('x-gbridge-error')?.trim();
           await _drainResponseWithTimeout(res, remaining());
           if (res.statusCode == 401 || res.statusCode == 403) {
@@ -885,6 +885,15 @@ class GbridgeHttpTransport {
           );
         }
       }
+      if (lastStatus == 401 || lastStatus == 403) {
+        throw GbridgeException(
+          status: lastStatus!,
+          code: 'gbridge/unauthorized',
+          message: lastWsErr.message.isNotEmpty
+              ? lastWsErr.message
+              : 'WebSocket upgrade rejected (HTTP $lastStatus)',
+        );
+      }
       throw lastWsErr;
     }
   }
@@ -1297,7 +1306,7 @@ class GbridgeStreamClient {
   Stream<StreamFrame> get frames => _framesController.stream;
   Stream<ConnectionPhase> get phases => _phaseController.stream;
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
-  ConnectionPhase get phase => _phase;
+  ConnectionPhase get phase => _vanillaMux?.phase ?? _phase;
   WelcomeInfo? get lastWelcome => _lastWelcome;
   String? get lastBootId => _lastBootId;
   int get lastSeq => _lastSeq;
@@ -1412,7 +1421,8 @@ class GbridgeStreamClient {
         _closeCurrentSocket();
         final wsStatus = err is WebSocketException ? err.httpStatusCode : null;
         final errText = err.toString().toLowerCase();
-        final isAuthRejected = (err is GbridgeException && (err.status == 401 || err.status == 403)) ||
+        final isAuthRejected = (err is GbridgeException &&
+                (err.status == 401 || err.status == 403 || err.code == 'gbridge/unauthorized')) ||
             (wsStatus == 401 || wsStatus == 403) ||
             (wsStatus == null &&
                 (RegExp(r'http status code:\s*(401|403)\b').hasMatch(errText) ||
@@ -1445,6 +1455,16 @@ class GbridgeStreamClient {
       rethrow;
     } finally {
       _activeConnects = _activeConnects > 0 ? _activeConnects - 1 : 0;
+      if (_activeConnects == 0 && _pendingImmediateReconnect) {
+        _pendingImmediateReconnect = false;
+        if (!_disposed &&
+            !_manualDisconnect &&
+            !_reconnectPaused &&
+            _phase != ConnectionPhase.connected &&
+            _phase != ConnectionPhase.needsAuth) {
+          scheduleMicrotask(reconnectNow);
+        }
+      }
     }
   }
 
@@ -1733,6 +1753,9 @@ class GbridgeStreamClient {
     // Keep pong deadline strictly shorter than heartbeat period so the next periodic tick
     // never cancels an unexpired pong timer on a blackholed socket!
     final pongTimeoutMs = (periodMs * 0.6).round().clamp(4000, 12000);
+    // Keep follow-up retry timeout strictly below `periodMs - pongTimeoutMs` (with a safe floor)
+    // so short heartbeat periods (e.g. 8s-12s) never cancel the retry timer on the next tick.
+    final retryTimeoutMs = (periodMs - pongTimeoutMs - 500).clamp(1000, 5000);
     _heartbeatTimer = Timer.periodic(period, (_) {
       if (_phase == ConnectionPhase.connected && epoch == _connEpoch) {
         sendPing();
@@ -1746,16 +1769,16 @@ class GbridgeStreamClient {
           }
           _missedHeartbeats++;
           // Require 2 consecutive missed heartbeats before tearing down the socket, arming a
-          // crisp 5s follow-up pong timer on retry so blackholed sockets drop in ~26s (not 52s!).
+          // crisp follow-up pong timer on retry so blackholed sockets drop promptly.
           if (_missedHeartbeats >= 2) {
             _handleDisconnect(epoch);
           } else {
             sendPing('retry-${DateTime.now().millisecondsSinceEpoch}');
             _pongTimeoutTimer?.cancel();
-            _pongTimeoutTimer = Timer(const Duration(seconds: 5), () {
+            _pongTimeoutTimer = Timer(Duration(milliseconds: retryTimeoutMs), () {
               if (epoch != _connEpoch || _phase != ConnectionPhase.connected) return;
               final sinceRetry = DateTime.now().millisecondsSinceEpoch - _lastInboundAtMs;
-              if (sinceRetry >= 5000) {
+              if (sinceRetry >= retryTimeoutMs) {
                 _handleDisconnect(epoch);
               }
             });
@@ -1787,6 +1810,7 @@ class GbridgeStreamClient {
       return;
     }
     if (isRevoked) {
+      _pendingImmediateReconnect = false;
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
@@ -1863,6 +1887,7 @@ class GbridgeStreamClient {
   Future<void> disconnect() async {
     _manualDisconnect = true;
     _reconnectPaused = false;
+    _pendingImmediateReconnect = false;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;

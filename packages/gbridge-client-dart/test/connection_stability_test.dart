@@ -367,4 +367,466 @@ void main() {
     expect(((ws2['workspaces'] as List).first as Map)['workspaceId'], 'w-2');
     expect(workspacesHits, 2);
   });
+
+  test('Vanilla direct WS 401 and 403 map to GbridgeException(gbridge/unauthorized) and ConnectionPhase.needsAuth',
+      () async {
+    for (final rejectStatus in [HttpStatus.unauthorized, HttpStatus.forbidden]) {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        req.response.statusCode = rejectStatus;
+        await req.response.close();
+      });
+
+      final client = GbridgeClient(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+          token: 'bad-token',
+        ),
+        autoReconnect: true,
+      );
+      addTearDown(client.dispose);
+
+      client.enableVanillaDirectMode(dshVersion: '0.2.4', hostName: 'stock-dsh');
+      final phases = <ConnectionPhase>[];
+      final sub = client.stream.phases.listen(phases.add);
+      addTearDown(sub.cancel);
+
+      await expectLater(
+        client.stream.connect(),
+        throwsA(isA<GbridgeException>()
+            .having((e) => e.status, 'status', rejectStatus)
+            .having((e) => e.code, 'code', 'gbridge/unauthorized')),
+      );
+      expect(client.stream.phase, ConnectionPhase.needsAuth);
+      await Future<void>.delayed(Duration.zero);
+      expect(phases, contains(ConnectionPhase.needsAuth));
+    }
+  });
+
+  test('VanillaDshMuxEngine enters 30s +/- 20% slow-poll after 10 failures and self-heals instead of giving up',
+      () async {
+    var openAttempts = 0;
+    final recordedReconnectDelaysMs = <int>[];
+    final pendingTimers = <({Duration duration, void Function() callback})>[];
+
+    final engine = VanillaDshMuxEngine(
+      normalizer: VanillaDshNormalizer(),
+      autoReconnect: true,
+      openSocket: (path) async {
+        openAttempts++;
+        if (openAttempts <= VanillaDshMuxEngine.maxAutoReconnectAttempts + 2) {
+          throw const GbridgeException(
+            status: 503,
+            code: 'gbridge/ws_unavailable',
+            message: 'temporary outage',
+          );
+        }
+        return _FakeMuxRawWebSocket(
+          onSend: (raw, controller) {
+            final msg = jsonDecode(raw) as Map<String, dynamic>;
+            if (msg['type'] == 'open' && msg['endpoint'] == r'$events') {
+              scheduleMicrotask(() {
+                if (!controller.isClosed) {
+                  controller.add(jsonEncode({
+                    'type': 'item',
+                    'streamId': msg['streamId'],
+                    'value': {
+                      'type': 'ready',
+                      'clientId': 'cli-healed',
+                      'host': {'home': '/tmp/healed'},
+                    },
+                  }));
+                }
+              });
+            }
+          },
+        );
+      },
+    );
+    addTearDown(engine.dispose);
+
+    final phases = <ConnectionPhase>[];
+    final sub = engine.phases.listen(phases.add);
+    addTearDown(sub.cancel);
+
+    await runZoned(
+      () async {
+        // Initial attempt #1 fails and schedules reconnect #1.
+        await expectLater(engine.connect(), throwsA(isA<GbridgeException>()));
+        expect(engine.phase, ConnectionPhase.reconnecting);
+
+        // Drive attempts #2..#13 deterministically through intercepted reconnect timers.
+        while (openAttempts < VanillaDshMuxEngine.maxAutoReconnectAttempts + 3) {
+          expect(pendingTimers, isNotEmpty);
+          final next = pendingTimers.removeAt(0);
+          recordedReconnectDelaysMs.add(next.duration.inMilliseconds);
+          next.callback();
+          // Let async openSocket + catch + scheduleReconnect settle.
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+          if (openAttempts <= VanillaDshMuxEngine.maxAutoReconnectAttempts + 2) {
+            expect(engine.phase, ConnectionPhase.reconnecting);
+          }
+        }
+      },
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, f) {
+          // Intercept reconnect backoff timers (>= 400ms); pass short timers straight through.
+          if (duration.inMilliseconds >= 400) {
+            final entry = (duration: duration, callback: f);
+            pendingTimers.add(entry);
+            return _FakeTimer(() => pendingTimers.remove(entry));
+          }
+          return parent.createTimer(zone, duration, f);
+        },
+      ),
+    );
+
+    expect(openAttempts, VanillaDshMuxEngine.maxAutoReconnectAttempts + 3);
+    expect(engine.phase, ConnectionPhase.connected);
+    expect(phases, isNot(contains(ConnectionPhase.disconnected)));
+    // Attempts >= 10 (indices 10 and 11) must use 30s +/- 20% slow-poll (24000..36000ms).
+    expect(recordedReconnectDelaysMs.length, greaterThanOrEqualTo(12));
+    expect(recordedReconnectDelaysMs[10], inInclusiveRange(24000, 36000));
+    expect(recordedReconnectDelaysMs[11], inInclusiveRange(24000, 36000));
+  });
+
+  test('GbridgeStreamClient consumes _pendingImmediateReconnect in finally when socket closes before welcome',
+      () async {
+    var attempts = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((req) async {
+      attempts++;
+      if (attempts <= 3) {
+        // Build up backoff (_reconnectAttempt == 3 => ~3.8s-5.7s backoff if not immediate!)
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+        return;
+      }
+      final ws = await WebSocketTransformer.upgrade(req);
+      if (attempts == 4) {
+        // Hold handshake briefly, then close BEFORE welcome so _handleDisconnect bumps _connEpoch!
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await ws.close(WebSocketStatus.goingAway, 'network drop');
+        return;
+      }
+      ws.listen((raw) {
+        final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+        if (msg['op'] == 'hello') {
+          ws.add(jsonEncode({
+            'op': 'welcome',
+            'v': 1,
+            'bootId': 'boot-finally-immediate',
+            'latestSeq': 0,
+            'resumed': false,
+            'pendingInteractions': const <Object>[],
+          }));
+        }
+      });
+    });
+
+    final transport = GbridgeHttpTransport(
+      HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}')),
+    );
+    final stream = GbridgeStreamClient(transport, autoReconnect: true);
+    addTearDown(() async {
+      await stream.dispose();
+      transport.close();
+    });
+
+    // Fail 3 times directly so _reconnectAttempt >= 3 (normal backoff would be >= 3.8s).
+    for (var i = 0; i < 3; i++) {
+      await expectLater(stream.connect(), throwsA(isA<WebSocketException>()));
+    }
+
+    // Attempt #4 opens WS, then drops before welcome while reconnectNow() is called in-flight.
+    final fourthConnect = stream.connect().then<void>((_) {}, onError: (_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    final sw = Stopwatch()..start();
+    stream.reconnectNow();
+    await fourthConnect;
+
+    final welcome = await stream.welcomes.first.timeout(const Duration(seconds: 2));
+    sw.stop();
+    expect(welcome.bootId, 'boot-finally-immediate');
+    expect(attempts, 5);
+    expect(sw.elapsedMilliseconds, lessThan(1500));
+  });
+
+  test('VanillaDshMuxEngine consumes _pendingImmediateReconnect in finally when socket closes before ready',
+      () async {
+    var attempts = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((req) async {
+      attempts++;
+      if (attempts <= 3) {
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+        return;
+      }
+      final ws = await WebSocketTransformer.upgrade(req);
+      if (attempts == 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await ws.close(WebSocketStatus.goingAway, 'handoff drop');
+        return;
+      }
+      ws.listen((raw) {
+        if (raw is! String) return;
+        final msg = jsonDecode(raw) as Map<String, dynamic>;
+        if (msg['type'] == 'open' && msg['endpoint'] == r'$events') {
+          ws.add(jsonEncode({
+            'type': 'item',
+            'streamId': msg['streamId'],
+            'value': {
+              'type': 'ready',
+              'clientId': 'cli-finally-immediate',
+              'host': {'home': '/tmp/ok'},
+            },
+          }));
+        }
+      });
+    });
+
+    final client = GbridgeClient(
+      HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}')),
+      autoReconnect: true,
+    );
+    addTearDown(client.dispose);
+    client.enableVanillaDirectMode(dshVersion: '0.2.4', hostName: 'stock-dsh');
+
+    // Fail 3 times directly so _reconnectAttempt >= 3 (normal backoff would be >= 4.4s).
+    for (var i = 0; i < 3; i++) {
+      await expectLater(client.stream.connect(), throwsA(isA<WebSocketException>()));
+    }
+
+    final fourthConnect = client.stream.connect().then<void>((_) {}, onError: (_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    final sw = Stopwatch()..start();
+    client.stream.reconnectNow();
+    await fourthConnect;
+
+    final welcome = await client.stream.welcomes.first.timeout(const Duration(seconds: 2));
+    sw.stop();
+    expect(welcome.bootId, startsWith('vanilla-'));
+    expect(client.stream.phase, ConnectionPhase.connected);
+    expect(attempts, 5);
+    expect(sw.elapsedMilliseconds, lessThan(1500));
+  });
+
+  test('GbridgeStreamClient heartbeat retry timer stays strictly below periodMs - pongTimeoutMs for short periods',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    final receivedPingIds = <String?>[];
+    server.listen((req) async {
+      final ws = await WebSocketTransformer.upgrade(req);
+      ws.listen((raw) {
+        final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+        if (msg['op'] == 'hello') {
+          ws.add(jsonEncode({
+            'op': 'welcome',
+            'v': 1,
+            'bootId': 'boot-short-hb',
+            'latestSeq': 0,
+            'resumed': false,
+            'heartbeatMs': 8000,
+            'pendingInteractions': const <Object>[],
+          }));
+        } else if (msg['op'] == 'ping') {
+          receivedPingIds.add(msg['id']?.toString());
+          // Intentionally withhold pong to simulate a blackholed socket.
+        }
+      });
+    });
+
+    final transport = GbridgeHttpTransport(
+      HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}')),
+    );
+    final stream = GbridgeStreamClient(transport, autoReconnect: false);
+    addTearDown(() async {
+      await stream.dispose();
+      transport.close();
+    });
+
+    Duration? periodicDuration;
+    void Function(Timer)? periodicCallback;
+    Duration? primaryPongDuration;
+    final retryTimerArmed = Completer<({Duration duration, void Function() callback})>();
+
+    await runZoned(
+      () async {
+        await stream.connect();
+        expect(stream.phase, ConnectionPhase.connected);
+        expect(periodicDuration, const Duration(milliseconds: 8000));
+        expect(periodicCallback, isNotNull);
+
+        // Trigger the 8000ms heartbeat tick right away -> arms primary 4800ms pong timer.
+        periodicCallback!(_FakeTimer(() {}));
+        expect(primaryPongDuration, const Duration(milliseconds: 4800));
+
+        // Let the real 4800ms primary pong timer fire so `sinceLastInbound >= 4800` holds,
+        // which sends the retry ping and arms the retry timer.
+        final retry = await retryTimerArmed.future.timeout(const Duration(seconds: 7));
+        expect(retry.duration.inMilliseconds, greaterThanOrEqualTo(1000));
+        expect(retry.duration.inMilliseconds, lessThan(8000 - 4800));
+        expect(retry.duration, const Duration(milliseconds: 2700));
+
+        // Give the loopback socket a moment to deliver the retry ping frame to the server.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(receivedPingIds.any((id) => id != null && id.startsWith('retry-')), isTrue);
+
+        // Firing the retry timer (before the next 8000ms tick) disconnects the blackholed socket.
+        retry.callback();
+        expect(stream.phase, ConnectionPhase.disconnected);
+      },
+      zoneSpecification: ZoneSpecification(
+        createPeriodicTimer: (self, parent, zone, period, f) {
+          if (period == const Duration(milliseconds: 8000)) {
+            periodicDuration = period;
+            periodicCallback = f;
+            return _FakeTimer(() {});
+          }
+          return parent.createPeriodicTimer(zone, period, f);
+        },
+        createTimer: (self, parent, zone, duration, f) {
+          if (duration == const Duration(milliseconds: 4800)) {
+            primaryPongDuration = duration;
+            return parent.createTimer(zone, duration, f);
+          }
+          if (primaryPongDuration != null &&
+              !retryTimerArmed.isCompleted &&
+              duration.inMilliseconds >= 1000 &&
+              duration.inMilliseconds <= 5000) {
+            retryTimerArmed.complete((duration: duration, callback: f));
+            return _FakeTimer(() {});
+          }
+          return parent.createTimer(zone, duration, f);
+        },
+      ),
+    );
+  });
+
+  test('exchangeAuthToken uses _closeRequestWithTimeout and cleans up late responses without leaking or throwing',
+      () async {
+    final rawServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(rawServer.close);
+
+    final acceptedSockets = <Socket>[];
+    addTearDown(() async {
+      for (final s in acceptedSockets) {
+        try {
+          s.destroy();
+        } catch (_) {}
+      }
+    });
+
+    rawServer.listen((socket) {
+      acceptedSockets.add(socket);
+      socket.listen(
+        (_) {
+          // Delay response headers past the transport timeout so the late response
+          // arrives after timeout and must be cleanly cancelled by _closeRequestWithTimeout.
+          Timer(const Duration(milliseconds: 420), () {
+            try {
+              const body = 'late-body';
+              socket.write(
+                'HTTP/1.1 200 OK\r\n'
+                'Set-Cookie: dsh-auth-v1=late-cookie; Path=/\r\n'
+                'Content-Length: ${body.length}\r\n'
+                'Connection: close\r\n'
+                '\r\n'
+                '$body',
+              );
+              unawaited(socket.close().catchError((_) {}));
+            } catch (_) {}
+          });
+        },
+        onError: (_) {},
+      );
+    });
+
+    final uncaughtErrors = <Object>[];
+    await runZonedGuarded(() async {
+      final transport = GbridgeHttpTransport(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${rawServer.port}'),
+          token: 'tok-slow',
+        ),
+        timeout: const Duration(milliseconds: 300),
+      );
+      addTearDown(transport.close);
+
+      final sw = Stopwatch()..start();
+      final ok = await transport.exchangeAuthToken();
+      sw.stop();
+
+      expect(ok, isFalse);
+      expect(transport.cookieHeader, isNull);
+      expect(sw.elapsedMilliseconds, lessThan(1200));
+
+      // Allow the delayed server write to arrive and ensure zero uncaught async errors.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }, (err, _) {
+      uncaughtErrors.add(err);
+    });
+
+    expect(uncaughtErrors, isEmpty);
+  });
+}
+
+class _FakeTimer implements Timer {
+  _FakeTimer(this._onCancel);
+
+  final void Function() _onCancel;
+  bool _active = true;
+
+  @override
+  void cancel() {
+    if (_active) {
+      _active = false;
+      _onCancel();
+    }
+  }
+
+  @override
+  bool get isActive => _active;
+
+  @override
+  int get tick => 0;
+}
+
+class _FakeMuxRawWebSocket implements GbridgeRawWebSocket {
+  _FakeMuxRawWebSocket({required this.onSend});
+
+  final void Function(String data, StreamController<String> inbound) onSend;
+  final _messages = StreamController<String>.broadcast();
+  final _done = Completer<void>();
+  bool _closed = false;
+
+  @override
+  Stream<String> get messages => _messages.stream;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  void sendText(String text) {
+    if (!_closed) onSend(text, _messages);
+  }
+
+  @override
+  Future<void> close([int? code, String? reason]) async {
+    if (_closed) return;
+    _closed = true;
+    await _messages.close();
+    if (!_done.isCompleted) _done.complete();
+  }
 }

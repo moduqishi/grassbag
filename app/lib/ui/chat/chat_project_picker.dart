@@ -30,8 +30,8 @@ Future<void> showChatProjectPicker(
     context,
     title: '关联小程序',
     subtitle: owner.temporary
-        ? '选择后，直接在本临时对话里说明要改什么。首次修改需审阅，退出临时聊天后自动解除关联。'
-        : '选择后，直接在本对话里说明要改什么。首次修改需审阅，确认保存后才会记住关联。',
+        ? '关联后可直接说明改动，退出临时聊天自动解除。'
+        : '关联后可直接说明改动，首次修改需审阅。',
     icon: CupertinoIcons.square_stack_3d_up,
     androidReadableSurface: true,
     bodyBuilder: (sheet) => Consumer(
@@ -50,7 +50,7 @@ Future<void> showChatProjectPicker(
             final projects = registry.customApps
                 .where((p) => p.isScripting && !p.importedCopy && !p.builtIn);
             if (projects.isEmpty) {
-              return const Text('暂无可关联的自建 Scripting 小程序。内置示例和外部导入副本不会出现在这里。');
+              return const Text('暂无自建 Scripting 小程序。');
             }
             return GrassBagSheetSection(
               dividerIndent: 52,

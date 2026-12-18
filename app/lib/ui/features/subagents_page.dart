@@ -136,8 +136,8 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                     child: GrassBagStatusBanner(
                                       tone: GrassBagBannerTone.warn,
                                       icon: CupertinoIcons.wifi_exclamationmark,
-                                      title: '未连接到 DSH 主机',
-                                      message: '子代理协作任务实时同步自运行中的 DSH 引擎，恢复连接后自动刷新。',
+                                      title: '未连接主机',
+                                      message: '恢复连接后自动同步子代理任务。',
                                       borderRadius: 18,
                                       padding: const EdgeInsets.all(12),
                                       trailing: GrassBagSecondaryGlassButton(
@@ -165,8 +165,8 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                 SliverToBoxAdapter(
                                   child: GrassBagEmptyStateCard(
                                     icon: CupertinoIcons.arrow_branch,
-                                    title: '当前对话暂无协作分身',
-                                    subtitle: '遇到复杂架构调研、批量重构或多角度代码审查时，助手可同时派出多个子代理并行处理，并在此实时汇总进度。',
+                                    title: '暂无协作子代理',
+                                    subtitle: '复杂调研、重构或审查时，助手可派出多个子代理并行处理。',
                                     actionLabel: '去对话试试多代理协作',
                                     actionIcon: CupertinoIcons.paperplane_fill,
                                     primaryAction: true,

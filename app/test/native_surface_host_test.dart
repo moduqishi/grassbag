@@ -500,7 +500,7 @@ Navigation.present(<App />)
     await tester.pumpAndSettle();
     expect(ctrl.state.busyEnterMode, 'steer');
     expect(runner.views, hasLength(1));
-    expect(jsonEncode(runner.frames.last), contains('插话引导'));
+    expect(jsonEncode(runner.frames.last), contains('步骤间隙立即插入指令'));
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('real namespace sheet opens read-only when offline',
@@ -833,7 +833,7 @@ Navigation.present(<App />)
     await tester.pumpAndSettle();
     expect(runner.views, hasLength(2));
     expect(jsonEncode(runner.frames), contains('detail:agent-runtime'));
-    expect(jsonEncode(runner.frames), contains('尚未连接到 DSH 核心'));
+    expect(jsonEncode(runner.frames), contains('未连接 DSH'));
     expect(jsonEncode(runner.frames), contains('settings:search'));
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 

@@ -179,7 +179,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('已开启 1 / 6 项系统权限'), findsOneWidget);
-        expect(find.text('Shizuku 快捷授权'), findsOneWidget);
+        expect(find.text('Shizuku 授权'), findsOneWidget);
         expect(find.text('一键授权'), findsOneWidget);
 
         // Tap Shizuku tile to authorize via Shizuku
@@ -323,7 +323,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('tile-wireless-adb-pair')));
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('已自动发现配对端口 :39123'), findsOneWidget);
+        expect(find.textContaining('已发现配对端口 :39123'), findsOneWidget);
 
         // Enter 6-digit pairing code in sheet and pair
         await tester.enterText(find.byKey(const ValueKey('input-adb-pair-code')), '482915');
@@ -332,7 +332,7 @@ void main() {
 
         expect(lastPairedCode, '482915');
         expect(lastPairedPort, 39123);
-        expect(find.textContaining('本机无线 ADB 已连接 (127.0.0.1:41555)'), findsOneWidget);
+        expect(find.textContaining('本机 ADB 已连接 (127.0.0.1:41555)'), findsOneWidget);
 
         // Tap 1-Tap Grant All System Permissions directly inside the connected sheet
         await tester.tap(find.byKey(const ValueKey('sheet-adb-grant-all')));
@@ -437,7 +437,7 @@ void main() {
 
         expect(find.byKey(const ValueKey('banner-shizuku-unhealthy')), findsOneWidget);
         expect(find.text('响应异常'), findsOneWidget);
-        expect(find.textContaining('Android 17 (SDK 37) 变更了系统 IPackageManager 接口'), findsOneWidget);
+        expect(find.textContaining('Android 17 上 Shizuku 已授权列表可能显示为空'), findsOneWidget);
         expect(find.text('一键自动修复无障碍（免连 ADB）'), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('perm-cta-adb-grant-all')));

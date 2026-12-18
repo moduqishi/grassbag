@@ -202,7 +202,6 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
     showGrassBagSheet<void>(
       navCtx,
       title: isErr ? '异常详情' : (isWarn ? '警告详情' : '提示详情'),
-      subtitle: '可长按选取或一键复制完整信息用于排查',
       icon: isErr
           ? CupertinoIcons.exclamationmark_triangle_fill
           : (isWarn
@@ -2371,10 +2370,7 @@ void showWorkspaceSheet(
   }
   showGrassBagSheet(
     context,
-    title: forSidebarFilter ? '按工作区筛选对话' : '选择工作区',
-    subtitle: forSidebarFilter
-        ? '筛选左侧历史对话列表，或切换到指定目录开启新对话'
-        : '新对话将在所选目录下读写文件与执行命令',
+    title: forSidebarFilter ? '按工作区筛选' : '选择工作区',
     icon: CupertinoIcons.folder_fill,
     preferredHeight: 480,
     morphFrom: morphFrom,
@@ -2518,7 +2514,6 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
                 iconColor: t.primary,
                 title: '全部工作区',
                 badge: '$totalActiveSessions 条对话',
-                subtitle: '在侧边栏展示所有目录与未归组历史对话',
                 selected: state.sidebarWorkspaceFilter == null,
                 onTap: () {
                   ctrl.setSidebarWorkspaceFilter(null);
@@ -2542,10 +2537,10 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
                         children: [
                           Text(
                             state.activeHostNeedsAuth
-                                ? '当前主机「${state.activeHost.name}」需要先完成一次性授权，才能读取工作区目录。'
+                                ? '需先完成主机「${state.activeHost.name}」授权才能浏览目录。'
                                 : (state.connectionPhase != ConnectionPhase.connected
-                                    ? '尚未连接到 DSH 主机，连接就绪后即可同步并浏览工作区目录。'
-                                    : '暂无已记录的工作区，点击下方「浏览与挂载新工作区目录」选择任意项目文件夹。'),
+                                    ? '未连接主机，连接后可同步工作区。'
+                                    : '暂无工作区，可在下方挂载项目目录。'),
                             style: TextStyle(fontSize: 13, height: 1.45, color: t.text3),
                           ),
                           if (state.activeHostNeedsAuth) ...[
@@ -2900,8 +2895,7 @@ class _RenameWorkspaceSheetBodyState extends ConsumerState<_RenameWorkspaceSheet
 void showWorkspaceDirectoryBrowserSheet(BuildContext context, [WidgetRef? unusedRef]) {
   showGrassBagSheet<void>(
     context,
-    title: '浏览与挂载工作区',
-    subtitle: '点击文件夹进入子目录，选好目标目录后点击「挂载当前目录」',
+    title: '挂载工作区',
     preferredHeight: 560,
     expandable: true,
     scrollableBody: false,
@@ -3420,7 +3414,6 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
   showGrassBagSheet(
     context,
     title: '角色预设',
-    subtitle: '决定助手的工作方式、思考粒度与回复风格',
     icon: CupertinoIcons.sparkles,
     preferredHeight: 452,
     morphFrom: morphFrom,
@@ -3594,7 +3587,6 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
   showGrassBagSheet(
     context,
     title: '操作权限',
-    subtitle: '控制助手读写文件与执行终端命令的授权边界',
     icon: CupertinoIcons.shield_lefthalf_fill,
     preferredHeight: 392,
     androidReadableSurface: useAndroidList,
@@ -3660,7 +3652,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
               ctx,
               title: '开启高权限模式「${tierItem.name}」？',
               message:
-                  '${tierItem.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区环境可信。',
+                  '${tierItem.desc}\n\n此级别允许直接改文件和执行命令，请确认工作区可信。',
               confirmLabel: '确认开启',
               isDestructive: true,
             );
@@ -4089,9 +4081,7 @@ void showModelSheet(
   showGrassBagSheet(
     context,
     title: sheetTitle ?? '模型与思考深度',
-    subtitle: onAfterModelSelected != null
-        ? '选择新的可用模型后将立即重新生成该轮回复'
-        : '同屏切换模型与思考深度，选择后实时生效',
+    subtitle: onAfterModelSelected != null ? '选择新模型后将重新生成回复' : null,
     icon: CupertinoIcons.cube_box_fill,
     preferredHeight: 560,
     expandable: true,
@@ -4409,7 +4399,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '当前模型「$effectiveModelName」为标准推理模式，无需调节思考深度',
+                    '当前模型不支持调节思考深度',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 11.5, color: t.text3),
@@ -4435,8 +4425,8 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                   GrassBagStatusBanner(
                     tone: GrassBagBannerTone.warn,
                     icon: CupertinoIcons.sparkles,
-                    title: '当前尚未配置可用模型密钥',
-                    message: '一键登录 DeepSeek 账号，或前往模型渠道填好 API Key 后即可立即对话。',
+                    title: '未配置模型密钥',
+                    message: '登录 DeepSeek 或配置 API Key 后即可对话。',
                     padding: const EdgeInsets.all(11),
                     borderRadius: 14,
                     action: Row(
@@ -4552,10 +4542,10 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                   children: [
                     Text(
                       state.activeHostNeedsAuth
-                          ? '当前主机「${state.activeHost.name}」需要先完成一次性授权，才能同步可用模型列表。'
+                          ? '需先授权「${state.activeHost.name}」才能加载模型。'
                           : (state.connectionPhase == ConnectionPhase.connected
-                              ? '当前主机尚未登录 DeepSeek 账号或配置模型渠道 API Key。完成以下任一方式后将立即加载可用模型：'
-                              : '正在从 DSH 主机加载模型目录，请确认已连接到运行中的 DSH。'),
+                              ? '请先登录 DeepSeek 或添加 API Key：'
+                              : '正在加载模型目录，请确认 DSH 已连接。'),
                       style: TextStyle(fontSize: 13, height: 1.45, color: t.text2),
                     ),
                     const SizedBox(height: 12),
@@ -4787,8 +4777,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
 void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? morphFrom}) {
   showGrassBagSheet(
     context,
-    title: '上下文与会话用量',
-    subtitle: '实时统计当前对话的上下文构成、Prompt 缓存命中与生成速率',
+    title: '上下文与用量',
     icon: CupertinoIcons.gauge,
     morphFrom: morphFrom,
     bodyBuilder: (ctx) => Consumer(
@@ -5075,10 +5064,10 @@ void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mo
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Text(
                 state.isStreaming
-                    ? '当前正在流式生成回复，生成结束后可执行上下文精简'
+                    ? '生成结束后可精简上下文'
                     : (!state.hasTurns
-                        ? '当前对话尚无历史轮次，无需精简上下文'
-                        : '精简上下文会将早期历史压缩为摘要以释放额度，不会中断后续对话'),
+                        ? '暂无历史轮次'
+                        : '将早期历史压缩为摘要以释放额度'),
                 style: TextStyle(fontSize: 11.5, color: t.text3),
               ),
             ),
@@ -5140,7 +5129,6 @@ void showHostQuickSheet(
   showGrassBagSheet(
     context,
     title: '切换主机',
-    subtitle: '选择已连接设备，或配对一台新电脑',
     icon: CupertinoIcons.desktopcomputer,
     preferredHeight: 380,
     bodyBuilder: (ctx) => Consumer(
@@ -5198,7 +5186,7 @@ void showHostQuickSheet(
                         subtitle: h.isLocal
                             ? fullState.hostStatusLabel(h)
                             : (needsAuth
-                                ? '已连通 · 点击完成一次授权（30 天免填）'
+                                ? '已连通 · 点击授权'
                                 : '${h.address} · ${h.latency}'),
                         monoSubtitle: !h.isLocal && !needsAuth,
                         selected: h.id == state.activeHostId,
@@ -5237,7 +5225,7 @@ void showHostQuickSheet(
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: Text(
-                  '可免插件直连局域网 Mac / PC 上的 DeepSeek Harness 桌面端或 dsh web',
+                  '可免插件直连局域网 DSH 桌面端或 dsh web',
                   style: TextStyle(fontSize: 11.5, color: t.text3),
                 ),
               ),
@@ -5313,9 +5301,6 @@ void showPairComputerSheet(
   showGrassBagSheet<void>(
     context,
     title: '连接电脑',
-    subtitle: kIsWeb
-        ? '粘贴电脑配对链接或 dsh web 启动链接，确认可打开会话后再切换'
-        : '扫码或粘贴链接，确认可打开会话后再切换',
     icon: CupertinoIcons.desktopcomputer,
     preferredHeight: 580,
     bodyBuilder: (sheetCtx) {
@@ -5411,7 +5396,7 @@ void showRemoteHostAuthSheet(
   showGrassBagSheet<void>(
     context,
     title: '授权连接「${host.name}」',
-    subtitle: '只需完成一次验证，之后 30 天内自动免填 Token 重连',
+    subtitle: '验证一次后 30 天内免填',
     icon: CupertinoIcons.lock_shield_fill,
     bodyBuilder: (sheetCtx) => _RemoteHostAuthSheetBody(host: host),
   );
@@ -5588,10 +5573,10 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
         GrassBagStatusBanner(
           tone: GrassBagBannerTone.info,
           icon: CupertinoIcons.lock_shield_fill,
-          title: isHtmlProxy ? '目标主机启用了网页网关认证' : '已连通目标主机，等待一次性授权',
+          title: isHtmlProxy ? '需要网页网关认证' : '已连通，等待授权',
           message: isHtmlProxy
-              ? '点击下方「App 内网页登录」完成登录后，GrassBag 会自动保存 30 天会话凭证。'
-              : '直接粘贴电脑端 dsh web 打印的整行链接（含 ?token=...）或桌面桥接 Token 即可立即接入，后续 30 天免填。',
+              ? '完成网页登录后将自动保存 30 天会话凭证。'
+              : '粘贴 dsh web 启动链接或桌面桥接 Token 即可接入。',
           padding: const EdgeInsets.all(12),
           borderRadius: 16,
         ),
@@ -5740,8 +5725,8 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
               children: [
                 Text(
                   widget.host.isDesktopLanBridge
-                      ? '桌面端 :3081 桥接令牌保存在电脑的 ~/.dsh/gbridge-lan-token；也可点击下方复制一键指令发给电脑端 AI 自动提取完整链接。'
-                      : '在电脑端运行 dsh web --host <局域网IP> 后会打印包含 ?token=... 的完整链接；或直接把一键指令发给电脑端 DeepSeek Harness 自动生成。',
+                      ? '令牌位于 ~/.dsh/gbridge-lan-token；也可复制下方指令发给电脑端 AI 获取链接。'
+                      : '在电脑端运行 dsh web --host <局域网IP> 复制含 ?token= 的链接，或发指令给电脑端 AI 生成。',
                   style: TextStyle(fontSize: 11.5, height: 1.44, color: t.text2),
                 ),
                 const SizedBox(height: 8),
@@ -7646,7 +7631,7 @@ class _SheetOptionRow extends StatelessWidget {
     required this.icon,
     required this.iconColor,
     required this.title,
-    required this.subtitle,
+    this.subtitle,
     required this.selected,
     required this.onTap,
     this.badge,
@@ -7659,7 +7644,7 @@ class _SheetOptionRow extends StatelessWidget {
   final IconData icon;
   final Color iconColor;
   final String title;
-  final String subtitle;
+  final String? subtitle;
   final bool selected;
   final VoidCallback onTap;
   final String? badge;
@@ -7756,18 +7741,20 @@ class _SheetOptionRow extends StatelessWidget {
                       ],
                     ],
                   ),
-                  const SizedBox(height: 2.5),
-                  Text(
-                    subtitle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: monoSubtitle ? 'monospace' : null,
-                      fontSize: monoSubtitle ? 11.5 : 12,
-                      height: 1.3,
-                      color: t.text3,
+                  if (subtitle != null && subtitle!.isNotEmpty) ...[
+                    const SizedBox(height: 2.5),
+                    Text(
+                      subtitle!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: monoSubtitle ? 'monospace' : null,
+                        fontSize: monoSubtitle ? 11.5 : 12,
+                        height: 1.3,
+                        color: t.text3,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
@@ -8041,19 +8028,14 @@ void showVoiceInputSheet(
   var hasUnsavedVoiceContent = false;
   showGrassBagSheet<void>(
     context,
-    title: hasNativeVoice ? '实时语音听写' : '语音听写输入',
-    subtitle: hasNativeVoice
-        ? (state.speechConfigured
-            ? '支持系统连续流式听写与主机 Whisper 高精转写，可中英混说、边说边改'
-            : '系统原生连续流式听写，可边说边微调并一键发送')
-        : '支持系统语音听写快捷键（Fn Fn / Win+H）或键盘麦克风实时输入',
+    title: hasNativeVoice ? '语音听写' : '语音输入',
     onWillDismiss: () async {
       if (!hasUnsavedVoiceContent || !context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
-        title: '放弃已输入的语音内容？',
-        message: '关闭后当前未填入对话的听写文本将被丢弃。',
-        confirmLabel: '放弃并关闭',
+        title: '放弃已听写的内容？',
+        message: '未填入对话的文本将会丢失。',
+        confirmLabel: '放弃',
         isDestructive: true,
       );
     },
@@ -8317,7 +8299,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
     final res = await GrassBagNativeBridge.instance.requestRuntimePermission('microphone');
     final granted = res['granted'] == true || (res['status'] ?? '') == 'granted';
     if (!granted && mounted) {
-      setState(() => _errorText = '未授予麦克风权限，请在系统权限弹窗或设置中开启麦克风访问');
+      setState(() => _errorText = '未授予麦克风权限，请在系统设置中开启');
     }
     return granted;
   }
@@ -8336,8 +8318,8 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
       if (!_nativeRecognizerAvailable) {
         setState(() {
           _errorText = widget.speechConfigured
-              ? '当前设备缺少系统语音服务，请切换到「主机高精转写」或使用输入法麦克风'
-              : '当前设备未安装系统实时语音识别服务，请点按输入框使用系统键盘麦克风';
+              ? '系统语音服务不可用，请切换主机转写或使用键盘麦克风'
+              : '系统语音服务不可用，请使用键盘麦克风';
         });
         return;
       }
@@ -8612,12 +8594,12 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
                           Expanded(
                             child: Text(
                               _isTranscribingHost
-                                  ? '正在通过主机 Whisper 转写语音…'
+                                  ? '正在转写…'
                                   : (_isRecording
                                       ? (_engine == _VoiceDictationEngine.nativeStream
-                                          ? '正在连续听写… 停顿不会中断，点停止结束'
-                                          : '正在录制高精音频（最长 90s）… 点停止转写')
-                                      : '点按左侧麦克风继续语音输入'),
+                                          ? '正在听写… 点停止结束'
+                                          : '正在录音（最长 90s）… 点停止转写')
+                                      : '点按麦克风继续'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -8668,8 +8650,8 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
             tone: widget.speechConfigured ? GrassBagBannerTone.ok : GrassBagBannerTone.info,
             icon: CupertinoIcons.mic_fill,
             message: _hasNativeVoice
-                ? (_errorText ?? '当前设备未检测到原生语音引擎，请使用下方输入框调用输入法麦克风听写。')
-                : '请点按下方输入框，使用系统听写快捷键（macOS 连按两下 Fn / Windows 按 Win+H）或输入法麦克风实时输入。',
+                ? (_errorText ?? '系统语音引擎不可用，请用输入法麦克风听写。')
+                : '点按下方输入框，用系统听写（Fn×2 / Win+H）或输入法麦克风输入。',
           ),
           const SizedBox(height: 12),
         ],
@@ -8712,8 +8694,8 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
           minLines: 3,
           textInputAction: TextInputAction.newline,
           placeholder: canRecordAndroid
-              ? '识别出的文字会实时显示在这里，也可随时手动补充或修改…'
-              : '使用系统键盘语音听写或直接输入内容…',
+              ? '识别文字将显示在这里，可随时编辑…'
+              : '使用语音听写或直接输入…',
           padding: const EdgeInsets.all(12),
           insideGlass: true,
         ),
@@ -10718,7 +10700,7 @@ class _RuntimeMirrorSheetBodyState extends ConsumerState<_RuntimeMirrorSheetBody
         ],
         const SizedBox(height: 6),
         Text(
-          '支持直链目录或 GitHub 代理前缀。失败时切换备用源；留空保存可恢复自动模式。',
+          '支持直链目录或 GitHub 代理前缀，留空恢复自动。',
           style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
         ),
         const SizedBox(height: 12),

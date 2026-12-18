@@ -143,7 +143,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         Navigator.of(context).pop<String>(raw);
         return;
       }
-      _showInlineHint('未识别到 GrassBag 配对链接，请对准电脑端「手机连接」二维码');
+      _showInlineHint('未识别到配对链接，请对准「手机连接」二维码');
     }
   }
 
@@ -188,7 +188,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
             Navigator.of(context).pop<String>(visionPayload);
             return;
           }
-          _showInlineHint('未识别到 GrassBag 配对链接，请选择电脑端「手机连接」二维码图片');
+          _showInlineHint('未识别到配对链接，请选择「手机连接」二维码图片');
           return;
         }
       }
@@ -246,7 +246,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         }
       }
       if (text.isEmpty) {
-        _showInlineHint('剪贴板为空，请先在电脑端复制配对链接或二维码截图');
+        _showInlineHint('剪贴板为空，请先复制配对链接');
       } else {
         _showInlineHint('剪贴板内容不是有效的配对链接');
       }
@@ -339,11 +339,11 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                 Text(
                                   isDenied
                                       ? (supportsGallery
-                                          ? '请授予 GrassBag 相机权限，或使用下方「相册选图」「粘贴配对链接」完成连接。'
-                                          : '请在系统设置中授予 GrassBag 相机权限，或点击下方「粘贴配对链接」完成连接。')
+                                          ? '请授予相机权限，或从相册选图 / 粘贴链接。'
+                                          : '请在系统设置开启相机权限，或粘贴配对链接。')
                                       : (supportsGallery
-                                          ? '当前设备相机暂不可用，可通过相册选图或粘贴配对链接完成连接。'
-                                          : '当前设备相机暂不可用，可点击下方「粘贴配对链接」完成连接。'),
+                                          ? '相机暂不可用，可从相册选图或粘贴链接。'
+                                          : '相机暂不可用，可粘贴配对链接。'),
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                     fontSize: 12.5,
@@ -605,9 +605,9 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                               Text(
                                 hasCameraError
                                     ? (supportsGallery
-                                        ? '相机不可用，可从相册识别二维码或直接粘贴配对链接'
-                                        : '相机不可用，可直接粘贴电脑端配对链接完成连接')
-                                    : '对准电脑端 DeepSeek Harness 左侧「手机连接」二维码，自动识别地址与令牌',
+                                        ? '相机不可用，可从相册选图或粘贴链接'
+                                        : '相机不可用，可直接粘贴配对链接')
+                                    : '对准电脑端「手机连接」二维码',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   fontSize: 12.5,

@@ -87,7 +87,7 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          expect(find.textContaining('AI 工具与终端操作权限'), findsOneWidget);
+          expect(find.textContaining('AI 工具与终端权限'), findsOneWidget);
           expect(find.text('git status'), findsOneWidget);
           expect(find.text('npm test'), findsOneWidget);
 
@@ -99,7 +99,7 @@ void main() {
           // Tapping risky permission tier requires explicit confirmation first
           await tester.tap(find.text('完全放行'));
           await tester.pumpAndSettle();
-          expect(find.textContaining('切换到「完全放行」高权限模式'), findsOneWidget);
+          expect(find.textContaining('切换到「完全放行」'), findsOneWidget);
           await tester.tap(find.text('取消'));
           await tester.pumpAndSettle();
           expect(container.read(appProvider).activePermissionId, 'standard');

@@ -46,30 +46,30 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
   void _showProtectedRulesSheet(BuildContext context, GrassBagGlassTier tier) {
     showGrassBagSheet<void>(
       context,
-      title: 'SafetyGate 硬安全隔离规则',
-      subtitle: '以下防护由 Android 原生层强制执行，不受任何提示词或免确认策略影响',
+      title: '安全护栏规则',
+      subtitle: '由原生层强制执行，不受免确认策略影响',
       bodyBuilder: (ctx) {
         final t = GrassBagTokens.of(ctx);
         const rules = <(IconData, String, String)>[
           (
             CupertinoIcons.creditcard_fill,
-            '银行、支付宝与数字钱包硬拦截',
-            '所有银行客户端、支付钱包、云闪付与数字人民币界面始终禁止自动读取与代操作，仅可触发「安全接管」由你本人完成。',
+            '银行与支付应用拦截',
+            '银行、支付宝与数字钱包始终禁止自动读取和操作，需由你本人接管。',
           ),
           (
             CupertinoIcons.lock_shield_fill,
-            '密码、验证码与支付输入框零触碰',
-            '无障碍树识别到密码框、OTP 验证码或支付密码输入域时自动脱敏并硬阻断点击与输入。',
+            '密码与验证码框拦截',
+            '识别到密码、验证码或支付输入框时自动脱敏并禁止点击输入。',
           ),
           (
             CupertinoIcons.gear_alt_fill,
-            '系统设置与安装授权页只读不代点',
-            '系统设置、权限弹窗、应用安装器仅允许诊断读取，严禁 AI 自行修改系统安全开关或静默安装应用。',
+            '系统设置与安装器只读',
+            '系统设置、权限弹窗与应用安装器仅允许读取，禁止自动点击或安装。',
           ),
           (
             CupertinoIcons.chat_bubble_2_fill,
-            '微信等高频关键应用写操作二次确认',
-            '在微信及包含「发送 / 删除 / 支付 / 下单 / 卸载」等高风险按钮处自动弹出跨应用防劫持确认卡（360ms 武装防误触 + 遮挡拒触）。',
+            '高风险操作二次确认',
+            '微信及发送、删除、支付、下单、卸载等操作需通过悬浮确认卡确认。',
           ),
         ];
         return Column(
@@ -226,17 +226,17 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 : (perms.accessibilityEnabled ? '手机操控已就绪' : '需要开启无障碍权限')));
 
     final heroSub = slice.emergencyStopped
-        ? '所有屏幕自动化与跨应用操作已中止，点击下方恢复保护开关'
+        ? '已中止所有屏幕操作，点击下方恢复'
         : (slice.phoneLiveActive
             ? [
                 if (slice.phoneLiveApp.isNotEmpty) slice.phoneLiveApp,
                 if (slice.phoneLiveAction.isNotEmpty) slice.phoneLiveAction,
               ].join(' · ')
             : (needsRetoggle
-                ? '系统开关已开但底层连接中断，请关闭后重新开启无障碍服务'
+                ? '开关已开但未绑定，请先关闭再重开'
                 : (perms.accessibilityEnabled
-                    ? '支持液态玻璃胶囊浮窗、实时触控轨迹，操作完成后自动返回 GrassBag'
-                    : '开启无障碍屏幕操控后，即可用自然语言让助手代劳操作手机')));
+                    ? '可通过自然语言跨应用操控手机'
+                    : '开启无障碍服务后可用自然语言操作手机')));
 
     final visibleAudit = _showAllAudit ? slice.safetyAudit : slice.safetyAudit.take(5).toList();
 
@@ -301,7 +301,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          heroSub.isEmpty ? '通过原生 SafetyGate 与无障碍通道安全操控设备' : heroSub,
+                          heroSub.isEmpty ? '通过安全护栏与无障碍通道操控设备' : heroSub,
                           style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
                         ),
                       ],
@@ -341,7 +341,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 )
               else if (slice.emergencyStopped)
                 GrassBagPrimaryGlassButton(
-                  label: '解除急停锁（恢复手机操控）',
+                  label: '解除急停锁',
                   icon: CupertinoIcons.play_circle_fill,
                   height: 40,
                   tier: slice.glassTier,
@@ -550,10 +550,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
         // 1.5. Isolated Virtual Display & Floating Monitor Window
         GrassBagGroupedSection(
-          header: '后台虚拟屏与画中画监看',
+          header: '后台虚拟屏',
           footer: slice.adb.privilegeReady || perms.adbPrivilegeReady
-              ? '已就绪特权焦点隔离：AI 将在受信任独立虚拟屏中运行应用（子页面永不跳回主屏、不弹主屏输入法）；可通过液态玻璃画中画实时监看、双指缩放、贴边收起或 1:1 实时触控接管。'
-              : '稳定隔离虚拟屏需要开启 Shizuku 或「无线调试直接配对」，以启用系统级焦点隔离（防止应用内跳转跑回主屏或黑屏）。',
+              ? '已启用焦点隔离：应用在独立虚拟屏运行，支持浮窗监看、缩放与触控接管。'
+              : '需开启 Shizuku 或无线调试配对以启用系统级焦点隔离。',
           dividerIndent: 56,
           children: [
             GrassBagListTile(
@@ -570,7 +570,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 children: [
                   const Flexible(
                     child: Text(
-                      '虚拟屏后台操控（不占用主屏）',
+                      '虚拟屏后台操控',
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -589,9 +589,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
               subtitle: Text(
                 slice.virtualDisplayActive
                     ? (slice.virtualDisplayAppLabel.isNotEmpty
-                        ? '正在独立虚拟屏运行「${slice.virtualDisplayAppLabel}」· 支持浮窗监看与接管'
-                        : '虚拟屏与液态玻璃监看浮窗运行中 · 主屏幕完全自由')
-                    : '使用独立虚拟屏执行任务并弹出漂亮的小窗监看，不打断当前使用',
+                        ? '正在运行「${slice.virtualDisplayAppLabel}」'
+                        : '虚拟屏运行中，不占用主屏')
+                    : '在独立虚拟屏执行任务，不打断主屏使用',
               ),
               trailing: GrassBagGlassSwitch(
                 value: slice.phoneVirtualDisplayEnabled,
@@ -610,11 +610,11 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 size: 32,
                 iconSize: 16,
               ),
-              title: Text(slice.virtualDisplayActive ? '关闭虚拟屏与监看悬浮窗' : '打开虚拟屏监看悬浮窗'),
+              title: Text(slice.virtualDisplayActive ? '关闭监看浮窗' : '打开监看浮窗'),
               subtitle: Text(
                 slice.virtualDisplayActive
-                    ? '停止后台虚拟屏幕并释放显存资源'
-                    : '立刻拉起液态玻璃虚拟屏监控窗（支持小/中/大缩放、贴边胶囊与直接点击接管）',
+                    ? '停止虚拟屏并释放资源'
+                    : '查看后台虚拟屏画面并支持点击接管',
               ),
               showChevron: true,
               onTap: () {
@@ -636,8 +636,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
         // 2. Experience, Overlay & Motion Preferences (Auto-Return + Edge Aurora + Gesture FX)
         GrassBagGroupedSection(
-          header: '操控体验与胶囊浮窗动效',
-          footer: '操控期间底部液态玻璃胶囊自动避让输入法与确认卡：轻点文字向上展开步骤控制卡，轻点左侧状态标或拖出屏幕边缘可收成贴边浮球（长按浮球 1 秒即可急停）。',
+          header: '操控体验与动效',
+          footer: '操控时轻点底部胶囊可展开控制，拖至边缘可收成浮球，长按 1 秒急停。',
           dividerIndent: 56,
           children: [
             GrassBagListTile(
@@ -648,8 +648,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 16,
                 filled: slice.phoneAutoReturn,
               ),
-              title: const Text('操作完成后自动返回 GrassBag'),
-              subtitle: const Text('任务结束播放完成光效，自动切回对话查看结果'),
+              title: const Text('完成后自动返回'),
+              subtitle: const Text('任务结束后切回 GrassBag'),
               trailing: GrassBagGlassSwitch(
                 value: slice.phoneAutoReturn,
                 tier: slice.glassTier,
@@ -664,8 +664,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 16,
                 filled: slice.phoneShowEdgeAurora,
               ),
-              title: const Text('屏幕边缘流光氛围边框'),
-              subtitle: const Text('AI 接管期间在屏幕四周展示液态光晕，状态变化实时变色'),
+              title: const Text('屏幕边缘光晕'),
+              subtitle: const Text('操控期间在屏幕四周显示状态光晕'),
               trailing: GrassBagGlassSwitch(
                 value: slice.phoneShowEdgeAurora,
                 tier: slice.glassTier,
@@ -680,8 +680,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 16,
                 filled: slice.phoneShowGestureFx,
               ),
-              title: const Text('触控点击与滑动轨迹反馈'),
-              subtitle: const Text('实时显示点击水波纹、长按蓄力环、滑动彗尾与输入提示'),
+              title: const Text('触控轨迹反馈'),
+              subtitle: const Text('显示点击波纹、滑动轨迹与输入提示'),
               trailing: GrassBagGlassSwitch(
                 value: slice.phoneShowGestureFx,
                 tier: slice.glassTier,
@@ -695,8 +695,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 size: 32,
                 iconSize: 15,
               ),
-              title: const Text('演示触控轨迹与胶囊动效'),
-              subtitle: const Text('立刻在当前屏幕上体验液态玻璃胶囊、点击波纹、滑动彗尾与完成光效'),
+              title: const Text('演示操控动效'),
               showChevron: true,
               onTap: () {
                 if (!perms.accessibilityEnabled && !perms.overlayGranted) {
@@ -732,11 +731,11 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'SafetyGate 安全护栏',
+                          '安全护栏',
                           style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
                         ),
                         Text(
-                          '银行、支付、系统设置与密码框始终硬拦截',
+                          '银行、支付、系统设置与密码框始终拦截',
                           style: TextStyle(fontSize: 11.5, color: t.text3),
                         ),
                       ],
@@ -775,9 +774,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                   if (next == 'always' && slice.safetyPolicy != 'always') {
                     final ok = await showGrassBagConfirmDialog(
                       context,
-                      title: '切换为「免确认」模式？',
-                      message: '开启后日常应用内的点击、滑动与输入将不再逐次弹出确认卡（银行、支付、系统设置与密码框仍受底层硬安全隔离）。',
-                      confirmLabel: '确认开启',
+                      title: '切换为「免确认」？',
+                      message: '日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍强制拦截。',
+                      confirmLabel: '开启',
                       isDestructive: true,
                     );
                     if (!ok || !context.mounted) return;
@@ -829,7 +828,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Text(
-                                  '高自动化模式：日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍永久受硬安全隔离保护。',
+                                  '日常应用免弹窗执行；银行、支付、系统设置与密码框仍受强制拦截。',
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     height: 1.38,
@@ -846,8 +845,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                           alignment: Alignment.centerLeft,
                           child: Text(
                             switch (polIdx) {
-                              0 => '每次点击或打开应用前在屏幕下方弹出液态玻璃确认卡，可单步放行或升级为「本轮允许」。',
-                              _ => '确认一次后本轮对话内流畅连续执行，但银行/支付/密码框与微信敏感操作仍强制拦截确认。',
+                              0 => '每次操作前弹出确认卡，可单步放行或升级为本轮允许。',
+                              _ => '确认一次后本轮连续执行；银行、支付与微信敏感操作仍强制确认。',
                             },
                             style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
                           ),
@@ -857,8 +856,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
               const SizedBox(height: 10),
               GrassBagListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('跨应用高风险确认卡'),
-                subtitle: const Text('触发发送、删除、支付、卸载等高风险操作前弹出防劫持悬浮确认卡'),
+                title: const Text('高风险操作确认'),
+                subtitle: const Text('发送、删除、支付、卸载前弹出确认卡'),
                 trailing: GrassBagGlassSwitch(
                   value: slice.phoneConfirmHighRisk,
                   tier: slice.glassTier,
@@ -866,9 +865,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     if (!v && slice.phoneConfirmHighRisk) {
                       final ok = await showGrassBagConfirmDialog(
                         context,
-                        title: '关闭跨应用高风险确认卡？',
-                        message: '关闭后发送消息、删除内容或卸载应用等跨应用高风险操作将不再二次弹窗确认，仅保留银行/支付/系统设置/密码框底层拦截。',
-                        confirmLabel: '确认关闭',
+                        title: '关闭高风险操作确认？',
+                        message: '发送、删除或卸载等操作将不再弹窗确认，仅保留银行、支付、系统设置与密码框拦截。',
+                        confirmLabel: '关闭',
                         isDestructive: true,
                       );
                       if (!ok || !context.mounted) return;
@@ -888,9 +887,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                   onTap: () async {
                     final ok = await showGrassBagConfirmDialog(
                       context,
-                      title: '锁定手机操控（紧急急停）？',
-                      message: '锁定后所有跨应用自动点击、滑动与输入操作都会被底层拦截，直到你手动解除锁定。不会中断当前普通对话生成。',
-                      confirmLabel: '确认锁定',
+                      title: '锁定手机操控？',
+                      message: '锁定后将拦截所有自动操作，直到手动解除；不影响普通对话。',
+                      confirmLabel: '锁定',
                       isDestructive: true,
                     );
                     if (ok) {
@@ -907,7 +906,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
         // 4. Readiness & System Permissions Checklist
         GrassBagGroupedSection(
-          header: '系统权限与保活检查',
+          header: '权限检查',
           dividerIndent: 58,
           children: [
             GrassBagListTile(
@@ -920,11 +919,11 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 15,
                 filled: perms.accessibilityEnabled,
               ),
-              title: const Text('必需：无障碍屏幕操控'),
+              title: const Text('无障碍服务'),
               subtitle: Text(
                 perms.accessibilityEnabled
-                    ? '服务运行正常 · 支持自动返回 GrassBag 与原生浮岛'
-                    : (needsRetoggle ? '系统开关已开但未绑定，请先关闭再重开' : '未开启 · 点击前往系统无障碍设置'),
+                    ? '运行正常'
+                    : (needsRetoggle ? '已开但未绑定，请先关再开' : '必需 · 点击前往开启'),
               ),
               trailing: _StatusChip(
                 label: perms.accessibilityEnabled
@@ -949,9 +948,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 15,
                 filled: perms.overlayGranted,
               ),
-              title: const Text('推荐：悬浮窗权限'),
+              title: const Text('悬浮窗权限'),
               subtitle: Text(
-                perms.overlayGranted ? '已授权 · 无障碍异常时可无缝兜底显示浮岛' : '建议开启作为跨应用悬浮岛兜底通道',
+                perms.overlayGranted ? '已授权' : '用于显示悬浮状态与急停按钮',
               ),
               trailing: _StatusChip(
                 label: perms.overlayGranted ? '已授权' : '去开启',
@@ -968,13 +967,13 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 iconSize: 15,
                 filled: perms.batteryOptIgnored && !perms.backgroundRestricted,
               ),
-              title: const Text('稳定：忽略电池优化'),
+              title: const Text('忽略电池优化'),
               subtitle: Text(
                 perms.backgroundRestricted
-                    ? '当前受系统后台限制，请设为无限制以防切应用断联'
+                    ? '后台受限，请设为无限制'
                     : (perms.batteryOptIgnored
                         ? '已允许后台保活'
-                        : '防止切换第三方 App 时后台断联或无法自动返回'),
+                        : '防止切出应用时断连'),
               ),
               trailing: _StatusChip(
                 label: perms.backgroundRestricted
@@ -998,8 +997,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 size: 30,
                 iconSize: 15,
               ),
-              title: const Text('打开统一权限管理中心'),
-              subtitle: Text('已授权 ${perms.grantedCoreCount}/6 项 · 含 Android 13+ 受限设置指南'),
+              title: const Text('权限管理中心'),
+              subtitle: Text('已授权 ${perms.grantedCoreCount}/6 项'),
               showChevron: true,
               onTap: () => Navigator.of(context).push(
                 GrassBagPageRoute<void>(builder: (_) => const PermissionsCenterPage()),
@@ -1024,8 +1023,8 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                   size: 30,
                   iconSize: 14,
                 ),
-                title: const Text('暂无安全审计记录'),
-                subtitle: const Text('助手执行屏幕读取、点击或触发安全拦截后会在此自动留痕'),
+                title: const Text('暂无审计记录'),
+                subtitle: const Text('读屏、点击或拦截记录会显示在这里'),
               )
             else ...[
               for (final entry in visibleAudit) _AuditRowTile(entry: entry),

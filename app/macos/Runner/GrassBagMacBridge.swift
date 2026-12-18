@@ -3397,7 +3397,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private func startManagedEngineSync() -> [String: Any] {
     let mode = readConfiguredMacDshEngineMode()
     if mode == "external" {
-      return ["ok": false, "error": "当前设置为仅连接外部已运行的 DSH 实例"]
+      return ["ok": false, "error": "当前设置为仅连接外部 DSH 实例"]
     }
 
     guard let gbridge = resolveBundledGbridgePaths() else {
@@ -3417,7 +3417,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     switch mode {
     case "desktop":
       if !desktop.healthy {
-        let msg = desktop.installed ? desktop.error : "未检测到本机安装的 DeepSeek Harness.app（DSH Desktop）"
+        let msg = desktop.installed ? desktop.error : "未检测到 DeepSeek Harness.app"
         managedEngineLock.lock()
         managedEngineState = "error"
         managedEngineError = msg
@@ -3430,7 +3430,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       if !cli.healthy {
         let msg = cli.installed
           ? cli.error
-          : "未检测到本机安装的 dsh 命令行核心（可点击「一键安装 DSH CLI」或切换到 Desktop 核心）"
+          : "未检测到 DSH CLI，可一键安装或切换 Desktop 核心"
         managedEngineLock.lock()
         managedEngineState = "error"
         managedEngineError = msg
@@ -3451,7 +3451,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         } else if desktop.installed && !desktop.error.isEmpty {
           detail = desktop.error
         } else {
-          detail = "未检测到本机 DSH Desktop 或 DSH 命令行核心，请点击「一键安装 DSH CLI」或安装 DeepSeek Harness.app"
+          detail = "未检测到本机 DSH，请安装 DSH CLI 或 DeepSeek Harness.app"
         }
         managedEngineLock.lock()
         managedEngineState = "error"

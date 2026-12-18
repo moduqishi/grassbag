@@ -38,7 +38,7 @@ class RemoteWebLoginPage extends ConsumerStatefulWidget {
 
 class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
   static const String _defaultStatusText =
-      '在下方完成网页登录或粘贴一次启动链接，认证通过后自动返回原生界面';
+      '完成网页登录或粘贴启动链接，通过后自动返回';
 
   WebViewController? _controller;
   final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
@@ -611,7 +611,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                                             ),
                                             const SizedBox(height: 6),
                                             Text(
-                                              '可在系统浏览器打开 ${widget.baseAddress} 登录后复制 Cookie，或直接粘贴终端输出的 dsh web 带 token 启动链接。',
+                                              '在系统浏览器打开 ${widget.baseAddress} 复制 Cookie，或直接粘贴带 token 的启动链接。',
                                               textAlign: TextAlign.center,
                                               style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text2),
                                             ),

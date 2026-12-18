@@ -131,7 +131,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
         ],
         // 1. Default Permissions (Direct inline selector)
         GrassBagGroupedSection(
-          header: '默认操作权限（新建对话生效）',
+          header: '默认操作权限',
           dividerIndent: 60,
           children: [
             for (final tierOpt in permTiers)
@@ -212,8 +212,8 @@ class DshGeneralSettingsView extends ConsumerWidget {
                 size: 32,
                 iconSize: 15,
               ),
-              title: Text('本地预设导入与管理', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
-              subtitle: const Text('导入 .zip / .yml / .md 预设包、编辑人设、导出与删除'),
+              title: Text('本地预设管理', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
+              subtitle: const Text('导入、编辑与导出预设包'),
               showChevron: true,
               onTap: () => Navigator.of(context).push(
                 GrassBagPageRoute<void>(builder: (_) => const PresetsManagerPage()),
@@ -227,8 +227,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   size: 32,
                   iconSize: 15,
                 ),
-                title: Text('高级：编辑 agent-preset-registry', style: TextStyle(fontWeight: FontWeight.w500, color: t.text)),
-                subtitle: const Text('直接查看或修改底层 DSH 预设注册表配置'),
+                title: Text('预设注册表配置', style: TextStyle(fontWeight: FontWeight.w500, color: t.text)),
                 showChevron: true,
                 onTap: () => showDshNamespaceEditorSheet(context, ref, presetRegistryNs),
               ),
@@ -239,7 +238,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
         // 3. Conversation & Display Controls (Directly synced to DSH namespaces!)
         if (convNamespaces.isNotEmpty) ...[
           GrassBagGroupedSection(
-            header: '对话展示与交互行为（实时同步至 DSH）',
+            header: '对话展示与交互',
             dividerIndent: 56,
             children: [
               for (final ns in convNamespaces)
@@ -274,8 +273,8 @@ class DshGeneralSettingsView extends ConsumerWidget {
               title: const Text('回车发送消息'),
               subtitle: Text(
                 state.enterToSend
-                    ? '按回车直接发送（Shift+Enter 换行；手机键盘回车键变为「发送」）'
-                    : '按回车换行，适合编辑多行内容（Ctrl/⌘+Enter 快捷发送）',
+                    ? '按回车发送，Shift+Enter 换行'
+                    : '按回车换行，Ctrl/⌘+Enter 发送',
               ),
               trailing: GrassBagGlassSwitch(
                 key: const ValueKey('setting-enter-to-send-switch'),
@@ -298,8 +297,8 @@ class DshGeneralSettingsView extends ConsumerWidget {
               title: const Text('生成中发送方式'),
               subtitle: Text(
                 state.busyEnterMode == 'steer'
-                    ? '插话引导：在当前步骤间隙立即注入新指令'
-                    : '本轮后排队：等待当前回复结束后自动发送',
+                    ? '在步骤间隙立即插入指令'
+                    : '本轮结束后自动发送',
               ),
               trailing: SizedBox(
                 width: 108,
@@ -323,7 +322,6 @@ class DshGeneralSettingsView extends ConsumerWidget {
                 iconSize: 14.5,
               ),
               title: const Text('代码块默认自动换行'),
-              subtitle: const Text('窄屏阅读长命令或代码时免横向拖动，仍可单块切换'),
               trailing: GrassBagGlassSwitch(
                 key: const ValueKey('setting-code-block-wrap-switch'),
                 value: state.codeBlockWrap,
@@ -340,8 +338,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                 size: 30,
                 iconSize: 14.5,
               ),
-              title: const Text('回复完成后自动折叠思考过程'),
-              subtitle: const Text('保持对话流清爽，随时可点开查看详细步骤'),
+              title: const Text('回复后自动折叠思考过程'),
               trailing: GrassBagGlassSwitch(
                 value: state.autoFoldSteps,
                 tier: state.glassTier,
@@ -574,8 +571,7 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GrassBagGroupedSection(
-          header: '子智能体、并发循环与 Shell 沙箱',
-          footer: '点按任意模块可可视化编辑全部参数（含子智能体授权模型白名单、命令超时与输出上限）。',
+          header: '智能体与沙箱',
           dividerIndent: 56,
           children: [
             for (final ns in items)
@@ -1013,7 +1009,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
         const SizedBox(height: 16),
         if (extraNs.isNotEmpty) ...[
           GrassBagGroupedSection(
-            header: '已发现的扩展插件配置 (${extraNs.length})',
+            header: '扩展插件配置 (${extraNs.length})',
             dividerIndent: 56,
             children: [
               for (final ns in extraNs)
@@ -1047,8 +1043,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           )
         else
           GrassBagGroupedSection(
-            header: '已安装插件包 (${state.plugins.where((p) => !p.isHiddenCore && p.installed).length})',
-            footer: '点击任意插件可查看完整说明文档、子组件运行状态、原生配置并直接打开有界面的插件面板。',
+            header: '已安装插件 (${state.plugins.where((p) => !p.isHiddenCore && p.installed).length})',
             children: [
               for (final plugin in state.plugins.where((p) => !p.isHiddenCore && p.installed))
                 () {
@@ -1156,8 +1151,8 @@ void showAllRawNamespacesSheet(BuildContext context, WidgetRef ref) {
   var query = '';
   showGrassBagSheet<void>(
     context,
-    title: '全部 DSH 原始配置命名空间',
-    subtitle: '开发者检查器 · 支持按命名空间实时编辑与 JSON 源码切换',
+    title: '全部 DSH 原始配置',
+    subtitle: '支持可视化编辑与 JSON 源码切换',
     bodyBuilder: (sheetCtx) {
       return StatefulBuilder(
         builder: (ctx, setSheetState) {
@@ -1294,7 +1289,6 @@ class RecentErrorsDiagnosticsCard extends StatelessWidget {
                   showGrassBagSheet<void>(
                     context,
                     title: e.summary,
-                    subtitle: '可长按选取或点击下方复制完整错误详情',
                     icon: CupertinoIcons.exclamationmark_triangle_fill,
                     iconColor: t.err,
                     expandable: true,

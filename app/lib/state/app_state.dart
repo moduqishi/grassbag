@@ -1110,12 +1110,12 @@ const kPermissionTiers = <PermissionTier>[
 const kDefaultWorkspaces = <WorkspaceItem>[];
 
 const kEmptyTips = <String>[
-  '生成中点击「插话 / 排队」，可以引导当前任务、排队或立刻打断',
-  '输入 @ 可快速引用工作区文件，输入 / 唤起快捷指令',
-  '在对话中点击顶部标题可随时查看 6 栏工作台：文件、改动、终端、进度、轨迹与子代理',
-  '在「设置 → 主机与环境」可局域网扫描、直连远程并一键安装助手组件',
-  '点击输入框底部圆环，可随时查看并一键精简上下文',
-  '终端支持多标签后台常驻，切回对话继续聊也不会断线',
+  '生成中可点击「插话 / 排队」继续发消息',
+  '输入 @ 引用文件，输入 / 唤起快捷指令',
+  '点击顶部标题可打开工作台：文件、改动、终端与进度',
+  '在「主机与环境」可局域网扫描或直连远程主机',
+  '点击底部圆环可查看并精简上下文',
+  '终端支持多标签后台运行，返回对话不断线',
 ];
 
 /// External composer insertion command (file reference, code line range, or quote reply)
@@ -9208,7 +9208,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!silent) {
         showToast(
           found.isEmpty
-              ? '未发现局域网 DSH 服务（电脑端默认仅监听本机回环，可展开「如何获取电脑链接」开启共享）'
+              ? '未发现局域网 DSH 服务，请确认电脑已开启共享'
               : (dshCount > 0
                   ? '发现 $dshCount 台局域网 DSH 服务（共 ${found.length} 台主机），免插件可直接连接'
                   : '发现 ${found.length} 台局域网主机'),
@@ -9315,7 +9315,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('enotfound')) {
       return (
         title: '连接中断或主机不可达',
-        guidance: '当前无法连接到 DSH 主机或模型接口，请检查主机状态、网络或代理后重试。',
+        guidance: '无法连接主机或模型接口，请检查网络或代理后重试。',
         actionKind: 'host',
         rawDetail: trimmed,
       );
@@ -9329,7 +9329,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('鉴权失败')) {
       return (
         title: '身份验证失效',
-        guidance: 'API Key 无效、权限不足或账号会话已失效，请检查渠道密钥或切换可用模型。',
+        guidance: 'API 密钥无效或登录已失效，请检查渠道配置或切换模型。',
         actionKind: 'model',
         rawDetail: trimmed,
       );
@@ -9342,7 +9342,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('欠费')) {
       return (
         title: '账户余额或额度不足',
-        guidance: '当前模型渠道余额或配额已耗尽，请充值或切换其他可用模型渠道。',
+        guidance: '当前渠道余额或配额不足，请充值或切换模型。',
         actionKind: 'model',
         rawDetail: trimmed,
       );
@@ -9384,7 +9384,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('模型不可用')) {
       return (
         title: '所选模型不可用',
-        guidance: '当前模型未就绪或渠道不支持该模型 ID，请切换其他可用模型后重试。',
+        guidance: '当前模型不可用，请切换其他模型后重试。',
         actionKind: 'model',
         rawDetail: trimmed,
       );
@@ -9406,7 +9406,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         combined.contains('inline_provider_image_block')) {
       return (
         title: '工具返回了不兼容的图片块',
-        guidance: '会话历史或工具结果包含未按 DSH 规范入库的图片块（缺少 attachmentId）。重启本地引擎后会自动修复旧会话，或开启新对话继续。',
+        guidance: '历史图片附件格式不兼容，重启本机引擎或新建对话即可继续。',
         actionKind: 'retry',
         rawDetail: trimmed,
       );
@@ -22432,7 +22432,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final offlineTurn = initialTurn.copyWith(
         status: 'error',
         errorCode: 'host_offline',
-        errorMessage: '当前尚未连接到运行中的 DSH 引擎，请先在「主机与环境」连接本机或远程主机后重试。',
+        errorMessage: '未连接主机，请先在「主机与环境」连接后重试。',
         steps: const [],
         assistantText: '',
       );
@@ -24649,7 +24649,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         lower.contains('bad certificate')) {
       return (
         code: 'tls_cert',
-        message: 'HTTPS 证书未受系统信任（可能为自签名证书）。可开启「信任自签名证书」后重试。',
+        message: 'HTTPS 证书未受信任，可开启「信任自签名证书」后重试。',
         technicalDetail: rawDetail,
       );
     }
@@ -24657,21 +24657,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (err.code == 'gbridge/html_response') {
         return (
           code: 'html_proxy',
-          message: '目标返回了网页登录认证页（如反向代理或 SSO 网关），可直接在 App 内网页登录同步凭证。',
+          message: '目标需要网页认证，请在 App 内网页登录同步凭证。',
           technicalDetail: rawDetail,
         );
       }
       if (err.code == 'gbridge/pairing_code_expired') {
         return (
           code: 'pairing_code_expired',
-          message: '电脑可以连通，但当前配对码已过期或已刷新。请在电脑端重新显示二维码后再扫描。',
+          message: '配对码已过期，请在电脑端重新扫码。',
           technicalDetail: rawDetail,
         );
       }
       if (err.status == 401) {
         return (
           code: 'needs_auth',
-          message: '远程 DSH 需要一次鉴权（完成后自动保存 30 天免密凭证，重启远程 DSH 亦无需重填）。',
+          message: '需要完成一次授权，之后 30 天免填。',
           technicalDetail: rawDetail,
         );
       }
@@ -24710,7 +24710,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return (
         code: 'unreachable',
-        message: '暂时无法连上 $address。请确认目标电脑已开启连接服务、地址与端口填写无误，且两台设备网络互通。',
+        message: '无法连接 $address，请确认电脑服务已开启、地址无误且网络互通。',
         technicalDetail: rawDetail,
       );
     }
@@ -24799,7 +24799,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.insecurePublicHttp,
         title: '公网明文 HTTP 风险拦截',
-        message: '检测到公网地址 ${uri.host} 使用未加密的 http://，已阻止在首次诊断时明文发送 Token 或 Cookie。建议改用 https://（或 Tailscale / 局域网），如确需明文测试请点击确认后继续。',
+        message: '公网地址 ${uri.host} 使用明文 http://，已阻止发送凭证。建议改用 https://，如确需继续请确认。',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -25143,7 +25143,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final diag = RemoteHostDiagnosis(
         kind: RemoteDiagnosisKind.insecurePublicHttp,
         title: '公网明文 HTTP 风险拦截',
-        message: '检测到公网地址 ${uri.host} 使用未加密的 http://，已阻止在首次连接时明文发送 Token 或 Cookie。建议改用 https://（或 Tailscale / 局域网），如确需明文测试请确认后继续。',
+        message: '公网地址 ${uri.host} 使用明文 http://，已阻止发送凭证。建议改用 https://，如确需继续请确认。',
         normalizedAddress: parsed.address,
         extractedToken: effectiveToken,
         extractedPairCode: effectivePairCode,
@@ -25766,7 +25766,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       lastErrorCode: errCode,
                       lastError: probe.isHtmlLoginPage
                           ? '$verText 需先完成网页登录认证，请点击「App 内网页登录」自动同步凭证'
-                          : '已发现 $verText，需要一次鉴权（网页登录或粘贴一次启动链接后即可 30 天免密）',
+                          : '已发现 $verText，需完成一次授权（30 天免填）',
                     )
                   : h,
           ],
@@ -31928,7 +31928,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         };
         showToast(msg, tone: ToastTone.warn);
       } else {
-        showToast('拉起安装器失败，已为你保留安装包，可尝试重新下载或点击「发布页」手动安装', tone: ToastTone.warn);
+        showToast('打开安装器失败，可重试或前往发布页手动安装', tone: ToastTone.warn);
       }
     } on AppUpdateDownloadCancelledException {
       _appUpdateDownloadAbort = null;

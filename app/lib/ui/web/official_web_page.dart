@@ -119,16 +119,15 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
               onTap: _goForward,
             ),
           GrassBagContextMenuItem(
-            label: _pureOriginal ? '纯净原版（已开启）' : '切换纯净原版',
-            subtitle: _pureOriginal ? '当前零样式注入，轻点恢复移动端适配' : '关闭样式适配，原样展示网页',
+            label: _pureOriginal ? '关闭纯净原版' : '纯净原版',
+            subtitle: _pureOriginal ? '恢复移动端适配' : '关闭样式适配',
             icon: _pureOriginal ? CupertinoIcons.sparkles : CupertinoIcons.wand_stars,
             selected: _pureOriginal,
             dividerBefore: _resolvedUrl.isNotEmpty,
             onTap: _togglePureOriginal,
           ),
           GrassBagContextMenuItem(
-            label: _desktopMode ? '切换移动视图' : '切换桌面视图',
-            subtitle: _desktopMode ? '当前以桌面端 UA 渲染' : '以桌面端窗口比例与 UA 渲染',
+            label: _desktopMode ? '移动视图' : '桌面视图',
             icon: _desktopMode ? CupertinoIcons.device_phone_portrait : CupertinoIcons.desktopcomputer,
             selected: _desktopMode,
             onTap: _toggleDesktopMode,
@@ -136,7 +135,6 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           if (widget.initialUrl == null || widget.initialUrl!.isEmpty)
             GrassBagContextMenuItem(
               label: '重新免登刷新',
-              subtitle: '重新签发一次性免登票据并重载',
               icon: CupertinoIcons.person_crop_circle_badge_checkmark,
               dividerBefore: true,
               onTap: () {
@@ -893,7 +891,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
             children: [
               GrassBagActivityIndicator(radius: 12, color: t.primary),
               const SizedBox(height: 12),
-              Text('正在签发一次性免登票据并加载 DSH 网页版…', style: TextStyle(fontSize: 13, color: t.text2)),
+              Text('正在加载 DSH 网页版…', style: TextStyle(fontSize: 13, color: t.text2)),
             ],
           ),
         );
@@ -923,7 +921,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '浏览器出于安全策略会拦截跨站 iframe 的免登 Cookie。点击下方按钮将在新标签页使用一次性票据直接免登。',
+                    '浏览器会拦截跨站 iframe 免登 Cookie，请在新标签页打开。',
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 13, height: 1.45, color: t.text2),
                   ),

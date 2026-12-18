@@ -158,7 +158,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     await showGrassBagSheet<void>(
       context,
       title: '导入小程序',
-      subtitle: '支持官方 .scripting / .zip（单包或多脚本合集）、.tsx、scripting:// 与 GitHub 链接',
+      subtitle: '支持 .scripting / .zip / .tsx、scripting:// 与 GitHub 链接',
       icon: CupertinoIcons.tray_arrow_down_fill,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -675,8 +675,8 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
     await showGrassBagSheet<void>(
       context,
-      title: '小程序 AI 技能中心',
-      subtitle: '让 GrassBag 主对话 AI 直接调用各小程序扩展能力完成任务',
+      title: '小程序 AI 技能',
+      subtitle: '允许主对话 AI 调用小程序能力',
       icon: CupertinoIcons.bolt_fill,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -694,7 +694,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     padding: const EdgeInsets.all(14),
                     children: [
                       Text(
-                        '还没有小程序技能。创建时开启「生成可供 AI 调用的技能」，保存后再在这里选择启用。',
+                        '暂无小程序技能。创建时开启「生成可供 AI 调用的技能」后再来启用。',
                         style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                       ),
                     ],
@@ -863,7 +863,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               padding: const EdgeInsets.all(14),
               children: [
                 Text(
-                  '已内置官方 Scripting 文档规范与 GrassBag 扩展组件 Skill。同步到本机 DSH 后，标准预设、小码酱与任何自定义预设均可直接在主对话通过 /skill:${GbMiniAppAiSkill.skillName} 与原生 miniapp_* 工具构建和修改小程序。',
+                  '内置 Scripting 与 GrassBag 扩展组件规范。同步到本机 DSH 后，可在主对话使用 /skill:${GbMiniAppAiSkill.skillName} 构建和修改小程序。',
                   style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                 ),
               ],
@@ -928,7 +928,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     try {
       final agreed = await showGrassBagConfirmDialog(context,
         title: '添加「${pkg.name}」到桌面？',
-        message: '桌面会显示名称和图标。点开后直接运行当前版本，使用工坊中这份小程序的本机数据，不连接对话或主机。修改项目后需重新添加。',
+        message: '将使用当前版本与本机数据独立运行，不连接对话或主机；修改项目后需重新添加。',
         confirmLabel: '继续添加',
         cancelLabel: '取消');
       if (!agreed || !mounted) return;

@@ -127,8 +127,8 @@ void showLivePortPreviewSheet(
 }) {
   showGrassBagSheet<void>(
     context,
-    title: '实时 Web 端口预览',
-    subtitle: '自动嗅探容器 / 远程开发端口 · 捕获报错与点选元素修 Bug',
+    title: 'Web 端口预览',
+    subtitle: '自动发现开发端口 · 支持点选元素排查',
     icon: CupertinoIcons.globe,
     expandable: true,
     initialExpanded: true,
@@ -322,7 +322,7 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     setState(() => _inspectMode = next);
     _webCtrl?.runJavaScript('window.__gbSetInspectMode && window.__gbSetInspectMode($next);');
     if (next) {
-      ref.read(appProvider.notifier).showToast('请在下方网页中轻点需要修复或调整的页面元素', tone: ToastTone.info);
+      ref.read(appProvider.notifier).showToast('在下方网页点选要调整的元素', tone: ToastTone.info);
     }
   }
 
@@ -473,7 +473,7 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '在对话或终端启动 Vite / Next.js / Python HTTP 服务后点击「嗅探」，或手动输入端口号连接。',
+                                  '启动本地 Web 服务后点击「嗅探」，或手动输入端口号。',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(fontSize: 12, color: t.text3),
                                 ),

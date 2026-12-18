@@ -296,18 +296,18 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
       LocalRuntimeSetupState.osUnsupported => (
         '系统版本不支持本机运行',
         minimum == null
-            ? '请更新系统后重试，或先连接远程电脑。'
-            : '本机运行需要 iOS / iPadOS $minimum 或更新版本。你仍可以连接远程电脑。',
+            ? '请更新系统，或先连接远程电脑。'
+            : '需要 iOS / iPadOS $minimum 或更高版本，可先连接远程电脑。',
       ),
       LocalRuntimeSetupState.hostUnavailable => (
-        '当前安装包无法本机运行',
-        '当前安装包的本机运行组件不可用，下载环境无法解决。可以先连接远程电脑。',
+        '当前安装包不支持本机运行',
+        '安装包缺少本机运行组件，可先连接远程电脑。',
       ),
       LocalRuntimeSetupState.manifestMissing => (
-        '当前安装包缺少本机安装信息',
-        '无法安全确认要下载的文件。可更换完整安装包，或先连接远程电脑。',
+        '安装包缺少校验信息',
+        '请更换完整安装包，或先连接远程电脑。',
       ),
-      _ => ('本机运行暂不可用', '你仍可以连接远程电脑。'),
+      _ => ('本机运行暂不可用', '可先连接远程电脑。'),
     };
     final notice = switch (step) {
       _LocalStep.blocked => GrassBagStatusBanner(
@@ -321,8 +321,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
       _LocalStep.checking => GrassBagStatusBanner(
           tone: GrassBagBannerTone.info,
           icon: CupertinoIcons.clock,
-          title: checking ? '正在检查本机运行条件…' : '暂无法确认本机运行条件',
-          message: '确认后才会提供下载。你也可以直接连接远程电脑。',
+          title: checking ? '正在检查本机环境…' : '暂无法确认本机环境',
+          message: '确认后可下载，也可直接连接远程电脑。',
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -333,18 +333,16 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           message: !_isIosDevice && error.isNotEmpty
               ? error
               : rt.initialized
-                  ? '可以重新启动引擎，无需重新下载环境。'
-                  : _isIosDevice
-                      ? '请检查网络和剩余存储空间后重试。已校验的下载文件会尽量保留。'
-                      : '请检查网络和剩余存储空间后重试。',
+                  ? '重试启动即可，无需重新下载。'
+                  : '请检查网络和存储空间后重试。',
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
       _LocalStep.stopped => const GrassBagStatusBanner(
           tone: GrassBagBannerTone.warn,
           icon: CupertinoIcons.pause_circle_fill,
-          title: '本机容器已就绪（引擎未运行）',
-          message: '点下方按钮启动 DSH 引擎。',
+          title: '本机引擎未启动',
+          message: '点击下方按钮启动。',
           padding: EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -352,17 +350,17 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           tone: GrassBagBannerTone.info,
           icon: CupertinoIcons.clock,
           title: '正在启动本机引擎…',
-          message: '启动完成后，这里会自动更新。',
+          message: '启动完成后自动更新。',
           padding: EdgeInsets.all(11),
           borderRadius: 14,
         ),
       _LocalStep.ready => GrassBagStatusBanner(
           tone: GrassBagBannerTone.ok,
           icon: CupertinoIcons.checkmark_circle_fill,
-          title: '本机引擎运行正常',
+          title: '本机引擎运行中',
           message: activeHost.isLocal
-              ? (connected ? '可以继续配置模型，或进入对话。' : '引擎已启动，尚未连上本机 DSH。')
-              : '当前选择的是远程主机，启动本机引擎不会切换主机。',
+              ? (connected ? '可继续配置模型或开始对话。' : '引擎已启动，等待连接。')
+              : '当前使用远程主机，不会自动切换。',
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -490,9 +488,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             unawaited(() async {
               final ok = await showGrassBagConfirmDialog(
                 context,
-                title: '本机容器仍在下载部署中',
-                message: '现在退出或跳过引导后，容器部署将继续在后台运行，你随时可在主界面查看进度。确认进入主界面吗？',
-                confirmLabel: '后台继续并进入',
+                title: '本机环境正在部署',
+                message: '离开后会在后台继续，可在主界面查看进度。',
+                confirmLabel: '后台继续',
               );
               if (ok && mounted) _finishOnboarding();
             }());
@@ -608,9 +606,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         isBootstrappingNow) {
                                       final ok = await showGrassBagConfirmDialog(
                                         context,
-                                        title: '本机容器仍在下载部署中',
-                                        message: '现在跳过引导后，容器部署将继续在后台运行，你随时可在主界面顶部查看进度。确认现在进入主界面吗？',
-                                        confirmLabel: '后台继续并进入',
+                                        title: '本机环境正在部署',
+                                        message: '跳过后会在后台继续，可在主界面查看进度。',
+                                        confirmLabel: '后台继续',
                                       );
                                       if (!ok || !mounted) return;
                                     }
@@ -726,46 +724,46 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             (
               icon: CupertinoIcons.cube_box_fill,
               color: t.primary,
-              title: '本机独立 Linux 运行环境',
+              title: '本机运行环境',
               desc: _isIosDevice
-                  ? '按需下载 Alpine (iSH) 与 NodeMobile + DSH 核心，无需电脑即可在 iPhone / iPad 本地运行。'
-                  : '按需下载 Ubuntu 与 DeepSeek Harness 核心，部署完成后可离线写代码、跑工具链。',
+                  ? '本地运行 Alpine 与 DSH，无需电脑。'
+                  : '本地运行 Ubuntu 与 DSH，离线可用。',
             ),
             (
               icon: CupertinoIcons.desktopcomputer,
               color: t.ok,
-              title: '免插件直连电脑与服务器',
-              desc: '自动发现同局域网 Mac / PC，一条链接 30 天免密同步全部会话。',
+              title: '直连电脑与服务器',
+              desc: '局域网自动发现，免装插件即可同步会话。',
             ),
             (
               icon: _isIosDevice
                   ? CupertinoIcons.chevron_left_slash_chevron_right
                   : CupertinoIcons.hand_draw_fill,
               color: t.warn,
-              title: _isIosDevice ? '原生多标签终端与文件互通' : '原生终端与手机安全操控',
+              title: _isIosDevice ? '终端与文件共享' : '终端与手机操控',
               desc: _isIosDevice
-                  ? '内置 POSIX PTY 终端、apk 软件包扩展与系统「文件」App 实时共享工作区。'
-                  : '融合多标签终端、文件对比与安全护栏，让 AI 真正替你落地执行。',
+                  ? '内置终端，与系统「文件」共享工作区。'
+                  : '内置终端、文件对比与受控手机操作。',
             ),
           ]
         : [
             (
               icon: CupertinoIcons.desktopcomputer,
               color: t.primary,
-              title: '免插件直连 DeepSeek Harness',
-              desc: '填入电脑或服务器上的 `dsh web` 地址即可直接接入，无需额外安装插件。',
+              title: '直连 DeepSeek Harness',
+              desc: '填入 `dsh web` 地址即可接入，无需插件。',
             ),
             (
               icon: CupertinoIcons.sparkles,
               color: t.ok,
-              title: '统一接入多渠道 AI 模型',
-              desc: '支持 DeepSeek 官方账号一键登录，以及 OpenAI、Anthropic 与自定义中转站。',
+              title: '多渠道 AI 模型',
+              desc: '支持 DeepSeek 登录、OpenAI、Anthropic 及自定义中转。',
             ),
             (
               icon: CupertinoIcons.chevron_left_slash_chevron_right,
               color: t.warn,
-              title: '流式对话、终端与审批护栏',
-              desc: '实时查看工具调用、代码差异与多标签终端，高危操作清晰审批确认。',
+              title: '对话、终端与审批',
+              desc: '实时查看工具调用与代码差异，高危操作需确认。',
             ),
           ];
 
@@ -797,7 +795,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                   tintColor: t.primarySoft,
                   padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
                   child: Text(
-                    'DEEPSEEK HARNESS · LIQUID GLASS',
+                    'DEEPSEEK HARNESS',
                     style: TextStyle(
                       fontSize: 10,
                       fontWeight: FontWeight.w700,
@@ -822,8 +820,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 8),
               Text(
                 _isMobileContainerDevice
-                    ? '装进口袋里的全能开发与执行代理\n按「连主机 → 配模型 → 开始对话」三步完成准备'
-                    : '跨设备连接 DeepSeek Harness 的统一工作台\n按「连主机 → 验证模型 → 开始对话」三步完成准备',
+                    ? '连主机、配模型，即可开始对话。'
+                    : '连主机、验模型，即可开始对话。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 14,
@@ -999,8 +997,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 6),
               Text(
                 _isMobileContainerDevice
-                    ? '本机无需电脑，直连无需插件。'
-                    : '使用本机 DSH 服务，或连接远程主机。',
+                    ? '可选本机运行，或直连远程主机。'
+                    : '使用本机服务，或连接远程主机。',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, height: 1.42, color: t.text2),
               ),
@@ -1117,13 +1115,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 Text(
                                   _isMobileContainerDevice
                                     ? (localInstalled
-                                        ? '工作区和工具在本机运行，无需电脑。使用云端模型仍需联网。'
+                                        ? '本地运行工作区与工具；云端模型需联网。'
                                         : isRemoteThin
                                             ? (cached
-                                                ? '校验失败可能重新下载。使用云端模型仍需联网。'
-                                                : '下载支持断点续传和 SHA-256 校验。使用云端模型仍需联网。')
-                                            : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
-                                    : '当前为桌面 / Web 环境，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
+                                                ? '已缓存，校验失败将重新下载。'
+                                                : '支持断点续传与完整性校验。')
+                                            : '首次使用将解压内置 Linux 与 DSH，无需下载。')
+                                    : '可连接本机 dsh web，或在右侧接入远程主机。',
                                   style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                                 ),
                               ],
@@ -1145,7 +1143,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         runtimeProgressMsg.isNotEmpty &&
                                                 (!_isIosDevice || runtimeProgressPct > 0)
                                             ? '$runtimeProgressMsg（$runtimeProgressPct%）'
-                                            : '正在初始化本机 Linux 容器（$runtimeProgressPct%）…',
+                                            : '正在初始化本机环境（$runtimeProgressPct%）…',
                                         style: TextStyle(fontSize: 12, color: t.text2),
                                       ),
                                     ),
@@ -1229,8 +1227,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                     label: isBootstrappingNow
                                         ? '正在部署本机环境…'
                                         : (localHasError
-                                            ? '重试部署本机环境'
-                                            : (isRemoteThin ? downloadLabel : '一键部署本机容器')),
+                                            ? '重试部署'
+                                            : (isRemoteThin ? downloadLabel : '部署本机环境')),
                                     icon: isRemoteThin
                                         ? CupertinoIcons.cloud_download_fill
                                         : CupertinoIcons.rocket_fill,
@@ -1457,8 +1455,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 16),
               Text(
                 allReady
-                    ? '一切准备就绪'
-                    : (envReady ? '最后一步：接入 AI 模型' : '先连接主机，再配置模型'),
+                    ? '准备就绪'
+                    : (envReady ? '接入 AI 模型' : '请先连接主机'),
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 24,
@@ -1470,10 +1468,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 6),
               Text(
                 allReady
-                    ? '运行环境与模型均已就绪，现在就可以开始高效对话与执行任务。'
+                    ? '环境与模型已就绪，可以开始对话。'
                     : (envReady
-                        ? '登录 DeepSeek 官方账号或填入任意兼容 API Key，也可稍后在设置中补充。'
-                        : '模型凭据与渠道保存在目标主机中，连接主机后即可一键登录 DeepSeek 或添加 API Key。'),
+                        ? '登录 DeepSeek 或添加 API Key，也可稍后配置。'
+                        : '模型保存在主机中，连上主机后即可配置。'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, height: 1.45, color: t.text2),
               ),
@@ -1494,16 +1492,16 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           : CupertinoIcons.desktopcomputer,
                       title: envReady
                           ? '运行环境已就绪 · ${activeHost.name}'
-                          : '运行环境待配置',
+                          : '运行环境未就绪',
                       subtitle: envReady
                           ? (activeHost.isLocal
                               ? (_isMobileContainerDevice
-                                  ? '本机独立 Linux 与 DSH 引擎已接入'
-                                  : '本机 DeepSeek Harness (${activeHost.address}) 已接入')
+                                  ? '本机 DSH 引擎已连接'
+                                  : '本机 DSH (${activeHost.address})')
                               : '${activeHost.address} · ${activeHost.latency}')
                           : (_isMobileContainerDevice
-                              ? '可返回上一步一键部署本机容器或连接远程电脑'
-                              : '可返回上一步连接本机服务或配置远程主机'),
+                              ? '返回上一步部署本机环境或连接远程电脑'
+                              : '返回上一步连接本机或远程主机'),
                       trailing: envReady
                           ? null
                           : GrassBagSpringTap(
@@ -1545,14 +1543,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       icon: CupertinoIcons.sparkles,
                       title: modelReady
                           ? 'AI 模型已就绪（$routableCount 个渠道）'
-                          : (envReady ? '配置 AI 模型凭证' : '待连接主机后配置 AI 模型'),
+                          : (envReady ? '配置 AI 模型' : '连接主机后配置模型'),
                       subtitle: modelReady
                           ? (selectedModel.isNotEmpty
                               ? '默认模型：$selectedModel'
-                              : '支持随时在对话底部切换模型与思考深度')
+                              : '可随时在对话中切换模型')
                           : (envReady
-                              ? '支持 DeepSeek 官方一键登录、OpenAI / Anthropic / 自定义中转站'
-                              : '当前尚未连上主机，无法写入或校验模型密钥；请先返回连接主机，或直接进入首页'),
+                              ? '支持 DeepSeek 登录、OpenAI、Anthropic 及自定义中转'
+                              : '请先连接主机，或直接进入首页'),
                     ),
                     if (!modelReady && !envReady) ...[
                       const SizedBox(height: 11),
@@ -1619,7 +1617,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                         children: [
                           Expanded(
                             child: Text(
-                              '手机权限与操控授权（可按需跳过）',
+                              '手机权限（可选）',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w600,
@@ -1653,13 +1651,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                             warn: perms.accessibilityNeedsRetoggle,
                             icon: CupertinoIcons.hand_draw_fill,
                             title: perms.accessibilityEnabled
-                                ? '无障碍屏幕操控（已就绪）'
-                                : (perms.accessibilityNeedsRetoggle ? '无障碍服务需重开' : '无障碍屏幕操控'),
+                                ? '无障碍服务'
+                                : (perms.accessibilityNeedsRetoggle ? '无障碍服务需重开' : '无障碍服务'),
                             subtitle: perms.accessibilityEnabled
-                                ? '支持跨应用悬浮确认卡、读屏与原生自动操控'
+                                ? '支持读屏与跨应用操作'
                                 : (perms.sdkInt >= 33
-                                    ? 'Android 13+ 若灰显，先点下方「应用详情」允许受限设置'
-                                    : '开启后 AI 可在安全护栏下跨应用操作手机'),
+                                    ? '灰显时请先在「应用详情」允许受限设置'
+                                    : '用于跨应用操作手机'),
                             actionLabel: perms.accessibilityEnabled ? '已开启' : '去开启',
                             secondaryLabel: (!perms.accessibilityEnabled && perms.sdkInt >= 33) ? '应用详情' : null,
                             onSecondaryTap: () => GrassBagNativeBridge.instance.openPermissionSettings('app_details'),
@@ -1669,24 +1667,24 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                             done: perms.overlayGranted,
                             icon: CupertinoIcons.layers_alt_fill,
                             title: '悬浮窗权限',
-                            subtitle: '辅助显示液态玻璃悬浮岛与外部确认弹窗',
+                            subtitle: '显示悬浮状态与确认弹窗',
                             actionLabel: perms.overlayGranted ? '已授权' : '去授权',
                             onTap: () => GrassBagNativeBridge.instance.openPermissionSettings('overlay'),
                           ),
                           _OnboardingPermissionTile(
                             done: perms.batteryOptIgnored,
                             icon: CupertinoIcons.battery_100,
-                            title: '忽略电池优化（后台保活）',
-                            subtitle: '防止切到其他 App 时系统杀死容器或无障碍服务',
+                            title: '忽略电池优化',
+                            subtitle: '防止切后台后服务断连',
                             actionLabel: perms.batteryOptIgnored ? '已豁免' : '去设置',
                             onTap: () => GrassBagNativeBridge.instance.openPermissionSettings('battery'),
                           ),
                           _OnboardingPermissionTile(
                             done: perms.notificationsGranted,
                             icon: CupertinoIcons.bell_fill,
-                            title: '通知提醒权限',
-                            subtitle: '任务完成提醒与前台服务常驻保活',
-                            actionLabel: perms.notificationsGranted ? '已允许' : '一键授权',
+                            title: '通知权限',
+                            subtitle: '任务提醒与后台保活',
+                            actionLabel: perms.notificationsGranted ? '已允许' : '去授权',
                             onTap: () => unawaited(
                               ref.read(appProvider.notifier).requestRuntimePermission('notifications'),
                             ),
@@ -1694,8 +1692,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           _OnboardingPermissionTile(
                             done: perms.allFilesGranted,
                             icon: CupertinoIcons.folder_fill,
-                            title: '手机公共存储访问',
-                            subtitle: '让容器与 AI 直接整理下载目录与手机文档',
+                            title: '公共存储访问',
+                            subtitle: '读写下载与文档目录',
                             actionLabel: perms.allFilesGranted ? '已允许' : '去开启',
                             onTap: () {
                               if (perms.sdkInt < 30) {
@@ -1775,7 +1773,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       onTap: () => _goToPage(2),
                     )
                   : GrassBagSecondaryGlassButton(
-                      label: '稍后配置，继续下一步',
+                      label: '稍后配置',
                       icon: CupertinoIcons.arrow_right_circle,
                       height: 48,
                       tier: tier,
@@ -1784,7 +1782,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                     ),
               _ => modelReady
                   ? GrassBagPrimaryGlassButton(
-                      label: _finishing ? '正在进入…' : '开始使用 GrassBag',
+                      label: _finishing ? '正在进入…' : '开始使用',
                       icon: CupertinoIcons.sparkles,
                       height: 48,
                       tier: tier,
@@ -1794,7 +1792,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                   : GrassBagSecondaryGlassButton(
                       label: _finishing
                           ? '正在进入…'
-                          : (envReady ? '稍后配置模型，进入首页' : '先进入首页'),
+                          : (envReady ? '稍后配置模型' : '先进入首页'),
                       icon: CupertinoIcons.arrow_right_circle,
                       height: 48,
                       tier: tier,

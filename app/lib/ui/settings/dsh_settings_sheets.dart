@@ -67,8 +67,8 @@ void showDshNamespaceEditorSheet(
       if (!isDirty || !context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
-        title: '放弃未保存的配置修改？',
-        message: '「${ns.title}」中存在尚未写入 DSH 的改动，关闭后将丢失。',
+        title: '放弃未保存修改？',
+        message: '「${ns.title}」的更改尚未保存，离开后将丢失。',
         confirmLabel: '放弃修改',
         isDestructive: true,
       );
@@ -149,7 +149,7 @@ void showProviderCredentialsSheet(BuildContext context, WidgetRef ref) {
   showGrassBagSheet<void>(
     context,
     title: '模型渠道与 API 密钥',
-    subtitle: '已配置渠道优先置顶，支持搜索并一键接入自定义中转站',
+    subtitle: '已配置渠道置顶，支持添加自定义中转站',
     bodyBuilder: (_) => const _SearchableProviderCredentialsBody(),
   );
 }
@@ -343,8 +343,8 @@ class _SearchableProviderCredentialsBodyState
 void showConfigSyncSheet(BuildContext context, WidgetRef ref) {
   showGrassBagSheet<void>(
     context,
-    title: '客户端偏好与主机清单同步',
-    subtitle: '仅含客户端外观偏好与主机清单（已自动脱敏访问令牌；模型与引擎配置保存在各 DSH 核心中）',
+    title: '偏好与主机同步',
+    subtitle: '仅含外观偏好与脱敏主机清单，不含模型与令牌',
     bodyBuilder: (_) => const _ConfigSyncSheetBody(),
   );
 }

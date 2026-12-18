@@ -436,7 +436,7 @@ void main() {
     )));
     await _pump(t);
     final entry = find.text('保留 /root 重建容器');
-    await t.ensureVisible(entry);
+    await Scrollable.ensureVisible(t.element(entry), alignment: 0.5);
     await _pump(t);
     expect(find.textContaining('约 72 MB'), findsNothing);
     return entry;
@@ -642,7 +642,7 @@ void main() {
     await _app(t, local, size: const Size(390, 844));
     showWirelessAdbPairingSheet(t.element(_primary(_download)), GrassBagGlassTier.solid);
     await _pump(t);
-    final button = find.text('初始化本机容器（含预装 ADB）');
+    final button = find.text('初始化本机容器');
     await t.ensureVisible(button);
     await _pump(t);
     expect(button.hitTestable(), findsOneWidget);

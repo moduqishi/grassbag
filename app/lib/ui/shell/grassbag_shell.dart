@@ -4195,19 +4195,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     : localStep.updatingCore
                                         ? '正在准备新版核心…'
                                         : (isRemoteThin
-                                        ? '支持镜像加速与断点续传，部署完成后可离线使用'
-                                        : '首次解压仅需一次，完成后即可离线使用'))
+                                        ? '支持断点续传，部署后离线可用'
+                                        : '首次解压完成后即可离线使用'))
                                 : isBooting
-                                    ? '高速模式加速冷启，通常仅需数秒'
+                                    ? '通常需要数秒'
                                     : isErr
-                                        ? '请重试或查看本机运行诊断日志'
+                                        ? '请重试或查看日志'
                                         : isStopped
-                                            ? '点击启动引擎即可继续在本机容器内对话'
+                                            ? '点击启动后即可使用本机工作区'
                                             : (isRemoteThin
                                                 ? (localStep == AndroidRuntimeStep.verifyCache
                                                     ? '校验失败可能重新下载'
                                                     : '${shellSlice.nativeDownloadSummary} · 支持断点续传')
-                                                : '点击一键部署内置 Ubuntu + Node + DSH 引擎');
+                                                : '点击部署内置运行环境');
                             return Row(
                               children: [
                                 GestureDetector(
@@ -4396,17 +4396,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     defaultTargetPlatform == TargetPlatform.macOS);
                             final compact = box.maxWidth < 470 || MediaQuery.textScalerOf(ctx).scale(13) > 16;
                             final title = isAuth
-                                ? '${shellSlice.hostName} · 请完成一次授权'
+                                ? '${shellSlice.hostName} · 需要授权'
                                 : (isTls
                                     ? '${shellSlice.hostName} · 证书未受信任'
-                                    : '${shellSlice.hostName} · 连接未就绪');
+                                    : '${shellSlice.hostName} · 未连接');
                             final subtitle = isHtmlProxy
-                                ? '通过网页登录完成网关认证'
+                                ? '通过网页登录完成认证'
                                 : (isAuth
-                                    ? '使用启动链接或令牌完成授权'
+                                    ? '粘贴链接或令牌完成授权'
                                     : (isTls
-                                        ? '请核对远程主机与证书后再决定是否信任'
-                                        : '查看连通性诊断、桌面端免命令引导与启动命令'));
+                                        ? '核对证书后再决定是否信任'
+                                        : '查看诊断或连接引导'));
                             final btnLabel = isHtmlProxy && canWebLogin
                                 ? '网页登录'
                                 : (isAuth ? '去授权' : (isTls ? '信任证书' : '去修复'));

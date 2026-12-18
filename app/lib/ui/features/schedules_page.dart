@@ -262,16 +262,13 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
     showGrassBagSheet<void>(
       context,
       title: existing == null ? '新建定时任务' : '编辑定时任务',
-      subtitle: existing == null
-          ? '按计划自动唤醒助手执行并记录结果'
-          : '修改任务名称、触发 Cron 计划或执行指令',
       onWillDismiss: () async {
         if (!isDirty || !context.mounted) return true;
         return showGrassBagConfirmDialog(
           context,
-          title: '放弃未保存的定时任务内容？',
-          message: '关闭后当前已填写的计划与执行指令将不会保留。',
-          confirmLabel: '放弃并关闭',
+          title: '放弃未保存内容？',
+          message: '关闭后已填写的内容将会丢失。',
+          confirmLabel: '放弃',
           isDestructive: true,
         );
       },

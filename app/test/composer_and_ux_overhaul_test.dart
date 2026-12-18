@@ -224,7 +224,7 @@ void main() {
       await tester.tap(enterSwitch);
       await tester.pumpAndSettle();
       expect(container.read(appProvider).enterToSend, isTrue);
-      expect(find.textContaining('按回车直接发送'), findsOneWidget);
+      expect(find.textContaining('按回车发送'), findsOneWidget);
 
       expect(container.read(appProvider).codeBlockWrap, isFalse);
       await tester.ensureVisible(wrapSwitch);

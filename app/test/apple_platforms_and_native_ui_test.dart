@@ -369,7 +369,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Dual-track Apple Native UI switch is rendered inside Appearance settings on Apple devices
-        expect(find.text('使用 Apple 系统原生组件'), findsOneWidget);
+        expect(find.text('使用 Apple 原生组件'), findsOneWidget);
         // Android APK self-updater entry ('关于与更新') is hidden on iOS/iPadOS per App Store 2.5.2
         expect(find.text('检查安装包更新'), findsNothing);
 

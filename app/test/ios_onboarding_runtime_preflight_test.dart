@@ -98,7 +98,7 @@ void main() {
         actions);
 
     expect(find.text('系统版本不支持本机运行'), findsOneWidget);
-    expect(find.textContaining('17 或更新版本'), findsOneWidget);
+    expect(find.textContaining('17 或更高版本'), findsOneWidget);
     expect(find.textContaining(_privateDiagnostic), findsNothing);
     expect(find.textContaining('下载并部署'), findsNothing);
     expect(find.text('推荐'), findsNothing);
@@ -136,14 +136,14 @@ void main() {
             },
         actions,
         size: const Size(820, 1180));
-    expect(find.text('当前安装包无法本机运行'), findsOneWidget);
+    expect(find.text('当前安装包不支持本机运行'), findsOneWidget);
     expect(find.textContaining(_privateDiagnostic), findsNothing);
     expect(find.text('切换镜像'), findsNothing);
 
     code = 'manifest_missing';
     await ctrl.refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
     await _settle(tester);
-    expect(find.text('当前安装包缺少本机安装信息'), findsOneWidget);
+    expect(find.text('安装包缺少校验信息'), findsOneWidget);
     expect(find.textContaining('下载并部署'), findsNothing);
     expect(find.text('改用远程连接'), findsOneWidget);
     expect(actions, isEmpty);
@@ -159,7 +159,7 @@ void main() {
       'runtimeDownloadBytes': 128 * 1024 * 1024,
     };
     final ctrl = await launch(tester, () => status, actions);
-    expect(find.text('暂无法确认本机运行条件'), findsOneWidget);
+    expect(find.text('暂无法确认本机环境'), findsOneWidget);
     expect(find.textContaining('下载并部署'), findsNothing);
 
     status = {
@@ -179,7 +179,7 @@ void main() {
     await _settle(tester);
     expect(find.text('本机环境部署失败'), findsOneWidget);
     expect(find.textContaining(_privateDiagnostic), findsNothing);
-    final retry = find.text('重试部署本机环境');
+    final retry = find.text('重试部署');
     expect(retry, findsOneWidget);
     await tester.ensureVisible(retry);
     await tester.tap(retry);
@@ -208,7 +208,7 @@ void main() {
     status = {...status, 'localSetupState': 'manifest_missing'};
     await tester.tap(find.text('下载并部署').last);
     await _settle(tester);
-    expect(find.text('当前安装包缺少本机安装信息'), findsOneWidget);
+    expect(find.text('安装包缺少校验信息'), findsOneWidget);
     expect(find.text('改用远程连接'), findsOneWidget);
     expect(actions, isEmpty);
     expect(tester.takeException(), isNull);

@@ -327,7 +327,7 @@ const kDefaultMarketPlugins = <PluginMarketEntry>[
     name: '@grassbag/dsh-gbridge',
     displayName: '连接助手 (dsh-gbridge)',
     version: '0.1.0',
-    desc: '零侵入 Cordis 桥插件，提供 /gbridge/v1 全功能域、流式续传与 SDUI 扩展',
+    desc: '连接助手插件，提供流式续传与扩展面板',
     author: 'GrassBag',
     installed: true,
   ),
@@ -512,7 +512,7 @@ SduiView buildFallbackSduiView(
           {
             'type': 'alert',
             'tone': 'info',
-            'message': '当前未连接到 DSH 核心，无法读取真实 Token 用量与效能统计。连接主机后点击刷新即可获取实时数据。',
+            'message': '未连接 DSH，连接主机后刷新即可查看统计。',
           },
           {
             'type': 'actions',
@@ -537,7 +537,7 @@ SduiView buildFallbackSduiView(
           {
             'type': 'alert',
             'tone': 'info',
-            'message': '需要连接到运行中的 DSH 核心才能列出与管理 Git Worktree 沙箱。',
+            'message': '连接 DSH 后可查看与管理 Git Worktree 沙箱。',
           },
           {
             'type': 'actions',
@@ -553,7 +553,7 @@ SduiView buildFallbackSduiView(
   return SduiView(
     viewId: 'host-diagnostics',
     title: '主机运行诊断',
-    subtitle: 'DSH 能力域与零侵入 gbridge 通道状态',
+    subtitle: '能力域与通道状态',
     root: {
       'type': 'column',
       'gap': 12,

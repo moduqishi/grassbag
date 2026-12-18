@@ -403,7 +403,13 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 updateCardQuickControls()
                 relayoutHudWindow(animate = false)
             }
-            ensureOrUpdateFxLayer()
+            if (hudSessionActive) {
+                ensureOrUpdateFxLayer()
+            } else if (fxCanvasView?.hasActiveAnimations() == true) {
+                fxCanvasView?.updatePalette(palette)
+            } else {
+                removeFxLayerImmediate()
+            }
         }
     }
 
@@ -2595,7 +2601,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     ) {
         if (!SafetyGate.isShowGestureFx()) return
         mainHandler.post {
-            ensureOrUpdateFxLayer()
+            ensureOrUpdateFxLayer(forTransientFx = true)
             fxCanvasView?.emitTap(x, y, label, isLongPress, durationMs)
         }
     }
@@ -2609,7 +2615,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     ) {
         if (!SafetyGate.isShowGestureFx()) return
         mainHandler.post {
-            ensureOrUpdateFxLayer()
+            ensureOrUpdateFxLayer(forTransientFx = true)
             fxCanvasView?.emitSwipe(x1, y1, x2, y2, durationMs)
         }
     }
@@ -2617,7 +2623,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     fun showTypeFx(preview: String) {
         if (!SafetyGate.isShowGestureFx()) return
         mainHandler.post {
-            ensureOrUpdateFxLayer()
+            ensureOrUpdateFxLayer(forTransientFx = true)
             fxCanvasView?.emitTypeToast(preview)
         }
     }
@@ -2625,7 +2631,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
     fun showScreenshotPulse() {
         if (!SafetyGate.isShowGestureFx()) return
         mainHandler.post {
-            ensureOrUpdateFxLayer()
+            ensureOrUpdateFxLayer(forTransientFx = true)
             fxCanvasView?.emitScreenshotFlash()
         }
     }
@@ -2647,7 +2653,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             if (mode == "gestures") {
                 val cx = metrics.width * 0.5f
                 val cy = metrics.height * 0.42f
-                ensureOrUpdateFxLayer()
+                ensureOrUpdateFxLayer(forTransientFx = true)
                 fxCanvasView?.emitTap(cx, cy, "示例点击", false, 45L)
                 mainHandler.postDelayed({
                     if (!hudSessionActive) return@postDelayed
@@ -2676,9 +2682,10 @@ class PhoneOverlayController private constructor(private val appContext: Context
         }
     }
 
-    private fun ensureOrUpdateFxLayer() {
+    private fun ensureOrUpdateFxLayer(forTransientFx: Boolean = false) {
         val wantAurora = hudSessionActive && !SafetyGate.isPaused() && SafetyGate.isShowEdgeAurora()
-        val wantFx = SafetyGate.isShowGestureFx()
+        val wantFx = SafetyGate.isShowGestureFx() &&
+            (hudSessionActive || forTransientFx || fxCanvasView?.hasActiveAnimations() == true)
         if (!wantAurora && !wantFx) {
             removeFxLayerImmediate()
             return
@@ -2689,7 +2696,11 @@ class PhoneOverlayController private constructor(private val appContext: Context
             return
         }
         val host = resolveOverlayHost() ?: return
-        val fxView = GestureAuroraFxView(host.context, palette).apply {
+        val fxView = GestureAuroraFxView(host.context, palette) {
+            if (!hudSessionActive && fxCanvasView?.hasActiveAnimations() != true) {
+                removeFxLayerImmediate()
+            }
+        }.apply {
             visibility = if (hiddenForScreenshot) View.INVISIBLE else View.VISIBLE
             setAuroraActive(wantAurora)
         }
@@ -2703,6 +2714,11 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
+            // Keep non-accessibility TYPE_APPLICATION_OVERLAY below Android 12+'s 0.8f
+            // MaximumObscuringOpacityForTouch threshold so pass-through touches are never blocked.
+            if (host.windowType != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+                alpha = 0.78f
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -2768,7 +2784,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
     private class GestureAuroraFxView(
         context: Context,
-        private var palette: LiquidGlassOverlayKit.GlassPalette
+        private var palette: LiquidGlassOverlayKit.GlassPalette,
+        private val onAnimationsIdle: (() -> Unit)? = null
     ) : View(context) {
 
         private data class TapRipple(
@@ -2814,6 +2831,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
             palette = next
             invalidate()
         }
+
+        fun hasActiveAnimations(now: Long = SystemClock.uptimeMillis()): Boolean =
+            auroraActive || taps.isNotEmpty() || swipes.isNotEmpty() || now < typeUntilMs || now < flashUntilMs
 
         fun setAuroraActive(active: Boolean) {
             if (auroraActive != active) {
@@ -2965,6 +2985,8 @@ class PhoneOverlayController private constructor(private val appContext: Context
 
             if (needsNextFrame) {
                 postInvalidateOnAnimation()
+            } else {
+                onAnimationsIdle?.let { post(it) }
             }
         }
     }

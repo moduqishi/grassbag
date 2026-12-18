@@ -29,6 +29,10 @@ class GrassBagEngineService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastHeading: String? = null
     private var lastDetail: String? = null
+    private var lastNotifPostElapsedMs: Long = 0L
+    private var pendingBannerHeading: String? = null
+    private var pendingBannerDetail: String? = null
+    private val deferredBannerFlushRunnable = Runnable { flushDeferredBannerOnMain() }
     private val wifiReleaseRunnable = Runnable {
         if (SystemClock.elapsedRealtime() >= wakeLockUntilMs && !hasNativeActiveWork()) {
             releaseLocks()
@@ -93,18 +97,44 @@ class GrassBagEngineService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        var startedAt = serviceStartedWallMs
+        if (startedAt <= 0L) {
+            startedAt = System.currentTimeMillis()
+            serviceStartedWallMs = startedAt
+        }
         return NotificationCompat.Builder(this, ENGINE_CH)
             .setSmallIcon(R.drawable.ic_stat_grassbag)
             .setContentTitle(heading)
             .setContentText(detail)
+            .setWhen(startedAt)
+            .setShowWhen(false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFAULT)
             .setContentIntent(openApp)
             .build()
+    }
+
+    private fun flushDeferredBannerOnMain() {
+        if (!serviceActive.get() || activeInstance !== this || pendingStop.get()) {
+            pendingBannerHeading = null
+            pendingBannerDetail = null
+            return
+        }
+        val h = pendingBannerHeading
+        val d = pendingBannerDetail
+        pendingBannerHeading = null
+        pendingBannerDetail = null
+        if (h != null && d != null && (h != lastHeading || d != lastDetail)) {
+            lastHeading = h
+            lastDetail = d
+            lastNotifPostElapsedMs = SystemClock.elapsedRealtime()
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            runCatching { mgr?.notify(FG_NOTIF_ID, buildNotification(h, d)) }
+        }
     }
 
     private fun releaseLocks() {
@@ -186,17 +216,41 @@ class GrassBagEngineService : Service() {
         holdWifiLock: Boolean,
         releaseWakeLock: Boolean,
         nativeGraceLock: Boolean = false,
-        forceReleaseWakeLock: Boolean = false
+        forceReleaseWakeLock: Boolean = false,
+        preserveExistingBannerIfActive: Boolean = false
     ) {
         mainHandler.post {
             if (!serviceActive.get() || activeInstance !== this) return@post
-            if (heading != lastHeading || detail != lastDetail) {
+            applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
+            if (preserveExistingBannerIfActive && !lastHeading.isNullOrBlank()) {
+                return@post
+            }
+            if (heading == lastHeading && detail == lastDetail) {
+                if (pendingBannerHeading != null || pendingBannerDetail != null) {
+                    pendingBannerHeading = null
+                    pendingBannerDetail = null
+                    mainHandler.removeCallbacks(deferredBannerFlushRunnable)
+                }
+                return@post
+            }
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val elapsedSincePost = nowElapsed - lastNotifPostElapsedMs
+            if (lastNotifPostElapsedMs <= 0L || elapsedSincePost >= MIN_NOTIF_UPDATE_INTERVAL_MS) {
+                mainHandler.removeCallbacks(deferredBannerFlushRunnable)
+                pendingBannerHeading = null
+                pendingBannerDetail = null
                 lastHeading = heading
                 lastDetail = detail
+                lastNotifPostElapsedMs = nowElapsed
                 val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 runCatching { mgr?.notify(FG_NOTIF_ID, buildNotification(heading, detail)) }
+            } else {
+                pendingBannerHeading = heading
+                pendingBannerDetail = detail
+                mainHandler.removeCallbacks(deferredBannerFlushRunnable)
+                val delayMs = (MIN_NOTIF_UPDATE_INTERVAL_MS - elapsedSincePost).coerceIn(32L, MIN_NOTIF_UPDATE_INTERVAL_MS)
+                mainHandler.postDelayed(deferredBannerFlushRunnable, delayMs)
             }
-            applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
         }
     }
 
@@ -209,13 +263,28 @@ class GrassBagEngineService : Service() {
 
         val action = intent.action
         val cmdGen = intent.getIntExtra(KEY_GEN, -1)
-        val heading = intent.getStringExtra(KEY_HEADING) ?: "GrassBag 本机服务运行中"
-        val detail = intent.getStringExtra(KEY_DETAIL) ?: "后台会话与终端保活中"
-        val holdWakeLockMs = intent.getLongExtra(KEY_WAKELOCK_MS, 0L)
-        val holdWifiLock = intent.getBooleanExtra(KEY_WIFI_LOCK, holdWakeLockMs > 0L)
-        val releaseWakeLock = intent.getBooleanExtra(KEY_RELEASE_WAKELOCK, false)
-        val nativeGraceLock = intent.getBooleanExtra(KEY_NATIVE_GRACE_LOCK, false)
-        val forceReleaseWakeLock = intent.getBooleanExtra(KEY_FORCE_RELEASE_WAKELOCK, false)
+        val mergedStart = if (action != ACTION_STOP) {
+            synchronized(stateLock) {
+                val snap = pendingStartSnapshot
+                if (snap != null && snap.gen >= cmdGen) {
+                    pendingStartSnapshot = null
+                    snap
+                } else {
+                    pendingStartSnapshot = null
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        val effectiveGen = mergedStart?.gen ?: cmdGen
+        val heading = mergedStart?.heading ?: intent.getStringExtra(KEY_HEADING) ?: "GrassBag 本机服务运行中"
+        val detail = mergedStart?.detail ?: intent.getStringExtra(KEY_DETAIL) ?: "后台会话与终端保活中"
+        val holdWakeLockMs = mergedStart?.wakeLockMs ?: intent.getLongExtra(KEY_WAKELOCK_MS, 0L)
+        val holdWifiLock = mergedStart?.holdWifiLock ?: intent.getBooleanExtra(KEY_WIFI_LOCK, holdWakeLockMs > 0L)
+        val releaseWakeLock = mergedStart?.releaseWakeLock ?: intent.getBooleanExtra(KEY_RELEASE_WAKELOCK, false)
+        val nativeGraceLock = mergedStart?.nativeGraceLock ?: intent.getBooleanExtra(KEY_NATIVE_GRACE_LOCK, false)
+        val forceReleaseWakeLock = mergedStart?.forceReleaseWakeLock ?: intent.getBooleanExtra(KEY_FORCE_RELEASE_WAKELOCK, false)
         val requireForeground = intent.getBooleanExtra(KEY_REQUIRE_FOREGROUND, false)
 
         val needsForegroundCall = requireForeground || !serviceActive.get() ||
@@ -241,6 +310,7 @@ class GrassBagEngineService : Service() {
                 if (action != ACTION_STOP) {
                     lastHeading = heading
                     lastDetail = detail
+                    lastNotifPostElapsedMs = SystemClock.elapsedRealtime()
                 }
                 true
             }.getOrDefault(false)
@@ -249,14 +319,19 @@ class GrassBagEngineService : Service() {
         }
 
         val shouldStop = !started ||
-            (action == ACTION_STOP && (cmdGen < 0 || cmdGen >= intentGen.get())) ||
-            (pendingStop.get() && (cmdGen < 0 || cmdGen <= stopGen.get()))
+            (action == ACTION_STOP && (effectiveGen < 0 || effectiveGen >= intentGen.get())) ||
+            (pendingStop.get() && (effectiveGen < 0 || effectiveGen <= stopGen.get()))
 
         if (shouldStop) {
+            mainHandler.removeCallbacks(deferredBannerFlushRunnable)
+            pendingBannerHeading = null
+            pendingBannerDetail = null
             serviceActive.set(false)
+            serviceStartedWallMs = 0L
             lastHeading = null
             lastDetail = null
-            if (cmdGen < 0 || cmdGen >= intentGen.get() || stopGen.get() >= intentGen.get()) {
+            lastNotifPostElapsedMs = 0L
+            if (effectiveGen < 0 || effectiveGen >= intentGen.get() || stopGen.get() >= intentGen.get()) {
                 startRequested.set(false)
                 pendingStop.set(false)
             }
@@ -322,6 +397,9 @@ class GrassBagEngineService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(deferredBannerFlushRunnable)
+        pendingBannerHeading = null
+        pendingBannerDetail = null
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -330,8 +408,10 @@ class GrassBagEngineService : Service() {
             pendingStop.set(false)
         }
         serviceActive.set(false)
+        serviceStartedWallMs = 0L
         lastHeading = null
         lastDetail = null
+        lastNotifPostElapsedMs = 0L
         releaseLocks()
         lock = null
         wifiLock = null
@@ -363,6 +443,19 @@ class GrassBagEngineService : Service() {
         private const val ACTION_STOP = "dev.grassbag.grassbag.ACTION_STOP_ENGINE_SVC"
         private const val NATIVE_RENEW_INTERVAL_MS = 4 * 60 * 1000L
         private const val NATIVE_HEARTBEAT_MAX_STALE_MS = 45 * 60 * 1000L
+        private const val MIN_NOTIF_UPDATE_INTERVAL_MS = 650L
+
+        private data class PendingStartSnapshot(
+            val gen: Int,
+            val heading: String,
+            val detail: String,
+            val wakeLockMs: Long,
+            val holdWifiLock: Boolean,
+            val releaseWakeLock: Boolean,
+            val nativeGraceLock: Boolean,
+            val forceReleaseWakeLock: Boolean
+        )
+
         private val alertCounter = AtomicInteger(3000)
         private val intentGen = AtomicInteger(0)
         private val stopGen = AtomicInteger(0)
@@ -374,6 +467,10 @@ class GrassBagEngineService : Service() {
         private val stateLock = Any()
         @Volatile
         private var activeInstance: GrassBagEngineService? = null
+        @Volatile
+        private var serviceStartedWallMs: Long = 0L
+        private var pendingStartSnapshot: PendingStartSnapshot? = null
+        private var lastStartDispatchElapsedMs: Long = 0L
         @Volatile
         private var wakeLockUntilMs: Long = 0L
         @Volatile
@@ -422,7 +519,8 @@ class GrassBagEngineService : Service() {
                     heading = heading,
                     detail = detail,
                     wakeLockMs = 10 * 60 * 1000L,
-                    holdWifiLock = true
+                    holdWifiLock = true,
+                    preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
                 )
             } else if (!SafetyGate.hasActiveTurn() && serviceActive.get()) {
                 // Keep a short 90s cooldown before dropping WakeLock when a turn finishes
@@ -431,14 +529,14 @@ class GrassBagEngineService : Service() {
                 if (wakeLockUntilMs > now + 90_000L) {
                     wakeLockUntilMs = now + 90_000L
                 }
-                val suffix = reason?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
                 startOrUpdate(
                     ctx = ctx,
                     heading = "GrassBag 本机引擎运行中",
-                    detail = "本机 DSH 服务已就绪$suffix · 后台待命保活",
+                    detail = "本机 DSH 服务已就绪 · 后台待命保活",
                     wakeLockMs = 90_000L,
                     holdWifiLock = true,
-                    nativeGraceLock = true
+                    nativeGraceLock = true,
+                    preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
                 )
             }
         }
@@ -511,7 +609,9 @@ class GrassBagEngineService : Service() {
             releaseWakeLock: Boolean = false,
             holdWifiLock: Boolean = wakeLockMs > 0L,
             nativeGraceLock: Boolean = false,
-            forceReleaseWakeLock: Boolean = false
+            forceReleaseWakeLock: Boolean = false,
+            preserveExistingBannerIfActive: Boolean = false,
+            callerIsForeground: Boolean = false
         ) {
             synchronized(stateLock) {
                 registerChannels(ctx)
@@ -521,17 +621,56 @@ class GrassBagEngineService : Service() {
                 if (serviceActive.get() && live != null && !pendingStop.get()) {
                     pendingStop.set(false)
                     startRequested.set(true)
-                    live.updateInProcess(heading, detail, wakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
+                    live.updateInProcess(
+                        heading = heading,
+                        detail = detail,
+                        holdWakeLockMs = wakeLockMs,
+                        holdWifiLock = holdWifiLock,
+                        releaseWakeLock = releaseWakeLock,
+                        nativeGraceLock = nativeGraceLock,
+                        forceReleaseWakeLock = forceReleaseWakeLock,
+                        preserveExistingBannerIfActive = preserveExistingBannerIfActive
+                    )
                     return
                 }
-                val fg = isProcessForeground(ctx)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val inFlight = pendingStartSnapshot
+                if (startRequested.get() && !serviceActive.get() && !pendingStop.get() &&
+                    inFlight != null && (nowElapsed - lastStartDispatchElapsedMs) < 2_500L
+                ) {
+                    val keepBanner = preserveExistingBannerIfActive && inFlight.heading.isNotBlank()
+                    val mergedWakeMs = maxOf(inFlight.wakeLockMs, wakeLockMs)
+                    pendingStartSnapshot = PendingStartSnapshot(
+                        gen = inFlight.gen,
+                        heading = if (keepBanner) inFlight.heading else heading,
+                        detail = if (keepBanner) inFlight.detail else detail,
+                        wakeLockMs = mergedWakeMs,
+                        holdWifiLock = inFlight.holdWifiLock || holdWifiLock,
+                        releaseWakeLock = if (mergedWakeMs > 0L) false else (inFlight.releaseWakeLock && releaseWakeLock),
+                        nativeGraceLock = inFlight.nativeGraceLock || nativeGraceLock,
+                        forceReleaseWakeLock = forceReleaseWakeLock
+                    )
+                    return
+                }
+                val fg = callerIsForeground || isProcessForeground(ctx)
                 // On Android 12+, only start a brand-new FGS from background when an official OS exemption holds.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !serviceActive.get() && !canStartForegroundServiceFromBackground(ctx)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !serviceActive.get() && !fg && !canStartForegroundServiceFromBackground(ctx)) {
                     Log.i(TAG, "Skipping startForegroundService while app is backgrounded without FGS exemption")
                     return
                 }
                 val gen = intentGen.incrementAndGet()
                 pendingStop.set(false)
+                pendingStartSnapshot = PendingStartSnapshot(
+                    gen = gen,
+                    heading = heading,
+                    detail = detail,
+                    wakeLockMs = wakeLockMs,
+                    holdWifiLock = holdWifiLock,
+                    releaseWakeLock = releaseWakeLock,
+                    nativeGraceLock = nativeGraceLock,
+                    forceReleaseWakeLock = forceReleaseWakeLock
+                )
+                lastStartDispatchElapsedMs = nowElapsed
                 val useFgsStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (!serviceActive.get() || !fg)
                 val svcIntent = Intent(ctx, GrassBagEngineService::class.java).apply {
                     putExtra(KEY_GEN, gen)
@@ -555,6 +694,7 @@ class GrassBagEngineService : Service() {
                     if (!serviceActive.get()) {
                         startRequested.set(false)
                         pendingStop.set(false)
+                        pendingStartSnapshot = null
                     }
                     Log.w(TAG, "startOrUpdate failed: ${err.message}")
                 }
@@ -571,6 +711,7 @@ class GrassBagEngineService : Service() {
                 val gen = intentGen.incrementAndGet()
                 stopGen.set(gen)
                 pendingStop.set(true)
+                pendingStartSnapshot = null
                 if (!serviceActive.get()) {
                     // Start intent is in flight (startForeground() has not run yet). Do NOT call ctx.stopService()
                     // here — onStartCommand() will fulfill startForeground() first and immediately self-stop cleanly!
@@ -583,6 +724,7 @@ class GrassBagEngineService : Service() {
                 // cannot resurrect the FGS + WakeLock if delivered before onDestroy().
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isProcessForeground(ctx)) {
                     serviceActive.set(false)
+                    serviceStartedWallMs = 0L
                     runCatching { ctx.stopService(Intent(ctx, GrassBagEngineService::class.java)) }
                     return
                 }
@@ -593,6 +735,7 @@ class GrassBagEngineService : Service() {
                 runCatching { ctx.startService(stopIntent) }.onFailure {
                     // Service is already active and foregrounded, so stopService fallback is safe here.
                     serviceActive.set(false)
+                    serviceStartedWallMs = 0L
                     runCatching { ctx.stopService(Intent(ctx, GrassBagEngineService::class.java)) }
                 }
             }
@@ -632,6 +775,7 @@ class GrassBagEngineService : Service() {
                 .setContentTitle(heading)
                 .setContentText(detail)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .setContentIntent(openApp)
 

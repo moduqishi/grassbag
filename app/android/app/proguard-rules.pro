@@ -17,3 +17,10 @@
 -keep class dev.grassbag.grassbag.PrivilegedDisplayBridgeProvider { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
+-keepclassmembers class io.flutter.embedding.android.FlutterActivity {
+    io.flutter.embedding.android.FlutterActivityAndFragmentDelegate delegate;
+}
+-keepclassmembers class io.flutter.embedding.android.FlutterActivityAndFragmentDelegate {
+    android.view.ViewTreeObserver$OnPreDrawListener activePreDrawListener;
+    io.flutter.embedding.android.FlutterView flutterView;
+}

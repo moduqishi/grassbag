@@ -1563,7 +1563,7 @@ object AdbPrivilegeController {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
-            .setOnlyAlertOnce(indeterminateProgress)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(openPi)

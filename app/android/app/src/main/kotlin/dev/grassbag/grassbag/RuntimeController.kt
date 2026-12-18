@@ -547,20 +547,32 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun isEngineAliveFast(): Boolean =
+        dshProcess != null || adoptedRunning || engineState == "running"
+
+    private fun formatIdleEngineBannerDetail(rawVersion: String?): String {
+        val clean = rawVersion?.trim().orEmpty()
+        return if (clean.isNotEmpty()) "DSH $clean · 后台待命保活" else "后台待命保活"
+    }
+
     fun ensureForegroundServiceIfRunning() {
         worker.execute {
             runCatching {
                 if (ownsForegroundService() && !GrassBagEngineService.isServiceActive()) {
                     val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
-                    val exec = activeExecutorUsed ?: effectiveExecutorMode()
                     val (heading, detail) = when {
                         bootstrapRunning.get() -> "正在部署 GrassBag 本机环境" to "容器与 DSH 引擎部署进行中…"
                         upgradeInProgress.get() -> "正在升级 GrassBag 本机引擎" to "双槽位安全更新进行中…"
                         activeToolkitInstalls.get() > 0 -> "正在安装容器工具包" to "APT 工具链后台安装中…"
                         engineState == "starting" || autoRecoverPending.get() -> "GrassBag 正在启动本机引擎…" to "后台持续启动中，完成后自动保活"
-                        else -> "GrassBag 本机引擎运行中" to "DSH $ver ($exec) · 后台保活中"
+                        else -> "GrassBag 本机引擎运行中" to formatIdleEngineBannerDetail(ver)
                     }
-                    GrassBagEngineService.startOrUpdate(ctx, heading, detail)
+                    GrassBagEngineService.startOrUpdate(
+                        ctx = ctx,
+                        heading = heading,
+                        detail = detail,
+                        preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
+                    )
                 }
             }
         }
@@ -571,15 +583,19 @@ class RuntimeController private constructor(
      * importance: ensures `GrassBagEngineService` is promoted while foreground-eligible AND holds
      * CPU WakeLock + low-latency WifiLock so switching to other apps never freezes DSH or drops
      * active DeepSeek HTTPS streams!
+     *
+     * Avoids `/proc`, `runtime-state.json`, or network probes on the UI thread, and preserves any
+     * active Flutter banner so pulling down the notification shade never causes banner ping-pong.
      */
     fun onActivityBackgrounded() {
-        val alive = isEngineAlive()
+        val alive = isEngineAliveFast()
         val starting = engineState == "starting"
+        val isBootstrapOrUpgrade = upgradeInProgress.get() || bootstrapRunning.get()
         val hasActiveWork = GrassBagEngineService.hasNativeActiveWork() ||
             activeToolkitInstalls.get() > 0 ||
-            upgradeInProgress.get() ||
-            bootstrapRunning.get()
+            isBootstrapOrUpgrade
         if (!alive && !starting && !hasActiveWork) return
+        val preserveUiBanner = !isBootstrapOrUpgrade && !starting && GrassBagBridgePlugin.hasActiveUi()
         if (hasActiveWork) {
             val isPhone = SafetyGate.hasActiveTurn()
             GrassBagEngineService.startOrUpdate(
@@ -587,7 +603,9 @@ class RuntimeController private constructor(
                 heading = if (isPhone) "GrassBag 正在操控手机" else "GrassBag 正在后台执行任务",
                 detail = if (isPhone) "操作执行中并保持网络稳定 · 可在悬浮岛随时暂停" else "保持后台 CPU 与网络通道畅通，防止切应用断连",
                 wakeLockMs = 15 * 60 * 1000L,
-                holdWifiLock = true
+                holdWifiLock = true,
+                preserveExistingBannerIfActive = preserveUiBanner,
+                callerIsForeground = true
             )
         } else if (starting) {
             GrassBagEngineService.startOrUpdate(
@@ -595,20 +613,21 @@ class RuntimeController private constructor(
                 heading = "GrassBag 正在启动本机引擎…",
                 detail = "后台持续启动中，完成后自动保活",
                 wakeLockMs = 3 * 60 * 1000L,
-                holdWifiLock = true
+                holdWifiLock = true,
+                callerIsForeground = true
             )
         } else {
             // Brief 120s grace WakeLock + WifiLock on app switches so copying content, OAuth sign-in,
             // or immediate background handoffs never freeze the container or poison pooled sockets.
-            val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
-            val exec = activeExecutorUsed ?: effectiveExecutorMode()
             GrassBagEngineService.startOrUpdate(
                 ctx = ctx,
                 heading = "GrassBag 本机引擎运行中",
-                detail = "DSH $ver ($exec) · 后台保活中",
+                detail = formatIdleEngineBannerDetail(lastCapabilitiesDshVersion),
                 wakeLockMs = 120_000L,
                 holdWifiLock = true,
-                nativeGraceLock = true
+                nativeGraceLock = true,
+                preserveExistingBannerIfActive = preserveUiBanner,
+                callerIsForeground = true
             )
         }
     }
@@ -4403,7 +4422,7 @@ class RuntimeController private constructor(
                                 GrassBagEngineService.startOrUpdate(
                                     ctx,
                                     "GrassBag 本机引擎运行中",
-                                    "DSH $lastCapabilitiesDshVersion · 后台保活中",
+                                    formatIdleEngineBannerDetail(lastCapabilitiesDshVersion),
                                     releaseWakeLock = true
                                 )
                             }
@@ -4970,7 +4989,7 @@ class RuntimeController private constructor(
                             GrassBagEngineService.startOrUpdate(
                                 ctx,
                                 "GrassBag 本机引擎运行中",
-                                "DSH $readyVersion ($executorTag) · 后台保活中",
+                                formatIdleEngineBannerDetail(readyVersion),
                                 releaseWakeLock = activeToolkitInstalls.get() <= 0 && !GrassBagEngineService.hasNativeActiveWork()
                             )
                         }
@@ -5617,7 +5636,7 @@ class RuntimeController private constructor(
                         val version = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion")
                         GrassBagEngineService.startOrUpdate(
                             ctx, "GrassBag 本机引擎运行中",
-                            "DSH $version · 后台保活中", releaseWakeLock = true,
+                            formatIdleEngineBannerDetail(version), releaseWakeLock = true,
                         )
                     } else if (activeToolkitInstalls.get() <= 0) {
                         GrassBagEngineService.stop(ctx)
@@ -5902,11 +5921,10 @@ class RuntimeController private constructor(
                 if (startedFg && remainingInstalls <= 0 && !upgradeInProgress.get()) {
                     if (isEngineAlive() && engineState == "running") {
                         val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
-                        val exec = activeExecutorUsed ?: effectiveExecutorMode()
                         GrassBagEngineService.startOrUpdate(
                             ctx,
                             "GrassBag 本机引擎运行中",
-                            "DSH $ver ($exec) · 后台保活中",
+                            formatIdleEngineBannerDetail(ver),
                             releaseWakeLock = true
                         )
                     } else if (engineState != "starting") {

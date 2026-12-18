@@ -280,9 +280,11 @@ class PhoneControlDaemon(
 
     private fun finalizeOrphanedPhoneHudIfIdle(reason: String = "completed") {
         if (inFlightToolCalls.get() > 0 || SafetyGate.isPaused()) return
-        val overlay = PhoneOverlayController.getInstance(context)
-        if (overlay.isPromptActive()) return
         val hadTurn = SafetyGate.hasActiveTurn()
+        val existingOverlay = PhoneOverlayController.peekInstance()
+        if (!hadTurn && existingOverlay == null) return
+        val overlay = existingOverlay ?: PhoneOverlayController.getInstance(context)
+        if (overlay.isPromptActive()) return
         val hadHud = overlay.isHudSessionActive()
         if (!hadTurn && !hadHud) return
         val stepsCount = overlay.currentStepCount()
@@ -309,7 +311,8 @@ class PhoneControlDaemon(
                 ctx = context,
                 heading = "GrassBag 本机引擎运行中",
                 detail = "手机操控已完成 · 后台待命保活",
-                releaseWakeLock = true
+                releaseWakeLock = true,
+                preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
             )
         }
         onEvent(
@@ -471,21 +474,30 @@ class PhoneControlDaemon(
                         val summary = body.optCleanString("summary", "").trim()
                         val virtualOnlyTurn = SafetyGate.displayTurns.virtualOnly(sid, tid)
                         val endedPhoneTurn = SafetyGate.endTurn(sid, tid)
-                        val overlay = PhoneOverlayController.getInstance(context)
-                        val shouldFinalize = endedPhoneTurn || overlay.isHudSessionActive()
+                        val overlay = if (endedPhoneTurn || virtualOnlyTurn) {
+                            PhoneOverlayController.getInstance(context)
+                        } else {
+                            PhoneOverlayController.peekInstance()
+                        }
+                        val shouldFinalize = endedPhoneTurn || (overlay?.isHudSessionActive() == true)
                         val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
                         val shouldAutoReturn = shouldFinalize && !isStopped && !virtualOnlyTurn && SafetyGate.isAutoReturnEnabled()
-                        val stepsCount = overlay.currentStepCount()
-                        val lastApp = if (virtualOnlyTurn) VirtualDisplayController.currentAppLabel().ifBlank { overlay.currentAppLabel() } else overlay.currentAppLabel()
+                        val stepsCount = overlay?.currentStepCount() ?: 0
+                        val lastApp = if (virtualOnlyTurn) {
+                            VirtualDisplayController.currentAppLabel().ifBlank { overlay?.currentAppLabel().orEmpty() }
+                        } else {
+                            overlay?.currentAppLabel().orEmpty()
+                        }
                         if ((shouldFinalize || virtualOnlyTurn) && !SafetyGate.hasActiveTurn()) {
+                            val liveOverlay = overlay ?: PhoneOverlayController.getInstance(context)
                             if (virtualOnlyTurn) {
                                 VirtualDisplayMonitorOverlay.peekInstance()?.updateStatus(
                                     actionLabel = summary.ifBlank { if (isStopped) "任务已停止" else "后台操控已完成" },
                                     completed = !isStopped
                                 )
-                                overlay.hideHud()
+                                liveOverlay.hideHud()
                             } else {
-                                overlay.showCompletionAndReturn(
+                                liveOverlay.showCompletionAndReturn(
                                     summary = summary,
                                     reason = reason,
                                     autoReturn = shouldAutoReturn
@@ -496,7 +508,8 @@ class PhoneControlDaemon(
                                     ctx = context,
                                     heading = "GrassBag 本机引擎运行中",
                                     detail = "手机操控已完成 · 后台待命保活",
-                                    releaseWakeLock = true
+                                    releaseWakeLock = true,
+                                    preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
                                 )
                             }
                         }
@@ -601,7 +614,8 @@ class PhoneControlDaemon(
                             heading = "GrassBag 正在操控手机",
                             detail = "执行中并保持后台连接稳定 · 可在悬浮岛随时暂停或急停",
                             wakeLockMs = 10 * 60 * 1000L,
-                            holdWifiLock = true
+                            holdWifiLock = true,
+                            preserveExistingBannerIfActive = GrassBagBridgePlugin.hasActiveUi()
                         )
 
                         inFlightToolCalls.incrementAndGet()

@@ -1,5 +1,7 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/services/native_bridge.dart';
@@ -304,5 +306,53 @@ void main() {
     await tester.tap(find.text('确认清理'));
     await tester.pumpAndSettle();
     expect(choice, isTrue);
+  });
+
+  test('Android keepalive stop debounce prevents notification flash across back-to-back turns', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final calls = <String>[];
+    const channel = MethodChannel('dev.grassbag/native');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'service.start' || call.method == 'service.stop') {
+        calls.add(call.method);
+        return true;
+      }
+      return null;
+    });
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    GrassBagController.debugKeepaliveStopDebounceOverride = const Duration(milliseconds: 120);
+    addTearDown(() {
+      GrassBagController.debugKeepaliveStopDebounceOverride = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+
+    // Remote host session (local engine stopped): turn 1 starts -> stops -> turn 2 starts within debounce window.
+    ctrl.state = ctrl.state.copyWith(
+      isStreaming: true,
+      nativeRuntimeStatus: const NativeRuntimeStatus(engineRunning: false),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['service.start']);
+
+    // Turn 1 ends, then Turn 2 begins 30ms later (< 120ms debounce): zero service.stop or duplicate service.start!
+    ctrl.state = ctrl.state.copyWith(isStreaming: false);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    await Future<void>.delayed(const Duration(milliseconds: 110));
+    expect(calls, ['service.start']);
+
+    // Turn 2 ends and stays idle past the debounce window -> cleanly stops once.
+    ctrl.state = ctrl.state.copyWith(isStreaming: false);
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(calls, ['service.start']);
+    await Future<void>.delayed(const Duration(milliseconds: 130));
+    expect(calls, ['service.start', 'service.stop']);
   });
 }

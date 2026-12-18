@@ -166,6 +166,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private var pendingNotificationPayload: Map<String, String>? = null
     @Volatile
     private var pendingPairLinkUri: String? = null
+    @Volatile
+    private var pendingMiniAppHomeWake = false
     private val pendingSharedPayloads = ArrayList<Map<String, Any?>>()
     private val pendingScriptingImports = ArrayList<Map<String, Any?>>()
     private var mediaPlayer: MediaPlayer? = null
@@ -473,6 +475,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         flushPendingNotificationActions()
         flushPendingSharedPayloads()
+        flushPendingMiniAppHomeWake()
         runtime?.let { rt ->
             runBg { replayCurrentRuntimeSnapshot(rt) }
         }
@@ -491,6 +494,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         flushPendingNotificationActions()
         flushPendingSharedPayloads()
+        flushPendingMiniAppHomeWake()
         // Throttled off-UI native container health check on resume so hung Node or missing
         // `bridge.sock` self-heals immediately without waiting for manual restart.
         runtime?.let { rt ->
@@ -511,8 +515,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (intent == null) return
         val act = intent.action ?: ""
         if (act == MiniAppHome.WAKE) {
+            // Clear action so configuration changes or warm resumes never replay a consumed wake intent.
+            intent.action = Intent.ACTION_MAIN
             // An exported intent is only a wake signal. Never read its extras.
-            sendEvent("miniapp.home", emptyMap())
+            if (eventSink != null && !detached) {
+                sendEvent("miniapp.home", emptyMap())
+            } else {
+                synchronized(lifecycleLock) {
+                    pendingMiniAppHomeWake = true
+                }
+            }
             return
         }
         if (act == Intent.ACTION_SEND ||
@@ -1135,7 +1147,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                 ctx = activity.applicationContext,
                                 heading = "GrassBag 本机引擎运行中",
                                 detail = "手机操控已完成 · 后台待命保活",
-                                releaseWakeLock = true
+                                releaseWakeLock = true,
+                                preserveExistingBannerIfActive = hasActiveUi()
                             )
                         }
                     }
@@ -1151,7 +1164,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             ctx = activity.applicationContext,
                             heading = "GrassBag 本机引擎运行中",
                             detail = "手机操控已急停 · 后台待命保活",
-                            releaseWakeLock = true
+                            releaseWakeLock = true,
+                            preserveExistingBannerIfActive = hasActiveUi()
                         )
                     }
                     replySafe(result) {
@@ -1254,7 +1268,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     wakeLockMs = wakeLockMs,
                     releaseWakeLock = releaseWakeLock,
                     holdWifiLock = holdWifiLock,
-                    forceReleaseWakeLock = forceReleaseWakeLock
+                    forceReleaseWakeLock = forceReleaseWakeLock,
+                    callerIsForeground = MainActivity.isMainActivityResumed || MainActivity.isMainActivityStarted
                 )
                 replySafe(result) { it.success(true) }
             }
@@ -3427,6 +3442,18 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private fun flushPendingMiniAppHomeWake() {
+        if (detached || eventSink == null) return
+        val shouldWake = synchronized(lifecycleLock) {
+            val cur = pendingMiniAppHomeWake
+            pendingMiniAppHomeWake = false
+            cur
+        }
+        if (shouldWake) {
+            sendEvent("miniapp.home", emptyMap())
+        }
+    }
+
     private fun enqueueScriptingImport(payload: Map<String, Any?>) {
         if (eventSink != null && !detached) {
             sendEvent("scripting.incoming", payload)
@@ -4318,6 +4345,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         @Volatile
         private var activePlugin: GrassBagBridgePlugin? = null
         private val pendingNotificationActionQueue = ArrayList<Map<String, String>>()
+
+        fun hasActiveUi(): Boolean {
+            val live = activePlugin ?: return false
+            return !live.detached && live.eventSink != null
+        }
 
         fun dispatchNotificationAction(
             ctx: Context,

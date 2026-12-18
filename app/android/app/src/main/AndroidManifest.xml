@@ -152,6 +152,8 @@
             android:name=".GrassBagAssistActivity"
             android:exported="true"
             android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>

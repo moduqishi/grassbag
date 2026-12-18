@@ -9,6 +9,8 @@ import android.graphics.drawable.ColorDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
@@ -26,17 +28,31 @@ import java.lang.ref.WeakReference
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var bridgePlugin: GrassBagBridgePlugin? = null
     private var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var holdDeadlineMs: Long = 0L
     @Volatile
     private var flutterUiReady = false
+
+    private val unlockPreDrawRunnable = Runnable {
+        val hadPendingHold = preDrawListener != null
+        releaseFirstDrawHold()
+        if (hadPendingHold && isMainActivityResumed && !isFinishing && !isDestroyed) {
+            applyBestDisplayRefreshRate()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Eagerly pre-warm Keystore, RuntimeController & local Ubuntu/DSH engine OFF the UI thread
         // before Flutter initializes its engine & first frame (zero main-thread jank!).
         RuntimeController.prewarmInBackground(applicationContext)
         super.onCreate(savedInstanceState)
+        // Replace FlutterActivity's unbounded OnPreDrawListener (`return isFlutterUiDisplayed;` with
+        // no timeout) with our strictly bounded timer-backed gate below so Android 13-16 BLAST
+        // SurfaceView & OEM Shell Transitions can NEVER stall in DRAW_PENDING on launcher icon tap.
+        clearFlutterDelegateUnboundedPreDraw()
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -55,27 +71,71 @@ class MainActivity : FlutterActivity() {
             window.isStatusBarContrastEnforced = false
         }
         applySavedLaunchSurfaceTheme()
-        applyBestDisplayRefreshRate()
         registerDisplayRefreshListener()
 
-        // Hold initial window draw briefly until Flutter's Frame 0 is rendered (max 900ms cap)
-        // so there is ZERO white/black SurfaceView hole-punch flash between OS splash and Flutter!
-        val holdDeadlineMs = SystemClock.elapsedRealtime() + 900L
+        // Hold initial window draw briefly until Flutter's Frame 0 is rendered (strict 280ms ceiling
+        // enforced by both monotonic clock AND main-looper postDelayed wakeup) so there is zero
+        // SurfaceView flash while guaranteeing the first launcher icon tap ALWAYS enters the app.
+        val holdBudgetMs = 280L
+        holdDeadlineMs = SystemClock.elapsedRealtime() + holdBudgetMs
         val contentView: View = findViewById<View>(android.R.id.content) ?: window.decorView
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 if (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs) {
-                    if (contentView.viewTreeObserver.isAlive) {
-                        contentView.viewTreeObserver.removeOnPreDrawListener(this)
-                    }
-                    preDrawListener = null
+                    releaseFirstDrawHold()
                     return true
                 }
+                contentView.postInvalidateOnAnimation()
                 return false
             }
         }
         preDrawListener = listener
         contentView.viewTreeObserver.addOnPreDrawListener(listener)
+        mainHandler.postDelayed(unlockPreDrawRunnable, holdBudgetMs + 16L)
+    }
+
+    private fun clearFlutterDelegateUnboundedPreDraw() {
+        runCatching {
+            val flutterView = findViewById<View>(FLUTTER_VIEW_ID)
+            val delegateField = FlutterActivity::class.java.getDeclaredField("delegate").apply {
+                isAccessible = true
+            }
+            val del = delegateField.get(this) ?: return
+            val listenerField = del.javaClass.getDeclaredField("activePreDrawListener").apply {
+                isAccessible = true
+            }
+            val existing = listenerField.get(del) as? ViewTreeObserver.OnPreDrawListener ?: return
+            val targetView = flutterView ?: runCatching {
+                del.javaClass.getDeclaredField("flutterView").apply { isAccessible = true }.get(del) as? View
+            }.getOrNull()
+            for (v in listOfNotNull(targetView, window?.decorView)) {
+                val vto = v.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.removeOnPreDrawListener(existing)
+                }
+            }
+            listenerField.set(del, null)
+        }
+    }
+
+    private fun releaseFirstDrawHold() {
+        mainHandler.removeCallbacks(unlockPreDrawRunnable)
+        clearFlutterDelegateUnboundedPreDraw()
+        val contentView: View? = findViewById<View>(android.R.id.content)
+        val decorView: View? = window?.decorView
+        val flutterView: View? = findViewById<View>(FLUTTER_VIEW_ID)
+        preDrawListener?.let { l ->
+            for (v in listOfNotNull(contentView, decorView, flutterView)) {
+                val vto = v.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.removeOnPreDrawListener(l)
+                }
+            }
+            preDrawListener = null
+        }
+        contentView?.invalidate()
+        decorView?.invalidate()
+        (contentView ?: decorView)?.postInvalidateOnAnimation()
     }
 
     private fun applySavedLaunchSurfaceTheme() {
@@ -100,16 +160,8 @@ class MainActivity : FlutterActivity() {
     override fun onFlutterUiDisplayed() {
         super.onFlutterUiDisplayed()
         flutterUiReady = true
+        releaseFirstDrawHold()
         applyBestDisplayRefreshRate()
-        val contentView: View? = findViewById<View>(android.R.id.content) ?: window?.decorView
-        preDrawListener?.let { l ->
-            val vto = contentView?.viewTreeObserver
-            if (vto != null && vto.isAlive) {
-                vto.removeOnPreDrawListener(l)
-            }
-            preDrawListener = null
-        }
-        contentView?.postInvalidateOnAnimation()
     }
 
     override fun onStart() {
@@ -121,7 +173,12 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         startedActivityRef = WeakReference(this)
         resumedActivityRef = WeakReference(this)
-        applyBestDisplayRefreshRate()
+        if (preDrawListener != null && (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs)) {
+            releaseFirstDrawHold()
+        }
+        if (flutterUiReady || preDrawListener == null) {
+            applyBestDisplayRefreshRate()
+        }
         RuntimeController.ensureForegroundServiceIfRunning(applicationContext)
         bridgePlugin?.notifyForegroundResumed()
     }
@@ -129,7 +186,12 @@ class MainActivity : FlutterActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            applyBestDisplayRefreshRate()
+            if (preDrawListener != null && (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs)) {
+                releaseFirstDrawHold()
+            }
+            if (flutterUiReady || preDrawListener == null) {
+                applyBestDisplayRefreshRate()
+            }
         }
     }
 
@@ -165,7 +227,11 @@ class MainActivity : FlutterActivity() {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
-                if (!isFinishing && !isDestroyed) {
+                if (displayId == Display.DEFAULT_DISPLAY &&
+                    resumedActivityRef.get() === this@MainActivity &&
+                    !isFinishing &&
+                    !isDestroyed
+                ) {
                     applyBestDisplayRefreshRate()
                 }
             }
@@ -332,6 +398,9 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (preDrawListener != null && (flutterUiReady || SystemClock.elapsedRealtime() >= holdDeadlineMs)) {
+            releaseFirstDrawHold()
+        }
         bridgePlugin?.handleNotificationIntent(intent)
     }
 
@@ -368,13 +437,8 @@ class MainActivity : FlutterActivity() {
         if (startedActivityRef.get() === this) {
             startedActivityRef = WeakReference(null)
         }
-        preDrawListener?.let { l ->
-            val vto = (findViewById<View>(android.R.id.content) ?: window?.decorView)?.viewTreeObserver
-            if (vto != null && vto.isAlive) {
-                vto.removeOnPreDrawListener(l)
-            }
-        }
-        preDrawListener = null
+        mainHandler.removeCallbacksAndMessages(null)
+        releaseFirstDrawHold()
         bridgePlugin?.detach()
         bridgePlugin = null
         super.onDestroy()

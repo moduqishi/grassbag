@@ -4819,8 +4819,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         normFresh.endsWith(normOpt) ||
         normOpt.endsWith(normFresh);
   }
+  @visibleForTesting
+  static Duration? debugKeepaliveStopDebounceOverride;
   DateTime? _lastBackgroundedAt;
   Timer? _keepaliveRenewTimer;
+  Timer? _keepaliveStopTimer;
   String _lastKeepaliveSig = '';
   bool _keepaliveServiceStarted = false;
   int _cachedRunningSessionsCount = 0;
@@ -5012,6 +5015,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _syncAndroidKeepalive();
   }
 
+  Duration _effectiveKeepaliveStopDebounce() {
+    final override = debugKeepaliveStopDebounceOverride;
+    if (override != null) return override;
+    try {
+      if (WidgetsBinding.instance is WidgetsFlutterBinding) {
+        return const Duration(milliseconds: 1200);
+      }
+    } catch (_) {}
+    return Duration.zero;
+  }
+
   void _syncAndroidKeepalive({
     bool force = false,
     bool preserveNativeGrace = false,
@@ -5023,6 +5037,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       runningSessionsCount: _cachedRunningSessionsCount,
     );
     if (plan.managedByBootstrap) {
+      _keepaliveStopTimer?.cancel();
+      _keepaliveStopTimer = null;
       _keepaliveRenewTimer?.cancel();
       _keepaliveRenewTimer = null;
       _lastKeepaliveSig = 'bootstrap';
@@ -5032,13 +5048,39 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!plan.shouldRun) {
       _keepaliveRenewTimer?.cancel();
       _keepaliveRenewTimer = null;
-      _lastKeepaliveSig = '';
-      if (_keepaliveServiceStarted) {
+      if (!_keepaliveServiceStarted) {
+        _keepaliveStopTimer?.cancel();
+        _keepaliveStopTimer = null;
+        _lastKeepaliveSig = '';
+        return;
+      }
+      final stopDelay = _effectiveKeepaliveStopDebounce();
+      if (stopDelay <= Duration.zero) {
+        _keepaliveStopTimer?.cancel();
+        _keepaliveStopTimer = null;
+        _lastKeepaliveSig = '';
         _keepaliveServiceStarted = false;
         unawaited(native.stopKeepaliveService());
+        return;
       }
+      _keepaliveStopTimer ??= Timer(stopDelay, () {
+        _keepaliveStopTimer = null;
+        if (!mounted) return;
+        final latest = computeAndroidKeepalivePlan(
+          state,
+          runningSessionsCount: _cachedRunningSessionsCount,
+        );
+        if (latest.shouldRun || latest.managedByBootstrap) return;
+        _lastKeepaliveSig = '';
+        if (_keepaliveServiceStarted) {
+          _keepaliveServiceStarted = false;
+          unawaited(native.stopKeepaliveService());
+        }
+      });
       return;
     }
+    _keepaliveStopTimer?.cancel();
+    _keepaliveStopTimer = null;
     final effectiveReleaseWakeLock = !plan.needsWakeLock && !preserveNativeGrace;
     final sig = '${plan.needsWakeLock}|$effectiveReleaseWakeLock|${plan.title}|${plan.detail}';
     if (!plan.needsWakeLock) {
@@ -31415,6 +31457,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _attachmentDownloadCacheBytes = 0;
     _inFlightAttachmentDownloads.clear();
     _appUpdateTimer?.cancel();
+    _keepaliveStopTimer?.cancel();
+    _keepaliveStopTimer = null;
     _keepaliveRenewTimer?.cancel();
     _keepaliveRenewTimer = null;
     _appUpdateDownloadCancelled = true;

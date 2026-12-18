@@ -89,18 +89,62 @@ ALPINE_VERSION="${ALPINE_VERSION:-$(read_lock_field alpineVersion)}"
 ALPINE_VERSION="${ALPINE_VERSION:-3.21.3}"
 ALPINE_SERIES="${ALPINE_VERSION%.*}"
 # Official Alpine Linux 3.21.3 aarch64 minirootfs SHA-256
-ALPINE_SHA256="687be8ca172be5be3fd7fb8fb6fb0c8b0ed6ed63c9a4eb405e9c1ee0203a4b68"
+ALPINE_PINNED_3_21_3_SHA256="687be8ca172be5be3fd7fb8fb6fb0c8b0ed6ed63c9a4eb405e9c1ee0203a4b68"
+LOCK_ALPINE_SHA256="$(read_lock_field alpineSha256)"
+EXPECTED_ALPINE_SHA=""
+if [[ -n "$LOCK_ALPINE_SHA256" ]]; then
+  EXPECTED_ALPINE_SHA="$LOCK_ALPINE_SHA256"
+elif [[ "$ALPINE_VERSION" == "3.21.3" ]]; then
+  EXPECTED_ALPINE_SHA="$ALPINE_PINNED_3_21_3_SHA256"
+elif [[ -n "${ALPINE_SHA256:-}" ]]; then
+  EXPECTED_ALPINE_SHA="$ALPINE_SHA256"
+fi
 NODE_VERSION="${NODE_VERSION:-$(read_lock_field nodeVersion)}"
 NODE_VERSION="${NODE_VERSION:-24.24.0}"
 CONTAINER_VERSION="${CONTAINER_VERSION:-$(read_lock_field containerVersion)}"
 CONTAINER_VERSION="${CONTAINER_VERSION:-Alpine ${ALPINE_VERSION} aarch64 (iSH) · NodeMobile ${NODE_VERSION}}"
 ADDON_BUILTIN_VERSION="${ADDON_BUILTIN_VERSION:-0.1.10}"
-ENGINE_INSTALL_POLICY="$(read_lock_field engineInstallPolicy)"
-if [[ "$FRESH_ONLY" == "1" ]]; then
-  ENGINE_INSTALL_POLICY="fresh-only"
-fi
+ENGINE_INSTALL_POLICY=""
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# A thin IPA must describe the exact bytes behind the committed immutable tag.
+# Environment variables may configure full builds, never relabel remote payloads.
+if [[ "$MODE" == "thin" ]]; then
+  [[ -f "$LOCK_FILE" ]] || fail "Missing $LOCK_FILE for --thin"
+  [[ "$FETCH_MISSING" == 0 && "$PAYLOADS_ONLY" == 0 && "$FRESH_ONLY" == 0 && "$UPDATE_LOCK" == 0 ]] ||
+    fail "--fetch, --payloads-only, --fresh-only and --update-lock require --full"
+  for field in arch runtimeTag githubRepo containerVersion alpineVersion nodeVersion dshVersion dshSpec; do
+    case "$field" in
+      arch) supplied="$ARCH" ;;
+      runtimeTag) supplied="$RUNTIME_TAG" ;;
+      githubRepo) supplied="$GITHUB_REPO" ;;
+      containerVersion) supplied="$CONTAINER_VERSION" ;;
+      alpineVersion) supplied="$ALPINE_VERSION" ;;
+      nodeVersion) supplied="$NODE_VERSION" ;;
+      dshVersion) supplied="$DSH_VERSION" ;;
+      dshSpec) supplied="$DSH_SPEC" ;;
+    esac
+    [[ -n "$supplied" && "$supplied" == "$(read_lock_field "$field")" ]] ||
+      fail "--thin cannot override $field from runtime/ios-runtime-lock.json"
+  done
+  for artifact in baseRootfs engineInit; do
+    hash="$(read_lock_field "artifacts.$artifact.sha256")"
+    bytes="$(read_lock_field "artifacts.$artifact.bytes")"
+    [[ "$hash" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]{0,8}$ && "$bytes" -le 536870912 ]] ||
+      fail "Invalid pinned artifact size or SHA-256: $artifact"
+  done
+  ENGINE_INSTALL_POLICY="$(read_lock_field engineInstallPolicy)"
+else
+  ENGINE_INSTALL_POLICY="$(read_lock_field engineInstallPolicy)"
+  if [[ "$FRESH_ONLY" == "1" ]]; then
+    ENGINE_INSTALL_POLICY="fresh-only"
+  fi
+fi
+[[ -z "$ENGINE_INSTALL_POLICY" || "$ENGINE_INSTALL_POLICY" == "fresh-only" ]] ||
+  fail "Unknown DSH seed policy: $ENGINE_INSTALL_POLICY"
+[[ "$ARCH" == arm64 && "$DSH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ &&
+   "$DSH_SPEC" == "@deepseek-ai/dsh@$DSH_VERSION" ]] || fail "An exact ARM64 DSH release is required"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -127,7 +171,7 @@ SHIMS_SHA=""
 SHIMS_BYTES="0"
 GBRIDGE_SHA=""
 GBRIDGE_BYTES="0"
-BRIDGE_VERSION="$(node -p "require('$ROOT_DIR/packages/dsh-gbridge/package.json').version")"
+BRIDGE_VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version)' "$ROOT_DIR/packages/dsh-gbridge/package.json")"
 
 # 1. Build clean dsh-gbridge stage
 BRIDGE_STAGE="$WORK_DIR/dsh-gbridge"
@@ -202,6 +246,9 @@ if [[ "$MODE" == "thin" ]]; then
   ENGINE_BYTES="$(read_lock_field artifacts.engineInit.bytes)"
   [[ "$BASE_SHA" =~ ^[0-9a-f]{64}$ && "$ENGINE_SHA" =~ ^[0-9a-f]{64}$ ]] ||
     fail "Invalid artifact SHA-256 in $LOCK_FILE"
+  [[ "$BASE_BYTES" =~ ^[1-9][0-9]{0,8}$ && "$BASE_BYTES" -le 536870912 &&
+     "$ENGINE_BYTES" =~ ^[1-9][0-9]{0,8}$ && "$ENGINE_BYTES" -le 536870912 ]] ||
+    fail "Invalid artifact byte size in $LOCK_FILE"
   DELIVERY_MODE="remote"
 else
   DELIVERY_MODE="bundled"
@@ -211,15 +258,15 @@ else
 
   if [[ "$FETCH_MISSING" == "1" ]]; then
     if [[ ! -f "$ALPINE_TAR" ]]; then
+      [[ "$EXPECTED_ALPINE_SHA" =~ ^[0-9a-f]{64}$ ]] ||
+        fail "Missing pinned SHA-256 for Alpine ${ALPINE_VERSION} (set alpineSha256 in $LOCK_FILE or ALPINE_SHA256; refusing to trust same-origin .sha256)"
       ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_SERIES}/releases/aarch64/alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz"
       echo "[GrassBag iOS Runtime] Downloading Alpine ${ALPINE_VERSION} aarch64 minirootfs..."
       curl -fsSL --retry 3 --retry-delay 2 "$ALPINE_URL" -o "${ALPINE_TAR}.part"
-      # Verify official SHA-256 from Alpine CDN `.sha256` sidecar if version differs
-      ALPINE_REMOTE_SHA="$(curl -fsSL "${ALPINE_URL}.sha256" | awk '{print $1}')"
       GOT_ALPINE_SHA="$(sha256_file "${ALPINE_TAR}.part")"
-      [[ -n "$ALPINE_REMOTE_SHA" && "$GOT_ALPINE_SHA" == "$ALPINE_REMOTE_SHA" ]] || {
+      [[ "$GOT_ALPINE_SHA" == "$EXPECTED_ALPINE_SHA" ]] || {
         rm -f "${ALPINE_TAR}.part"
-        fail "Alpine minirootfs SHA-256 mismatch ($GOT_ALPINE_SHA != $ALPINE_REMOTE_SHA)"
+        fail "Alpine minirootfs SHA-256 mismatch ($GOT_ALPINE_SHA != $EXPECTED_ALPINE_SHA)"
       }
       mv "${ALPINE_TAR}.part" "$ALPINE_TAR"
     fi
@@ -257,6 +304,13 @@ EOF
   fi
 
   [[ -f "$ALPINE_TAR" ]] || fail "Missing $ALPINE_TAR (pass --fetch)"
+  if [[ -n "$EXPECTED_ALPINE_SHA" ]]; then
+    [[ "$EXPECTED_ALPINE_SHA" =~ ^[0-9a-f]{64}$ ]] ||
+      fail "Invalid pinned Alpine SHA-256: $EXPECTED_ALPINE_SHA"
+    GOT_ALPINE_SHA="$(sha256_file "$ALPINE_TAR")"
+    [[ "$GOT_ALPINE_SHA" == "$EXPECTED_ALPINE_SHA" ]] ||
+      fail "Cached Alpine minirootfs SHA-256 mismatch ($GOT_ALPINE_SHA != $EXPECTED_ALPINE_SHA)"
+  fi
   [[ -d "$DSH_STAGE_CACHE/node_modules/@deepseek-ai/dsh" ]] || fail "Missing $DSH_STAGE_CACHE (pass --fetch)"
 
   # 2. Build ios-alpine-arm64.gbag (iSH-ARM64 fakefs format: data/ + meta.db + .arch)

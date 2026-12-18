@@ -256,7 +256,7 @@ if [[ "$PAYLOADS_ONLY" == "0" ]]; then
   echo "[GrassBag Runtime] gbridge.gbag: $GBRIDGE_BYTES bytes"
 fi
 
-BRIDGE_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('$ROOT_DIR/packages/dsh-gbridge/package.json','utf8')).version" 2>/dev/null || echo '0.2.0')"
+BRIDGE_VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version)' "$ROOT_DIR/packages/dsh-gbridge/package.json" 2>/dev/null || echo '0.2.0')"
 
 DELIVERY_MODE="remote"
 BASE_SHA=""
@@ -310,7 +310,7 @@ else
     fi
     STAGED_DSH_VER=""
     if [[ -f "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json" ]]; then
-      STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
+      STAGED_DSH_VER="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version)' "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json" 2>/dev/null || echo '')"
     fi
     if [[ ! -f "$DSH_LINUX_DIR/package-lock.json" || "$STAGED_DSH_VER" != "$DSH_VERSION" ||
           ( -f "$DSH_PIN" && ! -f "$DSH_LINUX_DIR/.verified-pin-$(sha256_file "$DSH_PIN")" ) ]]; then
@@ -364,7 +364,7 @@ EOF
   fi
   [[ -f "$DSH_LINUX_DIR/node_modules/node-addon-require-builtin-linux-arm64-gnu/package.json" ]] ||
     fail "The verified stage is missing the Linux ARM64 glibc native addon"
-  ACTUAL_STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
+  ACTUAL_STAGED_DSH_VER="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version)' "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json" 2>/dev/null || echo '')"
   if [[ "$ACTUAL_STAGED_DSH_VER" != "$DSH_VERSION" ]]; then
     echo "ERROR: Staged @deepseek-ai/dsh version ($ACTUAL_STAGED_DSH_VER) != expected $DSH_VERSION (pass --fetch to update)" >&2
     exit 1

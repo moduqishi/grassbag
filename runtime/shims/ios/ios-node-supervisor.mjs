@@ -7,6 +7,7 @@
  * (`IosRuntimeController`) can start, stop, restart, and upgrade the DSH Worker thread cleanly,
  * as well as run fast native-ARM64 `node` scripts requested from the iSH-ARM64 Alpine terminal!
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -21,6 +22,7 @@ const nativeRpcToken = process.env.IOS_NATIVE_RPC_TOKEN || '';
 
 export const DEFAULT_INLINE_TIMEOUT_MS = 120_000;
 export const DEFAULT_INLINE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const MAX_LOG_LINE_BYTES = 512 * 1024; // 512 KiB
 export const SENSITIVE_INLINE_ENV_KEYS = Object.freeze([
   'GRASSBAG_IOS_SUPERVISOR_PORT',
   'GRASSBAG_IOS_SUPERVISOR_TOKEN',
@@ -77,23 +79,90 @@ let activeWorker = null;
 let workerGen = 0;
 let workerMeta = null;
 
-function notifySwiftEvent(eventType, payload = {}) {
-  if (!nativeRpcPort || !nativeRpcToken) return;
+export function notifySwiftEvent(
+  eventType,
+  payload = {},
+  { port = nativeRpcPort, token = nativeRpcToken, timeoutMs = 4_000 } = {},
+) {
+  if (!port || !token) return null;
   const body = Buffer.from(JSON.stringify({ type: eventType, data: payload }), 'utf8');
-  const req = http.request({
-    host: '127.0.0.1',
-    port: nativeRpcPort,
-    path: '/v1/host/event',
-    method: 'POST',
-    timeout: 4_000,
-    headers: {
-      'content-type': 'application/json',
-      'content-length': body.length,
-      authorization: `Bearer ${nativeRpcToken}`,
+  const req = http.request(
+    {
+      host: '127.0.0.1',
+      port,
+      path: '/v1/host/event',
+      method: 'POST',
+      timeout: timeoutMs,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': body.length,
+        authorization: `Bearer ${token}`,
+      },
     },
+    (res) => {
+      res.resume();
+    },
+  );
+  req.on('timeout', () => {
+    req.destroy();
   });
   req.on('error', () => {});
   req.end(body);
+  return req;
+}
+
+export function attachLineReader(stream, onLine, { prefix = '', maxLineBytes = MAX_LOG_LINE_BYTES } = {}) {
+  if (!stream) return;
+  let buf = '';
+  let droppingUntilNewline = false;
+  const emit = (line) => {
+    onLine(prefix ? `${prefix}${line}` : line);
+  };
+  const truncateLine = (str) => {
+    if (Buffer.byteLength(str, 'utf8') <= maxLineBytes) return str;
+    return `${Buffer.from(str, 'utf8').subarray(0, maxLineBytes).toString('utf8')} [line truncated]`;
+  };
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk) => {
+    let data = chunk;
+    if (droppingUntilNewline) {
+      const nlIdx = data.indexOf('\n');
+      if (nlIdx < 0) return;
+      droppingUntilNewline = false;
+      data = data.slice(nlIdx + 1);
+    }
+    if (!data) return;
+    buf += data;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      emit(truncateLine(line));
+    }
+    if (Buffer.byteLength(buf, 'utf8') > maxLineBytes) {
+      emit(truncateLine(buf));
+      buf = '';
+      droppingUntilNewline = true;
+    }
+  });
+  stream.on('end', () => {
+    if (!droppingUntilNewline && buf.trim()) {
+      emit(truncateLine(buf));
+    }
+    buf = '';
+    droppingUntilNewline = false;
+  });
+}
+
+export function isAuthorizedBearer(authHeader, expectedToken = supervisorToken) {
+  if (typeof expectedToken !== 'string' || expectedToken.length === 0) return false;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return false;
+  const provided = authHeader.slice('Bearer '.length);
+  if (provided.length === 0) return false;
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expectedToken, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
 }
 
 function emitLogLine(line) {
@@ -192,26 +261,8 @@ async function startEngineWorker(cfg) {
     }
   };
 
-  const attachLineReader = (stream, prefix = '') => {
-    if (!stream) return;
-    let buf = '';
-    stream.setEncoding('utf8');
-    stream.on('data', (chunk) => {
-      buf += chunk;
-      let idx;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
-        inspectOutputLine(prefix ? `${prefix}${line}` : line);
-      }
-    });
-    stream.on('end', () => {
-      if (buf.trim()) inspectOutputLine(prefix ? `${prefix}${buf}` : buf);
-    });
-  };
-
-  attachLineReader(w.stdout);
-  attachLineReader(w.stderr, '[stderr] ');
+  attachLineReader(w.stdout, inspectOutputLine);
+  attachLineReader(w.stderr, inspectOutputLine, { prefix: '[stderr] ' });
 
   w.on('message', (msg) => {
     if (activeWorker !== w || workerGen !== gen) return;
@@ -346,15 +397,27 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (c) => {
+      if (settled) return;
       size += c.length;
       if (size > 2 * 1024 * 1024) {
-        req.destroy(new Error('Request body too large'));
+        const err = new Error('Request body too large');
+        err.statusCode = 413;
+        fail(err);
+        req.destroy(err);
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         resolve(raw ? JSON.parse(raw) : {});
@@ -362,20 +425,14 @@ function readJsonBody(req) {
         reject(e);
       }
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
-function createSupervisorServer() {
+export function createSupervisorServer(expectedToken = supervisorToken) {
   return http.createServer(async (req, res) => {
-    const auth = req.headers.authorization || '';
-    if (auth !== `Bearer ${supervisorToken}`) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
-      return;
-    }
-
     const sendJson = (code, obj) => {
+      if (res.writableEnded || res.destroyed || res.headersSent) return;
       const body = Buffer.from(JSON.stringify(obj), 'utf8');
       res.writeHead(code, {
         'content-type': 'application/json',
@@ -383,6 +440,11 @@ function createSupervisorServer() {
       });
       res.end(body);
     };
+
+    if (!isAuthorizedBearer(req.headers.authorization, expectedToken)) {
+      sendJson(401, { ok: false, error: 'unauthorized' });
+      return;
+    }
 
     try {
       if (req.method === 'GET' && req.url === '/v1/health') {
@@ -419,7 +481,9 @@ function createSupervisorServer() {
 
       sendJson(404, { ok: false, error: 'not_found' });
     } catch (err) {
-      sendJson(500, { ok: false, error: err?.message || String(err) });
+      if (res.writableEnded || res.destroyed) return;
+      const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      sendJson(statusCode, { ok: false, error: err?.message || String(err) });
     }
   });
 }

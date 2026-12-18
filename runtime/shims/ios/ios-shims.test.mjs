@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -357,4 +358,319 @@ test('ios-node-supervisor runInlineNodeScript terminates hung worker on timeout 
   assert.match(capRes.stderr, /\[output truncated: exceeded 512 bytes\]/);
   assert.ok(Buffer.byteLength(capRes.stdout, 'utf8') < 700);
   assert.ok(Buffer.byteLength(capRes.stderr, 'utf8') < 700);
+});
+
+test('ios-ish-rpc truncates oversized NDJSON lines (> 512 KiB) and continues streaming', async () => {
+  const token = 'test-ios-rpc-oversized-line-token';
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/v1/ish/exec-stream') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson', Connection: 'close' });
+        // Stream > 512 KiB without any newline, then terminate line and emit valid stdout + exit
+        const chunk = 'A'.repeat(64 * 1024);
+        for (let i = 0; i < 10; i += 1) {
+          res.write(chunk);
+        }
+        res.write('\n');
+        res.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from('after-giant\n').toString('base64') })}\n`);
+        res.write(`${JSON.stringify({ type: 'exit', exitCode: 0, signal: null })}\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200).end('{}');
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    process.env.IOS_NATIVE_RPC_PORT = String(port);
+    process.env.IOS_NATIVE_RPC_TOKEN = token;
+
+    const { spawnIshCommand, MAX_NDJSON_LINE_BYTES } = await import(`./ios-ish-rpc.mjs?oversize=${Date.now()}`);
+    assert.equal(MAX_NDJSON_LINE_BYTES, 512 * 1024);
+
+    const outChunks = [];
+    const errChunks = [];
+    const handle = spawnIshCommand({
+      argv: ['/bin/sh', '-c', 'echo big'],
+      cwd: '/root/workspace',
+      onStdout: (b) => outChunks.push(b),
+      onStderr: (b) => errChunks.push(b),
+    });
+    const exitRes = await handle.done;
+    assert.equal(exitRes.exitCode, 0);
+    assert.equal(Buffer.concat(outChunks).toString('utf8'), 'after-giant\n');
+    assert.match(Buffer.concat(errChunks).toString('utf8'), /Oversized NDJSON stream line truncated/i);
+  } finally {
+    if (prevPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevPort;
+    if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-ish-rpc destroys request on AbortSignal and suppresses callbacks after settlement', async () => {
+  const token = 'test-ios-rpc-abort-token';
+  let killCalled = false;
+  let execSocketClosed = false;
+  let activeRes = null;
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      if (req.url === '/v1/ish/exec-stream') {
+        activeRes = res;
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from('before-abort\n').toString('base64') })}\n`);
+        req.on('close', () => {
+          execSocketClosed = true;
+        });
+        return;
+      }
+      if (req.url === '/v1/ish/kill') {
+        killCalled = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const prevPort = process.env.IOS_NATIVE_RPC_PORT;
+  const prevTok = process.env.IOS_NATIVE_RPC_TOKEN;
+  try {
+    process.env.IOS_NATIVE_RPC_PORT = String(port);
+    process.env.IOS_NATIVE_RPC_TOKEN = token;
+
+    const { spawnIshCommand } = await import(`./ios-ish-rpc.mjs?abort=${Date.now()}`);
+    const controller = new AbortController();
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    let callbacksAfterSettle = 0;
+
+    const handle = spawnIshCommand({
+      argv: ['/bin/sh', '-c', 'sleep 30'],
+      cwd: '/root/workspace',
+      signal: controller.signal,
+      onStdout: (b) => {
+        if (settled) callbacksAfterSettle += 1;
+        outChunks.push(b);
+        controller.abort();
+      },
+      onStderr: (b) => {
+        if (settled) callbacksAfterSettle += 1;
+        errChunks.push(b);
+      },
+    });
+
+    const outcome = await handle.done;
+    settled = true;
+    // Try writing more data on server side after client settled
+    try {
+      activeRes?.write(`${JSON.stringify({ type: 'stdout', dataBase64: Buffer.from('late\n').toString('base64') })}\n`);
+      activeRes?.end();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(outcome.exitCode, null);
+    assert.equal(outcome.signal, 'SIGTERM');
+    assert.equal(Buffer.concat(outChunks).toString('utf8'), 'before-abort\n');
+    assert.equal(callbacksAfterSettle, 0);
+    assert.equal(execSocketClosed, true, 'AbortSignal must destroy active HTTP stream request');
+    assert.equal(killCalled, true, 'AbortSignal must invoke /v1/ish/kill');
+  } finally {
+    if (prevPort === undefined) delete process.env.IOS_NATIVE_RPC_PORT;
+    else process.env.IOS_NATIVE_RPC_PORT = prevPort;
+    if (prevTok === undefined) delete process.env.IOS_NATIVE_RPC_TOKEN;
+    else process.env.IOS_NATIVE_RPC_TOKEN = prevTok;
+    try {
+      activeRes?.destroy();
+    } catch {}
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-node-supervisor attachLineReader caps oversized lines at 512 KiB and flushes', async () => {
+  const { attachLineReader, MAX_LOG_LINE_BYTES } = await import('./ios-node-supervisor.mjs');
+  assert.equal(MAX_LOG_LINE_BYTES, 512 * 1024);
+
+  const stream = new PassThrough();
+  const lines = [];
+  attachLineReader(stream, (line) => lines.push(line), { prefix: '[out] ', maxLineBytes: 1024 });
+
+  stream.write('normal-1\n');
+  stream.write('X'.repeat(800));
+  stream.write('X'.repeat(800)); // exceeds 1024 -> flushes truncated line immediately
+  stream.write('X'.repeat(2000)); // dropped until newline
+  stream.write('\nnormal-2\n');
+  stream.end();
+
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], '[out] normal-1');
+  assert.match(lines[1], /^\[out\] X+\s\[line truncated\]$/);
+  assert.ok(Buffer.byteLength(lines[1], 'utf8') < 1100);
+  assert.equal(lines[2], '[out] normal-2');
+});
+
+test('ios-node-supervisor enforces constant-time bearer auth, rejects empty token, and handles oversized body safely', async () => {
+  const { isAuthorizedBearer, createSupervisorServer } = await import('./ios-node-supervisor.mjs');
+
+  assert.equal(isAuthorizedBearer('Bearer ', ''), false);
+  assert.equal(isAuthorizedBearer('Bearer anything', ''), false);
+  assert.equal(isAuthorizedBearer('', 'secret-token'), false);
+  assert.equal(isAuthorizedBearer('Bearer short', 'secret-token'), false);
+  assert.equal(isAuthorizedBearer('Bearer secret-tokeX', 'secret-token'), false);
+  assert.equal(isAuthorizedBearer('Bearer secret-token', 'secret-token'), true);
+
+  // Server with empty token must reject everything
+  const emptyTokServer = createSupervisorServer('');
+  await new Promise((resolve) => emptyTokServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = emptyTokServer.address();
+    const res = await fetch(`http://127.0.0.1:${port}/v1/health`, {
+      headers: { authorization: 'Bearer ' },
+    });
+    assert.equal(res.status, 401);
+  } finally {
+    await new Promise((resolve) => emptyTokServer.close(resolve));
+  }
+
+  // Server with valid token handles auth + oversized body (> 2 MiB) without crashing
+  const token = 'supervisor-secret-token-1234';
+  const server = createSupervisorServer(token);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+
+    const unauth = await fetch(`http://127.0.0.1:${port}/v1/health`, {
+      headers: { authorization: 'Bearer wrong' },
+    });
+    assert.equal(unauth.status, 401);
+
+    const ok = await fetch(`http://127.0.0.1:${port}/v1/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(ok.status, 200);
+    const health = await ok.json();
+    assert.equal(health.ok, true);
+
+    // Send > 2 MiB body to trigger req.destroy() and ensure server stays alive and does not throw
+    const oversizedPayload = Buffer.alloc(2 * 1024 * 1024 + 4096, 'a');
+    await new Promise((resolve) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/v1/worker/exec-node',
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': oversizedPayload.length,
+            authorization: `Bearer ${token}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', resolve);
+          res.on('close', resolve);
+        },
+      );
+      req.on('error', () => resolve());
+      req.end(oversizedPayload);
+    });
+
+    // Confirm server is still healthy after oversized body destruction
+    const after = await fetch(`http://127.0.0.1:${port}/v1/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(after.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ios-node-supervisor notifySwiftEvent drains responses and destroys timed-out requests', async () => {
+  const { notifySwiftEvent } = await import('./ios-node-supervisor.mjs');
+  let mode = 'normal';
+  let normalFinished = false;
+  let hungClosed = false;
+
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (mode === 'normal') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, pad: 'x'.repeat(32768) }));
+        res.on('finish', () => {
+          normalFinished = true;
+        });
+      } else {
+        req.on('close', () => {
+          hungClosed = true;
+        });
+        // Intentionally never respond to trigger timeout destruction
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    mode = 'normal';
+    const req1 = notifySwiftEvent('test_event', { ok: true }, { port, token: 'tok', timeoutMs: 2_000 });
+    await new Promise((resolve) => {
+      req1.on('close', resolve);
+    });
+    assert.equal(normalFinished, true);
+
+    mode = 'hang';
+    const req2 = notifySwiftEvent('hung_event', { ok: true }, { port, token: 'tok', timeoutMs: 120 });
+    await new Promise((resolve) => {
+      req2.on('close', resolve);
+    });
+    assert.equal(req2.destroyed, true);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(hungClosed, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('build-ios-runtime-bundle.sh --thin rejects lock overrides before touching output directory', () => {
+  const script = path.join(repoRoot, 'runtime', 'scripts', 'build-ios-runtime-bundle.sh');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-thin-guard-'));
+  try {
+    const cases = [
+      { env: { DSH_VERSION: '99.99.99' }, args: ['--thin'], expect: /cannot override dshVersion/ },
+      { env: { NODE_VERSION: '99.99.99' }, args: ['--thin'], expect: /cannot override nodeVersion/ },
+      { env: { ALPINE_VERSION: '99.99.99' }, args: ['--thin'], expect: /cannot override alpineVersion/ },
+      { env: {}, args: ['--thin', '--runtime-tag', 'ios-runtime-arm64-r999'], expect: /cannot override runtimeTag/ },
+    ];
+    for (const [idx, item] of cases.entries()) {
+      const outDir = path.join(tmp, `must-not-exist-${idx}`);
+      const res = spawnSync('bash', [script, ...item.args, '--out', outDir], {
+        env: { PATH: process.env.PATH, ...item.env },
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      assert.ifError(res.error);
+      assert.equal(res.status, 1, res.stdout + res.stderr);
+      assert.match(res.stderr, item.expect);
+      assert.equal(fs.existsSync(outDir), false, 'must reject before creating output dir');
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

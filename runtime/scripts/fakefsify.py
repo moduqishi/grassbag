@@ -45,7 +45,6 @@ def build_fakefs(tar_path: Path, out_dir: Path, overlay_dir: Path | None = None)
     try:
         cur = conn.cursor()
         cur.execute("PRAGMA journal_mode=DELETE;")
-        cur.execute("BEGIN;")
         cur.executescript(
             """
             CREATE TABLE meta (id INTEGER UNIQUE DEFAULT 0, db_inode INTEGER);
@@ -56,6 +55,7 @@ def build_fakefs(tar_path: Path, out_dir: Path, overlay_dir: Path | None = None)
             PRAGMA user_version=3;
             """
         )
+        cur.execute("BEGIN;")
 
         seen_paths: dict[str, int] = {}
 
@@ -106,10 +106,14 @@ def build_fakefs(tar_path: Path, out_dir: Path, overlay_dir: Path | None = None)
 
                 if member.islnk():
                     target_guest = normalize_guest_path(member.linkname)
-                    if target_guest is None or target_guest not in seen_paths:
+                    if target_guest is None or target_guest not in seen_paths or target_guest == guest_path:
                         continue
                     src_host = data_dir / target_guest.lstrip("/")
-                    if host_path.exists():
+                    if not src_host.exists() or src_host.is_dir():
+                        continue
+                    if host_path.is_dir() and not host_path.is_symlink():
+                        shutil.rmtree(host_path)
+                    elif host_path.exists() or host_path.is_symlink():
                         host_path.unlink()
                     os.link(src_host, host_path)
                     cur.execute(
@@ -167,6 +171,10 @@ def build_fakefs(tar_path: Path, out_dir: Path, overlay_dir: Path | None = None)
                     record_stat_and_path(guest_path, stat_mod.S_IFREG | perm, 0, 0, 0)
 
         conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 

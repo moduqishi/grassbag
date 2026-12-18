@@ -16981,6 +16981,10 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                       color: t.fill1,
                       shape: RoundedSuperellipseBorder(
                         borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: Colors.white.withValues(alpha: t.isDark ? 0.12 : 0.65),
+                          width: 0.55,
+                        ),
                       ),
                     ),
                     child: Column(
@@ -16998,14 +17002,18 @@ class _MarkdownImageCardState extends ConsumerState<_MarkdownImageCard> {
                             ),
                           )
                         else
-                          GrassBagActivityIndicator(radius: 9, color: t.text3),
-                        const SizedBox(height: 7),
+                          GrassBagActivityIndicator(
+                            radius: 9.5,
+                            color: t.text2.withValues(alpha: t.isDark ? 0.85 : 0.78),
+                          ),
+                        const SizedBox(height: 8),
                         Text(
                           pct != null ? '加载图片 ${(pct * 100).round()}%' : '加载图片中…',
                           style: TextStyle(
                             fontSize: 11,
+                            fontWeight: FontWeight.w500,
                             fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.text3,
+                            color: t.text2.withValues(alpha: t.isDark ? 0.82 : 0.78),
                           ),
                         ),
                       ],

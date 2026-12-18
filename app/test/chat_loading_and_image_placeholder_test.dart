@@ -484,7 +484,7 @@ void main() {
   for (final brightness in [Brightness.light, Brightness.dark]) {
     final mode = brightness == Brightness.dark ? 'dark' : 'light';
 
-    testWidgets('Chat cold loading state ($mode) uses frameless spinner without gray bars',
+    testWidgets('Chat cold loading skeleton ($mode) renders liquid glass shimmer sweep',
         (tester) async {
       _configurePhoneViewport(tester);
       final container = ProviderContainer();
@@ -500,8 +500,9 @@ void main() {
           brightness: brightness,
         ),
       );
-      await tester.pump(const Duration(milliseconds: 500));
-      await tester.pump(const Duration(milliseconds: 250));
+      // Wait for stage transition and land mid-sweep so luminous shimmer glides across bubbles.
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.pump(const Duration(milliseconds: 560));
 
       expect(tester.takeException(), isNull);
       final stageFinder = find.byKey(const ValueKey('loading-chat-stage'));
@@ -514,22 +515,48 @@ void main() {
         );
         expect(spinnerFinder, findsOneWidget);
         final spinner = tester.widget<GrassBagActivityIndicator>(spinnerFinder);
-        expect(spinner.radius, 13.0);
+        expect(spinner.radius, 7.0);
 
-        // Zero gray-bar StadiumBorder placeholders and zero AnimatedBuilder skeleton loop.
+        expect(
+          find.descendant(of: stageFinder, matching: find.byType(AnimatedBuilder)),
+          findsWidgets,
+        );
+
         final containers = tester.widgetList<Container>(
           find.descendant(of: stageFinder, matching: find.byType(Container)),
         );
+        int shimmerShapes = 0;
+        int userBubbles = 0;
+        int aiLines = 0;
+        int tiltedSweeps = 0;
         for (final c in containers) {
           final dec = c.decoration;
-          if (dec is ShapeDecoration) {
-            expect(dec.shape, isNot(isA<StadiumBorder>()));
+          if (dec is ShapeDecoration && dec.gradient is LinearGradient) {
+            shimmerShapes++;
+            final g = dec.gradient! as LinearGradient;
+            if (g.begin != Alignment.topCenter || g.end != Alignment.bottomCenter) {
+              tiltedSweeps++;
+              expect(g.colors.length, 5);
+            }
+            if (dec.shape is RoundedSuperellipseBorder) {
+              final r = dec.shape as RoundedSuperellipseBorder;
+              expect(r.side.width, greaterThan(0));
+              if (c.constraints?.maxHeight == 40 || c.constraints?.maxHeight == 36) {
+                userBubbles++;
+              }
+            } else if (dec.shape is StadiumBorder) {
+              final s = dec.shape as StadiumBorder;
+              expect(s.side.width, greaterThan(0));
+              if (c.constraints?.maxHeight == 12.5) {
+                aiLines++;
+              }
+            }
           }
         }
-        expect(
-          find.descendant(of: stageFinder, matching: find.byType(AnimatedBuilder)),
-          findsNothing,
-        );
+        expect(userBubbles, 2);
+        expect(aiLines, 5);
+        expect(shimmerShapes, greaterThanOrEqualTo(9));
+        expect(tiltedSweeps, greaterThan(0));
 
         final semanticsWidget = tester.widget<Semantics>(
           find.descendant(
@@ -544,9 +571,11 @@ void main() {
 
       await _maybeSaveScreenshot(tester, boundaryKey, '$prefix-chat-loading-$mode.png');
 
+      // Clean unmount/dispose with zero active ticker leaks.
       await tester.pumpWidget(const SizedBox.shrink());
       container.dispose();
       await tester.pump(const Duration(seconds: 1));
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('Inline markdown image placeholder ($mode) uses calm solid fill1 surface',
@@ -594,6 +623,8 @@ void main() {
               expect(dec.gradient, isNull);
               expect(dec.color, t.fill1);
               expect(dec.shape, isA<RoundedSuperellipseBorder>());
+              final shape = dec.shape as RoundedSuperellipseBorder;
+              expect(shape.side.width, closeTo(0.55, 0.01));
             } else {
               fail('Unexpected placeholder decoration: $dec');
             }
@@ -612,7 +643,8 @@ void main() {
   }
 
   if (!isBeforeCapture) {
-    testWidgets('Chat cold loading pauses spinner when reduceMotion is enabled', (tester) async {
+    testWidgets('Chat cold loading pauses shimmer and spinner when reduceMotion is enabled',
+        (tester) async {
       _configurePhoneViewport(tester);
       final container = ProviderContainer();
       final ctrl = container.read(appProvider.notifier);
@@ -639,9 +671,28 @@ void main() {
       );
       expect(cupertinoSpinner.animating, isFalse);
 
+      // Verify static calm glass gradient (no active tilted sweep wave).
+      final containers = tester.widgetList<Container>(
+        find.descendant(of: stageFinder, matching: find.byType(Container)),
+      );
+      for (final c in containers) {
+        final dec = c.decoration;
+        if (dec is ShapeDecoration && dec.gradient is LinearGradient) {
+          final g = dec.gradient! as LinearGradient;
+          expect(g.begin, Alignment.topCenter);
+          expect(g.end, Alignment.bottomCenter);
+        }
+      }
+
+      // Switching away from loading state disposes AnimationController cleanly.
+      ctrl.state = ctrl.state.copyWith(loadingSession: false);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const ValueKey('loading-chat-stage')), findsNothing);
+
       await tester.pumpWidget(const SizedBox.shrink());
       container.dispose();
       await tester.pump(const Duration(seconds: 1));
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('Inline markdown image placeholder pauses spinner when reduceMotion is enabled',

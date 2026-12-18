@@ -7279,7 +7279,7 @@ class _ChatCanvasArea extends ConsumerWidget {
             ),
           ),
           child: showLoading
-              ? _ChatLoadingState(
+              ? _ChatLoadingSkeleton(
                   key: const ValueKey('loading-chat-stage'),
                   topPad: listTopPad,
                   bottomPad: baseComposerBottom + composerHeightNotifier.value,
@@ -9806,15 +9806,16 @@ class _PendingInboxBannerPill extends ConsumerWidget {
   }
 }
 
-/// Frameless Apple-native open-canvas loading state while cold-loading a
-/// conversation's turn history (aligned with [GrassBagFeatureSkeletonList]).
+/// Refined Apple iOS 27 Liquid Glass skeleton while cold-loading a conversation's
+/// turn history.
 ///
-/// Renders a centered [GrassBagActivityIndicator] (`radius: 13`) directly over
-/// the open atmospheric canvas with zero gray-bar skeleton chrome, zero card
-/// frame, zero independent [AnimationController], an accessible [Semantics]
-/// live region, and automatic `reduceMotion` pause.
-class _ChatLoadingState extends StatelessWidget {
-  const _ChatLoadingState({
+/// Renders a calm, airy 2-group conversation rhythm (right-aligned tinted glass
+/// user capsules + left-aligned frosted AI response rows with hairline `0.55px`
+/// inner specular rims) swept by a single-controller staggered luminous shimmer
+/// wave. Automatically pauses its ticker and renders a calm static glass state
+/// when `reduceMotion`, off-route, or disabled [TickerMode] is active.
+class _ChatLoadingSkeleton extends StatefulWidget {
+  const _ChatLoadingSkeleton({
     super.key,
     required this.topPad,
     required this.bottomPad,
@@ -9824,34 +9825,306 @@ class _ChatLoadingState extends StatelessWidget {
   final double bottomPad;
 
   @override
+  State<_ChatLoadingSkeleton> createState() => _ChatLoadingSkeletonState();
+}
+
+class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1650),
+  );
+  bool _running = false;
+
+  void _syncAnim() {
+    final shouldRun = TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.of(context)?.isCurrent ?? true) &&
+        !GrassBagMotion.reduceMotion(context) &&
+        !MediaQuery.disableAnimationsOf(context);
+    if (shouldRun && !_running) {
+      _running = true;
+      _ctrl.repeat();
+    } else if (!shouldRun && _running) {
+      _running = false;
+      _ctrl.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnim();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  LinearGradient _liquidGlassSweepGradient({
+    required Color base,
+    required Color edgeSheen,
+    required Color peak,
+    required double progress,
+    required double phase,
+    required bool animated,
+  }) {
+    if (!animated) {
+      return LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [
+          Color.lerp(base, edgeSheen, 0.22)!,
+          base,
+        ],
+      );
+    }
+    final local = (progress - phase) % 1.0;
+    const sweepWindow = 0.72;
+    if (local > sweepWindow) {
+      return LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [
+          Color.lerp(base, edgeSheen, 0.16)!,
+          base,
+        ],
+      );
+    }
+    final t = Curves.easeInOutCubic.transform((local / sweepWindow).clamp(0.0, 1.0));
+    final cx = -1.65 + t * 3.30;
+    const halfSpan = 0.82;
+    return LinearGradient(
+      begin: Alignment(cx - halfSpan, -0.22),
+      end: Alignment(cx + halfSpan, 0.22),
+      colors: [
+        base,
+        edgeSheen,
+        peak,
+        edgeSheen,
+        base,
+      ],
+      stops: const [0.0, 0.30, 0.50, 0.70, 1.0],
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final spinnerColor = t.text2.withValues(alpha: t.isDark ? 0.86 : 0.72);
+    final isDark = t.isDark;
+
+    // Luminous translucent neutral frosted glass (never muddy flat gray).
+    final aiBase = isDark
+        ? Color.alphaBlend(t.primary.withValues(alpha: 0.04), Colors.white.withValues(alpha: 0.068))
+        : Color.alphaBlend(t.primary.withValues(alpha: 0.045), Colors.white.withValues(alpha: 0.60));
+    final aiEdge = isDark
+        ? Color.lerp(Colors.white, t.primary, 0.24)!.withValues(alpha: 0.15)
+        : Color.lerp(Colors.white, t.primary, 0.10)!.withValues(alpha: 0.82);
+    final aiPeak = isDark
+        ? Colors.white.withValues(alpha: 0.26)
+        : Colors.white.withValues(alpha: 0.96);
+    final aiRim = Colors.white.withValues(alpha: isDark ? 0.14 : 0.82);
+    final aiShadows = <BoxShadow>[
+      BoxShadow(
+        color: isDark
+            ? Colors.black.withValues(alpha: 0.14)
+            : t.primary.withValues(alpha: 0.055),
+        blurRadius: 8,
+        offset: const Offset(0, 2),
+      ),
+    ];
+
+    // Whisper-soft primary-tinted liquid glass user capsules.
+    final userBase = isDark
+        ? Color.alphaBlend(t.primary.withValues(alpha: 0.20), Colors.white.withValues(alpha: 0.06))
+        : Color.alphaBlend(t.primary.withValues(alpha: 0.13), Colors.white.withValues(alpha: 0.54));
+    final userEdge = isDark
+        ? Color.lerp(Colors.white, t.primary, 0.30)!.withValues(alpha: 0.29)
+        : Color.lerp(Colors.white, t.primary, 0.22)!.withValues(alpha: 0.78);
+    final userPeak = isDark
+        ? Color.lerp(Colors.white, t.primary, 0.14)!.withValues(alpha: 0.38)
+        : Colors.white.withValues(alpha: 0.92);
+    final userRim = Colors.white.withValues(alpha: isDark ? 0.22 : 0.80);
+    final userShadows = <BoxShadow>[
+      BoxShadow(
+        color: t.primary.withValues(alpha: isDark ? 0.12 : 0.08),
+        blurRadius: 12,
+        offset: const Offset(0, 3),
+      ),
+    ];
+
+    const userTailRadius = BorderRadius.only(
+      topLeft: Radius.circular(20),
+      topRight: Radius.circular(20),
+      bottomLeft: Radius.circular(20),
+      bottomRight: Radius.circular(7),
+    );
+
+    final staticFooter = ExcludeSemantics(
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GrassBagActivityIndicator(
+            radius: 7.0,
+            color: t.text2.withValues(alpha: isDark ? 0.80 : 0.70),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '正在加载对话历史…',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: t.text3.withValues(alpha: isDark ? 0.82 : 0.88),
+            ),
+          ),
+        ],
+      ),
+    );
+
     return Semantics(
       label: '正在加载对话历史',
       liveRegion: true,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(20, topPad + 16, 20, bottomPad + 16),
+        padding: EdgeInsets.fromLTRB(22, widget.topPad + 16, 22, widget.bottomPad + 16),
         child: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              GrassBagActivityIndicator(
-                radius: 13.0,
-                color: spinnerColor,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 660),
+            child: RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _ctrl,
+                child: staticFooter,
+                builder: (_, footer) {
+                  final p = _ctrl.value;
+                  Widget aiBar(double widthFactor, double height, double phase) =>
+                      FractionallySizedBox(
+                        widthFactor: widthFactor,
+                        child: Container(
+                          height: height,
+                          decoration: ShapeDecoration(
+                            gradient: _liquidGlassSweepGradient(
+                              base: aiBase,
+                              edgeSheen: aiEdge,
+                              peak: aiPeak,
+                              progress: p,
+                              phase: phase,
+                              animated: _running,
+                            ),
+                            shape: StadiumBorder(
+                              side: BorderSide(color: aiRim, width: 0.6),
+                            ),
+                            shadows: aiShadows,
+                          ),
+                        ),
+                      );
+
+                  Widget userBubble(double width, double height, double phase) => Align(
+                        alignment: Alignment.centerRight,
+                        child: Container(
+                          width: width,
+                          height: height,
+                          decoration: ShapeDecoration(
+                            gradient: _liquidGlassSweepGradient(
+                              base: userBase,
+                              edgeSheen: userEdge,
+                              peak: userPeak,
+                              progress: p,
+                              phase: phase,
+                              animated: _running,
+                            ),
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: userTailRadius,
+                              side: BorderSide(color: userRim, width: 0.6),
+                            ),
+                            shadows: userShadows,
+                          ),
+                        ),
+                      );
+
+                  Widget aiHeader(double labelWidth, double phase) => Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 19,
+                            height: 19,
+                            alignment: Alignment.center,
+                            decoration: ShapeDecoration(
+                              gradient: _liquidGlassSweepGradient(
+                                base: userBase,
+                                edgeSheen: userEdge,
+                                peak: userPeak,
+                                progress: p,
+                                phase: phase,
+                                animated: _running,
+                              ),
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: BorderRadius.circular(6.5),
+                                side: BorderSide(color: userRim, width: 0.55),
+                              ),
+                            ),
+                            child: Icon(
+                              CupertinoIcons.sparkles,
+                              size: 10,
+                              color: t.primary.withValues(alpha: isDark ? 0.78 : 0.72),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            width: labelWidth,
+                            height: 10.5,
+                            decoration: ShapeDecoration(
+                              gradient: _liquidGlassSweepGradient(
+                                base: aiBase,
+                                edgeSheen: aiEdge,
+                                peak: aiPeak,
+                                progress: p,
+                                phase: phase + 0.02,
+                                animated: _running,
+                              ),
+                              shape: StadiumBorder(
+                                side: BorderSide(color: aiRim, width: 0.55),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+
+                  return Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      ExcludeSemantics(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            userBubble(204, 40, 0.00),
+                            const SizedBox(height: 18),
+                            Align(alignment: Alignment.centerLeft, child: aiHeader(96, 0.06)),
+                            const SizedBox(height: 10),
+                            Align(alignment: Alignment.centerLeft, child: aiBar(0.78, 12.5, 0.10)),
+                            const SizedBox(height: 10),
+                            Align(alignment: Alignment.centerLeft, child: aiBar(0.90, 12.5, 0.14)),
+                            const SizedBox(height: 10),
+                            Align(alignment: Alignment.centerLeft, child: aiBar(0.54, 12.5, 0.18)),
+                            const SizedBox(height: 26),
+                            userBubble(148, 36, 0.22),
+                            const SizedBox(height: 18),
+                            Align(alignment: Alignment.centerLeft, child: aiHeader(78, 0.26)),
+                            const SizedBox(height: 10),
+                            Align(alignment: Alignment.centerLeft, child: aiBar(0.84, 12.5, 0.30)),
+                            const SizedBox(height: 10),
+                            Align(alignment: Alignment.centerLeft, child: aiBar(0.60, 12.5, 0.34)),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 28),
+                      Center(child: footer!),
+                    ],
+                  );
+                },
               ),
-              const SizedBox(height: 12),
-              ExcludeSemantics(
-                child: Text(
-                  '正在加载对话历史…',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                    color: t.text3.withValues(alpha: t.isDark ? 0.82 : 0.88),
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),

@@ -32,11 +32,99 @@ private func gbAppearance(isDark: Bool?) -> NSAppearance? {
   return NSAppearance(named: isDark ? .darkAqua : .aqua)
 }
 
+private func gbClearMethodChannel(_ channel: FlutterMethodChannel) {
+  if Thread.isMainThread {
+    channel.setMethodCallHandler(nil)
+  } else {
+    DispatchQueue.main.async {
+      channel.setMethodCallHandler(nil)
+    }
+  }
+}
+
 // MARK: - Native AppKit PlatformViews (Apple Native Controls & Liquid Glass)
 
-private final class PassiveGlassContainerView: NSView {
+private final class MacGlassContainerView: NSView {
+  private let channel: FlutterMethodChannel
+  private var currentView: NSView?
+
+  init(viewId: Int64, messenger: FlutterBinaryMessenger, args: [String: Any]) {
+    self.channel = FlutterMethodChannel(
+      name: "dev.grassbag/native_glass_\(viewId)",
+      binaryMessenger: messenger
+    )
+    super.init(frame: .zero)
+    wantsLayer = true
+    applyParams(args)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      if call.method == "update", let dict = call.arguments as? [String: Any] {
+        self.applyParams(dict)
+        result(true)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  deinit {
+    gbClearMethodChannel(channel)
+  }
+
   override func hitTest(_ point: NSPoint) -> NSView? {
     return nil
+  }
+
+  func applyParams(_ dict: [String: Any]) {
+    let elevated = (dict["elevated"] as? Bool) ?? false
+    let isDark = dict["isDark"] as? Bool
+    let radius = CGFloat((dict["borderRadius"] as? NSNumber)?.doubleValue ?? 22.0)
+    let tintArgb = (dict["tintArgb"] as? NSNumber)?.intValue
+
+    appearance = gbAppearance(isDark: isDark)
+
+    #if compiler(>=6.2)
+    if #available(macOS 26.0, *) {
+      let glassView: NSGlassEffectView
+      if let existing = currentView as? NSGlassEffectView {
+        glassView = existing
+      } else {
+        currentView?.removeFromSuperview()
+        let created = NSGlassEffectView(frame: bounds)
+        created.autoresizingMask = [.width, .height]
+        addSubview(created)
+        currentView = created
+        glassView = created
+      }
+      glassView.style = elevated ? .regular : .clear
+      glassView.cornerRadius = radius
+      glassView.tintColor = gbColorFromArgb(tintArgb)
+      return
+    }
+    #endif
+    let fxView: NSVisualEffectView
+    if let existing = currentView as? NSVisualEffectView {
+      fxView = existing
+    } else {
+      currentView?.removeFromSuperview()
+      let created = NSVisualEffectView(frame: bounds)
+      created.autoresizingMask = [.width, .height]
+      created.wantsLayer = true
+      addSubview(created)
+      currentView = created
+      fxView = created
+    }
+    fxView.material = elevated ? .headerView : .hudWindow
+    fxView.blendingMode = .withinWindow
+    fxView.state = .active
+    fxView.layer?.cornerRadius = radius
+    fxView.layer?.cornerCurve = .continuous
+    fxView.layer?.masksToBounds = true
   }
 }
 
@@ -53,71 +141,11 @@ final class GrassBagMacNativeGlassFactory: NSObject, FlutterPlatformViewFactory 
   }
 
   func create(withViewIdentifier viewId: Int64, arguments args: Any?) -> NSView {
-    let container = PassiveGlassContainerView(frame: .zero)
-    container.wantsLayer = true
-    let channel = FlutterMethodChannel(
-      name: "dev.grassbag/native_glass_\(viewId)",
-      binaryMessenger: messenger
+    return MacGlassContainerView(
+      viewId: viewId,
+      messenger: messenger,
+      args: (args as? [String: Any]) ?? [:]
     )
-    var currentView: NSView?
-
-    func applyParams(_ dict: [String: Any]) {
-      let elevated = (dict["elevated"] as? Bool) ?? false
-      let isDark = dict["isDark"] as? Bool
-      let radius = CGFloat((dict["borderRadius"] as? NSNumber)?.doubleValue ?? 22.0)
-      let tintArgb = (dict["tintArgb"] as? NSNumber)?.intValue
-
-      container.appearance = gbAppearance(isDark: isDark)
-
-      #if compiler(>=6.2)
-      if #available(macOS 26.0, *) {
-        let glassView: NSGlassEffectView
-        if let existing = currentView as? NSGlassEffectView {
-          glassView = existing
-        } else {
-          currentView?.removeFromSuperview()
-          let created = NSGlassEffectView(frame: container.bounds)
-          created.autoresizingMask = [.width, .height]
-          container.addSubview(created)
-          currentView = created
-          glassView = created
-        }
-        glassView.style = elevated ? .regular : .clear
-        glassView.cornerRadius = radius
-        glassView.tintColor = gbColorFromArgb(tintArgb)
-        return
-      }
-      #endif
-      let fxView: NSVisualEffectView
-      if let existing = currentView as? NSVisualEffectView {
-        fxView = existing
-      } else {
-        currentView?.removeFromSuperview()
-        let created = NSVisualEffectView(frame: container.bounds)
-        created.autoresizingMask = [.width, .height]
-        created.wantsLayer = true
-        container.addSubview(created)
-        currentView = created
-        fxView = created
-      }
-      fxView.material = elevated ? .headerView : .hudWindow
-      fxView.blendingMode = .withinWindow
-      fxView.state = .active
-      fxView.layer?.cornerRadius = radius
-      fxView.layer?.cornerCurve = .continuous
-      fxView.layer?.masksToBounds = true
-    }
-
-    applyParams((args as? [String: Any]) ?? [:])
-    channel.setMethodCallHandler { call, result in
-      if call.method == "update", let dict = call.arguments as? [String: Any] {
-        applyParams(dict)
-        result(true)
-      } else {
-        result(FlutterMethodNotImplemented)
-      }
-    }
-    return container
   }
 }
 
@@ -142,8 +170,12 @@ private final class MacSwitchContainerView: NSView {
     ])
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
@@ -152,6 +184,10 @@ private final class MacSwitchContainerView: NSView {
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  deinit {
+    gbClearMethodChannel(channel)
+  }
 
   func applyParams(_ dict: [String: Any]) {
     suppressCallback = true
@@ -230,8 +266,12 @@ private final class MacSliderContainerView: NSView {
     ])
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
@@ -240,6 +280,10 @@ private final class MacSliderContainerView: NSView {
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  deinit {
+    gbClearMethodChannel(channel)
+  }
 
   private func snappedValue(_ raw: Double) -> Double {
     let minV = slider.minValue
@@ -325,8 +369,12 @@ private final class MacSegmentedContainerView: NSView {
     ])
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
@@ -335,6 +383,10 @@ private final class MacSegmentedContainerView: NSView {
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  deinit {
+    gbClearMethodChannel(channel)
+  }
 
   func applyParams(_ dict: [String: Any]) {
     suppressCallback = true
@@ -391,11 +443,62 @@ private final class MacMenuActionTarget: NSObject {
 
 // MARK: - Local PTY Session (macOS)
 
+private final class PtyFdBox {
+  private let lock = NSLock()
+  private var fd: Int32
+  private var closed = false
+
+  init(fd: Int32) {
+    self.fd = fd
+  }
+
+  var isClosed: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return closed || fd < 0
+  }
+
+  func markClosing() {
+    lock.lock()
+    closed = true
+    lock.unlock()
+  }
+
+  func withOpenFd<T>(_ body: (Int32) -> T) -> T? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !closed, fd >= 0 else { return nil }
+    return body(fd)
+  }
+
+  func closeFdIfNeeded() {
+    lock.lock()
+    let toClose = fd
+    fd = -1
+    closed = true
+    lock.unlock()
+    if toClose >= 0 {
+      Darwin.close(toClose)
+    }
+  }
+}
+
 private final class MacLocalPtySession {
   let tabId: String
-  let masterFd: Int32
-  let process: Process
-  let readSource: DispatchSourceRead
+  let cwdPath: String
+  let childPid: pid_t
+
+  private let fdBox: PtyFdBox
+  private let readQueue: DispatchQueue
+  private let writeQueue: DispatchQueue
+  private let stateLock = NSLock()
+  private var readSource: DispatchSourceRead?
+  private var processSource: DispatchSourceProcess?
+  private var childReaped = false
+  private var suppressExitCallback = false
+  private var exitReported = false
+  private let onData: (String) -> Void
+  private let onExit: (Int32) -> Void
 
   init(
     tabId: String,
@@ -406,79 +509,323 @@ private final class MacLocalPtySession {
     onExit: @escaping (Int32) -> Void
   ) throws {
     self.tabId = tabId
+    self.onData = onData
+    self.onExit = onExit
+
+    let defaultShell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    let shellPath = FileManager.default.isExecutableFile(atPath: defaultShell) ? defaultShell : "/bin/zsh"
+
+    let resolvedCwd: String
+    if let cwd = cwd, !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd) {
+      resolvedCwd = cwd
+    } else {
+      resolvedCwd = FileManager.default.homeDirectoryForCurrentUser.path
+    }
+    self.cwdPath = resolvedCwd
+
+    var env = ProcessInfo.processInfo.environment
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
+
+    // Pre-allocate all C buffers before forkpty so the child branch executes
+    // only async-signal-safe syscalls without Swift runtime/ARC/heap access.
+    guard let execPathC = strdup(shellPath), let cwdC = strdup(resolvedCwd) else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
+    }
+    defer {
+      free(execPathC)
+      free(cwdC)
+    }
+
+    let argvStrings = [shellPath, "-l"]
+    let argvBuf = UnsafeMutableBufferPointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: argvStrings.count + 1)
+    for (i, item) in argvStrings.enumerated() {
+      argvBuf[i] = strdup(item)
+    }
+    argvBuf[argvStrings.count] = nil
+    defer {
+      for ptr in argvBuf {
+        if let p = ptr { free(p) }
+      }
+      argvBuf.deallocate()
+    }
+
+    let envStrings = env.map { "\($0.key)=\($0.value)" }
+    let envpBuf = UnsafeMutableBufferPointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: envStrings.count + 1)
+    for (i, item) in envStrings.enumerated() {
+      envpBuf[i] = strdup(item)
+    }
+    envpBuf[envStrings.count] = nil
+    defer {
+      for ptr in envpBuf {
+        if let p = ptr { free(p) }
+      }
+      envpBuf.deallocate()
+    }
+
+    var rl = rlimit()
+    let maxCloseFd: Int32
+    if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
+      maxCloseFd = Int32(min(rl.rlim_cur, 4096))
+    } else {
+      maxCloseFd = 1024
+    }
+
     var master: Int32 = -1
-    var slave: Int32 = -1
     var win = winsize(
       ws_row: UInt16(clamping: max(10, rows)),
       ws_col: UInt16(clamping: max(20, cols)),
       ws_xpixel: 0,
       ws_ypixel: 0
     )
-    guard openpty(&master, &slave, nil, nil, &win) == 0 else {
-      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+
+    // forkpty calls openpty + fork + login_tty (setsid + TIOCSCTTY + dup2)
+    // so the child shell becomes session leader with a real controlling TTY.
+    let pid = forkpty(&master, nil, nil, &win)
+    if pid == 0 {
+      _ = Darwin.chdir(cwdC)
+      Darwin.signal(SIGPIPE, SIG_DFL)
+      var fd: Int32 = 3
+      while fd < maxCloseFd {
+        _ = Darwin.close(fd)
+        fd &+= 1
+      }
+      Darwin.execve(execPathC, argvBuf.baseAddress, envpBuf.baseAddress)
+      Darwin._exit(127)
     }
-    self.masterFd = master
-
-    let proc = Process()
-    let defaultShell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-    proc.executableURL = URL(fileURLWithPath: FileManager.default.isExecutableFile(atPath: defaultShell) ? defaultShell : "/bin/zsh")
-    proc.arguments = ["-l"]
-    if let cwd = cwd, !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd) {
-      proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-    } else {
-      proc.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+    guard pid > 0, master >= 0 else {
+      let err = errno
+      if master >= 0 {
+        Darwin.close(master)
+      }
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
     }
-    var env = ProcessInfo.processInfo.environment
-    env["TERM"] = "xterm-256color"
-    env["COLORTERM"] = "truecolor"
-    env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
-    proc.environment = env
 
-    let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
-    proc.standardInput = slaveHandle
-    proc.standardOutput = slaveHandle
-    proc.standardError = slaveHandle
-    self.process = proc
+    let fdFlags = fcntl(master, F_GETFD)
+    if fdFlags >= 0 {
+      _ = fcntl(master, F_SETFD, fdFlags | FD_CLOEXEC)
+    }
+    let flFlags = fcntl(master, F_GETFL)
+    if flFlags >= 0 {
+      _ = fcntl(master, F_SETFL, flFlags | O_NONBLOCK)
+    }
 
-    let flags = fcntl(master, F_GETFL)
-    _ = fcntl(master, F_SETFL, flags | O_NONBLOCK)
+    self.childPid = pid
+    let box = PtyFdBox(fd: master)
+    self.fdBox = box
+    let rQueue = DispatchQueue(label: "dev.grassbag.mac.pty.read.\(tabId)", qos: .userInitiated)
+    let wQueue = DispatchQueue(label: "dev.grassbag.mac.pty.write.\(tabId)", qos: .userInitiated)
+    self.readQueue = rQueue
+    self.writeQueue = wQueue
 
-    let src = DispatchSource.makeReadSource(fileDescriptor: master, queue: .global(qos: .userInitiated))
-    src.setEventHandler {
-      var buf = [UInt8](repeating: 0, count: 8192)
-      let n = Darwin.read(master, &buf, buf.count)
+    let rSrc = DispatchSource.makeReadSource(fileDescriptor: master, queue: rQueue)
+    rSrc.setEventHandler { [weak self] in
+      self?.handleReadEvent()
+    }
+    rSrc.setCancelHandler {
+      box.closeFdIfNeeded()
+    }
+    self.readSource = rSrc
+
+    let pSrc = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: rQueue)
+    pSrc.setEventHandler { [weak self] in
+      self?.handleProcessExit()
+    }
+    self.processSource = pSrc
+
+    rSrc.resume()
+    pSrc.resume()
+
+    // Guard against a child that exits before processSource registration completes.
+    rQueue.async { [weak self] in
+      self?.checkAlreadyExited()
+    }
+  }
+
+  deinit {
+    close()
+  }
+
+  private func handleReadEvent() {
+    var dataBytes: [UInt8] = []
+    var buf = [UInt8](repeating: 0, count: 8192)
+    var shouldCancel = false
+    let maxBytesPerEvent = 65536
+
+    while dataBytes.count < maxBytesPerEvent {
+      let readResult: (Int, Int32)? = fdBox.withOpenFd { fd in
+        let n = Darwin.read(fd, &buf, buf.count)
+        return (n, errno)
+      }
+      guard let (n, err) = readResult else {
+        shouldCancel = true
+        break
+      }
       if n > 0 {
-        let text = String(decoding: buf[0..<n], as: UTF8.self)
-        DispatchQueue.main.async { onData(text) }
+        dataBytes.append(contentsOf: buf[0..<n])
+        continue
       }
+      if n == 0 {
+        shouldCancel = true
+        break
+      }
+      if err == EINTR {
+        continue
+      }
+      if err == EAGAIN || err == EWOULDBLOCK {
+        break
+      }
+      // EIO (macOS PTY slave closed) or other unrecoverable read error.
+      shouldCancel = true
+      break
     }
-    src.setCancelHandler {
-      Darwin.close(master)
-    }
-    self.readSource = src
 
-    proc.terminationHandler = { p in
+    if !dataBytes.isEmpty {
+      let text = String(decoding: dataBytes, as: UTF8.self)
+      let callback = onData
       DispatchQueue.main.async {
-        onExit(p.terminationStatus)
+        callback(text)
       }
     }
 
-    do {
-      try proc.run()
-      Darwin.close(slave)
-      src.resume()
-    } catch {
-      Darwin.close(slave)
-      Darwin.close(master)
-      throw error
+    if shouldCancel {
+      cancelReadSource()
+    }
+  }
+
+  private func cancelReadSource() {
+    stateLock.lock()
+    let sourceToCancel = readSource
+    readSource = nil
+    stateLock.unlock()
+
+    fdBox.markClosing()
+    sourceToCancel?.cancel()
+  }
+
+  private func checkAlreadyExited() {
+    stateLock.lock()
+    if childReaped {
+      stateLock.unlock()
+      return
+    }
+    var status: Int32 = 0
+    var r: pid_t = 0
+    repeat {
+      r = waitpid(childPid, &status, WNOHANG)
+    } while r < 0 && errno == EINTR
+    if r == childPid {
+      childReaped = true
+      stateLock.unlock()
+      handleProcessExit(alreadyReapedStatus: status)
+      return
+    }
+    stateLock.unlock()
+  }
+
+  private func handleProcessExit(alreadyReapedStatus: Int32? = nil) {
+    var status: Int32 = alreadyReapedStatus ?? 0
+    if alreadyReapedStatus == nil {
+      stateLock.lock()
+      if childReaped {
+        stateLock.unlock()
+        return
+      }
+      childReaped = true
+      stateLock.unlock()
+
+      while true {
+        let r = waitpid(childPid, &status, 0)
+        if r >= 0 || errno != EINTR { break }
+      }
+    }
+
+    // Drain any buffered output from the PTY before emitting exit.
+    handleReadEvent()
+    cancelReadSource()
+
+    stateLock.lock()
+    let procSrc = processSource
+    processSource = nil
+    let shouldEmit = !suppressExitCallback && !exitReported
+    if shouldEmit {
+      exitReported = true
+    }
+    stateLock.unlock()
+
+    procSrc?.cancel()
+
+    if shouldEmit {
+      let exitCode = Self.decodeExitCode(status)
+      let callback = onExit
+      DispatchQueue.main.async {
+        callback(exitCode)
+      }
+    }
+  }
+
+  private static func decodeExitCode(_ status: Int32) -> Int32 {
+    let sig = status & 0x7F
+    if sig == 0 {
+      return (status >> 8) & 0xFF
+    }
+    return 128 + sig
+  }
+
+  private static func writeAllBytes(_ bytes: [UInt8], fdBox: PtyFdBox) {
+    let total = bytes.count
+    var offset = 0
+    var stallStart: TimeInterval?
+    var backoffUs: useconds_t = 1_000
+    let maxBackoffUs: useconds_t = 10_000
+    let maxStallSeconds: TimeInterval = 5.0
+
+    bytes.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      while offset < total {
+        if fdBox.isClosed { return }
+        let remaining = total - offset
+        let ptr = base.advanced(by: offset)
+        let writeResult: (Int, Int32)? = fdBox.withOpenFd { fd in
+          let n = Darwin.write(fd, ptr, remaining)
+          return (n, errno)
+        }
+        guard let (n, err) = writeResult else { return }
+        if n > 0 {
+          offset += n
+          stallStart = nil
+          backoffUs = 1_000
+          continue
+        }
+        if n < 0 && err == EINTR {
+          continue
+        }
+        if n < 0 && (err == EAGAIN || err == EWOULDBLOCK) {
+          let now = ProcessInfo.processInfo.systemUptime
+          if let start = stallStart {
+            if now - start >= maxStallSeconds {
+              return
+            }
+          } else {
+            stallStart = now
+          }
+          usleep(backoffUs)
+          if backoffUs < maxBackoffUs {
+            backoffUs = min(maxBackoffUs, backoffUs * 2)
+          }
+          continue
+        }
+        return
+      }
     }
   }
 
   func write(_ text: String) {
-    guard let data = text.data(using: .utf8) else { return }
-    data.withUnsafeBytes { rawBuf in
-      guard let base = rawBuf.baseAddress else { return }
-      _ = Darwin.write(masterFd, base, rawBuf.count)
+    let bytes = Array(text.utf8)
+    guard !bytes.isEmpty, !fdBox.isClosed else { return }
+    writeQueue.async { [fdBox] in
+      Self.writeAllBytes(bytes, fdBox: fdBox)
     }
   }
 
@@ -489,19 +836,99 @@ private final class MacLocalPtySession {
       ws_xpixel: 0,
       ws_ypixel: 0
     )
-    _ = ioctl(masterFd, TIOCSWINSZ, &win)
+    _ = fdBox.withOpenFd { fd in
+      ioctl(fd, TIOCSWINSZ, &win)
+    }
   }
 
   func signal(_ name: String) {
-    guard process.isRunning else { return }
-    let sig: Int32 = (name == "SIGINT") ? SIGINT : SIGTERM
-    kill(process.processIdentifier, sig)
+    stateLock.lock()
+    let alive = !childReaped
+    stateLock.unlock()
+    guard alive else { return }
+
+    let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    let sig: Int32
+    switch normalized {
+    case "SIGINT", "INT":
+      sig = SIGINT
+    case "SIGKILL", "KILL":
+      sig = SIGKILL
+    case "SIGHUP", "HUP":
+      sig = SIGHUP
+    case "SIGQUIT", "QUIT":
+      sig = SIGQUIT
+    case "SIGTSTP", "TSTP":
+      sig = SIGTSTP
+    case "SIGCONT", "CONT":
+      sig = SIGCONT
+    case "SIGTERM", "TERM":
+      sig = SIGTERM
+    default:
+      sig = SIGTERM
+    }
+
+    let fg = fdBox.withOpenFd { fd -> pid_t in
+      tcgetpgrp(fd)
+    } ?? -1
+
+    if fg > 0, Darwin.kill(-fg, sig) == 0 {
+      return
+    }
+    if Darwin.kill(-childPid, sig) == 0 {
+      return
+    }
+    if Darwin.kill(childPid, sig) == 0 {
+      return
+    }
+    if sig == SIGINT {
+      write("\u{03}")
+    }
   }
 
   func close() {
-    readSource.cancel()
-    if process.isRunning {
-      process.terminate()
+    stateLock.lock()
+    suppressExitCallback = true
+    let readSrc = readSource
+    readSource = nil
+    let procSrc = processSource
+    processSource = nil
+    let pidToReap: pid_t? = childReaped ? nil : childPid
+    if pidToReap != nil {
+      childReaped = true
+    }
+    stateLock.unlock()
+
+    let fg = fdBox.withOpenFd { fd -> pid_t in
+      tcgetpgrp(fd)
+    } ?? -1
+
+    fdBox.markClosing()
+    readSrc?.cancel()
+    procSrc?.cancel()
+
+    if let pid = pidToReap, pid > 0 {
+      if fg > 0 && fg != pid {
+        _ = Darwin.kill(-fg, SIGHUP)
+        _ = Darwin.kill(-fg, SIGTERM)
+      }
+      _ = Darwin.kill(-pid, SIGHUP)
+      _ = Darwin.kill(-pid, SIGTERM)
+      _ = Darwin.kill(pid, SIGTERM)
+      DispatchQueue.global(qos: .utility).async {
+        var status: Int32 = 0
+        for _ in 0..<20 {
+          let r = waitpid(pid, &status, WNOHANG)
+          if r == pid || (r < 0 && errno != EINTR) { return }
+          usleep(50_000)
+        }
+        if fg > 0 && fg != pid {
+          _ = Darwin.kill(-fg, SIGKILL)
+        }
+        _ = Darwin.kill(-pid, SIGKILL)
+        _ = Darwin.kill(pid, SIGKILL)
+        while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+      }
     }
   }
 }
@@ -3357,7 +3784,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         "isPty": true,
         "supportsResize": true,
         "mode": "pty",
-        "cwd": sess.process.currentDirectoryURL?.path ?? FileManager.default.homeDirectoryForCurrentUser.path,
+        "cwd": sess.cwdPath,
       ])
     } catch {
       result([

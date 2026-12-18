@@ -56,6 +56,16 @@ private func gbTopViewController(base: UIViewController? = gbActiveWindow()?.roo
   return base
 }
 
+private func gbClearMethodChannel(_ channel: FlutterMethodChannel) {
+  if Thread.isMainThread {
+    channel.setMethodCallHandler(nil)
+  } else {
+    DispatchQueue.main.async {
+      channel.setMethodCallHandler(nil)
+    }
+  }
+}
+
 // MARK: - Native UIKit PlatformViews (Apple Native Controls & iOS 26 Liquid Glass)
 
 private final class IosNativeGlassPlatformView: NSObject, FlutterPlatformView {
@@ -80,13 +90,21 @@ private final class IosNativeGlassPlatformView: NSObject, FlutterPlatformView {
     super.init()
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  deinit {
+    gbClearMethodChannel(channel)
   }
 
   func view() -> UIView { container }
@@ -159,13 +177,21 @@ private final class IosNativeSwitchPlatformView: NSObject, FlutterPlatformView {
     ])
     applyParams(args, animated: false)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict, animated: true)
+        self.applyParams(dict, animated: true)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  deinit {
+    gbClearMethodChannel(channel)
   }
 
   func view() -> UIView { container }
@@ -238,13 +264,21 @@ private final class IosNativeSliderPlatformView: NSObject, FlutterPlatformView {
     ])
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  deinit {
+    gbClearMethodChannel(channel)
   }
 
   func view() -> UIView { container }
@@ -347,13 +381,21 @@ private final class IosNativeSegmentedPlatformView: NSObject, FlutterPlatformVie
     ])
     applyParams(args)
     channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       if call.method == "update", let dict = call.arguments as? [String: Any] {
-        self?.applyParams(dict)
+        self.applyParams(dict)
         result(true)
       } else {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  deinit {
+    gbClearMethodChannel(channel)
   }
 
   func view() -> UIView { container }

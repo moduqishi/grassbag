@@ -200,6 +200,17 @@ object SafetyGate {
             }
             activeSessionIds.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }
             sessionTurnGrants.entries.removeIf { now - it.value > TURN_WATCHDOG_MS }
+            turnToSessionMap.entries.removeIf { entry ->
+                val tid = entry.key
+                val sid = entry.value
+                if (sid == "__anon__") {
+                    !activeTurnsBySession.containsKey(tid) && !sessionTurnGrants.containsKey(tid)
+                } else {
+                    !activeTurnsBySession.containsKey(sid) &&
+                        !activeSessionIds.containsKey(sid) &&
+                        !sessionTurnGrants.containsKey(sid)
+                }
+            }
             // Only revert ALLOW_TURN -> ASK when an active turn expired OR the idle policy grant itself timed out.
             // Never wipe a freshly selected ALLOW_TURN policy while the user is still in Settings before starting a turn!
             if (activeTurnsBySession.isEmpty() &&

@@ -17,6 +17,7 @@ import android.graphics.drawable.Icon
 import android.os.Bundle
 import android.os.SystemClock
 import android.widget.Toast
+import androidx.core.graphics.createBitmap
 
 /** ShortcutManager launches a pinned shortcut as its publisher. A launcher
  * cannot turn an exported VIEW / SEND intent into a stored-project launch. */
@@ -109,7 +110,7 @@ internal object MiniAppHome {
 
     private fun monogram(label: String, key: String, maxWidth: Int): Icon {
         val size = maxWidth.coerceIn(96, 240)
-        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(size, size)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val edge = size.toFloat()

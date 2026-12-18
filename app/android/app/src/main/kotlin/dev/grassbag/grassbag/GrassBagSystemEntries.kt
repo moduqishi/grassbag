@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
@@ -23,6 +25,7 @@ import android.service.quicksettings.TileService
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.app.RemoteInput
+import androidx.core.content.edit
 import androidx.core.service.quicksettings.PendingIntentActivityWrapper
 import androidx.core.service.quicksettings.TileServiceCompat
 import org.json.JSONArray
@@ -113,17 +116,16 @@ object NativeScheduleAlarmBridge {
             .put("id", cleanId)
             .put("triggerAtMs", triggerAtEpochMs)
             .put("label", label.take(80))
-        sp.edit().putString("sched_$cleanId", entry.toString()).apply()
+        sp.edit { putString("sched_$cleanId", entry.toString()) }
         return scheduleAlarmInternal(appCtx, cleanId, triggerAtEpochMs, label)
     }
 
     fun cancelWakeup(context: Context, id: String): Boolean {
         val cleanId = id.trim().ifEmpty { return false }
         val appCtx = context.applicationContext
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove("sched_$cleanId")
-            .apply()
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            remove("sched_$cleanId")
+        }
         val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         val pi = buildPendingIntent(appCtx, cleanId, "")
         runCatching { am.cancel(pi) }
@@ -163,19 +165,18 @@ object NativeScheduleAlarmBridge {
             }
         }
         if (expired.isNotEmpty()) {
-            val ed = sp.edit()
-            expired.forEach { ed.remove(it) }
-            ed.apply()
+            sp.edit {
+                expired.forEach { remove(it) }
+            }
         }
     }
 
     fun onAlarmFired(context: Context, scheduleId: String, label: String) {
         val appCtx = context.applicationContext
         if (scheduleId.isNotEmpty()) {
-            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .remove("sched_$scheduleId")
-                .apply()
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+                remove("sched_$scheduleId")
+            }
         }
         runCatching {
             GrassBagEngineService.startOrUpdate(
@@ -587,10 +588,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             flags = flags or Document.FLAG_SUPPORTS_WRITE
         }
         if (file.parentFile?.canWrite() == true && file != homeBaseDir() && file != workspaceBaseDir()) {
-            flags = flags or Document.FLAG_SUPPORTS_DELETE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                flags = flags or Document.FLAG_SUPPORTS_RENAME
-            }
+            flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
         }
         result.newRow().apply {
             add(Document.COLUMN_DOCUMENT_ID, docIdForFile(file))
@@ -604,6 +602,16 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
 
     override fun onCreate(): Boolean = true
 
+    private fun availableBytesForDir(dir: File): Long {
+        val sm = context?.getSystemService(StorageManager::class.java)
+        if (sm != null) {
+            runCatching {
+                return sm.getAllocatableBytes(sm.getUuidForPath(dir))
+            }
+        }
+        return runCatching { StatFs(dir.absolutePath).availableBytes }.getOrDefault(0L)
+    }
+
     override fun queryRoots(projection: Array<out String>?): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_ROOT_PROJECTION)
         val ws = workspaceBaseDir()
@@ -616,7 +624,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             add(Root.COLUMN_TITLE, "GrassBag 工作区")
             add(Root.COLUMN_SUMMARY, "/root/workspace")
             add(Root.COLUMN_DOCUMENT_ID, docIdForFile(ws))
-            add(Root.COLUMN_AVAILABLE_BYTES, ws.usableSpace)
+            add(Root.COLUMN_AVAILABLE_BYTES, availableBytesForDir(ws))
         }
         result.newRow().apply {
             add(Root.COLUMN_ROOT_ID, ROOT_ID_HOME)
@@ -626,7 +634,7 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             add(Root.COLUMN_TITLE, "GrassBag 容器主目录")
             add(Root.COLUMN_SUMMARY, "/root")
             add(Root.COLUMN_DOCUMENT_ID, docIdForFile(home))
-            add(Root.COLUMN_AVAILABLE_BYTES, home.usableSpace)
+            add(Root.COLUMN_AVAILABLE_BYTES, availableBytesForDir(home))
         }
         return result
     }

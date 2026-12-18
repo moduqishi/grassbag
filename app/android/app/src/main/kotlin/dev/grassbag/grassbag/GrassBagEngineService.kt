@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.edit
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -337,12 +338,7 @@ class GrassBagEngineService : Service() {
             }
             releaseLocks()
             if (started) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                } else {
-                    @Suppress("DEPRECATION")
-                    runCatching { stopForeground(true) }
-                }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             }
             stopSelf(startId)
             return START_NOT_STICKY
@@ -366,9 +362,7 @@ class GrassBagEngineService : Service() {
         runCatching {
             applicationContext
                 .getSharedPreferences("gb_camera_state", Context.MODE_PRIVATE)
-                .edit()
-                .remove("pending_path")
-                .apply()
+                .edit { remove("pending_path") }
             val subDirs = listOf(
                 "camera",
                 "ephemeral_camera",
@@ -582,7 +576,6 @@ class GrassBagEngineService : Service() {
         private val channelsRegistered = AtomicBoolean(false)
 
         fun registerChannels(ctx: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             if (!channelsRegistered.compareAndSet(false, true)) return
             val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (mgr.getNotificationChannel(ENGINE_CH) == null) {
@@ -671,7 +664,7 @@ class GrassBagEngineService : Service() {
                     forceReleaseWakeLock = forceReleaseWakeLock
                 )
                 lastStartDispatchElapsedMs = nowElapsed
-                val useFgsStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (!serviceActive.get() || !fg)
+                val useFgsStart = !serviceActive.get() || !fg
                 val svcIntent = Intent(ctx, GrassBagEngineService::class.java).apply {
                     putExtra(KEY_GEN, gen)
                     putExtra(KEY_HEADING, heading)
@@ -722,7 +715,7 @@ class GrassBagEngineService : Service() {
                 // OS background start restrictions; stopping an already-foregrounded service via stopService() is safe.
                 // Keep pendingStop=true (with stopGen=gen) so any in-flight startService intent with cmdGen <= stopGen
                 // cannot resurrect the FGS + WakeLock if delivered before onDestroy().
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isProcessForeground(ctx)) {
+                if (!isProcessForeground(ctx)) {
                     serviceActive.set(false)
                     serviceStartedWallMs = 0L
                     runCatching { ctx.stopService(Intent(ctx, GrassBagEngineService::class.java)) }

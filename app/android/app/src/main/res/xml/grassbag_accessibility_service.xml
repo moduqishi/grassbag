@@ -5,7 +5,6 @@
     android:accessibilityFlags="flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows|flagRequestEnhancedWebAccessibility"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:canTakeScreenshot="true"
     android:description="@string/grassbag_a11y_desc"
     android:notificationTimeout="50"
     android:settingsActivity="dev.grassbag.grassbag.MainActivity" />

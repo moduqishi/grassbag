@@ -20,6 +20,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
+import androidx.core.graphics.drawable.toDrawable
+import androidx.core.graphics.toColorInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -68,7 +70,10 @@ class MainActivity : FlutterActivity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
-            window.isStatusBarContrastEnforced = false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
+            }
         }
         applySavedLaunchSurfaceTheme()
         registerDisplayRefreshListener()
@@ -145,13 +150,13 @@ class MainActivity : FlutterActivity() {
         val followSystem = sp.getBoolean("followSystemTheme", !sp.contains("isDark"))
         val savedDark = sp.getBoolean("isDark", systemDark)
         val isDark = if (followSystem) systemDark else savedDark
-        val fallbackBg = if (isDark) Color.parseColor("#192130") else Color.parseColor("#EDF4FB")
+        val fallbackBg = (if (isDark) "#192130" else "#EDF4FB").toColorInt()
         val bgColor = if (sp.contains("bgSolid") && (!followSystem || isDark == savedDark)) {
             sp.getInt("bgSolid", fallbackBg)
         } else {
             fallbackBg
         }
-        window.setBackgroundDrawable(ColorDrawable(bgColor))
+        window.setBackgroundDrawable(bgColor.toDrawable())
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = !isDark
         controller.isAppearanceLightNavigationBars = !isDark

@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -162,7 +163,7 @@ internal class TemporaryCameraChrome(
 
     @Suppress("DEPRECATION")
     fun present(window: Window) {
-        window.setBackgroundDrawable(ColorDrawable(INK))
+        window.setBackgroundDrawable(INK.toDrawable())
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT

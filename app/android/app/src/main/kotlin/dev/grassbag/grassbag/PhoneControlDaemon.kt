@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Process
 import android.provider.AlarmClock
 import android.view.Display
+import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -169,12 +170,8 @@ class PhoneControlDaemon(
     }
 
     private fun openOnMain(launchContext: Context, intent: Intent) {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
-            launchContext.startActivity(intent, options.toBundle())
-        } else {
-            launchContext.startActivity(intent)
-        }
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+        launchContext.startActivity(intent, options.toBundle())
     }
 
     private fun showVirtualOpenFailure(displayId: Int, result: JSONObject) {
@@ -1767,12 +1764,12 @@ class PhoneControlDaemon(
                 val wantObserve = args.optBoolean("observe", true)
                 val wantShot = args.optBoolean("includeScreenshot", false)
                 if (url.isNotEmpty() && rawPkg.isEmpty() && rawAppName.isEmpty()) {
-                    val parsed = runCatching { Uri.parse(url) }.getOrNull()
+                    val parsed = runCatching { url.toUri() }.getOrNull()
                     val scheme = parsed?.scheme?.lowercase()
                     if (scheme != "http" && scheme != "https") {
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "disallowed_url_scheme")
                     }
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    val intent = Intent(Intent.ACTION_VIEW, parsed)
                     val matchedPkgs = runCatching {
                         context.packageManager.queryIntentActivities(intent, 0)
                             .mapNotNull { it.activityInfo?.packageName }
@@ -2022,7 +2019,7 @@ class PhoneControlDaemon(
                             if (navDest.isEmpty()) {
                                 JSONObject().put("ok", false).put("reason", "destination_required")
                             } else {
-                                val uri = Uri.parse("geo:0,0?q=${Uri.encode(navDest)}")
+                                val uri = "geo:0,0?q=${Uri.encode(navDest)}".toUri()
                                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
@@ -2034,7 +2031,7 @@ class PhoneControlDaemon(
                         }
                         "calendar" -> {
                             val intent = Intent(Intent.ACTION_INSERT).apply {
-                                data = Uri.parse("content://com.android.calendar/events")
+                                data = "content://com.android.calendar/events".toUri()
                                 putExtra("title", calTitle)
                                 putExtra("description", args.optCleanString("description", ""))
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -14,6 +14,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.view.PixelCopy
 import android.view.Surface
+import androidx.core.graphics.createBitmap
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -167,7 +168,7 @@ internal class VirtualDisplayFrameRelay private constructor(
 
     private fun verifyBuffer(preview: Preview, image: ProducerFrame?, result: (Int) -> Unit) {
         if (!isSelected(preview) || image?.let { !isCurrent(it) } == true) return
-        val evidence = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        val evidence = createBitmap(2, 2)
         try {
             PixelCopy.request(preview.surface, evidence, { status ->
                 evidence.recycle()

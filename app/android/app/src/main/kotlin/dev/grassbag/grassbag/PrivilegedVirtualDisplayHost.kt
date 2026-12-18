@@ -35,6 +35,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
+import androidx.core.net.toUri
 import rikka.shizuku.Shizuku
 import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
@@ -583,6 +585,15 @@ internal class PrivilegedVirtualDisplayCore(
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun backgroundActivityStartAllowMode(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+        } else {
+            @Suppress("DEPRECATION")
+            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+        }
+
     private fun handleLaunch(request: Bundle): Bundle {
         val vd = virtualDisplay ?: return errorBundle("display_missing")
         val disp = vd.display ?: return errorBundle("display_invalid")
@@ -602,7 +613,7 @@ internal class PrivilegedVirtualDisplayCore(
         applyHideImePolicy(dispId)
 
         val intent = if (isUrl && uriStr.isNotEmpty()) {
-            Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+            Intent(Intent.ACTION_VIEW, uriStr.toUri()).apply {
                 if (compStr.isNotEmpty()) {
                     ComponentName.unflattenFromString(compStr)?.let { component = it }
                 } else {
@@ -629,9 +640,7 @@ internal class PrivilegedVirtualDisplayCore(
             launchDisplayId = dispId
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 runCatching {
-                    setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
+                    setPendingIntentBackgroundActivityStartMode(backgroundActivityStartAllowMode())
                 }
             }
         }
@@ -643,9 +652,7 @@ internal class PrivilegedVirtualDisplayCore(
             val creatorBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 runCatching {
                     ActivityOptions.makeBasic()
-                        .setPendingIntentCreatorBackgroundActivityStartMode(
-                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                        )
+                        .setPendingIntentCreatorBackgroundActivityStartMode(backgroundActivityStartAllowMode())
                         .toBundle()
                 }.getOrNull()
             } else {
@@ -1145,7 +1152,7 @@ object PrivilegedVirtualDisplayMain {
         token: String,
         binder: IBinder
     ): Boolean = runCatching {
-        val uri = Uri.parse("content://$authority")
+        val uri = "content://$authority".toUri()
         val extras = Bundle().apply {
             putBinder(PrivilegedDisplayBridgeProvider.EXTRA_HOST_BINDER, binder)
             putInt(PrivilegedDisplayBridgeProvider.EXTRA_HOST_UID, Process.myUid())

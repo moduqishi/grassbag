@@ -41,6 +41,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -59,6 +60,10 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.drawable.toDrawable
+import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -961,7 +966,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             runCatching {
                                 val dir = File(activity.applicationContext.filesDir, "gb_cache").apply { mkdirs() }
                                 val target = File(dir, name)
-                                val tmp = File(dir, "$name.${Thread.currentThread().id}.tmp")
+                                val tmp = File(dir, "$name.${Process.myTid()}.tmp")
                                 tmp.outputStream().use { out ->
                                     out.write(data.toByteArray(Charsets.UTF_8))
                                     out.flush()
@@ -1206,7 +1211,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     runCatching {
                         val win = activity.window
                         if (win != null) {
-                            win.setBackgroundDrawable(ColorDrawable(resolvedBg))
+                            win.setBackgroundDrawable(resolvedBg.toDrawable())
                             val insetsCtrl = androidx.core.view.WindowInsetsControllerCompat(win, win.decorView)
                             insetsCtrl.isAppearanceLightStatusBars = !isDark
                             insetsCtrl.isAppearanceLightNavigationBars = !isDark
@@ -1226,14 +1231,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             (bgSolid != null && (!sp.contains("bgSolid") || sp.getInt("bgSolid", 0) != bgSolid)) ||
                             (!activeHostId.isNullOrEmpty() && sp.getString("activeHostId", null) != activeHostId)
                     if (changed) {
-                        val editor = sp.edit()
-                            .putBoolean("isDark", isDark)
-                            .putBoolean("followSystemTheme", followSystemTheme)
-                        if (accentPrimary != null) editor.putInt("accentPrimary", accentPrimary)
-                        if (accentHi != null) editor.putInt("accentHi", accentHi)
-                        if (bgSolid != null) editor.putInt("bgSolid", bgSolid)
-                        if (!activeHostId.isNullOrEmpty()) editor.putString("activeHostId", activeHostId)
-                        editor.apply()
+                        sp.edit {
+                            putBoolean("isDark", isDark)
+                            putBoolean("followSystemTheme", followSystemTheme)
+                            if (accentPrimary != null) putInt("accentPrimary", accentPrimary)
+                            if (accentHi != null) putInt("accentHi", accentHi)
+                            if (bgSolid != null) putInt("bgSolid", bgSolid)
+                            if (!activeHostId.isNullOrEmpty()) putString("activeHostId", activeHostId)
+                        }
                     }
                     PhoneOverlayController.peekInstance()?.refreshVisualPreferences()
                     VirtualDisplayMonitorOverlay.peekInstance()?.refreshTheme()
@@ -1245,9 +1250,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 if (activeHostId.isNotEmpty()) {
                     activity.applicationContext
                         .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
-                        .edit()
-                        .putString("activeHostId", activeHostId)
-                        .apply()
+                        .edit { putString("activeHostId", activeHostId) }
                 }
                 replySafe(result) { it.success(true) }
             }
@@ -1464,7 +1467,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             // Native share sheet, external browser & LAN DSH host discovery
             "device.openUrl" -> {
                 val rawUrl = call.argument<String>("url")?.trim() ?: ""
-                val uri = runCatching { Uri.parse(rawUrl) }.getOrNull()
+                val uri = runCatching { rawUrl.toUri() }.getOrNull()
                 val scheme = uri?.scheme?.lowercase()
                 if (uri != null && (scheme == "http" || scheme == "https")) {
                     val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -1554,15 +1557,24 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             runCatching { tmpFile.delete() }
                             throw e
                         }
-                        val pageCount = renderer.pageCount
-                        val pages = ArrayList<Map<String, Int>>(minOf(pageCount, 200))
-                        for (i in 0 until minOf(pageCount, 200)) {
-                            renderer.openPage(i).use { page ->
-                                pages.add(mapOf("width" to page.width, "height" to page.height))
+                        val pageCount: Int
+                        val pages: ArrayList<Map<String, Int>>
+                        try {
+                            pageCount = renderer.pageCount
+                            pages = ArrayList(minOf(pageCount, 200))
+                            for (i in 0 until minOf(pageCount, 200)) {
+                                renderer.openPage(i).use { page ->
+                                    pages.add(mapOf("width" to page.width, "height" to page.height))
+                                }
                             }
-                        }
-                        synchronized(pdfLock) {
-                            openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
+                            synchronized(pdfLock) {
+                                openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
+                            }
+                        } catch (e: Throwable) {
+                            runCatching { renderer.close() }
+                            runCatching { pfd.close() }
+                            runCatching { tmpFile.delete() }
+                            throw e
                         }
                         mapOf(
                             "ok" to true,
@@ -1591,7 +1603,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                 val scale = targetWidth.toFloat() / maxOf(1, page.width).toFloat()
                                 val outW = maxOf(1, (page.width * scale).toInt()).coerceAtMost(2400)
                                 val outH = maxOf(1, (page.height * scale).toInt()).coerceAtMost(3600)
-                                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                val bmp = createBitmap(outW, outH)
                                 try {
                                     val canvas = Canvas(bmp)
                                     canvas.drawColor(Color.WHITE)
@@ -1911,13 +1923,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }
                     mainHandler.post {
                         if (detached) return@post
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            !activity.packageManager.canRequestPackageInstalls()
-                        ) {
+                        if (!activity.packageManager.canRequestPackageInstalls()) {
                             runCatching {
                                 val settingsIntent = Intent(
                                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                    Uri.parse("package:${activity.packageName}"),
+                                    "package:${activity.packageName}".toUri(),
                                 ).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
@@ -2161,15 +2171,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         val ctx = activity.applicationContext
         val pm = ctx.getSystemService(Activity.POWER_SERVICE) as PowerManager
         val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-        val batteryIgnored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            pm.isIgnoringBatteryOptimizations(ctx.packageName)
-        } else true
+        val batteryIgnored = pm.isIgnoringBatteryOptimizations(ctx.packageName)
         val backgroundRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { am?.isBackgroundRestricted == true }.getOrDefault(false)
         } else false
-        val overlayOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.canDrawOverlays(ctx)
-        } else true
+        val overlayOk = Settings.canDrawOverlays(ctx)
         val storageOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
@@ -2295,7 +2301,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
 
     private fun openPermissionScreen(target: String) {
-        val pkgUri = Uri.parse("package:${activity.packageName}")
+        val pkgUri = "package:${activity.packageName}".toUri()
         val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
         val candidates: List<Intent> = when (target) {
             "accessibility" -> {
@@ -2362,26 +2368,21 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }
                 }
                 val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                val alreadyIgnoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val alreadyIgnoringBatteryOpt =
                     runCatching { pm?.isIgnoringBatteryOptimizations(activity.packageName) == true }.getOrDefault(false)
-                } else true
                 if (!alreadyIgnoringBatteryOpt) {
                     add(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri))
                 }
                 add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 add(appDetails)
             }
-            "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                listOf(
-                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName),
-                    appDetails
-                )
-            } else {
-                listOf(appDetails)
-            }
+            "notifications" -> listOf(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName),
+                appDetails
+            )
             "shizuku" -> {
                 val launch = activity.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/zh-hans/"))
+                val web = Intent(Intent.ACTION_VIEW, "https://shizuku.rikka.app/zh-hans/".toUri())
                 if (launch != null) listOf(launch, web, appDetails) else listOf(web, appDetails)
             }
             "wireless_debugging", "developer_options" -> {
@@ -3172,7 +3173,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         val snapshot = mergedByAddr.values.filter { row ->
             val addr = row["address"]?.toString() ?: ""
-            val host = runCatching { Uri.parse(addr).host?.lowercase() }.getOrNull() ?: ""
+            val host = runCatching { addr.toUri().host?.lowercase() }.getOrNull() ?: ""
             host.isNotEmpty() && host !in selfIps && !host.startsWith("127.") && host != "0.0.0.0"
         }
         return snapshot.sortedWith(
@@ -3232,13 +3233,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     val buf = ByteArray(4096)
                     val sb = StringBuilder()
                     var totalRead = 0
-                    val ins = conn.inputStream
-                    while (totalRead < 24576) {
-                        val n = runCatching { ins.read(buf) }.getOrDefault(-1)
-                        if (n <= 0) break
-                        totalRead += n
-                        sb.append(String(buf, 0, n, Charsets.UTF_8))
-                        if (sb.contains("\n\n")) break
+                    conn.inputStream.use { ins ->
+                        while (totalRead < 24576) {
+                            val n = runCatching { ins.read(buf) }.getOrDefault(-1)
+                            if (n <= 0) break
+                            totalRead += n
+                            sb.append(String(buf, 0, n, Charsets.UTF_8))
+                            if (sb.contains("\n\n")) break
+                        }
                     }
                     val text = sb.toString()
                     if (text.isNotEmpty()) {
@@ -3491,7 +3493,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             .build()
                     )
                     if (source.startsWith("file://")) {
-                        setDataSource(Uri.parse(source).path ?: source)
+                        setDataSource(source.toUri().path ?: source)
                     } else {
                         setDataSource(source)
                     }
@@ -3669,7 +3671,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     private fun handleIncomingShareOrProcessText(intent: Intent, action: String) {
         val textParts = ArrayList<String>()
-        if (action == Intent.ACTION_PROCESS_TEXT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (action == Intent.ACTION_PROCESS_TEXT) {
             val sel = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
             if (sel.isNotEmpty()) textParts.add(sel)
         } else {
@@ -3709,9 +3711,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         intent.removeExtra(Intent.EXTRA_TEXT)
         intent.removeExtra(Intent.EXTRA_SUBJECT)
         intent.removeExtra(Intent.EXTRA_STREAM)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            intent.removeExtra(Intent.EXTRA_PROCESS_TEXT)
-        }
+        intent.removeExtra(Intent.EXTRA_PROCESS_TEXT)
         intent.clipData = null
 
         val joinedText = textParts.joinToString("\n").trim()
@@ -3803,9 +3803,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     DragEvent.ACTION_DROP -> {
                         sendEvent("drag.state", mapOf("active" to false))
                         val clip = event.clipData ?: return@setOnDragListener false
-                        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            runCatching { activity.requestDragAndDropPermissions(event) }.getOrNull()
-                        } else null
+                        val perm = runCatching { activity.requestDragAndDropPermissions(event) }.getOrNull()
                         val uris = LinkedHashSet<Uri>()
                         val texts = ArrayList<String>()
                         for (i in 0 until minOf(clip.itemCount, 8)) {
@@ -3819,7 +3817,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             }
                         }
                         if (uris.isEmpty() && texts.isEmpty()) {
-                            runCatching { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) perm?.release() }
+                            runCatching { perm?.release() }
                             return@setOnDragListener false
                         }
                         val joinedText = texts.joinToString("\n").trim()
@@ -3849,9 +3847,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                     }
                                 }
                             } finally {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                    runCatching { perm?.release() }
-                                }
+                                runCatching { perm?.release() }
                             }
                         }
                         true
@@ -4286,7 +4282,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                 }
                             }
                             @Deprecated("Deprecated in Java")
+                            @Suppress("OVERRIDE_DEPRECATION")
                             override fun onError(id: String?) {
+                                val (baseId, _, _) = parseTtsChunkId(id)
+                                if (currentTtsUtteranceId == baseId) currentTtsUtteranceId = null
+                                sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to baseId))
+                            }
+                            override fun onError(id: String?, errorCode: Int) {
                                 val (baseId, _, _) = parseTtsChunkId(id)
                                 if (currentTtsUtteranceId == baseId) currentTtsUtteranceId = null
                                 sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to baseId))
@@ -4478,13 +4480,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             runCatching {
                 val prefs = ctx.getSharedPreferences(PREFS_PENDING_NOTIF_ACTIONS, Context.MODE_PRIVATE)
                 if (list.isEmpty()) {
-                    prefs.edit().remove("items").apply()
+                    prefs.edit { remove("items") }
                 } else {
                     val arr = JSONArray()
                     for (m in list) {
                         arr.put(JSONObject(m))
                     }
-                    prefs.edit().putString("items", arr.toString()).apply()
+                    prefs.edit { putString("items", arr.toString()) }
                 }
             }
         }

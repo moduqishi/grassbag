@@ -33,6 +33,13 @@ class TurnStreamReducer {
   int _activeReasonMaxSeq = 0;
   bool _activeReasonDirty = false;
 
+  // Amortized O(1) StringBuffer accumulators for streaming tool step outputs
+  // materialized on demand when `turns` is read or a step/turn settles (eliminates O(L^2) copies).
+  final Map<String, StringBuffer> _activeToolOutputBufs = <String, StringBuffer>{};
+  final Map<String, ({int turnIdx, int stepIdx, int maxSeq})> _activeToolOutputMeta =
+      <String, ({int turnIdx, int stepIdx, int maxSeq})>{};
+  final Set<String> _dirtyToolOutputCallIds = <String>{};
+
   // Monotonic wall-clock start times for live reasoning & tool steps so we can
   // stamp accurate `durationMs` when transitioning to tools/answer/completion.
   final Map<String, int> _reasoningStartedAtMs = <String, int>{};
@@ -52,6 +59,14 @@ class TurnStreamReducer {
     }
     if (_activeReasonBuf != null && _activeReasonTurnIdx == lastIdx && _activeReasonBuf!.isNotEmpty) {
       return true;
+    }
+    if (_activeToolOutputBufs.isNotEmpty) {
+      for (final entry in _activeToolOutputMeta.entries) {
+        if (entry.value.turnIdx == lastIdx &&
+            (_activeToolOutputBufs[entry.key]?.isNotEmpty ?? false)) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -124,9 +139,179 @@ class TurnStreamReducer {
     _cachedTurns = null;
   }
 
+  void _flushToolOutputBuffers({bool detach = true}) {
+    if (_dirtyToolOutputCallIds.isNotEmpty) {
+      final byTurn = <int, List<String>>{};
+      for (final callId in _dirtyToolOutputCallIds) {
+        final meta = _activeToolOutputMeta[callId];
+        if (meta == null || meta.turnIdx < 0 || meta.turnIdx >= _turns.length) continue;
+        byTurn.putIfAbsent(meta.turnIdx, () => <String>[]).add(callId);
+      }
+      _dirtyToolOutputCallIds.clear();
+      for (final entry in byTurn.entries) {
+        final tIdx = entry.key;
+        final cur = _turns[tIdx];
+        List<NormalizedStep>? steps;
+        var nextSeqEnd = cur.seqEnd;
+        for (final callId in entry.value) {
+          final buf = _activeToolOutputBufs[callId];
+          final meta = _activeToolOutputMeta[callId];
+          if (buf == null || meta == null) continue;
+          final currentSteps = steps ?? cur.steps;
+          var sIdx = meta.stepIdx;
+          if (sIdx < 0 ||
+              sIdx >= currentSteps.length ||
+              currentSteps[sIdx] is! ToolStep ||
+              (currentSteps[sIdx] as ToolStep).callId != callId) {
+            sIdx = currentSteps.indexWhere((s) => s is ToolStep && s.callId == callId);
+          }
+          if (sIdx < 0) continue;
+          steps ??= List<NormalizedStep>.of(cur.steps);
+          final prev = steps[sIdx] as ToolStep;
+          final materialized = buf.toString();
+          steps[sIdx] = prev.copyWith(
+            summary: materialized,
+            hasFullOutput: prev.hasFullOutput || materialized.isNotEmpty,
+          );
+          if (meta.maxSeq > nextSeqEnd) nextSeqEnd = meta.maxSeq;
+          if (!detach && sIdx != meta.stepIdx) {
+            _activeToolOutputMeta[callId] = (turnIdx: tIdx, stepIdx: sIdx, maxSeq: meta.maxSeq);
+          }
+        }
+        if (steps != null) {
+          _turns[tIdx] = cur.copyWith(
+            status: cur.isStreaming ? 'streaming' : cur.status,
+            seqEnd: nextSeqEnd,
+            steps: List.unmodifiable(steps),
+          );
+          _cachedTurns = null;
+        }
+      }
+    }
+    if (detach) {
+      _activeToolOutputBufs.clear();
+      _activeToolOutputMeta.clear();
+      _dirtyToolOutputCallIds.clear();
+    }
+  }
+
   void _flushBuffers({bool detach = true}) {
     if (_activeTextBuf != null) _flushTextBuffer(detach: detach);
     if (_activeReasonBuf != null) _flushReasonBuffer(detach: detach);
+    if (_activeToolOutputBufs.isNotEmpty) _flushToolOutputBuffers(detach: detach);
+  }
+
+  String _resolveFallbackRunningToolCallId(int idx, int fallbackIdSeq) {
+    if (idx >= 0 && idx < _turns.length) {
+      final steps = _turns[idx].steps;
+      for (var i = steps.length - 1; i >= 0; i--) {
+        final s = steps[i];
+        if (s is ToolStep && s.status == 'running') {
+          return s.callId;
+        }
+      }
+    }
+    return 'call-$fallbackIdSeq';
+  }
+
+  void _appendToolOutput(int idx, String callId, String name, String delta, int eventSeq) {
+    if (_activeTextBuf != null) _flushTextBuffer(detach: true);
+    if (_activeReasonBuf != null) _flushReasonBuffer(detach: true);
+    final existingBuf = _activeToolOutputBufs[callId];
+    final existingMeta = _activeToolOutputMeta[callId];
+    if (existingBuf != null && existingMeta != null && existingMeta.turnIdx == idx) {
+      existingBuf.write(delta);
+      _dirtyToolOutputCallIds.add(callId);
+      if (eventSeq > existingMeta.maxSeq) {
+        _activeToolOutputMeta[callId] = (
+          turnIdx: existingMeta.turnIdx,
+          stepIdx: existingMeta.stepIdx,
+          maxSeq: eventSeq,
+        );
+      }
+      _cachedTurns = null;
+      return;
+    }
+    if (existingBuf != null) {
+      _flushToolOutputBuffers(detach: true);
+    }
+    _finalizeOpenReasoningSteps(idx);
+    final cur = _turns[idx];
+    final steps = List<NormalizedStep>.of(cur.steps);
+    var nextAssistantText = cur.assistantText;
+    if (nextAssistantText.trim().isNotEmpty) {
+      final narr = nextAssistantText.trim();
+      final preview = narr.split('\n').first;
+      steps.add(ReasoningStep(
+        id: 'narration-$eventSeq-${steps.length}',
+        role: 'prose',
+        text: narr,
+        collapsedPreview: preview.length > 160 ? '${preview.substring(0, 159)}…' : preview,
+      ));
+      nextAssistantText = '';
+    }
+    var stepIdx = steps.indexWhere((s) => s is ToolStep && s.callId == callId);
+    final String seedSummary;
+    if (stepIdx >= 0) {
+      seedSummary = (steps[stepIdx] as ToolStep).summary;
+      if (nextAssistantText != cur.assistantText) {
+        _turns[idx] = cur.copyWith(
+          status: 'streaming',
+          seqEnd: eventSeq > cur.seqEnd ? eventSeq : cur.seqEnd,
+          steps: List.unmodifiable(steps),
+          assistantText: nextAssistantText,
+        );
+      }
+    } else {
+      final resolvedName = name.isEmpty ? 'tool' : name;
+      _toolStartedAtMs.putIfAbsent(callId, () => DateTime.now().millisecondsSinceEpoch);
+      steps.add(ToolStep(
+        callId: callId,
+        name: resolvedName,
+        title: resolvedName,
+        status: 'running',
+        hasFullOutput: true,
+      ));
+      stepIdx = steps.length - 1;
+      seedSummary = '';
+      _turns[idx] = cur.copyWith(
+        status: 'streaming',
+        seqEnd: eventSeq > cur.seqEnd ? eventSeq : cur.seqEnd,
+        steps: List.unmodifiable(steps),
+        assistantText: nextAssistantText,
+      );
+    }
+    _activeToolOutputBufs[callId] = StringBuffer(seedSummary)..write(delta);
+    _activeToolOutputMeta[callId] = (
+      turnIdx: idx,
+      stepIdx: stepIdx,
+      maxSeq: eventSeq > cur.seqEnd ? eventSeq : cur.seqEnd,
+    );
+    _dirtyToolOutputCallIds.add(callId);
+    _cachedTurns = null;
+  }
+
+  static String _extractToolOutputDelta(Map<String, dynamic> data) {
+    final direct = data['delta'] ?? data['chunk'] ?? data['output'] ?? data['text'];
+    if (direct is String && direct.isNotEmpty) return direct;
+    if (direct is Map) {
+      final nested = direct['delta'] ?? direct['output'] ?? direct['text'] ?? direct['chunk'];
+      if (nested is String && nested.isNotEmpty) return nested;
+    }
+    final chunks = data['chunks'];
+    if (chunks is List && chunks.isNotEmpty) {
+      final buf = StringBuffer();
+      for (final item in chunks) {
+        if (item is String) {
+          buf.write(item);
+        } else if (item is Map) {
+          final part = item['delta'] ?? item['output'] ?? item['text'] ?? item['chunk'];
+          if (part is String) buf.write(part);
+        }
+      }
+      return buf.toString();
+    }
+    return '';
   }
 
   void _finalizeOpenReasoningSteps(int turnIdx) {
@@ -156,6 +341,7 @@ class TurnStreamReducer {
 
   void _appendAssistantText(int idx, String delta, int eventSeq) {
     if (_activeReasonBuf != null) _flushReasonBuffer(detach: true);
+    if (_activeToolOutputBufs.isNotEmpty) _flushToolOutputBuffers(detach: true);
     _finalizeOpenReasoningSteps(idx);
     if (_activeTextBuf != null && _activeTextTurnIdx != idx) {
       _flushTextBuffer(detach: true);
@@ -174,6 +360,7 @@ class TurnStreamReducer {
 
   void _appendReasoningText(int idx, String? explicitId, String delta, int eventSeq) {
     if (_activeTextBuf != null) _flushTextBuffer(detach: true);
+    if (_activeToolOutputBufs.isNotEmpty) _flushToolOutputBuffers(detach: true);
     // If the assistant already emitted intermediate prose and is now starting a new thinking
     // block, preserve that prose chronologically in `steps` before appending the new thinking!
     final preCur = _turns[idx];
@@ -302,6 +489,9 @@ class TurnStreamReducer {
     _activeReasonStepIdx = -1;
     _activeReasonMaxSeq = 0;
     _activeReasonDirty = false;
+    _activeToolOutputBufs.clear();
+    _activeToolOutputMeta.clear();
+    _dirtyToolOutputCallIds.clear();
     // Preserve monotonic start timestamps for reasoning/tool steps that are still live
     // across periodic bundle resyncs so duration badges never silently disappear!
     final activeReasoningIds = <String>{};
@@ -474,6 +664,23 @@ class TurnStreamReducer {
           assistantText: nextAssistantText,
         );
         _invalidateCache();
+        return true;
+
+      case 'tool.output':
+      case 'tool.delta':
+      case 'session.tool_output':
+      case 'session.tool_delta':
+        final delta = _extractToolOutputDelta(data);
+        if (delta.isEmpty) return false;
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) return false;
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
+        final rawCallId = (data['callId'] ?? data['id'] ?? '').toString();
+        final resolvedCallId = rawCallId.isNotEmpty
+            ? rawCallId
+            : _resolveFallbackRunningToolCallId(idx, fallbackIdSeq);
+        final name = (data['name'] ?? 'tool').toString();
+        _appendToolOutput(idx, resolvedCallId, name, delta, eventSeq);
         return true;
 
       case 'tool.result':
@@ -1227,9 +1434,25 @@ class TurnStreamReducer {
       } else if (cType.contains('tool')) {
         final callId = (rawChunk['callId'] ?? rawChunk['id'] ?? '').toString();
         final name = (rawChunk['name'] ?? '').toString();
-        if (callId.isEmpty && name.isEmpty) continue;
+        final isToolOutputChunk = cType.contains('output') ||
+            cType == 'tool.delta' ||
+            cType == 'tool-delta' ||
+            cType == 'tool_output';
+        final toolOutputText = isToolOutputChunk
+            ? (text.isNotEmpty ? text : (rawChunk['output']?.toString() ?? ''))
+            : '';
+        if (callId.isEmpty && name.isEmpty && toolOutputText.isEmpty) continue;
         final targetTurnId = data['turnId']?.toString();
         if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) continue;
+        if (isToolOutputChunk && toolOutputText.isNotEmpty) {
+          final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
+          final effId = callId.isNotEmpty
+              ? callId
+              : _resolveFallbackRunningToolCallId(idx, fallbackIdSeq);
+          _appendToolOutput(idx, effId, name.isEmpty ? 'tool' : name, toolOutputText, eventSeq);
+          changed = true;
+          continue;
+        }
         _flushBuffers();
         final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _finalizeOpenReasoningSteps(idx);

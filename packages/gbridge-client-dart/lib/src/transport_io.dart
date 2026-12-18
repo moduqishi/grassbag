@@ -296,9 +296,9 @@ class GbridgeHttpTransport {
   Future<HttpClientResponse> _closeRequestWithTimeout(HttpClientRequest req, Duration budget) {
     final completer = Completer<HttpClientResponse>();
     var timedOut = false;
-    final effectiveBudget = budget > const Duration(milliseconds: 250)
+    final effectiveBudget = budget > const Duration(milliseconds: 50)
         ? budget
-        : const Duration(milliseconds: 250);
+        : const Duration(milliseconds: 50);
     final timer = Timer(effectiveBudget, () {
       timedOut = true;
       try {
@@ -584,7 +584,13 @@ class GbridgeHttpTransport {
     int reloadRetryAttempt = 0,
   }) async {
     final usedCookie = _cookieHeader;
-    final res = await _send(method, path, query: query, jsonBody: body);
+    final res = await _send(
+      method,
+      path,
+      query: query,
+      jsonBody: body,
+      maxBytes: defaultMaxJsonBytes,
+    );
     final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
     if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
       // Absorb transient post-boot Cordis profile hot-reloads (`503 gbridge/reloading`)
@@ -604,6 +610,9 @@ class GbridgeHttpTransport {
     }
     if (res.statusCode == 401 && retryAuth && !endpoint.isUnixSocket && (endpoint.token?.isNotEmpty ?? false)) {
       if (_cookieHeader != null && _cookieHeader != usedCookie) {
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
         return requestJson(
           method,
           path,
@@ -616,6 +625,9 @@ class GbridgeHttpTransport {
       // Do NOT wipe `_cookieHeader` before `exchangeAuthToken()` so reverse-proxy / SSO cookies
       // (Cloudflare Access, Authelia, etc.) stay attached to the token-exchange request!
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+      }
       if (exchanged) {
         return requestJson(
           method,
@@ -639,6 +651,7 @@ class GbridgeHttpTransport {
     Map<String, String>? query,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
   }) async {
@@ -649,6 +662,7 @@ class GbridgeHttpTransport {
       query: query,
       rawBody: bodyBytes,
       contentType: contentType,
+      maxBytes: maxBytes,
     );
     final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
     if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
@@ -662,6 +676,7 @@ class GbridgeHttpTransport {
         query: query,
         bodyBytes: bodyBytes,
         contentType: contentType,
+        maxBytes: maxBytes,
         retryAuth: retryAuth,
         reloadRetryAttempt: reloadRetryAttempt + 1,
       );
@@ -671,17 +686,24 @@ class GbridgeHttpTransport {
         !endpoint.isUnixSocket &&
         (endpoint.token?.isNotEmpty ?? false)) {
       if (_cookieHeader != null && _cookieHeader != usedCookie) {
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
         return requestBytes(
           method,
           path,
           query: query,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
         );
       }
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+      }
       if (exchanged) {
         return requestBytes(
           method,
@@ -689,6 +711,7 @@ class GbridgeHttpTransport {
           query: query,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
         );
@@ -710,6 +733,350 @@ class GbridgeHttpTransport {
     return res.bytes;
   }
 
+  /// Streams a potentially large binary response directly into [sink] chunk-by-chunk
+  /// without buffering the entire payload in memory, supporting progress reporting and cancellation.
+  Future<int> downloadToSink(
+    String method,
+    String path,
+    Sink<List<int>> sink, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    int? maxBytes,
+    Future<void>? cancelSignal,
+    void Function(int received, int? total)? onProgress,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+    bool closeSink = false,
+  }) async {
+    if (_closed) {
+      throw const GbridgeException(
+        status: 0,
+        code: 'gbridge/client_closed',
+        message: 'transport is closed',
+      );
+    }
+    final usedCookie = _cookieHeader;
+    final uri = endpoint.resolveHttpUri(path, query);
+    var cancelled = false;
+    var finished = false;
+    HttpClientRequest? activeReq;
+    StreamSubscription<List<int>>? activeSub;
+    Completer<int>? streamCompleter;
+
+    void triggerCancel() {
+      if (finished || cancelled) return;
+      cancelled = true;
+      try {
+        activeReq?.abort();
+      } catch (_) {}
+      final sub = activeSub;
+      activeSub = null;
+      if (sub != null) {
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+      final comp = streamCompleter;
+      if (comp != null && !comp.isCompleted) {
+        comp.completeError(const GbridgeException(
+          status: 0,
+          code: 'gbridge/cancelled',
+          message: 'download cancelled',
+        ));
+      }
+    }
+
+    Future<T> raceCancel<T>(Future<T> op) {
+      if (cancelSignal == null) return op;
+      if (cancelled) {
+        return Future<T>.error(const GbridgeException(
+          status: 0,
+          code: 'gbridge/cancelled',
+          message: 'download cancelled',
+        ));
+      }
+      final comp = Completer<T>();
+      op.then(
+        (v) {
+          if (!comp.isCompleted) comp.complete(v);
+        },
+        onError: (Object err, StackTrace st) {
+          if (!comp.isCompleted) comp.completeError(err, st);
+        },
+      );
+      cancelSignal.then(
+        (_) {
+          triggerCancel();
+          if (!comp.isCompleted) {
+            comp.completeError(const GbridgeException(
+              status: 0,
+              code: 'gbridge/cancelled',
+              message: 'download cancelled',
+            ));
+          }
+        },
+        onError: (_) {
+          triggerCancel();
+          if (!comp.isCompleted) {
+            comp.completeError(const GbridgeException(
+              status: 0,
+              code: 'gbridge/cancelled',
+              message: 'download cancelled',
+            ));
+          }
+        },
+      );
+      return comp.future;
+    }
+
+    if (cancelSignal != null) {
+      unawaited(cancelSignal.then((_) => triggerCancel(), onError: (_) => triggerCancel()));
+    }
+
+    final deadline = DateTime.now().add(timeout);
+    try {
+      final openBudget = deadline.difference(DateTime.now());
+      if (openBudget <= Duration.zero) {
+        throw TimeoutException('HTTP openUrl timed out', timeout);
+      }
+      final req = await raceCancel(_openUrlWithTimeout(method, uri, openBudget));
+      activeReq = req;
+      if (cancelled) {
+        try {
+          req.abort();
+        } catch (_) {}
+        throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+      }
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream, application/json');
+      for (final entry in buildAuthHeaders().entries) {
+        req.headers.set(entry.key, entry.value);
+      }
+      if (bodyBytes != null) {
+        req.headers.set(
+          HttpHeaders.contentTypeHeader,
+          contentType ?? 'application/octet-stream',
+        );
+        req.contentLength = bodyBytes.length;
+        req.add(bodyBytes);
+      }
+
+      final closeBudget = deadline.difference(DateTime.now());
+      if (closeBudget <= Duration.zero) {
+        throw TimeoutException('HTTP response headers timed out', timeout);
+      }
+      final res = await raceCancel(_closeRequestWithTimeout(req, closeBudget));
+      _captureCookies(_safeCookies(res), res.headers[HttpHeaders.setCookieHeader]);
+
+      if (res.statusCode == 503) {
+        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        final rawErr = _RawHttpResponse(
+          statusCode: res.statusCode,
+          contentType: res.headers.contentType?.mimeType ?? '',
+          bytes: errBytes,
+          retryAfter: res.headers.value(HttpHeaders.retryAfterHeader),
+        );
+        final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
+        if (_shouldRetry503(rawErr, method) && reloadRetryAttempt < maxReloadAttempts) {
+          finished = true;
+          await raceCancel(
+            Future<void>.delayed(Duration(milliseconds: _computeReloadWaitMs(reloadRetryAttempt, rawErr.retryAfter))),
+          );
+          if (_closed) {
+            throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+          }
+          if (cancelled) {
+            throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+          }
+          return downloadToSink(
+            method,
+            path,
+            sink,
+            query: query,
+            bodyBytes: bodyBytes,
+            contentType: contentType,
+            maxBytes: maxBytes,
+            cancelSignal: cancelSignal,
+            onProgress: onProgress,
+            retryAuth: retryAuth,
+            reloadRetryAttempt: reloadRetryAttempt + 1,
+            closeSink: closeSink,
+          );
+        }
+        _throwResponseError(rawErr);
+      }
+
+      if ((res.statusCode == 401 || (res.statusCode >= 300 && res.statusCode < 400)) &&
+          retryAuth &&
+          !endpoint.isUnixSocket &&
+          (endpoint.token?.isNotEmpty ?? false)) {
+        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        finished = true;
+        if (_cookieHeader != null && _cookieHeader != usedCookie) {
+          if (_closed) {
+            throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+          }
+          return downloadToSink(
+            method,
+            path,
+            sink,
+            query: query,
+            bodyBytes: bodyBytes,
+            contentType: contentType,
+            maxBytes: maxBytes,
+            cancelSignal: cancelSignal,
+            onProgress: onProgress,
+            retryAuth: false,
+            reloadRetryAttempt: reloadRetryAttempt,
+            closeSink: closeSink,
+          );
+        }
+        final exchanged = await raceCancel(exchangeAuthToken());
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
+        if (cancelled) {
+          throw const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled');
+        }
+        if (exchanged) {
+          return downloadToSink(
+            method,
+            path,
+            sink,
+            query: query,
+            bodyBytes: bodyBytes,
+            contentType: contentType,
+            maxBytes: maxBytes,
+            cancelSignal: cancelSignal,
+            onProgress: onProgress,
+            retryAuth: false,
+            reloadRetryAttempt: reloadRetryAttempt,
+            closeSink: closeSink,
+          );
+        }
+        if (_lastAuthExchangeRejected && _cookieHeader == usedCookie && _cookieHeader != null) {
+          evictDshAuthCookies();
+        }
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          throw GbridgeException(
+            status: res.statusCode,
+            code: 'gbridge/html_response',
+            message: '目标重定向至登录认证页 (HTTP ${res.statusCode})',
+          );
+        }
+        _throwResponseError(_RawHttpResponse(
+          statusCode: res.statusCode,
+          contentType: res.headers.contentType?.mimeType ?? '',
+          bytes: errBytes,
+        ));
+      }
+
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        unawaited(_drainResponseWithTimeout(res, const Duration(seconds: 2)).catchError((_) {}));
+        throw GbridgeException(
+          status: res.statusCode,
+          code: 'gbridge/html_response',
+          message: '目标重定向至登录认证页 (HTTP ${res.statusCode})',
+        );
+      }
+      if (res.statusCode >= 400) {
+        final errBytes = await _readResponseBytes(res, const Duration(seconds: 3), maxBytes: 64 * 1024);
+        _throwResponseError(_RawHttpResponse(
+          statusCode: res.statusCode,
+          contentType: res.headers.contentType?.mimeType ?? '',
+          bytes: errBytes,
+        ));
+      }
+
+      final totalHeader = res.contentLength >= 0 ? res.contentLength : null;
+      if (maxBytes != null && totalHeader != null && totalHeader > maxBytes) {
+        unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+        throw GbridgeException(
+          status: 413,
+          code: 'gbridge/response_too_large',
+          message: 'HTTP response exceeds $maxBytes bytes safety limit',
+        );
+      }
+
+      final comp = Completer<int>();
+      streamCompleter = comp;
+      var received = 0;
+      Timer? idleTimer;
+
+      void resetIdleTimer() {
+        idleTimer?.cancel();
+        idleTimer = Timer(timeout, () {
+          final sub = activeSub;
+          activeSub = null;
+          if (sub != null) unawaited(sub.cancel().catchError((_) {}));
+          if (!comp.isCompleted) {
+            comp.completeError(TimeoutException('HTTP download stream timed out', timeout));
+          }
+        });
+      }
+
+      resetIdleTimer();
+      activeSub = res.listen(
+        (chunk) {
+          if (cancelled || _closed) {
+            idleTimer?.cancel();
+            final sub = activeSub;
+            activeSub = null;
+            if (sub != null) unawaited(sub.cancel().catchError((_) {}));
+            if (!comp.isCompleted) {
+              comp.completeError(_closed
+                  ? const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed')
+                  : const GbridgeException(status: 0, code: 'gbridge/cancelled', message: 'download cancelled'));
+            }
+            return;
+          }
+          resetIdleTimer();
+          received += chunk.length;
+          if (maxBytes != null && received > maxBytes) {
+            idleTimer?.cancel();
+            final sub = activeSub;
+            activeSub = null;
+            if (sub != null) unawaited(sub.cancel().catchError((_) {}));
+            if (!comp.isCompleted) {
+              comp.completeError(GbridgeException(
+                status: 413,
+                code: 'gbridge/response_too_large',
+                message: 'HTTP response exceeds $maxBytes bytes safety limit',
+              ));
+            }
+            return;
+          }
+          sink.add(chunk);
+          onProgress?.call(received, totalHeader);
+        },
+        onError: (Object err, StackTrace st) {
+          idleTimer?.cancel();
+          if (!comp.isCompleted) comp.completeError(err, st);
+        },
+        onDone: () {
+          idleTimer?.cancel();
+          if (closeSink) {
+            try {
+              sink.close();
+            } catch (_) {}
+          }
+          if (!comp.isCompleted) comp.complete(received);
+        },
+        cancelOnError: true,
+      );
+      if (cancelled) {
+        triggerCancel();
+      }
+      return await comp.future;
+    } catch (_) {
+      try {
+        activeReq?.abort();
+      } catch (_) {}
+      rethrow;
+    } finally {
+      finished = true;
+    }
+  }
+
   /// Proxies an HTTP request to `/gbridge/v1/preview/:port/...` preserving upstream dev-server
   /// HTTP status codes (e.g. 200, 304, 404) and `Content-Type` header for local WebView rendering.
   Future<PreviewHttpResult> requestPreview(
@@ -719,7 +1086,9 @@ class GbridgeHttpTransport {
     String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool retryAuth = true,
+    int reloadRetryAttempt = 0,
   }) async {
     final usedCookie = _cookieHeader;
     final res = await _send(
@@ -729,12 +1098,34 @@ class GbridgeHttpTransport {
       rawQuery: rawQuery,
       rawBody: bodyBytes,
       contentType: contentType,
+      maxBytes: maxBytes,
     );
+    final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
+    if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
+      await Future<void>.delayed(Duration(milliseconds: _computeReloadWaitMs(reloadRetryAttempt, res.retryAfter)));
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+      }
+      return requestPreview(
+        method,
+        path,
+        query: query,
+        rawQuery: rawQuery,
+        bodyBytes: bodyBytes,
+        contentType: contentType,
+        maxBytes: maxBytes,
+        retryAuth: retryAuth,
+        reloadRetryAttempt: reloadRetryAttempt + 1,
+      );
+    }
     if (res.statusCode == 401 &&
         retryAuth &&
         !endpoint.isUnixSocket &&
         (endpoint.token?.isNotEmpty ?? false)) {
       if (_cookieHeader != null && _cookieHeader != usedCookie) {
+        if (_closed) {
+          throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+        }
         return requestPreview(
           method,
           path,
@@ -742,10 +1133,15 @@ class GbridgeHttpTransport {
           rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
+          reloadRetryAttempt: reloadRetryAttempt,
         );
       }
       final exchanged = await exchangeAuthToken();
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+      }
       if (exchanged) {
         return requestPreview(
           method,
@@ -754,7 +1150,9 @@ class GbridgeHttpTransport {
           rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
+          maxBytes: maxBytes,
           retryAuth: false,
+          reloadRetryAttempt: reloadRetryAttempt,
         );
       }
     }
@@ -904,9 +1302,25 @@ class GbridgeHttpTransport {
     return _IoRawWebSocket(ws);
   }
 
-  static const int _maxResponseBytes = 64 * 1024 * 1024; // 64 MiB hard cap
+  /// Default safety cap for JSON API responses (16 MiB) to prevent cross-isolate decode OOM.
+  static const int defaultMaxJsonBytes = 16 * 1024 * 1024;
 
-  Future<Uint8List> _readResponseBytes(HttpClientResponse res, Duration budget) {
+  /// Default safety cap for binary responses (64 MiB); callers may override via `maxBytes`.
+  static const int defaultMaxBytes = 64 * 1024 * 1024;
+
+  Future<Uint8List> _readResponseBytes(
+    HttpClientResponse res,
+    Duration budget, {
+    int maxBytes = defaultMaxBytes,
+  }) {
+    if (res.contentLength > maxBytes) {
+      unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+      return Future<Uint8List>.error(GbridgeException(
+        status: 413,
+        code: 'gbridge/response_too_large',
+        message: 'HTTP response exceeds $maxBytes bytes safety limit',
+      ));
+    }
     final completer = Completer<Uint8List>();
     final builder = BytesBuilder(copy: false);
     var total = 0;
@@ -920,14 +1334,14 @@ class GbridgeHttpTransport {
     sub = res.listen(
       (chunk) {
         total += chunk.length;
-        if (total > _maxResponseBytes) {
+        if (total > maxBytes) {
           timer.cancel();
           unawaited(sub.cancel().catchError((_) {}));
           if (!completer.isCompleted) {
-            completer.completeError(const GbridgeException(
+            completer.completeError(GbridgeException(
               status: 413,
               code: 'gbridge/response_too_large',
-              message: 'HTTP response exceeds 64 MiB safety limit',
+              message: 'HTTP response exceeds $maxBytes bytes safety limit',
             ));
           }
           return;
@@ -971,7 +1385,9 @@ class GbridgeHttpTransport {
     Object? jsonBody,
     Uint8List? rawBody,
     String? contentType,
+    int maxBytes = defaultMaxBytes,
     bool forceFreshConnection = false,
+    DateTime? totalDeadline,
   }) async {
     if (_closed) {
       throw const GbridgeException(
@@ -983,8 +1399,12 @@ class GbridgeHttpTransport {
     final upperMethod = method.toUpperCase();
     final isIdempotent = upperMethod == 'GET' || upperMethod == 'HEAD' || upperMethod == 'OPTIONS';
     final uri = endpoint.resolveHttpUri(path, query, rawQuery);
-    final deadline = DateTime.now().add(timeout);
-    final req = await _openUrlWithTimeout(method, uri, timeout);
+    final deadline = totalDeadline ?? DateTime.now().add(timeout);
+    final openBudget = deadline.difference(DateTime.now());
+    if (openBudget <= Duration.zero) {
+      throw TimeoutException('HTTP request timed out', timeout);
+    }
+    final req = await _openUrlWithTimeout(method, uri, openBudget);
     try {
       req.followRedirects = false;
       if (forceFreshConnection) {
@@ -1011,15 +1431,20 @@ class GbridgeHttpTransport {
       }
 
       final remClose = deadline.difference(DateTime.now());
-      final res = await _closeRequestWithTimeout(
-        req,
-        remClose > Duration.zero ? remClose : const Duration(milliseconds: 500),
-      );
+      if (remClose <= Duration.zero) {
+        throw TimeoutException('HTTP response headers timed out', timeout);
+      }
+      final res = await _closeRequestWithTimeout(req, remClose);
       _captureCookies(_safeCookies(res), res.headers[HttpHeaders.setCookieHeader]);
       final remRead = deadline.difference(DateTime.now());
+      if (remRead <= Duration.zero) {
+        unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+        throw TimeoutException('HTTP response read timed out', timeout);
+      }
       final bytes = await _readResponseBytes(
         res,
-        remRead > const Duration(seconds: 2) ? remRead : const Duration(seconds: 2),
+        remRead,
+        maxBytes: maxBytes,
       );
       return _RawHttpResponse(
         statusCode: res.statusCode,
@@ -1034,8 +1459,13 @@ class GbridgeHttpTransport {
         req.abort();
       } catch (_) {}
       // Transparently retry ONCE on a fresh non-pooled socket when an idempotent read hits a
-      // closing server keep-alive socket (EPIPE / ECONNRESET / Connection closed before header)!
-      if (isIdempotent && !forceFreshConnection && !_closed && _isRetryableStaleSocketError(err)) {
+      // closing server keep-alive socket (EPIPE / ECONNRESET / Connection closed before header),
+      // sharing the original total deadline so worst-case latency never doubles!
+      if (isIdempotent &&
+          !forceFreshConnection &&
+          !_closed &&
+          _isRetryableStaleSocketError(err) &&
+          DateTime.now().isBefore(deadline)) {
         return _send(
           method,
           path,
@@ -1044,7 +1474,9 @@ class GbridgeHttpTransport {
           jsonBody: jsonBody,
           rawBody: rawBody,
           contentType: contentType,
+          maxBytes: maxBytes,
           forceFreshConnection: true,
+          totalDeadline: deadline,
         );
       }
       rethrow;
@@ -1228,6 +1660,7 @@ class GbridgeStreamClient {
     this.wsPath = '/gbridge/v1/stream',
     this.clientId = 'grassbag-dart',
     this.coalesceMs = 16,
+    this.toolOutputCoalesceMs = 100,
     this.autoReconnect = true,
   });
 
@@ -1235,6 +1668,7 @@ class GbridgeStreamClient {
   final String wsPath;
   final String clientId;
   final int coalesceMs;
+  final int toolOutputCoalesceMs;
   final bool autoReconnect;
 
   final _framesController = StreamController<StreamFrame>.broadcast();
@@ -1400,6 +1834,7 @@ class GbridgeStreamClient {
         'v': 1,
         'clientId': clientId,
         'coalesceMs': coalesceMs,
+        'toolOutputCoalesceMs': toolOutputCoalesceMs,
         'channels': _sentHelloChannels.toList(growable: false),
         if (pairCode != null && pairCode.isNotEmpty) 'pairCode': pairCode,
         if (_lastBootId != null) 'lastBootId': _lastBootId,
@@ -1407,8 +1842,8 @@ class GbridgeStreamClient {
       });
 
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
-      _transport.clearPairCode();
       if (epoch != _connEpoch) return info;
+      _transport.clearPairCode();
       _reconnectAttempt = 0;
       _startHeartbeat(info.heartbeatMs);
       return info;

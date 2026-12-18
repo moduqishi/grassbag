@@ -184,6 +184,7 @@ class TransportCapabilities {
     required this.wsPath,
     required this.coalesceMs,
     required this.replayCapacity,
+    this.toolOutputCoalesceMs,
   });
 
   factory TransportCapabilities.fromJson(Map<String, dynamic> json) {
@@ -191,12 +192,14 @@ class TransportCapabilities {
       wsPath: json['wsPath']?.toString() ?? '/gbridge/v1/stream',
       coalesceMs: (json['coalesceMs'] as num?)?.toInt() ?? 16,
       replayCapacity: (json['replayCapacity'] as num?)?.toInt() ?? 2000,
+      toolOutputCoalesceMs: (json['toolOutputCoalesceMs'] as num?)?.toInt(),
     );
   }
 
   final String wsPath;
   final int coalesceMs;
   final int replayCapacity;
+  final int? toolOutputCoalesceMs;
 }
 
 @immutable
@@ -211,6 +214,7 @@ class Capabilities {
     required this.domains,
     required this.endpointsCount,
     this.bridgeMode,
+    this.rawCapabilities = const {},
   });
 
   factory Capabilities.fromJson(Map<String, dynamic> json) {
@@ -226,6 +230,7 @@ class Capabilities {
     }
     final rawHost = json['host'];
     final rawTransport = json['transport'];
+    final rawCaps = json['capabilities'];
     final rawBridgeMode = json['bridgeMode']?.toString().trim();
     return Capabilities(
       v: (json['v'] as num?)?.toInt() ?? 1,
@@ -241,6 +246,9 @@ class Capabilities {
       domains: Map.unmodifiable(domains),
       endpointsCount: (json['endpointsCount'] as num?)?.toInt() ?? 0,
       bridgeMode: (rawBridgeMode != null && rawBridgeMode.isNotEmpty) ? rawBridgeMode : null,
+      rawCapabilities: rawCaps is Map
+          ? Map<String, dynamic>.unmodifiable(Map<String, dynamic>.from(rawCaps))
+          : const {},
     );
   }
 
@@ -253,10 +261,18 @@ class Capabilities {
   final Map<String, DomainCapability> domains;
   final int endpointsCount;
   final String? bridgeMode;
+  final Map<String, dynamic> rawCapabilities;
 
   bool hasDomain(String domain) => domains[domain]?.ok == true;
   bool hasFeature(String domain, String feature) =>
       domains[domain]?.hasFeature(feature) == true;
+  bool get supportsCheckpointDiff =>
+      hasFeature('files', 'checkpointDiff') || rawCapabilities['checkpointDiff'] == true;
+  bool get supportsCheckpointPartialRestore =>
+      hasFeature('files', 'checkpointPartialRestore') ||
+      rawCapabilities['checkpointPartialRestore'] == true;
+  int? get toolOutputCoalesceMs =>
+      transport.toolOutputCoalesceMs ?? (rawCapabilities['toolOutputCoalesceMs'] as num?)?.toInt();
 }
 
 @immutable
@@ -1326,5 +1342,107 @@ class WorkspaceSearchResult {
         'durationMs': durationMs,
         'totalMatches': totalMatches,
         'matches': matches.map((m) => m.toJson()).toList(growable: false),
+      };
+}
+
+/// A single changed file entry returned by `GET /gbridge/v1/workspaces/:id/checkpoints/:checkpointId/diff`.
+@immutable
+class WorkspaceCheckpointDiffFile {
+  const WorkspaceCheckpointDiffFile({
+    required this.path,
+    required this.status,
+    required this.additions,
+    required this.deletions,
+    this.binary = false,
+    this.truncated = false,
+    this.diff = '',
+  });
+
+  factory WorkspaceCheckpointDiffFile.fromJson(Map<String, dynamic> json) {
+    return WorkspaceCheckpointDiffFile(
+      path: json['path']?.toString() ?? '',
+      status: json['status']?.toString() ?? 'modified',
+      additions: (json['additions'] as num?)?.toInt() ?? 0,
+      deletions: (json['deletions'] as num?)?.toInt() ?? 0,
+      binary: json['binary'] == true,
+      truncated: json['truncated'] == true,
+      diff: (json['diff'] ?? json['patch'] ?? '').toString(),
+    );
+  }
+
+  final String path;
+  final String status; // added | modified | deleted | renamed
+  final int additions;
+  final int deletions;
+  final bool binary;
+  final bool truncated;
+  final String diff;
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'status': status,
+        'additions': additions,
+        'deletions': deletions,
+        'binary': binary,
+        'truncated': truncated,
+        'diff': diff,
+      };
+}
+
+/// Read-only diff preview comparing a workspace shadow checkpoint with the current working tree.
+@immutable
+class WorkspaceCheckpointDiffResult {
+  const WorkspaceCheckpointDiffResult({
+    required this.checkpointId,
+    required this.files,
+    required this.diff,
+    this.truncated = false,
+    this.totalAdditions = 0,
+    this.totalDeletions = 0,
+    this.checkpoint,
+  });
+
+  factory WorkspaceCheckpointDiffResult.fromJson(Map<String, dynamic> json) {
+    final rawFiles = json['files'];
+    final files = rawFiles is List
+        ? List<WorkspaceCheckpointDiffFile>.unmodifiable(
+            rawFiles
+                .whereType<Map>()
+                .map((m) => WorkspaceCheckpointDiffFile.fromJson(Map<String, dynamic>.from(m))),
+          )
+        : const <WorkspaceCheckpointDiffFile>[];
+    final rawCkpt = json['checkpoint'];
+    final ckptMap = rawCkpt is Map
+        ? Map<String, dynamic>.unmodifiable(Map<String, dynamic>.from(rawCkpt))
+        : null;
+    final computedAdd = files.fold<int>(0, (sum, f) => sum + f.additions);
+    final computedDel = files.fold<int>(0, (sum, f) => sum + f.deletions);
+    return WorkspaceCheckpointDiffResult(
+      checkpointId: (json['checkpointId'] ?? ckptMap?['id'] ?? '').toString(),
+      files: files,
+      diff: json['diff']?.toString() ?? '',
+      truncated: json['truncated'] == true || files.any((f) => f.truncated),
+      totalAdditions: (json['totalAdditions'] as num?)?.toInt() ?? computedAdd,
+      totalDeletions: (json['totalDeletions'] as num?)?.toInt() ?? computedDel,
+      checkpoint: ckptMap,
+    );
+  }
+
+  final String checkpointId;
+  final List<WorkspaceCheckpointDiffFile> files;
+  final String diff;
+  final bool truncated;
+  final int totalAdditions;
+  final int totalDeletions;
+  final Map<String, dynamic>? checkpoint;
+
+  Map<String, dynamic> toJson() => {
+        'checkpointId': checkpointId,
+        'files': files.map((f) => f.toJson()).toList(growable: false),
+        'diff': diff,
+        'truncated': truncated,
+        'totalAdditions': totalAdditions,
+        'totalDeletions': totalDeletions,
+        if (checkpoint != null) 'checkpoint': checkpoint,
       };
 }

@@ -39,8 +39,15 @@ internal object PhoneOverlayGeometry {
     enum class HudForm {
         CAPSULE,
         CARD,
+        INPUT,
         ORB
     }
+
+    data class TopAnchoredBox(
+        val x: Int,
+        val topY: Int,
+        val bottomY: Int
+    )
 
     data class BottomAnchoredBox(
         val x: Int,
@@ -50,10 +57,86 @@ internal object PhoneOverlayGeometry {
     )
 
     /**
-     * Default ergonomic thumb-zone placement (~73% down the safe vertical span, centered horizontally)
-     * so one-handed reach is effortless and target apps' top bars are never covered.
+     * Default ergonomic top-safe-zone placement (near the top status-bar safe edge, centered
+     * horizontally) so the slim 38dp capsule stays completely clear of primary app content,
+     * lists, input composers, and bottom navigation bars.
+     */
+    const val DEFAULT_TOP_ZONE_Y_FRACTION = 0.0f
+
+    /**
+     * Legacy lower-center thumb-zone placement kept for backward compatibility.
      */
     const val DEFAULT_THUMB_ZONE_Y_FRACTION = 0.73f
+
+    /**
+     * Resolves horizontal `x` and `Gravity.TOP` `topY` for the slim top-safe-zone Capsule /
+     * Downward Control Card, clamping inside safe screen insets and avoiding bottom IME/cards.
+     */
+    fun resolveTopAnchoredBox(
+        screenWidth: Int,
+        screenHeight: Int,
+        safeTop: Int,
+        safeBottom: Int,
+        boxWidth: Int,
+        boxHeight: Int,
+        marginPx: Int,
+        anchor: HorizontalAnchor,
+        preferredYFraction: Float = DEFAULT_TOP_ZONE_Y_FRACTION,
+        imeTopY: Int? = null,
+        confirmCardTopY: Int? = null,
+        obstacleGapPx: Int = marginPx
+    ): TopAnchoredBox {
+        val sw = screenWidth.coerceAtLeast(1)
+        val sh = screenHeight.coerceAtLeast(1)
+        val w = boxWidth.coerceIn(1, sw)
+        val h = boxHeight.coerceIn(1, sh)
+        val margin = marginPx.coerceAtLeast(0)
+
+        val minX = margin
+        val maxX = (sw - w - margin).coerceAtLeast(minX)
+        val x = when (anchor) {
+            HorizontalAnchor.LEFT -> minX
+            HorizontalAnchor.CENTER -> ((sw - w) / 2).coerceIn(minX, maxX)
+            HorizontalAnchor.RIGHT -> maxX
+        }
+
+        val minTopY = safeTop + margin
+        val defaultMaxTopY = (sh - safeBottom - margin - h).coerceAtLeast(minTopY)
+        var ceilingTopY = defaultMaxTopY
+        if (imeTopY != null && imeTopY in 1 until sh) {
+            ceilingTopY = minOf(ceilingTopY, (imeTopY - obstacleGapPx - h).coerceAtLeast(minTopY))
+        }
+        if (confirmCardTopY != null && confirmCardTopY in 1 until sh) {
+            ceilingTopY = minOf(ceilingTopY, (confirmCardTopY - obstacleGapPx - h).coerceAtLeast(minTopY))
+        }
+
+        val usableSpan = (defaultMaxTopY - minTopY).coerceAtLeast(0)
+        val frac = preferredYFraction.coerceIn(0f, 1f)
+        val desiredTopY = minTopY + (usableSpan * frac).roundToInt()
+        val topY = desiredTopY.coerceAtMost(ceilingTopY).coerceIn(minTopY, defaultMaxTopY)
+        return TopAnchoredBox(
+            x = x,
+            topY = topY,
+            bottomY = topY + h
+        )
+    }
+
+    /**
+     * Converts a user-dragged top-anchored capsule `topY` into a normalized `[0.0..1.0]` fraction.
+     */
+    fun topYToFraction(
+        topY: Int,
+        screenHeight: Int,
+        safeTop: Int,
+        safeBottom: Int,
+        boxHeight: Int,
+        marginPx: Int
+    ): Float {
+        val minTopY = safeTop + marginPx
+        val maxTopY = (screenHeight - safeBottom - marginPx - boxHeight).coerceAtLeast(minTopY)
+        val usable = (maxTopY - minTopY).coerceAtLeast(1)
+        return ((topY - minTopY).toFloat() / usable.toFloat()).coerceIn(0f, 1f)
+    }
 
     /**
      * Resolves horizontal `x` and `Gravity.BOTTOM` `bottomOffset` for the Capsule / Upward Card,

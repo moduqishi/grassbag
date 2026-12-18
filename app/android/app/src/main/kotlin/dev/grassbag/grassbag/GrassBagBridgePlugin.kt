@@ -333,6 +333,49 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private val supplementInputStateListener: (Boolean) -> Unit = { active ->
+        if (!detached) {
+            sendEvent(
+                "onSupplementInputStateChanged",
+                mapOf(
+                    "active" to active,
+                    "timestampMs" to System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private val supplementInstructionListener: (PhoneOverlayController.Companion.SupplementInstructionEvent) -> Unit = { evt ->
+        if (!detached) {
+            sendEvent(
+                "onSupplementInstruction",
+                buildMap {
+                    put("text", evt.text)
+                    put("timestampMs", evt.timestampMs)
+                    if (!evt.sessionId.isNullOrBlank()) {
+                        put("sessionId", evt.sessionId)
+                    }
+                }
+            )
+        }
+    }
+
+    private val takeoverStateListener: (PhoneOverlayController.Companion.TakeoverStateEvent) -> Unit = { evt ->
+        if (!detached) {
+            sendEvent(
+                "phone_takeover_state",
+                buildMap {
+                    put("phase", evt.phase)
+                    put("paused", evt.paused)
+                    put("takeoverNeeded", evt.takeoverNeeded)
+                    if (!evt.reason.isNullOrBlank()) {
+                        put("reason", evt.reason)
+                    }
+                }
+            )
+        }
+    }
+
     @Volatile
     private var lastEmittedA11yConnected: Boolean? = null
 
@@ -355,6 +398,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
+        SafetyGate.addSupplementInputStateListener(supplementInputStateListener)
+        PhoneOverlayController.addSupplementInstructionListener(supplementInstructionListener)
+        PhoneOverlayController.addTakeoverStateListener(takeoverStateListener)
         registerPowerThermalMonitors()
         registerWindowDragAndDropListener()
         bgPool.execute {
@@ -435,6 +481,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
+        SafetyGate.removeSupplementInputStateListener(supplementInputStateListener)
+        PhoneOverlayController.removeSupplementInstructionListener(supplementInstructionListener)
+        PhoneOverlayController.removeTakeoverStateListener(takeoverStateListener)
         closeAllPdfDocs()
         unregisterNetworkChangeCallback()
         methodChannel?.setMethodCallHandler(null)
@@ -531,6 +580,27 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     fun handleNotificationIntent(intent: Intent?) {
         if (intent == null) return
         val act = intent.action ?: ""
+        val isDebuggable =
+            (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && act == "dev.grassbag.grassbag.DEBUG_PHONE_OVERLAY_DEMO") {
+            val demoMode = intent.getStringExtra("mode")?.trim().orEmpty().ifEmpty { "capsule" }
+            val actionLabel = intent.getStringExtra("action")?.trim()
+            val prefill = intent.getStringExtra("prefill")?.trim()
+            val moveBack = intent.getBooleanExtra("move_back", false)
+            intent.action = Intent.ACTION_MAIN
+            val appCtx = activity.applicationContext
+            if (moveBack) {
+                activity.moveTaskToBack(true)
+                mainHandler.postDelayed({
+                    PhoneOverlayController.getInstance(appCtx)
+                        .showDebugShowcase(demoMode, actionLabel, prefill)
+                }, 420L)
+            } else {
+                PhoneOverlayController.getInstance(appCtx)
+                    .showDebugShowcase(demoMode, actionLabel, prefill)
+            }
+            return
+        }
         if (act == MiniAppHome.WAKE) {
             // Clear action so configuration changes or warm resumes never replay a consumed wake intent.
             intent.action = Intent.ACTION_MAIN
@@ -1129,6 +1199,23 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(true) }
                 }
             }
+            "safety.requestTakeover" -> {
+                val reason = call.argument<String>("reason")
+                val expand = call.argument<Boolean>("expand") ?: false
+                runBg(result) {
+                    PhoneOverlayController.getInstance(activity.applicationContext)
+                        .requestUserTakeover(reason = reason, initiatedByAi = false, expandPanel = expand)
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "safety.handBackToAi" -> {
+                val note = call.argument<String>("note")
+                runBg(result) {
+                    PhoneOverlayController.getInstance(activity.applicationContext)
+                        .handBackToAi(optionalNote = note)
+                    replySafe(result) { it.success(true) }
+                }
+            }
             "safety.returnToApp" -> {
                 runBg(result) {
                     val ok = PhoneOverlayController.getInstance(activity.applicationContext).bringGrassBagToFrontNow()
@@ -1209,6 +1296,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     PhoneOverlayController.getInstance(activity.applicationContext).showPreviewDemo(mode = mode)
                     replySafe(result) { it.success(true) }
                 }
+            }
+            "safety.ackSupplementInstruction" -> {
+                val feedback = call.argument<String>("feedback")?.trim().orEmpty()
+                if (feedback.isNotEmpty()) {
+                    PhoneOverlayController.peekInstance()?.showSupplementFeedback(feedback)
+                }
+                replySafe(result) { it.success(true) }
             }
             "app.syncThemeMode" -> {
                 val isDark = call.argument<Boolean>("isDark") ?: false

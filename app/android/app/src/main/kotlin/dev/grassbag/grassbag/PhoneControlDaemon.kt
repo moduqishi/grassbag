@@ -70,14 +70,14 @@ class PhoneControlDaemon(
     private fun mainHudWriteGuard(tool: String, displayId: Int, turnId: String?): (() -> Boolean)? {
         if (displayId != Display.DEFAULT_DISPLAY) return null
         val controlGuard = MainHudPauseGeneration.shared.guard(mainHudTicket.get(), displayId, tool) {
-            SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId)
+            SafetyGate.isAutomationSuspended() || SafetyGate.isEmergencyStoppedForCall(turnId)
         }
         return { !VirtualDisplayController.needsUserMainHandoff() && controlGuard() }
     }
 
     private fun staleMainHudWrite(tool: String, displayId: Int, turnId: String?): JSONObject? {
         if (displayId > Display.DEFAULT_DISPLAY && MainHudPauseGeneration.shared.blocksVirtualAutomation(
-                mainHudTicket.get(), tool, SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId),
+                mainHudTicket.get(), tool, SafetyGate.isAutomationSuspended() || SafetyGate.isEmergencyStoppedForCall(turnId),
                 VirtualDisplayMonitorOverlay.peekInstance()?.isInteractive() == true
             )
         ) return JSONObject().put("ok", false).put("blocked", true)
@@ -163,7 +163,7 @@ class PhoneControlDaemon(
         return {
             owner != null && ledger.virtualTargetOwner(sessionId, turnId, displayId) === owner &&
                 !MainHudPauseGeneration.shared.blocksVirtualAutomation(
-                    controls, "phone_open", SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall(turnId),
+                    controls, "phone_open", SafetyGate.isAutomationSuspended() || SafetyGate.isEmergencyStoppedForCall(turnId),
                     VirtualDisplayMonitorOverlay.peekInstance()?.isInteractive() == true
                 )
         }
@@ -276,7 +276,7 @@ class PhoneControlDaemon(
     }
 
     private fun finalizeOrphanedPhoneHudIfIdle(reason: String = "completed") {
-        if (inFlightToolCalls.get() > 0 || SafetyGate.isPaused()) return
+        if (inFlightToolCalls.get() > 0 || SafetyGate.isAutomationSuspended()) return
         val hadTurn = SafetyGate.hasActiveTurn()
         val existingOverlay = PhoneOverlayController.peekInstance()
         if (!hadTurn && existingOverlay == null) return
@@ -383,7 +383,7 @@ class PhoneControlDaemon(
             try {
                 val client = ss.accept() ?: break
                 val ingressTicket = MainHudPauseGeneration.shared.sample {
-                    SafetyGate.isPaused() || SafetyGate.isEmergencyStoppedForCall()
+                    SafetyGate.isAutomationSuspended() || SafetyGate.isEmergencyStoppedForCall()
                 }
                 try {
                     exec.execute { handleClient(client, ingressTicket) }
@@ -554,11 +554,13 @@ class PhoneControlDaemon(
                             return
                         }
 
-                        // If user tapped 暂停 on the floating HUD, block on condition monitor (up to 3 min) until 继续 or 急停!
+                        // If user tapped 暂停 on the floating HUD or opened the capsule keyboard to add
+                        // supplemental instructions, block safely (up to 3 min) until resumed/dismissed
+                        // so AI never screenshots or taps the user's soft keyboard!
                         val entryTicket = ingressTicket
-                        val wasPaused = SafetyGate.isPaused()
-                        val hadActiveTurnBeforePause = wasPaused && SafetyGate.isTurnActiveForSession(sessionId, turnId)
-                        if (wasPaused) {
+                        val wasSuspended = SafetyGate.isAutomationSuspended()
+                        val hadActiveTurnBeforePause = wasSuspended && SafetyGate.isTurnActiveForSession(sessionId, turnId)
+                        if (wasSuspended) {
                             val pauseDeadlineMs = System.currentTimeMillis() + 180_000L
                             SafetyGate.waitWhilePaused(
                                 deadlineMs = pauseDeadlineMs,
@@ -579,7 +581,7 @@ class PhoneControlDaemon(
                             )
                             return
                         }
-                        if (SafetyGate.isPaused()) {
+                        if (SafetyGate.isAutomationSuspended()) {
                             writeJson(
                                 out,
                                 403,
@@ -587,11 +589,11 @@ class PhoneControlDaemon(
                                     .put("ok", false)
                                     .put("blocked", true)
                                     .put("reason", "pause_timeout")
-                                    .put("hint", "操控处于暂停状态且等待已超时，请先点击继续后再重试。")
+                                    .put("hint", "操控处于暂停或用户补充输入状态且等待已超时，请稍后再重试。")
                             )
                             return
                         }
-                        if (wasPaused && hadActiveTurnBeforePause && !SafetyGate.isTurnActiveForSession(sessionId, turnId)) {
+                        if (wasSuspended && hadActiveTurnBeforePause && !SafetyGate.isTurnActiveForSession(sessionId, turnId)) {
                             writeJson(
                                 out,
                                 403,
@@ -1413,8 +1415,15 @@ class PhoneControlDaemon(
                     val yi = y.toInt()
                     val cmd = if (isLong) "input swipe $xi $yi $xi $yi $dur" else "input tap $xi $yi"
                     val canWrite = mainHudWriteGuard(tool, displayId, turnId)
-                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L) {
-                        svc.permitsMainGesture(x.toFloat(), y.toFloat()) && canWrite?.invoke() == true
+                    val tapOverlay = PhoneOverlayController.getInstance(context)
+                    val dodgedHud = tapOverlay.beginGestureAvoidance(x.toFloat(), y.toFloat())
+                    val shRes = try {
+                        if (dodgedHud) runCatching { Thread.sleep(24L) }
+                        AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L) {
+                            svc.permitsMainGesture(x.toFloat(), y.toFloat()) && canWrite?.invoke() == true
+                        }
+                    } finally {
+                        if (dodgedHud) tapOverlay.endGestureAvoidance()
                     }
                     fencedTransportResult(shRes, tool, displayId, turnId)?.let { return it }
                     if (shRes.ok) {
@@ -1579,8 +1588,17 @@ class PhoneControlDaemon(
                     staleMainHudWrite(tool, displayId, turnId)?.let { return it }
                     val cmd = "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} ${dur.coerceIn(80L, 2000L)}"
                     val canWrite = mainHudWriteGuard(tool, displayId, turnId)
-                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L) {
-                        svc.permitsMainGesture(x1.toFloat(), y1.toFloat()) && canWrite?.invoke() == true
+                    val swipeOverlay = PhoneOverlayController.getInstance(context)
+                    val dodgedHud = swipeOverlay.beginGestureAvoidance(
+                        x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat()
+                    )
+                    val shRes = try {
+                        if (dodgedHud) runCatching { Thread.sleep(24L) }
+                        AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L) {
+                            svc.permitsMainGesture(x1.toFloat(), y1.toFloat()) && canWrite?.invoke() == true
+                        }
+                    } finally {
+                        if (dodgedHud) swipeOverlay.endGestureAvoidance()
                     }
                     fencedTransportResult(shRes, tool, displayId, turnId)?.let { return it }
                     if (shRes.ok) {

@@ -1546,6 +1546,23 @@ class GrassBagNativeBridge {
     return (await _safeInvoke<bool>('safety.setPaused', {'paused': paused})) == true;
   }
 
+  Future<bool> requestPhoneTakeover({String? reason, bool expand = false}) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.requestTakeover', {
+          if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+          'expand': expand,
+        })) ==
+        true;
+  }
+
+  Future<bool> handBackPhoneControlToAi({String? note}) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.handBackToAi', {
+          if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+        })) ==
+        true;
+  }
+
   Future<bool> returnToGrassBagApp() async {
     return (await _safeInvoke<bool>('safety.returnToApp')) == true;
   }
@@ -1597,6 +1614,18 @@ class GrassBagNativeBridge {
 
   Future<bool> previewPhoneOverlay({String mode = 'interactive'}) async {
     return (await _safeInvoke<bool>('safety.previewOverlay', {'mode': mode})) == true;
+  }
+
+  Future<bool> ackSupplementInstruction({
+    required bool accepted,
+    String? feedback,
+  }) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.ackSupplementInstruction', {
+          'accepted': accepted,
+          if (feedback != null && feedback.trim().isNotEmpty) 'feedback': feedback.trim(),
+        })) ==
+        true;
   }
 
   Future<void> syncThemeMode(

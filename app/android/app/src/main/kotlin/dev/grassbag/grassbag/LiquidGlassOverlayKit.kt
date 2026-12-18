@@ -111,7 +111,10 @@ internal object LiquidGlassOverlayKit {
         HOME,
         HANDOFF_MAIN,
         TAKEOVER_TOUCH,
+        TAKEOVER_HAND,
+        HAND_BACK_AI,
         KEYBOARD,
+        SEND,
         CLOSE,
         CHECK,
         RESIZE,
@@ -147,56 +150,56 @@ internal object LiquidGlassOverlayKit {
         val inkSecondary = (if (isDark) "#B2C2CF" else "#495E6D").toColorInt()
         val inkTertiary = (if (isDark) "#7C90A0" else "#748999").toColorInt()
 
-        // Calibrated self-contained translucent Liquid Glass alpha: delivers a crisp frosted glass
-        // look with WCAG AAA legibility over pure white or pure black apps without using window-level
-        // `FLAG_BLUR_BEHIND` (which blurs the entire screen outside the overlay bounds on Android 12+).
+        // Calibrated translucent iOS 27 Liquid Glass fallback alpha (when hardware blur is unavailable);
+        // when Android 12+ real clipped window background blur is active, LiquidGlassSurfaceView
+        // automatically opens up translucency further so live blurred content glows right through!
         val alphaTop = when {
-            isDark && intensity == 0 -> 242
-            isDark && intensity == 1 -> 228
-            isDark -> 216
-            intensity == 0 -> 246
-            intensity == 1 -> 236
-            else -> 224
+            isDark && intensity == 0 -> 196
+            isDark && intensity == 1 -> 182
+            isDark -> 168
+            intensity == 0 -> 216
+            intensity == 1 -> 200
+            else -> 184
         }
-        val alphaBottom = (alphaTop + 8).coerceAtMost(250)
+        val alphaBottom = (alphaTop + 8).coerceAtMost(224)
 
-        val baseTop = (if (isDark) "#182530" else "#FFFFFF").toColorInt()
-        val baseBottom = (if (isDark) "#0F1820" else "#EEF4F8").toColorInt()
+        val baseTop = (if (isDark) "#0E131D" else "#FBFDFF").toColorInt()
+        val baseBottom = (if (isDark) "#090D15" else "#EDF4FB").toColorInt()
 
         val surfaceFillTop = ColorUtils.setAlphaComponent(baseTop, alphaTop)
         val surfaceFillBottom = ColorUtils.setAlphaComponent(baseBottom, alphaBottom)
 
         val innerPillFill = if (isDark) {
-            Color.argb(46, 255, 255, 255)
+            Color.argb(30, 255, 255, 255)
         } else {
-            Color.argb(24, 13, 38, 56)
+            Color.argb(20, 12, 28, 48)
         }
         val innerPillStroke = if (isDark) {
-            Color.argb(68, 255, 255, 255)
+            Color.argb(46, 255, 255, 255)
         } else {
-            Color.argb(36, 15, 29, 38)
+            Color.argb(26, 15, 29, 44)
         }
 
-        // 135° paraxial directional bevel tokens (matching GrassBagTokens.rimLight / rimShade)
+        // Apple iOS 27 optical specular rim tokens (delicate glass catchlight, zero harsh white box)
         val rimHighlight = if (isDark) {
-            Color.argb(122, 232, 246, 255)
+            Color.argb(122, 248, 252, 255)
         } else {
-            Color.argb(238, 255, 255, 255)
+            Color.argb(242, 255, 255, 255)
         }
         val rimMid = if (isDark) {
-            Color.argb(42, 180, 212, 232)
+            Color.argb(42, 224, 238, 255)
         } else {
-            Color.argb(115, 210, 226, 236)
+            Color.argb(46, 255, 255, 255)
         }
         val rimShade = if (isDark) {
-            Color.argb(110, 4, 10, 16)
+            Color.argb(34, 210, 228, 248)
         } else {
-            Color.argb(52, 15, 36, 52)
+            Color.argb(38, 16, 32, 52)
         }
         val hairlineDivider = if (isDark) {
             Color.argb(34, 230, 244, 255)
         } else {
-            Color.argb(26, 15, 32, 46)
+            Color.argb(26, 15, 32, 48)
         }
 
         return GlassPalette(
@@ -262,7 +265,13 @@ internal object LiquidGlassOverlayKit {
         }
     }
 
-    // Android 13+ (API 33+) physical rounded-box SDF Liquid Glass plate shader.
+    // Android 13+ (API 33+) App-parity Apple WWDC25 Continuous Superellipse Liquid Glass shader
+    // (1:1 optical port of GrassBag's `grassbag_liquid_glass_web.frag` PATH B over live hardware blur):
+    // - Exact Continuous Superellipse SDF + analytical surface normal gradient
+    // - Schlick Fresnel grazing-angle bevel luminosity
+    // - Dual-lobe opposite-corner optical specular rim catchlight
+    // - Subtle prismatic RGB chromatic edge dispersion along curved glass bevel
+    // - Curved upper meniscus skylight + subtle lower glass-thickness depth
     // Renders solely on the background plate so child typography & icons stay 100% razor-sharp!
     private const val AGSL_LIQUID_GLASS_PLATE = """
         uniform float2 uSize;
@@ -273,45 +282,119 @@ internal object LiquidGlassOverlayKit {
         uniform float uAuraStrength;
         uniform float uIsDark;
 
-        float sdRoundBox(float2 p, float2 b, float r) {
-            float2 q = abs(p) - b + r;
-            return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+        float sdSuperellipse(float2 coord, float2 halfSize, float radius) {
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = clamp(radius, 0.0, minHalf);
+            float zone = min(r * 1.528665, minHalf);
+            float2 q = abs(coord) - (halfSize - float2(zone));
+            if (q.x <= 0.0 || q.y <= 0.0) {
+                return max(q.x, q.y) - zone;
+            }
+            if (r >= minHalf - 0.5) {
+                return length(q) - r;
+            }
+            float ratio = clamp(0.29289322 * r / max(zone, 0.001), 0.02, 0.29289322);
+            float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.0);
+            float2 m = max(q / max(zone, 0.001), float2(0.0001));
+            float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
+            return (pNorm - 1.0) * zone;
+        }
+
+        float2 gradSuperellipse(float2 coord, float2 halfSize, float radius) {
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = clamp(radius, 0.0, minHalf);
+            float zone = min(r * 1.528665, minHalf);
+            float2 sgn = float2(coord.x < 0.0 ? -1.0 : 1.0, coord.y < 0.0 ? -1.0 : 1.0);
+            float2 q = abs(coord) - (halfSize - float2(zone));
+            if (q.x > 0.0 && q.y > 0.0) {
+                if (r >= minHalf - 0.5) {
+                    return sgn * normalize(q);
+                }
+                float ratio = clamp(0.29289322 * r / max(zone, 0.001), 0.02, 0.29289322);
+                float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.0);
+                float2 m = max(q, float2(0.0)) / max(zone, 0.001);
+                float2 g = float2(
+                    m.x > 0.0001 ? pow(m.x, n - 1.0) : 0.0,
+                    m.y > 0.0001 ? pow(m.y, n - 1.0) : 0.0
+                );
+                float gLen = length(g);
+                return sgn * (gLen > 0.0001 ? g / gLen : float2(0.70710678));
+            }
+            float gx = step(q.y, q.x);
+            return sgn * float2(gx, 1.0 - gx);
         }
 
         half4 main(float2 fragCoord) {
             float2 halfSize = uSize * 0.5;
-            float r = min(uRadius, min(halfSize.x, halfSize.y));
+            float minHalf = min(halfSize.x, halfSize.y);
+            float r = min(uRadius, minHalf);
             float2 p = fragCoord - halfSize;
-            float d = sdRoundBox(p, halfSize, r);
-            if (d > 0.6) {
+            float sd = sdSuperellipse(p, halfSize, r);
+            if (sd > 0.8) {
                 return half4(0.0);
             }
-            float edgeCoverage = smoothstep(0.6, -0.6, d);
+            float shapeAlpha = smoothstep(0.8, -0.8, sd);
+            float insetPx = max(0.0, -sd);
+            float2 nrm = gradSuperellipse(p, halfSize, r);
 
+            // Base crystal-translucent substrate (premultiplied SrcOver composition over live blur)
             float v = clamp(fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
             half4 body = mix(uTopColor, uBottomColor, half(v));
 
-            // 135-degree paraxial directional light (top-left to bottom-right)
-            float2 uv = (fragCoord - halfSize) / max(min(uSize.x, uSize.y), 1.0);
-            float paraxial = clamp((-uv.x * 0.7071) + (-uv.y * 0.7071), -1.0, 1.0);
+            // Whisper ambient status mist near left beacon
+            float2 auraOrigin = float2(min(uSize.x * 0.14, 34.0), min(uSize.y * 0.5, 42.0));
+            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 160.0), 48.0);
+            float auraFalloff = exp(-auraDist * 2.4) * uAuraStrength;
+            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.16)));
 
-            // Physical dome curvature near rim (14dp bevel zone)
-            float bevelBand = smoothstep(-18.0, -1.0, d);
-            float topSpecular = pow(max(paraxial, 0.0), 1.65) * bevelBand;
-            float bottomDepth = pow(max(-paraxial, 0.0), 1.45) * bevelBand;
+            float3 pmRgb = float3(body.rgb) * float(body.a);
+            float pmA = float(body.a);
 
-            // Subtle ambient status aura near left/top-left medallion zone
-            float2 auraOrigin = float2(min(uSize.x * 0.18, 34.0), uSize.y * 0.5);
-            float auraDist = length(fragCoord - auraOrigin) / max(min(uSize.x, 180.0), 48.0);
-            float auraFalloff = exp(-auraDist * 2.1) * uAuraStrength;
-            body.rgb = mix(body.rgb, uAuraColor.rgb, half(clamp(auraFalloff, 0.0, 0.24)));
+            // 1. Schlick Fresnel curved-bevel luminosity (opposite-corner optical light axis)
+            float2 hlDir = normalize(float2(-0.58, -0.81));
+            float bevelSpan = clamp(minHalf * 0.44, 14.0, 44.0);
+            float bevelT = clamp(1.0 - (insetPx / max(bevelSpan, 1.0)), 0.0, 1.0);
+            float hlDot = dot(nrm, hlDir);
+            float dirMatch = pow(max(abs(hlDot), 0.0001), 1.55);
+            float fresnel = pow(max(bevelT, 0.0001), 2.5) * (0.26 + 0.74 * dirMatch);
+            float fAlpha = clamp(fresnel * (uIsDark > 0.5 ? 0.22 : 0.28), 0.0, 0.48);
+            pmRgb = pmRgb * (1.0 - fAlpha) + float3(fAlpha);
+            pmA = pmA + fAlpha * (1.0 - pmA);
 
-            // Top inner frost sheen
-            float topSheen = (1.0 - smoothstep(0.0, 0.42, v)) * (uIsDark > 0.5 ? 0.055 : 0.14);
-            body.rgb += half(topSheen + topSpecular * (uIsDark > 0.5 ? 0.16 : 0.28));
-            body.rgb *= half(1.0 - bottomDepth * (uIsDark > 0.5 ? 0.18 : 0.06));
+            // 2. Curved upper meniscus skylight catchlight
+            float xFade = 1.0 - smoothstep(0.70, 1.0, abs(p.x) / max(halfSize.x, 1.0)) * 0.42;
+            float topArc = (1.0 - smoothstep(0.0, 0.28, v)) * xFade;
+            float tAlpha = clamp(topArc * (uIsDark > 0.5 ? 0.095 : 0.17), 0.0, 0.36);
+            pmRgb = pmRgb * (1.0 - tAlpha) + float3(tAlpha);
+            pmA = pmA + tAlpha * (1.0 - pmA);
 
-            return half4(body.rgb * half(edgeCoverage), body.a * half(edgeCoverage));
+            // 3. Subtle optical RGB prismatic dispersion along curved grazing bevel
+            float prismBand = (1.0 - smoothstep(0.8, 5.5, insetPx)) * smoothstep(0.0, 1.2, insetPx);
+            float3 prismTint = hlDot >= 0.0
+                ? float3(0.76, 0.92, 1.0)
+                : float3(1.0, 0.86, 0.96);
+            float pAlpha = clamp(prismBand * dirMatch * (uIsDark > 0.5 ? 0.14 : 0.11), 0.0, 0.22);
+            pmRgb = pmRgb * (1.0 - pAlpha) + prismTint * pAlpha;
+            pmA = pmA + pAlpha * (1.0 - pmA);
+
+            // 4. Crisp dual-lobe directional specular hairline rim
+            float rimMask = 1.0 - smoothstep(0.55, 2.35, insetPx);
+            float hlPow = pow(max(abs(hlDot), 0.0001), 1.85);
+            float baseHair = uIsDark > 0.5 ? 0.20 : 0.34;
+            float rAlpha = clamp((baseHair + (1.0 - baseHair) * hlPow) * (uIsDark > 0.5 ? 0.62 : 0.84) * rimMask, 0.0, 0.92);
+            float3 rimCol = uIsDark > 0.5 ? float3(0.96, 0.985, 1.0) : float3(1.0, 1.0, 1.0);
+            pmRgb = pmRgb * (1.0 - rAlpha) + rimCol * rAlpha;
+            pmA = pmA + rAlpha * (1.0 - pmA);
+
+            // 5. Gentle lower glass-thickness depth tint in Light Mode for tactile elevation
+            if (uIsDark < 0.5) {
+                float botDepth = smoothstep(0.65, 1.0, v) * (1.0 - smoothstep(0.0, 3.0, insetPx));
+                float bAlpha = botDepth * 0.09;
+                pmRgb = pmRgb * (1.0 - bAlpha) + float3(0.08, 0.15, 0.26) * bAlpha;
+                pmA = pmA + bAlpha * (1.0 - pmA);
+            }
+
+            return half4(half3(clamp(pmRgb, 0.0, 1.0)) * half(shapeAlpha), half(clamp(pmA, 0.0, 1.0) * shapeAlpha));
         }
     """
 
@@ -376,6 +459,34 @@ internal object LiquidGlassOverlayKit {
                 }
             }
 
+        /**
+         * True when Android 12+ (`API 31+`) clipped hardware background blur
+         * (`Window.setBackgroundBlurRadius`) is actively blurring the live screen behind this
+         * rounded surface. Opens glass fill translucency so blurred content refracts naturally.
+         */
+        var hardwareBlurActive: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    rebuildShaders(width.toFloat(), height.toFloat())
+                    invalidate()
+                }
+            }
+
+        private fun resolvedSurfaceTopColor(): Int {
+            if (!hardwareBlurActive) return palette.surfaceFillTop
+            // Ultra-clear low-opacity substrate matching GrassBag App's optical Liquid Glass
+            // so Android 12+ hardware Gaussian blur refracts live colors vibrantly right through!
+            val targetAlpha = if (palette.isDark) 96 else 118
+            return ColorUtils.setAlphaComponent(palette.surfaceFillTop, targetAlpha)
+        }
+
+        private fun resolvedSurfaceBottomColor(): Int {
+            if (!hardwareBlurActive) return palette.surfaceFillBottom
+            val targetAlpha = if (palette.isDark) 116 else 136
+            return ColorUtils.setAlphaComponent(palette.surfaceFillBottom, targetAlpha)
+        }
+
         /** `0f..1f` progressive Brick-Rose hold-to-stop ring drawn concentrically inside the rim. */
         var holdStopProgress: Float = 0f
             set(value) {
@@ -436,8 +547,8 @@ internal object LiquidGlassOverlayKit {
             val auraColor = palette.statusColor(auraTone)
             fallbackFillShader = LinearGradient(
                 0f, 0f, 0f, h,
-                palette.surfaceFillTop,
-                palette.surfaceFillBottom,
+                resolvedSurfaceTopColor(),
+                resolvedSurfaceBottomColor(),
                 Shader.TileMode.CLAMP
             )
             fallbackAuraShader = if (auraStrength > 0.02f) {
@@ -456,20 +567,16 @@ internal object LiquidGlassOverlayKit {
             val auraTint = ColorUtils.blendARGB(
                 palette.rimHighlight,
                 auraColor,
-                if (palette.isDark) 0.24f else 0.14f
+                if (palette.isDark) 0.14f else 0.08f
             )
+            // Uniform vertical soft hairline rim (no diagonal plastic reflection slash)
             rimShader = LinearGradient(
-                0f, 0f, w, h,
+                0f, 0f, 0f, h,
                 intArrayOf(auraTint, palette.rimMid, palette.rimShade),
-                floatArrayOf(0f, 0.52f, 1f),
+                floatArrayOf(0f, 0.48f, 1f),
                 Shader.TileMode.CLAMP
             )
-            innerSheenShader = LinearGradient(
-                0f, 0f, 0f, h * 0.55f,
-                ColorUtils.setAlphaComponent(Color.WHITE, if (palette.isDark) 34 else 110),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
+            innerSheenShader = null
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -496,8 +603,8 @@ internal object LiquidGlassOverlayKit {
                 drewShader = runCatching {
                     shader.setFloatUniform("uSize", w, h)
                     shader.setFloatUniform("uRadius", r)
-                    setHalf4Color(shader, "uTopColor", palette.surfaceFillTop)
-                    setHalf4Color(shader, "uBottomColor", palette.surfaceFillBottom)
+                    setHalf4Color(shader, "uTopColor", resolvedSurfaceTopColor())
+                    setHalf4Color(shader, "uBottomColor", resolvedSurfaceBottomColor())
                     setHalf4Color(shader, "uAuraColor", auraColor)
                     shader.setFloatUniform("uAuraStrength", auraStrength)
                     shader.setFloatUniform("uIsDark", if (palette.isDark) 1f else 0f)
@@ -524,30 +631,19 @@ internal object LiquidGlassOverlayKit {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 2f || h <= 2f) return
-            val strokeW = dpF(context, 1.15f)
+            // On API 33+ when AGSL optical shader is active, keep only a whisper-fine outer bevel
+            // so the GPU directional specular rim & prismatic dispersion shine cleanly without clutter.
+            val hasAgslRim = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslShader != null
+            val strokeW = dpF(context, if (hasAgslRim) 0.5f else 0.75f)
             val inset = strokeW * 0.5f
             val r = (min(cornerRadiusPx, min(w, h) / 2f) - inset).coerceAtLeast(0f)
             rimRect.set(inset, inset, w - inset, h - inset)
 
-            // 135° directional paraxial specular bevel (top-left bright specular -> mid neutral -> bottom-right shade)
             rimPaint.strokeWidth = strokeW
             rimPaint.shader = rimShader
+            rimPaint.alpha = if (hasAgslRim) 145 else 255
             canvas.drawRoundRect(rimRect, r, r, rimPaint)
-
-            // Subtle inner top specular hairline for optical depth
-            val innerInset = strokeW + dpF(context, 0.6f)
-            val innerR = (r - dpF(context, 0.6f)).coerceAtLeast(0f)
-            innerSheenPaint.strokeWidth = dpF(context, 0.7f)
-            innerSheenPaint.shader = innerSheenShader
-            canvas.drawRoundRect(
-                innerInset,
-                innerInset,
-                w - innerInset,
-                h - innerInset,
-                innerR,
-                innerR,
-                innerSheenPaint
-            )
+            rimPaint.alpha = 255
 
             // Progressive 1-second hold-to-stop Brick-Rose ring
             if (holdStopProgress > 0.01f) {
@@ -630,6 +726,14 @@ internal object LiquidGlassOverlayKit {
                 }
             }
 
+        var isPrimarySolid: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
         var highlightColorOverride: Int? = null
             set(value) {
                 if (field != value) {
@@ -691,6 +795,10 @@ internal object LiquidGlassOverlayKit {
             }
 
             val fillColor = when {
+                isPrimarySolid -> ColorUtils.setAlphaComponent(
+                    highlightColorOverride ?: palette.accent,
+                    if (pressedVisual) 215 else 245
+                )
                 isDestructive -> ColorUtils.setAlphaComponent(
                     palette.rose,
                     if (pressedVisual) 68 else if (palette.isDark) 48 else 34
@@ -707,26 +815,64 @@ internal object LiquidGlassOverlayKit {
             }
 
             val strokeColor = when {
-                isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 130 else 96)
+                isPrimarySolid -> ColorUtils.setAlphaComponent(Color.WHITE, 110)
+                isDestructive -> ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 115 else 88)
                 isHighlighted || highlightColorOverride != null ->
-                    ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 132 else 98)
-                else -> palette.innerPillStroke
+                    ColorUtils.setAlphaComponent(tintBase, if (palette.isDark) 124 else 92)
+                else -> ColorUtils.setAlphaComponent(palette.innerPillStroke, if (palette.isDark) 34 else 22)
             }
 
             discPaint.color = fillColor
             canvas.drawCircle(cx, cy, radius, discPaint)
 
-            strokePaint.strokeWidth = dpF(context, 1f)
+            strokePaint.strokeWidth = dpF(context, 0.6f)
             strokePaint.color = strokeColor
             canvas.drawCircle(cx, cy, radius - strokePaint.strokeWidth * 0.5f, strokePaint)
 
             val iconColor = when {
+                isPrimarySolid -> Color.WHITE
                 isDestructive -> palette.rose
                 highlightColorOverride != null -> highlightColorOverride!!
                 isHighlighted -> palette.amber
                 else -> palette.inkPrimary
             }
-            drawGlyph(canvas, glyph, cx, cy, radius * 0.88f, iconColor, glyphPaint, dpF(context, 1.85f))
+            drawGlyph(canvas, glyph, cx, cy, radius * 0.90f, iconColor, glyphPaint, dpF(context, 1.75f))
+        }
+    }
+
+    /**
+     * Standalone Apple SF Symbols precision vector glyph view (1.75dp rounded caps/joins)
+     * for inline pills, takeover cards, and semantic action bars (zero emoji dependencies).
+     */
+    class SfGlyphView(
+        context: Context,
+        var glyph: Glyph,
+        tintColor: Int,
+        private val strokeWidthDp: Float = 1.75f
+    ) : View(context) {
+        var tintColor: Int = tintColor
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val r = min(width, height) * 0.5f
+            if (r <= 1f) return
+            drawGlyph(
+                canvas = canvas,
+                glyph = glyph,
+                cx = width * 0.5f,
+                cy = height * 0.5f,
+                scaleRadius = r * 1.46f,
+                color = tintColor,
+                paint = paint,
+                strokeWidthPx = dpF(context, strokeWidthDp)
+            )
         }
     }
 
@@ -782,6 +928,19 @@ internal object LiquidGlassOverlayKit {
 
         var medallionDiameterDp: Float = 34f
 
+        /**
+         * When true, renders a minimal Apple Intelligence luminous breathing dot (pure soft radial
+         * glow + crisp pearl-tinted core, zero heavy outer circle or orbiting dot) for the ultra-sleek
+         * 38dp floating capsule. Defaults to `false` so docked orbs and existing callers keep full emblem.
+         */
+        var minimalDotMode: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -799,6 +958,106 @@ internal object LiquidGlassOverlayKit {
 
             val statusCol = palette.statusColor(tone)
             val breath = 0.5f + 0.5f * sin(pulsePhase * Math.PI.toFloat() * 2f)
+
+            if (minimalDotMode) {
+                // Apple Dynamic Island precision geometric vector state indicator
+                // (replaces coarse solid dots with luminous aurora ring / crisp SF Symbols glyphs).
+                when (tone) {
+                    StatusTone.WAITING -> {
+                        // AI Takeover Needed: gentle warm-gold halo + crisp SF hand.raised icon
+                        val haloR = dpF(context, 9.0f + 1.4f * breath)
+                        bgPaint.shader = RadialGradient(
+                            cx, cy, haloR,
+                            intArrayOf(
+                                ColorUtils.setAlphaComponent(palette.amber, (82 + 44 * breath).roundToInt()),
+                                Color.TRANSPARENT
+                            ),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        bgPaint.shader = null
+                        drawGlyph(
+                            canvas, Glyph.TAKEOVER_HAND, cx, cy,
+                            dpF(context, 9.2f), palette.amber, glyphPaint, dpF(context, 1.65f)
+                        )
+                    }
+                    StatusTone.PAUSED -> {
+                        // User Paused / Taking Over: soft amber mist + crisp SF pause bars
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 42 else 28)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.PAUSE, cx, cy,
+                            dpF(context, 8.2f), palette.amber, glyphPaint, dpF(context, 1.65f)
+                        )
+                    }
+                    StatusTone.COMPLETED -> {
+                        // Supplement Sent / Completed: soft emerald disc + crisp SF checkmark
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.emerald, if (palette.isDark) 44 else 30)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.CHECK, cx, cy,
+                            dpF(context, 8.6f), palette.emerald, glyphPaint, dpF(context, 1.85f)
+                        )
+                    }
+                    StatusTone.STOPPED -> {
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 42 else 28)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.STOP, cx, cy,
+                            dpF(context, 7.6f), palette.rose, glyphPaint, dpF(context, 1.7f)
+                        )
+                    }
+                    else -> {
+                        // Operating: delicate luminous Siri-palette rotating optical halo ring
+                        // + whisper-soft pearlescent center micro-droplet (zero chunky flat dot!)
+                        val ringR = dpF(context, 6.8f + 0.35f * breath)
+                        val haloR = dpF(context, 10.0f + 1.4f * breath)
+                        bgPaint.shader = RadialGradient(
+                            cx, cy, haloR,
+                            intArrayOf(
+                                ColorUtils.setAlphaComponent(palette.accent, (64 + 34 * breath).roundToInt()),
+                                Color.TRANSPARENT
+                            ),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        bgPaint.shader = null
+
+                        val ringColors = intArrayOf(
+                            Color.parseColor("#38BDF8"),
+                            Color.parseColor("#A855F7"),
+                            Color.parseColor("#FF5E9C"),
+                            Color.parseColor("#7DD3FC"),
+                            Color.parseColor("#38BDF8")
+                        )
+                        val sweep = android.graphics.SweepGradient(cx, cy, ringColors, null)
+                        val m = android.graphics.Matrix()
+                        m.setRotate(pulsePhase * 360f, cx, cy)
+                        sweep.setLocalMatrix(m)
+                        ringPaint.shader = sweep
+                        ringPaint.strokeWidth = dpF(context, 1.85f)
+                        canvas.drawCircle(cx, cy, ringR, ringPaint)
+                        ringPaint.shader = null
+
+                        // Delicate breathing pearl inner core droplet
+                        bgPaint.color = if (palette.isDark) {
+                            Color.argb((205 + 40 * breath).roundToInt(), 240, 248, 255)
+                        } else {
+                            ColorUtils.setAlphaComponent(palette.accent, (195 + 45 * breath).roundToInt())
+                        }
+                        canvas.drawCircle(cx, cy, dpF(context, 2.2f + 0.35f * breath), bgPaint)
+                    }
+                }
+                return
+            }
 
             // Outer breathing halo when actively executing or waiting
             if (tone == StatusTone.ACTIVE || tone == StatusTone.TAKEOVER || tone == StatusTone.WAITING) {
@@ -918,10 +1177,11 @@ internal object LiquidGlassOverlayKit {
         val s = scaleRadius * 0.52f
         when (glyph) {
             Glyph.PAUSE -> {
+                // SF Symbols `pause.fill`: sleek capsule-ended twin vertical bars
                 paint.style = Paint.Style.FILL
-                val barW = (strokeWidthPx * 1.35f).coerceAtLeast(2.4f)
-                val barH = s * 1.48f
-                val gap = s * 0.44f
+                val barW = (strokeWidthPx * 1.18f).coerceAtLeast(2.4f)
+                val barH = s * 1.38f
+                val gap = s * 0.36f
                 val rr = barW * 0.5f
                 canvas.drawRoundRect(cx - gap - barW, cy - barH / 2f, cx - gap, cy + barH / 2f, rr, rr, paint)
                 canvas.drawRoundRect(cx + gap, cy - barH / 2f, cx + gap + barW, cy + barH / 2f, rr, rr, paint)
@@ -1049,16 +1309,91 @@ internal object LiquidGlassOverlayKit {
                 paint.style = Paint.Style.FILL
                 canvas.drawCircle(cx, cy - s * 0.24f, strokeWidthPx * 1.15f, paint)
             }
-            Glyph.KEYBOARD -> {
+            Glyph.TAKEOVER_HAND -> {
+                // SF Symbols `hand.raised`: refined minimal open hand silhouette (1.75dp round stroke)
                 paint.style = Paint.Style.STROKE
-                val r = RectF(cx - s * 0.78f, cy - s * 0.50f, cx + s * 0.78f, cy + s * 0.54f)
-                canvas.drawRoundRect(r, s * 0.2f, s * 0.2f, paint)
-                canvas.drawLine(cx - s * 0.36f, cy + s * 0.22f, cx + s * 0.36f, cy + s * 0.22f, paint)
+                // Four graceful raised fingers (left-to-right: index, middle, ring, pinky)
+                canvas.drawLine(cx - s * 0.34f, cy - s * 0.52f, cx - s * 0.34f, cy + s * 0.06f, paint)
+                canvas.drawLine(cx - s * 0.08f, cy - s * 0.72f, cx - s * 0.08f, cy + s * 0.04f, paint)
+                canvas.drawLine(cx + s * 0.18f, cy - s * 0.62f, cx + s * 0.18f, cy + s * 0.08f, paint)
+                canvas.drawLine(cx + s * 0.44f, cy - s * 0.38f, cx + s * 0.44f, cy + s * 0.18f, paint)
+                // Thumb + curved palm cup
+                val palm = Path().apply {
+                    moveTo(cx - s * 0.64f, cy - s * 0.02f)
+                    lineTo(cx - s * 0.36f, cy + s * 0.36f)
+                    quadTo(cx - s * 0.10f, cy + s * 0.74f, cx + s * 0.24f, cy + s * 0.64f)
+                    quadTo(cx + s * 0.46f, cy + s * 0.56f, cx + s * 0.44f, cy + s * 0.18f)
+                }
+                canvas.drawPath(palm, paint)
+            }
+            Glyph.HAND_BACK_AI -> {
+                // SF Symbols `sparkles`: crisp 4-point Apple Intelligence diamond star + mini spark
                 paint.style = Paint.Style.FILL
-                val dot = strokeWidthPx * 0.62f
-                canvas.drawCircle(cx - s * 0.38f, cy - s * 0.12f, dot, paint)
-                canvas.drawCircle(cx, cy - s * 0.12f, dot, paint)
-                canvas.drawCircle(cx + s * 0.38f, cy - s * 0.12f, dot, paint)
+                val mainStar = Path().apply {
+                    val ox = cx - s * 0.12f
+                    val oy = cy + s * 0.06f
+                    val rOuter = s * 0.68f
+                    val rInner = s * 0.19f
+                    moveTo(ox, oy - rOuter)
+                    quadTo(ox + rInner * 0.4f, oy - rInner * 0.4f, ox + rOuter, oy)
+                    quadTo(ox + rInner * 0.4f, oy + rInner * 0.4f, ox, oy + rOuter)
+                    quadTo(ox - rInner * 0.4f, oy + rInner * 0.4f, ox - rOuter, oy)
+                    quadTo(ox - rInner * 0.4f, oy - rInner * 0.4f, ox, oy - rOuter)
+                    close()
+                }
+                canvas.drawPath(mainStar, paint)
+                val miniStar = Path().apply {
+                    val mx = cx + s * 0.50f
+                    val my = cy - s * 0.46f
+                    val mr = s * 0.28f
+                    val mi = s * 0.08f
+                    moveTo(mx, my - mr)
+                    quadTo(mx + mi * 0.4f, my - mi * 0.4f, mx + mr, my)
+                    quadTo(mx + mi * 0.4f, my + mi * 0.4f, mx, my + mr)
+                    quadTo(mx - mi * 0.4f, my + mi * 0.4f, mx - mr, my)
+                    quadTo(mx - mi * 0.4f, my - mi * 0.4f, mx, my - mr)
+                    close()
+                }
+                canvas.drawPath(miniStar, paint)
+            }
+            Glyph.KEYBOARD -> {
+                // SF Symbols `text.bubble`: sleek rounded message/instruction bubble with two crisp lines
+                paint.style = Paint.Style.STROKE
+                val bubble = Path().apply {
+                    val left = cx - s * 0.72f
+                    val top = cy - s * 0.56f
+                    val right = cx + s * 0.72f
+                    val bottom = cy + s * 0.42f
+                    val cr = s * 0.30f
+                    moveTo(left + cr, top)
+                    lineTo(right - cr, top)
+                    quadTo(right, top, right, top + cr)
+                    lineTo(right, bottom - cr)
+                    quadTo(right, bottom, right - cr, bottom)
+                    lineTo(cx - s * 0.12f, bottom)
+                    lineTo(cx - s * 0.52f, bottom + s * 0.28f)
+                    lineTo(cx - s * 0.46f, bottom)
+                    lineTo(left + cr, bottom)
+                    quadTo(left, bottom, left, bottom - cr)
+                    lineTo(left, top + cr)
+                    quadTo(left, top, left + cr, top)
+                    close()
+                }
+                canvas.drawPath(bubble, paint)
+                canvas.drawLine(cx - s * 0.36f, cy - s * 0.16f, cx + s * 0.36f, cy - s * 0.16f, paint)
+                canvas.drawLine(cx - s * 0.36f, cy + s * 0.12f, cx + s * 0.14f, cy + s * 0.12f, paint)
+            }
+            Glyph.SEND -> {
+                // Crisp upward send arrow (iOS Messages / Apple Intelligence style)
+                paint.style = Paint.Style.STROKE
+                val path = Path().apply {
+                    moveTo(cx, cy + s * 0.68f)
+                    lineTo(cx, cy - s * 0.62f)
+                    moveTo(cx - s * 0.52f, cy - s * 0.10f)
+                    lineTo(cx, cy - s * 0.64f)
+                    lineTo(cx + s * 0.52f, cy - s * 0.10f)
+                }
+                canvas.drawPath(path, paint)
             }
             Glyph.CLOSE -> {
                 paint.style = Paint.Style.STROKE

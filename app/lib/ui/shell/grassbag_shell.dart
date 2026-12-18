@@ -24,6 +24,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../chat/chat_empty_state.dart';
@@ -8405,18 +8406,49 @@ class _AlphaFadeOverflowText extends StatelessWidget {
   }
 }
 
-class _LivePhoneControlOverlayPill extends ConsumerWidget {
+class _LivePhoneControlOverlayPill extends ConsumerStatefulWidget {
   const _LivePhoneControlOverlayPill({this.onOpenPhoneControl});
 
   final VoidCallback? onOpenPhoneControl;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_LivePhoneControlOverlayPill> createState() =>
+      _LivePhoneControlOverlayPillState();
+}
+
+class _LivePhoneControlOverlayPillState
+    extends ConsumerState<_LivePhoneControlOverlayPill> {
+  bool _supplementExpanded = false;
+  final TextEditingController _supplementCtrl = TextEditingController();
+  final FocusNode _supplementFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _supplementCtrl.dispose();
+    _supplementFocus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitSupplement(GrassBagController ctrl) async {
+    final raw = _supplementCtrl.text.trim();
+    if (raw.isEmpty) return;
+    final ok = await ctrl.handlePhoneSupplementInstruction(text: raw);
+    if (!mounted) return;
+    if (ok) {
+      _supplementCtrl.clear();
+      _supplementFocus.unfocus();
+      setState(() => _supplementExpanded = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final slice = ref.watch(
       appProvider.select(
         (s) => (
           active: s.phoneLiveActive,
           paused: s.phoneLivePaused,
+          supplementActive: s.phoneSupplementInputActive,
           handoffReason: s.phoneHandoffReason,
           action: s.phoneLiveAction,
           app: s.phoneLiveApp,
@@ -8426,15 +8458,26 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
       ),
     );
     final showLivePill = slice.active || slice.handoffReason.isNotEmpty;
+    if (!showLivePill && _supplementExpanded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _supplementExpanded) {
+          setState(() => _supplementExpanded = false);
+        }
+      });
+    }
     final t = GrassBagTokens.of(context);
+    final style = GrassBagIos27Style.of(context);
     final ctrl = ref.read(appProvider.notifier);
     final hasHandoff = slice.handoffReason.isNotEmpty;
-    final statusColor = (slice.paused || hasHandoff) ? t.warn : t.primary;
+    final statusColor =
+        (slice.paused || slice.supplementActive || hasHandoff) ? t.warn : t.primary;
     final title = hasHandoff
         ? '等待你手动完成操作'
-        : (slice.paused
-            ? '手机操控已暂停'
-            : (slice.action.isNotEmpty ? slice.action : '正在操控手机…'));
+        : (slice.supplementActive
+            ? '正在胶囊中输入补充要求…'
+            : (slice.paused
+                ? '手机操控已暂停'
+                : (slice.action.isNotEmpty ? slice.action : '正在操控手机…')));
     final subParts = <String>[
       if (hasHandoff) slice.handoffReason,
       if (!hasHandoff && slice.steps > 0) '第 ${slice.steps} 步',
@@ -8449,135 +8492,171 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
       child: !showLivePill
           ? const SizedBox.shrink()
           : Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: GrassBagGlass(
-            tier: slice.tier,
-            borderRadius: hasHandoff ? 22 : 999,
-            elevated: true,
-            interactiveGlow: false,
-            padding: const EdgeInsets.fromLTRB(13, 6, 6, 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                GrassBagStatusDot(
-                  size: 8.5,
-                  color: statusColor,
-                  pulsing: !slice.paused || hasHandoff,
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: GrassBagSpringTap(
-                    haptic: true,
-                    enablePointerGlow: false,
-                    enabled: onOpenPhoneControl != null,
-                    onTap: () => onOpenPhoneControl?.call(),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: t.text,
-                          ),
-                        ),
-                        if (subParts.isNotEmpty)
-                          Text(
-                            subParts.join(' · '),
-                            maxLines: hasHandoff ? 2 : 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: hasHandoff ? t.text2 : t.text3,
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 440),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GrassBagNeutralGlassCard(
+                        borderRadius: hasHandoff ? 22 : 999,
+                        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GrassBagStatusDot(
+                              size: 8.5,
+                              color: statusColor,
+                              pulsing: !slice.paused || hasHandoff || slice.supplementActive,
                             ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: GrassBagSpringTap(
+                                haptic: true,
+                                enablePointerGlow: false,
+                                enabled: widget.onOpenPhoneControl != null,
+                                onTap: () => widget.onOpenPhoneControl?.call(),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: style.textStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: style.text,
+                                      ),
+                                    ),
+                                    if (subParts.isNotEmpty)
+                                      Text(
+                                        subParts.join(' · '),
+                                        maxLines: hasHandoff ? 2 : 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: style.textStyle(
+                                          fontSize: 11,
+                                          fontFeatures: const [FontFeature.tabularFigures()],
+                                          color: hasHandoff ? style.textSecondary : style.textMuted,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            if (!hasHandoff) ...[
+                              Tooltip(
+                                message: '随时补充要求',
+                                excludeFromSemantics: true,
+                                child: GrassBagIos27ActionButton(
+                                  label: '补充',
+                                  icon: CupertinoIcons.keyboard,
+                                  height: 32,
+                                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  variant: _supplementExpanded
+                                      ? GrassBagIos27ButtonStyle.ghost
+                                      : GrassBagIos27ButtonStyle.secondary,
+                                  onTap: () {
+                                    setState(() => _supplementExpanded = !_supplementExpanded);
+                                    if (_supplementExpanded) {
+                                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                                        if (mounted) _supplementFocus.requestFocus();
+                                      });
+                                    } else {
+                                      _supplementFocus.unfocus();
+                                    }
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Tooltip(
+                              message: hasHandoff
+                                  ? '我已完成手动操作，继续执行'
+                                  : (slice.paused ? '继续手机操控' : '暂停手机操控'),
+                              excludeFromSemantics: true,
+                              child: GrassBagIos27ActionButton(
+                                label: hasHandoff
+                                    ? '已完成，继续'
+                                    : (slice.paused ? '继续' : '暂停'),
+                                height: 32,
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                variant: hasHandoff
+                                    ? GrassBagIos27ButtonStyle.primary
+                                    : GrassBagIos27ButtonStyle.secondary,
+                                onTap: () => unawaited(
+                                  ctrl.setPhonePaused(hasHandoff ? false : !slice.paused),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: '立即紧急停止操控',
+                              excludeFromSemantics: true,
+                              child: GrassBagIos27ActionButton(
+                                label: '急停',
+                                height: 32,
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                variant: GrassBagIos27ButtonStyle.destructive,
+                                onTap: ctrl.triggerEmergencyStop,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_supplementExpanded) ...[
+                        const SizedBox(height: 6),
+                        GrassBagNeutralGlassCard(
+                          borderRadius: 24,
+                          padding: const EdgeInsets.fromLTRB(12, 4, 5, 4),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: style.warn,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: CupertinoTextField(
+                                  controller: _supplementCtrl,
+                                  focusNode: _supplementFocus,
+                                  placeholder: '随时补充要求或纠正下一步…',
+                                  placeholderStyle: style.textStyle(
+                                    fontSize: 12.5,
+                                    color: style.textMuted,
+                                  ),
+                                  style: style.textStyle(fontSize: 13, color: style.text),
+                                  decoration: null,
+                                  padding: const EdgeInsets.symmetric(vertical: 7),
+                                  textInputAction: TextInputAction.send,
+                                  onSubmitted: (_) => unawaited(_submitSupplement(ctrl)),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              GrassBagIos27ActionButton(
+                                label: '发送',
+                                icon: CupertinoIcons.arrow_up,
+                                height: 32,
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                variant: GrassBagIos27ButtonStyle.primary,
+                                onTap: () => unawaited(_submitSupplement(ctrl)),
+                              ),
+                            ],
                           ),
+                        ),
                       ],
-                    ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                Tooltip(
-                  message: hasHandoff
-                      ? '我已完成手动操作，继续执行'
-                      : (slice.paused ? '继续手机操控' : '暂停手机操控'),
-                  excludeFromSemantics: true,
-                  child: Semantics(
-                    button: true,
-                    label: hasHandoff
-                        ? '我已完成，继续执行'
-                        : (slice.paused ? '继续手机操控' : '暂停手机操控'),
-                    child: GrassBagSpringTap(
-                      pressedScale: 0.92,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      onTap: () => unawaited(ctrl.setPhonePaused(hasHandoff ? false : !slice.paused)),
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: !hasHandoff,
-                        elevated: hasHandoff,
-                        interactive: true,
-                        tintColor: hasHandoff ? t.primary : null,
-                        height: 32,
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(horizontal: 11),
-                        child: Text(
-                          hasHandoff ? '已完成，继续' : (slice.paused ? '继续' : '暂停'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: hasHandoff ? t.onPrimary : t.text,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Tooltip(
-                  message: '立即紧急停止操控',
-                  excludeFromSemantics: true,
-                  child: Semantics(
-                    button: true,
-                    label: '立即紧急停止操控',
-                    child: GrassBagSpringTap(
-                      pressedScale: 0.92,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      onTap: ctrl.triggerEmergencyStop,
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        elevated: true,
-                        interactive: true,
-                        height: 32,
-                        alignment: Alignment.center,
-                        tintColor: t.isDark ? const Color(0xFFD93835) : t.err,
-                        padding: const EdgeInsets.symmetric(horizontal: 11),
-                        child: const Text(
-                          '急停',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-        ),
-      ),
-      ),
     );
   }
 }

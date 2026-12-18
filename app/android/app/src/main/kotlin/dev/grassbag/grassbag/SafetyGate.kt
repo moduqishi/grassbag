@@ -72,6 +72,7 @@ object SafetyGate {
     @Volatile
     private var emergencyStoppedAtMs: Long = 0L
     private val paused = AtomicBoolean(false)
+    private val supplementInputActive = AtomicBoolean(false)
     private val confirmHighRisk = AtomicBoolean(true)
     private val autoReturnOnComplete = AtomicBoolean(true)
     private val showEdgeAurora = AtomicBoolean(true)
@@ -82,6 +83,7 @@ object SafetyGate {
     private val turnPolicyLock = Any()
     private val emergencyStopListeners = CopyOnWriteArraySet<(List<String>) -> Unit>()
     private val pauseListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val supplementInputStateListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
 
     private val interactiveWriteTools = setOf(
         "phone_tap", "phone_long_press", "phone_swipe", "phone_scroll", "phone_type", "phone_open", "phone_intent"
@@ -192,6 +194,14 @@ object SafetyGate {
         pauseListeners.remove(listener)
     }
 
+    fun addSupplementInputStateListener(listener: (Boolean) -> Unit) {
+        supplementInputStateListeners.add(listener)
+    }
+
+    fun removeSupplementInputStateListener(listener: (Boolean) -> Unit) {
+        supplementInputStateListeners.remove(listener)
+    }
+
     private fun pruneExpiredTurns() {
         synchronized(turnPolicyLock) {
             val now = System.currentTimeMillis()
@@ -293,6 +303,26 @@ object SafetyGate {
 
     fun isPaused(): Boolean = paused.get()
 
+    fun isSupplementInputActive(): Boolean = supplementInputActive.get()
+
+    /**
+     * True when automation should hold off before dispatching any new screenshot or touch
+     * (either manually paused by the user OR while the capsule's supplement-input keyboard is open).
+     */
+    fun isAutomationSuspended(): Boolean = paused.get() || supplementInputActive.get()
+
+    fun setSupplementInputActive(active: Boolean) {
+        val prev = MainHudPauseGeneration.shared.setLatch(supplementInputActive, active)
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
+        if (prev != active) {
+            for (l in supplementInputStateListeners) {
+                runCatching { l(active) }
+            }
+        }
+    }
+
     fun setPaused(value: Boolean) {
         val prev = MainHudPauseGeneration.shared.setLatch(paused, value)
         synchronized(pauseLock) {
@@ -312,7 +342,7 @@ object SafetyGate {
         hadActiveTurn: Boolean = false
     ) {
         synchronized(pauseLock) {
-            while (paused.get() && !emergencyStopped.get()) {
+            while ((paused.get() || supplementInputActive.get()) && !emergencyStopped.get()) {
                 if (hadActiveTurn && !isTurnActiveForSession(sessionId, turnId)) break
                 val remaining = deadlineMs - System.currentTimeMillis()
                 if (remaining <= 0L || Thread.currentThread().isInterrupted) break
@@ -452,6 +482,7 @@ object SafetyGate {
         }
         if (nowEmpty) {
             setPaused(false)
+            setSupplementInputActive(false)
         } else if (removed) {
             synchronized(pauseLock) { pauseLock.notifyAll() }
         }
@@ -493,6 +524,7 @@ object SafetyGate {
         MainHudPauseGeneration.shared.setLatch(emergencyStopped, true)
         emergencyStoppedAtMs = System.currentTimeMillis()
         setPaused(false)
+        setSupplementInputActive(false)
         val affectedSessionIds = synchronized(turnPolicyLock) {
             pruneExpiredTurns()
             stoppedTurnKeys.addAll(activeTurnsBySession.keys)
@@ -520,6 +552,7 @@ object SafetyGate {
         emergencyStoppedAtMs = 0L
         stoppedTurnKeys.clear()
         setPaused(false)
+        setSupplementInputActive(false)
         record("emergency_stop_reset", "all", true, "user_reset_stop")
     }
 
@@ -749,6 +782,7 @@ object SafetyGate {
         "activeTurnLocked" to isTurnLockedNow(),
         "emergencyStopped" to emergencyStopped.get(),
         "paused" to paused.get(),
+        "supplementInputActive" to supplementInputActive.get(),
         "deniedPackagesCount" to hardDeniedPackages.size,
         "audit" to recentAudit(24)
     )

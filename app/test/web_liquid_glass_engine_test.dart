@@ -1,9 +1,11 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_mascot.dart';
@@ -145,6 +147,7 @@ void main() {
     GrassBagGlassConfig.webOpticalEngineOverrideForTesting = null;
     GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = null;
     GrassBagGlassConfig.thermalReliefLevel = 0;
+    GrassBagWebBackdropScope.observeFrameTimingsOverrideForTesting = null;
   });
 
   group('Web & Non-Impeller Optical Liquid Glass GLSL shader parity', () {
@@ -531,5 +534,508 @@ void main() {
         expect(GrassBagWebBackdropRegistry.current, isNull);
       },
     );
+  });
+
+  group('R7-A2 regression guards: idle convergence, UAF safety, press glow & lifecycle', () {
+    ui.FrameTiming makeTiming(int frameIndex) {
+      final base = frameIndex * 16000;
+      return ui.FrameTiming(
+        vsyncStart: base,
+        buildStart: base + 100,
+        buildFinish: base + 800,
+        rasterStart: base + 900,
+        rasterFinish: base + 2400,
+        rasterFinishWallTime: base + 2400,
+      );
+    }
+
+    testWidgets(
+      'Idle page converges to 0 additional captures over 1s and updates glass without setState rebuilds',
+      (tester) async {
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = true;
+        GrassBagWebBackdropScope.observeFrameTimingsOverrideForTesting = true;
+        await tester.runAsync(() => GrassBagWebLiquidGlassEngine.warmUp());
+
+        var childBuildCount = 0;
+        final glassStyle = GrassBagWebGlassStyle.chrome(
+          darkTokens,
+          GrassBagGlassTier.liquid,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: GrassBagWebBackdropScope(
+              registerGlobally: true,
+              child: Scaffold(
+                backgroundColor: const Color(0xFF142234),
+                body: Center(
+                  child: GrassBagWebLiquidGlass(
+                    style: glassStyle,
+                    isCapsule: true,
+                    child: Builder(
+                      builder: (context) {
+                        childBuildCount += 1;
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                          child: Text('静止液态玻璃'),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Pump Frame K (initial captureNow) and simulate Frame K's FrameTiming.
+        await tester.pump();
+        final controller = GrassBagWebBackdropRegistry.current!;
+        expect(controller.captureCount, greaterThanOrEqualTo(1));
+        expect(controller.snapshot?.isValid, isTrue);
+
+        var frameSeq = 1;
+        tester.binding.platformDispatcher.onReportTimings
+            ?.call(<ui.FrameTiming>[makeTiming(frameSeq++)]);
+
+        // Pump Frame K+1 (glass self-repaint from notifyListeners) and simulate its FrameTiming.
+        await tester.pump(const Duration(milliseconds: 16));
+        tester.binding.platformDispatcher.onReportTimings
+            ?.call(<ui.FrameTiming>[makeTiming(frameSeq++)]);
+
+        final baselineCaptures = controller.captureCount;
+        final baselineBuilds = childBuildCount;
+
+        // Advance > 1 second while idle: no self-triggered capture loop may occur.
+        for (int i = 0; i < 20; i++) {
+          final hadScheduledFrame = SchedulerBinding.instance.hasScheduledFrame;
+          await tester.pump(const Duration(milliseconds: 60));
+          if (hadScheduledFrame) {
+            tester.binding.platformDispatcher.onReportTimings
+                ?.call(<ui.FrameTiming>[makeTiming(frameSeq++)]);
+          }
+        }
+
+        expect(
+          controller.captureCount - baselineCaptures,
+          0,
+          reason: 'Idle page must converge to 0 additional backdrop captures over 1s+',
+        );
+        expect(SchedulerBinding.instance.hasScheduledFrame, isFalse);
+
+        // A real scene change after the idle period MUST still trigger recapture,
+        // and must repaint _RenderWebLiquidGlass directly without rebuilding the
+        // GrassBagWebLiquidGlass child subtree via setState().
+        tester.binding.platformDispatcher.onReportTimings
+            ?.call(<ui.FrameTiming>[makeTiming(frameSeq++)]);
+        await tester.pump(const Duration(milliseconds: 80));
+        await tester.pump(const Duration(milliseconds: 16));
+
+        expect(controller.captureCount, baselineCaptures + 1);
+        expect(
+          childBuildCount,
+          baselineBuilds,
+          reason: 'Backdrop snapshot updates must call markNeedsPaint without setState rebuilds',
+        );
+
+        // Clean unmount
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 0);
+      },
+    );
+
+    testWidgets(
+      'GrassBagWebBackdropController.dispose() invalidates snapshots safely with zero UAF and zero pending timers',
+      (tester) async {
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = true;
+        await tester.runAsync(() => GrassBagWebLiquidGlassEngine.warmUp());
+
+        final glassStyle = GrassBagWebGlassStyle.chrome(
+          darkTokens,
+          GrassBagGlassTier.liquid,
+        );
+
+        // 1. Verify standalone snapshot detects external ui.Image disposal safely.
+        final standaloneImg = await tester.runAsync(() => _paintImage(32, 32, (c) {
+              c.drawColor(const Color(0xFF336699), ui.BlendMode.src);
+            }));
+        final standaloneSnap = GrassBagWebBackdropSnapshot(
+          image: standaloneImg!,
+          hostGlobalOrigin: Offset.zero,
+          hostLogicalSize: const Size(32, 32),
+          generation: 1,
+        );
+        expect(standaloneSnap.isValid, isTrue);
+        standaloneImg.dispose();
+        expect(standaloneSnap.isValid, isFalse);
+
+        // 2. Mount page + overlay glass referencing the global backdrop scope.
+        final showScope = ValueNotifier<bool>(true);
+        addTearDown(showScope.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: ValueListenableBuilder<bool>(
+              valueListenable: showScope,
+              builder: (context, mountedScope, _) {
+                return Stack(
+                  children: [
+                    if (mountedScope)
+                      const Positioned.fill(
+                        child: GrassBagWebBackdropScope(
+                          registerGlobally: true,
+                          child: ColoredBox(color: Color(0xFF204060)),
+                        ),
+                      ),
+                    // Closing overlay/sheet mounted outside the scope that reads from global registry.
+                    Center(
+                      child: GrassBagWebLiquidGlass(
+                        style: glassStyle,
+                        isCapsule: true,
+                        child: const SizedBox(width: 140, height: 48),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 32));
+
+        final controller = GrassBagWebBackdropRegistry.current!;
+        final heldSnapshot = controller.snapshot!;
+        expect(heldSnapshot.isValid, isTrue);
+        expect(heldSnapshot.isDisposed, isFalse);
+
+        // Unmount the backdrop scope while the overlay glass surface remains mounted & repaints.
+        showScope.value = false;
+        await tester.pump();
+
+        expect(controller.isDisposed, isTrue);
+        expect(controller.snapshot, isNull);
+        expect(heldSnapshot.isDisposed, isTrue);
+        expect(heldSnapshot.isValid, isFalse);
+        // Must NOT synchronously destroy the underlying ui.Image during State.dispose().
+        expect(heldSnapshot.image.debugDisposed, isFalse);
+        expect(tester.takeException(), isNull);
+
+        // After crossing the subsequent rasterization frame, the texture MUST be freed cleanly.
+        await tester.pump();
+        expect(heldSnapshot.image.debugDisposed, isTrue);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'GrassBagWebInteractiveGlassSurface updates press glow intensity on pointer down and release',
+      (tester) async {
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = true;
+        final glassStyle = GrassBagWebGlassStyle.chrome(
+          darkTokens,
+          GrassBagGlassTier.liquid,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: Scaffold(
+              body: Center(
+                child: GrassBagWebInteractiveGlassSurface(
+                  style: glassStyle,
+                  isCapsule: true,
+                  interactiveGlow: true,
+                  width: 160,
+                  height: 52,
+                  child: const Center(child: Text('按压光晕')),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        GrassBagWebLiquidGlass currentGlass() =>
+            tester.widget<GrassBagWebLiquidGlass>(find.byType(GrassBagWebLiquidGlass));
+
+        expect(currentGlass().pressIntensity, 0.0);
+
+        final center = tester.getCenter(find.byType(GrassBagWebInteractiveGlassSurface));
+        final gesture = await tester.startGesture(center);
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 96));
+
+        expect(
+          currentGlass().pressIntensity,
+          greaterThan(0.25),
+          reason: 'Lazy _pressCtrl must drive ListenableBuilder via _bus on pointer down',
+        );
+
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(
+          currentGlass().pressIntensity,
+          lessThan(0.05),
+          reason: 'Press glow intensity must settle back toward 0 after pointer release',
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'GrassBagWebBackdropScope registerGlobally true -> false -> dispose leaks zero timings callbacks',
+      (tester) async {
+        GrassBagWebBackdropScope.observeFrameTimingsOverrideForTesting = true;
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 0);
+
+        final registerGlobally = ValueNotifier<bool>(true);
+        addTearDown(registerGlobally.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: ValueListenableBuilder<bool>(
+              valueListenable: registerGlobally,
+              builder: (context, reg, _) {
+                return GrassBagWebBackdropScope(
+                  registerGlobally: reg,
+                  child: const ColoredBox(color: Color(0xFF1A2535)),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 1);
+        expect(GrassBagWebBackdropRegistry.current, isNotNull);
+
+        // Toggle true -> false: must remove timings callback & unregister globally.
+        registerGlobally.value = false;
+        await tester.pump();
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 0);
+        expect(GrassBagWebBackdropRegistry.current, isNull);
+
+        // Toggle false -> true: must re-register cleanly.
+        registerGlobally.value = true;
+        await tester.pump();
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 1);
+        expect(GrassBagWebBackdropRegistry.current, isNotNull);
+
+        // Toggle true -> false again, then dispose: must remain 0 with no leaks or errors.
+        registerGlobally.value = false;
+        await tester.pump();
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 0);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        expect(GrassBagWebBackdropScope.debugActiveTimingsObserverCount, 0);
+        expect(GrassBagWebBackdropRegistry.current, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'GrassBagWebLiquidGlass enabled false -> true subscribes to shader warmup cleanly',
+      (tester) async {
+        GrassBagWebLiquidGlassEngine.resetForTesting(clearProgram: true);
+        expect(GrassBagWebLiquidGlassEngine.isLoaded, isFalse);
+
+        final enabled = ValueNotifier<bool>(false);
+        addTearDown(enabled.dispose);
+        final glassStyle = GrassBagWebGlassStyle.chrome(
+          darkTokens,
+          GrassBagGlassTier.liquid,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: Scaffold(
+              body: ValueListenableBuilder<bool>(
+                valueListenable: enabled,
+                builder: (context, isOn, _) {
+                  return GrassBagWebLiquidGlass(
+                    enabled: isOn,
+                    style: glassStyle,
+                    isCapsule: true,
+                    child: const SizedBox(width: 120, height: 40),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(GrassBagWebLiquidGlassEngine.isLoaded, isFalse);
+
+        // Flip enabled false -> true: didUpdateWidget must kick off shader warmup & subscribe.
+        enabled.value = true;
+        await tester.pump();
+        await tester.runAsync(() => GrassBagWebLiquidGlassEngine.warmUp());
+        await tester.pump();
+
+        expect(GrassBagWebLiquidGlassEngine.isLoaded, isTrue);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'GrassBagWebLiquidSegmentedControl syncs maxValue cleanly when labels.length changes',
+      (tester) async {
+        final labels = ValueNotifier<List<String>>(const ['A', 'B']);
+        final selected = ValueNotifier<int>(1);
+        addTearDown(() {
+          labels.dispose();
+          selected.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 300,
+                  child: ValueListenableBuilder<List<String>>(
+                    valueListenable: labels,
+                    builder: (context, currentLabels, _) {
+                      return ValueListenableBuilder<int>(
+                        valueListenable: selected,
+                        builder: (context, idx, _) {
+                          return GrassBagWebLiquidSegmentedControl(
+                            labels: currentLabels,
+                            selectedIndex: idx,
+                            onSelected: (next) => selected.value = next,
+                            selectedStyle: const TextStyle(color: Colors.white),
+                            unselectedStyle: const TextStyle(color: Colors.grey),
+                            bgColor: const Color(0x33FFFFFF),
+                            indicatorColor: const Color(0x55FFFFFF),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Grow labels from 2 -> 4 and select index 3 (must not clamp to old maxValue=1).
+        labels.value = const ['A', 'B', 'C', 'D'];
+        selected.value = 3;
+        await tester.pumpAndSettle();
+        expect(find.text('D'), findsOneWidget);
+
+        // Drag slightly and settle to confirm drag bounds cover index 3.
+        await tester.drag(
+          find.byType(GrassBagWebLiquidSegmentedControl),
+          const Offset(-20, 0),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Shrink labels from 4 -> 2 while selectedIndex was previously >= 2.
+        labels.value = const ['X', 'Y'];
+        await tester.pumpAndSettle();
+        expect(find.text('X'), findsOneWidget);
+        expect(find.text('Y'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Shrink to empty labels safely.
+        labels.value = const [];
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('app/web/gb_sw.js routes unhashed app bundles and shaders to NETWORK_FIRST', () {
+      final swFile = File('web/gb_sw.js').existsSync()
+          ? File('web/gb_sw.js')
+          : File('app/web/gb_sw.js');
+      expect(swFile.existsSync(), isTrue, reason: 'gb_sw.js must exist');
+      final source = swFile.readAsStringSync();
+
+      expect(
+        source,
+        contains('__GRASSBAG_WEB_CACHE_VERSION__'),
+        reason: 'Must preserve cache version placeholder for build-time stamping',
+      );
+
+      final nfMatch = RegExp(
+        r'const NETWORK_FIRST_RE = /(.+)/([a-z]*);',
+      ).firstMatch(source);
+      final cfMatch = RegExp(
+        r'const CACHE_FIRST_RE = /(.+)/([a-z]*);',
+      ).firstMatch(source);
+      expect(nfMatch, isNotNull);
+      expect(cfMatch, isNotNull);
+
+      final networkFirstRe = RegExp(
+        nfMatch!.group(1)!,
+        caseSensitive: !nfMatch.group(2)!.contains('i'),
+      );
+      final cacheFirstRe = RegExp(
+        cfMatch!.group(1)!,
+        caseSensitive: !cfMatch.group(2)!.contains('i'),
+      );
+
+      const mustNetworkFirst = <String>[
+        '/app/',
+        '/app/index.html',
+        '/app/404.html',
+        '/app/flutter_bootstrap.js',
+        '/app/flutter.js',
+        '/app/main.dart.js',
+        '/app/main.dart.wasm',
+        '/app/main.dart.mjs',
+        '/app/assets/shaders/grassbag_liquid_glass_web.frag',
+        '/app/gb_sw.js',
+        '/app/manifest.json',
+        '/app/assets/FontManifest.json',
+        '/app/assets/AssetManifest.json',
+        '/app/assets/AssetManifest.bin.json',
+      ];
+      for (final path in mustNetworkFirst) {
+        expect(
+          networkFirstRe.hasMatch(path),
+          isTrue,
+          reason: '$path must be handled by NETWORK_FIRST to prevent version skew',
+        );
+      }
+
+      const mustCacheFirst = <String>[
+        '/app/canvaskit/canvaskit.wasm',
+        '/app/canvaskit/canvaskit.js',
+        '/app/canvaskit/skwasm.wasm',
+        '/app/canvaskit/skwasm.js',
+        '/app/assets/fonts/NotoSansSC-Regular.woff2',
+        '/app/assets/fonts/MaterialIcons.otf',
+        '/app/icons/Icon-192.png',
+        '/app/favicon.ico',
+      ];
+      for (final path in mustCacheFirst) {
+        expect(
+          networkFirstRe.hasMatch(path),
+          isFalse,
+          reason: '$path should remain CACHE_FIRST rather than NETWORK_FIRST',
+        );
+        expect(
+          cacheFirstRe.hasMatch(path),
+          isTrue,
+          reason: '$path must match CACHE_FIRST_RE for fast repeat loads',
+        );
+      }
+    });
   });
 }

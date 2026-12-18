@@ -28,6 +28,10 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
     }
   }
 
+  deinit {
+    probe.setMethodCallHandler(nil)
+  }
+
   #if os(iOS)
   func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
     FlutterStandardMessageCodec.sharedInstance()
@@ -689,8 +693,11 @@ private struct GBNodeView: View {
             (node.text("tone").isEmpty ? palette.ink : tone))
       }
     case .progress:
-      if node.props["value"] != nil { ProgressView(title, value: node.number("value")).tint(tone) }
-      else { ProgressView(title).tint(tone) }
+      if let progress = node.clampedProgress() {
+        ProgressView(title, value: progress, total: 1.0).tint(tone)
+      } else {
+        ProgressView(title).tint(tone)
+      }
     case .spacer:
       Spacer(minLength: 0)
     case .divider:

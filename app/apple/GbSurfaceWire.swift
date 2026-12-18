@@ -42,8 +42,16 @@ struct GBNode: Identifiable {
   func text(_ key: String) -> String { props[key] as? String ?? "" }
   func flag(_ key: String) -> Bool { props[key] as? Bool ?? false }
   func number(_ key: String, _ otherwise: Double = 0) -> Double {
-    guard let v = (props[key] as? NSNumber)?.doubleValue, v.isFinite else { return otherwise }
-    return v
+    guard let num = props[key] as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID(),
+          num.doubleValue.isFinite else { return otherwise }
+    return num.doubleValue
+  }
+  func clampedProgress(_ key: String = "value") -> Double? {
+    guard let num = props[key] as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID(),
+          num.doubleValue.isFinite else { return nil }
+    return min(max(num.doubleValue, 0.0), 1.0)
   }
 
   private var isValid: Bool {

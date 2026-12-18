@@ -82,7 +82,36 @@ private func gbInk(_ value: Int) -> GBInk {
   return GBInk(red: channel(16), green: channel(8), blue: channel(0), alpha: channel(24))
 }
 
-private struct GBSelection: Equatable {
+func gbShouldRoutePasteToBinaryAttachment(
+  hasFileAttachment: Bool,
+  hasImageAttachment: Bool,
+  hasString: Bool,
+  hasURL: Bool,
+  stringPreview: () -> String?
+) -> Bool {
+  if !hasString {
+    return hasFileAttachment || hasImageAttachment
+  }
+  if hasFileAttachment {
+    return true
+  }
+  guard hasImageAttachment else {
+    return false
+  }
+  if hasURL {
+    return true
+  }
+  guard let raw = stringPreview() else {
+    return true
+  }
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty {
+    return true
+  }
+  return !trimmed.contains("\n") && !trimmed.contains("\r") && !trimmed.contains("\t")
+}
+
+struct GBSelection: Equatable {
   let value: String
   let range: NSRange
   let mark: NSRange?
@@ -95,16 +124,23 @@ private struct GBSelection: Equatable {
   }
 
   init?(_ value: String, _ selection: NSRange, _ marked: NSRange? = nil) {
-    guard Self.valid(selection.location, in: value),
+    guard selection.location != NSNotFound,
+          selection.length >= 0,
+          Self.valid(selection.location, in: value),
           selection.length <= value.utf16.count - selection.location,
           Self.valid(NSMaxRange(selection), in: value) else { return nil }
     self.value = value
     self.range = selection
-    if let marked, marked.length > 0, marked.location != NSNotFound {
-      guard Self.valid(marked.location, in: value),
-            marked.length <= value.utf16.count - marked.location,
-            Self.valid(NSMaxRange(marked), in: value) else { return nil }
-      mark = marked
+    if let marked {
+      guard marked.length >= 0 else { return nil }
+      if marked.location != NSNotFound && marked.length > 0 {
+        guard Self.valid(marked.location, in: value),
+              marked.length <= value.utf16.count - marked.location,
+              Self.valid(NSMaxRange(marked), in: value) else { return nil }
+        mark = marked
+      } else {
+        mark = nil
+      }
     } else {
       mark = nil
     }
@@ -414,7 +450,14 @@ private final class GBMobileEditor: UITextView, UITextViewDelegate, GBEditorEndp
   }
 
   override func paste(_ sender: Any?) {
-    if !UIPasteboard.general.hasStrings && UIPasteboard.general.hasImages {
+    let pb = UIPasteboard.general
+    if gbShouldRoutePasteToBinaryAttachment(
+      hasFileAttachment: false,
+      hasImageAttachment: pb.hasImages,
+      hasString: pb.hasStrings,
+      hasURL: pb.hasURLs,
+      stringPreview: { pb.string }
+    ) {
       wire.command("paste")
       return
     }
@@ -482,7 +525,18 @@ private final class GBTextView: NSTextView {
   }
 
   override func paste(_ sender: Any?) {
-    if NSPasteboard.general.availableType(from: [.string]) == nil {
+    let pb = NSPasteboard.general
+    let hasString = pb.availableType(from: [.string]) != nil
+    let hasFile = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    let hasImage = pb.availableType(from: [.png, .tiff]) != nil
+    let hasURL = pb.availableType(from: [.URL]) != nil
+    if !hasString || gbShouldRoutePasteToBinaryAttachment(
+      hasFileAttachment: hasFile,
+      hasImageAttachment: hasImage,
+      hasString: hasString,
+      hasURL: hasURL,
+      stringPreview: { pb.string(forType: .string) }
+    ) {
       wire?.command("paste")
     } else {
       super.pasteAsPlainText(sender)
@@ -497,6 +551,7 @@ private final class GBDesktopEditor: NSScrollView, NSTextViewDelegate, GBEditorE
   private var pendingFocus = false
   private var lastWidth: CGFloat = 0
   private var selectionScheduled = false
+  private var measureScheduled = false
 
   init(wire: GBEditorWire) {
     self.wire = wire
@@ -587,7 +642,19 @@ private final class GBDesktopEditor: NSScrollView, NSTextViewDelegate, GBEditorE
 
   override func layout() {
     super.layout()
-    if lastWidth != contentSize.width { updateSize() }
+    if lastWidth != contentSize.width {
+      scheduleMeasure()
+    }
+  }
+
+  private func scheduleMeasure() {
+    guard !measureScheduled else { return }
+    measureScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.measureScheduled = false
+      self.updateSize()
+    }
   }
 
   private func updateSize() {
@@ -620,6 +687,7 @@ private final class GBDesktopEditor: NSScrollView, NSTextViewDelegate, GBEditorE
   }
   func erase() {
     pendingFocus = false
+    measureScheduled = false
     editor.delegate = nil
     editor.didEdit = nil
     if window?.firstResponder === editor { window?.makeFirstResponder(nil) }

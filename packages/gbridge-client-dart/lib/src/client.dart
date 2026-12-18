@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bootstrap.dart';
@@ -29,7 +30,9 @@ class GbridgeClient {
     int coalesceMs = 16,
     bool autoReconnect = true,
     void Function(String cookieHeader)? onCookieUpdated,
+    math.Random? reconnectRandom,
   })  : _autoReconnect = autoReconnect,
+        _reconnectRandom = reconnectRandom,
         _transport = GbridgeHttpTransport(
           endpoint,
           timeout: timeout,
@@ -41,6 +44,7 @@ class GbridgeClient {
       clientId: clientId,
       coalesceMs: coalesceMs,
       autoReconnect: autoReconnect,
+      reconnectRandom: reconnectRandom,
     );
     _bootstrap = RemoteBootstrapClient(_transport);
   }
@@ -49,6 +53,7 @@ class GbridgeClient {
 
   final HostEndpoint endpoint;
   final bool _autoReconnect;
+  final math.Random? _reconnectRandom;
   final GbridgeHttpTransport _transport;
   late final GbridgeStreamClient _stream;
   late final RemoteBootstrapClient _bootstrap;
@@ -85,6 +90,7 @@ class GbridgeClient {
       openSocket: _transport.openRawWebSocket,
       normalizer: normalizer,
       autoReconnect: _autoReconnect,
+      reconnectRandom: _reconnectRandom,
       onAutoApprove: (clientId, eventId) async {
         await adapter.rpc(r'$events/result', {
           'clientId': clientId,
@@ -1142,6 +1148,7 @@ class GbridgeClient {
     int? maxResults,
     String? path,
     String? sessionId,
+    Future<void>? cancelSignal,
   }) async {
     if (_vanilla != null) {
       throw const GbridgeException(
@@ -1150,19 +1157,28 @@ class GbridgeClient {
         message: '工作区全文搜索需要启用 GrassBag 桥接服务',
       );
     }
-    final data = await _transport.requestJson(
-      'GET',
-      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/search',
-      query: {
-        'q': query,
-        if (regex) 'regex': '1',
-        if (caseSensitive) 'caseSensitive': '1',
-        if (glob != null && glob.isNotEmpty) 'glob': glob,
-        if (maxResults != null) 'maxResults': '$maxResults',
-        if (path != null && path.isNotEmpty) 'path': path,
-        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
-      },
-    );
+    final queryParams = <String, String>{
+      'q': query,
+      if (regex) 'regex': '1',
+      if (caseSensitive) 'caseSensitive': '1',
+      if (glob != null && glob.isNotEmpty) 'glob': glob,
+      if (maxResults != null) 'maxResults': '$maxResults',
+      if (path != null && path.isNotEmpty) 'path': path,
+      if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+    };
+    final reqPath = '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/search';
+    final data = cancelSignal != null
+        ? await _transport.requestJsonCancellable(
+            'GET',
+            reqPath,
+            query: queryParams,
+            cancelSignal: cancelSignal,
+          )
+        : await _transport.requestJson(
+            'GET',
+            reqPath,
+            query: queryParams,
+          );
     return WorkspaceSearchResult.fromJson(data);
   }
 
@@ -1541,6 +1557,7 @@ class GbridgeClient {
     String workspaceId,
     String checkpointId, {
     String? sessionId,
+    Future<void>? cancelSignal,
   }) async {
     if (_vanilla != null) {
       throw const GbridgeException(
@@ -1549,13 +1566,39 @@ class GbridgeClient {
         message: '工作区代码快照差异预览需要启用 GrassBag 桥接服务',
       );
     }
-    final json = await _transport.requestJson(
-      'GET',
-      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/${Uri.encodeComponent(checkpointId)}/diff',
-      query: {if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId},
-    );
+    final reqPath =
+        '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/${Uri.encodeComponent(checkpointId)}/diff';
+    final queryParams = <String, String>{
+      if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+    };
+    final json = cancelSignal != null
+        ? await _transport.requestJsonCancellable(
+            'GET',
+            reqPath,
+            query: queryParams,
+            cancelSignal: cancelSignal,
+          )
+        : await _transport.requestJson(
+            'GET',
+            reqPath,
+            query: queryParams,
+          );
     return WorkspaceCheckpointDiffResult.fromJson(json);
   }
+
+  /// Shorthand alias for [getWorkspaceCheckpointDiff].
+  Future<WorkspaceCheckpointDiffResult> getCheckpointDiff(
+    String workspaceId,
+    String checkpointId, {
+    String? sessionId,
+    Future<void>? cancelSignal,
+  }) =>
+      getWorkspaceCheckpointDiff(
+        workspaceId,
+        checkpointId,
+        sessionId: sessionId,
+        cancelSignal: cancelSignal,
+      );
 
   Future<Map<String, dynamic>> restoreWorkspaceCheckpoint(
     String workspaceId, {

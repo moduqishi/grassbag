@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { GbridgeError } from './http-util.js';
@@ -16,12 +16,17 @@ export const DEFAULT_MAX_FILE_BYTES = 1024 * 1024; // 1 MiB
 export const DEFAULT_MAX_FILES_VISITED = 5000;
 export const DEFAULT_MAX_LINE_LENGTH = 400;
 export const MAX_QUERY_LENGTH = 512;
+export const MAX_REGEX_LENGTH = 256;
 export const MAX_GLOB_LENGTH = 256;
 export const MAX_GLOB_COUNT = 10;
+export const DEFAULT_MAX_CONCURRENT_SEARCHES = 4;
+export const DEFAULT_MAX_QUEUED_SEARCHES = 16;
 const MAX_SUBMATCHES_PER_LINE = 20;
 const MAX_RG_STDOUT_LINE_BYTES = 256 * 1024;
 const MAX_RG_STDERR_BYTES = 16 * 1024;
 const BINARY_PROBE_BYTES = 8192;
+const MAX_TRAVERSAL_DEPTH = 64;
+const RG_SIGKILL_GRACE_MS = 150;
 
 export const DEFAULT_IGNORED_DIRS = new Set([
   '.git',
@@ -58,6 +63,86 @@ let cachedRgProbe = null; // { checked: boolean, bin: string | null }
 
 export function resetRipgrepCacheForTests() {
   cachedRgProbe = null;
+}
+
+export function createSearchAbortedError() {
+  return new GbridgeError(499, 'gbridge/search_aborted', 'workspace search aborted by client', { retryable: true });
+}
+
+export function createSearchLimiter({
+  maxConcurrent = DEFAULT_MAX_CONCURRENT_SEARCHES,
+  maxQueue = DEFAULT_MAX_QUEUED_SEARCHES,
+} = {}) {
+  const safeMaxConcurrent = Math.max(1, Math.round(Number(maxConcurrent) || DEFAULT_MAX_CONCURRENT_SEARCHES));
+  const safeMaxQueue = Math.max(0, Math.round(Number(maxQueue ?? DEFAULT_MAX_QUEUED_SEARCHES)));
+  let active = 0;
+  const queue = [];
+
+  const makeRelease = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (next.settled) continue;
+        next.settled = true;
+        next.signal?.removeEventListener?.('abort', next.onAbort);
+        if (next.signal?.aborted) {
+          next.reject(createSearchAbortedError());
+          continue;
+        }
+        next.resolve(makeRelease());
+        return;
+      }
+      active = Math.max(0, active - 1);
+    };
+  };
+
+  return {
+    get active() { return active; },
+    get queued() { return queue.length; },
+    get maxConcurrent() { return safeMaxConcurrent; },
+    get maxQueue() { return safeMaxQueue; },
+    acquire(signal) {
+      if (signal?.aborted) {
+        return Promise.reject(createSearchAbortedError());
+      }
+      if (active < safeMaxConcurrent) {
+        active += 1;
+        return Promise.resolve(makeRelease());
+      }
+      if (queue.length >= safeMaxQueue) {
+        return Promise.reject(
+          new GbridgeError(429, 'gbridge/search_overloaded', 'too many concurrent workspace searches', { retryable: true }),
+        );
+      }
+      return new Promise((resolve, reject) => {
+        const entry = {
+          resolve,
+          reject,
+          signal,
+          settled: false,
+          onAbort: null,
+        };
+        entry.onAbort = () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          const idx = queue.indexOf(entry);
+          if (idx >= 0) queue.splice(idx, 1);
+          reject(createSearchAbortedError());
+        };
+        signal?.addEventListener?.('abort', entry.onAbort, { once: true });
+        queue.push(entry);
+      });
+    },
+  };
+}
+
+const defaultSearchLimiter = createSearchLimiter();
+
+export function getDefaultSearchLimiter() {
+  return defaultSearchLimiter;
 }
 
 function clampInt(raw, fallback, min, max) {
@@ -100,6 +185,13 @@ function compileSearchRegExp(query, { regex, caseSensitive }) {
   const flags = caseSensitive ? 'g' : 'gi';
   if (!regex) {
     return new RegExp(escapeRegExp(query), flags);
+  }
+  if (query.length > MAX_REGEX_LENGTH) {
+    throw new GbridgeError(
+      400,
+      'gbridge/invalid_regex',
+      `regular expression exceeds maximum length of ${MAX_REGEX_LENGTH}`,
+    );
   }
   try {
     return new RegExp(query, flags);
@@ -205,10 +297,14 @@ function globBodyToRegExp(pattern) {
     i += 1;
   }
 
-  return {
-    matchBasename: !hasSlash,
-    regex: new RegExp(`^${out}$`),
-  };
+  try {
+    return {
+      matchBasename: !hasSlash,
+      regex: new RegExp(`^${out}$`),
+    };
+  } catch (err) {
+    throw new GbridgeError(400, 'gbridge/invalid_glob', `invalid glob pattern: ${err?.message || 'syntax error'}`);
+  }
 }
 
 function compileGlobMatcher(globs) {
@@ -292,6 +388,12 @@ export function resolveContainedSearchRoot(workspaceRoot, subPath) {
     if (err?.code === 'ENOENT') {
       throw new GbridgeError(404, 'gbridge/file_not_found', 'requested search path does not exist');
     }
+    if (err?.code === 'ELOOP') {
+      throw new GbridgeError(400, 'gbridge/symlink_loop', 'symbolic link loop detected in search path');
+    }
+    if (err?.code === 'ENAMETOOLONG') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'requested search path is too long');
+    }
     if (err?.code === 'EACCES' || err?.code === 'EPERM') {
       throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied accessing search path');
     }
@@ -302,6 +404,15 @@ export function resolveContainedSearchRoot(workspaceRoot, subPath) {
   try {
     realTarget = realpathSync(candidate);
   } catch (err) {
+    if (err?.code === 'ELOOP') {
+      throw new GbridgeError(400, 'gbridge/symlink_loop', 'symbolic link loop detected in search path');
+    }
+    if (err?.code === 'ENAMETOOLONG') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'requested search path is too long');
+    }
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+      throw new GbridgeError(403, 'gbridge/file_access_denied', 'permission denied accessing search path');
+    }
     if (err?.code === 'ENOENT') {
       if (lstatInfo.isSymbolicLink()) {
         try {
@@ -451,7 +562,11 @@ async function searchWithRipgrep({
   maxLineLength,
   ignoredDirs,
   startTime,
+  signal,
 }) {
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
+  }
   const args = [
     '--json',
     '--no-config',
@@ -480,6 +595,10 @@ async function searchWithRipgrep({
   args.push('--', query, relTarget);
 
   return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(createSearchAbortedError());
+      return;
+    }
     let child;
     try {
       child = spawn(rgBin, args, {
@@ -501,38 +620,44 @@ async function searchWithRipgrep({
     let truncated = false;
     let stoppedEarly = false;
     let timedOut = false;
+    let aborted = false;
+    let exited = false;
+    let sigtermSent = false;
     let spawnFailed = false;
     let settled = false;
     let stderrBuf = '';
     let lineBuf = '';
     let lineOversized = false;
     let killEscalationTimer = null;
+    let abortSettleTimer = null;
 
-    const terminateChild = () => {
-      if (!child || child.killed) return;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore already-exited process errors.
+    const terminateChild = (destroyStreams = false) => {
+      if (!child || exited) return;
+      if (destroyStreams) {
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        try { child.stderr?.destroy(); } catch { /* ignore */ }
+      }
+      if (!sigtermSent) {
+        sigtermSent = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore already-exited process errors.
+        }
       }
       if (!killEscalationTimer) {
         killEscalationTimer = setTimeout(() => {
+          killEscalationTimer = null;
+          if (exited || (child.exitCode !== null || child.signalCode !== null)) return;
           try {
             child.kill('SIGKILL');
           } catch {
             // Ignore.
           }
-        }, 200);
+        }, RG_SIGKILL_GRACE_MS);
         killEscalationTimer.unref?.();
       }
     };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      truncated = true;
-      terminateChild();
-    }, timeoutMs);
-    timer.unref?.();
 
     const cleanupTimers = () => {
       clearTimeout(timer);
@@ -540,10 +665,42 @@ async function searchWithRipgrep({
         clearTimeout(killEscalationTimer);
         killEscalationTimer = null;
       }
+      if (abortSettleTimer) {
+        clearTimeout(abortSettleTimer);
+        abortSettleTimer = null;
+      }
+      signal?.removeEventListener?.('abort', onAbort);
     };
 
+    const onAbort = () => {
+      if (aborted || settled) return;
+      aborted = true;
+      stoppedEarly = true;
+      terminateChild(true);
+      if (!abortSettleTimer) {
+        abortSettleTimer = setTimeout(() => {
+          abortSettleTimer = null;
+          if (settled) return;
+          settled = true;
+          cleanupTimers();
+          rejectPromise(createSearchAbortedError());
+        }, RG_SIGKILL_GRACE_MS + 250);
+        abortSettleTimer.unref?.();
+      }
+    };
+
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      truncated = true;
+      stoppedEarly = true;
+      terminateChild(true);
+    }, timeoutMs);
+    timer.unref?.();
+
     const processJsonLine = (rawJsonLine) => {
-      if (stoppedEarly || !rawJsonLine) return;
+      if (stoppedEarly || aborted || !rawJsonLine) return;
       let event;
       try {
         event = JSON.parse(rawJsonLine);
@@ -563,7 +720,7 @@ async function searchWithRipgrep({
       if (matches.length >= maxResults) {
         truncated = true;
         stoppedEarly = true;
-        terminateChild();
+        terminateChild(false);
         return;
       }
 
@@ -593,7 +750,7 @@ async function searchWithRipgrep({
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (stoppedEarly) return;
+      if (stoppedEarly || aborted) return;
       let offset = 0;
       while (offset < chunk.length) {
         const nl = chunk.indexOf('\n', offset);
@@ -617,7 +774,7 @@ async function searchWithRipgrep({
         lineBuf = '';
         lineOversized = false;
         offset = nl + 1;
-        if (stoppedEarly) break;
+        if (stoppedEarly || aborted) break;
       }
     });
 
@@ -628,10 +785,28 @@ async function searchWithRipgrep({
       }
     });
 
+    child.once('exit', () => {
+      exited = true;
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+      if (aborted && !settled) {
+        settled = true;
+        cleanupTimers();
+        rejectPromise(createSearchAbortedError());
+      }
+    });
+
     child.on('error', (err) => {
+      exited = true;
       cleanupTimers();
       if (settled) return;
       settled = true;
+      if (aborted) {
+        rejectPromise(createSearchAbortedError());
+        return;
+      }
       if (err?.code === 'ENOENT' || err?.code === 'EACCES') {
         spawnFailed = true;
         resolvePromise({ fallbackToNode: true });
@@ -641,9 +816,14 @@ async function searchWithRipgrep({
     });
 
     child.on('close', (code) => {
+      exited = true;
       cleanupTimers();
       if (settled || spawnFailed) return;
       settled = true;
+      if (aborted) {
+        rejectPromise(createSearchAbortedError());
+        return;
+      }
 
       if (!stoppedEarly && !lineOversized && lineBuf.trim()) {
         processJsonLine(lineBuf);
@@ -658,7 +838,11 @@ async function searchWithRipgrep({
           resolvePromise({ fallbackToNode: true });
           return;
         }
-        if (lowerErr.includes('regex parse error') && matches.length === 0) {
+        if (
+          (lowerErr.includes('regex parse error') ||
+            (regex && (lowerErr.includes('compiled regex exceeds size limit') || lowerErr.includes('regex error')))) &&
+          matches.length === 0
+        ) {
           rejectPromise(new GbridgeError(400, 'gbridge/invalid_regex', stderrBuf.trim() || 'invalid regular expression'));
           return;
         }
@@ -702,7 +886,11 @@ async function scanSingleFileNode({
   maxResults,
   deadline,
   matches,
+  signal,
 }) {
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
+  }
   let st;
   try {
     st = await stat(fullFilePath);
@@ -712,12 +900,21 @@ async function scanSingleFileNode({
   if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) {
     return { truncated: false, hitLimit: false };
   }
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
+  }
 
   let buf;
   try {
-    buf = await readFile(fullFilePath);
-  } catch {
+    buf = await readFile(fullFilePath, signal ? { signal } : undefined);
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+      throw createSearchAbortedError();
+    }
     return { truncated: false, hitLimit: false };
+  }
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
   }
   if (buf.length === 0 || buf.length > maxFileBytes || isLikelyBinaryBuffer(buf)) {
     return { truncated: false, hitLimit: false };
@@ -726,8 +923,11 @@ async function scanSingleFileNode({
   const content = buf.toString('utf8');
   const lines = content.split('\n');
   for (let idx = 0; idx < lines.length; idx++) {
-    if ((idx & 0xff) === 0 && Date.now() >= deadline) {
-      return { truncated: true, hitLimit: true };
+    if ((idx & 0xff) === 0) {
+      if (signal?.aborted) throw createSearchAbortedError();
+      if (Date.now() >= deadline) {
+        return { truncated: true, hitLimit: true };
+      }
     }
     const cleanLine = stripTrailingEol(lines[idx]);
     if (!cleanLine && !regex) continue;
@@ -768,6 +968,12 @@ async function scanSingleFileNode({
   return { truncated: false, hitLimit: false };
 }
 
+function directoryInodeKey(st) {
+  if (!st || typeof st.ino !== 'number' || !Number.isFinite(st.ino) || st.ino <= 0) return null;
+  const dev = typeof st.dev === 'number' && Number.isFinite(st.dev) ? st.dev : 0;
+  return `${dev}:${st.ino}`;
+}
+
 async function searchWithNode({
   realBase,
   realTarget,
@@ -784,12 +990,17 @@ async function searchWithNode({
   maxLineLength,
   ignoredDirs,
   startTime,
+  execStartTime = startTime,
+  signal,
 }) {
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
+  }
   const globMatches = compileGlobMatcher(globs);
   const matches = [];
   let truncated = false;
   let filesVisited = 0;
-  const deadline = startTime + timeoutMs;
+  const deadline = execStartTime + timeoutMs;
 
   if (isFile) {
     const fileName = basename(realTarget);
@@ -805,6 +1016,7 @@ async function searchWithNode({
         maxResults,
         deadline,
         matches,
+        signal,
       });
       if (scan.truncated) truncated = true;
     }
@@ -819,18 +1031,34 @@ async function searchWithNode({
     };
   }
 
-  const stack = [realTarget];
+  const visitedRealDirs = new Set([realTarget]);
+  const visitedDirInodes = new Set();
+  try {
+    const rootSt = await stat(realTarget);
+    const rootKey = directoryInodeKey(rootSt);
+    if (rootKey) visitedDirInodes.add(rootKey);
+  } catch {
+    // Best-effort root inode seed.
+  }
+
+  const stack = [{ dir: realTarget, depth: 0 }];
   while (stack.length > 0) {
+    if (signal?.aborted) {
+      throw createSearchAbortedError();
+    }
     if (Date.now() >= deadline) {
       truncated = true;
       break;
     }
-    const dir = stack.pop();
+    const { dir, depth } = stack.pop();
     let dirents;
     try {
       dirents = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
+    }
+    if (signal?.aborted) {
+      throw createSearchAbortedError();
     }
     dirents.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -838,6 +1066,9 @@ async function searchWithNode({
     let stopAll = false;
 
     for (const d of dirents) {
+      if (signal?.aborted) {
+        throw createSearchAbortedError();
+      }
       if (Date.now() >= deadline) {
         truncated = true;
         stopAll = true;
@@ -849,7 +1080,29 @@ async function searchWithNode({
       const fullPath = join(dir, d.name);
       if (d.isDirectory()) {
         if (ignoredDirs.has(d.name)) continue;
-        childDirs.push(fullPath);
+        if (depth + 1 > MAX_TRAVERSAL_DEPTH) {
+          truncated = true;
+          continue;
+        }
+        let dirLst;
+        let dirReal;
+        try {
+          dirLst = await lstat(fullPath);
+          if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) continue;
+          dirReal = await realpath(fullPath);
+        } catch {
+          continue;
+        }
+        if (dirReal !== realBase && !dirReal.startsWith(`${realBase}${sep}`)) {
+          continue;
+        }
+        const inodeKey = directoryInodeKey(dirLst);
+        if (visitedRealDirs.has(dirReal) || (inodeKey && visitedDirInodes.has(inodeKey))) {
+          continue;
+        }
+        visitedRealDirs.add(dirReal);
+        if (inodeKey) visitedDirInodes.add(inodeKey);
+        childDirs.push({ dir: dirReal, depth: depth + 1 });
         continue;
       }
       if (!d.isFile()) continue;
@@ -878,6 +1131,7 @@ async function searchWithNode({
         maxResults,
         deadline,
         matches,
+        signal,
       });
       if (scan.truncated) truncated = true;
       if (scan.hitLimit) {
@@ -910,6 +1164,10 @@ async function searchWithNode({
  * cleanly to a bounded pure Node.js directory traversal engine.
  */
 export async function searchWorkspaceContent(workspaceRoot, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createSearchAbortedError();
+  }
   const startTime = Date.now();
   const query = validateQuery(options.q ?? options.query);
   const regex = parseBoolFlag(options.regex, 'regex', false);
@@ -927,53 +1185,73 @@ export async function searchWorkspaceContent(workspaceRoot, options = {}) {
   const searchRegex = compileSearchRegExp(query, { regex, caseSensitive });
   const { realBase, realTarget, relTarget, isFile } = resolveContainedSearchRoot(workspaceRoot, options.path);
 
-  // `rgPath`: undefined => auto-detect, null/false => force Node fallback, string => use explicit binary path.
-  let rgBin;
-  if (options.rgPath === null || options.rgPath === false || options.engine === 'node') {
-    rgBin = null;
-  } else if (typeof options.rgPath === 'string' && options.rgPath.trim()) {
-    rgBin = options.rgPath.trim();
-  } else {
-    rgBin = await detectRipgrepBinary();
-  }
+  const limiter = options.limiter ?? defaultSearchLimiter;
+  const release = await limiter.acquire(signal);
+  try {
+    if (signal?.aborted) {
+      throw createSearchAbortedError();
+    }
+    const execStartTime = Date.now();
 
-  if (rgBin) {
-    const rgOut = await searchWithRipgrep({
-      rgBin,
+    // `rgPath`: undefined => auto-detect, null/false => force Node fallback, string => use explicit binary path.
+    let rgBin;
+    if (options.rgPath === null || options.rgPath === false || options.engine === 'node') {
+      rgBin = null;
+    } else if (typeof options.rgPath === 'string' && options.rgPath.trim()) {
+      rgBin = options.rgPath.trim();
+    } else {
+      rgBin = await detectRipgrepBinary();
+    }
+    if (signal?.aborted) {
+      throw createSearchAbortedError();
+    }
+
+    if (rgBin) {
+      const rgOut = await searchWithRipgrep({
+        rgBin,
+        realBase,
+        relTarget,
+        isFile,
+        query,
+        regex,
+        caseSensitive,
+        globs,
+        maxResults,
+        timeoutMs,
+        maxFileBytes,
+        maxLineLength,
+        ignoredDirs,
+        startTime,
+        signal,
+      });
+      if (!rgOut.fallbackToNode) {
+        return rgOut.result;
+      }
+      if (signal?.aborted) {
+        throw createSearchAbortedError();
+      }
+    }
+
+    return await searchWithNode({
       realBase,
+      realTarget,
       relTarget,
       isFile,
       query,
       regex,
-      caseSensitive,
+      searchRegex,
       globs,
       maxResults,
       timeoutMs,
       maxFileBytes,
+      maxFilesVisited,
       maxLineLength,
       ignoredDirs,
       startTime,
+      execStartTime,
+      signal,
     });
-    if (!rgOut.fallbackToNode) {
-      return rgOut.result;
-    }
+  } finally {
+    release();
   }
-
-  return searchWithNode({
-    realBase,
-    realTarget,
-    relTarget,
-    isFile,
-    query,
-    regex,
-    searchRegex,
-    globs,
-    maxResults,
-    timeoutMs,
-    maxFileBytes,
-    maxFilesVisited,
-    maxLineLength,
-    ignoredDirs,
-    startTime,
-  });
 }

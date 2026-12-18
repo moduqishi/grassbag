@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'models.dart';
 import 'raw_ws.dart';
+import 'reconnect_backoff.dart';
 import 'reload_response.dart';
 import 'vanilla_mux.dart';
 
@@ -158,10 +159,50 @@ class GbridgeHttpTransport {
     return _WebRawWebSocket(ws);
   }
 
+  static const GbridgeException _requestCancelledError = GbridgeException(
+    status: 0,
+    code: 'gbridge/cancelled',
+    message: 'request cancelled',
+  );
+
+  static Future<T> _raceWithCancel<T>(
+    Future<T> op,
+    Future<void>? cancelSignal, {
+    bool Function()? isCancelled,
+    void Function()? onCancel,
+  }) {
+    if (cancelSignal == null) return op;
+    if (isCancelled?.call() == true) {
+      op.ignore();
+      return Future<T>.error(_requestCancelledError);
+    }
+    final completer = Completer<T>();
+    op.then(
+      (value) {
+        if (!completer.isCompleted) completer.complete(value);
+      },
+      onError: (Object err, StackTrace st) {
+        if (!completer.isCompleted) completer.completeError(err, st);
+      },
+    );
+    cancelSignal.then(
+      (_) {
+        onCancel?.call();
+        if (!completer.isCompleted) completer.completeError(_requestCancelledError);
+      },
+      onError: (_) {
+        onCancel?.call();
+        if (!completer.isCompleted) completer.completeError(_requestCancelledError);
+      },
+    );
+    return completer.future;
+  }
+
   Future<({JSObject response, JSObject? abortCtrl, DateTime deadline})> _fetchWithAbort(
     Uri uri,
     JSObject init, {
     Duration? timeoutOverride,
+    Future<void>? cancelSignal,
   }) async {
     final budget = timeoutOverride ?? timeout;
     final deadline = DateTime.now().add(budget);
@@ -173,17 +214,43 @@ class GbridgeHttpTransport {
         init.setProperty('signal'.toJS, abortCtrl.getProperty<JSAny?>('signal'.toJS));
       }
     } catch (_) {}
+    var cancelled = false;
+    var settled = false;
+    void triggerCancel() {
+      if (settled || cancelled) return;
+      cancelled = true;
+      _abortQuietly(abortCtrl);
+    }
+    if (cancelSignal != null) {
+      unawaited(cancelSignal.then((_) => triggerCancel(), onError: (_) => triggerCancel()));
+    }
     try {
-      final response = await globalContext
+      final fetchFuture = globalContext
           .callMethod<JSPromise<JSObject>>('fetch'.toJS, uri.toString().toJS, init)
           .toDart
           .timeout(budget);
+      final response = await _raceWithCancel(
+        fetchFuture,
+        cancelSignal,
+        isCancelled: () => cancelled,
+        onCancel: triggerCancel,
+      );
+      if (cancelled) {
+        _abortQuietly(abortCtrl);
+        throw _requestCancelledError;
+      }
       return (response: response, abortCtrl: abortCtrl, deadline: deadline);
     } on TimeoutException {
-      try {
-        abortCtrl?.callMethod<JSAny?>('abort'.toJS);
-      } catch (_) {}
+      _abortQuietly(abortCtrl);
       rethrow;
+    } catch (_) {
+      if (cancelled) {
+        _abortQuietly(abortCtrl);
+        throw _requestCancelledError;
+      }
+      rethrow;
+    } finally {
+      settled = true;
     }
   }
 
@@ -214,8 +281,9 @@ class GbridgeHttpTransport {
     JSObject response,
     JSObject? abortCtrl,
     DateTime deadline,
-    int maxBytes,
-  ) async {
+    int maxBytes, {
+    Future<void>? cancelSignal,
+  }) async {
     final declared = _parseContentLength(response);
     if (declared != null && declared > maxBytes) {
       _abortQuietly(abortCtrl);
@@ -237,15 +305,34 @@ class GbridgeHttpTransport {
     } catch (_) {
       reader = null;
     }
+    var cancelled = false;
+    var settled = false;
+    void triggerCancel() {
+      if (settled || cancelled) return;
+      cancelled = true;
+      try {
+        reader?.callMethod<JSAny?>('cancel'.toJS);
+      } catch (_) {}
+      _abortQuietly(abortCtrl);
+    }
+    if (cancelSignal != null) {
+      unawaited(cancelSignal.then((_) => triggerCancel(), onError: (_) => triggerCancel()));
+    }
     if (reader != null) {
       final builder = BytesBuilder(copy: false);
       var total = 0;
       try {
         while (true) {
-          final step = await reader
-              .callMethod<JSPromise<JSObject>>('read'.toJS)
-              .toDart
-              .timeout(_remainingFor(deadline));
+          if (cancelled) throw _requestCancelledError;
+          final step = await _raceWithCancel(
+            reader
+                .callMethod<JSPromise<JSObject>>('read'.toJS)
+                .toDart
+                .timeout(_remainingFor(deadline)),
+            cancelSignal,
+            isCancelled: () => cancelled,
+            onCancel: triggerCancel,
+          );
           final doneAny = step.getProperty<JSAny?>('done'.toJS);
           if (doneAny != null && doneAny.isA<JSBoolean>() && (doneAny as JSBoolean).toDart) {
             break;
@@ -275,13 +362,30 @@ class GbridgeHttpTransport {
         } catch (_) {}
         _abortQuietly(abortCtrl);
         rethrow;
+      } catch (_) {
+        if (cancelled) {
+          try {
+            reader.callMethod<JSAny?>('cancel'.toJS);
+          } catch (_) {}
+          _abortQuietly(abortCtrl);
+          throw _requestCancelledError;
+        }
+        rethrow;
+      } finally {
+        settled = true;
       }
     }
     try {
-      final buf = await response
-          .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
-          .toDart
-          .timeout(_remainingFor(deadline));
+      if (cancelled) throw _requestCancelledError;
+      final buf = await _raceWithCancel(
+        response
+            .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
+            .toDart
+            .timeout(_remainingFor(deadline)),
+        cancelSignal,
+        isCancelled: () => cancelled,
+        onCancel: triggerCancel,
+      );
       final bytes = buf.toDart.asUint8List();
       if (bytes.length > maxBytes) {
         throw GbridgeException(
@@ -294,6 +398,14 @@ class GbridgeHttpTransport {
     } on TimeoutException {
       _abortQuietly(abortCtrl);
       rethrow;
+    } catch (_) {
+      if (cancelled) {
+        _abortQuietly(abortCtrl);
+        throw _requestCancelledError;
+      }
+      rethrow;
+    } finally {
+      settled = true;
     }
   }
 
@@ -402,6 +514,26 @@ class GbridgeHttpTransport {
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
     Duration? timeoutOverride,
+  }) =>
+      requestJsonCancellable(
+        method,
+        path,
+        query: query,
+        body: body,
+        retryAuth: retryAuth,
+        reloadRetryAttempt: reloadRetryAttempt,
+        timeoutOverride: timeoutOverride,
+      );
+
+  Future<Map<String, dynamic>> requestJsonCancellable(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Object? body,
+    bool retryAuth = true,
+    int reloadRetryAttempt = 0,
+    Duration? timeoutOverride,
+    Future<void>? cancelSignal,
   }) async {
     if (_closed) {
       throw const GbridgeException(
@@ -434,20 +566,31 @@ class GbridgeHttpTransport {
     }
     init.setProperty('headers'.toJS, headersObj);
 
-    final fetched = await _fetchWithAbort(uri, init, timeoutOverride: timeoutOverride);
+    final fetched = await _fetchWithAbort(
+      uri,
+      init,
+      timeoutOverride: timeoutOverride,
+      cancelSignal: cancelSignal,
+    );
     final response = fetched.response;
     final status = (response.getProperty<JSNumber>('status'.toJS)).toDartInt;
     if (status == 401 && retryAuth && (endpoint.token?.isNotEmpty ?? false)) {
       String errBody = '';
       try {
-        errBody = (await response
-                .callMethod<JSPromise<JSString>>('text'.toJS)
-                .toDart
-                .timeout(const Duration(seconds: 3)))
+        errBody = (await _raceWithCancel(
+          response
+              .callMethod<JSPromise<JSString>>('text'.toJS)
+              .toDart
+              .timeout(const Duration(seconds: 3)),
+          cancelSignal,
+          onCancel: () => _abortQuietly(fetched.abortCtrl),
+        ))
             .toDart;
+      } on GbridgeException catch (e) {
+        if (e.isCancelled) rethrow;
       } catch (_) {}
       _abortQuietly(fetched.abortCtrl);
-      final exchanged = await exchangeAuthToken();
+      final exchanged = await _raceWithCancel(exchangeAuthToken(), cancelSignal);
       if (_closed) {
         throw const GbridgeException(
           status: 0,
@@ -456,7 +599,7 @@ class GbridgeHttpTransport {
         );
       }
       if (exchanged) {
-        return requestJson(
+        return requestJsonCancellable(
           method,
           path,
           query: query,
@@ -464,6 +607,7 @@ class GbridgeHttpTransport {
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
           timeoutOverride: timeoutOverride,
+          cancelSignal: cancelSignal,
         );
       }
       _throwTextError(401, errBody);
@@ -473,11 +617,15 @@ class GbridgeHttpTransport {
       fetched.abortCtrl,
       fetched.deadline,
       defaultMaxJsonBytes,
+      cancelSignal: cancelSignal,
     );
     final text = utf8.decode(bytes, allowMalformed: true);
     if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
       const delaysMs = <int>[220, 420, 700, 1100];
-      await Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt]));
+      await _raceWithCancel(
+        Future<void>.delayed(Duration(milliseconds: delaysMs[reloadRetryAttempt])),
+        cancelSignal,
+      );
       if (_closed) {
         throw const GbridgeException(
           status: 0,
@@ -485,7 +633,7 @@ class GbridgeHttpTransport {
           message: 'transport is closed',
         );
       }
-      return requestJson(
+      return requestJsonCancellable(
         method,
         path,
         query: query,
@@ -493,6 +641,7 @@ class GbridgeHttpTransport {
         retryAuth: retryAuth,
         reloadRetryAttempt: reloadRetryAttempt + 1,
         timeoutOverride: timeoutOverride,
+        cancelSignal: cancelSignal,
       );
     }
 
@@ -1063,7 +1212,15 @@ class GbridgeStreamClient {
     this.coalesceMs = 16,
     this.toolOutputCoalesceMs = 100,
     this.autoReconnect = true,
-  });
+    math.Random? reconnectRandom,
+  }) : _reconnectBackoff = ReconnectBackoff(
+          baseDelay: const Duration(milliseconds: 500),
+          maxDelay: const Duration(seconds: 30),
+          slowPollAfterAttempts: maxRemoteAutoReconnectAttempts,
+          slowPollMinDelay: const Duration(seconds: 24),
+          slowPollMaxDelay: const Duration(seconds: 30),
+          random: reconnectRandom,
+        );
 
   final GbridgeHttpTransport _transport;
   final String wsPath;
@@ -1071,6 +1228,7 @@ class GbridgeStreamClient {
   final int coalesceMs;
   final int toolOutputCoalesceMs;
   final bool autoReconnect;
+  final ReconnectBackoff _reconnectBackoff;
 
   final _framesController = StreamController<StreamFrame>.broadcast();
   final _phaseController = StreamController<ConnectionPhase>.broadcast();
@@ -1089,7 +1247,6 @@ class GbridgeStreamClient {
   int _lastSeq = 0;
   int _pendingReplayRemaining = 0;
   int _pendingReplayTargetSeq = 0;
-  int _reconnectAttempt = 0;
   int _connEpoch = 0;
   int _lastAckedSeq = 0;
   Timer? _pongTimeoutTimer;
@@ -1140,6 +1297,7 @@ class GbridgeStreamClient {
   WelcomeInfo? get lastWelcome => _lastWelcome;
   String? get lastBootId => _lastBootId;
   int get lastSeq => _lastSeq;
+  int get reconnectAttempt => _vanillaMux?.reconnectAttempt ?? _reconnectBackoff.attempt;
   Set<String> get subscribedChannels => Set.unmodifiable(_channels);
 
   void _closeCurrentSocket() {
@@ -1302,7 +1460,7 @@ class GbridgeStreamClient {
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
       if (epoch != _connEpoch) return info;
       _transport.clearPairCode();
-      _reconnectAttempt = 0;
+      _reconnectBackoff.reset();
       _startHeartbeat(info.heartbeatMs);
       return info;
     } catch (err) {
@@ -1435,7 +1593,7 @@ class GbridgeStreamClient {
         _phase == ConnectionPhase.error) {
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
-      _reconnectAttempt = 0;
+      _reconnectBackoff.reset();
       unawaited(connect().catchError((_) => const WelcomeInfo(
             bootId: '',
             currentSeq: 0,
@@ -1531,6 +1689,7 @@ class GbridgeStreamClient {
     if (frame.op == 'welcome') {
       final welcome = WelcomeInfo.fromJson(parsed);
       _lastWelcome = welcome;
+      _reconnectBackoff.reset();
       final isSameBoot = _lastBootId != null && _lastBootId == welcome.bootId;
       _lastBootId = welcome.bootId;
       _pendingReplayRemaining = 0;
@@ -1564,6 +1723,9 @@ class GbridgeStreamClient {
       _pendingWelcome = null;
       if (!_framesController.isClosed) _framesController.add(frame);
       return;
+    }
+    if (_phase == ConnectionPhase.connected && frame.op != 'error' && _reconnectBackoff.attempt > 0) {
+      _reconnectBackoff.reset();
     }
     if (frame.seq != null && frame.seq! > _lastSeq) {
       _lastSeq = frame.seq!;
@@ -1603,8 +1765,6 @@ class GbridgeStreamClient {
       }
     });
   }
-
-  static final math.Random _jitterRng = math.Random();
 
   void _handleDisconnect(int epoch, {int? closeCode}) {
     if (epoch != _connEpoch) return;
@@ -1676,16 +1836,8 @@ class GbridgeStreamClient {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
-    final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
-    final int delayMs;
-    if (_reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
-      delayMs = (30000 * jitterFactor).round().clamp(24000, 36000);
-    } else {
-      final baseMs = (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
-      delayMs = (baseMs * jitterFactor).round().clamp(450, 18000);
-    }
-    _reconnectAttempt++;
-    _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+    final delay = _reconnectBackoff.nextDelay();
+    _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
       if (_disposed || _manualDisconnect) return;
       connect().catchError((_) => const WelcomeInfo(

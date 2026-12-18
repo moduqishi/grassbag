@@ -57,6 +57,7 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: 'WWDC', regex: /\bwwdc\b/i },
   { label: 'Linear', regex: /\blinear\b/i },
   { label: 'Raycast', regex: /\braycast\b/i },
+  { label: 'Stripe', regex: /\bstripe\b/i },
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
   { label: '颠覆', regex: /颠覆/ },
@@ -194,6 +195,8 @@ function verifySiteDirectory(siteDir, errors) {
     'styles.css',
     'app.js',
     'atmosphere.js',
+    'logo-morph.js',
+    'choreography.js',
     '404.html',
     'assets/grassbag-app-icon.svg',
     'assets/brand-mark.svg',
@@ -305,7 +308,7 @@ function verifySiteDirectory(siteDir, errors) {
     }
   }
 
-  for (const jsRel of ['app.js', 'atmosphere.js']) {
+  for (const jsRel of ['app.js', 'atmosphere.js', 'logo-morph.js', 'choreography.js']) {
     const jsPath = path.join(siteDir, jsRel);
     if (fs.existsSync(jsPath)) {
       const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(jsPath, 'utf8'));
@@ -314,6 +317,15 @@ function verifySiteDirectory(siteDir, errors) {
           errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/${jsRel}`);
         }
       }
+    }
+  }
+
+  // Ensure deprecated site/assets/real/ directory contains 0 files
+  const realAssetsDir = path.join(siteDir, 'assets', 'real');
+  if (fs.existsSync(realAssetsDir)) {
+    const realFiles = collectFiles(realAssetsDir);
+    if (realFiles.length > 0) {
+      errors.push(`Forbidden legacy screenshots found in site/assets/real/: ${realFiles.length} file(s)`);
     }
   }
 
@@ -326,6 +338,8 @@ function verifyDistDirectory(distDir, errors) {
     'styles.css',
     'app.js',
     'atmosphere.js',
+    'logo-morph.js',
+    'choreography.js',
     '404.html',
     '.nojekyll',
     'data/latest-release.json',

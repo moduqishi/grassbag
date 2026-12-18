@@ -8,6 +8,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 class SubagentsPage extends ConsumerStatefulWidget {
@@ -97,7 +98,6 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
-    final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
     final botPad = metrics.bottomSafeInset;
@@ -153,20 +153,18 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                   ),
                                 ),
                               if (state.subagents.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
+                                const SliverToBoxAdapter(
+                                  child: GrassBagFeatureSkeletonList(
+                                    preset: GrassBagFeatureSkeletonPreset.subagent,
                                   ),
                                 )
                               else if (state.subagents.isEmpty)
                                 SliverToBoxAdapter(
-                                  child: GrassBagEmptyStateCard(
+                                  child: GrassBagFeatureEmptyCard(
                                     icon: CupertinoIcons.arrow_branch,
                                     title: '当前对话暂无协作分身',
-                                    subtitle: '遇到复杂架构调研、批量重构或多角度代码审查时，助手可同时派出多个子代理并行处理，并在此实时汇总进度。',
+                                    subtitle: '复杂任务可交给多个子代理并行处理，实时汇总',
+                                    scenarioTags: const ['架构调研', '批量重构', '代码审查'],
                                     actionLabel: '去对话试试多代理协作',
                                     actionIcon: CupertinoIcons.paperplane_fill,
                                     primaryAction: true,
@@ -349,32 +347,18 @@ class SubagentLineageCard extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 7),
-                        GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          tintColor: statusColor.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (isRunning || isPending) ...[
-                                GrassBagStatusDot(
-                                  color: statusColor,
-                                  size: 6,
-                                  pulsing: true,
-                                ),
-                                const SizedBox(width: 5),
-                              ],
-                              Text(
-                                statusLabel,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: statusColor,
-                                ),
-                              ),
-                            ],
-                          ),
+                        GrassBagFeatureStatusPill(
+                          label: statusLabel,
+                          tone: isRunning
+                              ? GrassBagFeatureStatusTone.primary
+                              : (isPending || isInterrupted
+                                  ? GrassBagFeatureStatusTone.warning
+                                  : (isFailed
+                                      ? GrassBagFeatureStatusTone.danger
+                                      : GrassBagFeatureStatusTone.success)),
+                          showDot: isRunning || isPending,
+                          pulsing: isRunning || isPending,
+                          compact: true,
                         ),
                       ],
                     ),

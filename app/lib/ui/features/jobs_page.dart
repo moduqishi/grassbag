@@ -9,6 +9,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 class _JobListSig {
@@ -340,20 +341,18 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                 ),
                               ],
                               if (state.jobs.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
+                                const SliverToBoxAdapter(
+                                  child: GrassBagFeatureSkeletonList(
+                                    preset: GrassBagFeatureSkeletonPreset.job,
                                   ),
                                 )
                               else if (state.jobs.isEmpty)
                                 SliverToBoxAdapter(
-                                  child: GrassBagEmptyStateCard(
+                                  child: GrassBagFeatureEmptyCard(
                                     icon: CupertinoIcons.bolt_horizontal_circle,
                                     title: '暂无后台任务',
-                                    subtitle: '适合持续监听日志、运行开发服务器或长耗时测试任务',
+                                    subtitle: '适合监听实时日志、运行开发服务或长耗时测试',
+                                    scenarioTags: const ['日志监听', '开发服务', '长耗时测试'],
                                     actionLabel: '启动一条后台命令',
                                     actionIcon: CupertinoIcons.play_fill,
                                     primaryAction: true,
@@ -550,15 +549,15 @@ class _JobCard extends StatelessWidget {
                   ],
                 ),
               ),
-              GrassBagFresnelGlassSurface(
-                isPill: true,
-                innerWell: true,
-                tintColor: badgeColor.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3),
-                child: Text(
-                  badgeLabel,
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: badgeColor),
-                ),
+              GrassBagFeatureStatusPill(
+                label: badgeLabel,
+                tone: isRunning
+                    ? GrassBagFeatureStatusTone.success
+                    : (isFailed || isKilled
+                        ? GrassBagFeatureStatusTone.danger
+                        : GrassBagFeatureStatusTone.neutral),
+                showDot: isRunning,
+                pulsing: isRunning,
               ),
             ],
           ),

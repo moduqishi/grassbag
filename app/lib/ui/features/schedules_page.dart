@@ -8,6 +8,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/feature_state_widgets.dart';
 import '../common/grassbag_sheets.dart';
 
 /// Validates a standard 5-field Cron expression (supports named months JAN-DEC,
@@ -310,7 +311,6 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
     );
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
-    final t = GrassBagTokens.of(context);
     final metrics = GbViewportMetrics.of(context);
     final topPad = metrics.effectiveTopInset;
     final botPad = metrics.bottomSafeInset;
@@ -429,12 +429,9 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                                 ),
                               ),
                               if (items.isEmpty && _initialLoading)
-                                SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(vertical: 34),
-                                    child: Center(
-                                      child: GrassBagActivityIndicator(radius: 11, color: t.primary),
-                                    ),
+                                const SliverToBoxAdapter(
+                                  child: GrassBagFeatureSkeletonList(
+                                    preset: GrassBagFeatureSkeletonPreset.schedule,
                                   ),
                                 )
                               else if (items.isEmpty)
@@ -442,13 +439,19 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                                   child: GrassBagDirectionalTabSwitcher(
                                     direction: _filterDirection,
                                     duration: const Duration(milliseconds: 170),
-                                    child: GrassBagEmptyStateCard(
+                                    child: GrassBagFeatureEmptyCard(
                                       key: ValueKey('schedules-empty-$safeFilterIdx'),
                                       icon: CupertinoIcons.clock,
                                       title: safeFilterIdx == 0 ? '暂无定时任务' : '当前筛选下暂无定时任务',
                                       subtitle: '创建按 Cron 计划唤醒助手的自动巡检或汇报任务',
+                                      scenarioTags: safeFilterIdx == 0
+                                          ? const ['每日巡检', '定时汇报', '周期构建']
+                                          : const [],
                                       actionLabel: safeFilterIdx == 0 ? '新建定时任务' : '显示全部任务',
-                                      actionIcon: safeFilterIdx == 0 ? CupertinoIcons.add : CupertinoIcons.list_bullet,
+                                      actionIcon: safeFilterIdx == 0
+                                          ? CupertinoIcons.add
+                                          : CupertinoIcons.list_bullet,
+                                      primaryAction: safeFilterIdx == 0,
                                       tier: state.glassTier,
                                       onAction: () {
                                         if (safeFilterIdx != 0) {
@@ -678,14 +681,9 @@ class _ScheduleCard extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               if (item.isEnded)
-                GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 4),
-                  child: Text(
-                    '已结束',
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.text3),
-                  ),
+                const GrassBagFeatureStatusPill(
+                  label: '已结束',
+                  tone: GrassBagFeatureStatusTone.neutral,
                 )
               else
                 GrassBagGlassSwitch(

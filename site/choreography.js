@@ -129,9 +129,9 @@ const magModFooter = document.getElementById('magModFooter');
 const magReplayBtn = document.getElementById('magReplayBtn');
 
 const MAG_PROMPTS = {
-  focus: '做一款极简深青番茄钟，带呼吸环与松林雨声',
-  page: '做一款暖纸排版的书摘卡片，支持随时翻阅',
-  pulse: '做一款清爽克制的习惯打卡，一眼看到连胜',
+  focus: '一款深青番茄专注钟，带呼吸刻度与松林雨声',
+  page: '一款暖纸质感的书摘卡片，支持收藏与翻阅',
+  pulse: '一款清爽克制的习惯打卡，按周呈现连胜',
 };
 let activeMagPreset = 'focus';
 const MAG_DIAL_CIRC = 2 * Math.PI * 78; // r = 78 in 200x200 viewBox
@@ -250,8 +250,8 @@ function applyRelayUI(p, relaySafeRect) {
     }
     if (relayBadgeText) {
       relayBadgeText.textContent = isDetached
-        ? '已断开 · 独立使用'
-        : '已连接电脑';
+        ? '本机引擎独立运行'
+        : '桌面算力协同';
     }
     if (relayTitleConnected && relayTitleDetached) {
       relayTitleConnected.classList.toggle('is-active', !isDetached);
@@ -259,7 +259,7 @@ function applyRelayUI(p, relaySafeRect) {
     }
     if (relaySnapBtn && relaySnapLabel) {
       relaySnapBtn.setAttribute('data-snapped', String(isDetached));
-      relaySnapLabel.textContent = isDetached ? '重新接回电脑' : '试着断开';
+      relaySnapLabel.textContent = isDetached ? '重新连接' : '断开连接';
     }
   }
 }

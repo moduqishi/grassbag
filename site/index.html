@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light" />
   <meta name="theme-color" content="#f7f7fa" />
-  <meta name="description" content="GrassBag：把电脑，装进口袋。连上电脑干重活，离开电脑照样顺手。" />
-  <title>GrassBag — 把电脑，装进口袋</title>
+  <meta name="description" content="GrassBag：随身而行的 AI 工作台。连线电脑，调动完整项目与桌面算力；离开桌前，内置本机引擎独立运转。" />
+  <title>GrassBag — 随身而行的 AI 工作台</title>
   <link rel="icon" type="image/svg+xml" href="./assets/brand-mark.svg" />
   <link rel="apple-touch-icon" href="./assets/app-icon-256.png" />
   <link rel="stylesheet" href="./styles.css" />
@@ -28,7 +28,7 @@
         <span>GrassBag</span>
       </a>
       <nav class="nav-links" aria-label="主导航">
-        <a href="#relay">离机接力</a>
+        <a href="#relay">双态协同</a>
         <a href="#miniapps">小程序</a>
         <a href="#workbench">工作台</a>
         <a href="#download">下载</a>
@@ -56,10 +56,10 @@
             <span class="hero-pill-ver" id="heroVersionTag">v2.2.6</span>
           </div>
           <h1 id="heroTitle" class="hero-title">
-            把电脑，<br />装进口袋。
+            随身所至，<br />皆为工作台。
           </h1>
           <p class="hero-sub">
-            连上电脑，干重活。<br />离开电脑，照样顺手。
+            连线电脑，调动完整项目与桌面算力。<br />离开桌前，内置本机引擎独立运转。
           </p>
           <div class="hero-actions">
             <div class="dl-split" id="heroDlSplit">
@@ -100,7 +100,7 @@
         <!-- Reserve graceful breathing space for the right-side 3D titanium phone -->
         <div class="hero-visual-spacer" aria-hidden="true">
           <div class="fallback-hero-phone">
-            <img src="./assets/renders/device-phone.webp" alt="GrassBag 随身终端" />
+            <img src="./assets/renders/device-phone.webp" alt="GrassBag 随身工作台" />
           </div>
         </div>
       </div>
@@ -109,31 +109,31 @@
     <!-- ================================================================ -->
     <!-- Act 2 · DSH 咔吧离机 — Pinned 3D PBR Camera Theater              -->
     <!-- ================================================================ -->
-    <section class="act act-relay" id="relay" aria-label="离机接力">
+    <section class="act act-relay" id="relay" aria-label="双态协同">
       <div class="relay-pin" id="relayPin">
         <div class="relay-hud">
           <div class="relay-badge" id="relayBadge" data-state="connected">
             <span class="relay-badge-dot" aria-hidden="true"></span>
-            <span id="relayBadgeText">已连接电脑</span>
+            <span id="relayBadgeText">桌面算力协同</span>
           </div>
 
           <div class="relay-headings">
             <h2 class="relay-title is-active" id="relayTitleConnected">
-              坐下来，<br />火力全开。
+              连线桌面，<br />执掌完整工程。
             </h2>
             <h2 class="relay-title" id="relayTitleDetached">
-              起身走，<br />照样顺手。
+              断开之后，<br />掌中自有引擎。
             </h2>
           </div>
 
           <p class="relay-sub" id="relaySub">
-            在桌前连上电脑，大项目放手去跑。出门在外，打开手机照样对话、跑任务、用小程序。
+            连接电脑时，操控工作区与桌面算力。<br />离机断开后，本机引擎随时独立开启新对话、执行任务与小程序。
           </p>
 
           <div class="relay-controls">
             <button type="button" class="btn-snap" id="relaySnapBtn" data-snapped="false">
               <span class="btn-snap-dot" aria-hidden="true"></span>
-              <span id="relaySnapLabel">试着断开</span>
+              <span id="relaySnapLabel">断开连接</span>
             </button>
           </div>
         </div>
@@ -163,13 +163,13 @@
         <div class="clutter-pin" id="clutterPin">
           <div class="clutter-heading-wrap">
             <h2 class="section-title clutter-title is-active" id="clutterTitleBefore">
-              十几件小事，<br />不用十几个 App。
+              一件小事，<br />何必一个应用。
             </h2>
             <h2 class="section-title clutter-title" id="clutterTitleAfter">
-              一个 App，<br />装下所有小工具。
+              堪比独立应用，<br />其实全是小程序。
             </h2>
             <p class="section-sub clutter-sub" id="clutterSub">
-              专注、书摘、习惯、记账。打开就用，想加什么，说一声就行。
+              专注、书摘、习惯、记账。免安装，零打扰，静静收于一处。
             </p>
           </div>
 
@@ -452,8 +452,8 @@
         <div class="builder-pin" id="builderPin">
           <div class="mag-inner">
             <div class="mag-head">
-              <span class="wb-eyebrow">随口现做</span>
-              <h2 class="builder-title">说句话，就做好了。</h2>
+              <span class="wb-eyebrow">随需生成</span>
+              <h2 class="builder-title">一句话，长出专属应用。</h2>
             </div>
 
             <!-- Centered single stage with perspective(1100px) -->
@@ -464,7 +464,7 @@
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>
                 </span>
                 <span class="mag-typed" id="magTyped"></span><span class="mag-caret" id="magCaret" aria-hidden="true"></span>
-                <button type="button" class="mag-send-btn" id="magSendBtn" aria-label="发送需求">
+                <button type="button" class="mag-send-btn" id="magSendBtn" aria-label="生成小程序">
                   <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5v-9M4 7.5l4-4 4 4"/></svg>
                 </button>
               </div>
@@ -564,14 +564,14 @@
     <section class="act act-workbench" id="workbench" aria-label="手机端完整体验">
       <div class="wb-inner">
         <div class="wb-head">
-          <div class="wb-eyebrow">全套搬上手机</div>
-          <h2 class="section-title wb-title" id="wbTitle">不只是聊天，<br />手机上就能搞定。</h2>
+          <div class="wb-eyebrow">原生掌中工作流</div>
+          <h2 class="section-title wb-title" id="wbTitle">不止于对话，<br />掌中自有完整工作流。</h2>
           <p class="section-sub wb-sub" id="wbSub">
-            多个任务一起跑，代码改了哪行直接看，还能替你把手机上的琐事办妥。
+            多代理并行推进，代码差异清晰可审，跨应用操作更能代劳并于关键处等你拍板。
           </p>
           <div class="wb-tabs" role="tablist" aria-label="手机端能力切换">
-            <button type="button" role="tab" class="wb-tab is-active" id="tabMulti" aria-selected="true" data-mode="multi">多任务并行</button>
-            <button type="button" role="tab" class="wb-tab" id="tabCode" aria-selected="false" data-mode="code">随手看代码</button>
+            <button type="button" role="tab" class="wb-tab is-active" id="tabMulti" aria-selected="true" data-mode="multi">多代理并行</button>
+            <button type="button" role="tab" class="wb-tab" id="tabCode" aria-selected="false" data-mode="code">随身代码台</button>
             <button type="button" role="tab" class="wb-tab" id="tabScreen" aria-selected="false" data-mode="screen">操作手机</button>
           </div>
         </div>
@@ -581,37 +581,37 @@
           <div class="mob-exp-copy" id="mobExpCopy">
             <div class="mob-exp-card is-active" data-copy="multi">
               <span class="mob-exp-num">01</span>
-              <h3>几件事，一起推进。</h3>
-              <p>查日志、改代码、跑测试分开同时干，结果直接在手机上看。</p>
+              <h3>并行推进，各司其职。</h3>
+              <p>日志、修复与单测拆给独立代理并行运转，进度与耗时清晰可查。</p>
               <ul class="mob-exp-list">
-                <li>同时派发多个任务</li>
-                <li>每一步过程与耗时清清楚楚</li>
-                <li>回到桌前继续管桌面项目</li>
+                <li>多条任务线并行派发，互不阻塞</li>
+                <li>每步状态与耗时实时可查</li>
+                <li>桌面与掌中同构，随时掌控工程</li>
               </ul>
             </div>
 
             <div class="mob-exp-card" data-copy="code" hidden>
               <span class="mob-exp-num">02</span>
-              <h3>改了哪行，一眼看清。</h3>
-              <p>通勤路上随手翻看差异，不用每次都掏出电脑。</p>
+              <h3>细微改动，掌中明察。</h3>
+              <p>无需展开电脑，通勤途中也能逐行审阅差异、核对上下文与测试结论。</p>
               <ul class="mob-exp-list">
-                <li>文件改动一屏直达</li>
-                <li>清晰着色，手机阅读不费力</li>
-                <li>随时展开上下文与测试结果</li>
+                <li>改动文件一键切换，直达核心差异</li>
+                <li>高对比度着色，小屏阅读依然清晰</li>
+                <li>上下文与测试结果就地展开</li>
               </ul>
             </div>
 
             <div class="mob-exp-card" data-copy="screen" hidden>
               <span class="mob-exp-num">03</span>
-              <h3>手机上的琐事，交给它。</h3>
-              <p>搜索、比价、填表自动跑完。随时能补一句话；到了付款或验证这一步，它会停下来等你。</p>
+              <h3>代你操作，关键处等你拍板。</h3>
+              <p>跨应用搜索、比价与填表自动执行。悬浮胶囊随时补充指令；遇到支付或验证，会自动停下交还控制权。</p>
               <ul class="mob-exp-list">
-                <li>悬浮胶囊控制，随时补充要求</li>
-                <li>支持后台静默运行，不打断你刷手机</li>
-                <li>关键一步自动暂停，点一下立即接手</li>
+                <li>悬浮胶囊常驻，执行途中随时补充要求</li>
+                <li>独立后台虚拟屏运行，不打断前台使用</li>
+                <li>涉及支付与确认自动暂停，一点即刻接管</li>
               </ul>
               <button type="button" class="btn-takeover mob-side-takeover" id="takeoverBtn" data-manual="false">
-                一键接管
+                立即接管
               </button>
             </div>
           </div>
@@ -685,7 +685,7 @@
                   <!-- Floating live status capsule -->
                   <div class="pc-capsule" id="vdispPill" data-manual="false">
                     <span class="pc-cap-dot" aria-hidden="true"></span>
-                    <span id="pcCapText">自动操作中 · 第 2/4 步</span>
+                    <span id="pcCapText">自动执行中 · 2/4 步</span>
                     <button type="button" class="pc-vdisp-toggle" id="pcVdispToggle" aria-pressed="true">虚拟屏</button>
                   </div>
 
@@ -698,15 +698,15 @@
                     <div class="pc-task-card">
                       <strong>跨应用比价并加入清单</strong>
                       <ol class="pc-steps">
-                        <li class="is-done">打开购物应用搜索同款耳机</li>
+                        <li class="is-done">打开购物应用检索同款耳机</li>
                         <li class="is-done">比对 3 家店铺券后价与发货地</li>
                         <li class="is-active" id="vdispStep3">待确认：结算页需人工核对</li>
                       </ol>
                     </div>
                     <div class="pc-amber-card" id="pcAmberCard">
                       <div>
-                        <strong>遇到支付确认，已暂停</strong>
-                        <p id="vdispTip">点一下即可人工接手，处理完随时交回继续跑。</p>
+                        <strong>涉及支付确认，已自动暂停</strong>
+                        <p id="vdispTip">点按即刻接管，核对后随时交回。</p>
                       </div>
                       <button type="button" class="pc-confirm-btn" id="vcConfirmBtn">确认</button>
                     </div>
@@ -714,8 +714,8 @@
 
                   <!-- Inline quick-supplement bar (no restart needed!) -->
                   <div class="pc-supplement">
-                    <input type="text" id="pcSuppInput" placeholder="补充一句：顺便挑次日达的…" aria-label="执行中补充要求" />
-                    <button type="button" id="pcSuppBtn">补一句</button>
+                    <input type="text" id="pcSuppInput" placeholder="补充要求：优先选择次日达…" aria-label="执行中补充要求" />
+                    <button type="button" id="pcSuppBtn">补充</button>
                   </div>
                 </div>
 
@@ -735,7 +735,7 @@
       <div class="finale-pin" id="finalePin">
         <div class="finale-hud">
           <h2 class="finale-title is-active" id="finaleTitleBefore">
-            工作与日常，<br />本来就该在一起。
+            工作与日常，<br />不必各自为政。
           </h2>
           <h2 class="finale-title" id="finaleTitleAfter">
             这一个，就够了。
@@ -768,7 +768,7 @@
           <div class="fc-mini" style="--fx:220;--fy:-120;--fr:12;--fc-acc:#b45309">
             <div class="fcm-top"><i style="background:#b45309"></i><span>操作手机</span></div>
             <div class="fcm-cap">自动执行中</div>
-            <div class="fcm-amber">一键接管</div>
+            <div class="fcm-amber">立即接管</div>
           </div>
 
           <div class="fc-mini" style="--fx:350;--fy:-8;--fr:18;--fc-acc:#0d6e6e">
@@ -804,8 +804,8 @@
             <span class="dl-ver-dot" aria-hidden="true"></span>
             <span id="dlVersionText">最新版本 v2.2.6 · 2026-12-18</span>
           </div>
-          <h2 id="downloadTitle" class="dl-title">试试看。</h2>
-          <p class="dl-sub">免费开源，全平台可用。</p>
+          <h2 id="downloadTitle" class="dl-title">现在，装进你的设备。</h2>
+          <p class="dl-sub">开源，免费，全平台原生。</p>
         </div>
 
         <div class="dl-grid">
@@ -856,7 +856,7 @@
               <span class="dl-slim-pill">精简包</span>
             </div>
             <h3>iOS / iPadOS</h3>
-            <p class="dl-req">15+ 远程 · 17+ 本机引擎（未签名 IPA）</p>
+            <p class="dl-req">15+ 远程协同 · 17+ 本机引擎（未签名 IPA）</p>
             <div class="dl-size" id="sizeIos">34.2 MB <small class="dl-prev-size">← 171.3 MB</small></div>
             <a class="dl-btn" id="linkIos" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa" rel="noopener">
               下载 IPA
@@ -866,7 +866,7 @@
 
         <div class="dl-extra-row">
           <div class="cli-box">
-            <span class="cli-label">电脑端桥接插件</span>
+            <span class="cli-label">桌面端桥接插件</span>
             <code id="cliCmd">npm i -g dsh-gbridge</code>
             <button type="button" class="cli-copy-btn" id="cliCopyBtn">复制</button>
           </div>
@@ -879,13 +879,13 @@
         </div>
 
         <div class="dl-meta-links">
-          <a id="linkReleaseNotes" href="https://github.com/moduqishi/grassbag/releases/tag/v2.2.6" target="_blank" rel="noopener">查看发布说明</a>
+          <a id="linkReleaseNotes" href="https://github.com/moduqishi/grassbag/releases/tag/v2.2.6" target="_blank" rel="noopener">发布说明</a>
           <span aria-hidden="true">·</span>
-          <a id="linkChecksums" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS 校验文件</a>
+          <a id="linkChecksums" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS 校验</a>
           <span aria-hidden="true">·</span>
           <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener">GitHub 源码</a>
           <span aria-hidden="true">·</span>
-          <span class="dl-platforms-note">另支持 Linux 与 Web</span>
+          <span class="dl-platforms-note">亦支持 Linux 与 Web</span>
         </div>
       </div>
     </section>
@@ -900,7 +900,7 @@
       </div>
       <div class="footer-links">
         <a href="./app/">在线体验</a>
-        <a href="#relay">离机接力</a>
+        <a href="#relay">双态协同</a>
         <a href="#miniapps">小程序</a>
         <a href="#workbench">工作台</a>
         <a href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener">全部版本</a>

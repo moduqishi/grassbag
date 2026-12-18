@@ -247,11 +247,18 @@ abstract interface class ProviderCodecPort {
   });
 
   /// Builds a storage mutation plan for creating/updating a provider profile.
+  ///
+  /// Prefers minimal path-addressed [FormMutationOp]s (`replaceNamespace == false`)
+  /// while retaining [ProviderSavePatch.replacementValue] as a backward-compatible
+  /// snapshot fallback. Pass [previousRaw] to diff against a known prior provider
+  /// object or [forceReplaceNamespace] to explicitly request whole-namespace replace.
   ProviderSavePatch encodeProviderSave({
     required ProviderProfile profile,
     required Map<String, dynamic> currentNamespaceValue,
     bool includeModels = false,
     List<Map<String, dynamic>>? rawModels,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   });
 
   /// Builds a storage mutation plan for updating only endpoint/credential links.
@@ -261,6 +268,8 @@ abstract interface class ProviderCodecPort {
     required String envRef,
     String? providerId,
     required Map<String, dynamic> currentNamespaceValue,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   });
 
   /// Builds a storage mutation plan for creating/updating a single model entry
@@ -272,6 +281,8 @@ abstract interface class ProviderCodecPort {
     required bool isBuiltinProvider,
     required Map<String, dynamic> currentNamespaceValue,
     List<String>? fallbackReasoningEfforts,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   });
 
   /// Builds a storage mutation plan for removing a single model entry/override.
@@ -279,12 +290,14 @@ abstract interface class ProviderCodecPort {
     required String providerId,
     required String modelId,
     required Map<String, dynamic> currentNamespaceValue,
+    bool forceReplaceNamespace = false,
   });
 
   /// Builds a storage mutation plan for removing a custom/overridden provider entry.
   ProviderDeletePatch encodeProviderRemoval({
     required String providerId,
     required Map<String, dynamic> currentNamespaceValue,
+    bool forceReplaceNamespace = false,
   });
 
   /// Localized confirmation message when deleting a custom multi-provider entry.

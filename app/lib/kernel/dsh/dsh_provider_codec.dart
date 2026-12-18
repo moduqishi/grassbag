@@ -734,6 +734,8 @@ class DshProviderCodec implements ProviderCodecPort {
     required Map<String, dynamic> currentNamespaceValue,
     bool includeModels = false,
     List<Map<String, dynamic>>? rawModels,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   }) {
     final cleanId = profile.id.trim();
     final cleanEnv = profile.credentialEnvRef.trim();
@@ -804,15 +806,19 @@ class DshProviderCodec implements ProviderCodecPort {
     }
 
     if (targetNs == nsPiAi && cleanId.isNotEmpty) {
+      final providersRoot = currentNamespaceValue['providers'];
+      final canPathAddress =
+          !forceReplaceNamespace && (providersRoot == null || providersRoot is Map);
       final rootCopy = _deepCopyMap(currentNamespaceValue);
       final providersMap = rootCopy['providers'] is Map
           ? Map<String, dynamic>.from(rootCopy['providers'] as Map)
           : <String, dynamic>{};
       final existingEntry = providersMap[cleanId] is Map
-          ? Map<String, dynamic>.from(providersMap[cleanId] as Map)
+          ? _deepCopyMap(Map<String, dynamic>.from(providersMap[cleanId] as Map))
           : <String, dynamic>{};
+      final nextEntry = _deepCopyMap(existingEntry);
 
-      existingEntry['displayName'] = cleanName;
+      nextEntry['displayName'] = cleanName;
       final resolvedProto = profile.apiProtocol.trim().isNotEmpty
           ? resolveApiProtocol(
               explicit: profile.apiProtocol,
@@ -821,42 +827,60 @@ class DshProviderCodec implements ProviderCodecPort {
             )
           : '';
       if (resolvedProto.isNotEmpty) {
-        existingEntry['api'] = resolvedProto;
+        nextEntry['api'] = resolvedProto;
       }
       if (cleanUrl.isNotEmpty) {
-        existingEntry['baseURL'] = cleanUrl;
+        nextEntry['baseURL'] = cleanUrl;
       } else {
-        existingEntry.remove('baseURL');
+        nextEntry.remove('baseURL');
       }
       if (cleanEnv.isNotEmpty) {
-        existingEntry['apiKeyEnv'] = cleanEnv;
+        nextEntry['apiKeyEnv'] = cleanEnv;
       }
       if (rawModels != null) {
         if (rawModels.isNotEmpty) {
-          existingEntry['models'] = [
+          nextEntry['models'] = [
             for (final m in rawModels) _deepCopyMap(m),
           ];
-          existingEntry.remove('modelOverrides');
+          nextEntry.remove('modelOverrides');
         } else {
-          existingEntry.remove('models');
+          nextEntry.remove('models');
         }
       } else if (includeModels) {
         if (profile.models.isNotEmpty) {
-          existingEntry['models'] = [
+          nextEntry['models'] = [
             for (final m in profile.models) encodeModelProfile(m),
           ];
-          existingEntry.remove('modelOverrides');
+          nextEntry.remove('modelOverrides');
         } else {
-          existingEntry.remove('models');
+          nextEntry.remove('models');
         }
       }
-      providersMap[cleanId] = existingEntry;
+      providersMap[cleanId] = nextEntry;
       rootCopy['providers'] = providersMap;
+
+      if (!canPathAddress) {
+        return ProviderSavePatch(
+          targetNamespace: nsPiAi,
+          replaceNamespace: true,
+          replacementValue: rootCopy,
+        );
+      }
+
+      final baseline = previousRaw != null
+          ? _deepCopyMap(previousRaw)
+          : existingEntry;
+      final ops = _diffMapFields(
+        basePath: ['providers', cleanId],
+        before: baseline,
+        after: nextEntry,
+      );
 
       return ProviderSavePatch(
         targetNamespace: nsPiAi,
-        replaceNamespace: true,
+        replaceNamespace: false,
         replacementValue: rootCopy,
+        mutationOps: ops,
       );
     }
 
@@ -899,6 +923,8 @@ class DshProviderCodec implements ProviderCodecPort {
     required String envRef,
     String? providerId,
     required Map<String, dynamic> currentNamespaceValue,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   }) {
     final targetNs = settingsNamespace.trim();
     final cleanUrl = normalizeBaseUrl(baseUrl);
@@ -920,23 +946,45 @@ class DshProviderCodec implements ProviderCodecPort {
     }
     final cleanProvId = providerId?.trim() ?? '';
     if (targetNs == nsPiAi && cleanProvId.isNotEmpty) {
+      final providersRoot = currentNamespaceValue['providers'];
+      final canPathAddress =
+          !forceReplaceNamespace && (providersRoot == null || providersRoot is Map);
       final rootCopy = _deepCopyMap(currentNamespaceValue);
       final providersMap = rootCopy['providers'] is Map
           ? Map<String, dynamic>.from(rootCopy['providers'] as Map)
           : <String, dynamic>{};
-      final entry = providersMap[cleanProvId] is Map
-          ? Map<String, dynamic>.from(providersMap[cleanProvId] as Map)
+      final existingEntry = providersMap[cleanProvId] is Map
+          ? _deepCopyMap(Map<String, dynamic>.from(providersMap[cleanProvId] as Map))
           : <String, dynamic>{};
-      entry['baseURL'] = cleanUrl;
+      final nextEntry = _deepCopyMap(existingEntry);
+      nextEntry['baseURL'] = cleanUrl;
       if (cleanEnv.isNotEmpty) {
-        entry['apiKeyEnv'] = cleanEnv;
+        nextEntry['apiKeyEnv'] = cleanEnv;
       }
-      providersMap[cleanProvId] = entry;
+      providersMap[cleanProvId] = nextEntry;
       rootCopy['providers'] = providersMap;
+
+      if (!canPathAddress) {
+        return ProviderSavePatch(
+          targetNamespace: nsPiAi,
+          replaceNamespace: true,
+          replacementValue: rootCopy,
+        );
+      }
+
+      final baseline = previousRaw != null
+          ? _deepCopyMap(previousRaw)
+          : existingEntry;
+      final ops = _diffMapFields(
+        basePath: ['providers', cleanProvId],
+        before: baseline,
+        after: nextEntry,
+      );
       return ProviderSavePatch(
         targetNamespace: nsPiAi,
-        replaceNamespace: true,
+        replaceNamespace: false,
         replacementValue: rootCopy,
+        mutationOps: ops,
       );
     }
     return ProviderSavePatch(targetNamespace: targetNs);
@@ -950,6 +998,8 @@ class DshProviderCodec implements ProviderCodecPort {
     required bool isBuiltinProvider,
     required Map<String, dynamic> currentNamespaceValue,
     List<String>? fallbackReasoningEfforts,
+    Map<String, dynamic>? previousRaw,
+    bool forceReplaceNamespace = false,
   }) {
     final cleanProv = providerId.trim();
     final cleanId = model.id.trim();
@@ -1050,6 +1100,7 @@ class DshProviderCodec implements ProviderCodecPort {
       asOverride: useModelOverrides,
     );
 
+    List<Map<String, dynamic>>? updatedModelsList;
     final nextRoot = _mutatePiAiRoute(
       currentNamespaceValue,
       cleanProv,
@@ -1076,6 +1127,7 @@ class DshProviderCodec implements ProviderCodecPort {
           } else {
             freshModels.add(encodedModel);
           }
+          updatedModelsList = freshModels;
           nextEntry['models'] = freshModels;
           nextEntry.remove('modelOverrides');
         }
@@ -1083,10 +1135,90 @@ class DshProviderCodec implements ProviderCodecPort {
       },
     );
 
+    final routePath = forceReplaceNamespace
+        ? null
+        : _resolvePiAiRoutePath(currentNamespaceValue, cleanProv);
+    if (routePath == null) {
+      return ProviderSavePatch(
+        targetNamespace: nsPiAi,
+        replaceNamespace: true,
+        replacementValue: nextRoot,
+        usedPerModelOverrides: useModelOverrides,
+      );
+    }
+
+    final ops = <FormMutationOp>[];
+    if (useModelOverrides) {
+      if (matchId != cleanId &&
+          rawOverrides is Map &&
+          rawOverrides.containsKey(matchId)) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.unset,
+            path: [...routePath, 'modelOverrides', matchId],
+          ),
+        );
+      }
+      final priorOverride = previousRaw != null
+          ? _deepCopyMap(previousRaw)
+          : (matchId == cleanId &&
+                  rawOverrides is Map &&
+                  rawOverrides[cleanId] is Map
+              ? _deepCopyMap(
+                  Map<String, dynamic>.from(rawOverrides[cleanId] as Map),
+                )
+              : null);
+      if (priorOverride != null && matchId == cleanId) {
+        ops.addAll(
+          _diffMapFields(
+            basePath: [...routePath, 'modelOverrides', cleanId],
+            before: priorOverride,
+            after: encodedModel,
+          ),
+        );
+      } else {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.set,
+            path: [...routePath, 'modelOverrides', cleanId],
+            value: _deepCopyMap(encodedModel),
+          ),
+        );
+      }
+      if (entry.containsKey('models')) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.unset,
+            path: [...routePath, 'models'],
+          ),
+        );
+      }
+    } else {
+      final freshModels = updatedModelsList ?? const <Map<String, dynamic>>[];
+      if (!_deepEquals(rawModels, freshModels)) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.set,
+            path: [...routePath, 'models'],
+            value: _deepCopy(freshModels),
+          ),
+        );
+      }
+      if (entry.containsKey('modelOverrides')) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.unset,
+            path: [...routePath, 'modelOverrides'],
+          ),
+        );
+      }
+    }
+
     return ProviderSavePatch(
       targetNamespace: nsPiAi,
-      replaceNamespace: true,
+      replaceNamespace: false,
       replacementValue: nextRoot,
+      mutationOps: ops,
       usedPerModelOverrides: useModelOverrides,
     );
   }
@@ -1096,6 +1228,7 @@ class DshProviderCodec implements ProviderCodecPort {
     required String providerId,
     required String modelId,
     required Map<String, dynamic> currentNamespaceValue,
+    bool forceReplaceNamespace = false,
   }) {
     final cleanProv = providerId.trim();
     final cleanId = modelId.trim();
@@ -1106,7 +1239,9 @@ class DshProviderCodec implements ProviderCodecPort {
       );
     }
 
+    final entry = _extractPiAiRouteEntry(currentNamespaceValue, cleanProv);
     var usedOverrides = false;
+    List<Map<String, dynamic>>? updatedModelsList;
     final nextRoot = _mutatePiAiRoute(
       currentNamespaceValue,
       cleanProv,
@@ -1130,16 +1265,63 @@ class DshProviderCodec implements ProviderCodecPort {
               if (m is Map && m['id']?.toString() != cleanId)
                 Map<String, dynamic>.from(m),
           ];
+          updatedModelsList = freshModels;
           nextEntry['models'] = freshModels;
         }
         return nextEntry;
       },
     );
 
+    final routePath = forceReplaceNamespace
+        ? null
+        : _resolvePiAiRoutePath(currentNamespaceValue, cleanProv);
+    if (routePath == null) {
+      return ProviderSavePatch(
+        targetNamespace: nsPiAi,
+        replaceNamespace: true,
+        replacementValue: nextRoot,
+        usedPerModelOverrides: usedOverrides,
+      );
+    }
+
+    final ops = <FormMutationOp>[];
+    if (entry['modelOverrides'] is Map) {
+      final ovMap = Map<String, dynamic>.from(entry['modelOverrides'] as Map);
+      if (ovMap.containsKey(cleanId)) {
+        if (ovMap.length <= 1) {
+          ops.add(
+            FormMutationOp(
+              kind: FormMutationOpKind.unset,
+              path: [...routePath, 'modelOverrides'],
+            ),
+          );
+        } else {
+          ops.add(
+            FormMutationOp(
+              kind: FormMutationOpKind.unset,
+              path: [...routePath, 'modelOverrides', cleanId],
+            ),
+          );
+        }
+      }
+    }
+    if (entry['models'] is List && updatedModelsList != null) {
+      if (!_deepEquals(entry['models'], updatedModelsList)) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.set,
+            path: [...routePath, 'models'],
+            value: _deepCopy(updatedModelsList),
+          ),
+        );
+      }
+    }
+
     return ProviderSavePatch(
       targetNamespace: nsPiAi,
-      replaceNamespace: true,
+      replaceNamespace: false,
       replacementValue: nextRoot,
+      mutationOps: ops,
       usedPerModelOverrides: usedOverrides,
     );
   }
@@ -1148,6 +1330,7 @@ class DshProviderCodec implements ProviderCodecPort {
   ProviderDeletePatch encodeProviderRemoval({
     required String providerId,
     required Map<String, dynamic> currentNamespaceValue,
+    bool forceReplaceNamespace = false,
   }) {
     final cleanId = providerId.trim();
     if (cleanId.isEmpty) {
@@ -1160,6 +1343,8 @@ class DshProviderCodec implements ProviderCodecPort {
     final mergedRoot = _deepCopyMap(currentNamespaceValue);
     var changed = false;
     var removedEnv = '';
+    var touchedCustomList = false;
+    final ops = <FormMutationOp>[];
 
     final rawProviders = mergedRoot['providers'];
     if (rawProviders is Map && rawProviders.containsKey(cleanId)) {
@@ -1170,6 +1355,12 @@ class DshProviderCodec implements ProviderCodecPort {
       final providersMap = Map<String, dynamic>.from(rawProviders)
         ..remove(cleanId);
       mergedRoot['providers'] = providersMap;
+      ops.add(
+        FormMutationOp(
+          kind: FormMutationOpKind.unset,
+          path: ['providers', cleanId],
+        ),
+      );
       changed = true;
     }
 
@@ -1181,9 +1372,16 @@ class DshProviderCodec implements ProviderCodecPort {
       removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
       final customMap = Map<String, dynamic>.from(rawCustom)..remove(cleanId);
       mergedRoot['customProviders'] = customMap;
+      ops.add(
+        FormMutationOp(
+          kind: FormMutationOpKind.unset,
+          path: ['customProviders', cleanId],
+        ),
+      );
       changed = true;
     } else if (rawCustom is List) {
       final nextList = <dynamic>[];
+      var removedFromList = false;
       for (final item in rawCustom) {
         final itemId = item is Map
             ? (item['id'] ?? item['provider'] ?? item['name'])
@@ -1194,20 +1392,26 @@ class DshProviderCodec implements ProviderCodecPort {
           removedEnv =
               (item as Map)['apiKeyEnv']?.toString().trim() ?? removedEnv;
           changed = true;
+          removedFromList = true;
         } else {
           nextList.add(item);
         }
       }
-      if (changed) {
+      if (removedFromList) {
         mergedRoot['customProviders'] = nextList;
+        touchedCustomList = true;
       }
     }
 
+    final shouldReplace =
+        changed && (forceReplaceNamespace || touchedCustomList);
     return ProviderDeletePatch(
       targetNamespace: nsPiAi,
       replacementValue: mergedRoot,
       changed: changed,
       removedCredentialEnvRef: removedEnv,
+      replaceNamespace: shouldReplace,
+      mutationOps: shouldReplace ? const [] : ops,
     );
   }
 
@@ -1280,6 +1484,86 @@ class DshProviderCodec implements ProviderCodecPort {
       }
     }
     return <String, dynamic>{};
+  }
+
+  List<String>? _resolvePiAiRoutePath(
+    Map<String, dynamic> baseRoot,
+    String providerId,
+  ) {
+    final cRaw = baseRoot['customProviders'];
+    if (cRaw is Map && cRaw.containsKey(providerId)) {
+      return ['customProviders', providerId];
+    }
+    if (cRaw is List) {
+      final idx = cRaw.indexWhere(
+        (x) =>
+            x is Map &&
+            (x['id'] ?? x['provider'] ?? x['name'])?.toString().trim() ==
+                providerId,
+      );
+      if (idx >= 0) {
+        // Legacy list-shaped `customProviders` cannot be safely field-addressed
+        // without risking index drift across concurrent edits.
+        return null;
+      }
+    }
+    final pRaw = baseRoot['providers'];
+    if (pRaw != null && pRaw is! Map) {
+      return null;
+    }
+    return ['providers', providerId];
+  }
+
+  List<FormMutationOp> _diffMapFields({
+    required List<String> basePath,
+    required Map<String, dynamic> before,
+    required Map<String, dynamic> after,
+  }) {
+    final ops = <FormMutationOp>[];
+    for (final entry in after.entries) {
+      final key = entry.key;
+      final nextVal = entry.value;
+      if (!before.containsKey(key) || !_deepEquals(before[key], nextVal)) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.set,
+            path: [...basePath, key],
+            value: _deepCopy(nextVal),
+          ),
+        );
+      }
+    }
+    for (final key in before.keys) {
+      if (!after.containsKey(key)) {
+        ops.add(
+          FormMutationOp(
+            kind: FormMutationOpKind.unset,
+            path: [...basePath, key],
+          ),
+        );
+      }
+    }
+    return ops;
+  }
+
+  static bool _deepEquals(dynamic a, dynamic b) {
+    if (identical(a, b)) return true;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key)) return false;
+        if (!_deepEquals(entry.value, b[entry.key])) return false;
+      }
+      return true;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_deepEquals(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a == b;
   }
 
   Map<String, dynamic> _mutatePiAiRoute(

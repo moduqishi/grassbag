@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkAndroidManifestSecurity,
   checkGbridgeAssetSync,
+  checkKernelBoundary,
   checkRuntimeLocks,
   checkWorkflows,
   formatViolations,
@@ -218,6 +219,38 @@ function createValidRepoFixture() {
       '</manifest>',
       '',
     ].join('\n'),
+  );
+
+  // 5. Valid kernel boundary layout (contracts, concrete adapter, clean UI/state/services)
+  writeFixtureFile(
+    dir,
+    'app/lib/kernel/agent_kernel_port.dart',
+    "import 'kernel_models.dart';\nabstract interface class AgentKernelPort {}\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/kernel/kernel_models.dart',
+    'class KernelRuntimeDescriptor { const KernelRuntimeDescriptor(); }\n',
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/kernel/dsh/dsh_kernel_adapter.dart',
+    "// Concrete adapter is allowed to reference '@deepseek-ai/dsh' & 'llm-pi-ai' & 'cordis_run'.\nclass DshKernelAdapter {}\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/ui/command/command_palette.dart',
+    "import '../../kernel/agent_kernel_port.dart';\nclass CommandPalette {}\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/state/dsh_catalog.dart',
+    "export '../kernel/dsh/dsh_catalog.dart';\n",
+  );
+  writeFixtureFile(
+    dir,
+    'app/lib/services/dsh_registry_update.dart',
+    "import '../kernel/kernel_models.dart';\nclass DshRegistryUpdate {}\n",
   );
 
   return dir;
@@ -569,6 +602,175 @@ test('checkAndroidManifestSecurity rejects missing android:exported on GrassBagS
     assert.equal(violations.length, 1);
     assert.equal(violations[0].line, 3);
     assert.match(violations[0].message, /android:exported="false"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ==================== 5. 内核连接层架构边界守卫 ====================
+
+test('checkKernelBoundary passes on clean UI/state/services and skips app/lib/kernel/dsh/**', () => {
+  const dir = createValidRepoFixture();
+  try {
+    const violations = checkKernelBoundary(dir);
+    assert.deepEqual(violations, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkKernelBoundary rejects direct kernel/dsh imports in new UI or service files', () => {
+  const dir = createValidRepoFixture();
+  try {
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/features/new_widget.dart',
+      [
+        "import '../../kernel/agent_kernel_port.dart';",
+        "import '../../kernel/dsh/dsh_provider_codec.dart';",
+        "import 'package:grassbag/kernel/dsh/dsh_kernel_adapter.dart';",
+        'class NewWidget {}',
+        '',
+      ].join('\n'),
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/services/new_service.dart',
+      [
+        "import '../kernel/dsh/dsh_runtime_descriptor.dart';",
+        'class NewService {}',
+        '',
+      ].join('\n'),
+    );
+
+    const violations = checkKernelBoundary(dir);
+    assert.equal(violations.length, 3);
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.rule === 'kernel-boundary' &&
+          v.file === 'app/lib/ui/features/new_widget.dart' &&
+          v.line === 2 &&
+          /dsh_provider_codec\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui/features/new_widget.dart' &&
+          v.line === 3 &&
+          /dsh_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/services/new_service.dart' &&
+          v.line === 1 &&
+          /dsh_runtime_descriptor\.dart/.test(v.message),
+      ),
+    );
+
+    const cli = spawnSync(process.execPath, [SCRIPT_PATH, '--root', dir], { encoding: 'utf8' });
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /new_widget\.dart:2/);
+    assert.match(cli.stderr, /agent_kernel_port\.dart/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new and decoupled files', () => {
+  const dir = createValidRepoFixture();
+  try {
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/command/bad_command.dart',
+      [
+        "const ns = 'llm-pi-ai';",
+        "const wire = 'cordis_run';",
+        "const pkg = '@deepseek-ai/dsh';",
+        "const cookie = 'dsh-auth-session';",
+        "const pathHint = '~/.dsh/settings.json';",
+        '',
+      ].join('\n'),
+    );
+    // Allowlisted legacy file introducing a NEW forbidden literal must still fail
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/chat/composer_bar.dart',
+      [
+        "const allowedLegacy = 'ui-conversation';",
+        "const newlyIntroduced = 'agent-preset-registry';",
+        '',
+      ].join('\n'),
+    );
+    // Kernel contract file must never import dsh/ or hardcode protocol literals
+    writeFixtureFile(
+      dir,
+      'app/lib/kernel/agent_kernel_port.dart',
+      [
+        "import 'dsh/dsh_kernel_adapter.dart';",
+        "const bad = 'llm-deepseek';",
+        '',
+      ].join('\n'),
+    );
+
+    const violations = checkKernelBoundary(dir);
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/command/bad_command.dart' && v.line === 1 && /llm-pi-ai/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/command/bad_command.dart' && v.line === 2 && /cordis_run/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/command/bad_command.dart' && v.line === 3 && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/command/bad_command.dart' && v.line === 4 && /dsh-auth-/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/command/bad_command.dart' && v.line === 5 && /~\/\.dsh\//.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/ui/chat/composer_bar.dart' &&
+          v.line === 2 &&
+          /agent-preset-registry/.test(v.message),
+      ),
+    );
+    assert.ok(
+      !violations.some(
+        (v) => v.file === 'app/lib/ui/chat/composer_bar.dart' && /ui-conversation/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
+          v.line === 1 &&
+          /dsh_kernel_adapter\.dart/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) =>
+          v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
+          v.line === 2 &&
+          /llm-deepseek/.test(v.message),
+      ),
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,462 +1,542 @@
-(function () {
-  'use strict';
+/**
+ * GrassBag v11 — Interactive Product Showcases & Release Hydration
+ *
+ * Modules:
+ *   1. 澄息 (Calm Focus Dial) — 60-tick radial SVG dial + clickable countdown
+ *   2. 拾页 (Editorial Quote Card) — interactive quote flipper + bookmark toggle
+ *   3. 脉搏 (Habit Tracker) — clickable habits + live 70-cell activity heatmap
+ *   4. 微账 (Minimal Ledger) — interactive quick-add + animated 7-day bar chart
+ *   5. One-Sentence Mini-App Composer — preset chips + live step feedback
+ *   6. 3-State Workbench (多代理协同 / 随身代码台 / 后台虚拟屏 + 一键接管)
+ *   7. Release Manifest hydration (./data/latest-release.json) & CLI copy
+ */
 
-  var STORAGE_THEME_KEY = 'grassbag-site-theme';
-  var REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+// ---------------------------------------------------------------------------
+// 1. 澄息 · 番茄专注 (Deep Teal Dial)
+// ---------------------------------------------------------------------------
+(() => {
+  const ticksGroup = document.getElementById('calmTicks');
+  const progressRing = document.getElementById('calmProgressRing');
+  const toggleBtn = document.getElementById('calmToggleBtn');
+  const timeEl = document.getElementById('calmTime');
+  const stateEl = document.getElementById('calmState');
+  const badgeEl = document.getElementById('calmTrackBadge');
+  const chips = Array.from(document.querySelectorAll('.calm-chip'));
 
-  /* ========================================================================
-   * 1. Theme System (Warm Alabaster Light default / Pure Neutral Obsidian Dark)
-   * ======================================================================== */
+  if (!toggleBtn || !progressRing || !timeEl) return;
 
-  var themeMeta = document.querySelector('meta[name="theme-color"]');
-  var themeToggleBtn = document.getElementById('themeToggle');
-  var themeAwareImages = Array.prototype.slice.call(
-    document.querySelectorAll('img[data-light][data-dark]')
-  );
-
-  function getTheme() {
-    return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  // Build 60 crisp radial dial tick marks
+  if (ticksGroup) {
+    const ns = 'http://www.w3.org/2000/svg';
+    for (let i = 0; i < 60; i += 1) {
+      const major = i % 5 === 0;
+      const angle = (i * 6 * Math.PI) / 180;
+      const rOuter = 104;
+      const rInner = major ? 96 : 99.5;
+      const line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', String(110 + Math.cos(angle) * rInner));
+      line.setAttribute('y1', String(110 + Math.sin(angle) * rInner));
+      line.setAttribute('x2', String(110 + Math.cos(angle) * rOuter));
+      line.setAttribute('y2', String(110 + Math.sin(angle) * rOuter));
+      line.setAttribute('stroke', major ? 'rgba(13, 110, 110, 0.42)' : 'rgba(13, 110, 110, 0.16)');
+      line.setAttribute('stroke-width', major ? '2' : '1.2');
+      line.setAttribute('stroke-linecap', 'round');
+      ticksGroup.appendChild(line);
+    }
   }
 
-  function syncThemeMedia(theme) {
-    for (var i = 0; i < themeAwareImages.length; i += 1) {
-      var img = themeAwareImages[i];
-      var nextSrc = theme === 'dark' ? img.getAttribute('data-dark') : img.getAttribute('data-light');
-      if (nextSrc && img.getAttribute('src') !== nextSrc) {
-        img.setAttribute('src', nextSrc);
+  const CIRC = 2 * Math.PI * 88;
+  let totalSec = 25 * 60;
+  let remainSec = totalSec;
+  let running = false;
+  let timer = null;
+
+  function render() {
+    const mm = String(Math.floor(remainSec / 60)).padStart(2, '0');
+    const ss = String(remainSec % 60).padStart(2, '0');
+    timeEl.textContent = `${mm}:${ss}`;
+    const frac = 1 - remainSec / totalSec;
+    progressRing.style.strokeDashoffset = String(CIRC * frac);
+    toggleBtn.classList.toggle('is-running', running);
+    stateEl.textContent = running ? '专注中 · 轻点暂停' : '轻点开始';
+  }
+
+  toggleBtn.addEventListener('click', () => {
+    running = !running;
+    if (running) {
+      timer = setInterval(() => {
+        if (remainSec > 0) {
+          remainSec -= 1;
+          render();
+        } else {
+          running = false;
+          clearInterval(timer);
+          render();
+        }
+      }, 1000);
+    } else if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    render();
+  });
+
+  chips.forEach((chip) => {
+    chip.addEventListener('click', () => {
+      chips.forEach((c) => c.classList.remove('is-active'));
+      chip.classList.add('is-active');
+      if (badgeEl) badgeEl.textContent = chip.dataset.track || '松林微雨';
+      const min = Number(chip.dataset.min || 25);
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
       }
-    }
-    if (themeMeta) {
-      themeMeta.setAttribute('content', theme === 'dark' ? '#0B0B0B' : '#F7F6F3');
-    }
-  }
-
-  function applyTheme(theme, persist) {
-    var normalized = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', normalized);
-    syncThemeMedia(normalized);
-    if (persist) {
-      try {
-        localStorage.setItem(STORAGE_THEME_KEY, normalized);
-      } catch (_) {}
-    }
-  }
-
-  applyTheme(getTheme(), false);
-
-  if (themeToggleBtn) {
-    themeToggleBtn.addEventListener('click', function () {
-      var next = getTheme() === 'dark' ? 'light' : 'dark';
-      applyTheme(next, true);
+      running = false;
+      totalSec = min * 60;
+      remainSec = totalSec;
+      render();
     });
-  }
+  });
 
-  /* ========================================================================
-   * 2. Hero Real Pad v4 Switcher & Damped Scroll Depth Parallax
-   * ======================================================================== */
+  render();
+})();
 
-  var HERO_CAPTIONS = {
-    workspace: '全高贴边双栏工作台 · 平板与桌面端原生界面',
-    settings: '外观与主题设置分栏 · 实时光学折射与色散调节',
-  };
-
-  var heroTabs = Array.prototype.slice.call(document.querySelectorAll('[data-hero-view]'));
-  var heroImgWorkspace = document.getElementById('heroImgWorkspace');
-  var heroImgSettings = document.getElementById('heroImgSettings');
-  var heroStageCaption = document.getElementById('heroStageCaption');
-
-  function setHeroView(view) {
-    var isSettings = view === 'settings';
-    for (var i = 0; i < heroTabs.length; i += 1) {
-      var btn = heroTabs[i];
-      var active = btn.getAttribute('data-hero-view') === view;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-    if (heroImgWorkspace) heroImgWorkspace.classList.toggle('is-active', !isSettings);
-    if (heroImgSettings) heroImgSettings.classList.toggle('is-active', isSettings);
-    if (heroStageCaption) {
-      heroStageCaption.textContent = HERO_CAPTIONS[isSettings ? 'settings' : 'workspace'];
-    }
-  }
-
-  for (var h = 0; h < heroTabs.length; h += 1) {
-    heroTabs[h].addEventListener('click', function () {
-      setHeroView(this.getAttribute('data-hero-view'));
-    });
-  }
-
-  // Smooth rAF-damped scroll depth parallax on Hero showcase stage
-  var heroStage = document.getElementById('heroStage');
-  var heroParallaxFrame = document.getElementById('heroParallaxFrame');
-
-  if (!REDUCED_MOTION && heroStage && heroParallaxFrame) {
-    var currentProgress = 0;
-    var targetProgress = 0;
-    var rafId = 0;
-
-    function computeTarget() {
-      var rect = heroStage.getBoundingClientRect();
-      var vh = window.innerHeight || 900;
-      var raw = (vh * 0.72 - rect.top) / (vh * 0.95);
-      targetProgress = Math.max(0, Math.min(1, raw));
-    }
-
-    function tickParallax() {
-      var delta = targetProgress - currentProgress;
-      currentProgress += delta * 0.12;
-      if (Math.abs(delta) < 0.001) {
-        currentProgress = targetProgress;
-        rafId = 0;
-      } else {
-        rafId = window.requestAnimationFrame(tickParallax);
-      }
-      var scale = 0.985 + currentProgress * 0.015;
-      var ty = (1 - currentProgress) * 14;
-      heroParallaxFrame.style.transform = 'translate3d(0,' + ty.toFixed(2) + 'px,0) scale(' + scale.toFixed(4) + ')';
-    }
-
-    function onScrollParallax() {
-      computeTarget();
-      if (!rafId) {
-        rafId = window.requestAnimationFrame(tickParallax);
-      }
-    }
-
-    computeTarget();
-    currentProgress = targetProgress;
-    tickParallax();
-    window.addEventListener('scroll', onScrollParallax, { passive: true });
-    window.addEventListener('resize', onScrollParallax, { passive: true });
-  }
-
-  /* ========================================================================
-   * 3. Section 2: Miniapp Engine Interactive Gallery
-   * ======================================================================== */
-
-  var MINIAPP_CAPTIONS = {
-    glass: '实拍自一加 Ace 3 Pro · Impeller Vulkan 硬件曲边折射渲染',
-    presets: '实拍自一加 Ace 3 Pro · 液态玻璃 / 杂志暖纸 / 极简平面材质与折射特写',
-    workflow: '实拍自一加 Ace 3 Pro · 同一份声明式小程序代码自动适配浅色与深色双态',
-  };
-
-  var miniappTabs = Array.prototype.slice.call(document.querySelectorAll('[data-miniapp-tab]'));
-  var miniappPanels = Array.prototype.slice.call(document.querySelectorAll('[data-miniapp-panel]'));
-  var miniappCaption = document.getElementById('miniappCaption');
-
-  function setMiniappTab(key) {
-    for (var i = 0; i < miniappTabs.length; i += 1) {
-      var btn = miniappTabs[i];
-      var active = btn.getAttribute('data-miniapp-tab') === key;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-    for (var j = 0; j < miniappPanels.length; j += 1) {
-      var panel = miniappPanels[j];
-      panel.classList.toggle('is-active', panel.getAttribute('data-miniapp-panel') === key);
-    }
-    if (miniappCaption && MINIAPP_CAPTIONS[key]) {
-      miniappCaption.textContent = MINIAPP_CAPTIONS[key];
-    }
-  }
-
-  for (var m = 0; m < miniappTabs.length; m += 1) {
-    miniappTabs[m].addEventListener('click', function () {
-      setMiniappTab(this.getAttribute('data-miniapp-tab'));
-    });
-  }
-
-  /* ========================================================================
-   * 4. Section 3: Cross-App Control & Virtual Display Theater
-   * ======================================================================== */
-
-  var CONTROL_SCENES = [
+// ---------------------------------------------------------------------------
+// 2. 拾页 · 书摘卡片 (Warm Editorial Paper)
+// ---------------------------------------------------------------------------
+(() => {
+  const quotes = [
     {
-      key: 'pip',
-      index: '01 / 04',
-      title: '后台独立虚拟屏，不挡前台屏幕',
-      desc1: 'AI 在系统级虚拟显示层中执行目标应用操作，并以同心圆角硬件模糊画中画悬浮在屏幕一角，全程不抢占前台应用焦点。',
-      desc2: '你可以照常处理消息、浏览资料或切换设置，实时观察任务进度，需要时轻点即可展开查看或随时暂停。',
-      spec1Key: '运行隔离',
-      spec1Val: '独立虚拟显示层，前台交互零打断',
-      spec2Key: '界面形态',
-      spec2Val: '34dp 同心圆角画中画 · 实时硬件模糊',
+      cat: '设计美学 · P.42',
+      text: '「留白并非空无一物，而是让意义得以呼吸与生长的容器。」',
+      note: '克制的界面层次，恰如一本排版从容的纸质杂志。',
+      source: '《设计中的设计》· 原研哉',
+      starred: true,
     },
     {
-      key: 'virtual-takeover',
-      index: '02 / 04',
-      title: '遇到验证码自动暂停，放大直触接管',
-      desc1: '当虚拟屏内触发滑块拼图或安全验证时，系统自动挂起自动点击与截屏，并展开可直触的虚拟屏窗口等待你处理。',
-      desc2: '在窗口内直接滑动完成验证后，轻点「我已完成，交还 AI 继续」，任务即从断点无缝续跑。',
-      spec1Key: '安全护栏',
-      spec1Val: '识别验证与支付风险后自动挂起触控',
-      spec2Key: '接管交还',
-      spec2Val: '可附言补充上下文，一键交还自动执行',
+      cat: '人文随笔 · P.108',
+      text: '「我步入丛林，因为我希望生活得有意义，吸取生命中所有的精髓。」',
+      note: '在喧嚣的信息流里，主动为深度阅读划出一片林间空地。',
+      source: '《瓦尔登湖》· 亨利·戴维·梭罗',
+      starred: true,
     },
     {
-      key: 'takeover',
-      index: '03 / 04',
-      title: '每一步清晰可查，随时暂停或终止',
-      desc1: '展开悬浮控制面板即可查看完整步骤时间线、单步耗时与当前状态。每一步执行透明可控，不黑盒运行。',
-      desc2: '你可以随时选择收起继续自由操作手机、输入一句话纠偏下一步，或立即终止当前任务。',
-      spec1Key: '可观测性',
-      spec1Val: '实时步骤时间线与分步耗时记录',
-      spec2Key: '控制权限',
-      spec2Val: '单手随时暂停、插话修正或彻底停止',
+      cat: '科学思维 · P.164',
+      text: '「真正优雅的秩序从不喧哗，它藏在比例、对称与反复推敲的细节里。」',
+      note: '好工具也是如此：把复杂度留在底层，把平静交还给你。',
+      source: '《万物皆数》· 米卡埃尔·洛奈',
+      starred: false,
     },
     {
-      key: 'keyboard',
-      index: '04 / 04',
-      title: '贴键盘 50dp 玻璃条，零遮挡轻声插话',
-      desc1: '想在执行中途更改筛选条件或补充要求时，无需中断任务或切回主应用。',
-      desc2: '精巧的 50dp 硬件模糊输入条精准悬停在系统软键盘上方，发出一句话即可实时引导 AI 调整后续步骤。',
-      spec1Key: '输入体验',
-      spec1Val: '贴合软键盘上方，不叠加全屏暗幕',
-      spec2Key: '实时纠偏',
-      spec2Val: '补充意图即时注入执行上下文',
+      cat: '诗意生活 · P.89',
+      text: '「雨天听雨，雪天赏雪，夏天感受暑气，冬天体会刺骨寒风。」',
+      note: '把每一页读过的句子按心境排列，像整理四季的书签。',
+      source: '《日日是好日》· 森下典子',
+      starred: false,
     },
   ];
 
-  var controlTabs = Array.prototype.slice.call(document.querySelectorAll('[data-control-tab]'));
-  var controlPanels = Array.prototype.slice.call(document.querySelectorAll('[data-control-panel]'));
-  var controlPrevBtn = document.getElementById('controlPrev');
-  var controlNextBtn = document.getElementById('controlNext');
-  var controlIndexEl = document.getElementById('controlIndex');
-  var controlTitleEl = document.getElementById('controlTitle');
-  var controlDesc1El = document.getElementById('controlDesc1');
-  var controlDesc2El = document.getElementById('controlDesc2');
-  var controlSpec1KeyEl = document.getElementById('controlSpec1Key');
-  var controlSpec1ValEl = document.getElementById('controlSpec1Val');
-  var controlSpec2KeyEl = document.getElementById('controlSpec2Key');
-  var controlSpec2ValEl = document.getElementById('controlSpec2Val');
-  var currentControlIdx = 0;
+  const sheet = document.getElementById('pageSheet');
+  const catEl = document.getElementById('pageCategory');
+  const quoteEl = document.getElementById('pageQuote');
+  const noteEl = document.getElementById('pageNote');
+  const srcEl = document.getElementById('pageSource');
+  const idxEl = document.getElementById('pageIndex');
+  const starBtn = document.getElementById('pageStarBtn');
+  const nextBtn = document.getElementById('pageNextBtn');
 
-  function setControlScene(idx) {
-    var total = CONTROL_SCENES.length;
-    currentControlIdx = ((idx % total) + total) % total;
-    var scene = CONTROL_SCENES[currentControlIdx];
+  if (!sheet || !nextBtn || !starBtn) return;
 
-    for (var i = 0; i < controlTabs.length; i += 1) {
-      var btn = controlTabs[i];
-      var active = btn.getAttribute('data-control-tab') === scene.key;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-    for (var j = 0; j < controlPanels.length; j += 1) {
-      var panel = controlPanels[j];
-      panel.classList.toggle('is-active', panel.getAttribute('data-control-panel') === scene.key);
-    }
+  let cur = 0;
 
-    if (controlIndexEl) controlIndexEl.textContent = scene.index;
-    if (controlTitleEl) controlTitleEl.textContent = scene.title;
-    if (controlDesc1El) controlDesc1El.textContent = scene.desc1;
-    if (controlDesc2El) controlDesc2El.textContent = scene.desc2;
-    if (controlSpec1KeyEl) controlSpec1KeyEl.textContent = scene.spec1Key;
-    if (controlSpec1ValEl) controlSpec1ValEl.textContent = scene.spec1Val;
-    if (controlSpec2KeyEl) controlSpec2KeyEl.textContent = scene.spec2Key;
-    if (controlSpec2ValEl) controlSpec2ValEl.textContent = scene.spec2Val;
+  function render() {
+    const item = quotes[cur];
+    catEl.textContent = item.cat;
+    quoteEl.textContent = item.text;
+    noteEl.textContent = item.note;
+    srcEl.textContent = item.source;
+    idxEl.textContent = `${String(cur + 1).padStart(2, '0')} / ${String(quotes.length).padStart(2, '0')}`;
+    starBtn.setAttribute('aria-pressed', String(item.starred));
   }
 
-  for (var c = 0; c < controlTabs.length; c += 1) {
-    (function (index) {
-      controlTabs[index].addEventListener('click', function () {
-        setControlScene(index);
-      });
-    })(c);
+  nextBtn.addEventListener('click', () => {
+    sheet.classList.add('is-flipping');
+    setTimeout(() => {
+      cur = (cur + 1) % quotes.length;
+      render();
+      sheet.classList.remove('is-flipping');
+    }, 170);
+  });
+
+  starBtn.addEventListener('click', () => {
+    quotes[cur].starred = !quotes[cur].starred;
+    starBtn.setAttribute('aria-pressed', String(quotes[cur].starred));
+  });
+
+  render();
+})();
+
+// ---------------------------------------------------------------------------
+// 3. 脉搏 · 习惯打卡 (Swiss Minimal + Heatmap)
+// ---------------------------------------------------------------------------
+(() => {
+  const rows = Array.from(document.querySelectorAll('.pulse-row'));
+  const pctEl = document.getElementById('pulsePct');
+  const bestEl = document.getElementById('pulseStreakBest');
+  const heatGrid = document.getElementById('pulseHeatGrid');
+
+  if (!rows.length || !heatGrid) return;
+
+  const baseStreaks = [14, 9, 18, 6];
+  const baseDone = [true, true, false, false];
+  const state = rows.map((_, i) => ({ done: baseDone[i], streak: baseStreaks[i] }));
+
+  // Build deterministic 5×14 = 70 heatmap cells (last cell responds to today's completion!)
+  const seedLevels = [
+    1, 2, 3, 2, 4, 3, 2, 1, 3, 4, 4, 2, 3, 2,
+    2, 3, 4, 3, 2, 3, 4, 2, 4, 3, 3, 4, 2, 3,
+    1, 2, 2, 4, 3, 4, 3, 3, 2, 4, 4, 3, 4, 2,
+  ];
+  const cells = seedLevels.map((lv) => {
+    const d = document.createElement('span');
+    d.className = 'pulse-cell';
+    d.dataset.lv = String(lv);
+    heatGrid.appendChild(d);
+    return d;
+  });
+
+  function render() {
+    const doneCount = state.filter((s) => s.done).length;
+    const pct = Math.round((doneCount / state.length) * 100);
+    if (pctEl) pctEl.textContent = `${pct}%`;
+
+    let best = 0;
+    state.forEach((s, i) => {
+      rows[i].classList.toggle('is-done', s.done);
+      const streakSpan = rows[i].querySelector('.pulse-streak');
+      if (streakSpan) streakSpan.textContent = `${s.streak} 天`;
+      if (s.streak > best) best = s.streak;
+    });
+    if (bestEl) bestEl.textContent = `最长连胜 ${best} 天`;
+
+    // Today's cell illuminates brightly as habits are checked off
+    const lastCell = cells[cells.length - 1];
+    if (lastCell) {
+      lastCell.dataset.lv = String(doneCount);
+    }
   }
 
-  if (controlPrevBtn) {
-    controlPrevBtn.addEventListener('click', function () {
-      setControlScene(currentControlIdx - 1);
+  rows.forEach((row, i) => {
+    row.addEventListener('click', () => {
+      state[i].done = !state[i].done;
+      state[i].streak = Math.max(0, state[i].streak + (state[i].done ? 1 : -1));
+      render();
+    });
+  });
+
+  render();
+})();
+
+// ---------------------------------------------------------------------------
+// 4. 微账 · 极简记账 (Refined Ledger + Bars)
+// ---------------------------------------------------------------------------
+(() => {
+  const totalEl = document.getElementById('ledgerTotal');
+  const todayEl = document.getElementById('ledgerToday');
+  const barsWrap = document.getElementById('ledgerBars');
+  const entriesEl = document.getElementById('ledgerEntries');
+  const addBtns = Array.from(document.querySelectorAll('.ledger-add-btn'));
+
+  if (!barsWrap || !totalEl || !todayEl || !entriesEl) return;
+
+  let monthTotal = 2486;
+  let todaySpend = 94;
+  const days = [
+    { lbl: '一', val: 68 },
+    { lbl: '二', val: 112 },
+    { lbl: '三', val: 54 },
+    { lbl: '四', val: 138 },
+    { lbl: '五', val: 86 },
+    { lbl: '六', val: 76 },
+    { lbl: '日', val: todaySpend, today: true },
+  ];
+
+  const colEls = days.map((d) => {
+    const col = document.createElement('div');
+    col.className = `l-bar-col${d.today ? ' is-today' : ''}`;
+    const fill = document.createElement('div');
+    fill.className = 'l-bar-fill';
+    const lbl = document.createElement('span');
+    lbl.className = 'l-bar-lbl';
+    lbl.textContent = d.lbl;
+    col.appendChild(fill);
+    col.appendChild(lbl);
+    barsWrap.appendChild(col);
+    return fill;
+  });
+
+  function fmt(n) {
+    return `¥ ${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function renderBars() {
+    const maxVal = Math.max(...days.map((d) => d.val), 120);
+    days.forEach((d, i) => {
+      const hPct = Math.max(14, Math.round((d.val / maxVal) * 76));
+      colEls[i].style.height = `${hPct}%`;
     });
   }
 
-  if (controlNextBtn) {
-    controlNextBtn.addEventListener('click', function () {
-      setControlScene(currentControlIdx + 1);
+  addBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const name = btn.dataset.name || '日常消费';
+      const amt = Number(btn.dataset.amt || 28);
+      monthTotal += amt;
+      todaySpend += amt;
+      days[days.length - 1].val = todaySpend;
+
+      totalEl.textContent = fmt(monthTotal);
+      todayEl.textContent = fmt(todaySpend);
+      totalEl.classList.remove('is-bump');
+      void totalEl.offsetWidth;
+      totalEl.classList.add('is-bump');
+      setTimeout(() => totalEl.classList.remove('is-bump'), 240);
+
+      const li = document.createElement('li');
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = `${name} · 刚刚记下`;
+      const amtStrong = document.createElement('strong');
+      amtStrong.textContent = `¥ ${amt}`;
+      li.appendChild(nameSpan);
+      li.appendChild(amtStrong);
+      entriesEl.prepend(li);
+      while (entriesEl.children.length > 3) {
+        entriesEl.removeChild(entriesEl.lastElementChild);
+      }
+      renderBars();
     });
+  });
+
+  renderBars();
+})();
+
+// ---------------------------------------------------------------------------
+// 5. One-Sentence Mini-App Composer
+// ---------------------------------------------------------------------------
+(() => {
+  const form = document.getElementById('composerForm');
+  const input = document.getElementById('composerInput');
+  const chips = Array.from(document.querySelectorAll('.composer-chip'));
+  const feedback = document.getElementById('composerFeedback');
+  const fbText = document.getElementById('composerFeedbackText');
+  const fbStep = document.getElementById('composerFeedbackStep');
+
+  if (!form || !input || !feedback) return;
+
+  let timers = [];
+  function clearTimers() {
+    timers.forEach((t) => clearTimeout(t));
+    timers = [];
   }
 
-  /* ========================================================================
-   * 5. Platform Detection & Live Release Manifest Binding
-   * ======================================================================== */
-
-  function detectPlatform() {
-    var ua = (navigator.userAgent || '').toLowerCase();
-    var platform = (navigator.platform || '').toLowerCase();
-    if (/android/.test(ua)) return 'android';
-    if (/iphone|ipad|ipod/.test(ua) || (platform === 'macintel' && navigator.maxTouchPoints > 1)) {
-      return 'ios';
+  function triggerBuild(text) {
+    const clean = text.trim();
+    if (!clean) {
+      input.focus();
+      return;
     }
-    if (/mac/.test(ua) || /mac/.test(platform)) return 'macos';
-    return 'macos';
+    clearTimers();
+    feedback.hidden = false;
+    fbText.textContent = `正在理解需求：「${clean.slice(0, 18)}${clean.length > 18 ? '…' : ''}」`;
+    fbStep.textContent = '1 / 3';
+
+    timers.push(
+      setTimeout(() => {
+        fbText.textContent = '正在编排界面与本地状态…';
+        fbStep.textContent = '2 / 3';
+      }, 650),
+      setTimeout(() => {
+        fbText.textContent = '已就绪 · 在 GrassBag 客户端里说一句话即可直接生成';
+        fbStep.textContent = '3 / 3';
+      }, 1450)
+    );
   }
 
-  var detectedPlatform = detectPlatform();
-  var PLATFORM_LABELS = {
-    macos: '下载 macOS 版',
-    ios: '下载 iOS / iPadOS 版',
-    android: '下载 Android 版',
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    triggerBuild(input.value || input.placeholder.replace(/^比如：|……$/g, ''));
+  });
+
+  chips.forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const p = chip.dataset.prompt || '';
+      input.value = p;
+      input.focus();
+      triggerBuild(p);
+    });
+  });
+})();
+
+// ---------------------------------------------------------------------------
+// 6. Core Workbench — 3-State Tabs + Diff Expand + 一键接管
+// ---------------------------------------------------------------------------
+(() => {
+  const meta = {
+    multi: {
+      title: '拆给多个代理，同时推进。',
+      sub: '一个窗口里看清任务分工、每一行代码改动，以及后台自动执行的关键节点。',
+      panel: 'panelMulti',
+    },
+    code: {
+      title: '改了哪一行，抬眼就看清。',
+      sub: '真实展示 v2.2.5 到 v2.2.6 的精简改动：iOS 安装包从 171.3 MB 降至 34.2 MB。',
+      panel: 'panelCode',
+    },
+    screen: {
+      title: '后台替你跑完，关键一步等你点头。',
+      sub: '自动化流程在独立虚拟屏里安静运转，需要确认时随时一键接管。',
+      panel: 'panelScreen',
+    },
   };
 
-  function highlightCurrentPlatform(platformKey, manifest) {
-    var heroBtn = document.getElementById('heroDownloadBtn');
-    var heroLabel = document.getElementById('heroDownloadLabel');
-    var entry = manifest && manifest.platforms && manifest.platforms[platformKey];
+  const tabs = Array.from(document.querySelectorAll('.wb-tab'));
+  const titleEl = document.getElementById('wbTitle');
+  const subEl = document.getElementById('wbSub');
 
-    if (heroLabel && PLATFORM_LABELS[platformKey]) {
-      heroLabel.textContent = PLATFORM_LABELS[platformKey];
-    }
-    if (heroBtn && entry && entry.downloadUrl) {
-      heroBtn.setAttribute('href', entry.downloadUrl);
-    }
-
-    var keys = ['macos', 'ios', 'android'];
-    for (var i = 0; i < keys.length; i += 1) {
-      var k = keys[i];
-      var isCurrent = k === platformKey;
-      var tag = document.querySelector('[data-current-tag="' + k + '"]');
-      var link = document.querySelector('[data-platform-link="' + k + '"]');
-      if (tag) tag.hidden = !isCurrent;
-      if (link) {
-        link.classList.toggle('btn-primary', isCurrent);
-        link.classList.toggle('btn-secondary', !isCurrent);
-      }
-    }
-  }
-
-  function applyManifest(manifest) {
-    if (!manifest || !manifest.release || !manifest.platforms) return;
-
-    var tagName = manifest.release.tagName || 'v2.2.4';
-    var heroVersion = document.getElementById('heroVersionText');
-    var releaseVersion = document.getElementById('releaseVersionLabel');
-    if (heroVersion) heroVersion.textContent = tagName;
-    if (releaseVersion) releaseVersion.textContent = '当前版本 ' + tagName;
-
-    var allReleasesLink = document.getElementById('allReleasesLink');
-    var footerReleaseLink = document.getElementById('footerReleaseLink');
-    if (manifest.release.releasesUrl) {
-      if (allReleasesLink) allReleasesLink.setAttribute('href', manifest.release.releasesUrl);
-      if (footerReleaseLink) footerReleaseLink.setAttribute('href', manifest.release.releasesUrl);
-    }
-
-    var checksumsLink = document.getElementById('checksumsLink');
-    if (checksumsLink && manifest.extras && manifest.extras.checksums && manifest.extras.checksums.downloadUrl) {
-      checksumsLink.setAttribute('href', manifest.extras.checksums.downloadUrl);
-    }
-
-    var gbridgePkgLink = document.getElementById('gbridgePkgLink');
-    var gbridgeSize = document.getElementById('gbridgeSize');
-    if (manifest.extras && manifest.extras.gbridge) {
-      if (gbridgePkgLink && manifest.extras.gbridge.downloadUrl) {
-        gbridgePkgLink.setAttribute('href', manifest.extras.gbridge.downloadUrl);
-      }
-      if (gbridgeSize && manifest.extras.gbridge.sizeLabel) {
-        gbridgeSize.textContent = manifest.extras.gbridge.sizeLabel;
-      }
-    }
-
-    var keys = ['macos', 'ios', 'android'];
-    for (var i = 0; i < keys.length; i += 1) {
-      var k = keys[i];
-      var p = manifest.platforms[k];
-      if (!p) continue;
-
-      var fileEl = document.querySelector('[data-platform-file="' + k + '"]');
-      var sizeEl = document.querySelector('[data-platform-size="' + k + '"]');
-      var archEl = document.querySelector('[data-platform-arch="' + k + '"]');
-      var linkEl = document.querySelector('[data-platform-link="' + k + '"]');
-
-      if (fileEl && p.fileName) fileEl.textContent = p.fileName;
-      if (sizeEl && p.sizeLabel) sizeEl.textContent = p.sizeLabel;
-      if (archEl && p.arch) {
-        archEl.textContent = k === 'macos' ? 'ARM64 (M 系列芯片)' : p.arch;
-      }
-      if (linkEl && p.downloadUrl) linkEl.setAttribute('href', p.downloadUrl);
-    }
-
-    highlightCurrentPlatform(detectedPlatform, manifest);
-  }
-
-  highlightCurrentPlatform(detectedPlatform, null);
-
-  if (typeof window.fetch === 'function') {
-    window
-      .fetch('./data/latest-release.json', { cache: 'no-cache' })
-      .then(function (res) {
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.json();
-      })
-      .then(applyManifest)
-      .catch(function () {});
-  }
-
-  /* ========================================================================
-   * 6. Copy CLI Command
-   * ======================================================================== */
-
-  var copyCliBtn = document.getElementById('copyCliBtn');
-  var gbridgeCmd = document.getElementById('gbridgeCmd');
-
-  if (copyCliBtn && gbridgeCmd) {
-    var resetTimer = 0;
-    copyCliBtn.addEventListener('click', function () {
-      var text = (gbridgeCmd.textContent || '').trim();
-      if (!text) return;
-
-      function markCopied() {
-        copyCliBtn.textContent = '已复制';
-        if (resetTimer) window.clearTimeout(resetTimer);
-        resetTimer = window.setTimeout(function () {
-          copyCliBtn.textContent = '复制命令';
-        }, 1800);
-      }
-
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(text).then(markCopied).catch(markCopied);
-      } else {
-        try {
-          var ta = document.createElement('textarea');
-          ta.value = text;
-          ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          document.body.removeChild(ta);
-        } catch (_) {}
-        markCopied();
-      }
+  function activate(mode) {
+    const m = meta[mode];
+    if (!m) return;
+    tabs.forEach((tab) => {
+      const active = tab.dataset.mode === mode;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', String(active));
+    });
+    if (titleEl) titleEl.textContent = m.title;
+    if (subEl) subEl.textContent = m.sub;
+    Object.values(meta).forEach(({ panel }) => {
+      const el = document.getElementById(panel);
+      if (!el) return;
+      const show = panel === m.panel;
+      el.hidden = !show;
+      el.classList.toggle('is-active', show);
     });
   }
 
-  /* ========================================================================
-   * 7. Subtle Scroll Reveal (IntersectionObserver)
-   * ======================================================================== */
+  tabs.forEach((tab) => {
+    tab.addEventListener('click', () => activate(tab.dataset.mode));
+  });
 
-  var revealNodes = Array.prototype.slice.call(document.querySelectorAll('.reveal:not(.is-visible)'));
-  if (revealNodes.length > 0) {
-    if (REDUCED_MOTION || typeof window.IntersectionObserver !== 'function') {
-      for (var r = 0; r < revealNodes.length; r += 1) {
-        revealNodes[r].classList.add('is-visible');
-      }
-    } else {
-      var observer = new window.IntersectionObserver(
-        function (entries) {
-          for (var i = 0; i < entries.length; i += 1) {
-            if (entries[i].isIntersecting) {
-              entries[i].target.classList.add('is-visible');
-              observer.unobserve(entries[i].target);
-            }
-          }
-        },
-        { threshold: 0.1, rootMargin: '0px 0px -32px 0px' }
-      );
-      for (var j = 0; j < revealNodes.length; j += 1) {
-        observer.observe(revealNodes[j]);
-      }
+  // Diff expand button
+  const expandBtn = document.getElementById('diffExpandBtn');
+  const diffExtra = document.getElementById('diffExtra');
+  if (expandBtn && diffExtra) {
+    expandBtn.addEventListener('click', () => {
+      const open = diffExtra.hidden;
+      diffExtra.hidden = !open;
+      expandBtn.textContent = open ? '收起上下文' : '展开上下文 (2 行)';
+    });
+  }
+
+  // Virtual display 一键接管
+  const takeoverBtn = document.getElementById('takeoverBtn');
+  const vdispPill = document.getElementById('vdispPill');
+  const vdispViewport = document.getElementById('vdispViewport');
+  const vdispModeLabel = document.getElementById('vdispModeLabel');
+  const vdispTip = document.getElementById('vdispTip');
+  const vcConfirmBtn = document.getElementById('vcConfirmBtn');
+  let manual = false;
+
+  function renderTakeover() {
+    if (!takeoverBtn) return;
+    takeoverBtn.dataset.manual = String(manual);
+    takeoverBtn.textContent = manual ? '交回后台自动执行' : '一键接管';
+    if (vdispPill) {
+      vdispPill.dataset.manual = String(manual);
+      vdispPill.textContent = manual ? '已人工接管' : '自动执行中';
+    }
+    if (vdispViewport) vdispViewport.dataset.manual = String(manual);
+    if (vdispModeLabel) vdispModeLabel.textContent = manual ? '你正在操作' : '后台托管';
+    if (vdispTip) {
+      vdispTip.textContent = manual
+        ? '你已获得完整控制权，处理完成后点上方按钮即可让任务继续在后台跑。'
+        : '后台执行期间不打断你的前台操作，需要时点一下就能立刻接手。';
     }
   }
+
+  if (takeoverBtn) {
+    takeoverBtn.addEventListener('click', () => {
+      manual = !manual;
+      renderTakeover();
+    });
+  }
+
+  if (vcConfirmBtn) {
+    vcConfirmBtn.addEventListener('click', () => {
+      vcConfirmBtn.textContent = '已确认 · 等待发布';
+      vcConfirmBtn.disabled = true;
+      vcConfirmBtn.style.background = '#0f7a52';
+    });
+  }
+})();
+
+// ---------------------------------------------------------------------------
+// 7. Release Manifest Hydration & CLI Copy
+// ---------------------------------------------------------------------------
+(() => {
+  const copyBtn = document.getElementById('cliCopyBtn');
+  const cliCmd = document.getElementById('cliCmd');
+  if (copyBtn && cliCmd) {
+    copyBtn.addEventListener('click', () => {
+      const text = cliCmd.textContent.trim();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      copyBtn.classList.add('is-copied');
+      copyBtn.textContent = '已复制';
+      setTimeout(() => {
+        copyBtn.classList.remove('is-copied');
+        copyBtn.textContent = '复制';
+      }, 1800);
+    });
+  }
+
+  fetch('./data/latest-release.json')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data?.release?.tagName) return;
+      const tag = data.release.tagName;
+      const date = (data.release.publishedAt || '').slice(0, 10) || '2026-12-18';
+      const heroTag = document.getElementById('heroVersionTag');
+      if (heroTag) heroTag.textContent = tag;
+      const dlVer = document.getElementById('dlVersionText');
+      if (dlVer) dlVer.textContent = `最新版本 ${tag} · ${date}`;
+
+      const map = [
+        ['android', 'sizeAndroid', 'linkAndroid', false],
+        ['macos', 'sizeMacos', 'linkMacos', false],
+        ['ios', 'sizeIos', 'linkIos', true],
+      ];
+      map.forEach(([key, sizeId, linkId, showPrev]) => {
+        const p = data.platforms?.[key];
+        if (!p) return;
+        const sEl = document.getElementById(sizeId);
+        if (sEl) {
+          if (showPrev && p.sizeLabel === '34.2 MB') {
+            sEl.innerHTML = `${p.sizeLabel} <small class="dl-prev-size">← 171.3 MB</small>`;
+          } else {
+            sEl.textContent = p.sizeLabel;
+          }
+        }
+        const aEl = document.getElementById(linkId);
+        if (aEl && p.downloadUrl) aEl.href = p.downloadUrl;
+      });
+
+      const relNotes = document.getElementById('linkReleaseNotes');
+      if (relNotes && data.release.htmlUrl) relNotes.href = data.release.htmlUrl;
+      const sumLink = document.getElementById('linkChecksums');
+      if (sumLink && data.extras?.checksums?.downloadUrl) sumLink.href = data.extras.checksums.downloadUrl;
+    })
+    .catch(() => {
+      // Static HTML already carries verified v2.2.6 values
+    });
 })();

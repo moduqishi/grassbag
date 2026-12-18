@@ -57,8 +57,21 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: 'WWDC', regex: /\bwwdc\b/i },
   { label: 'Linear', regex: /\blinear\b/i },
   { label: 'Raycast', regex: /\braycast\b/i },
+  { label: 'Stripe', regex: /\bstripe\b/i },
+  { label: 'Lusion', regex: /\blusion\b/i },
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
+  { label: '艺术品', regex: /艺术品/ },
+  { label: '大师级', regex: /大师级/ },
+  { label: '颠覆', regex: /颠覆/ },
+  { label: '光学', regex: /光学/ },
+  { label: '折射', regex: /折射/ },
+  { label: '色散', regex: /色散/ },
+  { label: '外观材质', regex: /外观材质/ },
+  { label: '液态玻璃', regex: /液态玻璃/ },
+  { label: '光学丝绸', regex: /光学丝绸/ },
+  { label: '长出真实玻璃', regex: /长出真实玻璃/ },
+  { label: '外观与主题', regex: /外观与主题/ },
 ];
 
 function extractVisibleTextFromHtml(html) {
@@ -184,12 +197,31 @@ function verifySiteDirectory(siteDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
+    'choreography.js',
+    'scene3d.js',
     '404.html',
     'assets/grassbag-app-icon.svg',
     'assets/brand-mark.svg',
     'assets/app-icon-256.png',
+    'assets/vendor/engine.bundle.js',
+    'assets/renders/device-phone.webp',
+    'assets/renders/device-laptop.webp',
+    'assets/renders/studio-cyclorama.webp',
+    'assets/renders/screen-phone-connected.webp',
+    'assets/renders/screen-phone-detached.webp',
+    'assets/renders/screen-phone-home-empty.webp',
+    'assets/renders/screen-phone-home.webp',
+    'assets/renders/screen-laptop-workspace.webp',
+    'assets/renders/screen-laptop-detached.webp',
     'data/latest-release.json',
   ];
+
+  const forbiddenFiles = ['atmosphere.js', 'logo-morph.js'];
+  for (const rel of forbiddenFiles) {
+    if (fs.existsSync(path.join(siteDir, rel))) {
+      errors.push(`Deprecated canvas effect script must be removed: site/${rel}`);
+    }
+  }
 
   for (const rel of required) {
     const abs = path.join(siteDir, rel);
@@ -295,13 +327,39 @@ function verifySiteDirectory(siteDir, errors) {
     }
   }
 
-  const appJsPath = path.join(siteDir, 'app.js');
-  if (fs.existsSync(appJsPath)) {
-    const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(appJsPath, 'utf8'));
-    for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
-      if (regex.test(jsLiterals)) {
-        errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/app.js`);
+  for (const jsRel of ['app.js', 'choreography.js', 'scene3d.js']) {
+    const jsPath = path.join(siteDir, jsRel);
+    if (fs.existsSync(jsPath)) {
+      const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(jsPath, 'utf8'));
+      for (const { label, regex } of FORBIDDEN_BRAND_COPY_PATTERNS) {
+        if (regex.test(jsLiterals)) {
+          errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/${jsRel}`);
+        }
       }
+    }
+  }
+
+  // Enforce pure light-mode-only showcase (no dark mode toggle or dark overrides)
+  const stylesPath = path.join(siteDir, 'styles.css');
+  if (fs.existsSync(stylesPath)) {
+    const css = fs.readFileSync(stylesPath, 'utf8');
+    if (/prefers-color-scheme\s*:\s*dark/i.test(css) || /data-theme\s*=\s*["']?dark/i.test(css)) {
+      errors.push('Pure light mode violation: dark-mode CSS selector found in site/styles.css');
+    }
+  }
+  if (fs.existsSync(indexPath)) {
+    const rawHtml = fs.readFileSync(indexPath, 'utf8');
+    if (/themeToggle|data-theme\s*=\s*["']dark["']/i.test(rawHtml)) {
+      errors.push('Pure light mode violation: dark-mode toggle or attribute found in site/index.html');
+    }
+  }
+
+  // Ensure deprecated site/assets/real/ directory contains 0 files
+  const realAssetsDir = path.join(siteDir, 'assets', 'real');
+  if (fs.existsSync(realAssetsDir)) {
+    const realFiles = collectFiles(realAssetsDir);
+    if (realFiles.length > 0) {
+      errors.push(`Forbidden legacy screenshots found in site/assets/real/: ${realFiles.length} file(s)`);
     }
   }
 
@@ -313,6 +371,9 @@ function verifyDistDirectory(distDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
+    'choreography.js',
+    'scene3d.js',
+    'assets/vendor/engine.bundle.js',
     '404.html',
     '.nojekyll',
     'data/latest-release.json',

@@ -1,110 +1,108 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
-  <title>页面未找到 · GrassBag</title>
-  <link rel="icon" type="image/svg+xml" href="/grassbag/assets/grassbag-app-icon.svg">
-  <link rel="icon" type="image/png" href="/grassbag/assets/app-icon-256.png">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light" />
+  <meta name="theme-color" content="#fbfbfd" />
+  <title>未找到页面 — GrassBag</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/brand-mark.svg" />
   <style>
-    :root {
-      --bg: #F7F6F3;
-      --surface: #FFFFFF;
-      --border: rgba(20, 20, 19, 0.10);
-      --border-strong: rgba(20, 20, 19, 0.18);
-      --text: #141413;
-      --muted: #5E5D57;
-      --btn-bg: #141413;
-      --btn-fg: #F7F6F3;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0B0B0B;
-        --surface: #141414;
-        --border: rgba(255, 255, 255, 0.10);
-        --border-strong: rgba(255, 255, 255, 0.18);
-        --text: #F5F4F0;
-        --muted: #A6A49D;
-        --btn-bg: #F5F4F0;
-        --btn-fg: #0B0B0B;
-      }
-    }
-    * { box-sizing: border-box; }
-    body {
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
       margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 24px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      min-height: 100%;
+      background: #fbfbfd;
+      color: #1d1d1f;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
       -webkit-font-smoothing: antialiased;
     }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 24px;
+    }
     .card {
-      width: min(440px, 100%);
-      padding: 36px 32px;
-      border-radius: 16px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      text-align: left;
+      width: min(460px, 100%);
+      background: #ffffff;
+      border: 1px solid rgba(17, 17, 19, 0.07);
+      border-radius: 28px;
+      padding: 44px 36px;
+      text-align: center;
+      box-shadow: 0 2px 6px rgba(17, 17, 19, 0.04), 0 18px 46px rgba(17, 17, 19, 0.06);
+    }
+    .tile {
+      width: 68px;
+      height: 68px;
+      margin: 0 auto 24px;
+      border-radius: 18px;
+      background: linear-gradient(155deg, #ffffff 0%, #f1f6fa 100%);
+      border: 1px solid rgba(17, 17, 19, 0.06);
+      box-shadow: 0 8px 24px rgba(17, 17, 19, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     .code {
-      font-family: ui-monospace, "SF Mono", Menlo, monospace;
-      font-size: 12.5px;
-      color: var(--muted);
-      margin: 0 0 12px;
+      margin: 0 0 8px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      color: #8e8e93;
     }
     h1 {
-      margin: 0 0 10px;
+      margin: 0;
       font-size: 24px;
-      font-weight: 620;
-      letter-spacing: -0.025em;
+      font-weight: 650;
+      letter-spacing: -0.03em;
+      color: #111113;
     }
     p {
-      margin: 0 0 26px;
+      margin: 12px 0 28px;
       font-size: 14.5px;
-      line-height: 1.65;
-      color: var(--muted);
+      line-height: 1.6;
+      color: #6e6e73;
     }
     .actions {
       display: flex;
-      gap: 10px;
+      justify-content: center;
+      gap: 12px;
       flex-wrap: wrap;
     }
     a {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      height: 40px;
-      padding: 0 18px;
-      border-radius: 9px;
+      height: 42px;
+      padding: 0 22px;
+      border-radius: 999px;
       font-size: 14px;
-      font-weight: 500;
+      font-weight: 560;
       text-decoration: none;
-      transition: opacity 0.18s ease;
     }
-    a:hover { opacity: 0.86; }
     .primary {
-      background: var(--btn-bg);
-      color: var(--btn-fg);
+      background: #111113;
+      color: #ffffff;
     }
     .secondary {
-      border: 1px solid var(--border-strong);
-      color: var(--text);
-      background: transparent;
+      background: #f5f5f7;
+      color: #111113;
+      border: 1px solid rgba(17, 17, 19, 0.08);
     }
   </style>
 </head>
 <body>
   <main class="card">
-    <p class="code">404 · NOT FOUND</p>
-    <h1>未找到该页面</h1>
-    <p>你访问的路径不存在或已迁移。可以返回 GrassBag 官网首页，或直接在浏览器中打开 GrassBag Web。</p>
+    <div class="tile">
+      <img src="./assets/brand-mark.svg" alt="GrassBag" width="44" height="44" />
+    </div>
+    <div class="code">404</div>
+    <h1>这个页面不在这里</h1>
+    <p>你可以返回 GrassBag 首页继续浏览，或者直接在浏览器中打开完整工作台。</p>
     <div class="actions">
-      <a class="primary" href="/grassbag/">返回 GrassBag 官网</a>
-      <a class="secondary" href="/grassbag/app/">启动在线体验 →</a>
+      <a class="primary" href="./">返回首页</a>
+      <a class="secondary" href="./app/">在线体验</a>
     </div>
   </main>
 </body>

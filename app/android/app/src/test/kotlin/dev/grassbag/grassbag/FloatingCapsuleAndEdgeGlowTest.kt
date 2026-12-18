@@ -404,5 +404,57 @@ class FloatingCapsuleAndEdgeGlowTest {
         assertEquals(3, timeline.activeStepNumber())
         assertTrue(timeline.entries().any { it.kind == PhoneControlStepTimeline.StepKind.USER_SUPPLEMENT })
         assertTrue(timeline.entries().any { it.kind == PhoneControlStepTimeline.StepKind.RUNNING })
+
+        // Takeover timeline tracking & resolution
+        timeline.seedTakeoverShowcase("遇到图形/滑块验证码，请手动完成后交还 AI", nowMs = 15_000L)
+        assertEquals(3, timeline.entries().size)
+        assertEquals(PhoneControlStepTimeline.StepKind.TAKEOVER_NEEDED, timeline.entries().last().kind)
+        timeline.resolveTakeoverCompleted(nowMs = 18_200L)
+        assertEquals(PhoneControlStepTimeline.StepKind.COMPLETED, timeline.entries().last().kind)
+        assertTrue(timeline.entries().last().title.contains("交还 AI"))
+    }
+
+    @Test
+    fun `PhoneControlTakeoverState transitions cleanly across OPERATING, PAUSED, TAKEOVER_NEEDED and hand-back`() {
+        val state = PhoneControlTakeoverState()
+        assertEquals(PhoneControlTakeoverState.Phase.OPERATING, state.snapshot().phase)
+        assertFalse(state.snapshot().isUserInControl)
+        assertFalse(state.snapshot().isAiTakeoverNeeded)
+
+        // User taps Pause / Takeover
+        val pausedSnap = state.pauseByUser()
+        assertEquals(PhoneControlTakeoverState.Phase.PAUSED, pausedSnap.phase)
+        assertTrue(pausedSnap.isUserInControl)
+        assertFalse(pausedSnap.isAiTakeoverNeeded)
+        assertFalse(pausedSnap.initiatedByAi)
+        assertTrue(!pausedSnap.reason.isNullOrBlank())
+
+        // User hands back to AI
+        val resumed = state.handBackToAi()
+        assertEquals(PhoneControlTakeoverState.Phase.OPERATING, resumed.phase)
+        assertFalse(resumed.isUserInControl)
+        assertNull(resumed.reason)
+
+        // AI requests user takeover for CAPTCHA
+        val aiReq = state.requestAiTakeover("遇到图形/滑块验证码，请手动完成后交还 AI")
+        assertEquals(PhoneControlTakeoverState.Phase.TAKEOVER_NEEDED, aiReq.phase)
+        assertTrue(aiReq.isUserInControl)
+        assertTrue(aiReq.isAiTakeoverNeeded)
+        assertTrue(aiReq.initiatedByAi)
+        assertEquals("遇到图形/滑块验证码，请手动完成后交还 AI", aiReq.reason)
+
+        // Calm amber PAUSED_TAKEOVER edge glow stays gentle and degrades under reduceMotion
+        val glowCtrl = EdgeGlowStateEngine.Controller()
+        glowCtrl.setMode(EdgeGlowStateEngine.GlowMode.PAUSED_TAKEOVER, nowMs = 1_000L)
+        val takeoverFrame = glowCtrl.evaluate(nowMs = 2_000L, reduceMotion = false)
+        assertTrue(takeoverFrame.visible)
+        assertTrue(takeoverFrame.waveAmplitude in 0.10f..0.24f)
+        assertTrue(takeoverFrame.innerAlpha <= 0.30f)
+        val staticTakeover = glowCtrl.evaluate(nowMs = 2_000L, reduceMotion = true)
+        assertEquals(0f, staticTakeover.waveAmplitude, 0.001f)
+        assertFalse(staticTakeover.shouldContinueAnimating)
+
+        // Hand back clears takeover state cleanly
+        assertEquals(PhoneControlTakeoverState.Phase.OPERATING, state.handBackToAi().phase)
     }
 }

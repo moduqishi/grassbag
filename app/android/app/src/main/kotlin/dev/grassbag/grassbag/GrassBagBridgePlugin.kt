@@ -360,6 +360,22 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private val takeoverStateListener: (PhoneOverlayController.Companion.TakeoverStateEvent) -> Unit = { evt ->
+        if (!detached) {
+            sendEvent(
+                "phone_takeover_state",
+                buildMap {
+                    put("phase", evt.phase)
+                    put("paused", evt.paused)
+                    put("takeoverNeeded", evt.takeoverNeeded)
+                    if (!evt.reason.isNullOrBlank()) {
+                        put("reason", evt.reason)
+                    }
+                }
+            )
+        }
+    }
+
     @Volatile
     private var lastEmittedA11yConnected: Boolean? = null
 
@@ -384,6 +400,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         SafetyGate.addPauseListener(pauseStateListener)
         SafetyGate.addSupplementInputStateListener(supplementInputStateListener)
         PhoneOverlayController.addSupplementInstructionListener(supplementInstructionListener)
+        PhoneOverlayController.addTakeoverStateListener(takeoverStateListener)
         registerPowerThermalMonitors()
         registerWindowDragAndDropListener()
         bgPool.execute {
@@ -466,6 +483,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         SafetyGate.removePauseListener(pauseStateListener)
         SafetyGate.removeSupplementInputStateListener(supplementInputStateListener)
         PhoneOverlayController.removeSupplementInstructionListener(supplementInstructionListener)
+        PhoneOverlayController.removeTakeoverStateListener(takeoverStateListener)
         closeAllPdfDocs()
         unregisterNetworkChangeCallback()
         methodChannel?.setMethodCallHandler(null)
@@ -1178,6 +1196,23 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 runBg(result) {
                     SafetyGate.setPaused(paused)
                     PhoneOverlayController.getInstance(activity.applicationContext).syncPausedState(paused)
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "safety.requestTakeover" -> {
+                val reason = call.argument<String>("reason")
+                val expand = call.argument<Boolean>("expand") ?: false
+                runBg(result) {
+                    PhoneOverlayController.getInstance(activity.applicationContext)
+                        .requestUserTakeover(reason = reason, initiatedByAi = false, expandPanel = expand)
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "safety.handBackToAi" -> {
+                val note = call.argument<String>("note")
+                runBg(result) {
+                    PhoneOverlayController.getInstance(activity.applicationContext)
+                        .handBackToAi(optionalNote = note)
                     replySafe(result) { it.success(true) }
                 }
             }

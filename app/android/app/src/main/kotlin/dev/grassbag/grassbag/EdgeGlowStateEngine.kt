@@ -36,6 +36,7 @@ internal object EdgeGlowStateEngine {
         IDLE,
         RUNNING,
         LISTENING_INPUT,
+        PAUSED_TAKEOVER,
         SUPPLEMENT_SENT_PULSE,
         COMPLETED,
         ERROR_STOPPED
@@ -248,6 +249,23 @@ internal object EdgeGlowStateEngine {
             waveAmplitude = 0.36f,
             rotationPeriodMs = 5_400L,
             breathPeriodMs = 2_600L
+        )
+        GlowMode.PAUSED_TAKEOVER -> GlowPalette(
+            // Calm, gentle low-frequency warm amber-gold breathing reminder while user operates
+            // the phone manually (CAPTCHA / login / payment) — zero distraction, zero touch block.
+            siriColors5 = LISTENING_SIRI_5,
+            sweepColors = LISTENING_COLORS,
+            sweepPositions = MARQUEE_POSITIONS,
+            glintColors = LISTENING_GLINT,
+            glintPositions = GLINT_POSITIONS,
+            outerRimDp = 3.2f,
+            innerFeatherDp = 15.0f,
+            baseOuterAlpha = 0.76f,
+            baseInnerAlpha = 0.24f,
+            baseGlintAlpha = 0.45f,
+            waveAmplitude = 0.18f,
+            rotationPeriodMs = 9_600L,
+            breathPeriodMs = 4_200L
         )
         GlowMode.SUPPLEMENT_SENT_PULSE -> GlowPalette(
             siriColors5 = EMERALD_SIRI_5,
@@ -484,12 +502,16 @@ internal object EdgeGlowStateEngine {
                     envelope = pulse * tail
                     transientActive = frac < 1f
                 }
-                GlowMode.RUNNING, GlowMode.LISTENING_INPUT -> {
+                GlowMode.RUNNING, GlowMode.LISTENING_INPUT, GlowMode.PAUSED_TAKEOVER -> {
                     if (!reduceMotion) {
                         val phase = (nowMs % toPalette.breathPeriodMs).toFloat() /
                             toPalette.breathPeriodMs.toFloat()
                         val breath = 0.5f + 0.5f * cos(phase * PI * 2.0).toFloat()
-                        envelope = 0.88f + 0.16f * breath
+                        envelope = if (mode == GlowMode.PAUSED_TAKEOVER) {
+                            0.74f + 0.22f * breath
+                        } else {
+                            0.88f + 0.16f * breath
+                        }
                     }
                 }
             }
@@ -518,7 +540,7 @@ internal object EdgeGlowStateEngine {
             val keepAnimating = visible && (
                 blend < 0.999f ||
                     transientActive ||
-                    (!reduceMotion && (mode == GlowMode.RUNNING || mode == GlowMode.LISTENING_INPUT))
+                    (!reduceMotion && (mode == GlowMode.RUNNING || mode == GlowMode.LISTENING_INPUT || mode == GlowMode.PAUSED_TAKEOVER))
                 )
 
             return FrameSpec(

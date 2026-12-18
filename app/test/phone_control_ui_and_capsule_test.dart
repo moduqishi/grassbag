@@ -321,6 +321,48 @@ void main() {
       expect(ctrl.sentPrompts.first.text, '不要辣，备注放门口');
       expect(ctrl.sentPrompts.first.mode, 'steer');
     });
+
+    testWidgets('renders AI takeover card and allows 1-tap hand-back to AI', (tester) async {
+      final ctrl = _TestPhoneController(
+        (base) => base.copyWith(
+          connectionPhase: ConnectionPhase.connected,
+          activeSessionId: 'sess-takeover',
+          phoneLiveActive: true,
+          phoneLivePaused: true,
+          phoneHandoffReason: '遇到图形/滑块验证码，请手动完成后交还 AI',
+          phoneLiveApp: '京东',
+          phoneLiveSteps: 3,
+          nativePermissions: const NativePermissionsStatus(
+            accessibilityEnabled: true,
+            overlayGranted: true,
+            batteryOptIgnored: true,
+          ),
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [appProvider.overrideWith((ref) => ctrl)],
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark).toMaterialTheme(),
+            home: const Scaffold(
+              body: SingleChildScrollView(
+                child: PhoneControlView(isAndroidOverride: true),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('需要你接管操作'), findsOneWidget);
+      expect(find.text('AI 请求你接管操作'), findsOneWidget);
+      expect(find.text('交还 AI 继续'), findsOneWidget);
+
+      await tester.tap(find.text('交还 AI 继续'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.phoneLivePaused, isFalse);
+      expect(ctrl.state.phoneHandoffReason, isEmpty);
+    });
   });
 
   group('2x High-DPI Visual Comparison Renders (saved when GB_SCREENSHOT_DIR is set)', () {

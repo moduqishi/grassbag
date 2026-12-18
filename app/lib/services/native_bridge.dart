@@ -1546,6 +1546,23 @@ class GrassBagNativeBridge {
     return (await _safeInvoke<bool>('safety.setPaused', {'paused': paused})) == true;
   }
 
+  Future<bool> requestPhoneTakeover({String? reason, bool expand = false}) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.requestTakeover', {
+          if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+          'expand': expand,
+        })) ==
+        true;
+  }
+
+  Future<bool> handBackPhoneControlToAi({String? note}) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.handBackToAi', {
+          if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+        })) ==
+        true;
+  }
+
   Future<bool> returnToGrassBagApp() async {
     return (await _safeInvoke<bool>('safety.returnToApp')) == true;
   }

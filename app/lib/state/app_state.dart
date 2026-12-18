@@ -6835,6 +6835,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             phoneLivePaused: isPaused,
             phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
           );
+        } else if (evt.type == 'phone_takeover_state') {
+          final isPaused = evt.data['paused'] == true;
+          final takeoverNeeded = evt.data['takeoverNeeded'] == true;
+          final reason = (evt.data['reason']?.toString() ?? '').trim();
+          state = state.copyWith(
+            phoneLiveActive: takeoverNeeded ? true : state.phoneLiveActive,
+            phoneLivePaused: isPaused,
+            phoneHandoffReason: (isPaused || takeoverNeeded)
+                ? (reason.isNotEmpty ? reason : state.phoneHandoffReason)
+                : '',
+          );
         } else if (evt.type == 'onSupplementInputStateChanged') {
           final inputActive = evt.data['active'] == true;
           state = state.copyWith(phoneSupplementInputActive: inputActive);
@@ -30690,6 +30701,37 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await GrassBagNativeBridge.instance.setPhonePaused(paused);
     }
     showToast(paused ? '已暂停手机操控，可手动接管或随时继续' : '已恢复手机操控');
+  }
+
+  Future<void> requestPhoneTakeover({String? reason}) async {
+    final cleanReason = (reason ?? '').trim().isNotEmpty
+        ? reason!.trim()
+        : '你已暂停自动操控，请直接操作手机，完成后点「交还 AI 继续」';
+    state = state.copyWith(
+      phoneLiveActive: true,
+      phoneLivePaused: true,
+      phoneHandoffReason: cleanReason,
+    );
+    if (GrassBagNativeBridge.instance.isAndroidNative) {
+      await GrassBagNativeBridge.instance.requestPhoneTakeover(reason: cleanReason);
+    }
+    showToast('已进入人工接管，自动触控与截屏已暂停', tone: ToastTone.warn);
+  }
+
+  Future<void> handBackPhoneControlToAi({String? note}) async {
+    state = state.copyWith(
+      phoneLivePaused: false,
+      phoneHandoffReason: '',
+    );
+    if (GrassBagNativeBridge.instance.isAndroidNative) {
+      await GrassBagNativeBridge.instance.handBackPhoneControlToAi(note: note);
+    }
+    final cleanNote = (note ?? '').trim();
+    if (cleanNote.isNotEmpty) {
+      await handlePhoneSupplementInstruction(text: cleanNote);
+    } else {
+      showToast('已交还 AI 继续执行', tone: ToastTone.ok);
+    }
   }
 
   Future<void> previewPhoneOverlay({String mode = 'interactive'}) async {

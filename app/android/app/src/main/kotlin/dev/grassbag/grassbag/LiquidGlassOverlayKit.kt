@@ -111,6 +111,8 @@ internal object LiquidGlassOverlayKit {
         HOME,
         HANDOFF_MAIN,
         TAKEOVER_TOUCH,
+        TAKEOVER_HAND,
+        HAND_BACK_AI,
         KEYBOARD,
         SEND,
         CLOSE,
@@ -834,7 +836,43 @@ internal object LiquidGlassOverlayKit {
                 isHighlighted -> palette.amber
                 else -> palette.inkPrimary
             }
-            drawGlyph(canvas, glyph, cx, cy, radius * 0.88f, iconColor, glyphPaint, dpF(context, 1.85f))
+            drawGlyph(canvas, glyph, cx, cy, radius * 0.90f, iconColor, glyphPaint, dpF(context, 1.75f))
+        }
+    }
+
+    /**
+     * Standalone Apple SF Symbols precision vector glyph view (1.75dp rounded caps/joins)
+     * for inline pills, takeover cards, and semantic action bars (zero emoji dependencies).
+     */
+    class SfGlyphView(
+        context: Context,
+        var glyph: Glyph,
+        tintColor: Int,
+        private val strokeWidthDp: Float = 1.75f
+    ) : View(context) {
+        var tintColor: Int = tintColor
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val r = min(width, height) * 0.5f
+            if (r <= 1f) return
+            drawGlyph(
+                canvas = canvas,
+                glyph = glyph,
+                cx = width * 0.5f,
+                cy = height * 0.5f,
+                scaleRadius = r * 1.46f,
+                color = tintColor,
+                paint = paint,
+                strokeWidthPx = dpF(context, strokeWidthDp)
+            )
         }
     }
 
@@ -922,28 +960,102 @@ internal object LiquidGlassOverlayKit {
             val breath = 0.5f + 0.5f * sin(pulsePhase * Math.PI.toFloat() * 2f)
 
             if (minimalDotMode) {
-                // Ultra-clean Apple Intelligence breathing beacon (no clunky ring or double-dot)
-                val coreR = dpF(context, 4.1f + 0.55f * breath)
-                val haloR = dpF(context, 8.2f + 2.0f * breath)
-                bgPaint.shader = RadialGradient(
-                    cx,
-                    cy,
-                    haloR,
-                    intArrayOf(
-                        ColorUtils.setAlphaComponent(statusCol, (115 + 55 * breath).roundToInt()),
-                        ColorUtils.setAlphaComponent(statusCol, (34 + 24 * breath).roundToInt()),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.52f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawCircle(cx, cy, haloR, bgPaint)
-                bgPaint.shader = null
-                bgPaint.color = statusCol
-                canvas.drawCircle(cx, cy, coreR, bgPaint)
-                // Tiny pearlescent specular pinpoint at top-center of core dot
-                bgPaint.color = Color.argb(170, 255, 255, 255)
-                canvas.drawCircle(cx - coreR * 0.18f, cy - coreR * 0.24f, coreR * 0.34f, bgPaint)
+                // Apple Dynamic Island precision geometric vector state indicator
+                // (replaces coarse solid dots with luminous aurora ring / crisp SF Symbols glyphs).
+                when (tone) {
+                    StatusTone.WAITING -> {
+                        // AI Takeover Needed: gentle warm-gold halo + crisp SF hand.raised icon
+                        val haloR = dpF(context, 9.0f + 1.4f * breath)
+                        bgPaint.shader = RadialGradient(
+                            cx, cy, haloR,
+                            intArrayOf(
+                                ColorUtils.setAlphaComponent(palette.amber, (82 + 44 * breath).roundToInt()),
+                                Color.TRANSPARENT
+                            ),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        bgPaint.shader = null
+                        drawGlyph(
+                            canvas, Glyph.TAKEOVER_HAND, cx, cy,
+                            dpF(context, 9.2f), palette.amber, glyphPaint, dpF(context, 1.65f)
+                        )
+                    }
+                    StatusTone.PAUSED -> {
+                        // User Paused / Taking Over: soft amber mist + crisp SF pause bars
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.amber, if (palette.isDark) 42 else 28)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.PAUSE, cx, cy,
+                            dpF(context, 8.2f), palette.amber, glyphPaint, dpF(context, 1.65f)
+                        )
+                    }
+                    StatusTone.COMPLETED -> {
+                        // Supplement Sent / Completed: soft emerald disc + crisp SF checkmark
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.emerald, if (palette.isDark) 44 else 30)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.CHECK, cx, cy,
+                            dpF(context, 8.6f), palette.emerald, glyphPaint, dpF(context, 1.85f)
+                        )
+                    }
+                    StatusTone.STOPPED -> {
+                        val haloR = dpF(context, 8.6f)
+                        bgPaint.shader = null
+                        bgPaint.color = ColorUtils.setAlphaComponent(palette.rose, if (palette.isDark) 42 else 28)
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        drawGlyph(
+                            canvas, Glyph.STOP, cx, cy,
+                            dpF(context, 7.6f), palette.rose, glyphPaint, dpF(context, 1.7f)
+                        )
+                    }
+                    else -> {
+                        // Operating: delicate luminous Siri-palette rotating optical halo ring
+                        // + whisper-soft pearlescent center micro-droplet (zero chunky flat dot!)
+                        val ringR = dpF(context, 6.8f + 0.35f * breath)
+                        val haloR = dpF(context, 10.0f + 1.4f * breath)
+                        bgPaint.shader = RadialGradient(
+                            cx, cy, haloR,
+                            intArrayOf(
+                                ColorUtils.setAlphaComponent(palette.accent, (64 + 34 * breath).roundToInt()),
+                                Color.TRANSPARENT
+                            ),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                        canvas.drawCircle(cx, cy, haloR, bgPaint)
+                        bgPaint.shader = null
+
+                        val ringColors = intArrayOf(
+                            Color.parseColor("#38BDF8"),
+                            Color.parseColor("#A855F7"),
+                            Color.parseColor("#FF5E9C"),
+                            Color.parseColor("#7DD3FC"),
+                            Color.parseColor("#38BDF8")
+                        )
+                        val sweep = android.graphics.SweepGradient(cx, cy, ringColors, null)
+                        val m = android.graphics.Matrix()
+                        m.setRotate(pulsePhase * 360f, cx, cy)
+                        sweep.setLocalMatrix(m)
+                        ringPaint.shader = sweep
+                        ringPaint.strokeWidth = dpF(context, 1.85f)
+                        canvas.drawCircle(cx, cy, ringR, ringPaint)
+                        ringPaint.shader = null
+
+                        // Delicate breathing pearl inner core droplet
+                        bgPaint.color = if (palette.isDark) {
+                            Color.argb((205 + 40 * breath).roundToInt(), 240, 248, 255)
+                        } else {
+                            ColorUtils.setAlphaComponent(palette.accent, (195 + 45 * breath).roundToInt())
+                        }
+                        canvas.drawCircle(cx, cy, dpF(context, 2.2f + 0.35f * breath), bgPaint)
+                    }
+                }
                 return
             }
 
@@ -1065,10 +1177,11 @@ internal object LiquidGlassOverlayKit {
         val s = scaleRadius * 0.52f
         when (glyph) {
             Glyph.PAUSE -> {
+                // SF Symbols `pause.fill`: sleek capsule-ended twin vertical bars
                 paint.style = Paint.Style.FILL
-                val barW = (strokeWidthPx * 1.35f).coerceAtLeast(2.4f)
-                val barH = s * 1.48f
-                val gap = s * 0.44f
+                val barW = (strokeWidthPx * 1.18f).coerceAtLeast(2.4f)
+                val barH = s * 1.38f
+                val gap = s * 0.36f
                 val rr = barW * 0.5f
                 canvas.drawRoundRect(cx - gap - barW, cy - barH / 2f, cx - gap, cy + barH / 2f, rr, rr, paint)
                 canvas.drawRoundRect(cx + gap, cy - barH / 2f, cx + gap + barW, cy + barH / 2f, rr, rr, paint)
@@ -1196,16 +1309,79 @@ internal object LiquidGlassOverlayKit {
                 paint.style = Paint.Style.FILL
                 canvas.drawCircle(cx, cy - s * 0.24f, strokeWidthPx * 1.15f, paint)
             }
-            Glyph.KEYBOARD -> {
+            Glyph.TAKEOVER_HAND -> {
+                // SF Symbols `hand.raised`: refined minimal open hand silhouette (1.75dp round stroke)
                 paint.style = Paint.Style.STROKE
-                val r = RectF(cx - s * 0.78f, cy - s * 0.50f, cx + s * 0.78f, cy + s * 0.54f)
-                canvas.drawRoundRect(r, s * 0.2f, s * 0.2f, paint)
-                canvas.drawLine(cx - s * 0.36f, cy + s * 0.22f, cx + s * 0.36f, cy + s * 0.22f, paint)
+                // Four graceful raised fingers (left-to-right: index, middle, ring, pinky)
+                canvas.drawLine(cx - s * 0.34f, cy - s * 0.52f, cx - s * 0.34f, cy + s * 0.06f, paint)
+                canvas.drawLine(cx - s * 0.08f, cy - s * 0.72f, cx - s * 0.08f, cy + s * 0.04f, paint)
+                canvas.drawLine(cx + s * 0.18f, cy - s * 0.62f, cx + s * 0.18f, cy + s * 0.08f, paint)
+                canvas.drawLine(cx + s * 0.44f, cy - s * 0.38f, cx + s * 0.44f, cy + s * 0.18f, paint)
+                // Thumb + curved palm cup
+                val palm = Path().apply {
+                    moveTo(cx - s * 0.64f, cy - s * 0.02f)
+                    lineTo(cx - s * 0.36f, cy + s * 0.36f)
+                    quadTo(cx - s * 0.10f, cy + s * 0.74f, cx + s * 0.24f, cy + s * 0.64f)
+                    quadTo(cx + s * 0.46f, cy + s * 0.56f, cx + s * 0.44f, cy + s * 0.18f)
+                }
+                canvas.drawPath(palm, paint)
+            }
+            Glyph.HAND_BACK_AI -> {
+                // SF Symbols `sparkles`: crisp 4-point Apple Intelligence diamond star + mini spark
                 paint.style = Paint.Style.FILL
-                val dot = strokeWidthPx * 0.62f
-                canvas.drawCircle(cx - s * 0.38f, cy - s * 0.12f, dot, paint)
-                canvas.drawCircle(cx, cy - s * 0.12f, dot, paint)
-                canvas.drawCircle(cx + s * 0.38f, cy - s * 0.12f, dot, paint)
+                val mainStar = Path().apply {
+                    val ox = cx - s * 0.12f
+                    val oy = cy + s * 0.06f
+                    val rOuter = s * 0.68f
+                    val rInner = s * 0.19f
+                    moveTo(ox, oy - rOuter)
+                    quadTo(ox + rInner * 0.4f, oy - rInner * 0.4f, ox + rOuter, oy)
+                    quadTo(ox + rInner * 0.4f, oy + rInner * 0.4f, ox, oy + rOuter)
+                    quadTo(ox - rInner * 0.4f, oy + rInner * 0.4f, ox - rOuter, oy)
+                    quadTo(ox - rInner * 0.4f, oy - rInner * 0.4f, ox, oy - rOuter)
+                    close()
+                }
+                canvas.drawPath(mainStar, paint)
+                val miniStar = Path().apply {
+                    val mx = cx + s * 0.50f
+                    val my = cy - s * 0.46f
+                    val mr = s * 0.28f
+                    val mi = s * 0.08f
+                    moveTo(mx, my - mr)
+                    quadTo(mx + mi * 0.4f, my - mi * 0.4f, mx + mr, my)
+                    quadTo(mx + mi * 0.4f, my + mi * 0.4f, mx, my + mr)
+                    quadTo(mx - mi * 0.4f, my + mi * 0.4f, mx - mr, my)
+                    quadTo(mx - mi * 0.4f, my - mi * 0.4f, mx, my - mr)
+                    close()
+                }
+                canvas.drawPath(miniStar, paint)
+            }
+            Glyph.KEYBOARD -> {
+                // SF Symbols `text.bubble`: sleek rounded message/instruction bubble with two crisp lines
+                paint.style = Paint.Style.STROKE
+                val bubble = Path().apply {
+                    val left = cx - s * 0.72f
+                    val top = cy - s * 0.56f
+                    val right = cx + s * 0.72f
+                    val bottom = cy + s * 0.42f
+                    val cr = s * 0.30f
+                    moveTo(left + cr, top)
+                    lineTo(right - cr, top)
+                    quadTo(right, top, right, top + cr)
+                    lineTo(right, bottom - cr)
+                    quadTo(right, bottom, right - cr, bottom)
+                    lineTo(cx - s * 0.12f, bottom)
+                    lineTo(cx - s * 0.52f, bottom + s * 0.28f)
+                    lineTo(cx - s * 0.46f, bottom)
+                    lineTo(left + cr, bottom)
+                    quadTo(left, bottom, left, bottom - cr)
+                    lineTo(left, top + cr)
+                    quadTo(left, top, left + cr, top)
+                    close()
+                }
+                canvas.drawPath(bubble, paint)
+                canvas.drawLine(cx - s * 0.36f, cy - s * 0.16f, cx + s * 0.36f, cy - s * 0.16f, paint)
+                canvas.drawLine(cx - s * 0.36f, cy + s * 0.12f, cx + s * 0.14f, cy + s * 0.12f, paint)
             }
             Glyph.SEND -> {
                 // Crisp upward send arrow (iOS Messages / Apple Intelligence style)

@@ -447,6 +447,7 @@ internal class PhoneControlStepTimeline(
         COMPLETED,
         RUNNING,
         USER_SUPPLEMENT,
+        TAKEOVER_NEEDED,
         ERROR
     }
 
@@ -524,6 +525,47 @@ internal class PhoneControlStepTimeline(
         return entry
     }
 
+    fun recordTakeoverNeeded(reason: String, nowMs: Long): StepEntry {
+        val cleanReason = reason.trim().ifBlank { "请手动完成当前验证或授权后交还 AI" }
+        val lastIdx = items.indexOfLast { it.kind == StepKind.RUNNING }
+        if (lastIdx >= 0) {
+            val prev = items[lastIdx]
+            val elapsed = (nowMs - prev.startedAtMs).coerceAtLeast(100L)
+            items[lastIdx] = prev.copy(kind = StepKind.COMPLETED, durationMs = elapsed)
+        }
+        val existingTakeoverIdx = items.indexOfLast { it.kind == StepKind.TAKEOVER_NEEDED }
+        if (existingTakeoverIdx >= 0) {
+            val updated = items[existingTakeoverIdx].copy(detail = cleanReason)
+            items[existingTakeoverIdx] = updated
+            return updated
+        }
+        val entry = StepEntry(
+            id = nextId++,
+            stepNumber = actionStepCounter.coerceAtLeast(1),
+            kind = StepKind.TAKEOVER_NEEDED,
+            title = "等待你接管操作",
+            detail = cleanReason,
+            startedAtMs = nowMs,
+            durationMs = null
+        )
+        items.add(entry)
+        trimToMax()
+        return entry
+    }
+
+    fun resolveTakeoverCompleted(nowMs: Long) {
+        val idx = items.indexOfLast { it.kind == StepKind.TAKEOVER_NEEDED }
+        if (idx >= 0) {
+            val prev = items[idx]
+            val elapsed = (nowMs - prev.startedAtMs).coerceAtLeast(100L)
+            items[idx] = prev.copy(
+                kind = StepKind.COMPLETED,
+                title = "已完成人工接管并交还 AI",
+                durationMs = elapsed
+            )
+        }
+    }
+
     fun finishSession(isError: Boolean, summary: String?, nowMs: Long) {
         val lastIdx = items.indexOfLast { it.kind == StepKind.RUNNING }
         if (lastIdx >= 0) {
@@ -591,6 +633,45 @@ internal class PhoneControlStepTimeline(
         actionStepCounter = 3
     }
 
+    fun seedTakeoverShowcase(reason: String, nowMs: Long) {
+        clear()
+        val t0 = nowMs - 5_200L
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 1,
+                kind = StepKind.COMPLETED,
+                title = "打开京东 · 进入结算页",
+                detail = "已核对商品规格与顺丰包邮配送",
+                startedAtMs = t0,
+                durationMs = 910L
+            )
+        )
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 2,
+                kind = StepKind.COMPLETED,
+                title = "触发账号安全验证弹窗",
+                detail = "检测到滑块/图形验证码，自动触控已挂起",
+                startedAtMs = t0 + 910L,
+                durationMs = 1_180L
+            )
+        )
+        items.add(
+            StepEntry(
+                id = nextId++,
+                stepNumber = 3,
+                kind = StepKind.TAKEOVER_NEEDED,
+                title = "等待你接管操作",
+                detail = reason.trim().ifBlank { "遇到图形/滑块验证码，请手动完成后交还 AI" },
+                startedAtMs = nowMs - 800L,
+                durationMs = null
+            )
+        )
+        actionStepCounter = 3
+    }
+
     private fun trimToMax() {
         while (items.size > maxEntries) {
             items.removeAt(0)
@@ -609,4 +690,52 @@ internal class PhoneControlStepTimeline(
             }
         }
     }
+}
+
+/**
+ * Pure, JVM-testable state machine governing Phone Control pause, AI-requested user takeover
+ * (CAPTCHA / login / payment / manual verification), and seamless hand-back to AI.
+ */
+internal class PhoneControlTakeoverState {
+    enum class Phase {
+        OPERATING,
+        PAUSED,
+        TAKEOVER_NEEDED
+    }
+
+    data class Snapshot(
+        val phase: Phase,
+        val reason: String?,
+        val initiatedByAi: Boolean
+    ) {
+        val isUserInControl: Boolean
+            get() = phase == Phase.PAUSED || phase == Phase.TAKEOVER_NEEDED
+
+        val isAiTakeoverNeeded: Boolean
+            get() = phase == Phase.TAKEOVER_NEEDED
+    }
+
+    @Volatile
+    private var current = Snapshot(Phase.OPERATING, null, false)
+
+    fun snapshot(): Snapshot = current
+
+    fun pauseByUser(reason: String? = null): Snapshot {
+        val clean = reason?.trim()?.takeIf { it.isNotBlank() } ?: "已暂停自动触控与截屏，请直接操作手机"
+        current = Snapshot(Phase.PAUSED, clean, initiatedByAi = false)
+        return current
+    }
+
+    fun requestAiTakeover(reason: String?): Snapshot {
+        val clean = reason?.trim()?.takeIf { it.isNotBlank() } ?: "遇到需要你亲自操作的验证步骤，完成后请交还 AI"
+        current = Snapshot(Phase.TAKEOVER_NEEDED, clean, initiatedByAi = true)
+        return current
+    }
+
+    fun handBackToAi(): Snapshot {
+        current = Snapshot(Phase.OPERATING, null, initiatedByAi = false)
+        return current
+    }
+
+    fun reset(): Snapshot = handBackToAi()
 }

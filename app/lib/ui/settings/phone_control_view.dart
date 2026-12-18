@@ -188,6 +188,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           phoneLiveActive: s.phoneLiveActive,
           phoneLivePaused: s.phoneLivePaused,
           phoneSupplementInputActive: s.phoneSupplementInputActive,
+          phoneHandoffReason: s.phoneHandoffReason,
           phoneLiveAction: s.phoneLiveAction,
           phoneLiveApp: s.phoneLiveApp,
           phoneLiveSteps: s.phoneLiveSteps,
@@ -219,20 +220,23 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
       );
     }
 
+    final needsTakeover = slice.phoneHandoffReason.trim().isNotEmpty;
     final heroColor = slice.emergencyStopped
         ? t.err
         : (slice.phoneLiveActive
-            ? (slice.phoneSupplementInputActive || slice.phoneLivePaused ? t.warn : t.primary)
+            ? (slice.phoneSupplementInputActive || slice.phoneLivePaused || needsTakeover ? t.warn : t.primary)
             : (needsRetoggle ? t.err : (perms.accessibilityEnabled ? t.ok : t.warn)));
 
     final heroTitle = slice.emergencyStopped
         ? '手机操控已急停锁定'
         : (slice.phoneLiveActive
-            ? (slice.phoneSupplementInputActive
-                ? '正在等待补充要求'
-                : (slice.phoneLivePaused
-                    ? '手机操控已暂停 · 第 ${slice.phoneLiveSteps} 步'
-                    : '正在操控手机 · 第 ${slice.phoneLiveSteps} 步'))
+            ? (needsTakeover
+                ? '需要你接管操作'
+                : (slice.phoneSupplementInputActive
+                    ? '正在等待补充要求'
+                    : (slice.phoneLivePaused
+                        ? '已暂停 · 由你接管'
+                        : '正在操控手机 · 第 ${slice.phoneLiveSteps} 步')))
             : (needsRetoggle
                 ? '无障碍服务未绑定'
                 : (perms.accessibilityEnabled ? '手机操控已就绪' : '需要开启无障碍权限')));
@@ -242,23 +246,29 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
         : (slice.phoneLiveActive
             ? [
                 if (slice.phoneLiveApp.isNotEmpty) slice.phoneLiveApp,
-                if (slice.phoneSupplementInputActive)
+                if (needsTakeover)
+                  slice.phoneHandoffReason
+                else if (slice.phoneSupplementInputActive)
                   '键盘输入期间已自动挂起触控，发送后无缝继续'
+                else if (slice.phoneLivePaused)
+                  '自动触控与截屏已暂停，完成后可随时交还 AI'
                 else if (slice.phoneLiveAction.isNotEmpty)
                   slice.phoneLiveAction,
               ].join(' · ')
             : (needsRetoggle
                 ? '系统开关已开启但尚未绑定，请先关闭再重开'
                 : (perms.accessibilityEnabled
-                    ? '顶部纤薄液态玻璃胶囊与贴圆角屏幕流光均已就绪'
+                    ? '顶部纤薄液态玻璃胶囊与 Siri 级贴圆角流光均已就绪'
                     : '开启无障碍服务后即可用自然语言安全跨应用操控手机')));
 
     final statusLabel = slice.emergencyStopped
         ? '已锁定'
         : (slice.phoneLiveActive
-            ? (slice.phoneSupplementInputActive
-                ? '补充输入中'
-                : (slice.phoneLivePaused ? '暂停中' : '运行中'))
+            ? (needsTakeover
+                ? '请接管'
+                : (slice.phoneSupplementInputActive
+                    ? '补充输入中'
+                    : (slice.phoneLivePaused ? '接管中' : '运行中')))
             : (perms.accessibilityEnabled
                 ? '就绪'
                 : (needsRetoggle ? '需重开' : '待开启')));
@@ -350,8 +360,54 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
 
               const SizedBox(height: 14),
 
-              // Live Action Controls (including inline real-time supplement instruction bar!)
+              // Live Action Controls (Takeover / Pause / Hand-Back-AI + inline supplement bar)
               if (slice.phoneLiveActive) ...[
+                if (needsTakeover || slice.phoneLivePaused) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: t.warn.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: t.warn.withValues(alpha: t.isDark ? 0.40 : 0.30),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(CupertinoIcons.hand_raised_fill, size: 17, color: t.warn),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                needsTakeover ? 'AI 请求你接管操作' : '已暂停 · 由你接管',
+                                style: style.textStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: t.warn,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                needsTakeover
+                                    ? slice.phoneHandoffReason
+                                    : '已暂停自动触控与截屏，完成后可一键交还 AI 继续。',
+                                style: style.textStyle(
+                                  fontSize: 12,
+                                  height: 1.38,
+                                  color: style.text,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 _InlineSupplementBar(
                   controller: _supplementCtrl,
                   submitting: _submittingSupplement,
@@ -361,21 +417,28 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 Row(
                   children: [
                     Expanded(
-                      child: GrassBagIos27ActionButton(
-                        label: slice.phoneLivePaused ? '继续操控' : '暂停操控',
-                        icon: slice.phoneLivePaused
-                            ? CupertinoIcons.play_fill
-                            : CupertinoIcons.pause_fill,
-                        height: 38,
-                        variant: GrassBagIos27ButtonStyle.secondary,
-                        expanded: true,
-                        onTap: () => unawaited(ctrl.setPhonePaused(!slice.phoneLivePaused)),
-                      ),
+                      child: (slice.phoneLivePaused || needsTakeover)
+                          ? GrassBagIos27ActionButton(
+                              label: '交还 AI 继续',
+                              icon: CupertinoIcons.sparkles,
+                              height: 38,
+                              variant: GrassBagIos27ButtonStyle.primary,
+                              expanded: true,
+                              onTap: () => unawaited(ctrl.handBackPhoneControlToAi()),
+                            )
+                          : GrassBagIos27ActionButton(
+                              label: '暂停 / 接管',
+                              icon: CupertinoIcons.pause_fill,
+                              height: 38,
+                              variant: GrassBagIos27ButtonStyle.secondary,
+                              expanded: true,
+                              onTap: () => unawaited(ctrl.requestPhoneTakeover()),
+                            ),
                     ),
                     const SizedBox(width: 9),
                     Expanded(
                       child: GrassBagIos27ActionButton(
-                        label: '紧急急停',
+                        label: '结束任务',
                         icon: CupertinoIcons.stop_fill,
                         height: 38,
                         variant: GrassBagIos27ButtonStyle.destructive,

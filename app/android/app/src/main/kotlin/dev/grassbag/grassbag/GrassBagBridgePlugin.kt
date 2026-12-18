@@ -82,6 +82,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.Socket
+import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -823,11 +824,17 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 replySafe(result) { it.success(logs) }
             }
             "runtime.upgradeAb" -> {
-                val version = call.argument<String>("version") ?: "0.2.3"
-                val url = call.argument<String>("remoteUrl")
-                withRuntime(result) { rt ->
-                    rt.performAbUpgrade(version, url) { res ->
-                        replySafe(result) { it.success(res) }
+                val version = normalizeUpgradeAbVersion(call.argument<String>("version"))
+                if (version == null) {
+                    replySafe(result) {
+                        it.success(mapOf("ok" to false, "error" to "请先选择一个明确的 DSH 版本"))
+                    }
+                } else {
+                    val url = call.argument<String>("remoteUrl")
+                    withRuntime(result) { rt ->
+                        rt.performAbUpgrade(version, url) { res ->
+                            replySafe(result) { it.success(res) }
+                        }
                     }
                 }
             }
@@ -1572,10 +1579,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
             // Native share sheet, external browser & LAN DSH host discovery
             "device.openUrl" -> {
-                val rawUrl = call.argument<String>("url")?.trim() ?: ""
-                val uri = runCatching { rawUrl.toUri() }.getOrNull()
-                val scheme = uri?.scheme?.lowercase()
-                if (uri != null && (scheme == "http" || scheme == "https")) {
+                val safeUrl = validateExternalOpenUrl(call.argument<String>("url"))
+                val uri = safeUrl?.let { runCatching { it.toUri() }.getOrNull() }
+                if (uri != null) {
                     val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
@@ -4544,6 +4550,39 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
         private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
         private val UNSAFE_FILE_CHARS_REGEX = Regex("""[/\\:*?"<>|\r\n]+""")
+
+        internal fun normalizeUpgradeAbVersion(raw: String?): String? =
+            raw?.trim()?.takeIf { it.isNotEmpty() }
+
+        /**
+         * Validates an external URL for `device.openUrl`, aligned with Apple's
+         * `gbValidateExternalOpenUrl` but strictly restricted to `http`/`https`.
+         * Rejects null/blank inputs, control characters (including CR/LF/NUL/DEL/C1),
+         * backslashes, internal whitespace, non-http(s) schemes, and empty/malformed hosts.
+         */
+        internal fun validateExternalOpenUrl(raw: String?): String? {
+            if (raw == null) return null
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                if (cp < 0x20 || cp == 0x7F || Character.getType(cp) == Character.CONTROL.toInt() || cp == '\\'.code) {
+                    return null
+                }
+                i += Character.charCount(cp)
+            }
+            val trimmed = raw.trim { it == ' ' }
+            if (trimmed.isEmpty()) return null
+            if (trimmed.any { it.isWhitespace() || it == '\\' }) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val rawAuthority = uri.rawAuthority?.trim() ?: return null
+            if (rawAuthority.isEmpty() || rawAuthority.contains('/') || rawAuthority.contains('\\')) return null
+            val host = uri.host?.trim()
+            if (host.isNullOrEmpty() || host.contains('/') || host.contains('\\')) return null
+            if (host.any { it.isWhitespace() || Character.getType(it.code) == Character.CONTROL.toInt() }) return null
+            return trimmed
+        }
 
         internal fun sanitizeCacheFileName(raw: String?): String? {
             val clean = raw?.trim() ?: return null

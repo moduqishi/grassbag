@@ -60,6 +60,7 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: 'Stripe', regex: /\bstripe\b/i },
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
+  { label: '艺术品', regex: /艺术品/ },
   { label: '颠覆', regex: /颠覆/ },
   { label: '光学', regex: /光学/ },
   { label: '折射', regex: /折射/ },
@@ -194,15 +195,23 @@ function verifySiteDirectory(siteDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
-    'atmosphere.js',
-    'logo-morph.js',
     'choreography.js',
     '404.html',
     'assets/grassbag-app-icon.svg',
     'assets/brand-mark.svg',
     'assets/app-icon-256.png',
+    'assets/renders/device-phone.webp',
+    'assets/renders/device-laptop.webp',
+    'assets/renders/studio-cyclorama.webp',
     'data/latest-release.json',
   ];
+
+  const forbiddenFiles = ['atmosphere.js', 'logo-morph.js'];
+  for (const rel of forbiddenFiles) {
+    if (fs.existsSync(path.join(siteDir, rel))) {
+      errors.push(`Deprecated canvas effect script must be removed: site/${rel}`);
+    }
+  }
 
   for (const rel of required) {
     const abs = path.join(siteDir, rel);
@@ -308,7 +317,7 @@ function verifySiteDirectory(siteDir, errors) {
     }
   }
 
-  for (const jsRel of ['app.js', 'atmosphere.js', 'logo-morph.js', 'choreography.js']) {
+  for (const jsRel of ['app.js', 'choreography.js']) {
     const jsPath = path.join(siteDir, jsRel);
     if (fs.existsSync(jsPath)) {
       const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(jsPath, 'utf8'));
@@ -317,6 +326,21 @@ function verifySiteDirectory(siteDir, errors) {
           errors.push(`Forbidden brand/hype copy "${label}" found in user-facing string of site/${jsRel}`);
         }
       }
+    }
+  }
+
+  // Enforce pure light-mode-only showcase (no dark mode toggle or dark overrides)
+  const stylesPath = path.join(siteDir, 'styles.css');
+  if (fs.existsSync(stylesPath)) {
+    const css = fs.readFileSync(stylesPath, 'utf8');
+    if (/prefers-color-scheme\s*:\s*dark/i.test(css) || /data-theme\s*=\s*["']?dark/i.test(css)) {
+      errors.push('Pure light mode violation: dark-mode CSS selector found in site/styles.css');
+    }
+  }
+  if (fs.existsSync(indexPath)) {
+    const rawHtml = fs.readFileSync(indexPath, 'utf8');
+    if (/themeToggle|data-theme\s*=\s*["']dark["']/i.test(rawHtml)) {
+      errors.push('Pure light mode violation: dark-mode toggle or attribute found in site/index.html');
     }
   }
 
@@ -337,8 +361,6 @@ function verifyDistDirectory(distDir, errors) {
     'index.html',
     'styles.css',
     'app.js',
-    'atmosphere.js',
-    'logo-morph.js',
     'choreography.js',
     '404.html',
     '.nojekyll',

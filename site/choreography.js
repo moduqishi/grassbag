@@ -1,654 +1,586 @@
-/**
- * GrassBag v9 Master Scroll-Scrubbed Choreography Controller
- * Drives a single critically damped continuous timeline (0 -> 1) across Acts 1-5,
- * coordinating the Canvas 2D Logo Morph Engine and pure GPU transform/opacity DOM layers.
- */
-(function () {
+/* ==========================================================================
+   GrassBag Showcase v10 — Single Damped-Scroll Choreography Timeline
+   Pure GPU transform / opacity · Zero Canvas 2D · Zero particles
+   ========================================================================== */
+
+(() => {
   'use strict';
 
-  const theater = document.getElementById('film-theater');
-  const stage = document.getElementById('film-stage');
-  const morphCanvas = document.getElementById('morph-canvas');
-  if (!theater || !stage || !morphCanvas || !window.GrassBagMorphEngine) return;
-
-  const engine = window.GrassBagMorphEngine.createEngine(morphCanvas);
-  if (!engine) return;
-
-  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-  // Act DOM layers
-  const act1Layer = document.getElementById('act-1');
-  const act1Copy = document.getElementById('act-1-copy');
-  const act2Layer = document.getElementById('act-2');
-  const act2Header = document.getElementById('act-2-header');
-  const act2Desktop = document.getElementById('act-2-desktop');
-  const act2Clasp = document.getElementById('act-2-clasp');
-  const act2Portable = document.getElementById('act-2-portable');
-  const act2Status = document.getElementById('act-2-status');
-  const act2ActionBtn = document.getElementById('act-2-snap-btn');
-  const act2Caption = document.getElementById('act-2-caption');
-
-  const act3Layer = document.getElementById('act-3');
-  const act3HeaderA = document.getElementById('act-3-header-a');
-  const act3HeaderB = document.getElementById('act-3-header-b');
-  const act3Clutter = document.getElementById('act-3-clutter');
-  const clutterNodes = Array.from(document.querySelectorAll('.clutter-tile'));
-  const act3Showcase = document.getElementById('act-3-showcase');
-  const miniCards = Array.from(document.querySelectorAll('.boutique-app'));
-  const act3Creator = document.getElementById('act-3-creator');
-  const creatorInput = document.getElementById('creator-input');
-  const creatorBuildBtn = document.getElementById('creator-build-btn');
-  const creatorToast = document.getElementById('creator-toast');
-  const promptChips = Array.from(document.querySelectorAll('.prompt-chip'));
-
-  const act4Layer = document.getElementById('act-4');
-  const act4Header = document.getElementById('act-4-header');
-  const act4Panes = Array.from(document.querySelectorAll('.ws-pane'));
-  const act4Tabs = Array.from(document.querySelectorAll('.ws-tab'));
-
-  const act5Layer = document.getElementById('act-5');
-  const act5Header = document.getElementById('act-5-header');
-  const act5Phone = document.getElementById('act-5-phone');
-  const act5FlyingLogo = document.getElementById('act-5-flying-logo');
-  const act5ScreenGlow = document.getElementById('act-5-screen-glow');
-  const act5AppIcon = document.getElementById('act-5-app-icon');
-  const act5Outro = document.getElementById('act-5-outro');
-
-  const chapterDots = Array.from(document.querySelectorAll('.chapter-dot'));
-  const topProgressBar = document.getElementById('film-progress-bar');
-
-  // Precompute deterministic clutter scatter vectors for the 14 legacy tools
-  const clutterSpecs = clutterNodes.map((el, i) => {
-    const angle = (i / Math.max(1, clutterNodes.length)) * Math.PI * 2 + (i % 2 ? 0.19 : -0.17);
-    const tier = i % 3;
-    const rx = (tier === 0 ? 0.38 : tier === 1 ? 0.27 : 0.44);
-    const ry = (tier === 0 ? 0.26 : tier === 1 ? 0.18 : 0.31);
-    return {
-      el,
-      baseX: Math.cos(angle) * rx,
-      baseY: Math.sin(angle) * ry,
-      rot: ((i * 19) % 24) - 12,
-      delay: (i % 5) * 0.035,
-      bobPhase: i * 1.13,
-      spin: i % 2 === 0 ? 1 : -1,
-    };
-  });
-
-  function clamp(v, lo, hi) {
-    return v < lo ? lo : v > hi ? hi : v;
-  }
-
-  function lerp(a, b, t) {
-    return a + (b - a) * t;
-  }
-
-  function smoothstep(e0, e1, x) {
-    const t = clamp((x - e0) / (e1 - e0 || 1e-6), 0, 1);
+  const clamp = (v, min = 0, max = 1) => (v < min ? min : v > max ? max : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (edge0, edge1, x) => {
+    const t = clamp((x - edge0) / (edge1 - edge0));
     return t * t * (3 - 2 * t);
-  }
-
-  function easeOutCubic(t) {
-    const u = 1 - clamp(t, 0, 1);
-    return 1 - u * u * u;
-  }
-
-  function easeInOutCubic(t) {
-    const x = clamp(t, 0, 1);
+  };
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t), 3);
+  const easeInOutCubic = (t) => {
+    const x = clamp(t);
     return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const easeOutBackSubtle = (t) => {
+    const x = clamp(t);
+    const c1 = 0.85;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  };
+
+  // Cluttered utility scatter coordinates (relative to center of .miniapps-stage)
+  // Carefully balanced to leave generous air around headline & center Logo
+  const CLUTTER_LAYOUT = [
+    { x: -460, y: -135, r: -7 },
+    { x: -310, y: -165, r: 4 },
+    { x: -155, y: -150, r: -3 },
+    { x: 155,  y: -155, r: 5 },
+    { x: 320,  y: -160, r: -5 },
+    { x: 465,  y: -120, r: 8 },
+    { x: -485, y: 10,   r: 6 },
+    { x: -340, y: -10,  r: -4 },
+    { x: 345,  y: -15,  r: 5 },
+    { x: 485,  y: 25,   r: -6 },
+    { x: -430, y: 150,  r: -5 },
+    { x: -245, y: 145,  r: 6 },
+    { x: 245,  y: 148,  r: -4 },
+    { x: 430,  y: 142,  r: 5 },
+  ];
+
+  // Mobile scatter layout (390px compact framing, zero horizontal overflow)
+  const CLUTTER_LAYOUT_MOBILE = [
+    { x: -118, y: -132, r: -6 },
+    { x: 0,    y: -154, r: 3 },
+    { x: 118,  y: -128, r: 6 },
+    { x: -126, y: -42,  r: 5 },
+    { x: 124,  y: -44,  r: -5 },
+    { x: -120, y: 46,   r: -4 },
+    { x: 122,  y: 44,   r: 5 },
+    { x: -110, y: 132,  r: 6 },
+    { x: 0,    y: 146,  r: -3 },
+    { x: 112,  y: 130,  r: -5 },
+    { x: -58,  y: -90,  r: -4 },
+    { x: 60,   y: -92,  r: 4 },
+    { x: -58,  y: 94,   r: 3 },
+    { x: 60,   y: 96,   r: -4 },
+  ];
+
+  // Act 5 miniature card orbit positions
+  const GATHER_LAYOUT = [
+    { x: -340, y: -125, r: -6 },
+    { x: -185, y: -185, r: 4 },
+    { x: 185,  y: -182, r: -5 },
+    { x: 345,  y: -110, r: 7 },
+    { x: -325, y: 88,   r: 5 },
+    { x: 0,    y: 175,  r: -2 },
+    { x: 330,  y: 92,   r: -6 },
+  ];
+
+  const GATHER_LAYOUT_MOBILE = [
+    { x: -112, y: -132, r: -6 },
+    { x: 0,    y: -168, r: 3 },
+    { x: 114,  y: -128, r: 5 },
+    { x: -120, y: -18,  r: -4 },
+    { x: 120,  y: -16,  r: 4 },
+    { x: -94,  y: 108,  r: 5 },
+    { x: 96,   y: 110,  r: -5 },
+  ];
+
+  const prefersReducedMotion =
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const nav = document.getElementById('siteNav');
+  const navLinks = Array.from(document.querySelectorAll('.nav-links a'));
+
+  // Sections
+  const secHero = document.getElementById('hero');
+  const secHandoff = document.getElementById('act-handoff');
+  const secMini = document.getElementById('act-miniapps');
+  const secWb = document.getElementById('act-workbench');
+  const secFinale = document.getElementById('act-finale');
+
+  // Act 1 refs
+  const heroCyclo = secHero?.querySelector('.hero-cyclorama');
+  const heroLogo = document.getElementById('heroLogo');
+  const heroCopy = document.getElementById('heroCopy');
+  const scrollCue = document.getElementById('scrollCue');
+
+  // Act 2 refs
+  const handoffTitleConn = document.getElementById('handoffTitleConn');
+  const handoffTitleSolo = document.getElementById('handoffTitleSolo');
+  const handoffLaptop = document.getElementById('handoffLaptop');
+  const handoffPhone = document.getElementById('handoffPhone');
+  const claspBridge = document.getElementById('claspBridge');
+  const claspHalfLeft = document.getElementById('claspHalfLeft');
+  const claspHalfRight = document.getElementById('claspHalfRight');
+  const claspLineLeft = document.getElementById('claspLineLeft');
+  const claspLineRight = document.getElementById('claspLineRight');
+  const claspSeam = document.getElementById('claspSeam');
+  const claspCaption = document.getElementById('claspCaption');
+  const laptopSyncBadge = document.getElementById('laptopSyncBadge');
+  const phoneModePill = document.getElementById('phoneModePill');
+  const phoneModeText = document.getElementById('phoneModeText');
+  const phoneRunMeta = document.getElementById('phoneRunMeta');
+  const phoneTaskBar = document.getElementById('phoneTaskBar');
+  const phoneTaskPct = document.getElementById('phoneTaskPct');
+  const phoneSoloMsg = document.getElementById('phoneSoloMsg');
+  const claspToggle = document.getElementById('claspToggle');
+  const claspToggleLabel = document.getElementById('claspToggleLabel');
+
+  // Act 3 refs
+  const miniTitleClutter = document.getElementById('miniTitleClutter');
+  const miniTitleClean = document.getElementById('miniTitleClean');
+  const miniLead = document.getElementById('miniLead');
+  const clutterChips = Array.from(document.querySelectorAll('.clutter-chip'));
+  const miniCenterLogo = document.getElementById('miniCenterLogo');
+  const miniGallery = document.getElementById('miniappsGallery');
+  const maCards = Array.from(document.querySelectorAll('.ma-card'));
+  const creatorDock = document.getElementById('creatorDock');
+
+  // Act 5 refs
+  const finaleHeader = document.getElementById('finaleHeader');
+  const gatherCards = Array.from(document.querySelectorAll('.g-card'));
+  const finalePhone = document.getElementById('finalePhone');
+  const finaleLogoFlight = document.getElementById('finaleLogoFlight');
+  const finaleOutro = document.getElementById('finaleOutro');
+  const wpAppLabel = document.getElementById('wpAppLabel');
+
+  // State
+  let targetY = window.scrollY;
+  let currentY = window.scrollY;
+  let rafId = null;
+
+  // Interactive clasp override (smooth damped value 0 = connected, 1 = disconnected)
+  let claspOverrideActive = false;
+  let claspOverrideTarget = 0;
+  let claspOverrideVal = 0;
+  let lastHandoffSolo = null;
+
+  // Workbench scroll sync state
+  let wbManualLockUntil = 0;
+  let onWbAutoTab = null;
+
+  function sectionProgress(el, y) {
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const docTop = rect.top + window.scrollY;
+    const travel = Math.max(1, el.offsetHeight - window.innerHeight);
+    return clamp((y - docTop) / travel);
   }
 
-  let targetP = 0;
-  let smoothP = 0;
-  let pointerX = 0.5;
-  let pointerY = 0.4;
-  let smoothPX = 0.5;
-  let smoothPY = 0.4;
-  let lastTs = performance.now();
-  let lastDisconnectDom = null;
-  let lastUserScrollTs = 0;
-  let selectedMiniAppIdx = 0;
-  let manualMiniAppHighlight = false;
-  let manualAct4Tab = null;
-
-  function computeScrollProgress() {
-    const rect = theater.getBoundingClientRect();
-    const scrollable = Math.max(1, theater.offsetHeight - window.innerHeight);
-    return clamp(-rect.top / scrollable, 0, 1);
-  }
-
-  function setLayerVisible(el, alpha) {
-    if (!el) return;
-    const clamped = clamp(alpha, 0, 1);
-    el.style.opacity = clamped.toFixed(3);
-    el.style.visibility = clamped > 0.01 ? 'visible' : 'hidden';
-    el.style.pointerEvents = clamped > 0.45 ? 'auto' : 'none';
-  }
-
-  function updateDisconnectUI(isDisc) {
-    if (lastDisconnectDom === isDisc) return;
-    lastDisconnectDom = isDisc;
-    if (act2Clasp) act2Clasp.classList.toggle('is-snapped', isDisc);
-    if (act2Desktop) act2Desktop.classList.toggle('is-receded', isDisc);
-    if (act2Portable) act2Portable.classList.toggle('is-standalone', isDisc);
-    if (act2Status) {
-      act2Status.textContent = isDisc
-        ? '咔吧 · 已离机，本机全速接管'
-        : '已连接电脑 · 共享算力与工作区';
-      act2Status.classList.toggle('is-snapped', isDisc);
+  function applyHero(p) {
+    if (!secHero) return;
+    const fade = smoothstep(0.0, 0.88, p);
+    if (heroCyclo) {
+      heroCyclo.style.transform = `translate3d(0, ${(p * 34).toFixed(2)}px, 0) scale(${(1 + p * 0.035).toFixed(4)})`;
     }
-    if (act2ActionBtn) {
-      act2ActionBtn.textContent = isDisc ? '重新吸附连接电脑' : '咔吧断开体验';
-      act2ActionBtn.setAttribute('aria-pressed', isDisc ? 'true' : 'false');
+    if (heroLogo) {
+      heroLogo.style.transform = `translate3d(0, ${(-fade * 28).toFixed(2)}px, 0) scale(${(1 - fade * 0.09).toFixed(4)})`;
+      heroLogo.style.opacity = (1 - smoothstep(0.18, 0.92, p)).toFixed(3);
     }
-    if (act2Caption) {
-      act2Caption.textContent = isDisc
-        ? '拔掉连接的那一刻，对话、代码分析与任务队列在本机稳稳继续。'
-        : '连上电脑，是随身控制台；咔吧拔掉，离机照样在本地独立运行。';
+    if (heroCopy) {
+      heroCopy.style.transform = `translate3d(0, ${(-fade * 38).toFixed(2)}px, 0)`;
+      heroCopy.style.opacity = (1 - smoothstep(0.08, 0.84, p)).toFixed(3);
+    }
+    if (scrollCue) {
+      scrollCue.style.opacity = (1 - smoothstep(0.0, 0.35, p)).toFixed(3);
+      scrollCue.style.transform = `translate3d(-50%, ${(p * 14).toFixed(2)}px, 0)`;
     }
   }
 
-  function updateDOM(p, timeSec) {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const isMobile = w < 720;
+  function applyHandoff(scrollP, dt) {
+    if (!secHandoff) return;
 
-    // Global progress bar
-    if (topProgressBar) {
-      topProgressBar.style.transform = `scaleX(${p.toFixed(4)})`;
+    // Smooth interactive override if user clicked the clasp toggle button
+    let effectiveP = scrollP;
+    if (claspOverrideActive) {
+      const k = prefersReducedMotion ? 1 : clamp(dt * 8.5, 0.08, 1);
+      claspOverrideVal = lerp(claspOverrideVal, claspOverrideTarget, k);
+      effectiveP = claspOverrideTarget === 1
+        ? lerp(0.24, 0.86, claspOverrideVal)
+        : lerp(0.86, 0.22, 1 - claspOverrideVal);
     }
 
-    // Chapter dots
-    let activeChapter = 0;
-    if (p >= 0.995) {
-      activeChapter = 5;
-    } else if (p >= 0.80) {
-      activeChapter = 4;
-    } else if (p >= 0.62) {
-      activeChapter = 3;
-    } else if (p >= 0.41) {
-      activeChapter = 2;
-    } else if (p >= 0.21) {
-      activeChapter = 1;
+    const isMobile = window.innerWidth <= 720;
+
+    // Phase breakdown:
+    // 0.00 - 0.42 connected
+    // 0.42 - 0.56 crisp tactile "咔吧" disconnect
+    // 0.56 - 1.00 solo off-host centered
+    const snapT = smoothstep(0.42, 0.55, effectiveP);
+    const snapSpring = easeOutBackSubtle(smoothstep(0.43, 0.58, effectiveP));
+    const soloT = easeInOutCubic(smoothstep(0.54, 0.92, effectiveP));
+
+    // Headline sequential dip (ZERO text overlap at snap moment!)
+    const titleOut = smoothstep(0.39, 0.455, effectiveP);
+    const titleIn = smoothstep(0.505, 0.575, effectiveP);
+    if (handoffTitleConn) {
+      handoffTitleConn.style.opacity = (1 - titleOut).toFixed(3);
+      handoffTitleConn.style.transform = `translate3d(0, ${(-titleOut * 12).toFixed(2)}px, 0)`;
     }
-    chapterDots.forEach((dot, i) => {
-      dot.classList.toggle('is-active', i === activeChapter);
+    if (handoffTitleSolo) {
+      handoffTitleSolo.style.opacity = titleIn.toFixed(3);
+      handoffTitleSolo.style.transform = `translate3d(0, ${((1 - titleIn) * 12).toFixed(2)}px, 0)`;
+    }
+
+    // Physical recoil during the snap moment (0..1..0 peak at 0.49)
+    const recoilPulse = Math.sin(clamp((effectiveP - 0.43) / 0.14) * Math.PI);
+
+    // Measure exact distance to shift phone from its flex slot to dead optical center
+    const pairEl = document.getElementById('hardwarePair');
+    if (handoffLaptop && handoffPhone && pairEl) {
+      if (isMobile) {
+        const lapShiftY = -soloT * 96 - recoilPulse * 6;
+        const phoneShiftY = -soloT * 130 + recoilPulse * 6;
+        // Phone image optical body center x is 44.38% vs flex 50% (+5.62% right correction)
+        const phoneWidth = handoffPhone.offsetWidth || 190;
+        const opticalFixX = soloT * phoneWidth * 0.056;
+
+        handoffLaptop.style.transform = `translate3d(0, ${lapShiftY.toFixed(2)}px, 0) scale(${(1 - soloT * 0.16).toFixed(4)})`;
+        handoffLaptop.style.opacity = (1 - smoothstep(0.54, 0.82, effectiveP)).toFixed(3);
+
+        handoffPhone.style.transform = `translate3d(${opticalFixX.toFixed(2)}px, ${phoneShiftY.toFixed(2)}px, 0) scale(${(1 + soloT * 0.22).toFixed(4)})`;
+      } else {
+        const pairWidth = pairEl.offsetWidth || 980;
+        const phoneWidth = handoffPhone.offsetWidth || 260;
+        const lapWidth = handoffLaptop.offsetWidth || 560;
+        const bridgeWidth = claspBridge?.offsetWidth || 110;
+        const totalW = lapWidth + bridgeWidth + phoneWidth;
+        // Phone center x in un-transformed flex row relative to pair center:
+        const phoneSlotLeft = (pairWidth - totalW) * 0.5 + lapWidth + bridgeWidth;
+        // Exact visual phone screen/body center inside 516px image is 44.38%
+        const phoneVisualCenter = phoneSlotLeft + phoneWidth * 0.4438;
+        const deltaToCenterX = pairWidth * 0.5 - phoneVisualCenter;
+
+        const lapX = -recoilPulse * 14 - soloT * 140;
+        const lapScale = 1 - soloT * 0.14;
+        const lapOpacity = 1 - smoothstep(0.55, 0.86, effectiveP);
+
+        const phoneX = recoilPulse * 12 + soloT * deltaToCenterX;
+        const phoneScale = 1 + soloT * 0.18;
+
+        handoffLaptop.style.transform = `translate3d(${lapX.toFixed(2)}px, 0, 0) scale(${lapScale.toFixed(4)})`;
+        handoffLaptop.style.opacity = lapOpacity.toFixed(3);
+
+        handoffPhone.style.transform = `translate3d(${phoneX.toFixed(2)}px, 0, 0) scale(${phoneScale.toFixed(4)})`;
+      }
+    }
+
+    // Precision silver magnetic clasp separation
+    const sepDist = snapSpring * 22;
+    if (claspHalfLeft) {
+      claspHalfLeft.style.transform = `translate3d(${(-sepDist).toFixed(2)}px, 0, 0)`;
+    }
+    if (claspHalfRight) {
+      claspHalfRight.style.transform = `translate3d(${sepDist.toFixed(2)}px, 0, 0)`;
+    }
+    if (claspLineLeft) {
+      claspLineLeft.style.transform = `scaleX(${(1 - snapT * 0.9).toFixed(3)})`;
+      claspLineLeft.style.opacity = (1 - snapT).toFixed(3);
+    }
+    if (claspLineRight) {
+      claspLineRight.style.transform = `scaleX(${(1 - snapT * 0.9).toFixed(3)})`;
+      claspLineRight.style.opacity = (1 - snapT).toFixed(3);
+    }
+    if (claspSeam) {
+      const seamVis = Math.sin(clamp((effectiveP - 0.43) / 0.14) * Math.PI);
+      claspSeam.style.opacity = (seamVis * 0.9).toFixed(3);
+      claspSeam.style.transform = `scaleY(${(0.4 + seamVis * 0.85).toFixed(3)})`;
+    }
+    if (claspBridge) {
+      claspBridge.style.opacity = (1 - smoothstep(0.55, 0.72, effectiveP)).toFixed(3);
+    }
+
+    // Live UI task progress continues smoothly past disconnect!
+    const pct = Math.round(lerp(56, 94, clamp(effectiveP)));
+    if (phoneTaskBar) phoneTaskBar.style.width = `${pct}%`;
+    if (phoneTaskPct) phoneTaskPct.textContent = `${pct}%`;
+
+    const isSolo = effectiveP >= 0.48;
+    if (isSolo !== lastHandoffSolo) {
+      lastHandoffSolo = isSolo;
+      if (phoneModePill) {
+        phoneModePill.classList.toggle('is-connected', !isSolo);
+        phoneModePill.classList.toggle('is-solo', isSolo);
+      }
+      if (phoneModeText) {
+        phoneModeText.textContent = isSolo ? '已离机 · 本机独立运行' : '已连接电脑 · 共享工作区';
+      }
+      if (phoneRunMeta) {
+        phoneRunMeta.textContent = isSolo ? '本机容器接管 · 零中断' : '同步执行 · 主工作区';
+      }
+      if (phoneSoloMsg) {
+        phoneSoloMsg.classList.toggle('is-visible', isSolo);
+      }
+      if (laptopSyncBadge) {
+        laptopSyncBadge.textContent = isSolo ? '已安全离机' : '已镜像至手机';
+        laptopSyncBadge.classList.toggle('ui-chip--detached', isSolo);
+      }
+      if (claspCaption) {
+        claspCaption.textContent = isSolo ? '咔吧 · 已离机' : '已连接 · 实时镜像';
+        claspCaption.classList.toggle('is-solo', isSolo);
+      }
+      if (claspToggle) {
+        claspToggle.setAttribute('aria-pressed', String(isSolo));
+        claspToggle.classList.toggle('is-solo', isSolo);
+      }
+      if (claspToggleLabel) {
+        claspToggleLabel.textContent = isSolo ? '重新连接' : '体验断开';
+      }
+    }
+  }
+
+  function applyMiniapps(p) {
+    if (!secMini) return;
+    const isMobile = window.innerWidth <= 720;
+    const layout = isMobile ? CLUTTER_LAYOUT_MOBILE : CLUTTER_LAYOUT;
+
+    // 0.00 - 0.28 clutter field poised
+    // 0.28 - 0.54 gather cleanly behind intact centered logo
+    // 0.52 - 0.78 4 app-grade mini-app cards bloom open
+    const gatherT = easeInOutCubic(smoothstep(0.24, 0.52, p));
+    const galleryT = easeOutCubic(smoothstep(0.50, 0.74, p));
+
+    // Title sequential dip (ZERO text overlap during transition)
+    const titleOut = smoothstep(0.38, 0.445, p);
+    const titleIn = smoothstep(0.49, 0.565, p);
+    if (miniTitleClutter) {
+      miniTitleClutter.style.opacity = (1 - titleOut).toFixed(3);
+      miniTitleClutter.style.transform = `translate3d(0, ${(-titleOut * 12).toFixed(2)}px, 0)`;
+    }
+    if (miniTitleClean) {
+      miniTitleClean.style.opacity = titleIn.toFixed(3);
+      miniTitleClean.style.transform = `translate3d(0, ${((1 - titleIn) * 12).toFixed(2)}px, 0)`;
+    }
+    if (miniLead) {
+      miniLead.style.opacity = smoothstep(0.48, 0.66, p).toFixed(3);
+    }
+
+    // Clutter chips glide along subtle curved arcs behind center intact Logo
+    clutterChips.forEach((chip, i) => {
+      const pos = layout[i % layout.length];
+      const stagger = (i % 5) * 0.025;
+      const localT = easeInOutCubic(clamp((gatherT - stagger) / (1 - stagger)));
+      const arc = Math.sin(localT * Math.PI) * (i % 2 === 0 ? -24 : 24);
+      const x = pos.x * (1 - localT);
+      const y = pos.y * (1 - localT) + arc;
+      const rot = pos.r * (1 - localT);
+      const sc = lerp(1, 0.42, localT);
+      const op = 1 - smoothstep(0.68, 0.98, localT);
+      chip.style.transform = `translate(-50%, -50%) translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) rotate(${rot.toFixed(2)}deg) scale(${sc.toFixed(4)})`;
+      chip.style.opacity = op.toFixed(3);
     });
 
-    // Clear manual Act 2 disconnect override once user scrolls into another act
-    if (p < 0.16 || p > 0.45) {
-      engine.resetSnapOverride();
+    // Intact center Logo appears to receive the chips, then quietly yields to gallery
+    if (miniCenterLogo) {
+      const enter = easeOutCubic(smoothstep(0.20, 0.36, p));
+      const exit = smoothstep(0.50, 0.64, p);
+      const pulse = Math.sin(clamp((p - 0.44) / 0.14) * Math.PI) * 0.08;
+      const sc = lerp(0.76, 1.0, enter) + pulse - exit * 0.16;
+      miniCenterLogo.style.opacity = (enter * (1 - exit)).toFixed(3);
+      miniCenterLogo.style.transform = `translate(-50%, -50%) scale(${sc.toFixed(4)})`;
     }
 
-    // ================================================================
-    // ACT 1: Arrival Headline & CTA (0.00 -> 0.095)
-    // ================================================================
-    const a1Out = smoothstep(0.042, 0.098, p);
-    const a1Alpha = 1 - a1Out;
-    setLayerVisible(act1Layer, a1Alpha);
-    if (act1Copy && a1Alpha > 0.01) {
-      act1Copy.style.transform = `translate3d(0, ${(a1Out * -44).toFixed(1)}px, 0) scale(${(1 - a1Out * 0.05).toFixed(3)})`;
+    // Gallery blooms outward from calm scale
+    if (miniGallery) {
+      miniGallery.style.opacity = galleryT.toFixed(3);
+      miniGallery.style.pointerEvents = galleryT > 0.35 ? 'auto' : 'none';
+      miniGallery.style.transform = `translate3d(0, ${((1 - galleryT) * 28).toFixed(2)}px, 0)`;
     }
-
-    // ================================================================
-    // ACT 2: DSH Workstation <-> Magnetic Bridge <-> Portable (0.20 -> 0.43)
-    // ================================================================
-    const a2In = smoothstep(0.195, 0.245, p);
-    const a2Out = smoothstep(0.39, 0.435, p);
-    const a2Alpha = a2In * (1 - a2Out);
-    setLayerVisible(act2Layer, a2Alpha);
-
-    const isDisc = engine.isDisconnected(p);
-    updateDisconnectUI(isDisc);
-
-    if (a2Alpha > 0.01) {
-      const enterSlide = (1 - easeOutCubic(a2In));
-      const exitScale = 1 - a2Out * 0.08;
-      const standT = isDisc ? clamp(Math.max(smoothstep(0.305, 0.375, p), lastDisconnectDom ? 1 : 0), 0, 1) : 0;
-      const snapFocus = isDisc ? (p > 0.305 ? smoothstep(0.305, 0.38, p) : 1) : 0;
-
-      if (act2Header) {
-        act2Header.style.transform = `translate3d(0, ${(enterSlide * 26 - a2Out * 24).toFixed(1)}px, 0)`;
+    maCards.forEach((card, idx) => {
+      const cT = easeOutCubic(smoothstep(0.50 + idx * 0.035, 0.72 + idx * 0.035, p));
+      if (!card.classList.contains('is-spotlight')) {
+        card.style.transform = `translate3d(0, ${((1 - cT) * 24).toFixed(2)}px, 0) scale(${lerp(0.92, 1, cT).toFixed(4)})`;
+      } else {
+        card.style.transform = '';
       }
-      if (act2Desktop) {
-        const dx = isMobile
-          ? 0
-          : (-enterSlide * 110 - snapFocus * 72);
-        const dy = isMobile
-          ? (-enterSlide * 40 - snapFocus * 58)
-          : (snapFocus * 18);
-        const sc = isMobile
-          ? (1 - snapFocus * 0.16) * exitScale
-          : (1 - snapFocus * 0.16) * exitScale;
-        act2Desktop.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
-        act2Desktop.style.opacity = clamp((1 - snapFocus * 0.62) * a2Alpha, 0, 1).toFixed(3);
-      }
-      if (act2Portable) {
-        // Compute exact dead-center shift relative to the arena so the freed device locks cleanly inside the orbital halo
-        const arena = act2Portable.parentElement;
-        const centerShiftX = arena
-          ? (arena.clientWidth * 0.5 - (act2Portable.offsetLeft + act2Portable.offsetWidth * 0.5))
-          : -w * 0.25;
-        const centerShiftY = arena
-          ? (arena.clientHeight * 0.5 - (act2Portable.offsetTop + act2Portable.offsetHeight * 0.5))
-          : -h * 0.14;
-        const px = isMobile ? 0 : (enterSlide * 110 + snapFocus * centerShiftX);
-        const py = isMobile ? (enterSlide * 40 + snapFocus * centerShiftY) : 0;
-        const sc = (1 + snapFocus * (isMobile ? 0.05 : 0.12)) * exitScale;
-        act2Portable.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
-        act2Portable.style.opacity = clamp(a2Alpha, 0, 1).toFixed(3);
-      }
-      if (act2Clasp) {
-        const claspScale = isDisc ? lerp(1.18, 0.92, clamp(standT, 0, 1)) : 1;
-        act2Clasp.style.transform = `translate3d(-50%, -50%, 0) scale(${claspScale.toFixed(3)})`;
-        act2Clasp.style.opacity = (a2Alpha * (isDisc ? (isMobile ? 0.15 : 0.28) : 1)).toFixed(3);
-      }
-    }
+      card.style.opacity = cT.toFixed(3);
+    });
 
-    // ================================================================
-    // ACT 3: Legacy Tool Clutter -> Vortex -> 4 Boutique Mini-Apps (0.41 -> 0.64)
-    // ================================================================
-    const a3In = smoothstep(0.41, 0.445, p);
-    const a3Out = smoothstep(0.595, 0.635, p);
-    const a3Alpha = a3In * (1 - a3Out);
-    setLayerVisible(act3Layer, a3Alpha);
-
-    if (a3Alpha > 0.01) {
-      // Phase A: Clutter visible & spiraling into center vortex
-      const pullT = smoothstep(0.455, 0.525, p);
-      const clutterAlpha = a3In * (1 - smoothstep(0.505, 0.535, p));
-      if (act3HeaderA) {
-        const ha = a3In * (1 - smoothstep(0.495, 0.525, p));
-        act3HeaderA.style.opacity = ha.toFixed(3);
-        act3HeaderA.style.transform = `translate3d(0, ${((1 - a3In) * 24 - pullT * 28).toFixed(1)}px, 0)`;
-      }
-      if (act3Clutter) {
-        act3Clutter.style.opacity = clutterAlpha.toFixed(3);
-        if (clutterAlpha > 0.01) {
-          for (let i = 0; i < clutterSpecs.length; i += 1) {
-            const sp = clutterSpecs[i];
-            const localPull = clamp((pullT - sp.delay) / (1 - sp.delay), 0, 1);
-            const e = easeInOutCubic(localPull);
-            const bob = Math.sin(timeSec * 1.4 + sp.bobPhase) * 6 * (1 - e);
-            const angleOffset = e * 2.1 * sp.spin;
-            const ox = sp.baseX * w * (1 - e);
-            const oy = sp.baseY * h * (1 - e) + bob;
-            const rx = ox * Math.cos(angleOffset) - oy * Math.sin(angleOffset);
-            const ry = ox * Math.sin(angleOffset) + oy * Math.cos(angleOffset);
-            const sc = 1 - e * 0.88;
-            const rot = sp.rot + e * 210 * sp.spin;
-            sp.el.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0) rotate(${rot.toFixed(1)}deg) scale(${sc.toFixed(3)})`;
-          }
-        }
-      }
-
-      // Phase B: 4 Independent-App-Grade Boutique Mini-Apps bloom out!
-      const showT = smoothstep(0.515, 0.562, p);
-      const showAlpha = showT * (1 - a3Out);
-      if (act3HeaderB) {
-        act3HeaderB.style.opacity = showAlpha.toFixed(3);
-        act3HeaderB.style.transform = `translate3d(0, ${((1 - showT) * 28 - a3Out * 20).toFixed(1)}px, 0)`;
-      }
-      if (act3Showcase) {
-        act3Showcase.style.opacity = showAlpha.toFixed(3);
-        act3Showcase.style.pointerEvents = showAlpha > 0.45 ? 'auto' : 'none';
-        miniCards.forEach((card, i) => {
-          const delay = i * 0.08;
-          const cardT = easeOutCubic(clamp((showT - delay) / (1 - delay), 0, 1));
-          const spreadFactor = 1 - cardT;
-          const dx = (i - 1.5) * -48 * spreadFactor;
-          const dy = 48 * spreadFactor + a3Out * -26;
-          const sc = lerp(0.76, 1, cardT) * (1 - a3Out * 0.06);
-          const isSpot = manualMiniAppHighlight && i === selectedMiniAppIdx;
-          card.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${(isSpot ? sc * 1.04 : sc).toFixed(3)})`;
-          card.classList.toggle('is-spotlight', isSpot);
-        });
-      }
-      if (act3Creator) {
-        act3Creator.style.opacity = showAlpha.toFixed(3);
-        act3Creator.style.pointerEvents = showAlpha > 0.45 ? 'auto' : 'none';
-        act3Creator.style.transform = `translate3d(0, ${((1 - showT) * 24).toFixed(1)}px, 0)`;
-      }
-    }
-
-    // ================================================================
-    // ACT 4: 3 Full-Screen Focused Workspace Panes (0.61 -> 0.80)
-    // ================================================================
-    const a4In = smoothstep(0.615, 0.648, p);
-    const a4Out = smoothstep(0.778, 0.812, p);
-    const a4Alpha = a4In * (1 - a4Out);
-    setLayerVisible(act4Layer, a4Alpha);
-
-    if (a4Alpha > 0.01) {
-      let autoSub = 0;
-      if (p >= 0.728) autoSub = 2;
-      else if (p >= 0.674) autoSub = 1;
-      const activeSub = manualAct4Tab !== null ? manualAct4Tab : autoSub;
-
-      if (act4Header) {
-        act4Header.style.transform = `translate3d(0, ${((1 - a4In) * 22 - a4Out * 22).toFixed(1)}px, 0)`;
-      }
-
-      act4Tabs.forEach((tab, i) => {
-        tab.classList.toggle('is-active', i === activeSub);
-        tab.setAttribute('aria-selected', i === activeSub ? 'true' : 'false');
-      });
-
-      act4Panes.forEach((pane, i) => {
-        const isCurrent = i === activeSub;
-        const offsetDir = i < activeSub ? -1 : i > activeSub ? 1 : 0;
-        pane.classList.toggle('is-current', isCurrent);
-        pane.style.opacity = isCurrent ? '1' : '0';
-        pane.style.pointerEvents = isCurrent && a4Alpha > 0.45 ? 'auto' : 'none';
-        const tx = isCurrent ? 0 : offsetDir * 56;
-        const sc = isCurrent ? 1 - a4Out * 0.06 : 0.94;
-        pane.style.transform = `translate3d(${tx}px, ${((1 - a4In) * 26).toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
-      });
-    } else if (manualAct4Tab !== null) {
-      manualAct4Tab = null;
-    }
-
-    // ================================================================
-    // ACT 5: Convergence -> Real Logo -> Clicks into Sculpted Phone (0.79 -> 1.00)
-    // ================================================================
-    const a5In = smoothstep(0.79, 0.83, p);
-    setLayerVisible(act5Layer, a5In);
-
-    if (a5In > 0.01) {
-      // Phase headline fades out once phone rises (keep -50% horizontal centering!)
-      if (act5Header) {
-        const hAlpha = smoothstep(0.80, 0.84, p) * (1 - smoothstep(0.905, 0.935, p));
-        act5Header.style.opacity = hAlpha.toFixed(3);
-        act5Header.style.transform = `translate3d(-50%, ${((1 - smoothstep(0.80, 0.84, p)) * 22).toFixed(1)}px, 0)`;
-      }
-
-      // Dedicated sharp foreground flying Logo arcing IN FRONT of phone screen on 3D parabola
-      if (act5FlyingLogo) {
-        const diveT = smoothstep(0.904, 0.968, p);
-        const flyVis = smoothstep(0.896, 0.912, p) * (1 - smoothstep(0.964, 0.978, p));
-        const startSz = Math.min(isMobile ? 195 : 265, Math.min(w, h) * 0.32);
-        const targetSz = isMobile ? 70 : 86;
-        const startY = -h * 0.045;
-        const endY = -18;
-        const e = easeInOutCubic(diveT);
-        const curSz = lerp(startSz, targetSz, e);
-        const curX = Math.sin(diveT * Math.PI) * (isMobile ? 22 : 68);
-        const curY = lerp(startY, endY, e) - Math.sin(diveT * Math.PI) * (isMobile ? 70 : 112);
-        const tiltDeg = Math.sin(diveT * Math.PI) * 14;
-        act5FlyingLogo.style.opacity = flyVis.toFixed(3);
-        act5FlyingLogo.style.transform = `translate3d(calc(-50% + ${curX.toFixed(1)}px), calc(-50% + ${curY.toFixed(1)}px), 0) scale(${(curSz / 180).toFixed(3)}) rotate(${tiltDeg.toFixed(1)}deg)`;
-      }
-
-      // Minimal sculpted smartphone glides up from depth right beneath the converging Logo
-      const phoneRise = easeOutCubic(smoothstep(0.885, 0.945, p));
-      const landImpact = Math.sin(clamp((p - 0.962) / 0.032, 0, 1) * Math.PI);
-      const phoneBounceY = landImpact * 11;
-      const phoneAlpha = smoothstep(0.885, 0.925, p);
-
-      if (act5Phone) {
-        const py = (1 - phoneRise) * (isMobile ? 210 : 280) + phoneBounceY;
-        const rotX = (1 - phoneRise) * 16;
-        const sc = lerp(0.84, 1.0, phoneRise) - landImpact * 0.025;
-        act5Phone.style.opacity = phoneAlpha.toFixed(3);
-        act5Phone.style.transform = `translate3d(-50%, calc(-50% + ${py.toFixed(1)}px), 0) perspective(1100px) rotateX(${rotX.toFixed(2)}deg) scale(${sc.toFixed(3)})`;
-      }
-
-      // Screen wake glow illuminates gently the moment Logo clicks inside!
-      const wakeT = smoothstep(0.955, 0.985, p);
-      if (act5ScreenGlow) {
-        act5ScreenGlow.style.opacity = wakeT.toFixed(3);
-      }
-
-      // Real GrassBag App Icon clicks into place as the sole home icon
-      if (act5AppIcon) {
-        const iconOn = smoothstep(0.958, 0.976, p);
-        const iconPop = iconOn > 0 ? lerp(0.88, 1.0, easeOutCubic(iconOn)) + landImpact * 0.06 : 0.8;
-        act5AppIcon.style.opacity = iconOn.toFixed(3);
-        act5AppIcon.style.transform = `scale(${iconPop.toFixed(3)})`;
-      }
-
-      // Closing iconic headline: "一个 GrassBag，就够了。"
-      if (act5Outro) {
-        const outroT = easeOutCubic(smoothstep(0.955, 0.988, p));
-        act5Outro.style.opacity = outroT.toFixed(3);
-        act5Outro.style.transform = `translate3d(-50%, ${((1 - outroT) * 26).toFixed(1)}px, 0)`;
-      }
+    if (creatorDock) {
+      const dockT = smoothstep(0.62, 0.80, p);
+      creatorDock.style.opacity = dockT.toFixed(3);
+      creatorDock.style.transform = `translate3d(0, ${((1 - dockT) * 18).toFixed(2)}px, 0)`;
+      creatorDock.style.pointerEvents = dockT > 0.4 ? 'auto' : 'none';
     }
   }
 
-  function frame(ts) {
+  function applyWorkbench(p) {
+    if (!secWb || !onWbAutoTab) return;
+    if (Date.now() < wbManualLockUntil) return;
+    if (p < 0.34) onWbAutoTab(0);
+    else if (p < 0.68) onWbAutoTab(1);
+    else onWbAutoTab(2);
+  }
+
+  function applyFinale(p) {
+    if (!secFinale) return;
+    const isMobile = window.innerWidth <= 720;
+    const layout = isMobile ? GATHER_LAYOUT_MOBILE : GATHER_LAYOUT;
+
+    // 0.00 - 0.44: 7 miniature UI cards smoothly gather behind intact centered Logo
+    // 0.42 - 0.74: titanium phone rises gracefully into optical center
+    // 0.48 - 0.82: intact Logo arcs smoothly down, scaling to authentic home-screen icon size
+    // 0.82 - 1.00: calm outro caption settles underneath
+    const gatherT = easeInOutCubic(smoothstep(0.06, 0.44, p));
+    const phoneRiseT = easeOutCubic(smoothstep(0.40, 0.72, p));
+    const logoLandT = easeInOutCubic(smoothstep(0.48, 0.80, p));
+    const logoSettleBounce = Math.sin(clamp((p - 0.76) / 0.1) * Math.PI) * 0.035;
+    const outroT = easeOutCubic(smoothstep(0.78, 0.94, p));
+
+    if (finaleHeader) {
+      const hFade = 1 - smoothstep(0.38, 0.56, p);
+      finaleHeader.style.opacity = hFade.toFixed(3);
+      finaleHeader.style.transform = `translate3d(-50%, ${(-smoothstep(0.38, 0.56, p) * 20).toFixed(2)}px, 0)`;
+    }
+
+    gatherCards.forEach((card, i) => {
+      const pos = layout[i % layout.length];
+      const arc = Math.sin(gatherT * Math.PI) * (i % 2 === 0 ? -22 : 22);
+      const x = pos.x * (1 - gatherT);
+      const y = pos.y * (1 - gatherT) + arc;
+      const rot = pos.r * (1 - gatherT);
+      const sc = lerp(1, 0.45, gatherT);
+      const op = 1 - smoothstep(0.68, 0.98, gatherT);
+      card.style.transform = `translate(-50%, -50%) translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) rotate(${rot.toFixed(2)}deg) scale(${sc.toFixed(4)})`;
+      card.style.opacity = op.toFixed(3);
+    });
+
+    // Optical center for device-phone.webp (516x900 crop: body center x=42.64%, y=45.33% for screen!)
+    let phoneOffsetY = 0;
+    let phoneScale = 1;
+    let phoneWidth = 300;
+    if (finalePhone) {
+      phoneWidth = finalePhone.offsetWidth || 300;
+      phoneOffsetY = lerp(isMobile ? 160 : 210, isMobile ? -12 : -18, phoneRiseT);
+      phoneScale = lerp(0.88, 1.0, phoneRiseT);
+      finalePhone.style.opacity = phoneRiseT.toFixed(3);
+      // Use -42.64% horizontally to align exact phone SCREEN dead-center!
+      finalePhone.style.transform = `translate(-42.64%, -45.33%) translate3d(0, ${phoneOffsetY.toFixed(2)}px, 0) scale(${phoneScale.toFixed(4)})`;
+    }
+
+    if (finaleLogoFlight) {
+      // Exact screen height is phoneWidth * (900/516) * 0.769; target icon sits cleanly above GrassBag label
+      const targetScale = Math.max(0.56, Math.min(0.72, (phoneWidth * 0.235) / 96));
+      const sc = lerp(1.04, targetScale, logoLandT) + logoSettleBounce;
+      const arcY = -Math.sin(logoLandT * Math.PI) * 52;
+      const endY = (isMobile ? -12 : -18) - 8;
+      const y = lerp(-8, endY, logoLandT) + arcY;
+      finaleLogoFlight.style.opacity = '1';
+      finaleLogoFlight.style.transform = `translate(-50%, -50%) translate3d(0, ${y.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`;
+    }
+
+    if (wpAppLabel) {
+      wpAppLabel.classList.toggle('is-visible', p >= 0.78);
+    }
+
+    if (finaleOutro) {
+      finaleOutro.style.opacity = outroT.toFixed(3);
+      finaleOutro.style.transform = `translate3d(-50%, ${((1 - outroT) * 18).toFixed(2)}px, 0)`;
+    }
+  }
+
+  function updateNav() {
+    if (nav) {
+      nav.classList.toggle('is-scrolled', currentY > 24);
+    }
+    const probe = currentY + window.innerHeight * 0.42;
+    let activeId = '';
+    for (const el of [secHandoff, secMini, secWb, document.getElementById('act-download')]) {
+      if (!el) continue;
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      if (probe >= top) activeId = el.id;
+    }
+    navLinks.forEach((a) => {
+      a.classList.toggle('is-active', a.getAttribute('href') === `#${activeId}`);
+    });
+  }
+
+  let lastTs = performance.now();
+
+  function renderFrame(ts) {
     const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
 
-    targetP = computeScrollProgress();
-    if (reduceMotion) {
-      smoothP = targetP;
-      smoothPX = pointerX;
-      smoothPY = pointerY;
+    targetY = window.scrollY;
+    const damp = prefersReducedMotion ? 1 : 1 - Math.exp(-dt * 11);
+    currentY = lerp(currentY, targetY, damp);
+    if (Math.abs(targetY - currentY) < 0.25) currentY = targetY;
+
+    applyHero(sectionProgress(secHero, currentY));
+    applyHandoff(sectionProgress(secHandoff, currentY), dt);
+    applyMiniapps(sectionProgress(secMini, currentY));
+    applyWorkbench(sectionProgress(secWb, currentY));
+    applyFinale(sectionProgress(secFinale, currentY));
+    updateNav();
+
+    const stillMoving =
+      Math.abs(targetY - currentY) >= 0.25 ||
+      (claspOverrideActive && Math.abs(claspOverrideTarget - claspOverrideVal) > 0.002);
+
+    if (stillMoving) {
+      rafId = requestAnimationFrame(renderFrame);
     } else {
-      // Smooth critically damped scroll scrubbing: buttery on wheel/trackpad, settles ~99% in <380ms
-      const k = 12.2;
-      const factor = 1 - Math.exp(-dt * k);
-      smoothP += (targetP - smoothP) * factor;
-      if (Math.abs(targetP - smoothP) < 0.00015) smoothP = targetP;
-
-      const pk = 1 - Math.exp(-dt * 8.0);
-      smoothPX += (pointerX - smoothPX) * pk;
-      smoothPY += (pointerY - smoothPY) * pk;
-    }
-
-    const timeSec = ts / 1000;
-    engine.render({
-      p: smoothP,
-      pointerX: smoothPX,
-      pointerY: smoothPY,
-    });
-    updateDOM(smoothP, timeSec);
-
-    requestAnimationFrame(frame);
-  }
-
-  // Interactive Act 2 SNAP / Reconnect button
-  if (act2ActionBtn) {
-    act2ActionBtn.addEventListener('click', () => {
-      const nextDisc = !engine.isDisconnected(smoothP);
-      engine.triggerSnapFeedback(nextDisc);
-      updateDisconnectUI(nextDisc);
-    });
-  }
-
-  // Interactive Act 3 One-Sentence Creator Bar & Mini-App Demos
-  function activateMiniApp(idx, msg) {
-    selectedMiniAppIdx = idx;
-    manualMiniAppHighlight = true;
-    miniCards.forEach((c, i) => {
-      c.classList.toggle('is-spotlight', i === idx);
-      if (i === idx) {
-        c.classList.remove('is-building');
-        void c.offsetWidth;
-        c.classList.add('is-building');
-      }
-    });
-    promptChips.forEach((chip, i) => chip.classList.toggle('is-active', i === idx));
-    if (creatorToast && msg) {
-      creatorToast.textContent = msg;
-      creatorToast.classList.add('is-visible');
-      clearTimeout(activateMiniApp._t);
-      activateMiniApp._t = setTimeout(() => creatorToast.classList.remove('is-visible'), 2800);
+      rafId = null;
     }
   }
 
-  promptChips.forEach((chip, i) => {
-    chip.addEventListener('click', () => {
-      const prompt = chip.dataset.prompt || chip.textContent.trim();
-      if (creatorInput) creatorInput.value = prompt;
-      activateMiniApp(i, `已即时构建「${chip.dataset.app || '精品小程序'}」`);
-    });
-  });
+  function requestRender() {
+    if (rafId == null) {
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(renderFrame);
+    }
+  }
 
-  if (creatorBuildBtn && creatorInput) {
-    const runCreate = () => {
-      const txt = creatorInput.value.trim();
-      if (!txt) {
-        activateMiniApp((selectedMiniAppIdx + 1) % miniCards.length, '已切换预览下一款小程序');
-        return;
-      }
-      let targetIdx = 0;
-      if (/书|读|摘|笔记|金句/.test(txt)) targetIdx = 1;
-      else if (/习惯|打卡|早睡|运动|连胜/.test(txt)) targetIdx = 2;
-      else if (/账|花|钱|预算|消费/.test(txt)) targetIdx = 3;
-      const names = ['澄息 · 番茄专注', '拾页 · 书摘卡片', '脉搏 · 习惯打卡', '微账 · 极简记账'];
-      activateMiniApp(targetIdx, `已生成：${names[targetIdx]}`);
-    };
-    creatorBuildBtn.addEventListener('click', runCreate);
-    creatorInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        runCreate();
-      }
+  // Interactive clasp button
+  if (claspToggle) {
+    claspToggle.addEventListener('click', () => {
+      const nextSolo = lastHandoffSolo === null ? true : !lastHandoffSolo;
+      claspOverrideActive = true;
+      claspOverrideVal = lastHandoffSolo ? 1 : 0;
+      claspOverrideTarget = nextSolo ? 1 : 0;
+      requestRender();
     });
   }
 
-  // Mini-App #1 live focus timer toggle
-  const focusBtn = document.getElementById('mini-focus-toggle');
-  const focusTime = document.getElementById('mini-focus-clock');
-  const focusRing = document.getElementById('mini-focus-ring');
-  if (focusBtn && focusTime) {
-    let timerRunning = false;
-    let remaining = 25 * 60;
-    let timerId = null;
-    focusBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      timerRunning = !timerRunning;
-      focusBtn.textContent = timerRunning ? '暂停专注' : '继续专注';
-      if (timerRunning) {
-        timerId = setInterval(() => {
-          remaining = Math.max(0, remaining - 1);
-          const mm = String(Math.floor(remaining / 60)).padStart(2, '0');
-          const ss = String(remaining % 60).padStart(2, '0');
-          focusTime.textContent = `${mm}:${ss}`;
-          if (focusRing) {
-            const prog = remaining / (25 * 60);
-            focusRing.style.strokeDashoffset = String((1 - prog) * 264);
-          }
-        }, 1000);
-      } else {
-        clearInterval(timerId);
-      }
-    });
-  }
-
-  // Mini-App #2 quote switcher
-  const quotes = [
-    { text: '秩序不是把东西藏起来，而是让每次伸手都恰到好处。', src: '《工具与手艺》· P.42' },
-    { text: '好工具从不催促你，只在你需要的那一刻安静就位。', src: '《器物笔记》· P.118' },
-    { text: '删去多余的壳，留下的才是值得反复打开的日常。', src: '《减法练习》· P.73' },
-  ];
-  let qIdx = 0;
-  const quoteBtn = document.getElementById('mini-quote-next');
-  const quoteText = document.getElementById('mini-quote-text');
-  const quoteSrc = document.getElementById('mini-quote-src');
-  if (quoteBtn && quoteText && quoteSrc) {
-    quoteBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      qIdx = (qIdx + 1) % quotes.length;
-      quoteText.textContent = quotes[qIdx].text;
-      quoteSrc.textContent = quotes[qIdx].src;
-    });
-  }
-
-  // Mini-App #3 habit dot toggles
-  const habitDots = Array.from(document.querySelectorAll('.habit-dot'));
-  const habitStreak = document.getElementById('mini-habit-streak');
-  habitDots.forEach((dot) => {
-    dot.addEventListener('click', (e) => {
-      e.stopPropagation();
-      dot.classList.toggle('is-done');
-      if (habitStreak) {
-        const doneCount = habitDots.filter((d) => d.classList.contains('is-done')).length;
-        habitStreak.textContent = `已完成 ${doneCount} 格`;
-      }
-    });
-  });
-
-  // Mini-App #4 quick expense add
-  const expenseBtn = document.getElementById('mini-expense-add');
-  const expenseTotal = document.getElementById('mini-expense-total');
-  let balance = 4280;
-  if (expenseBtn && expenseTotal) {
-    expenseBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      balance += 18;
-      expenseTotal.textContent = `¥${balance.toLocaleString('en-US')}.00`;
-    });
-  }
-
-  // Act 4 switcher tabs
-  act4Tabs.forEach((tab, i) => {
-    tab.addEventListener('click', () => {
-      manualAct4Tab = i;
-      updateDOM(smoothP, performance.now() / 1000);
-    });
-  });
-
-  // Chapter rail jump navigation
-  const chapterAnchors = [0.0, 0.285, 0.565, 0.695, 0.985, 1.0];
-  chapterDots.forEach((dot, i) => {
-    dot.addEventListener('click', () => {
-      if (i === 5) {
-        const dl = document.getElementById('downloads');
-        if (dl) dl.scrollIntoView({ behavior: 'smooth' });
-        return;
-      }
-      const scrollable = Math.max(1, theater.offsetHeight - window.innerHeight);
-      const y = theater.offsetTop + scrollable * chapterAnchors[i];
-      window.scrollTo({ top: y, behavior: 'smooth' });
-    });
-  });
-
-  // Nav anchor smooth jumping directly into exact film keyframes
-  document.querySelectorAll('[data-film-jump]').forEach((link) => {
-    link.addEventListener('click', (e) => {
-      const val = parseFloat(link.dataset.filmJump);
-      if (!Number.isFinite(val)) return;
-      e.preventDefault();
-      const scrollable = Math.max(1, theater.offsetHeight - window.innerHeight);
-      window.scrollTo({ top: theater.offsetTop + scrollable * val, behavior: 'smooth' });
-    });
-  });
-
-  // Clear manual Act 4 tab when scrolling meaningfully
+  // Scrolling releases any manual clasp toggle so timeline stays natural
   window.addEventListener('scroll', () => {
-    const now = performance.now();
-    if (now - lastUserScrollTs > 120) {
-      manualAct4Tab = null;
+    targetY = window.scrollY;
+    if (claspOverrideActive && Math.abs(targetY - currentY) > 18) {
+      claspOverrideActive = false;
     }
-    lastUserScrollTs = now;
+    requestRender();
   }, { passive: true });
 
   window.addEventListener('resize', () => {
-    engine.resize();
+    currentY = window.scrollY;
+    targetY = window.scrollY;
+    requestRender();
   }, { passive: true });
 
-  window.addEventListener('pointermove', (e) => {
-    pointerX = e.clientX / Math.max(1, window.innerWidth);
-    pointerY = e.clientY / Math.max(1, window.innerHeight);
-  }, { passive: true });
-
-  document.addEventListener('gb-theme-change', (e) => {
-    engine.setTheme(e.detail && e.detail.theme === 'light' ? 'light' : 'dark');
-  });
-
-  // Safe read-only diagnostic helper for deterministic storyboard verification
-  window.__gbScrollToProgress = function (prog) {
-    const clamped = clamp(Number(prog) || 0, 0, 1);
-    const scrollable = Math.max(1, theater.offsetHeight - window.innerHeight);
-    window.scrollTo({ top: theater.offsetTop + scrollable * clamped, behavior: 'instant' });
-    targetP = clamped;
-    smoothP = clamped;
-    engine.resetSnapOverride();
-    engine.render({ p: smoothP, pointerX: 0.5, pointerY: 0.4 });
-    updateDOM(smoothP, performance.now() / 1000);
+  // Expose tiny bridge for app.js & deterministic verification snap
+  window.__gbChoreography = {
+    registerWorkbenchAutoTab(fn) {
+      onWbAutoTab = fn;
+    },
+    lockWorkbenchAutoTab(ms = 6000) {
+      wbManualLockUntil = Date.now() + ms;
+    },
+    snap() {
+      currentY = window.scrollY;
+      targetY = window.scrollY;
+      if (claspOverrideActive) claspOverrideVal = claspOverrideTarget;
+      applyHero(sectionProgress(secHero, currentY));
+      applyHandoff(sectionProgress(secHandoff, currentY), 0.016);
+      applyMiniapps(sectionProgress(secMini, currentY));
+      applyWorkbench(sectionProgress(secWb, currentY));
+      applyFinale(sectionProgress(secFinale, currentY));
+      updateNav();
+    },
+    setClaspDisconnected(flag) {
+      claspOverrideActive = true;
+      claspOverrideTarget = flag ? 1 : 0;
+      claspOverrideVal = flag ? 1 : 0;
+      this.snap();
+    },
   };
 
-  requestAnimationFrame(frame);
+  // Initial paint
+  requestRender();
 })();

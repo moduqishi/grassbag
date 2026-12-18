@@ -36,6 +36,85 @@ class _IoLivePortLoopbackProxy implements LivePortLoopbackProxy {
   }
 }
 
+const int livePortProxyMaxRequestBodyBytes = 16 * 1024 * 1024;
+
+final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
+
+String _decodePercentAscii(String input) {
+  return input.replaceAllMapped(RegExp(r'%([0-9A-Fa-f]{2})'), (m) {
+    final code = int.tryParse(m.group(1)!, radix: 16);
+    if (code == null) return m.group(0)!;
+    return String.fromCharCode(code);
+  });
+}
+
+/// Normalizes a post-bootstrap redirect target into a safe same-origin path with a
+/// single leading `/`, preventing protocol-relative (`//`, `/\`) open redirects and
+/// header/URL control-character injection.
+String sanitizeLoopbackRedirectTarget(String rawRest, {String? rawQuery}) {
+  final decodedRest = _decodePercentAscii(rawRest);
+  if (rawRest.isEmpty ||
+      !rawRest.startsWith('/') ||
+      rawRest.startsWith('//') ||
+      decodedRest.startsWith('//') ||
+      rawRest.contains(r'\') ||
+      decodedRest.contains(r'\') ||
+      _controlCharsPattern.hasMatch(rawRest) ||
+      _controlCharsPattern.hasMatch(decodedRest)) {
+    return '/';
+  }
+  final decodedQuery = rawQuery != null ? _decodePercentAscii(rawQuery) : null;
+  final safeQuery = rawQuery != null &&
+          rawQuery.isNotEmpty &&
+          !_controlCharsPattern.hasMatch(rawQuery) &&
+          !_controlCharsPattern.hasMatch(decodedQuery!)
+      ? rawQuery
+      : null;
+  final candidate = safeQuery != null ? '$rawRest?$safeQuery' : rawRest;
+  final parsed = Uri.tryParse(candidate);
+  if (parsed == null || parsed.hasScheme || parsed.hasAuthority) {
+    return '/';
+  }
+  return candidate;
+}
+
+Future<void> _rejectPayloadTooLarge(HttpRequest req) async {
+  req.response.statusCode = HttpStatus.requestEntityTooLarge;
+  req.response.persistentConnection = false;
+  req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+  req.response.headers.set(HttpHeaders.connectionHeader, 'close');
+  req.response.contentLength = 0;
+  try {
+    final socket = await req.response.detachSocket(writeHeaders: true);
+    await socket.flush();
+    // Graceful half-close (RFC 7230 §6.6): drain any already-in-flight request bytes
+    // briefly while closing the write side so the peer reliably reads 413 instead of TCP RST.
+    var cleaned = false;
+    late final StreamSubscription<Uint8List> sub;
+    Timer? guard;
+    void cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      guard?.cancel();
+      unawaited(sub.cancel());
+      socket.destroy();
+    }
+
+    sub = socket.listen(
+      (_) {},
+      onError: (_) => cleanup(),
+      onDone: cleanup,
+      cancelOnError: true,
+    );
+    guard = Timer(const Duration(seconds: 2), cleanup);
+    await socket.close();
+  } catch (_) {
+    try {
+      await req.response.close();
+    } catch (_) {}
+  }
+}
+
 bool _hasValidLoopbackCookie(HttpRequest req, String secretToken) {
   for (final c in req.cookies) {
     if (c.name == '__gb_lp' && c.value == secretToken) return true;
@@ -77,7 +156,10 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
           final rest = reqPath.length > bootstrapPath.length
               ? reqPath.substring(bootstrapPath.length)
               : '/';
-          final redirectTarget = req.uri.hasQuery ? '$rest?${req.uri.query}' : rest;
+          final redirectTarget = sanitizeLoopbackRedirectTarget(
+            rest,
+            rawQuery: req.uri.hasQuery ? req.uri.query : null,
+          );
           req.response.statusCode = HttpStatus.found;
           req.response.headers.add(HttpHeaders.setCookieHeader, cookieHeader);
           req.response.headers.set(HttpHeaders.locationHeader, redirectTarget);
@@ -107,12 +189,68 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
 
         Uint8List? bodyBytes;
         if (req.method != 'GET' && req.method != 'HEAD') {
-          final builder = BytesBuilder(copy: false);
-          await for (final chunk in req) {
-            builder.add(chunk);
-            if (builder.length > 16 * 1024 * 1024) break;
+          if (req.contentLength > livePortProxyMaxRequestBodyBytes) {
+            await _rejectPayloadTooLarge(req);
+            return;
           }
-          bodyBytes = builder.takeBytes();
+          final bodyCompleter = Completer<Uint8List?>();
+          final drainCompleter = Completer<void>();
+          final builder = BytesBuilder(copy: false);
+          var totalBytes = 0;
+          var exceededLimit = false;
+          late final StreamSubscription<Uint8List> reqSub;
+          reqSub = req.listen(
+            (chunk) {
+              if (exceededLimit) return;
+              totalBytes += chunk.length;
+              if (totalBytes > livePortProxyMaxRequestBodyBytes) {
+                exceededLimit = true;
+                builder.clear();
+                if (!bodyCompleter.isCompleted) {
+                  bodyCompleter.complete(null);
+                }
+                return;
+              }
+              builder.add(chunk);
+            },
+            onError: (Object err, StackTrace st) {
+              if (!drainCompleter.isCompleted) drainCompleter.complete();
+              if (!bodyCompleter.isCompleted) {
+                if (exceededLimit) {
+                  bodyCompleter.complete(null);
+                } else {
+                  bodyCompleter.completeError(err, st);
+                }
+              }
+            },
+            onDone: () {
+              if (!drainCompleter.isCompleted) drainCompleter.complete();
+              if (!bodyCompleter.isCompleted) {
+                bodyCompleter.complete(exceededLimit ? null : builder.takeBytes());
+              }
+            },
+            cancelOnError: true,
+          );
+          final collected = await bodyCompleter.future;
+          if (exceededLimit) {
+            req.response.statusCode = HttpStatus.requestEntityTooLarge;
+            req.response.persistentConnection = false;
+            req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+            req.response.headers.set(HttpHeaders.connectionHeader, 'close');
+            req.response.contentLength = 0;
+            await req.response.flush();
+            // Briefly discard remaining in-flight bytes (up to 500ms) before closing so
+            // the client reliably receives the 413 response instead of a premature TCP RST.
+            final drainTimer = Timer(const Duration(milliseconds: 500), () {
+              if (!drainCompleter.isCompleted) drainCompleter.complete();
+            });
+            await drainCompleter.future;
+            drainTimer.cancel();
+            unawaited(reqSub.cancel());
+            await req.response.close();
+            return;
+          }
+          bodyBytes = collected;
         }
 
         final proxied = await client.proxyPreviewHttp(

@@ -529,6 +529,20 @@ extension AgentKernelPortHelpers on AgentKernelPort {
   String get subagentExtensionId =>
       settingsPort.namespaceFor(SettingsDomain.subagent);
 
+  /// Concrete settings namespace identifier storing conversation preferences
+  /// (such as streaming busy-enter behavior).
+  String get conversationSettingsNamespace =>
+      settingsPort.namespaceFor(SettingsDomain.conversation);
+
+  /// Resolves the normalized streaming busy-enter mode (`'steer'` or `'queue'`)
+  /// from a conversation preferences settings payload.
+  String resolveConversationBusyEnterMode(
+    Map<String, dynamic>? settingsValue,
+  ) {
+    final raw = settingsValue?['busyEnter']?.toString().trim().toLowerCase();
+    return raw == 'steer' ? 'steer' : 'queue';
+  }
+
   /// Short display name for the active kernel runtime.
   String get kernelShortName => descriptor.effectiveShortName;
 

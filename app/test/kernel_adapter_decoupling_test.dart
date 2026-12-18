@@ -30,6 +30,7 @@ import 'package:grassbag/state/app_state.dart'
         appProvider;
 import 'package:grassbag/state/dsh_catalog.dart' as compat_catalog;
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/chat/composer_bar.dart';
 import 'package:grassbag/ui/chat/turn_process_widget.dart';
 import 'package:grassbag/ui/features/plugin_detail_page.dart';
 import 'package:grassbag/ui/sdui/schemastery_form.dart';
@@ -1439,16 +1440,135 @@ void main() {
       expect(find.textContaining('dsh-gbridge'), findsNothing);
       expect(tester.takeException(), isNull);
     });
+
+    test('AgentKernelPortHelpers resolves conversationSettingsNamespace & busyEnterMode for DSH and custom kernels (A7)', () {
+      const AgentKernelPort dshPort = DshKernelAdapter.instance;
+      expect(dshPort.conversationSettingsNamespace, 'ui-conversation');
+      expect(dshPort.resolveConversationBusyEnterMode({'busyEnter': 'steer'}), 'steer');
+      expect(dshPort.resolveConversationBusyEnterMode({'busyEnter': ' STEER '}), 'steer');
+      expect(dshPort.resolveConversationBusyEnterMode({'busyEnter': 'queue'}), 'queue');
+      expect(dshPort.resolveConversationBusyEnterMode({'busyEnter': 'unknown'}), 'queue');
+      expect(dshPort.resolveConversationBusyEnterMode(const {}), 'queue');
+      expect(dshPort.resolveConversationBusyEnterMode(null), 'queue');
+
+      const AgentKernelPort altPort = _MockAltKernelAdapter();
+      expect(altPort.conversationSettingsNamespace, 'alt-conversation');
+      expect(altPort.resolveConversationBusyEnterMode({'busyEnter': 'steer'}), 'steer');
+      expect(altPort.resolveConversationBusyEnterMode({'busyEnter': 'queue'}), 'queue');
+    });
+
+    testWidgets('ChatComposerDock send-orb long-press menu reads busyEnter from active kernel conversation namespace (A7)', (tester) async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      GrassBagStorage.instance.resetCacheForTest();
+      GrassBagController.disableAutoAppUpdateCheck = true;
+
+      final container = ProviderContainer();
+      final textCtrl = GrassBagComposerTextController(text: '继续补充需求');
+      final focusNode = FocusNode();
+      addTearDown(() {
+        focusNode.dispose();
+        textCtrl.dispose();
+        container.dispose();
+      });
+
+      final ctrl = container.read(appProvider.notifier);
+      ctrl.setGlassTier(GrassBagGlassTier.solid);
+      ctrl.state = ctrl.state.copyWith(
+        kernel: const _MockAltKernelAdapter(),
+        connectionPhase: ConnectionPhase.connected,
+        isStreaming: true,
+        hosts: [
+          ctrl.state.localHost.copyWith(online: true, bridged: true, dshVersion: '1.4.0-alt'),
+        ],
+        activeHostId: 'local',
+        // Deliberately populate ONLY the custom kernel's conversation namespace ('alt-conversation'),
+        // NOT 'ui-conversation', to prove composer_bar.dart delegates to AgentKernelPort.
+        dshNamespaces: const [
+          DshSettingsNamespace(
+            ns: 'alt-conversation',
+            title: 'Alt Conversation',
+            group: 'core',
+            subtitle: '',
+            schema: {},
+            value: {'busyEnter': 'steer'},
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: true),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: ChatComposerDock(
+                    controller: textCtrl,
+                    focusNode: focusNode,
+                    onOpenTerminal: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Long-press Send orb while streaming with text -> reflects 'steer' from 'alt-conversation'
+      await tester.longPress(find.byKey(const ValueKey('composer-action-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('生成中发送方式'), findsOneWidget);
+      expect(find.text('默认点按改为排队'), findsOneWidget);
+      expect(find.text('默认点按改为插话'), findsNothing);
+
+      // Dismiss menu, switch 'alt-conversation' to 'queue', and verify reflection updates
+      await tester.tapAt(const Offset(20, 40));
+      await tester.pumpAndSettle();
+      expect(find.text('生成中发送方式'), findsNothing);
+
+      ctrl.state = ctrl.state.copyWith(
+        dshNamespaces: const [
+          DshSettingsNamespace(
+            ns: 'alt-conversation',
+            title: 'Alt Conversation',
+            group: 'core',
+            subtitle: '',
+            schema: {},
+            value: {'busyEnter': 'queue'},
+          ),
+        ],
+      );
+      await tester.pumpAndSettle();
+
+      await tester.longPress(find.byKey(const ValueKey('composer-action-btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('生成中发送方式'), findsOneWidget);
+      expect(find.text('默认点按改为插话'), findsOneWidget);
+      expect(find.text('默认点按改为排队'), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+    });
   });
 
-  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4 + R4-A5 + R5-A6)', () {
-    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) + Phase 4 (R4-A5) + Phase 5 (R5-A6) guarded files:
-    /// kernel-agnostic contracts, core state/models, settings/model UI, sheets,
-    /// presets/plugin detail, web auth, inbox, diagnostics, turn_process_widget,
-    /// native_bridge, and settings_page.
+  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4 + R4-A5 + R5-A6 + A7)', () {
+    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) + Phase 4 (R4-A5) + Phase 5 (R5-A6) + Final (A7)
+    /// guarded files: kernel-agnostic contracts, core state/models, settings/model UI,
+    /// sheets, presets/plugin detail, web auth, inbox, diagnostics, turn_process_widget,
+    /// native_bridge, settings_page, and composer_bar.
     ///
-    /// Remaining follow-up files (Rule 5 allowlist compressed to 1 entry):
-    ///   - [ ] `lib/ui/chat/composer_bar.dart`
+    /// Rule 5 allowlist cleared to 0 entries (A7 historic milestone):
+    ///   - [x] `lib/ui/chat/composer_bar.dart`
     ///   - [x] `lib/ui/settings/settings_page.dart`
     ///   - [x] `lib/ui/chat/turn_process_widget.dart`
     ///   - [x] `lib/services/native_bridge.dart`
@@ -1470,6 +1590,7 @@ void main() {
       'lib/ui/settings/dsh_settings_sheets.dart',
       'lib/ui/common/grassbag_sheets.dart',
       'lib/ui/common/pending_inbox_sheet.dart',
+      'lib/ui/chat/composer_bar.dart',
       'lib/ui/chat/turn_process_widget.dart',
       'lib/ui/features/presets_manager_page.dart',
       'lib/ui/features/plugin_detail_page.dart',
@@ -1528,7 +1649,7 @@ void main() {
       }
     });
 
-    test('kernel contracts and decoupled Phase 2/3/4/5 UI/service/model files never import concrete DSH adapters', () {
+    test('kernel contracts and decoupled Phase 2/3/4/5/A7 UI/service/model files never import concrete DSH adapters', () {
       for (final relPath in const [
         'lib/kernel/agent_kernel_port.dart',
         'lib/kernel/kernel_models.dart',
@@ -1540,6 +1661,7 @@ void main() {
         'lib/ui/settings/dsh_settings_sheets.dart',
         'lib/ui/common/grassbag_sheets.dart',
         'lib/ui/common/pending_inbox_sheet.dart',
+        'lib/ui/chat/composer_bar.dart',
         'lib/ui/chat/turn_process_widget.dart',
         'lib/ui/features/presets_manager_page.dart',
         'lib/ui/features/plugin_detail_page.dart',
@@ -1555,6 +1677,13 @@ void main() {
           reason: '$relPath must program strictly against AgentKernelPort and never import kernel/dsh/.',
         );
       }
+    });
+
+    test('composer_bar routes conversation preferences through AgentKernelPort with zero ui-conversation literals (A7)', () {
+      final composerSrc = resolveAppFile('lib/ui/chat/composer_bar.dart');
+      expect(composerSrc.contains('ui-conversation'), isFalse);
+      expect(composerSrc.contains('conversationSettingsNamespace'), isTrue);
+      expect(composerSrc.contains('resolveConversationBusyEnterMode'), isTrue);
     });
 
     test('turn_process_widget and native_bridge avoid hardcoded DSH display copy while keeping native channel contracts', () {
@@ -1879,6 +2008,7 @@ class _MockAltSettingsPort implements KernelSettingsPort {
 
   @override
   String namespaceFor(SettingsDomain domain) => switch (domain) {
+        SettingsDomain.conversation => 'alt-conversation',
         SettingsDomain.webSearch => 'alt-web',
         SettingsDomain.subagent => 'alt-subagent',
         SettingsDomain.agentLoop => 'alt-loop',
@@ -1888,6 +2018,7 @@ class _MockAltSettingsPort implements KernelSettingsPort {
 
   @override
   SettingsDomain? domainForNamespace(String namespaceId) => switch (namespaceId.trim()) {
+        'alt-conversation' => SettingsDomain.conversation,
         'alt-web' => SettingsDomain.webSearch,
         'alt-subagent' => SettingsDomain.subagent,
         'alt-loop' => SettingsDomain.agentLoop,

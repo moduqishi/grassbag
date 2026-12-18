@@ -550,7 +550,13 @@ function resolveDefaultTimeZone(body) {
 }
 
 function resolveScheduleTiming(body) {
-  if (body?.timing && typeof body.timing === 'object' && typeof body.timing.kind === 'string') {
+  if (
+    body?.timing &&
+    typeof body.timing === 'object' &&
+    !Array.isArray(body.timing) &&
+    typeof body.timing.kind === 'string' &&
+    body.timing.kind.trim()
+  ) {
     return body.timing;
   }
   const tz = resolveDefaultTimeZone(body);
@@ -2738,8 +2744,36 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   router.post('/schedules', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     let requestObj;
-    if (body?.request && typeof body.request === 'object') {
-      requestObj = body.request;
+    if (body?.request !== undefined) {
+      if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
+      }
+      const reqSrc = body.request;
+      const title = String(reqSrc.title ?? reqSrc.name ?? '').trim();
+      const prompt = String(reqSrc.prompt ?? reqSrc.command ?? '').trim();
+      const timing = resolveScheduleTiming(reqSrc);
+      if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title is required');
+      if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt is required');
+      if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing or cronExpr is required');
+      if (
+        reqSrc.target !== undefined &&
+        (
+          !reqSrc.target ||
+          typeof reqSrc.target !== 'object' ||
+          Array.isArray(reqSrc.target) ||
+          typeof reqSrc.target.kind !== 'string' ||
+          !reqSrc.target.kind.trim()
+        )
+      ) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'schedule target must specify a valid kind');
+      }
+      requestObj = {
+        ...reqSrc,
+        title: title.slice(0, 120),
+        prompt,
+        timing,
+        target: reqSrc.target ?? resolveScheduleTarget(reqSrc),
+      };
     } else {
       const title = String(body.title ?? body.name ?? '').trim();
       const prompt = String(body.prompt ?? body.command ?? '').trim();
@@ -2776,8 +2810,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const ep = gateway.has('schedule/edit') ? 'schedule/edit' : 'schedule/update';
     if (ep === 'schedule/edit') {
       let requestObj;
-      if (body?.request && typeof body.request === 'object') {
-        requestObj = { id: params.id, ...body.request };
+      if (body?.request !== undefined) {
+        if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
+          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
+        }
+        requestObj = { ...body.request, id: params.id };
       } else if (body?.action === 'delete') {
         requestObj = {
           id: params.id,
@@ -2805,7 +2842,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       sendJson(res, 200, { v: 1, result });
       return;
     }
-    const result = await gateway.call(ep, { scheduleId: params.id, id: params.id, ...body }, { peer });
+    const result = await gateway.call(ep, { ...body, scheduleId: params.id, id: params.id }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'schedule' });
 

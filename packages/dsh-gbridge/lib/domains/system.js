@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -957,16 +957,41 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       if (parsedCb.protocol !== 'http:' || !isLoopback || !Number.isInteger(cbPort) || cbPort < 1024 || cbPort > 65535) {
         throw new GbridgeError(400, 'gbridge/validation_error', 'callbackUrl must target an http loopback port');
       }
-      if (wsInfo.port && cbPort !== wsInfo.port) {
+      if (!wsInfo.port || !Number.isInteger(wsInfo.port) || wsInfo.port < 1 || wsInfo.port > 65535) {
+        throw new GbridgeError(503, 'gbridge/webserver_unavailable', 'host local webServer port is unavailable for OAuth callback relay');
+      }
+      if (cbPort !== wsInfo.port) {
         throw new GbridgeError(403, 'gbridge/callback_port_mismatch', `callbackUrl port ${cbPort} does not match host webServer port ${wsInfo.port}`);
       }
-      const targetPort = wsInfo.port || cbPort;
-      const relayUrl = `http://127.0.0.1:${targetPort}${parsedCb.pathname}${parsedCb.search}`;
+      let decodedPathname;
+      try {
+        decodedPathname = decodeURIComponent(parsedCb.pathname);
+      } catch {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'callbackUrl pathname contains invalid percent-encoding');
+      }
+      const isAllowedCallbackPath =
+        !decodedPathname.includes('..') &&
+        !decodedPathname.includes('\\') &&
+        !decodedPathname.includes('\0') &&
+        (
+          decodedPathname === '/callback' ||
+          decodedPathname.startsWith('/callback/') ||
+          decodedPathname.startsWith('/oauth/') ||
+          decodedPathname.startsWith('/auth/') ||
+          decodedPathname.startsWith('/api/oauth/') ||
+          decodedPathname.startsWith('/api/auth/') ||
+          decodedPathname.startsWith('/api/account/')
+        );
+      if (!isAllowedCallbackPath) {
+        throw new GbridgeError(403, 'gbridge/callback_path_forbidden', `callbackUrl path "${parsedCb.pathname}" is not an allowed OAuth callback path`);
+      }
+      const relayUrl = `http://127.0.0.1:${wsInfo.port}${parsedCb.pathname}${parsedCb.search}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
+      let cbResp = null;
       let callbackStatus = 0;
       try {
-        const cbResp = await fetch(relayUrl, {
+        cbResp = await fetch(relayUrl, {
           method: 'GET',
           redirect: 'manual',
           signal: controller.signal,
@@ -976,6 +1001,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         throw new GbridgeError(502, 'gbridge/callback_relay_failed', err?.message || 'failed to deliver OAuth callback to local webServer');
       } finally {
         clearTimeout(timer);
+        await cbResp?.body?.cancel?.().catch(() => {});
       }
       invalidateShortCache('settings/describe', 'session/modelCatalog');
       if (gateway.has('account/getState')) {
@@ -1185,6 +1211,17 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const realTarget = realDir ? await realpath(targetFile).catch(() => null) : null;
     if (!realDir || !realTarget || !realTarget.startsWith(`${realDir}${sep}`)) {
       throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+    }
+    const st = await stat(realTarget).catch(() => null);
+    if (!st) {
+      throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+    }
+    if (!st.isFile()) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'detail asset must be a regular file');
+    }
+    const MAX_DETAIL_FILE_BYTES = 2 * 1024 * 1024;
+    if (st.size > MAX_DETAIL_FILE_BYTES) {
+      throw new GbridgeError(413, 'gbridge/file_too_large', 'detail asset exceeds 2 MiB limit');
     }
     const bytes = await readFile(realTarget);
     sendBinary(res, 200, bytes, guessMimeForDetailFile(realTarget), {

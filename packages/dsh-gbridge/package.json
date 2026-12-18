@@ -24,6 +24,7 @@
     "!test/ephemeral-sessions.test.mjs",
     "!test/domains.test.mjs",
     "!test/workspace-search.test.mjs",
+    "!test/patrol_r3_hardening.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

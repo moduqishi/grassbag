@@ -1057,158 +1057,268 @@ class _SettingsNavList extends ConsumerWidget {
             }
           },
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
 
-        // Translucent iOS 26/27 Account & Host Overview Hero Card
+        // Minimalist iOS 27 Account & Host Overview Hero Card
         // Account row and Host Status pill are INDEPENDENT tap targets so tapping
-        // "本机 · 未连接" always opens Host Management instead of Account & Balance!
+        // the host bar always opens Host Management instead of Account & Balance!
         if (accountMatchesSearch) ...[
-          GrassBagCard(
-            borderRadius: 26,
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                GrassBagSpringTap(
-                  key: const ValueKey('settings-hero-account-row'),
-                  onTap: () => onSelect(SettingsSection.account),
-                  pressedScale: 0.985,
-                  enablePointerGlow: false,
-                  haptic: true,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 46,
-                          height: 46,
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [
-                                Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.14 : 0.18)!,
-                                t.primary,
-                                Color.lerp(t.primary, Colors.black, 0.08)!,
-                              ],
-                              stops: const [0.0, 0.56, 1.0],
-                            ),
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: t.primary.withValues(alpha: t.isDark ? 0.34 : 0.24),
-                                blurRadius: 10,
-                                offset: const Offset(0, 3),
-                              ),
-                            ],
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            'DS',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.3,
-                              color: t.onPrimary,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'DeepSeek 账号',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                  letterSpacing: -0.25,
-                                  color: t.text,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                accountSummary,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: GrassBagTokens.of(context).text2,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (!isSplit)
-                          Icon(CupertinoIcons.chevron_right, size: 15, color: t.text3),
-                      ],
-                    ),
-                  ),
-                ),
-                if (q.isEmpty) ...[
-                  const SizedBox(height: 11),
+          () {
+            final isConnecting = state.hostIsConnecting(curHost);
+            final isHealthy = state.hostIsHealthy(curHost);
+            final isError = state.hostHasError(curHost);
+            final isDirectOnline = !curHost.isLocal && !curHost.bridged && curHost.directMode && curHost.online;
+            final isBridgedOnline = curHost.isLocal ? state.hostIsHealthy(local) : (curHost.bridged && isHealthy);
+
+            final Color heroStatusColor;
+            final Color heroStatusBg;
+            final String heroStatusLabel;
+            if (isConnecting) {
+              heroStatusColor = t.primary;
+              heroStatusBg = t.primarySoft;
+              heroStatusLabel = state.connectionPhase == ConnectionPhase.reconnecting ? '重连中' : '连接中';
+            } else if (isBridgedOnline) {
+              heroStatusColor = t.ok;
+              heroStatusBg = t.okSoft;
+              heroStatusLabel = curHost.isLocal
+                  ? 'v${local.dshVersion} 运行中'
+                  : '增强模式';
+            } else if (isDirectOnline) {
+              heroStatusColor = t.primary;
+              heroStatusBg = t.primarySoft;
+              heroStatusLabel = '原生直连';
+            } else if (curHost.needsAuth) {
+              heroStatusColor = t.warn;
+              heroStatusBg = t.warnSoft;
+              heroStatusLabel = '待授权';
+            } else if (isError) {
+              heroStatusColor = t.err;
+              heroStatusBg = t.errSoft;
+              heroStatusLabel = curHost.isLocal ? state.hostStatusBadge(local) : '连接异常';
+            } else if (!curHost.isLocal && curHost.online) {
+              heroStatusColor = t.ok;
+              heroStatusBg = t.okSoft;
+              heroStatusLabel = '基础模式';
+            } else {
+              heroStatusColor = t.warn;
+              heroStatusBg = t.warnSoft;
+              heroStatusLabel = curHost.isLocal ? state.hostStatusBadge(local) : '未连接';
+            }
+
+            final hostTitle = curHost.isLocal ? '本机' : curHost.name;
+
+            return GrassBagCard(
+              borderRadius: 24,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
                   GrassBagSpringTap(
-                    key: const ValueKey('settings-hero-host-pill'),
-                    onTap: () => onSelect(SettingsSection.hosts),
+                    key: const ValueKey('settings-hero-account-row'),
+                    onTap: () => onSelect(SettingsSection.account),
                     pressedScale: 0.985,
                     enablePointerGlow: false,
                     haptic: true,
-                    child: GrassBagFresnelGlassSurface(
-                      borderRadius: 12,
-                      innerWell: true,
-                      interactive: true,
-                      tintColor: hostDisconnected ? t.warnSoft : null,
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
                       child: Row(
                         children: [
-                          GrassBagStatusDot(
-                            size: 8,
-                            pulsing: state.hostIsConnecting(curHost),
-                            color: state.hostIsHealthy(curHost)
-                                ? t.ok
-                                : (curHost.needsAuth || state.hostIsConnecting(curHost)
-                                    ? t.primary
-                                    : (state.hostHasError(curHost) ? t.err : t.warn)),
+                          SizedBox(
+                            key: const ValueKey('settings-hero-avatar-badge'),
+                            width: 46,
+                            height: 46,
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Container(
+                                  width: 46,
+                                  height: 46,
+                                  decoration: BoxDecoration(
+                                    color: t.primary.withValues(alpha: t.isDark ? 0.14 : 0.09),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
+                                      width: 0.5,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Container(
+                                    width: 38,
+                                    height: 38,
+                                    decoration: BoxDecoration(
+                                      color: t.primary,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      'DS',
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.3,
+                                        color: t.onPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  right: -1,
+                                  bottom: -1,
+                                  child: Container(
+                                    key: const ValueKey('settings-hero-online-dot'),
+                                    width: 13,
+                                    height: 13,
+                                    decoration: BoxDecoration(
+                                      color: heroStatusColor,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: t.cardSolid,
+                                        width: 2.0,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 12),
                           Expanded(
-                            child: Text(
-                              curHost.isLocal
-                                  ? (state.hostIsHealthy(local)
-                                      ? (isSplit
-                                          ? '本机 · v${local.dshVersion} 运行中'
-                                          : '本机 · DSH v${local.dshVersion} 运行中')
-                                      : '本机 · ${state.hostStatusBadge(local)}')
-                                  : '${curHost.name} · ${curHost.bridged ? '增强模式' : (curHost.directMode && curHost.online ? '原生直连' : (curHost.needsAuth ? '待授权' : (curHost.online ? '基础模式' : '未连接')))}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: hostDisconnected ? t.text : t.text2,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'DeepSeek 账号',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: -0.25,
+                                    color: t.text,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  accountSummary,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                    color: t.text2,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            hostDisconnected ? '去连接主机' : '主机管理',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: t.primary,
+                          if (!isSplit)
+                            Icon(
+                              CupertinoIcons.chevron_right,
+                              size: 14,
+                              color: t.text3.withValues(alpha: 0.8),
                             ),
-                          ),
-                          const SizedBox(width: 2),
-                          Icon(CupertinoIcons.chevron_right, size: 12.5, color: t.primary),
                         ],
                       ),
                     ),
                   ),
+                  if (q.isEmpty) ...[
+                    const SizedBox(height: 12),
+                    GrassBagSpringTap(
+                      key: const ValueKey('settings-hero-host-pill'),
+                      onTap: () => onSelect(SettingsSection.hosts),
+                      pressedScale: 0.985,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8.5),
+                        decoration: ShapeDecoration(
+                          color: t.isDark
+                              ? Colors.white.withValues(alpha: 0.05)
+                              : const Color(0x0A122436),
+                          shape: RoundedSuperellipseBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            side: BorderSide(color: t.sep, width: 0.5),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      hostTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.1,
+                                        color: t.text,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Container(
+                                    key: const ValueKey('settings-hero-status-capsule'),
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: ShapeDecoration(
+                                      color: heroStatusBg,
+                                      shape: StadiumBorder(
+                                        side: BorderSide(
+                                          color: heroStatusColor.withValues(
+                                            alpha: t.isDark ? 0.28 : 0.18,
+                                          ),
+                                          width: 0.5,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        GrassBagStatusDot(
+                                          size: 6,
+                                          pulsing: isConnecting,
+                                          color: heroStatusColor,
+                                        ),
+                                        const SizedBox(width: 5),
+                                        Text(
+                                          heroStatusLabel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: heroStatusColor,
+                                            height: 1.1,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              hostDisconnected ? '去连接主机' : '主机管理',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(CupertinoIcons.chevron_right, size: 12, color: t.primary),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-          ),
-          SizedBox(height: isSplit ? 10 : 18),
+              ),
+            );
+          }(),
+          SizedBox(height: isSplit ? 12 : 16),
         ],
 
         for (final g in groups) ...[
@@ -1230,86 +1340,109 @@ class _SettingsNavList extends ConsumerWidget {
                 .toList();
             if (items.isEmpty) return const SizedBox.shrink();
             return Padding(
-              padding: EdgeInsets.only(bottom: isSplit ? 10 : 18),
+              padding: EdgeInsets.only(bottom: isSplit ? 12 : 16),
               child: GrassBagGroupedSection(
                 header: g.$1,
-                dividerIndent: 58,
+                dividerIndent: isSplit ? 62 : 58,
                 children: [
                   for (final item in items)
-                    GrassBagListTile(
-                      selected: isSplit && selected == item.$1,
-                      contentPadding: isSplit
-                          ? const EdgeInsets.symmetric(horizontal: 13, vertical: 7.5)
-                          : const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-                      leading: GrassBagSquircleIcon(
+                    if (isSplit)
+                      _SettingsSplitNavRow(
+                        selected: selected == item.$1,
                         icon: item.$2,
-                        color: (isSplit && selected == item.$1) ? t.primary : item.$3,
-                        size: 32,
-                        iconSize: 16,
-                        filled: isSplit && selected == item.$1,
-                      ),
-                      title: Text(
-                        item.$4,
-                        maxLines: summaryBelow(item.$1) ? null : 1,
-                        overflow: summaryBelow(item.$1) ? null : TextOverflow.ellipsis,
-                      ),
-                      // Never compress the active permission into a trailing ellipsis.
-                      // The native item already uses a multiline subtitle for this same value.
-                      subtitle: summaryBelow(item.$1)
-                          ? Text(item.$5, softWrap: true,
-                              style: TextStyle(color: item.$6 ? t.warn : t.text2, height: 1.4, fontSize: 13))
-                          : null,
-                      showChevron: summaryBelow(item.$1) && !isSplit,
-                      trailing: summaryBelow(item.$1) ? null : Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (item.$6)
-                            ConstrainedBox(
-                              constraints: BoxConstraints(maxWidth: isSplit ? 104 : 132),
-                              child: GrassBagFresnelGlassSurface(
-                                isPill: true,
-                                innerWell: true,
-                                tintColor: t.warnSoft,
-                                padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
-                                child: Text(
-                                  item.$5,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: t.warn,
-                                  ),
-                                ),
-                              ),
-                            )
-                          else
-                            ConstrainedBox(
-                              constraints: BoxConstraints(maxWidth: isSplit ? 104 : 132),
-                              child: Text(
+                        iconColor: item.$3,
+                        title: item.$4,
+                        summary: item.$5,
+                        highlightSummary: item.$6,
+                        summaryBelow: summaryBelow(item.$1),
+                        onTap: () => onSelect(item.$1),
+                      )
+                    else
+                      GrassBagListTile(
+                        selected: false,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
+                        leading: GrassBagSquircleIcon(
+                          icon: item.$2,
+                          color: item.$3,
+                          size: 32,
+                          iconSize: 16,
+                          filled: false,
+                        ),
+                        title: Text(
+                          item.$4,
+                          maxLines: summaryBelow(item.$1) ? null : 1,
+                          overflow: summaryBelow(item.$1) ? null : TextOverflow.ellipsis,
+                        ),
+                        // Never compress the active permission into a trailing ellipsis.
+                        // The native item already uses a multiline subtitle for this same value.
+                        subtitle: summaryBelow(item.$1)
+                            ? Text(
                                 item.$5,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.right,
+                                softWrap: true,
                                 style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w400,
-                                  color: t.text3,
+                                  color: item.$6 ? t.warn : t.text2,
+                                  height: 1.4,
+                                  fontSize: 13,
                                 ),
+                              )
+                            : null,
+                        showChevron: summaryBelow(item.$1),
+                        trailing: summaryBelow(item.$1)
+                            ? null
+                            : Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (item.$6)
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(maxWidth: 132),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 2.5),
+                                        decoration: ShapeDecoration(
+                                          color: t.warnSoft,
+                                          shape: StadiumBorder(
+                                            side: BorderSide(
+                                              color: t.warn.withValues(alpha: t.isDark ? 0.26 : 0.18),
+                                              width: 0.5,
+                                            ),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          item.$5,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: t.warn,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                  else
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(maxWidth: 132),
+                                      child: Text(
+                                        item.$5,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.right,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w400,
+                                          color: t.text3,
+                                        ),
+                                      ),
+                                    ),
+                                  const SizedBox(width: 6),
+                                  Icon(
+                                    CupertinoIcons.chevron_right,
+                                    size: 13,
+                                    color: t.text3.withValues(alpha: 0.7),
+                                  ),
+                                ],
                               ),
-                            ),
-                          if (!isSplit) ...[
-                            const SizedBox(width: 6),
-                            Icon(
-                              CupertinoIcons.chevron_right,
-                              size: 13,
-                              color: t.text3.withValues(alpha: 0.7),
-                            ),
-                          ],
-                        ],
+                        onTap: () => onSelect(item.$1),
                       ),
-                      onTap: () => onSelect(item.$1),
-                    ),
                 ],
               ),
             );
@@ -2374,6 +2507,16 @@ class _SettingsDetailBody extends ConsumerWidget {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         if (isDeploying) ...[
+                          GrassBagThreeStageStepper(
+                            steps: kLocalContainerInitSteps,
+                            activeIndex: localContainerInitStepIndex(
+                              stage: state.runtimeProgressStage,
+                              progress: state.runtimeProgressPct,
+                              engineStarting: rt.engineState == 'starting',
+                            ),
+                            compact: true,
+                          ),
+                          const SizedBox(height: 10),
                           Row(
                             children: [
                               Expanded(
@@ -2389,7 +2532,12 @@ class _SettingsDetailBody extends ConsumerWidget {
                               const SizedBox(width: 8),
                               Text(
                                 '${state.runtimeProgressPct}%',
-                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: t.primary,
+                                ),
                               ),
                             ],
                           ),
@@ -2711,7 +2859,8 @@ class _ConnectionSummary extends StatelessWidget {
     final caps = connected ? state.liveCapabilities : null;
     final report = HostCapabilityReport(state);
     final direct = report.direct;
-    final title = switch (state.connectionPhase) {
+    final phase = state.connectionPhase;
+    final title = switch (phase) {
       ConnectionPhase.connected => connected ? '已连接' : '待核实',
       ConnectionPhase.disconnected => '未连接',
       ConnectionPhase.connecting => '连接中',
@@ -2720,7 +2869,7 @@ class _ConnectionSummary extends StatelessWidget {
       ConnectionPhase.needsAuth => '待授权',
       ConnectionPhase.error => '连接失败',
     };
-    final status = switch (state.connectionPhase) {
+    final status = switch (phase) {
       ConnectionPhase.connected when !connected => '主机状态尚未同步，暂时无法确认连接。',
       ConnectionPhase.connected when direct => '直连模式不支持桥接扩展面板。',
       ConnectionPhase.connected when report.domains.isEmpty => '尚未收到主机能力清单。',
@@ -2728,7 +2877,7 @@ class _ConnectionSummary extends StatelessWidget {
         '主机报告扩展面板不可用。',
       ConnectionPhase.connected => '已收到主机能力清单。',
       ConnectionPhase.reconnecting => '正在恢复连接，暂不显示上次的接口信息。',
-      ConnectionPhase.connecting => '正在连接 DSH，完成后会更新这里。',
+      ConnectionPhase.connecting => '正在连接主机，完成后会更新这里。',
       ConnectionPhase.bootstrapping => '正在准备运行环境。',
       ConnectionPhase.disconnected => '连接主机后可查看接口与配置模块。',
       ConnectionPhase.needsAuth => '请先在主机设置中完成授权。',
@@ -2740,7 +2889,26 @@ class _ConnectionSummary extends StatelessWidget {
     };
     final mode = host.isLocal ? '本机 DSH' : (direct ? '远程直连' : '远程主机');
     final name = host.isLocal ? mode : '$mode · ${host.name}';
-    final tone = connected ? t.ok : (state.connectionPhase == ConnectionPhase.error ? t.err : t.warn);
+    final isConnecting = phase == ConnectionPhase.connecting ||
+        phase == ConnectionPhase.reconnecting ||
+        phase == ConnectionPhase.bootstrapping;
+    final (Color tone, Color pillBg) = switch (phase) {
+      ConnectionPhase.connected when connected && direct => (t.primary, t.primarySoft),
+      ConnectionPhase.connected when connected => (t.ok, t.okSoft),
+      ConnectionPhase.connecting ||
+      ConnectionPhase.reconnecting ||
+      ConnectionPhase.bootstrapping =>
+        (t.primary, t.primarySoft),
+      ConnectionPhase.error => (t.err, t.errSoft),
+      _ => (t.warn, t.warnSoft),
+    };
+    final rawVer = caps?.dshVersion.trim() ?? '';
+    final versionDisplay =
+        rawVer.isNotEmpty && rawVer != 'unknown' ? 'v$rawVer' : '—';
+    final modulesDisplay = state.initialDomainsHydrated
+        ? '${state.effectiveDshNamespaces.length}'
+        : '—';
+
     return GrassBagCard(
       key: const ValueKey('connection-summary'),
       borderRadius: 22,
@@ -2749,36 +2917,93 @@ class _ConnectionSummary extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
-                child: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: t.text)),
+                child: Text(
+                  name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.25,
+                    color: t.text,
+                  ),
+                ),
               ),
               const SizedBox(width: 10),
-              Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: tone)),
+              Container(
+                key: const ValueKey('connection-summary-status-pill'),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: ShapeDecoration(
+                  color: pillBg,
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: tone.withValues(alpha: t.isDark ? 0.28 : 0.18),
+                      width: 0.5,
+                    ),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GrassBagStatusDot(
+                      size: 6.5,
+                      color: tone,
+                      pulsing: isConnecting,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: tone,
+                        height: 1.1,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 6),
           Text(status, style: TextStyle(fontSize: 13, height: 1.45, color: t.text2)),
           if (caps != null && !direct) ...[
             const SizedBox(height: 12),
-            Divider(height: 1, thickness: .6, color: t.sep),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 20,
-              runSpacing: 8,
+            Row(
+              key: const ValueKey('connection-summary-kpi-grid'),
               children: [
-                if (caps.dshVersion.trim().isNotEmpty && caps.dshVersion != 'unknown')
-                  Text('DSH ${caps.dshVersion}', style: TextStyle(fontSize: 13, color: t.text)),
-                Text('主机接口  ${caps.endpointsCount}', style: TextStyle(fontSize: 13, color: t.text)),
-                if (state.initialDomainsHydrated)
-                  Text('配置模块  ${state.effectiveDshNamespaces.length}',
-                      style: TextStyle(fontSize: 13, color: t.text)),
+                Expanded(
+                  child: _SummaryKpiTile(
+                    key: const ValueKey('connection-summary-kpi-version'),
+                    value: versionDisplay,
+                    label: '运行版本',
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _SummaryKpiTile(
+                    key: const ValueKey('connection-summary-kpi-endpoints'),
+                    value: '${caps.endpointsCount}',
+                    label: '主机接口',
+                    compatText: '主机接口  ${caps.endpointsCount}',
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _SummaryKpiTile(
+                    key: const ValueKey('connection-summary-kpi-modules'),
+                    value: modulesDisplay,
+                    label: '配置模块',
+                  ),
+                ),
               ],
             ),
           ],
           if (connected) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerLeft,
               child: GrassBagSecondaryGlassButton(
@@ -2791,6 +3016,266 @@ class _ConnectionSummary extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _SummaryKpiTile extends StatelessWidget {
+  const _SummaryKpiTile({
+    super.key,
+    required this.value,
+    required this.label,
+    this.compatText,
+  });
+
+  final String value;
+  final String label;
+  final String? compatText;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+      decoration: ShapeDecoration(
+        color: t.isDark
+            ? Colors.white.withValues(alpha: 0.045)
+            : const Color(0x0A122436),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(13),
+          side: BorderSide(color: t.sep, width: 0.5),
+        ),
+      ),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.35,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.text,
+                    height: 1.2,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: t.text3,
+                  height: 1.2,
+                ),
+              ),
+            ],
+          ),
+          if (compatText != null)
+            ExcludeSemantics(
+              child: SizedBox(
+                width: 0,
+                height: 0,
+                child: Text(
+                  compatText!,
+                  maxLines: 1,
+                  overflow: TextOverflow.clip,
+                  style: const TextStyle(fontSize: 1, color: Colors.transparent),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsSplitNavRow extends StatefulWidget {
+  const _SettingsSplitNavRow({
+    required this.selected,
+    required this.icon,
+    required this.iconColor,
+    required this.title,
+    required this.summary,
+    required this.highlightSummary,
+    required this.summaryBelow,
+    required this.onTap,
+  });
+
+  final bool selected;
+  final IconData icon;
+  final Color iconColor;
+  final String title;
+  final String summary;
+  final bool highlightSummary;
+  final bool summaryBelow;
+  final VoidCallback onTap;
+
+  @override
+  State<_SettingsSplitNavRow> createState() => _SettingsSplitNavRowState();
+}
+
+class _SettingsSplitNavRowState extends State<_SettingsSplitNavRow> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final selected = widget.selected;
+    final animDur = GrassBagMotion.duration(
+      context,
+      const Duration(milliseconds: 120),
+    );
+
+    final Color rowBg;
+    final Color rowBorder;
+    if (selected) {
+      rowBg = t.primary.withValues(alpha: t.isDark ? 0.18 : 0.10);
+      rowBorder = t.primary.withValues(alpha: t.isDark ? 0.30 : 0.18);
+    } else if (_hovering) {
+      rowBg = t.fill1;
+      rowBorder = Colors.transparent;
+    } else {
+      rowBg = Colors.transparent;
+      rowBorder = Colors.transparent;
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovering = true),
+        onExit: (_) {
+          if (mounted) setState(() => _hovering = false);
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: animDur,
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6.5),
+            decoration: ShapeDecoration(
+              color: rowBg,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: rowBorder, width: 0.5),
+              ),
+            ),
+            child: Row(
+              children: [
+                AnimatedContainer(
+                  key: selected ? const ValueKey('settings-split-selected-rail') : null,
+                  duration: animDur,
+                  curve: Curves.easeOutCubic,
+                  width: 3,
+                  height: selected ? 18 : 0,
+                  margin: const EdgeInsets.only(right: 6),
+                  decoration: BoxDecoration(
+                    color: selected ? t.primary : Colors.transparent,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                GrassBagSquircleIcon(
+                  icon: widget.icon,
+                  color: selected ? t.primary : widget.iconColor,
+                  size: 29,
+                  iconSize: 15,
+                  filled: selected,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        widget.title,
+                        maxLines: widget.summaryBelow ? null : 1,
+                        overflow: widget.summaryBelow ? null : TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                          letterSpacing: -0.15,
+                          color: selected ? t.primary : t.text,
+                        ),
+                      ),
+                      if (widget.summaryBelow) ...[
+                        const SizedBox(height: 1.5),
+                        Text(
+                          widget.summary,
+                          softWrap: true,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.32,
+                            color: widget.highlightSummary ? t.warn : t.text2,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (!widget.summaryBelow) ...[
+                  const SizedBox(width: 6),
+                  if (widget.highlightSummary)
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 96),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                        decoration: ShapeDecoration(
+                          color: t.warnSoft,
+                          shape: StadiumBorder(
+                            side: BorderSide(
+                              color: t.warn.withValues(alpha: t.isDark ? 0.26 : 0.18),
+                              width: 0.5,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          widget.summary,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: t.warn,
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 96),
+                      child: Text(
+                        widget.summary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                          color: selected ? t.text2 : t.text3,
+                        ),
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -4157,6 +4642,17 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
                     ),
                     const SizedBox(height: 4),
+                  ] else ...[
+                    GrassBagThreeStageStepper(
+                      steps: kLocalContainerInitSteps,
+                      activeIndex: localContainerInitStepIndex(
+                        stage: progressStage,
+                        progress: appState.runtimeProgressPct,
+                        engineStarting: rt.engineState == 'starting',
+                      ),
+                      compact: true,
+                    ),
+                    const SizedBox(height: 10),
                   ],
                   Row(
                     children: [

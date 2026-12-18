@@ -1310,20 +1310,60 @@ class GrassBagNativeBridge {
   @visibleForTesting
   static bool useWebSecretFallbackForTest = false;
 
+  @visibleForTesting
+  void setPluginVerifiedForTest(bool verified) {
+    _pluginVerified = verified;
+  }
+
   bool get _useWebSecretStorage => !hasNativeChannel || useWebSecretFallbackForTest;
 
-  // Hardware Keystore / Keychain Vault (Android + iOS/iPadOS + macOS) with safe headless-test & Web fallback
-  Future<void> putSecret(String key, String value) async {
+  // Hardware Keystore / Keychain Vault (Android + iOS/iPadOS + macOS) with safe headless-test & Web fallback.
+  // Security invariant: once a native plugin channel is verified (or responds/errors via PlatformException),
+  // NEVER silently downgrade credentials into plaintext SharedPreferences.
+  Future<bool> putSecretStrict(String key, String value) async {
     if (_useWebSecretStorage) {
       await GrassBagStorage.instance.saveWebSecret(key, value);
-      return;
+      return true;
     }
-    final ok = await _safeInvoke<bool>('vault.put', {'key': key, 'value': value});
+    bool? ok;
+    var pluginMissing = false;
+    var pluginErrored = false;
+    if (!_hasServicesBinding) {
+      pluginMissing = true;
+    } else {
+      try {
+        ok = await _method.invokeMethod<bool>('vault.put', {'key': key, 'value': value});
+        if (ok != null) {
+          _pluginVerified = true;
+        }
+      } on MissingPluginException {
+        pluginMissing = true;
+      } on PlatformException {
+        _pluginVerified = true;
+        pluginErrored = true;
+      } catch (_) {
+        pluginErrored = true;
+      }
+    }
     if (ok == true) {
       unawaited(GrassBagStorage.instance.deleteWebSecret(key));
-      return;
+      return true;
     }
+    if (_pluginVerified || pluginErrored || !pluginMissing) {
+      if (kDebugMode) {
+        final keyTag = key.contains('_') ? '${key.split('_').first}_***' : '***';
+        debugPrint('[NativeBridge] vault.put failed for $keyTag; refusing plaintext fallback.');
+      }
+      return false;
+    }
+    // Only unverified headless widget/unit tests (MissingPluginException with no verified plugin)
+    // may fall back to GrassBagStorage web secrets.
     await GrassBagStorage.instance.saveWebSecret(key, value);
+    return true;
+  }
+
+  Future<void> putSecret(String key, String value) async {
+    await putSecretStrict(key, value);
   }
 
   Future<String?> getSecret(String key) async {
@@ -1342,6 +1382,24 @@ class GrassBagNativeBridge {
     return legacyVal;
   }
 
+  Future<void> _reconcileLegacySecrets({
+    required Map<String, String> toMigrate,
+    required List<String> staleLegacyKeys,
+  }) async {
+    for (final key in staleLegacyKeys) {
+      await GrassBagStorage.instance.deleteWebSecret(key);
+    }
+    for (final entry in toMigrate.entries) {
+      final migrated = await _safeInvoke<bool>('vault.put', {
+        'key': entry.key,
+        'value': entry.value,
+      });
+      if (migrated == true) {
+        await GrassBagStorage.instance.deleteWebSecret(entry.key);
+      }
+    }
+  }
+
   /// Batch-reads multiple secrets in a single platform IPC round-trip.
   Future<Map<String, String?>> getSecretsBatch(List<String> keys) async {
     final cleanKeys = keys.where((k) => k.isNotEmpty).toSet().toList(growable: false);
@@ -1352,9 +1410,31 @@ class GrassBagNativeBridge {
     final res = await _safeInvoke<Map<Object?, Object?>>('vault.getBatch', {'keys': cleanKeys});
     if (res != null) {
       final legacy = await GrassBagStorage.instance.loadWebSecretsBatch(cleanKeys);
-      return <String, String?>{
-        for (final k in cleanKeys) k: res[k]?.toString() ?? legacy[k],
-      };
+      final out = <String, String?>{};
+      final toMigrate = <String, String>{};
+      final staleLegacyKeys = <String>[];
+      for (final k in cleanKeys) {
+        final nativeVal = res[k]?.toString();
+        final legacyVal = legacy[k];
+        if (nativeVal != null) {
+          out[k] = nativeVal;
+          if (legacyVal != null) {
+            staleLegacyKeys.add(k);
+          }
+        } else {
+          out[k] = legacyVal;
+          if (legacyVal != null && legacyVal.isNotEmpty) {
+            toMigrate[k] = legacyVal;
+          }
+        }
+      }
+      if (staleLegacyKeys.isNotEmpty || toMigrate.isNotEmpty) {
+        unawaited(_reconcileLegacySecrets(
+          toMigrate: toMigrate,
+          staleLegacyKeys: staleLegacyKeys,
+        ));
+      }
+      return out;
     }
     // Graceful fallback for headless tests or older mocks that only implement `vault.get`.
     final values = await Future.wait<String?>(cleanKeys.map(getSecret));

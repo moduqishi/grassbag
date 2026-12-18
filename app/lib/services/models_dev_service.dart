@@ -219,49 +219,108 @@ class ModelsDevCatalogService {
   DateTime? _fetchedAt;
   DateTime? _lastFailureAt;
   Future<List<ModelsDevSpec>>? _inFlight;
+  Future<void>? _revalidateInFlight;
+  int _cacheEpoch = 0;
+
+  @visibleForTesting
+  Future<String?> Function(Uri uri)? defaultFetcherOverrideForTest;
+
+  @visibleForTesting
+  Future<void>? get activeRevalidationForTest => _revalidateInFlight;
 
   @visibleForTesting
   void seedForTest(List<ModelsDevSpec> specs) {
+    _cacheEpoch++;
     _cachedSpecs = specs;
     _catalogIndex = _CatalogIndex.fromSpecs(specs);
     _fetchedAt = DateTime.now();
     _lastFailureAt = null;
+    _inFlight = null;
+    _revalidateInFlight = null;
   }
 
   @visibleForTesting
   void clearCache() {
+    _cacheEpoch++;
     _cachedSpecs = null;
     _catalogIndex = null;
     _fetchedAt = null;
     _lastFailureAt = null;
     _inFlight = null;
+    _revalidateInFlight = null;
+    defaultFetcherOverrideForTest = null;
   }
 
   Future<List<ModelsDevSpec>> loadCatalog({
     Future<String?> Function(Uri uri)? fetcher,
   }) async {
     final now = DateTime.now();
-    if (_cachedSpecs != null &&
-        _fetchedAt != null &&
-        now.difference(_fetchedAt!) < _cacheTtl) {
-      return _cachedSpecs!;
-    }
-    if (fetcher == null &&
-        _lastFailureAt != null &&
-        now.difference(_lastFailureAt!) < _failureCooldown) {
-      return _cachedSpecs ?? const [];
-    }
-    if (_inFlight != null) return _inFlight!;
-
-    final fetchFut = _fetchAndParse(fetcher: fetcher);
-    final listFut = fetchFut.then((res) {
-      if (res.ok && res.index != null && res.index!.specs.isNotEmpty) {
+    final epoch = _cacheEpoch;
+    if (fetcher != null) {
+      // Custom fetcher callers never share or pollute the default `_inFlight` request.
+      final res = await _fetchAndParse(fetcher: fetcher);
+      if (epoch == _cacheEpoch &&
+          res.ok &&
+          res.index != null &&
+          res.index!.specs.isNotEmpty) {
         _cachedSpecs = res.index!.specs;
         _catalogIndex = res.index;
         _fetchedAt = DateTime.now();
         _lastFailureAt = null;
         return res.index!.specs;
-      } else if (fetcher == null) {
+      }
+      return res.specs;
+    }
+
+    if (_cachedSpecs != null && _fetchedAt != null) {
+      final age = now.difference(_fetchedAt!);
+      if (!age.isNegative && age < _cacheTtl) {
+        return _cachedSpecs!;
+      }
+      if (age < _diskCacheMaxStale) {
+        // Stale-While-Revalidate on warm in-memory cache: return immediately and refresh silently.
+        if (_revalidateInFlight == null &&
+            (_lastFailureAt == null || now.difference(_lastFailureAt!) >= _failureCooldown)) {
+          final canWriteDisk = GrassBagNativeBridge.instance.hasNativeChannel &&
+              GrassBagNativeBridge.instance.isPluginVerified;
+          unawaited(
+            _triggerBackgroundRevalidate(
+              epoch: epoch,
+              canUseNativeDiskCache: canWriteDisk,
+            ),
+          );
+        }
+        return _cachedSpecs!;
+      }
+    }
+    if (_lastFailureAt != null &&
+        now.difference(_lastFailureAt!) < _failureCooldown) {
+      return _cachedSpecs ?? const [];
+    }
+    if (_inFlight != null) return _inFlight!;
+
+    final fetchFut = _fetchAndParse();
+    final listFut = fetchFut.then((res) {
+      if (epoch != _cacheEpoch) {
+        return res.specs;
+      }
+      if (res.ok && res.index != null && res.index!.specs.isNotEmpty) {
+        _cachedSpecs = res.index!.specs;
+        _catalogIndex = res.index;
+        _fetchedAt = res.fetchedAt ?? DateTime.now();
+        _lastFailureAt = null;
+        if (res.needsRevalidate) {
+          final canWriteDisk = GrassBagNativeBridge.instance.hasNativeChannel &&
+              GrassBagNativeBridge.instance.isPluginVerified;
+          unawaited(
+            _triggerBackgroundRevalidate(
+              epoch: epoch,
+              canUseNativeDiskCache: canWriteDisk,
+            ),
+          );
+        }
+        return res.index!.specs;
+      } else {
         _lastFailureAt = DateTime.now();
       }
       return res.specs;
@@ -285,19 +344,106 @@ class ModelsDevCatalogService {
     return matchInList(specs, rawQuery);
   }
 
-  Future<({List<ModelsDevSpec> specs, _CatalogIndex? index, bool ok})> _fetchAndParse({
+  Future<String?> _fetchRemoteBody(
+    Uri uri, {
+    Future<String?> Function(Uri uri)? fetcher,
+  }) async {
+    if (fetcher != null) {
+      return fetcher(uri);
+    }
+    final testOverride = defaultFetcherOverrideForTest;
+    if (testOverride != null) {
+      return testOverride(uri);
+    }
+    try {
+      final resp = await fetchAppUpdateJson(
+        uri,
+        timeout: const Duration(seconds: 9),
+        maxBytes: 12 * 1024 * 1024,
+      );
+      return resp.statusCode == 200 ? resp.body : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _persistDiskCache(String body) async {
+    if (body.length > 6 * 1024 * 1024) return;
+    unawaited(GrassBagNativeBridge.instance.writeCacheJson(_diskRawFile, body));
+    unawaited(
+      GrassBagNativeBridge.instance.writeCacheJson(
+        _diskMetaFile,
+        jsonEncode({'ts': DateTime.now().millisecondsSinceEpoch}),
+      ),
+    );
+  }
+
+  Future<void> _triggerBackgroundRevalidate({
+    required int epoch,
+    required bool canUseNativeDiskCache,
+  }) {
+    final existing = _revalidateInFlight;
+    if (existing != null) return existing;
+
+    late final Future<void> task;
+    task = () async {
+      try {
+        final body = await _fetchRemoteBody(Uri.parse(catalogUrl));
+        if (epoch != _cacheEpoch) return;
+        if (body == null || body.isEmpty) {
+          _lastFailureAt = DateTime.now();
+          return;
+        }
+        final built = body.length > 64 * 1024
+            ? await compute(_parseAndIndexCatalog, body)
+            : _parseAndIndexCatalog(body);
+        if (epoch != _cacheEpoch) return;
+        if (built.specs.isEmpty) {
+          _lastFailureAt = DateTime.now();
+          return;
+        }
+        _cachedSpecs = built.specs;
+        _catalogIndex = built;
+        _fetchedAt = DateTime.now();
+        _lastFailureAt = null;
+        if (canUseNativeDiskCache) {
+          unawaited(_persistDiskCache(body));
+        }
+      } catch (_) {
+        if (epoch == _cacheEpoch) {
+          _lastFailureAt = DateTime.now();
+        }
+      } finally {
+        if (identical(_revalidateInFlight, task)) {
+          _revalidateInFlight = null;
+        }
+      }
+    }();
+    _revalidateInFlight = task;
+    return task;
+  }
+
+  Future<
+      ({
+        List<ModelsDevSpec> specs,
+        _CatalogIndex? index,
+        bool ok,
+        DateTime? fetchedAt,
+        bool needsRevalidate,
+      })> _fetchAndParse({
     Future<String?> Function(Uri uri)? fetcher,
   }) async {
     try {
-      // 1. Hydrate from dedicated off-SharedPreferences Android file cache (`gb_cache/*.json`)
-      // if fresh (< 12h) so `FlutterSharedPreferences.xml` stays < 3 KB and widget tests stay 0ms!
-      String? diskBody;
-      int diskTsMs = 0;
+      // 1. Hydrate from dedicated off-SharedPreferences native file cache (Android + iOS/iPadOS + macOS).
+      // Implements SWR (Stale-While-Revalidate): any valid cache < 14d is parsed and returned immediately;
+      // entries older than the 12h TTL trigger an unawaited background refresh without blocking cold start.
       final canUseNativeDiskCache = fetcher == null &&
-          GrassBagNativeBridge.instance.isAndroidNative &&
+          GrassBagNativeBridge.instance.hasNativeChannel &&
           GrassBagNativeBridge.instance.isPluginVerified;
       if (canUseNativeDiskCache) {
         try {
+          var diskTsMs = 0;
+          String? diskBody;
           final rawMeta = await GrassBagNativeBridge.instance
               .readCacheJson(_diskMetaFile)
               .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
@@ -308,18 +454,29 @@ class ModelsDevCatalogService {
             }
           }
           if (diskTsMs > 0) {
-            diskBody = await GrassBagNativeBridge.instance
-                .readCacheJson(_diskRawFile)
-                .timeout(const Duration(milliseconds: 600), onTimeout: () => null);
-          }
-          if (diskBody != null && diskBody.isNotEmpty && diskTsMs > 0) {
-            final age = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(diskTsMs));
-            if (age < _cacheTtl) {
-              final builtDisk = diskBody.length > 64 * 1024
-                  ? await compute(_parseAndIndexCatalog, diskBody)
-                  : _parseAndIndexCatalog(diskBody);
-              if (builtDisk.specs.isNotEmpty) {
-                return (specs: builtDisk.specs, index: builtDisk, ok: true);
+            final diskAt = DateTime.fromMillisecondsSinceEpoch(diskTsMs);
+            final age = DateTime.now().difference(diskAt);
+            final isStaleUsable = age.isNegative || age < _diskCacheMaxStale;
+            if (isStaleUsable) {
+              diskBody = await GrassBagNativeBridge.instance
+                  .readCacheJson(_diskRawFile)
+                  .timeout(const Duration(milliseconds: 600), onTimeout: () => null);
+              if (diskBody != null && diskBody.isNotEmpty) {
+                final builtDisk = diskBody.length > 64 * 1024
+                    ? await compute(_parseAndIndexCatalog, diskBody)
+                    : _parseAndIndexCatalog(diskBody);
+                if (builtDisk.specs.isNotEmpty) {
+                  final isFresh = !age.isNegative && age < _cacheTtl;
+                  return (
+                    specs: builtDisk.specs,
+                    index: builtDisk,
+                    ok: true,
+                    fetchedAt: isFresh
+                        ? diskAt
+                        : (age.isNegative ? DateTime.now().subtract(_cacheTtl) : diskAt),
+                    needsRevalidate: !isFresh,
+                  );
+                }
               }
             }
           }
@@ -327,58 +484,46 @@ class ModelsDevCatalogService {
       }
 
       final uri = Uri.parse(catalogUrl);
-      final String? body;
-      if (fetcher != null) {
-        body = await fetcher(uri);
-      } else {
-        String? fetched;
-        try {
-          final resp = await fetchAppUpdateJson(
-            uri,
-            timeout: const Duration(seconds: 9),
-            maxBytes: 12 * 1024 * 1024,
-          );
-          fetched = resp.statusCode == 200 ? resp.body : null;
-        } catch (_) {
-          fetched = null;
-        }
-        body = fetched;
-      }
+      final body = await _fetchRemoteBody(uri, fetcher: fetcher);
       if (body == null || body.isEmpty) {
-        // Offline fallback: serve stale disk cache up to 14 days old if network fetch failed!
-        if (fetcher == null && diskBody != null && diskBody.isNotEmpty) {
-          final age = diskTsMs > 0
-              ? DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(diskTsMs))
-              : Duration.zero;
-          if (age < _diskCacheMaxStale) {
-            final builtFallback = diskBody.length > 64 * 1024
-                ? await compute(_parseAndIndexCatalog, diskBody)
-                : _parseAndIndexCatalog(diskBody);
-            if (builtFallback.specs.isNotEmpty) {
-              return (specs: builtFallback.specs, index: builtFallback, ok: true);
-            }
-          }
-        }
-        return (specs: _cachedSpecs ?? const <ModelsDevSpec>[], index: _catalogIndex, ok: false);
+        return (
+          specs: _cachedSpecs ?? const <ModelsDevSpec>[],
+          index: _catalogIndex,
+          ok: false,
+          fetchedAt: null,
+          needsRevalidate: false,
+        );
       }
       final built = body.length > 64 * 1024
           ? await compute(_parseAndIndexCatalog, body)
           : _parseAndIndexCatalog(body);
       if (built.specs.isEmpty) {
-        return (specs: _cachedSpecs ?? const <ModelsDevSpec>[], index: _catalogIndex, ok: false);
-      }
-      if (canUseNativeDiskCache && body.length <= 6 * 1024 * 1024) {
-        unawaited(GrassBagNativeBridge.instance.writeCacheJson(_diskRawFile, body));
-        unawaited(
-          GrassBagNativeBridge.instance.writeCacheJson(
-            _diskMetaFile,
-            jsonEncode({'ts': DateTime.now().millisecondsSinceEpoch}),
-          ),
+        return (
+          specs: _cachedSpecs ?? const <ModelsDevSpec>[],
+          index: _catalogIndex,
+          ok: false,
+          fetchedAt: null,
+          needsRevalidate: false,
         );
       }
-      return (specs: built.specs, index: built, ok: true);
+      if (canUseNativeDiskCache) {
+        unawaited(_persistDiskCache(body));
+      }
+      return (
+        specs: built.specs,
+        index: built,
+        ok: true,
+        fetchedAt: DateTime.now(),
+        needsRevalidate: false,
+      );
     } catch (_) {
-      return (specs: _cachedSpecs ?? const <ModelsDevSpec>[], index: _catalogIndex, ok: false);
+      return (
+        specs: _cachedSpecs ?? const <ModelsDevSpec>[],
+        index: _catalogIndex,
+        ok: false,
+        fetchedAt: null,
+        needsRevalidate: false,
+      );
     }
   }
 

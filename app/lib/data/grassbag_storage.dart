@@ -701,10 +701,24 @@ class GrassBagStorage {
     await commitMiniAppState(appId, null);
   }
 
+  Future<void>? _permsTail;
+  ({SharedPreferences owner, String? previous})? _rejectedPerms;
+
+  String? _confirmedPerms(SharedPreferences prefs) {
+    final rejected = _rejectedPerms;
+    return rejected != null && identical(rejected.owner, prefs)
+        ? rejected.previous
+        : prefs.getString(_kMiniAppPermissionsKey);
+  }
+
   Future<Map<String, String>> loadMiniAppPermissions(String appId) async {
     if (appId.trim().isEmpty) return const {};
     final p = await _prefs();
-    final raw = p?.getString(_kMiniAppPermissionsKey);
+    if (p == null) return const {};
+    while (_permsTail != null) {
+      await _permsTail;
+    }
+    final raw = _confirmedPerms(p);
     if (raw == null || raw.isEmpty) return const {};
     try {
       final decoded = jsonDecode(raw);
@@ -721,7 +735,11 @@ class GrassBagStorage {
 
   Future<Map<String, Map<String, String>>> loadAllMiniAppPermissions() async {
     final p = await _prefs();
-    final raw = p?.getString(_kMiniAppPermissionsKey);
+    if (p == null) return const {};
+    while (_permsTail != null) {
+      await _permsTail;
+    }
+    final raw = _confirmedPerms(p);
     if (raw == null || raw.isEmpty) return const {};
     try {
       final decoded = jsonDecode(raw);
@@ -743,26 +761,51 @@ class GrassBagStorage {
   Future<void> saveMiniAppPermissions(
     String appId,
     Map<String, String> grants,
-  ) async {
-    if (appId.trim().isEmpty) return;
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      final existing = <String, dynamic>{};
-      final raw = p.getString(_kMiniAppPermissionsKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          existing.addAll(Map<String, dynamic>.from(decoded));
+  ) {
+    if (appId.trim().isEmpty) return Future<void>.value();
+    final epoch = _resetEpoch;
+    final prior = _permsTail;
+    final snapshot = Map<String, String>.from(grants);
+
+    Future<void> write() async {
+      if (prior != null) await prior;
+      final p = await _prefs();
+      if (p == null || epoch != _resetEpoch) return;
+      final String? previous;
+      final String encoded;
+      try {
+        previous = _confirmedPerms(p);
+        final existing = <String, dynamic>{};
+        if (previous != null && previous.isNotEmpty) {
+          final decoded = jsonDecode(previous);
+          if (decoded is Map) {
+            existing.addAll(Map<String, dynamic>.from(decoded));
+          }
         }
+        if (snapshot.isEmpty) {
+          existing.remove(appId);
+        } else {
+          existing[appId] = snapshot;
+        }
+        encoded = jsonEncode(existing);
+      } catch (_) {
+        return;
       }
-      if (grants.isEmpty) {
-        existing.remove(appId);
-      } else {
-        existing[appId] = grants;
-      }
-      await p.setString(_kMiniAppPermissionsKey, jsonEncode(existing));
-    } catch (_) {}
+      var saved = false;
+      try {
+        saved = await p.setString(_kMiniAppPermissionsKey, encoded);
+      } catch (_) {}
+      if (epoch != _resetEpoch) return;
+      _rejectedPerms = saved ? null : (owner: p, previous: previous);
+    }
+
+    final result = write();
+    late final Future<void> tail;
+    tail = result.then((_) {
+      if (identical(_permsTail, tail)) _permsTail = null;
+    });
+    _permsTail = tail;
+    return result;
   }
 
   Future<void> clearMiniAppPermissions(String appId) async {
@@ -864,6 +907,8 @@ class GrassBagStorage {
     _rejectedContexts = null;
     _formTail = null;
     _rejectedForms = null;
+    _permsTail = null;
+    _rejectedPerms = null;
     _kvTail = null;
     _rejectedKv = null;
     _outboxTail = null;

@@ -133,6 +133,15 @@ void main() {
       expect(outcome.app, isNull);
       expect(outcome.message, contains('无法核对官方 Android 发行版本'));
     }
+
+    // Platform-prefixed runtime releases (e.g. ios-runtime-*) are not Android App
+    // releases and must still be ignored without triggering fail-closed errors.
+    final withRuntime = await checkBridge([
+      {'tag_name': 'ios-runtime-arm64-r2', 'assets': const <Map<String, dynamic>>[]},
+      valid,
+    ]);
+    expect(withRuntime.error, isFalse);
+    expect(withRuntime.app?.tagName, 'v1.3.8');
   });
 
   test('known official App build ordering is preserved when the version name matches', () async {

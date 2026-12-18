@@ -17,12 +17,15 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     required this.engine,
     Map<String, Object?>? options,
     Future<String?> Function(String path)? readSandboxFile,
+    Iterable<String>? allowedBridgeOrigins,
   })  : configuration = Map<String, Object?>.unmodifiable(options ?? const <String, Object?>{}),
-        _readSandboxFile = readSandboxFile;
+        _readSandboxFile = readSandboxFile,
+        _allowedBridgeOrigins = _buildAllowedOriginSet(options, allowedBridgeOrigins);
 
   final ScriptingEngine engine;
   final Map<String, Object?> configuration;
   final Future<String?> Function(String path)? _readSandboxFile;
+  final Set<String> _allowedBridgeOrigins;
 
   String? url;
   String? html;
@@ -55,6 +58,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   ScriptingCallable? onNavigationResponse;
   ScriptingCallable? shouldAllowRequest;
 
+  static const String bridgeChannelName = '__gbScriptingBridge';
+  static const int maxIncomingBridgeMessageBytes = 1024 * 1024;
+  static const int maxJsonSafeDepth = 32;
+
   static final RegExp _jsIdentifierPattern = RegExp(r'^[A-Za-z_$][A-Za-z0-9_$]*$');
   static const Set<String> _disallowedJsIdentifiers = <String>{
     '__proto__',
@@ -65,6 +72,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     'catch',
     'class',
     'const',
+    'constructor',
     'continue',
     'debugger',
     'default',
@@ -91,6 +99,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     'package',
     'private',
     'protected',
+    'prototype',
     'public',
     'return',
     'static',
@@ -113,10 +122,117 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     return _jsIdentifierPattern.hasMatch(name) && !_disallowedJsIdentifiers.contains(name);
   }
 
+  static String _normalizeHostLiteral(String rawHost) {
+    var h = rawHost.trim().toLowerCase();
+    if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
+      h = h.substring(1, h.length - 1);
+    }
+    final pct = h.indexOf('%');
+    if (pct >= 0) h = h.substring(0, pct);
+    while (h.endsWith('.')) {
+      h = h.substring(0, h.length - 1);
+    }
+    return h;
+  }
+
+  /// Returns `true` if [rawHost] identifies localhost, loopback (`127.0.0.0/8`,
+  /// `::1`), unspecified (`0.0.0.0/8`, `::`), or link-local/metadata addresses
+  /// (`169.254.0.0/16`, `fe80::/10`), including IPv4-mapped IPv6 forms.
+  ///
+  /// Uses pure-Dart `Uri` IP parsers so this file stays Web-safe without `dart:io`.
+  static bool isLoopbackOrLinkLocalHost(String rawHost) {
+    final h = _normalizeHostLiteral(rawHost);
+    if (h.isEmpty) return true;
+    if (h == 'localhost' || h.endsWith('.localhost')) return true;
+
+    try {
+      final v4 = Uri.parseIPv4Address(h);
+      if (v4.length == 4) {
+        return v4[0] == 127 || v4[0] == 0 || (v4[0] == 169 && v4[1] == 254);
+      }
+    } on FormatException {
+      // Not a dotted-quad IPv4 literal.
+    }
+
+    try {
+      final v6 = Uri.parseIPv6Address(h);
+      if (v6.length == 16) {
+        final isUnspecified = v6.every((b) => b == 0);
+        if (isUnspecified) return true;
+        final isLoopback = v6[15] == 1 && v6.sublist(0, 15).every((b) => b == 0);
+        if (isLoopback) return true;
+        final isLinkLocal = v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80;
+        if (isLinkLocal) return true;
+        final isV4Mapped =
+            v6.sublist(0, 10).every((b) => b == 0) && v6[10] == 0xff && v6[11] == 0xff;
+        if (isV4Mapped) {
+          return v6[12] == 127 || v6[12] == 0 || (v6[12] == 169 && v6[13] == 254);
+        }
+      }
+    } on FormatException {
+      // Not an IPv6 literal.
+    }
+
+    return false;
+  }
+
+  /// Normalizes [rawUrl] to a canonical origin (`scheme://host:port` or
+  /// `about:blank`), returning `null` for unsupported schemes or invalid URLs.
+  static String? normalizeOrigin(String? rawUrl) {
+    if (rawUrl == null) return null;
+    final clean = rawUrl.trim();
+    if (clean.isEmpty) return null;
+    if (clean.toLowerCase() == 'about:blank') return 'about:blank';
+    final uri = Uri.tryParse(clean);
+    if (uri == null) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if ((scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty) {
+      final host = _normalizeHostLiteral(uri.host);
+      if (host.isEmpty) return null;
+      final port = uri.hasPort ? uri.port : (scheme == 'https' ? 443 : 80);
+      final formattedHost = host.contains(':') ? '[$host]' : host;
+      return '$scheme://$formattedHost:$port';
+    }
+    return null;
+  }
+
+  static Set<String> _buildAllowedOriginSet(
+    Map<String, Object?>? options,
+    Iterable<String>? explicitOrigins,
+  ) {
+    final result = <String>{};
+    void addCandidate(String? raw) {
+      if (raw == null) return;
+      final clean = raw.trim();
+      if (clean.isEmpty) return;
+      if (clean.toLowerCase() == 'about:blank') {
+        result.add('about:blank');
+        return;
+      }
+      if (!isAllowedWebViewNavigationRequest(clean)) return;
+      final origin = normalizeOrigin(clean);
+      if (origin != null) result.add(origin);
+    }
+
+    if (explicitOrigins != null) {
+      for (final item in explicitOrigins) {
+        addCandidate(item);
+      }
+    }
+    final optOrigins = options?['allowedOrigins'];
+    if (optOrigins is Iterable) {
+      for (final item in optOrigins) {
+        addCandidate(item?.toString());
+      }
+    }
+    return Set<String>.unmodifiable(result);
+  }
+
   /// Returns whether [rawUrl] uses an allowed WebView `loadURL` scheme
   /// (`http://`, `https://`, `about:blank`, or harmless non-HTML `data:` media),
-  /// rejecting active document data URLs (`data:text/html`, `data:application/xhtml+xml`,
-  /// `data:image/svg+xml`, XML) and unsafe schemes (`javascript:`, `file:`, `content:`, `intent:`, `tel:`, `itms-apps:`).
+  /// rejecting loopback/link-local SSRF hosts, active document data URLs
+  /// (`data:text/html`, `data:application/xhtml+xml`, `data:image/svg+xml`, XML),
+  /// and unsafe schemes (`javascript:`, `file:`, `content:`, `intent:`, `tel:`, `itms-apps:`).
   static bool isAllowedNavigationUrl(String rawUrl) {
     final clean = rawUrl.trim();
     if (clean.isEmpty) return false;
@@ -124,7 +240,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     if (uri == null) return false;
     final scheme = uri.scheme.toLowerCase();
     if (scheme == 'http' || scheme == 'https') {
-      return uri.host.isNotEmpty;
+      return uri.host.isNotEmpty && !isLoopbackOrLinkLocalHost(uri.host);
     }
     if (scheme == 'about') {
       return clean.toLowerCase() == 'about:blank';
@@ -156,8 +272,8 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   }
 
   /// Strict allowlist for platform WebView `onNavigationRequest`:
-  /// permits ONLY `http://`, `https://`, and `about:blank`, blocking
-  /// `javascript:`, `intent:`, `tel:`, `itms-apps:`, `file:`, `content:`, `data:`, etc.
+  /// permits ONLY non-loopback/non-link-local `http://`, `https://`, and `about:blank`,
+  /// blocking `javascript:`, `intent:`, `tel:`, `itms-apps:`, `file:`, `content:`, `data:`, etc.
   static bool isAllowedWebViewNavigationRequest(String rawUrl) {
     final clean = rawUrl.trim();
     if (clean.isEmpty) return false;
@@ -165,7 +281,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     if (uri == null) return false;
     final scheme = uri.scheme.toLowerCase();
     if (scheme == 'http' || scheme == 'https') {
-      return uri.host.isNotEmpty;
+      return uri.host.isNotEmpty && !isLoopbackOrLinkLocalHost(uri.host);
     }
     if (scheme == 'about') {
       return clean.toLowerCase() == 'about:blank';
@@ -180,7 +296,9 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     final uri = Uri.tryParse(clean);
     if (uri == null) return null;
     final scheme = uri.scheme.toLowerCase();
-    if ((scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty) {
+    if ((scheme == 'http' || scheme == 'https') &&
+        uri.host.isNotEmpty &&
+        !isLoopbackOrLinkLocalHost(uri.host)) {
       return clean;
     }
     if (scheme == 'about' && clean.toLowerCase() == 'about:blank') {
@@ -192,6 +310,67 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   wv.WebViewController? _platformController;
   Completer<bool>? _loadCompleter;
   int _userScriptSeq = 0;
+  String? _trustedDocumentOrigin;
+  int _navigationSeq = 0;
+  int? _lastInjectedNavigationSeq;
+
+  /// Effective [wv.JavaScriptMode] derived from `settings['javaScriptEnabled']`.
+  wv.JavaScriptMode get resolvedJavaScriptMode =>
+      settings['javaScriptEnabled'] == false
+          ? wv.JavaScriptMode.disabled
+          : wv.JavaScriptMode.unrestricted;
+
+  /// Returns `true` if [rawUrl] is allowed to receive bridge bootstrap injection
+  /// and invoke registered script message handlers (`about:blank`, the current
+  /// host-initiated document/baseUrl origin, or an explicitly allowed origin).
+  bool isTrustedBridgeOrigin(String? rawUrl) {
+    final origin = normalizeOrigin(rawUrl);
+    if (origin == null) return false;
+    if (origin == 'about:blank') return true;
+    if (_trustedDocumentOrigin != null && origin == _trustedDocumentOrigin) {
+      return true;
+    }
+    return _allowedBridgeOrigins.contains(origin);
+  }
+
+  Future<Object?> _invokeCallableStrict(ScriptingCallable fn, List<Object?> args) async {
+    final res = await fn.callAsync(args);
+    return res is ScriptingPromise ? await res.future : res;
+  }
+
+  /// Evaluates a platform WebView navigation request, failing closed on any
+  /// callback exception or disposed session.
+  Future<wv.NavigationDecision> evaluateNavigationRequest({
+    required String url,
+    bool isMainFrame = true,
+  }) async {
+    if (isDisposed) {
+      return wv.NavigationDecision.prevent;
+    }
+    if (!isAllowedWebViewNavigationRequest(url)) {
+      return wv.NavigationDecision.prevent;
+    }
+    final cb = onNavigationAction ?? shouldAllowRequest;
+    if (cb != null) {
+      try {
+        final res = await _invokeCallableStrict(cb, [
+          <String, Object?>{
+            'url': url,
+            'method': 'GET',
+            'headers': const <String, String>{},
+            'isMainFrame': isMainFrame,
+            'navigationType': 'linkActivated',
+          },
+        ]);
+        if (isDisposed || res == false || res == 'cancel') {
+          return wv.NavigationDecision.prevent;
+        }
+      } catch (_) {
+        return wv.NavigationDecision.prevent;
+      }
+    }
+    return wv.NavigationDecision.navigate;
+  }
 
   @override
   void addListener(VoidCallback listener) {
@@ -233,6 +412,9 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     url = null;
     baseUrl = null;
     title = null;
+    _trustedDocumentOrigin = null;
+    _lastInjectedNavigationSeq = null;
+    _navigationSeq++;
     _platformController = null;
     isAttached = false;
     super.dispose();
@@ -242,6 +424,8 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     if (isDisposed) return;
     _platformController = ctrl;
     isAttached = ctrl != null;
+    _lastInjectedNavigationSeq = null;
+    _navigationSeq++;
     if (ctrl != null) {
       unawaited(_syncPlatformContentAndBridges());
     }
@@ -255,12 +439,24 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     }
   }
 
-  String _buildBridgeBootstrapJs() {
-    final handlerNamesJson = jsonEncode(scriptMessageHandlers.keys.toList(growable: false));
-    final userScriptBodies = userScripts.values
-        .map((s) => s['source']?.toString() ?? '')
-        .where((s) => s.trim().isNotEmpty)
-        .join('\n;\n');
+  String _buildBridgeBootstrapJs({bool includeUserScripts = true}) {
+    final safeHandlerNames = scriptMessageHandlers.keys
+        .where(isValidJsIdentifier)
+        .toList(growable: false);
+    final handlerNamesJson = jsonEncode(safeHandlerNames);
+    final userScriptBodies = includeUserScripts
+        ? userScripts.values
+            .map((s) => s['source']?.toString() ?? '')
+            .where((s) => s.trim().isNotEmpty)
+            .join('\n;\n')
+        : '';
+    final userScriptBlock = userScriptBodies.isEmpty
+        ? ''
+        : '''
+  if (!window.__gbWvUserScriptsInjected) {
+    window.__gbWvUserScriptsInjected = true;
+    $userScriptBodies
+  }''';
     return '''
 (function() {
   window.__gbWvPending = window.__gbWvPending || {};
@@ -275,39 +471,62 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   var names = $handlerNamesJson;
   for (var i = 0; i < names.length; i++) {
     (function(hName) {
-      window.webkit.messageHandlers[hName] = {
-        postMessage: function(payload) {
-          return new Promise(function(resolve, reject) {
-            var callId = 'gb_' + Date.now() + '_' + Math.random().toString(36).slice(2);
-            window.__gbWvPending[callId] = { resolve: resolve, reject: reject };
-            try {
-              if (window.__gbScriptingBridge && window.__gbScriptingBridge.postMessage) {
-                window.__gbScriptingBridge.postMessage(JSON.stringify({
-                  name: hName,
-                  callId: callId,
-                  payload: payload === undefined ? null : payload
-                }));
-              } else {
+      if (!hName || hName === '__proto__' || hName === 'constructor' || hName === 'prototype') return;
+      Object.defineProperty(window.webkit.messageHandlers, hName, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: {
+          postMessage: function(payload) {
+            return new Promise(function(resolve, reject) {
+              var callId = 'gb_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+              window.__gbWvPending[callId] = { resolve: resolve, reject: reject };
+              try {
+                if (window.$bridgeChannelName && window.$bridgeChannelName.postMessage) {
+                  window.$bridgeChannelName.postMessage(JSON.stringify({
+                    name: hName,
+                    callId: callId,
+                    payload: payload === undefined ? null : payload
+                  }));
+                } else {
+                  delete window.__gbWvPending[callId];
+                  resolve(null);
+                }
+              } catch (err) {
                 delete window.__gbWvPending[callId];
-                resolve(null);
+                reject(err);
               }
-            } catch (err) {
-              delete window.__gbWvPending[callId];
-              reject(err);
-            }
-          });
+            });
+          }
         }
-      };
+      });
     })(names[i]);
   }
-  $userScriptBodies
+$userScriptBlock
 })();
 ''';
+  }
+
+  Future<void> _injectBridgeForNavigation(String targetUrl, int navSeq) async {
+    if (isDisposed || !isTrustedBridgeOrigin(targetUrl)) return;
+    if (_lastInjectedNavigationSeq == navSeq) return;
+    final ctrl = _platformController;
+    if (ctrl == null) return;
+    try {
+      await ctrl.runJavaScript(_buildBridgeBootstrapJs(includeUserScripts: true));
+      if (!isDisposed && _navigationSeq == navSeq) {
+        _lastInjectedNavigationSeq = navSeq;
+      }
+    } catch (_) {}
   }
 
   Future<void> _syncPlatformContentAndBridges() async {
     final ctrl = _platformController;
     if (ctrl == null || isDisposed) return;
+    try {
+      await ctrl.setJavaScriptMode(resolvedJavaScriptMode);
+    } catch (_) {}
+    if (isDisposed) return;
     try {
       if (customUserAgent != null && customUserAgent!.isNotEmpty) {
         await ctrl.setUserAgent(customUserAgent);
@@ -324,31 +543,27 @@ class GbScriptingWebViewSession extends ChangeNotifier {
 
   Future<void> onPlatformPageStarted(String nextUrl) async {
     if (isDisposed) return;
+    final navSeq = ++_navigationSeq;
     url = nextUrl;
     isLoading = true;
     estimatedProgress = 0.15;
     hasOnlySecureContent = nextUrl.startsWith('https://') || nextUrl == 'about:blank';
     _emitEvent('loadStart', {'url': nextUrl});
-    final ctrl = _platformController;
-    if (ctrl != null && !isDisposed) {
-      try {
-        await ctrl.runJavaScript(_buildBridgeBootstrapJs());
-      } catch (_) {}
-    }
+    await _injectBridgeForNavigation(nextUrl, navSeq);
     if (isDisposed) return;
     notifyListeners();
   }
 
   Future<void> onPlatformPageFinished(String nextUrl) async {
     if (isDisposed) return;
+    final navSeq = _navigationSeq;
     url = nextUrl;
     isLoading = false;
     estimatedProgress = 1.0;
+    await _injectBridgeForNavigation(nextUrl, navSeq);
     final ctrl = _platformController;
     if (ctrl != null && !isDisposed) {
       try {
-        await ctrl.runJavaScript(_buildBridgeBootstrapJs());
-        if (isDisposed) return;
         title = await ctrl.getTitle();
         if (isDisposed) return;
         canNavigateBack = await ctrl.canGoBack();
@@ -377,13 +592,25 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> handleIncomingBridgeJson(String raw) async {
+  Future<void> handleIncomingBridgeJson(String raw, {String? sourceUrl}) async {
     if (isDisposed) return;
+    if (raw.length > maxIncomingBridgeMessageBytes ||
+        utf8.encode(raw).length > maxIncomingBridgeMessageBytes) {
+      return;
+    }
+    final effectiveUrl = sourceUrl ?? url;
+    if (!isTrustedBridgeOrigin(effectiveUrl)) return;
+
+    var callId = '';
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return;
+      callId = decoded['callId']?.toString() ?? '';
       final name = decoded['name']?.toString() ?? '';
-      final callId = decoded['callId']?.toString() ?? '';
+      if (!isValidJsIdentifier(name)) {
+        await _replyToWeb(callId, ok: false, value: 'Invalid script message handler name');
+        return;
+      }
       final payload = decoded['payload'];
       final handler = scriptMessageHandlers[name];
       if (handler == null) {
@@ -392,20 +619,15 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       }
       final info = <String, Object?>{
         'name': name,
-        'url': url ?? '',
+        'url': effectiveUrl ?? '',
         'isMainFrame': true,
       };
-      final res = await engine.invokeCallback(handler, [payload, info]);
-      if (isDisposed) return;
+      final res = await _invokeCallableStrict(handler, [payload, info]);
+      if (isDisposed || !isTrustedBridgeOrigin(sourceUrl ?? url)) return;
       await _replyToWeb(callId, ok: true, value: res);
     } catch (e) {
-      if (isDisposed) return;
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map && decoded['callId'] != null) {
-          await _replyToWeb(decoded['callId'].toString(), ok: false, value: e.toString());
-        }
-      } catch (_) {}
+      if (isDisposed || callId.isEmpty || !isTrustedBridgeOrigin(sourceUrl ?? url)) return;
+      await _replyToWeb(callId, ok: false, value: e.toString());
     }
   }
 
@@ -420,14 +642,34 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     } catch (_) {}
   }
 
-  static Object? _toJsonSafe(Object? v) {
-    if (v == null || v is bool || v is num || v is String) return v;
-    if (v is List) return [for (final x in v) _toJsonSafe(x)];
+  @visibleForTesting
+  static Object? sanitizeJsonValue(Object? v) => _toJsonSafe(v);
+
+  static Object? _toJsonSafe(Object? v, [Set<Object>? seen, int depth = 0]) {
+    if (v == null || v is bool || v is String) return v;
+    if (v is num) return v.isFinite ? v : v.toString();
+    if (depth >= maxJsonSafeDepth) return '[MaxDepth]';
+    if (v is List) {
+      final visited = seen ?? Set<Object>.identity();
+      if (!visited.add(v)) return '[Circular]';
+      try {
+        return [for (final x in v) _toJsonSafe(x, visited, depth + 1)];
+      } finally {
+        visited.remove(v);
+      }
+    }
     if (v is Map) {
-      return <String, Object?>{
-        for (final e in v.entries)
-          if (!e.key.toString().startsWith('__gb_')) e.key.toString(): _toJsonSafe(e.value),
-      };
+      final visited = seen ?? Set<Object>.identity();
+      if (!visited.add(v)) return '[Circular]';
+      try {
+        return <String, Object?>{
+          for (final e in v.entries)
+            if (!e.key.toString().startsWith('__gb_'))
+              e.key.toString(): _toJsonSafe(e.value, visited, depth + 1),
+        };
+      } finally {
+        visited.remove(v);
+      }
     }
     return v.toString();
   }
@@ -470,6 +712,8 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     url = clean;
     html = null;
     baseUrl = null;
+    _trustedDocumentOrigin = normalizeOrigin(clean);
+    _navigationSeq++;
     isLoading = true;
     estimatedProgress = 0.1;
     _recordHistory(clean);
@@ -505,6 +749,8 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     html = rawHtml;
     baseUrl = safeBase;
     url = safeBase ?? 'about:blank';
+    _trustedDocumentOrigin = normalizeOrigin(url);
+    _navigationSeq++;
     final titleMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(rawHtml);
     if (titleMatch != null) {
       title = titleMatch.group(1)?.trim();
@@ -680,11 +926,18 @@ class GbScriptingWebViewSession extends ChangeNotifier {
             ? args[1] as ScriptingCallable
             : null;
         if (name.isNotEmpty && handler != null) {
+          if (!isValidJsIdentifier(name)) {
+            throw ArgumentError.value(
+              name,
+              'name',
+              'Invalid script message handler identifier',
+            );
+          }
           scriptMessageHandlers[name] = handler;
           final ctrl = _platformController;
-          if (ctrl != null) {
+          if (ctrl != null && !isDisposed && isTrustedBridgeOrigin(url)) {
             try {
-              await ctrl.runJavaScript(_buildBridgeBootstrapJs());
+              await ctrl.runJavaScript(_buildBridgeBootstrapJs(includeUserScripts: false));
             } catch (_) {}
           }
         }
@@ -705,7 +958,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
         userScripts[id] = spec;
         final ctrl = _platformController;
         final src = spec['source']?.toString() ?? '';
-        if (ctrl != null && src.isNotEmpty) {
+        if (ctrl != null && !isDisposed && src.isNotEmpty && isTrustedBridgeOrigin(url)) {
           try {
             await ctrl.runJavaScript(src);
           } catch (_) {}
@@ -817,6 +1070,12 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       'setSettings': ScriptingHostFunction.async((args) async {
         if (args.isNotEmpty && args[0] is Map) {
           settings.addAll(Map<String, Object?>.from(args[0] as Map));
+          final ctrl = _platformController;
+          if (ctrl != null && !isDisposed) {
+            try {
+              await ctrl.setJavaScriptMode(resolvedJavaScriptMode);
+            } catch (_) {}
+          }
         }
         return null;
       }),
@@ -985,10 +1244,16 @@ class GbScriptingWebViewPane extends StatefulWidget {
     super.key,
     required this.session,
     this.height = 360.0,
+    @visibleForTesting this.debugPlatformController,
+    @visibleForTesting this.debugEmptyNavigationDelegateBuilder,
   });
 
   final GbScriptingWebViewSession session;
   final double height;
+  @visibleForTesting
+  final wv.WebViewController? debugPlatformController;
+  @visibleForTesting
+  final wv.NavigationDelegate Function()? debugEmptyNavigationDelegateBuilder;
 
   @override
   State<GbScriptingWebViewPane> createState() => _GbScriptingWebViewPaneState();
@@ -1023,8 +1288,26 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
 
   @override
   void dispose() {
+    final ctrl = _platformCtrl;
+    _platformCtrl = null;
     widget.session.removeListener(_onSessionChanged);
-    widget.session.detachPlatformController(_platformCtrl);
+    widget.session.detachPlatformController(ctrl);
+    if (ctrl != null) {
+      try {
+        unawaited(
+          ctrl
+              .removeJavaScriptChannel(GbScriptingWebViewSession.bridgeChannelName)
+              .catchError((_) {}),
+        );
+      } catch (_) {}
+      try {
+        final emptyDelegate = widget.debugEmptyNavigationDelegateBuilder != null
+            ? widget.debugEmptyNavigationDelegateBuilder!()
+            : wv.NavigationDelegate();
+        unawaited(ctrl.setNavigationDelegate(emptyDelegate).catchError((_) {}));
+      } catch (_) {}
+      stopWebViewSafely(ctrl);
+    }
     super.dispose();
   }
 
@@ -1033,50 +1316,34 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
   }
 
   void _initPlatformController() {
-    if (!_platformReady) return;
+    final debugCtrl = widget.debugPlatformController;
+    if (debugCtrl == null && !_platformReady) return;
     try {
-      final ctrl = wv.WebViewController()
-        ..setJavaScriptMode(wv.JavaScriptMode.unrestricted)
+      final ctrl = debugCtrl ?? wv.WebViewController();
+      ctrl
+        ..setJavaScriptMode(widget.session.resolvedJavaScriptMode)
         ..addJavaScriptChannel(
-          '__gbScriptingBridge',
+          GbScriptingWebViewSession.bridgeChannelName,
           onMessageReceived: (msg) {
             unawaited(widget.session.handleIncomingBridgeJson(msg.message));
           },
-        )
-        ..setNavigationDelegate(
+        );
+      if (_platformReady) {
+        ctrl.setNavigationDelegate(
           wv.NavigationDelegate(
             onPageStarted: (u) => unawaited(widget.session.onPlatformPageStarted(u)),
             onPageFinished: (u) => unawaited(widget.session.onPlatformPageFinished(u)),
             onProgress: (p) => widget.session.onPlatformProgress(p),
             onWebResourceError: (err) => widget.session.onPlatformError(err.description),
-            onNavigationRequest: (req) async {
-              if (widget.session.isDisposed) {
-                return wv.NavigationDecision.prevent;
-              }
-              if (!GbScriptingWebViewSession.isAllowedWebViewNavigationRequest(req.url)) {
-                return wv.NavigationDecision.prevent;
-              }
-              final cb = widget.session.onNavigationAction ?? widget.session.shouldAllowRequest;
-              if (cb != null) {
-                try {
-                  final res = await widget.session.engine.invokeCallback(cb, [
-                    <String, Object?>{
-                      'url': req.url,
-                      'method': 'GET',
-                      'headers': const <String, String>{},
-                      'isMainFrame': req.isMainFrame,
-                      'navigationType': 'linkActivated',
-                    },
-                  ]);
-                  if (widget.session.isDisposed || res == false || res == 'cancel') {
-                    return wv.NavigationDecision.prevent;
-                  }
-                } catch (_) {}
-              }
-              return wv.NavigationDecision.navigate;
-            },
+            onNavigationRequest: (req) => widget.session.evaluateNavigationRequest(
+              url: req.url,
+              isMainFrame: req.isMainFrame,
+            ),
           ),
         );
+      } else if (widget.debugEmptyNavigationDelegateBuilder != null) {
+        ctrl.setNavigationDelegate(widget.debugEmptyNavigationDelegateBuilder!());
+      }
       _platformCtrl = ctrl;
       widget.session.attachPlatformController(ctrl);
     } catch (_) {
@@ -1089,7 +1356,7 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
     final t = GrassBagTokens.of(context);
     final ctrl = _platformCtrl;
 
-    if (ctrl != null) {
+    if (ctrl != null && _platformReady) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(14),
         child: SizedBox(

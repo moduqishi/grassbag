@@ -610,7 +610,7 @@ export async function runDownload() {
     test('strict navigation allowlist rejects dangerous schemes and active data: documents', () {
       // onNavigationRequest allowlist: ONLY http, https, about:blank
       expect(GbScriptingWebViewSession.isAllowedWebViewNavigationRequest('https://example.com'), isTrue);
-      expect(GbScriptingWebViewSession.isAllowedWebViewNavigationRequest('http://127.0.0.1:8080/a'), isTrue);
+      expect(GbScriptingWebViewSession.isAllowedWebViewNavigationRequest('http://127.0.0.1:8080/a'), isFalse);
       expect(GbScriptingWebViewSession.isAllowedWebViewNavigationRequest('about:blank'), isTrue);
 
       for (final blocked in <String>[

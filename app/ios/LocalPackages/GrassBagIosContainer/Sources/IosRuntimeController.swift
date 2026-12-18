@@ -445,15 +445,29 @@ public final class IosRuntimeController {
     return json
   }
 
+  private static let ishDisabledMessage = "当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机"
+
+  private var isIshAvailable: Bool {
+    GbIshBridge.shared.isAvailable
+  }
+
+  private var currentExecutorMode: String {
+    isIshAvailable ? "ish+nodemobile" : "nodemobile-only"
+  }
+
   private func hasBundledHeavyPayloads(manifest: [String: Any]?) -> Bool {
     guard let arts = manifest?["artifacts"] as? [String: Any],
-          let baseObj = arts["baseRootfs"] as? [String: Any],
           let engObj = arts["engineInit"] as? [String: Any] else {
       return false
     }
-    let baseFile = (baseObj["filename"] as? String) ?? "ios-alpine-arm64.gbag"
     let engFile = (engObj["filename"] as? String) ?? "ios-engine-init.gbag"
-    return bundledAssetURL(baseFile) != nil && bundledAssetURL(engFile) != nil
+    guard bundledAssetURL(engFile) != nil else { return false }
+    guard isIshAvailable else { return true }
+    guard let baseObj = arts["baseRootfs"] as? [String: Any] else {
+      return false
+    }
+    let baseFile = (baseObj["filename"] as? String) ?? "ios-alpine-arm64.gbag"
+    return bundledAssetURL(baseFile) != nil
   }
 
   // MARK: - Network Monitor & Foreground Health
@@ -626,6 +640,9 @@ public final class IosRuntimeController {
   // MARK: - Status Inspection
 
   private func isContainerExtracted() -> Bool {
+    if !isIshAvailable {
+      return true
+    }
     let dataDir = alpineRootfsDir.appendingPathComponent("data")
     let metaDb = alpineRootfsDir.appendingPathComponent("meta.db")
     return fm.fileExists(atPath: dataDir.path) && fm.fileExists(atPath: metaDb.path)
@@ -732,7 +749,12 @@ public final class IosRuntimeController {
     var remaining: Int64 = 0
     var hasPartial = false
 
-    let keys = slotOk ? ["baseRootfs"] : ["baseRootfs", "engineInit"]
+    let keys: [String]
+    if isIshAvailable {
+      keys = slotOk ? ["baseRootfs"] : ["baseRootfs", "engineInit"]
+    } else {
+      keys = slotOk ? [] : ["engineInit"]
+    }
     for key in keys {
       guard let item = arts[key] as? [String: Any] else { continue }
       let filename = (item["filename"] as? String) ?? ""
@@ -795,7 +817,9 @@ public final class IosRuntimeController {
     let installedDshVer = readInstalledDshVersion(slot: curSlot) ?? bootstrapDshVer
     let bundledBridgeVer = (manifest?["bridgeVersion"] as? String) ?? "0.2.2"
     let bridgeInfo = readInstalledBridgeInfo()
-    let containerVer = (manifest?["containerVersion"] as? String) ?? "Alpine 3.21 aarch64 (iSH) · NodeMobile 24"
+    let containerVer = isIshAvailable
+      ? ((manifest?["containerVersion"] as? String) ?? "Alpine 3.21 aarch64 (iSH) · NodeMobile 24")
+      : "NodeMobile 24 (轻量模式)"
     let releaseTag = (manifest?["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1"
 
     let dl = hasPayloads ? (Int64(0), Int64(0), false) : computeDownloadEstimate(manifest: manifest, slotOk: forRebuild ? slotOk : slotOk)
@@ -839,8 +863,9 @@ public final class IosRuntimeController {
       "localBridgeInstalledVersion": bridgeInfo.version,
       "localBridgeArchiveSha256": bridgeInfo.sha256,
       "containerVersion": containerVer,
-      "executorMode": "ish+nodemobile",
-      "configuredExecutorMode": "ish+nodemobile",
+      "executorMode": currentExecutorMode,
+      "configuredExecutorMode": currentExecutorMode,
+      "ishAvailable": isIshAvailable,
       "hasTawcroot": false,
       "hasProot": false,
       "hasBundledAssets": hasBundled,
@@ -1615,7 +1640,7 @@ public final class IosRuntimeController {
       emit("runtime_progress", ["percent": 3, "message": "正在同步本机兼容垫片与连接桥…", "stage": "shims", "canCancel": false])
       try syncBundledOverlaysIfNeeded(manifest: manifest)
 
-      if forceExtractContainer || !isContainerExtracted() {
+      if isIshAvailable && (forceExtractContainer || !isContainerExtracted()) {
         let alpineTar = try acquireArtifactArchive(
           key: "baseRootfs",
           label: "Alpine Linux ARM64 容器镜像",
@@ -1648,14 +1673,16 @@ public final class IosRuntimeController {
         appendLog("[grassbag-ios] DSH 核心槽位 \(targetSlot) 解包完成")
       }
 
-      emit("runtime_progress", ["percent": 92, "message": "正在启动本机 DSH 引擎与 Alpine 容器…", "stage": "start_engine", "canCancel": false])
+      let startMsg = isIshAvailable ? "正在启动本机 DSH 引擎与 Alpine 容器…" : "正在启动本机 DSH 引擎…"
+      emit("runtime_progress", ["percent": 92, "message": startMsg, "stage": "start_engine", "canCancel": false])
       let startRes = startEngineSync()
       if (startRes["ok"] as? Bool) != true {
         let errStr = (startRes["error"] as? String) ?? "启动本机 DSH 引擎失败"
         emit("runtime_progress", ["percent": 0, "message": errStr, "stage": "", "canCancel": false])
         return ["ok": false, "error": errStr, "status": getStatus()]
       }
-      emit("runtime_progress", ["percent": 100, "message": "本机容器与 DSH 引擎准备就绪", "stage": "done", "canCancel": false])
+      let doneMsg = isIshAvailable ? "本机容器与 DSH 引擎准备就绪" : "本机 DSH 引擎准备就绪（轻量化模式）"
+      emit("runtime_progress", ["percent": 100, "message": doneMsg, "stage": "done", "canCancel": false])
       invalidateHomeSizeCache()
       return ["ok": true, "status": getStatus()]
     } catch {
@@ -1767,6 +1794,9 @@ public final class IosRuntimeController {
     let supPort = supervisorPort
     stateLock.unlock()
 
+    Darwin.setenv("GRASSBAG_IOS_ISH_AVAILABLE", isIshAvailable ? "1" : "0", 1)
+    Darwin.setenv("GRASSBAG_IOS_EXECUTOR_MODE", currentExecutorMode, 1)
+
     let supScript = shimsDir.appendingPathComponent("ios-node-supervisor.mjs").path
     try GbNodeMobileBridge.shared.startSupervisor(
       withScriptPath: supScript,
@@ -1791,6 +1821,13 @@ public final class IosRuntimeController {
   /// executes a guest command (`/v1/ish/exec-stream`), opens an interactive terminal (`startLocalShell`),
   /// or installs Alpine packages (`installToolkit`). Normal chat/login never boots iSH.
   private func ensureIshBooted() throws {
+    guard isIshAvailable else {
+      throw NSError(
+        domain: "GrassBagIosContainer",
+        code: 2000,
+        userInfo: [NSLocalizedDescriptionKey: Self.ishDisabledMessage]
+      )
+    }
     if GbIshBridge.shared.isBooted {
       return
     }
@@ -1957,14 +1994,15 @@ public final class IosRuntimeController {
     let finalWeb = dshWebUrl
     stateLock.unlock()
 
-    appendLog("[grassbag-ios] 本机 DSH v\(installedVer) 已就绪（iSH 容器按需懒启动）(\(finalHttp))")
+    let readyNote = isIshAvailable ? "iSH 容器按需懒启动" : "轻量化模式，已默认关闭 iSH"
+    appendLog("[grassbag-ios] 本机 DSH v\(installedVer) 已就绪（\(readyNote)）(\(finalHttp))")
     emit("engine_ready", [
       "bridgeSocketPath": "",
       "bridgeHttpUrl": finalHttp,
       "dshWebUrl": finalWeb,
       "bridgeToken": tok,
       "dshVersion": installedVer,
-      "executorMode": "ish+nodemobile",
+      "executorMode": currentExecutorMode,
       "udsReady": false,
     ])
     emitRuntimeState()
@@ -2146,7 +2184,7 @@ public final class IosRuntimeController {
       }
 
       _ = self.stopEngineSync()
-      let canReplaceRootfs = !GbIshBridge.shared.isBooted
+      let canReplaceRootfs = self.isIshAvailable && !GbIshBridge.shared.isBooted
       let res = self.withBackgroundTask(name: "GrassBagIosRebuild") {
         self.performBootstrapSync(forceExtractContainer: canReplaceRootfs, forceExtractSlot: true)
       }
@@ -2528,6 +2566,10 @@ public final class IosRuntimeController {
 
   public func installToolkit(id: String, packages: [String], completion: @escaping ([String: Any]) -> Void) {
     workerQueue.async {
+      guard self.isIshAvailable else {
+        completion(["ok": false, "error": Self.ishDisabledMessage])
+        return
+      }
       if !self.isContainerExtracted() {
         let bootRes = self.performBootstrapSync(forceExtractContainer: false, forceExtractSlot: false)
         if (bootRes["ok"] as? Bool) != true {
@@ -3180,7 +3222,9 @@ public final class IosRuntimeController {
         do {
           try self.ensureIshBooted()
         } catch {
-          writer.writeNdjson(["type": "exit", "exitCode": 1])
+          let errMsg = error.localizedDescription.isEmpty ? Self.ishDisabledMessage : error.localizedDescription
+          writer.writeNdjson(["type": "error", "error": errMsg, "exitCode": 127])
+          writer.writeNdjson(["type": "exit", "exitCode": 127])
           writer.finish()
           return
         }

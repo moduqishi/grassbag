@@ -2254,7 +2254,10 @@ export function registerChatAndInteractionsDomain(router, {
       return Buffer.concat(chunks, total);
     };
     if (verifiedSessionFileRef) {
-      const fileBuf = await readNonImageFromAttachmentsStore(verifiedSessionFileRef).catch(() => null);
+      const fileBuf = await readNonImageFromAttachmentsStore(verifiedSessionFileRef).catch((err) => {
+        if (err instanceof GbridgeError && err.status === 413) throw err;
+        return null;
+      });
       if (fileBuf) {
         sendBinary(res, 200, fileBuf, verifiedSessionFileRef.mediaType || attachmentObj.mediaType || mediaType);
         return;

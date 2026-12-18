@@ -1,6 +1,6 @@
 import { miniAppRoute } from './miniapp-protocol.js';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -289,11 +289,21 @@ function buildDynamicSkillFileMarkdown(catalog) {
  * and dynamic SystemPrompt, routing tool calls over `StreamHub` (`host` channel `miniapp.rpc`)
  * to the connected GrassBag Flutter device!
  */
-export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = {}) {
+const DEFAULT_MAX_PENDING_CALLS = 64;
+
+export function mountMiniAppTools(
+  ctx,
+  { hub, logger = null, dshHome = null, maxPendingCalls = DEFAULT_MAX_PENDING_CALLS } = {},
+) {
   const mountOwnerId = Symbol('gbridge.miniapp.mountOwner');
+  const resolvedMaxPendingCalls = Number.isInteger(maxPendingCalls) && maxPendingCalls > 0
+    ? maxPendingCalls
+    : DEFAULT_MAX_PENDING_CALLS;
   const disposers = [];
   const ownedToolSets = new Map();
-  const pendingCalls = new Map(); // callId -> { resolve, timer }
+  const pendingCalls = new Map(); // callId -> { resolve, timer, client, clientId, op }
+  let skillFileSyncQueue = Promise.resolve();
+  let skillTmpSeq = 0;
   let disposed = false;
   let registered = 0;
   let catalog = { v: 1, updatedAtMs: 0, apps: [], skills: [] };
@@ -323,31 +333,71 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
     return join(base, 'skills');
   };
 
-  async function syncDynamicSkillFile(nextCatalog) {
-    try {
+  function syncDynamicSkillFile(nextCatalog) {
+    const markdown = buildDynamicSkillFileMarkdown(nextCatalog);
+    const task = skillFileSyncQueue.then(async () => {
+      if (disposed) return;
       const dir = join(resolveDshSkillsDir(), 'grassbag-miniapp-skills');
       await mkdir(dir, { recursive: true });
-      await writeFile(join(dir, 'SKILL.md'), buildDynamicSkillFileMarkdown(nextCatalog), 'utf8');
-    } catch (err) {
+      const targetPath = join(dir, 'SKILL.md');
+      const tmpPath = join(dir, `.SKILL.md.${process.pid}.${++skillTmpSeq}.${randomUUID()}.tmp`);
+      try {
+        await writeFile(tmpPath, markdown, 'utf8');
+        await rename(tmpPath, targetPath);
+      } catch (err) {
+        await unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+    }).catch((err) => {
       logSuppressed(logger, 'miniapp-tools', err, { level: 'debug', detail: 'sync dynamic miniapp SKILL.md skipped' });
-    }
+    });
+    skillFileSyncQueue = task;
+    return task;
   }
 
-  function capabilities() {
+  const failCallsForDetachedClient = (detachedClient) => {
+    if (!detachedClient || pendingCalls.size === 0) return;
+    const detachedId = typeof detachedClient === 'string' ? detachedClient : (detachedClient.id ?? null);
+    for (const [id, entry] of [...pendingCalls.entries()]) {
+      const sameRef = typeof detachedClient === 'object' && entry.client === detachedClient;
+      const sameId = detachedId !== null && entry.clientId === detachedId;
+      if (!sameRef && !sameId) continue;
+      entry.resolve({
+        ok: false,
+        code: 'client_disconnected',
+        retryable: false,
+        error: `GrassBag 客户端已断开连接，${entry.op || 'miniapp'} 调用结果未知，请重新连接后核对结果，不要自动重试。`,
+      });
+    }
+  };
+
+  if (typeof hub?.onClientDetached === 'function') {
+    const offDetached = hub.onClientDetached(failCallsForDetachedClient);
+    if (typeof offDetached === 'function') disposers.push(offDetached);
+  }
+
+  function resolveCapabilitiesAndRoute() {
     const tools = [...new Set([...ownedToolSets.values()].flatMap(entry => entry.names))];
     const route = miniAppRoute(hub);
     const reason = disposed ? 'disposed' : route.reason ?? (tools.length ? 'ready' : 'unregistered');
     return {
-      protocol: 2, tools, ready: reason === 'ready', reason,
-      ...(route.error ? { error: route.error } : {}),
+      route,
+      caps: {
+        protocol: 2, tools, ready: reason === 'ready', reason,
+        ...(route.error ? { error: route.error } : {}),
+      },
     };
+  }
+
+  function capabilities() {
+    return resolveCapabilitiesAndRoute().caps;
   }
 
   function dispatchRpc(op, payload, { signal = null, timeoutMs = 45_000, sessionId = '', sessionPolicy } = {}) {
     const fail = (code, error) => Promise.resolve({ ok: false, code, retryable: false, error });
     if (disposed) return fail('disposed', '小程序插件已卸载');
     if (signal?.aborted) return fail('cancelled', '调用已取消，没有向设备发送。');
-    const caps = capabilities();
+    const { route, caps } = resolveCapabilitiesAndRoute();
     if (!caps.ready || typeof hub?.publish !== 'function') {
       if (op === 'list') {
         return Promise.resolve({
@@ -359,8 +409,13 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
     }
     if (!caps.tools.includes('miniapp_' + op)) return fail('unregistered', '所需工具未注册，请检查插件。');
     if (!isPlainObject(payload)) return fail('invalid_arguments', '工具参数必须是 JSON 对象。');
+    if (pendingCalls.size >= resolvedMaxPendingCalls) {
+      return fail('overloaded', `小程序并发调用数已达上限（${resolvedMaxPendingCalls}），请等待当前调用完成后重试。`);
+    }
 
     const callId = `ma_${randomUUID()}`;
+    const targetClient = route.client ?? null;
+    const targetClientId = targetClient?.id ?? null;
     return new Promise((resolve) => {
       const cleanup = () => {
         const entry = pendingCalls.get(callId);
@@ -388,7 +443,13 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
       }, timeoutMs);
       timer.unref?.();
 
-      pendingCalls.set(callId, { resolve: finish, timer });
+      pendingCalls.set(callId, {
+        resolve: finish,
+        timer,
+        client: targetClient,
+        clientId: targetClientId,
+        op,
+      });
       signal?.addEventListener?.('abort', onAbort, { once: true });
 
       try {

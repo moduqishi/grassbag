@@ -16,6 +16,8 @@ const MAX_CHANNELS_PER_CLIENT = 64;
 const MAX_WS_CLIENTS = 64;
 const HELLO_TIMEOUT_MS = 15_000;
 const MAX_RESUME_TEXT = 128 * 1024;
+const DEFAULT_UPLINK_MAX_ITEMS = 512;
+const DEFAULT_UPLINK_MAX_BYTES = 1 * 1024 * 1024;
 
 function estimateDeltaBytes(data) {
   if (!data || typeof data !== 'object') return 128;
@@ -65,27 +67,70 @@ function normalizeTurnEndReasonTag(rawReason, hasFailure = false) {
  * - Single shared `$events` pump tracking live pending interactions (approvals / questions / cordis)
  * - Per-client 35ms delta coalescing for smooth 120Hz mobile streaming
  */
-function createAsyncQueue(signal) {
+function estimateUplinkItemBytes(value) {
+  if (value == null) return 0;
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value.byteLength;
+  if (typeof value === 'object') {
+    if (typeof value.data === 'string') return Buffer.byteLength(value.data, 'utf8') + 64;
+    if (Buffer.isBuffer(value.data) || value.data instanceof Uint8Array) return value.data.byteLength + 64;
+    try {
+      return Buffer.byteLength(JSON.stringify(value), 'utf8');
+    } catch {
+      return 64;
+    }
+  }
+  return 64;
+}
+
+export function createAsyncQueue(
+  signal,
+  { maxItems = DEFAULT_UPLINK_MAX_ITEMS, maxBytes = DEFAULT_UPLINK_MAX_BYTES } = {},
+) {
+  const safeMaxItems = Number.isInteger(maxItems) && maxItems > 0 ? maxItems : DEFAULT_UPLINK_MAX_ITEMS;
+  const safeMaxBytes = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_UPLINK_MAX_BYTES;
   const items = [];
   const waiters = [];
+  let queuedBytes = 0;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    items.length = 0;
+    queuedBytes = 0;
     while (waiters.length > 0) waiters.shift()({ value: undefined, done: true });
   };
   signal?.addEventListener?.('abort', close, { once: true });
   return {
+    get size() { return items.length; },
+    get bytes() { return queuedBytes; },
+    get closed() { return closed; },
     push(value) {
-      if (closed) return;
-      if (waiters.length > 0) waiters.shift()({ value, done: false });
-      else items.push(value);
+      if (closed) return { ok: false, reason: 'closed' };
+      const itemBytes = estimateUplinkItemBytes(value);
+      if (itemBytes > safeMaxBytes) {
+        return { ok: false, reason: 'backpressure' };
+      }
+      if (waiters.length > 0) {
+        waiters.shift()({ value, done: false });
+        return { ok: true };
+      }
+      if (items.length >= safeMaxItems || (queuedBytes + itemBytes) > safeMaxBytes) {
+        return { ok: false, reason: 'backpressure' };
+      }
+      items.push({ value, bytes: itemBytes });
+      queuedBytes += itemBytes;
+      return { ok: true };
     },
     close,
     [Symbol.asyncIterator]() {
       return {
         next() {
-          if (items.length > 0) return Promise.resolve({ value: items.shift(), done: false });
+          if (items.length > 0) {
+            const slot = items.shift();
+            queuedBytes = Math.max(0, queuedBytes - slot.bytes);
+            return Promise.resolve({ value: slot.value, done: false });
+          }
           if (closed) return Promise.resolve({ value: undefined, done: true });
           return new Promise((resolve) => waiters.push(resolve));
         },
@@ -200,6 +245,8 @@ export class StreamHub {
     replayCapacity = DEFAULT_REPLAY_CAPACITY,
     replayMaxBytes = DEFAULT_REPLAY_MAX_BYTES,
     durableReplayMaxBytes = DEFAULT_DURABLE_REPLAY_MAX_BYTES,
+    uplinkMaxItems = DEFAULT_UPLINK_MAX_ITEMS,
+    uplinkMaxBytes = DEFAULT_UPLINK_MAX_BYTES,
   } = {}) {
     this.bootId = bootId || randomUUID();
     this.gateway = gateway;
@@ -210,6 +257,8 @@ export class StreamHub {
     this.replayCapacity = replayCapacity;
     this.replayMaxBytes = replayMaxBytes;
     this.durableReplayMaxBytes = durableReplayMaxBytes;
+    this.uplinkMaxItems = uplinkMaxItems;
+    this.uplinkMaxBytes = uplinkMaxBytes;
 
     this.seq = 0;
     this.ring = []; // { seq, bytes, frame }
@@ -245,9 +294,19 @@ export class StreamHub {
     this._onTurnStarted = null;
     this._onTurnCompleted = null;
     this._onJobStateChanged = null;
+    this._clientDetachedListeners = new Set();
     this._disposed = false;
     this._heartbeatTimer = setInterval(() => this._sendHeartbeats(), HEARTBEAT_MS);
     this._heartbeatTimer.unref?.();
+  }
+
+  /** Register an observer invoked whenever a WebSocket client detaches/disconnects. */
+  onClientDetached(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._clientDetachedListeners.add(fn);
+    return () => {
+      this._clientDetachedListeners.delete(fn);
+    };
   }
 
   /** Register an internal observer notified whenever a session begins a turn/run. */
@@ -1055,6 +1114,14 @@ export class StreamHub {
     }
     switch (msg.op) {
       case 'hello': {
+        if (client.welcomed) {
+          client.ws.sendJson({
+            op: 'error',
+            code: 'gbridge/already_welcomed',
+            message: 'duplicate hello on already welcomed connection',
+          });
+          break;
+        }
         client.clientId = typeof msg.clientId === 'string' ? msg.clientId.slice(0, 128) : client.id;
         if (typeof msg.coalesceMs === 'number' && Number.isFinite(msg.coalesceMs)) {
           client.coalesceMs = Math.max(0, Math.min(250, Math.round(msg.coalesceMs)));
@@ -1206,10 +1273,30 @@ export class StreamHub {
       }
       case 'term.input': {
         if (typeof msg.terminalId === 'string' && typeof msg.data === 'string') {
-          const entry = this._findTerminalUpstream(msg.terminalId);
+          const sub = this._findSubscribedTerminalChannel(client, msg.terminalId);
+          if (!sub) {
+            client.ws.sendJson({
+              op: 'error',
+              code: 'terminal/not_subscribed',
+              message: `client is not subscribed to terminal "${msg.terminalId}"`,
+            });
+            break;
+          }
+          const entry = sub.entry;
           if (entry?.uplink) {
-            entry.uplinkSeq = (entry.uplinkSeq || 0) + 1;
-            entry.uplink.push({ type: 'write', sequence: entry.uplinkSeq, data: msg.data, typed: true });
+            const nextSeq = (entry.uplinkSeq || 0) + 1;
+            const pushed = entry.uplink.push({ type: 'write', sequence: nextSeq, data: msg.data, typed: true });
+            if (!pushed?.ok) {
+              client.ws.sendJson({
+                op: 'error',
+                code: pushed?.reason === 'backpressure' ? 'terminal/backpressure' : 'terminal/write_failed',
+                message: pushed?.reason === 'backpressure'
+                  ? 'terminal uplink backpressure limit exceeded'
+                  : 'terminal uplink is closed',
+              });
+              break;
+            }
+            entry.uplinkSeq = nextSeq;
           } else if (this.gateway?.has('terminal/write')) {
             this.gateway.call('terminal/write', {
               terminalId: msg.terminalId,
@@ -1229,12 +1316,32 @@ export class StreamHub {
           Number.isFinite(msg.cols) &&
           Number.isFinite(msg.rows)
         ) {
+          const sub = this._findSubscribedTerminalChannel(client, msg.terminalId);
+          if (!sub) {
+            client.ws.sendJson({
+              op: 'error',
+              code: 'terminal/not_subscribed',
+              message: `client is not subscribed to terminal "${msg.terminalId}"`,
+            });
+            break;
+          }
           const cols = Math.max(1, Math.min(500, Math.round(msg.cols)));
           const rows = Math.max(1, Math.min(200, Math.round(msg.rows)));
-          const entry = this._findTerminalUpstream(msg.terminalId);
+          const entry = sub.entry;
           if (entry?.uplink) {
-            entry.uplinkSeq = (entry.uplinkSeq || 0) + 1;
-            entry.uplink.push({ type: 'resize', sequence: entry.uplinkSeq, cols, rows });
+            const nextSeq = (entry.uplinkSeq || 0) + 1;
+            const pushed = entry.uplink.push({ type: 'resize', sequence: nextSeq, cols, rows });
+            if (!pushed?.ok) {
+              if (pushed?.reason === 'backpressure') {
+                client.ws.sendJson({
+                  op: 'error',
+                  code: 'terminal/backpressure',
+                  message: 'terminal uplink backpressure limit exceeded',
+                });
+              }
+              break;
+            }
+            entry.uplinkSeq = nextSeq;
           } else if (this.gateway?.has('terminal/resize')) {
             this.gateway.call('terminal/resize', {
               terminalId: msg.terminalId,
@@ -1270,6 +1377,28 @@ export class StreamHub {
   _unsubscribeChannel(client, channel) {
     if (!client.channels.delete(channel)) return;
     this._releaseUpstreamStream(channel, client.id);
+  }
+
+  _findSubscribedTerminalChannel(client, terminalId) {
+    if (!client?.channels || !terminalId) return null;
+    const directCh = `terminal:${terminalId}`;
+    if (client.channels.has(directCh)) {
+      const entry = this.upstreamStreams.get(directCh) ?? null;
+      if (!entry || entry.subscribers.has(client.id)) {
+        return { channel: directCh, entry };
+      }
+    }
+    const suffix = `:${terminalId}`;
+    for (const ch of client.channels) {
+      if (!ch.startsWith('terminal:')) continue;
+      const entry = this.upstreamStreams.get(ch) ?? null;
+      if (ch.endsWith(suffix) || entry?.terminalId === terminalId) {
+        if (!entry || entry.subscribers.has(client.id)) {
+          return { channel: ch, entry };
+        }
+      }
+    }
+    return null;
   }
 
   _findTerminalUpstream(terminalId) {
@@ -1336,6 +1465,31 @@ export class StreamHub {
         clearTimeout(entry.releaseTimer);
         entry.releaseTimer = null;
       }
+      if (entry.pumpRunning === false && !entry.reconnectTimer) {
+        if (
+          typeof entry.startPump === 'function' &&
+          !entry.uplink &&
+          !this._disposed &&
+          this.gateway?.has(entry.endpoint)
+        ) {
+          entry.subscribers.add(clientId);
+          this.latestSnapshots.delete(channel);
+          entry.resumeText = null;
+          entry.retryAttempt = 0;
+          entry.abort = new AbortController();
+          const freshPeer = peer ?? this.gateway?.resolvePeer?.() ?? entry.lastPeer;
+          entry.startPump(freshPeer);
+          return;
+        }
+        // Stale non-restartable entry (e.g. closed uplink): tear down and create a fresh stream below.
+        entry.uplink?.close?.();
+        entry.abort?.abort?.();
+        this.upstreamStreams.delete(channel);
+        this.latestSnapshots.delete(channel);
+        entry = null;
+      }
+    }
+    if (entry) {
       entry.subscribers.add(clientId);
       const live = entry.resumeText;
       const cached = this.latestSnapshots.get(channel);
@@ -1370,7 +1524,10 @@ export class StreamHub {
         const agentId = sep > 0 ? targetId.slice(0, sep) : targetId;
         effectiveTermId = sep > 0 ? targetId.slice(sep + 1) : targetId;
         args = { agentId, id: effectiveTermId };
-        uplink = createAsyncQueue(abort.signal);
+        uplink = createAsyncQueue(abort.signal, {
+          maxItems: this.uplinkMaxItems,
+          maxBytes: this.uplinkMaxBytes,
+        });
       } else {
         endpoint = 'terminal/follow';
         args = { terminalId: targetId };
@@ -1399,12 +1556,48 @@ export class StreamHub {
       uplink,
       uplinkSeq: 0,
       terminalId: effectiveTermId,
+      endpoint,
+      lastPeer: peer,
+      pumpRunning: false,
+      pumpGen: 0,
+      startPump: null,
       reconnectTimer: null,
       retryAttempt: 0,
     };
     this.upstreamStreams.set(channel, entry);
 
+    const destroyEntry = (recordGap) => {
+      if (this.upstreamStreams.get(channel) !== entry) return;
+      entry.pumpRunning = false;
+      if (entry.releaseTimer) {
+        clearTimeout(entry.releaseTimer);
+        entry.releaseTimer = null;
+      }
+      if (entry.reconnectTimer) {
+        clearTimeout(entry.reconnectTimer);
+        entry.reconnectTimer = null;
+      }
+      entry.uplink?.close?.();
+      this.upstreamStreams.delete(channel);
+      this.latestSnapshots.delete(channel);
+      if (recordGap) {
+        this._recordChannelGap(channel);
+      }
+      if (channel.startsWith('session:')) {
+        const sid = channel.slice(8);
+        this.activeTurns.delete(sid);
+        this.activeTurnHasInput.delete(sid);
+        this.activeUserIds.delete(sid);
+        this.sessionInboxTrackers.delete(sid);
+        this.normalizer?.clearSessionStat(sid);
+      }
+    };
+
     const runPump = (pumpPeer) => {
+      if (entry.pumpRunning || this._disposed || this.upstreamStreams.get(channel) !== entry) return;
+      const myGen = (entry.pumpGen = (entry.pumpGen || 0) + 1);
+      entry.pumpRunning = true;
+      entry.lastPeer = pumpPeer;
       let endedUnexpectedly = false;
       (async () => {
         try {
@@ -1413,30 +1606,33 @@ export class StreamHub {
             peer: pumpPeer,
             ...(entry.uplink ? { uplink: entry.uplink } : {}),
           });
-          if (entry.abort.signal.aborted || this._disposed) {
+          if (entry.abort.signal.aborted || this._disposed || entry.pumpGen !== myGen) {
             try { await iterable?.[Symbol.asyncIterator]?.()?.return?.(); } catch (err) { ignoreCleanupError(err); }
             return;
           }
           let receivedAny = false;
           for await (const item of iterable) {
-            if (entry.abort.signal.aborted || this._disposed) break;
+            if (entry.abort.signal.aborted || this._disposed || entry.pumpGen !== myGen) break;
             if (!receivedAny) {
               receivedAny = true;
               entry.retryAttempt = 0;
             }
             this._forwardUpstreamStreamItem(prefix, effectiveTermId, channel, item);
           }
-          if (!entry.abort.signal.aborted && !this._disposed) {
+          if (!entry.abort.signal.aborted && !this._disposed && entry.pumpGen === myGen) {
             endedUnexpectedly = true;
             this.publish(channel, `${prefix}.stream_end`, { id: effectiveTermId });
           }
         } catch (err) {
-          if (!entry.abort.signal.aborted && !this._disposed) {
+          if (!entry.abort.signal.aborted && !this._disposed && entry.pumpGen === myGen) {
             endedUnexpectedly = true;
             this.publish(channel, `${prefix}.stream_error`, { id: effectiveTermId, message: err?.message || String(err) });
           }
         } finally {
-          if (this.upstreamStreams.get(channel) !== entry) return;
+          if (entry.pumpGen === myGen) {
+            entry.pumpRunning = false;
+          }
+          if (this.upstreamStreams.get(channel) !== entry || entry.pumpGen !== myGen) return;
           // If an upstream stream dropped unexpectedly while subscribers are still attached
           // (e.g. Cordis service reload or peer abort), mark tornDown and auto-reconnect cleanly
           // with a fresh peer instead of leaving clients silently deaf!
@@ -1454,41 +1650,30 @@ export class StreamHub {
             entry.retryAttempt += 1;
             entry.reconnectTimer = setTimeout(() => {
               entry.reconnectTimer = null;
-              if (this._disposed || this.upstreamStreams.get(channel) !== entry || entry.subscribers.size === 0) {
+              if (this._disposed || this.upstreamStreams.get(channel) !== entry) {
+                return;
+              }
+              if (entry.subscribers.size === 0) {
+                entry.pumpRunning = false;
+                this.latestSnapshots.delete(channel);
+                entry.resumeText = null;
+                if (!entry.releaseTimer) {
+                  destroyEntry(false);
+                }
                 return;
               }
               entry.abort = new AbortController();
-              const freshPeer = this.gateway?.resolvePeer?.() ?? pumpPeer;
+              const freshPeer = this.gateway?.resolvePeer?.() ?? entry.lastPeer ?? pumpPeer;
               runPump(freshPeer);
             }, delayMs);
             entry.reconnectTimer.unref?.();
             return;
           }
-          if (entry.releaseTimer) {
-            clearTimeout(entry.releaseTimer);
-            entry.releaseTimer = null;
-          }
-          if (entry.reconnectTimer) {
-            clearTimeout(entry.reconnectTimer);
-            entry.reconnectTimer = null;
-          }
-          entry.uplink?.close?.();
-          this.upstreamStreams.delete(channel);
-          this.latestSnapshots.delete(channel);
-          if (endedUnexpectedly) {
-            this._recordChannelGap(channel);
-          }
-          if (channel.startsWith('session:')) {
-            const sid = channel.slice(8);
-            this.activeTurns.delete(sid);
-            this.activeTurnHasInput.delete(sid);
-            this.activeUserIds.delete(sid);
-            this.sessionInboxTrackers.delete(sid);
-            this.normalizer?.clearSessionStat(sid);
-          }
+          destroyEntry(endedUnexpectedly);
         }
       })();
     };
+    entry.startPump = runPump;
     runPump(peer);
   }
 
@@ -1932,6 +2117,7 @@ export class StreamHub {
       }
       const teardown = () => {
         if (this.upstreamStreams.get(channel) !== entry || entry.subscribers.size > 0) return;
+        entry.pumpRunning = false;
         if (entry.reconnectTimer) {
           clearTimeout(entry.reconnectTimer);
           entry.reconnectTimer = null;
@@ -2048,6 +2234,13 @@ export class StreamHub {
       this._releaseUpstreamStream(ch, client.id);
     }
     client.channels.clear();
+    for (const listener of [...this._clientDetachedListeners]) {
+      try {
+        listener(client);
+      } catch (err) {
+        logSuppressed(this.logger, 'stream-hub', err, { level: 'debug', detail: 'onClientDetached listener failed' });
+      }
+    }
   }
 
   _sendHeartbeats() {
@@ -2072,13 +2265,15 @@ export class StreamHub {
     if (!terminalId) return false;
     const entry = this._findTerminalUpstream(String(terminalId));
     if (!entry?.uplink) return false;
-    entry.uplinkSeq = (entry.uplinkSeq || 0) + 1;
-    entry.uplink.push({
+    const nextSeq = (entry.uplinkSeq || 0) + 1;
+    const pushed = entry.uplink.push({
       type: 'resize',
-      sequence: entry.uplinkSeq,
+      sequence: nextSeq,
       cols: Math.max(1, Math.min(500, Math.round(cols))),
       rows: Math.max(1, Math.min(200, Math.round(rows))),
     });
+    if (!pushed?.ok) return false;
+    entry.uplinkSeq = nextSeq;
     return true;
   }
 
@@ -2162,6 +2357,7 @@ export class StreamHub {
     }
     if (this._eventsAbort) this._eventsAbort.abort();
     for (const entry of this.upstreamStreams.values()) {
+      entry.pumpRunning = false;
       if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
       entry.uplink?.close?.();
@@ -2194,6 +2390,7 @@ export class StreamHub {
       this._detachClient(client);
       client.ws.close(1001, 'gbridge shutting down');
     }
+    this._clientDetachedListeners.clear();
     this.clients.clear();
   }
 }

@@ -319,10 +319,35 @@ export function renderPhoneToolOutput(toolName, value, { logger, onViolation } =
  * (`PhoneOverlayController`), so phone control works reliably outside GrassBag in BOTH
  * `workspace-write` and `danger-full-access` modes with zero DSH approval deadlock!
  */
-export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViolation, request = httpRequest } = {}) {
+const DEFAULT_MAX_DAEMON_RESPONSE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_KEEPALIVE_RETRY_BASE_MS = 2_000;
+const DEFAULT_KEEPALIVE_RETRY_MAX_MS = 30_000;
+
+export function mountPhoneTools(
+  ctx,
+  {
+    socketPath,
+    token,
+    logger,
+    onContractViolation,
+    request = httpRequest,
+    maxResponseBytes = DEFAULT_MAX_DAEMON_RESPONSE_BYTES,
+    keepaliveRetryBaseMs = DEFAULT_KEEPALIVE_RETRY_BASE_MS,
+    keepaliveRetryMaxMs = DEFAULT_KEEPALIVE_RETRY_MAX_MS,
+  } = {},
+) {
   if (!socketPath || !token) {
     return { active: false, registered: 0, reason: 'not-android-host', dispose: () => {} };
   }
+  const resolvedMaxResponseBytes = Number.isInteger(maxResponseBytes) && maxResponseBytes > 0
+    ? maxResponseBytes
+    : DEFAULT_MAX_DAEMON_RESPONSE_BYTES;
+  const resolvedKeepaliveRetryBaseMs = Number.isFinite(keepaliveRetryBaseMs) && keepaliveRetryBaseMs > 0
+    ? keepaliveRetryBaseMs
+    : DEFAULT_KEEPALIVE_RETRY_BASE_MS;
+  const resolvedKeepaliveRetryMaxMs = Number.isFinite(keepaliveRetryMaxMs) && keepaliveRetryMaxMs >= resolvedKeepaliveRetryBaseMs
+    ? keepaliveRetryMaxMs
+    : Math.max(resolvedKeepaliveRetryBaseMs, DEFAULT_KEEPALIVE_RETRY_MAX_MS);
   if (!existsSync(socketPath)) {
     logger?.info?.(`[gbridge] phone socket not yet created at ${socketPath}; tools registered lazily`);
   }
@@ -422,6 +447,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   };
 
   let keepaliveRetryTimer = null;
+  let keepaliveRetryAttempt = 0;
   let phoneStateDisposed = false;
   let keepaliveInFlight = false;
   let keepaliveDirty = false;
@@ -472,6 +498,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     }, undefined, 8_000)
       .then(() => {
         // Commit reported state strictly AFTER Android PhoneControlDaemon acknowledges it!
+        keepaliveRetryAttempt = 0;
         lastReportedActive = active;
         lastReportedTurns = activeTurns;
         lastReportedJobs = activeJobs;
@@ -479,10 +506,15 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
       .catch((err) => {
         logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: `keepalive sync (${meta.reason || 'state'}) failed, retrying` });
         if (!phoneStateDisposed && !keepaliveRetryTimer) {
+          const delayMs = Math.min(
+            resolvedKeepaliveRetryMaxMs,
+            resolvedKeepaliveRetryBaseMs * (2 ** Math.min(keepaliveRetryAttempt, 10)),
+          );
+          keepaliveRetryAttempt += 1;
           keepaliveRetryTimer = setTimeout(() => {
             keepaliveRetryTimer = null;
             syncKeepaliveState('retry', { force: true });
-          }, 2_000);
+          }, delayMs);
           keepaliveRetryTimer.unref?.();
         }
       })
@@ -556,8 +588,21 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
       signal,
     }, (res) => {
       const chunks = [];
+      let totalBytes = 0;
       res.on('error', finishErr);
-      res.on('data', (c) => chunks.push(c));
+      res.on('data', (c) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        totalBytes += buf.length;
+        if (totalBytes > resolvedMaxResponseBytes) {
+          const err = new Error(`phone_daemon_response_too_large (${totalBytes} > ${resolvedMaxResponseBytes})`);
+          err.code = 'ERESPONSE_TOO_LARGE';
+          finishErr(err);
+          req.destroy(err);
+          return;
+        }
+        chunks.push(buf);
+      });
       res.on('close', () => {
         if (!settled && !res.complete) {
           const err = new Error('phone_daemon_aborted');
@@ -566,7 +611,8 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         }
       });
       res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
+        if (settled) return;
+        const text = Buffer.concat(chunks, totalBytes).toString('utf8');
         try {
           const json = text ? JSON.parse(text) : {};
           if (res.statusCode >= 200 && res.statusCode < 300) finishOk(json);
@@ -604,9 +650,21 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         const preDeliveryRetry = code === 'ENOENT' || code === 'ECONNREFUSED';
         const idempotentReset = isIdempotent && (code === 'ECONNRESET' || code === 'EPIPE');
         if (!preDeliveryRetry && !idempotentReset) throw err;
-        await new Promise((r) => {
-          const t = setTimeout(r, retryDelays[attempt]);
+        await new Promise((resolveDelay, rejectDelay) => {
+          if (signal?.aborted) {
+            rejectDelay(signal.reason ?? Object.assign(new Error('phone_daemon_aborted'), { code: 'ABORT_ERR', name: 'AbortError' }));
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(t);
+            rejectDelay(signal.reason ?? Object.assign(new Error('phone_daemon_aborted'), { code: 'ABORT_ERR', name: 'AbortError' }));
+          };
+          const t = setTimeout(() => {
+            signal?.removeEventListener?.('abort', onAbort);
+            resolveDelay();
+          }, retryDelays[attempt]);
           t.unref?.();
+          signal?.addEventListener?.('abort', onAbort, { once: true });
         });
       }
     }
@@ -1038,6 +1096,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         clearTimeout(keepaliveRetryTimer);
         keepaliveRetryTimer = null;
       }
+      keepaliveRetryAttempt = 0;
       const hadActive = lastReportedActive;
       activeTurnBySession.clear();
       trackedActiveJobs.clear();

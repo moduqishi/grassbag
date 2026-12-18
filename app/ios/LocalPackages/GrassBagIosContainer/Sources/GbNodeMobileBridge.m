@@ -156,8 +156,8 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   }
   gb_node_start_fn entry = [self resolveNodeStartSymbol];
   if (entry == NULL) {
-    NSString *reason = self.unsupportedReason ?: @"NodeMobile.framework 不可用";
     [_lock unlock];
+    NSString *reason = self.unsupportedReason ?: @"NodeMobile.framework 不可用";
     if (outError) {
       *outError = [NSError errorWithDomain:@"GrassBagIosContainer"
                                       code:1001
@@ -190,9 +190,11 @@ static void *gb_nodemobile_thread_main(void *ctx) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
   pthread_t tid;
-  int rc = pthread_create(&tid, &attr, gb_nodemobile_thread_main, (__bridge_retained void *)spec);
+  void *retainedSpec = (__bridge_retained void *)spec;
+  int rc = pthread_create(&tid, &attr, gb_nodemobile_thread_main, retainedSpec);
   pthread_attr_destroy(&attr);
   if (rc != 0) {
+    (void)(__bridge_transfer GbNodeSpec *)retainedSpec;
     [_lock unlock];
     if (outError) {
       *outError = [NSError errorWithDomain:@"GrassBagIosContainer"

@@ -19,9 +19,58 @@ const supervisorToken = process.env.GRASSBAG_IOS_SUPERVISOR_TOKEN || '';
 const nativeRpcPort = Number(process.env.IOS_NATIVE_RPC_PORT || 0);
 const nativeRpcToken = process.env.IOS_NATIVE_RPC_TOKEN || '';
 
-if (!supervisorPort || !supervisorToken) {
-  console.error('[grassbag-ios-supervisor] Missing GRASSBAG_IOS_SUPERVISOR_PORT or token');
-  process.exit(2);
+export const DEFAULT_INLINE_TIMEOUT_MS = 120_000;
+export const DEFAULT_INLINE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const SENSITIVE_INLINE_ENV_KEYS = Object.freeze([
+  'GRASSBAG_IOS_SUPERVISOR_PORT',
+  'GRASSBAG_IOS_SUPERVISOR_TOKEN',
+  'IOS_NATIVE_RPC_PORT',
+  'IOS_NATIVE_RPC_TOKEN',
+  'GBRIDGE_TOKEN',
+  'GBRIDGE_LAN_TOKEN',
+]);
+
+export function sanitizeInlineWorkerEnv(extraEnv = {}, baseEnv = process.env) {
+  const merged = { ...(baseEnv || {}), ...(extraEnv || {}) };
+  for (const key of SENSITIVE_INLINE_ENV_KEYS) {
+    delete merged[key];
+  }
+  return merged;
+}
+
+function createCappedOutputCollector(limitBytes) {
+  const chunks = [];
+  let totalBytes = 0;
+  let truncated = false;
+  return {
+    push(chunk) {
+      if (truncated) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      if (buf.length === 0) return;
+      const remaining = limitBytes - totalBytes;
+      if (remaining <= 0) {
+        truncated = true;
+        return;
+      }
+      if (buf.length > remaining) {
+        chunks.push(buf.subarray(0, remaining));
+        totalBytes += remaining;
+        truncated = true;
+      } else {
+        chunks.push(buf);
+        totalBytes += buf.length;
+      }
+    },
+    toString() {
+      const body = Buffer.concat(chunks).toString('utf8');
+      if (!truncated) return body;
+      const sep = body.length > 0 && !body.endsWith('\n') ? '\n' : '';
+      return `${body}${sep}[output truncated: exceeded ${limitBytes} bytes]\n`;
+    },
+    get truncated() {
+      return truncated;
+    },
+  };
 }
 
 let activeWorker = null;
@@ -114,6 +163,8 @@ async function startEngineWorker(cfg) {
         }
       : {}),
   };
+  delete workerEnv.GRASSBAG_IOS_SUPERVISOR_PORT;
+  delete workerEnv.GRASSBAG_IOS_SUPERVISOR_TOKEN;
 
   const w = new Worker(workerEntry, {
     workerData: cfg,
@@ -185,61 +236,109 @@ async function startEngineWorker(cfg) {
   return { ok: true, generation: gen, port: workerMeta.port };
 }
 
-function runInlineNodeScript({ argv, cwd, env, stdinText = '' }) {
+export function runInlineNodeScript({
+  argv,
+  cwd,
+  env,
+  stdinText = '',
+  timeoutMs = DEFAULT_INLINE_TIMEOUT_MS,
+  maxOutputBytes = DEFAULT_INLINE_MAX_OUTPUT_BYTES,
+} = {}) {
+  const effectiveTimeoutMs =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.floor(Number(timeoutMs))
+      : DEFAULT_INLINE_TIMEOUT_MS;
+  const effectiveMaxOutputBytes =
+    Number.isFinite(Number(maxOutputBytes)) && Number(maxOutputBytes) > 0
+      ? Math.floor(Number(maxOutputBytes))
+      : DEFAULT_INLINE_MAX_OUTPUT_BYTES;
+
   return new Promise((resolve) => {
     const shimUrl = pathToFileURL(path.join(shimsDir, 'ios-shim.mjs')).href;
     const runnerCode = `
-      import { workerData, parentPort } from 'node:worker_threads';
+      import { workerData } from 'node:worker_threads';
       import Module from 'node:module';
       import path from 'node:path';
-      const { argv, cwd, stdinText } = workerData;
-      try { if (cwd) process.chdir(cwd); } catch {}
+      import { pathToFileURL } from 'node:url';
+      const { argv, cwd } = workerData;
+      const baseDir = cwd ? path.resolve(cwd) : process.cwd();
       if (argv[0] === '-v' || argv[0] === '--version') {
         process.stdout.write(process.version + '\\n');
         process.exit(0);
       }
       if (argv[0] === '-e' || argv[0] === '--eval') {
+        const evalFile = path.join(baseDir, 'eval.cjs');
         const fn = new Function('require', '__filename', '__dirname', argv[1] || '');
-        const req = Module.createRequire(path.join(process.cwd(), 'eval.cjs'));
-        await Promise.resolve(fn(req, 'eval.cjs', process.cwd()));
+        const req = Module.createRequire(evalFile);
+        await Promise.resolve(fn(req, evalFile, baseDir));
       } else if (argv[0] === '-p' || argv[0] === '--print') {
-        const fn = new Function('require', 'return (' + (argv[1] || 'undefined') + ')');
-        const req = Module.createRequire(path.join(process.cwd(), 'eval.cjs'));
-        const val = await Promise.resolve(fn(req));
+        const evalFile = path.join(baseDir, 'eval.cjs');
+        const fn = new Function('require', '__filename', '__dirname', 'return (' + (argv[1] || 'undefined') + ')');
+        const req = Module.createRequire(evalFile);
+        const val = await Promise.resolve(fn(req, evalFile, baseDir));
         process.stdout.write(String(val) + '\\n');
       } else if (argv.length > 0) {
-        const entry = path.resolve(process.cwd(), argv[0]);
+        const entry = path.resolve(baseDir, argv[0]);
         process.argv = [process.execPath, entry, ...argv.slice(1)];
-        await import(new URL('file://' + entry).href);
+        await import(pathToFileURL(entry).href);
       } else {
         process.stdout.write(process.version + '\\n');
       }
     `;
+    const workerEnv = sanitizeInlineWorkerEnv(env);
     const w = new Worker(runnerCode, {
       eval: true,
-      workerData: { argv: argv || [], cwd, stdinText },
-      env: { ...process.env, ...(env || {}) },
+      workerData: { argv: Array.isArray(argv) ? argv : [], cwd },
+      env: workerEnv,
       execArgv: ['--expose-internals', `--import=${shimUrl}`],
+      stdin: true,
       stdout: true,
       stderr: true,
       trackUnmanagedFds: false,
     });
-    const out = [];
-    const err = [];
-    w.stdout?.on('data', (c) => out.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-    w.stderr?.on('data', (c) => err.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    const outCollector = createCappedOutputCollector(effectiveMaxOutputBytes);
+    const errCollector = createCappedOutputCollector(effectiveMaxOutputBytes);
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stderrText = errCollector.toString();
+      const timeoutNotice = timedOut
+        ? `${stderrText && !stderrText.endsWith('\n') ? '\n' : ''}[grassbag-ios] Inline node script timed out after ${effectiveTimeoutMs}ms and was terminated.\n`
+        : '';
+      resolve({
+        ok: !timedOut,
+        timedOut,
+        stdoutTruncated: outCollector.truncated,
+        stderrTruncated: errCollector.truncated,
+        exitCode: timedOut ? 124 : (code ?? 0),
+        stdout: outCollector.toString(),
+        stderr: `${stderrText}${timeoutNotice}`,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      w.terminate().then(
+        () => finish(124),
+        () => finish(124),
+      );
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+
+    w.stdout?.on('data', (c) => outCollector.push(c));
+    w.stderr?.on('data', (c) => errCollector.push(c));
     if (stdinText) {
       w.stdin?.end(stdinText);
+    } else {
+      w.stdin?.end();
     }
-    w.on('error', (e) => err.push(Buffer.from(`${e.stack || e.message}\n`)));
-    w.on('exit', (code) => {
-      resolve({
-        ok: true,
-        exitCode: code ?? 0,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-      });
-    });
+    w.on('error', (e) => errCollector.push(`${e.stack || e.message}\n`));
+    w.on('exit', (code) => finish(code));
   });
 }
 
@@ -267,68 +366,88 @@ function readJsonBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  const auth = req.headers.authorization || '';
-  if (auth !== `Bearer ${supervisorToken}`) {
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
-    return;
-  }
+function createSupervisorServer() {
+  return http.createServer(async (req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth !== `Bearer ${supervisorToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
 
-  const sendJson = (code, obj) => {
-    const body = Buffer.from(JSON.stringify(obj), 'utf8');
-    res.writeHead(code, {
-      'content-type': 'application/json',
-      'content-length': body.length,
-    });
-    res.end(body);
-  };
-
-  try {
-    if (req.method === 'GET' && req.url === '/v1/health') {
-      sendJson(200, {
-        ok: true,
-        nodeVersion: process.version,
-        workerRunning: activeWorker !== null,
-        generation: workerGen,
-        port: workerMeta?.port ?? 0,
-        dshWebUrl: workerMeta?.dshWebUrl ?? '',
+    const sendJson = (code, obj) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(code, {
+        'content-type': 'application/json',
+        'content-length': body.length,
       });
-      return;
+      res.end(body);
+    };
+
+    try {
+      if (req.method === 'GET' && req.url === '/v1/health') {
+        sendJson(200, {
+          ok: true,
+          nodeVersion: process.version,
+          workerRunning: activeWorker !== null,
+          generation: workerGen,
+          port: workerMeta?.port ?? 0,
+          dshWebUrl: workerMeta?.dshWebUrl ?? '',
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/start') {
+        const cfg = await readJsonBody(req);
+        const result = await startEngineWorker(cfg);
+        sendJson(200, result);
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/stop') {
+        await stopActiveWorker();
+        sendJson(200, { ok: true });
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/worker/exec-node') {
+        const body = await readJsonBody(req);
+        const outcome = await runInlineNodeScript(body);
+        sendJson(200, outcome);
+        return;
+      }
+
+      sendJson(404, { ok: false, error: 'not_found' });
+    } catch (err) {
+      sendJson(500, { ok: false, error: err?.message || String(err) });
     }
-
-    if (req.method === 'POST' && req.url === '/v1/worker/start') {
-      const cfg = await readJsonBody(req);
-      const result = await startEngineWorker(cfg);
-      sendJson(200, result);
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/v1/worker/stop') {
-      await stopActiveWorker();
-      sendJson(200, { ok: true });
-      return;
-    }
-
-    if (req.method === 'POST' && req.url === '/v1/worker/exec-node') {
-      const body = await readJsonBody(req);
-      const outcome = await runInlineNodeScript(body);
-      sendJson(200, outcome);
-      return;
-    }
-
-    sendJson(404, { ok: false, error: 'not_found' });
-  } catch (err) {
-    sendJson(500, { ok: false, error: err?.message || String(err) });
-  }
-});
-
-server.listen(supervisorPort, '127.0.0.1', () => {
-  notifySwiftEvent('supervisor_ready', {
-    supervisorPort,
-    nodeVersion: process.version,
   });
-});
+}
 
-// Keep supervisor event loop alive permanently across worker restarts.
-setInterval(() => {}, 60_000);
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(selfPath);
+  }
+}
+
+if (isExecutedDirectly()) {
+  if (!supervisorPort || !supervisorToken) {
+    console.error('[grassbag-ios-supervisor] Missing GRASSBAG_IOS_SUPERVISOR_PORT or token');
+    process.exit(2);
+  }
+
+  const server = createSupervisorServer();
+  server.listen(supervisorPort, '127.0.0.1', () => {
+    notifySwiftEvent('supervisor_ready', {
+      supervisorPort,
+      nodeVersion: process.version,
+    });
+  });
+
+  // Keep supervisor event loop alive permanently across worker restarts.
+  setInterval(() => {}, 60_000);
+}

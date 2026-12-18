@@ -108,16 +108,20 @@ object NativeScheduleAlarmBridge {
     private const val PREFS_NAME = "gb_native_schedules_v1"
 
     fun registerWakeup(context: Context, id: String, triggerAtEpochMs: Long, label: String): Boolean {
-        val cleanId = id.trim().ifEmpty { "default" }
+        val cleanId = id.trim().take(96).ifEmpty { "default" }
         val appCtx = context.applicationContext
         if (triggerAtEpochMs <= System.currentTimeMillis() + 1_000L) return false
+        val cleanLabel = label.take(80)
+        if (!scheduleAlarmInternal(appCtx, cleanId, triggerAtEpochMs, cleanLabel)) {
+            return false
+        }
         val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val entry = JSONObject()
             .put("id", cleanId)
             .put("triggerAtMs", triggerAtEpochMs)
-            .put("label", label.take(80))
+            .put("label", cleanLabel)
         sp.edit { putString("sched_$cleanId", entry.toString()) }
-        return scheduleAlarmInternal(appCtx, cleanId, triggerAtEpochMs, label)
+        return true
     }
 
     fun cancelWakeup(context: Context, id: String): Boolean {
@@ -359,8 +363,10 @@ class GrassBagNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         if (instance === this) instance = null
-        cachedRecords.clear()
-        replyActions.clear()
+        synchronized(recordsLock) {
+            cachedRecords.clear()
+            replyActions.clear()
+        }
         super.onListenerDisconnected()
     }
 
@@ -370,14 +376,18 @@ class GrassBagNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val k = sbn?.key ?: return
-        cachedRecords.removeIf { it.key == k }
-        replyActions.remove(k)
+        synchronized(recordsLock) {
+            cachedRecords.removeIf { it.key == k }
+            replyActions.remove(k)
+        }
     }
 
     private fun refreshActiveNotifications() {
         val list = runCatching { activeNotifications }.getOrNull() ?: return
-        cachedRecords.clear()
-        replyActions.clear()
+        synchronized(recordsLock) {
+            cachedRecords.clear()
+            replyActions.clear()
+        }
         for (sbn in list) {
             ingestStatusBarNotification(sbn)
         }
@@ -405,31 +415,34 @@ class GrassBagNotificationListenerService : NotificationListenerService() {
             }
         }
         val key = sbn.key ?: "$pkg:${sbn.id}"
-        if (foundReplyAction != null) {
-            replyActions[key] = foundReplyAction
-        } else {
-            replyActions.remove(key)
-        }
-        cachedRecords.removeIf { it.key == key }
-        cachedRecords.add(
-            SafeNotifRecord(
-                key = key,
-                pkg = pkg,
-                title = safeTitle.take(120),
-                text = safeText.take(360),
-                postTime = sbn.postTime,
-                canReply = foundReplyAction != null
+        synchronized(recordsLock) {
+            if (foundReplyAction != null) {
+                replyActions[key] = foundReplyAction
+            } else {
+                replyActions.remove(key)
+            }
+            cachedRecords.removeIf { it.key == key }
+            cachedRecords.add(
+                SafeNotifRecord(
+                    key = key,
+                    pkg = pkg,
+                    title = safeTitle.take(120),
+                    text = safeText.take(360),
+                    postTime = sbn.postTime,
+                    canReply = foundReplyAction != null
+                )
             )
-        )
-        while (cachedRecords.size > 40) {
-            val removed = cachedRecords.removeAt(0)
-            replyActions.remove(removed.key)
+            while (cachedRecords.size > 40) {
+                val removed = cachedRecords.removeAt(0)
+                replyActions.remove(removed.key)
+            }
         }
     }
 
     companion object {
         @Volatile
         private var instance: GrassBagNotificationListenerService? = null
+        private val recordsLock = Any()
         private val cachedRecords = CopyOnWriteArrayList<SafeNotifRecord>()
         private val replyActions = ConcurrentHashMap<String, Notification.Action>()
 
@@ -532,6 +545,62 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
             Document.COLUMN_FLAGS,
             Document.COLUMN_SIZE
         )
+
+        internal fun isWithinDir(dir: File, candidate: File): Boolean {
+            val dirPath = dir.canonicalPath.trimEnd(File.separatorChar)
+            val candPath = candidate.canonicalPath
+            return candPath == dirPath || candPath.startsWith(dirPath + File.separator)
+        }
+
+        internal fun sanitizeDocumentName(rawName: String?): String? {
+            if (rawName == null) return null
+            if (rawName.indexOf('\u0000') >= 0) return null
+            val cleaned = buildString(rawName.length) {
+                for (ch in rawName) {
+                    val code = ch.code
+                    when {
+                        code < 0x20 || code == 0x7F -> continue
+                        ch == '/' || ch == '\\' -> append('_')
+                        else -> append(ch)
+                    }
+                }
+            }.trim()
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return null
+            if (cleaned.all { it == '.' }) return null
+            return cleaned.take(255)
+        }
+
+        internal fun resolveDocRelativePath(docId: String): String {
+            if (docId.indexOf('\u0000') >= 0) {
+                throw SecurityException("Invalid document ID")
+            }
+            if (!docId.startsWith("home:")) {
+                throw SecurityException("Unsupported document ID prefix")
+            }
+            val rel = docId.removePrefix("home:").trimStart('/')
+            if (rel.isEmpty()) return ""
+            val segments = rel.split('/')
+            if (segments.any { it == ".." || it == "." || it.isEmpty() || it.contains('\\') }) {
+                throw SecurityException("Path escapes GrassBag home root")
+            }
+            return segments.joinToString("/")
+        }
+
+        internal fun buildDocIdForFile(homeDir: File, file: File): String {
+            val home = homeDir.canonicalFile
+            val canon = file.canonicalFile
+            if (!isWithinDir(home, canon)) {
+                throw SecurityException("Path escapes GrassBag home root")
+            }
+            if (canon == home) return "home:"
+            val rel = canon.path.removePrefix(home.path).trimStart(File.separatorChar)
+            return "home:$rel"
+        }
+
+        internal fun isProtectedRoot(homeDir: File, workspaceDir: File, candidate: File): Boolean {
+            val canon = candidate.canonicalFile
+            return canon == homeDir.canonicalFile || canon == workspaceDir.canonicalFile
+        }
     }
 
     private fun homeBaseDir(): File {
@@ -542,28 +611,26 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
     private fun workspaceBaseDir(): File =
         File(homeBaseDir(), "workspace").apply { mkdirs() }
 
-    private fun isWithinDir(dir: File, candidate: File): Boolean {
-        val dirPath = dir.canonicalPath.trimEnd(File.separatorChar)
-        val candPath = candidate.canonicalPath
-        return candPath == dirPath || candPath.startsWith(dirPath + File.separator)
+    private fun rawFileForDocId(docId: String): File {
+        val home = homeBaseDir().canonicalFile
+        val rel = resolveDocRelativePath(docId)
+        return if (rel.isEmpty()) home else File(home, rel)
     }
 
     private fun fileForDocId(docId: String): File {
         val home = homeBaseDir().canonicalFile
-        val rel = docId.removePrefix("home:").trimStart('/')
-        val target = if (rel.isEmpty()) home else File(home, rel).canonicalFile
+        val target = rawFileForDocId(docId).canonicalFile
         if (!isWithinDir(home, target)) {
             throw SecurityException("Path escapes GrassBag home root")
         }
         return target
     }
 
-    private fun docIdForFile(file: File): String {
-        val home = homeBaseDir().canonicalFile
-        val canon = file.canonicalFile
-        if (canon == home) return "home:"
-        val rel = canon.path.removePrefix(home.path).trimStart('/')
-        return "home:$rel"
+    private fun docIdForFile(file: File): String = buildDocIdForFile(homeBaseDir(), file)
+
+    private fun isSymlink(file: File): Boolean {
+        val st = runCatching { android.system.Os.lstat(file.absolutePath) }.getOrNull() ?: return false
+        return android.system.OsConstants.S_ISLNK(st.st_mode)
     }
 
     private fun mimeTypeForFile(file: File): String {
@@ -587,13 +654,20 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         } else if (file.canWrite()) {
             flags = flags or Document.FLAG_SUPPORTS_WRITE
         }
-        if (file.parentFile?.canWrite() == true && file != homeBaseDir() && file != workspaceBaseDir()) {
+        val homeCanon = homeBaseDir().canonicalFile
+        val workspaceCanon = workspaceBaseDir().canonicalFile
+        val fileCanon = file.canonicalFile
+        if (file.parentFile?.canWrite() == true &&
+            fileCanon != homeCanon &&
+            fileCanon != workspaceCanon &&
+            !isSymlink(file)
+        ) {
             flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
         }
         result.newRow().apply {
             add(Document.COLUMN_DOCUMENT_ID, docIdForFile(file))
             add(Document.COLUMN_MIME_TYPE, mimeTypeForFile(file))
-            add(Document.COLUMN_DISPLAY_NAME, if (file == homeBaseDir()) "root" else file.name)
+            add(Document.COLUMN_DISPLAY_NAME, if (fileCanon == homeCanon) "root" else file.name)
             add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
             add(Document.COLUMN_FLAGS, flags)
             add(Document.COLUMN_SIZE, if (file.isFile) file.length() else 0L)
@@ -653,9 +727,16 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
         sortOrder: String?
     ): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val home = homeBaseDir().canonicalFile
         val parent = fileForDocId(parentDocumentId)
         val children = parent.listFiles() ?: emptyArray()
-        children.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+        children
+            .filter { child ->
+                runCatching {
+                    !isSymlink(child) && isWithinDir(home, child.canonicalFile)
+                }.getOrDefault(false)
+            }
+            .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             .forEach { includeFile(result, it) }
         return result
     }
@@ -679,16 +760,22 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        val home = homeBaseDir().canonicalFile
         val parent = fileForDocId(parentDocumentId)
-        val safeName = displayName.replace('/', '_').trim().ifEmpty { "untitled" }
+        if (!parent.isDirectory) throw FileNotFoundException("Parent is not a directory: $parentDocumentId")
+        val safeName = sanitizeDocumentName(displayName) ?: "untitled"
         var target = File(parent, safeName)
         var seq = 1
-        while (target.exists()) {
+        while (target.exists() || isSymlink(target)) {
             val base = safeName.substringBeforeLast('.', safeName)
             val ext = safeName.substringAfterLast('.', "")
             val candidate = if (ext.isEmpty() || base == safeName) "$safeName ($seq)" else "$base ($seq).$ext"
             target = File(parent, candidate)
             seq++
+        }
+        val targetCanon = target.canonicalFile
+        if (!isWithinDir(home, targetCanon) || targetCanon.parentFile != parent) {
+            throw SecurityException("Target escapes GrassBag home root")
         }
         val ok = if (Document.MIME_TYPE_DIR == mimeType) target.mkdirs() else target.createNewFile()
         if (!ok && !target.exists()) throw FileNotFoundException("Failed to create $safeName")
@@ -696,16 +783,54 @@ class GrassBagDocumentsProvider : DocumentsProvider() {
     }
 
     override fun deleteDocument(documentId: String) {
+        val home = homeBaseDir().canonicalFile
+        val workspace = workspaceBaseDir().canonicalFile
+        val raw = rawFileForDocId(documentId)
+        if (isSymlink(raw)) {
+            throw SecurityException("Refusing to delete symlink via SAF: $documentId")
+        }
         val file = fileForDocId(documentId)
-        if (!file.deleteRecursively()) {
+        if (isProtectedRoot(home, workspace, file)) {
+            throw SecurityException("Refusing to delete GrassBag root directory: $documentId")
+        }
+        if (!file.exists()) {
+            throw FileNotFoundException("Not found: $documentId")
+        }
+        TarGzExtractor.deleteTreeNoFollow(file)
+        if (file.exists()) {
             throw FileNotFoundException("Failed to delete $documentId")
         }
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
+        val home = homeBaseDir().canonicalFile
+        val workspace = workspaceBaseDir().canonicalFile
+        val raw = rawFileForDocId(documentId)
+        if (isSymlink(raw)) {
+            throw SecurityException("Refusing to rename symlink via SAF: $documentId")
+        }
         val file = fileForDocId(documentId)
-        val safeName = displayName.replace('/', '_').trim().ifEmpty { throw FileNotFoundException("Invalid name") }
-        val dest = File(file.parentFile, safeName)
+        if (isProtectedRoot(home, workspace, file)) {
+            throw SecurityException("Refusing to rename GrassBag root directory: $documentId")
+        }
+        val parent = file.parentFile?.canonicalFile
+            ?: throw SecurityException("Cannot rename root directory")
+        if (!isWithinDir(home, parent)) {
+            throw SecurityException("Path escapes GrassBag home root")
+        }
+        val safeName = sanitizeDocumentName(displayName)
+            ?: throw IllegalArgumentException("Invalid document name")
+        val dest = File(parent, safeName)
+        if (isSymlink(dest)) {
+            throw SecurityException("Refusing to overwrite symlink")
+        }
+        val destCanon = dest.canonicalFile
+        if (!isWithinDir(home, destCanon) || destCanon.parentFile != parent) {
+            throw SecurityException("Destination escapes GrassBag home root")
+        }
+        if (destCanon != file && dest.exists()) {
+            throw FileNotFoundException("Target already exists: $safeName")
+        }
         if (!file.renameTo(dest)) {
             throw FileNotFoundException("Failed to rename to $safeName")
         }

@@ -271,13 +271,8 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-        ) {
-            val severe = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
-            bridgePlugin?.notifyMemoryPressure(level, severe)
+        if (MemoryTrimPolicy.shouldNotifyMemoryPressure(level)) {
+            bridgePlugin?.notifyMemoryPressure(level, MemoryTrimPolicy.isSevereMemoryPressure(level))
         }
     }
 
@@ -461,4 +456,18 @@ class MainActivity : FlutterActivity() {
         val isMainActivityStarted: Boolean
             get() = startedActivityRef.get() != null
     }
+}
+
+internal object MemoryTrimPolicy {
+    @Suppress("DEPRECATION")
+    fun shouldNotifyMemoryPressure(level: Int): Boolean =
+        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+
+    @Suppress("DEPRECATION")
+    fun isSevereMemoryPressure(level: Int): Boolean =
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
 }

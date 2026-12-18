@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
@@ -3989,18 +3990,27 @@ class RuntimeController private constructor(
         }
     }
 
+    @SuppressLint("SdCardPath")
     private fun mapContainerWorkdirToHost(workDirInsideContainer: String): File {
         val clean = workDirInsideContainer.trim().trimEnd('/').ifEmpty { "/root/workspace" }
+        val fallback = File(homeDir, "workspace")
+        if (clean.indexOf('\u0000') >= 0) return fallback
+        fun confinedChild(base: File, rel: String): File {
+            val baseCanon = runCatching { base.canonicalFile }.getOrNull() ?: return fallback
+            val candCanon = runCatching { File(baseCanon, rel).canonicalFile }.getOrNull() ?: return fallback
+            val prefix = baseCanon.path.trimEnd(File.separatorChar) + File.separator
+            return if (candCanon.path == baseCanon.path || candCanon.path.startsWith(prefix)) candCanon else fallback
+        }
         return when {
             clean == "/root" -> homeDir
-            clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
+            clean.startsWith("/root/") -> confinedChild(homeDir, clean.removePrefix("/root/"))
             clean == "/opt/dsh-slots" -> slotsRoot
-            clean.startsWith("/opt/dsh-slots/") -> File(slotsRoot, clean.removePrefix("/opt/dsh-slots/"))
+            clean.startsWith("/opt/dsh-slots/") -> confinedChild(slotsRoot, clean.removePrefix("/opt/dsh-slots/"))
             clean == "/sdcard" -> Environment.getExternalStorageDirectory()
-            clean.startsWith("/sdcard/") -> File(Environment.getExternalStorageDirectory(), clean.removePrefix("/sdcard/"))
+            clean.startsWith("/sdcard/") -> confinedChild(Environment.getExternalStorageDirectory(), clean.removePrefix("/sdcard/"))
             clean == "/tmp" -> File(ubuntuRoot, "tmp")
-            clean.startsWith("/") -> File(ubuntuRoot, clean.removePrefix("/"))
-            else -> File(homeDir, "workspace")
+            clean.startsWith("/") -> confinedChild(ubuntuRoot, clean.removePrefix("/"))
+            else -> fallback
         }
     }
 
@@ -5146,7 +5156,20 @@ class RuntimeController private constructor(
         try {
             val code = conn.responseCode
             if (code in 200..299) {
-                val obj = conn.inputStream.use { JSONObject(it.bufferedReader().readText()) }
+                val maxProbeBytes = 512 * 1024
+                val body = conn.inputStream.use { ins ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (total < maxProbeBytes) {
+                        val n = ins.read(buf, 0, minOf(buf.size, maxProbeBytes - total))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+                val obj = JSONObject(body)
                 obj to code
             } else {
                 null to code
@@ -6088,6 +6111,8 @@ class RuntimeController private constructor(
         require(cleanPass.length >= 6) { "解密口令至少需要 6 位字符" }
         val file = File(filePath)
         require(file.exists() && file.isFile) { "未找到指定备份文件：$filePath" }
+        val maxEncryptedBackupBytes = 96L * 1024L * 1024L
+        require(file.length() in 1L..maxEncryptedBackupBytes) { "备份文件体积异常或超过 96 MB 安全上限" }
         val plainZip = vault.decryptWithPassphrase(file.readBytes(), cleanPass)
         val entries = LinkedHashMap<String, ByteArray>()
         var manifest: JSONObject? = null
@@ -6097,7 +6122,11 @@ class RuntimeController private constructor(
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val name = entry.name.replace('\\', '/')
-                if (name.isEmpty() || name.startsWith("/") || name.split('/').any { it == ".." }) {
+                if (name.isEmpty() ||
+                    name.indexOf('\u0000') >= 0 ||
+                    name.startsWith("/") ||
+                    name.split('/').any { it == ".." }
+                ) {
                     throw SecurityException("备份包含非法路径条目：$name")
                 }
                 if (!entry.isDirectory) {

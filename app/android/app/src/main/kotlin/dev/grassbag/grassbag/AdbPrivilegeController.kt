@@ -1,6 +1,7 @@
 package dev.grassbag.grassbag
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -30,6 +31,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.ShizukuRemoteProcess
@@ -77,6 +79,7 @@ import java.util.concurrent.locks.ReentrantLock
  *       reconnection whenever Wireless Debugging is toggled on.
  *  3. One-Tap Batch Permission Auto-Granter (`grantAllPermissionsSync`).
  */
+@SuppressLint("StaticFieldLeak") // Stores only process-scoped applicationContext.
 object AdbPrivilegeController {
     private const val TAG = "GrassBagAdbPriv"
     private const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
@@ -210,10 +213,9 @@ object AdbPrivilegeController {
 
     fun setAccessibilityAutoHealArmed(armed: Boolean) {
         if (!::appCtx.isInitialized) return
-        appCtx.getSharedPreferences(PREFS_PRIV, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_A11Y_AUTO_HEAL_ARMED, armed)
-            .apply()
+        appCtx.getSharedPreferences(PREFS_PRIV, Context.MODE_PRIVATE).edit {
+            putBoolean(KEY_A11Y_AUTO_HEAL_ARMED, armed)
+        }
     }
 
     /**
@@ -1517,7 +1519,7 @@ object AdbPrivilegeController {
     }
 
     private fun ensurePairingNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !::appCtx.isInitialized) return
+        if (!::appCtx.isInitialized) return
         val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (mgr.getNotificationChannel(PAIRING_CHANNEL_ID) == null) {
             val ch = NotificationChannel(
@@ -1781,7 +1783,11 @@ object AdbPrivilegeController {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !::appCtx.isInitialized) return
         acquireMulticastLockIfNeeded()
         ensureConnectDiscoveryStarted()
-        val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+        val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        if (nsd == null) {
+            releaseMulticastLockIfIdle()
+            return
+        }
         synchronized(nsdLock) {
             if (pairingDiscoveryListener != null) return
             val listener = object : NsdManager.DiscoveryListener {
@@ -1803,9 +1809,11 @@ object AdbPrivilegeController {
                 override fun onDiscoveryStopped(serviceType: String) {}
                 override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                     synchronized(nsdLock) { pairingDiscoveryListener = null }
+                    releaseMulticastLockIfIdle()
                 }
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
                     synchronized(nsdLock) { pairingDiscoveryListener = null }
+                    releaseMulticastLockIfIdle()
                 }
             }
             pairingDiscoveryListener = listener
@@ -1813,6 +1821,7 @@ object AdbPrivilegeController {
                 nsd.discoverServices(SERVICE_TYPE_PAIRING, NsdManager.PROTOCOL_DNS_SD, listener)
             }.onFailure {
                 pairingDiscoveryListener = null
+                releaseMulticastLockIfIdle()
             }
         }
     }
@@ -2127,79 +2136,83 @@ object AdbPrivilegeController {
             return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
         }
         acquireMulticastLockIfNeeded()
-        ensureConnectDiscoveryStarted()
+        try {
+            ensureConnectDiscoveryStarted()
 
-        // If GrassBag already holds WRITE_SECURE_SETTINGS and no connect port is visible yet,
-        // opportunistically ensure `adb_wifi_enabled = 1` when user explicitly asked to reconnect!
-        if (!silent && explicitPort == null && discoveredConnectPort <= 0 && hasWriteSecureSettingsPermission()) {
-            runCatching {
-                Settings.Global.putInt(appCtx.contentResolver, "adb_wifi_enabled", 1)
+            // If GrassBag already holds WRITE_SECURE_SETTINGS and no connect port is visible yet,
+            // opportunistically ensure `adb_wifi_enabled = 1` when user explicitly asked to reconnect!
+            if (!silent && explicitPort == null && discoveredConnectPort <= 0 && hasWriteSecureSettingsPermission()) {
+                runCatching {
+                    Settings.Global.putInt(appCtx.contentResolver, "adb_wifi_enabled", 1)
+                }
+                val waitDeadline = SystemClock.elapsedRealtime() + 2_200L
+                while (discoveredConnectPort <= 0 && SystemClock.elapsedRealtime() < waitDeadline) {
+                    runCatching { Thread.sleep(160) }
+                }
             }
-            val waitDeadline = SystemClock.elapsedRealtime() + 2_200L
-            while (discoveredConnectPort <= 0 && SystemClock.elapsedRealtime() < waitDeadline) {
-                runCatching { Thread.sleep(160) }
-            }
-        }
 
-        val port = explicitPort?.takeIf { it in 1..65535 } ?: discoveredConnectPort
-        if (port !in 1..65535) {
-            refreshConnectedAdbDevicesSync(rt, force = true)
-            if (connectedAdbSerial.isNotBlank()) {
-                lastErrorMessage = null
-                lastStatusMessage = "已连接本机 ADB（$connectedAdbSerial）"
-                val snap = getStatusSync()
-                for (l in listeners) runCatching { l(snap) }
-                return mapOf("ok" to true, "serial" to connectedAdbSerial, "status" to snap)
-            }
-            val err = "未自动发现无线调试连接端口，请确认系统「无线调试」开关已打开，或手动输入无线调试页面显示的端口号"
-            if (!silent) lastErrorMessage = err
-            return mapOf("ok" to false, "code" to "missing_connect_port", "error" to err, "status" to getStatusSync())
-        }
-
-        val candidateHosts = listOfNotNull(
-            explicitHost?.trim()?.takeIf { it.isNotEmpty() },
-            discoveredConnectHost.trim().takeIf { it.isNotEmpty() },
-            "127.0.0.1"
-        ).distinct()
-
-        var lastDiag = ""
-        for (h in candidateHosts) {
-            val target = "$h:$port"
-            val res = rt.execContainerAdbCommandSync(
-                adbArgs = listOf("connect", target),
-                timeoutMs = 14_000L
-            )
-            val combined = "${res.stdout}\n${res.stderr}\n${res.error.orEmpty()}".trim()
-            lastDiag = combined
-            val looksConnected = (combined.contains("connected to", ignoreCase = true) ||
-                combined.contains("already connected to", ignoreCase = true)) &&
-                !combined.contains("failed to connect", ignoreCase = true) &&
-                !combined.contains("cannot connect", ignoreCase = true)
-            if (looksConnected) {
+            val port = explicitPort?.takeIf { it in 1..65535 } ?: discoveredConnectPort
+            if (port !in 1..65535) {
                 refreshConnectedAdbDevicesSync(rt, force = true)
                 if (connectedAdbSerial.isNotBlank()) {
                     lastErrorMessage = null
-                    lastStatusMessage = "已连接本机无线 ADB（$connectedAdbSerial）"
+                    lastStatusMessage = "已连接本机 ADB（$connectedAdbSerial）"
                     val snap = getStatusSync()
                     for (l in listeners) runCatching { l(snap) }
                     return mapOf("ok" to true, "serial" to connectedAdbSerial, "status" to snap)
                 }
+                val err = "未自动发现无线调试连接端口，请确认系统「无线调试」开关已打开，或手动输入无线调试页面显示的端口号"
+                if (!silent) lastErrorMessage = err
+                return mapOf("ok" to false, "code" to "missing_connect_port", "error" to err, "status" to getStatusSync())
             }
-        }
 
-        val err = when {
-            lastDiag.contains("failed to authenticate", ignoreCase = true) ||
-                lastDiag.contains("unauthorized", ignoreCase = true) ->
-                "本机无线调试尚未信任当前密钥，请先通过「使用配对码配对设备」完成一次配对"
-            lastDiag.contains("Connection refused", ignoreCase = true) ->
-                "连接端口 $port 被拒绝，请确认系统「无线调试」开关处于开启状态"
-            else -> "连接无线 ADB 失败：${lastDiag.lines().lastOrNull { it.isNotBlank() } ?: "请先完成配对"}"
+            val candidateHosts = listOfNotNull(
+                explicitHost?.trim()?.takeIf { it.isNotEmpty() },
+                discoveredConnectHost.trim().takeIf { it.isNotEmpty() },
+                "127.0.0.1"
+            ).distinct()
+
+            var lastDiag = ""
+            for (h in candidateHosts) {
+                val target = "$h:$port"
+                val res = rt.execContainerAdbCommandSync(
+                    adbArgs = listOf("connect", target),
+                    timeoutMs = 14_000L
+                )
+                val combined = "${res.stdout}\n${res.stderr}\n${res.error.orEmpty()}".trim()
+                lastDiag = combined
+                val looksConnected = (combined.contains("connected to", ignoreCase = true) ||
+                    combined.contains("already connected to", ignoreCase = true)) &&
+                    !combined.contains("failed to connect", ignoreCase = true) &&
+                    !combined.contains("cannot connect", ignoreCase = true)
+                if (looksConnected) {
+                    refreshConnectedAdbDevicesSync(rt, force = true)
+                    if (connectedAdbSerial.isNotBlank()) {
+                        lastErrorMessage = null
+                        lastStatusMessage = "已连接本机无线 ADB（$connectedAdbSerial）"
+                        val snap = getStatusSync()
+                        for (l in listeners) runCatching { l(snap) }
+                        return mapOf("ok" to true, "serial" to connectedAdbSerial, "status" to snap)
+                    }
+                }
+            }
+
+            val err = when {
+                lastDiag.contains("failed to authenticate", ignoreCase = true) ||
+                    lastDiag.contains("unauthorized", ignoreCase = true) ->
+                    "本机无线调试尚未信任当前密钥，请先通过「使用配对码配对设备」完成一次配对"
+                lastDiag.contains("Connection refused", ignoreCase = true) ->
+                    "连接端口 $port 被拒绝，请确认系统「无线调试」开关处于开启状态"
+                else -> "连接无线 ADB 失败：${lastDiag.lines().lastOrNull { it.isNotBlank() } ?: "请先完成配对"}"
+            }
+            if (!silent) {
+                lastErrorMessage = err
+                lastStatusMessage = err
+            }
+            return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
+        } finally {
+            releaseMulticastLockIfIdle()
         }
-        if (!silent) {
-            lastErrorMessage = err
-            lastStatusMessage = err
-        }
-        return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
     }
 
     fun disconnectWirelessAdbSync(): Map<String, Any?> {

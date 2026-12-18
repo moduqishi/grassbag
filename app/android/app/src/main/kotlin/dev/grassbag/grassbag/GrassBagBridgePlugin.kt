@@ -36,6 +36,7 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -203,6 +204,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private var windowDragListenerAttached = false
     private var powerSaveReceiver: BroadcastReceiver? = null
     private var thermalListenerObj: Any? = null
+    @Volatile
+    private var activeLocationCancelSignal: CancellationSignal? = null
     private val runtimeListener: (String, Map<String, Any?>) -> Unit = { type, payload ->
         sendEvent(type, payload)
     }
@@ -214,11 +217,15 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
     private val virtualDisplayListener: () -> Unit = { enqueueVirtualDisplayState() }
 
-    private fun sanitizeCacheFileName(raw: String?): String? {
-        val clean = raw?.trim() ?: return null
-        if (clean.isEmpty() || clean.length > 64) return null
-        if (!SAFE_CACHE_NAME_REGEX.matches(clean)) return null
-        return clean
+    private fun sanitizeCacheFileName(raw: String?): String? =
+        Companion.sanitizeCacheFileName(raw)
+
+    private fun runOnMainNowOrPost(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching(action)
+        } else {
+            Handler(Looper.getMainLooper()).post { runCatching(action) }
+        }
     }
 
     private fun replySafe(result: MethodChannel.Result?, block: (MethodChannel.Result) -> Unit) {
@@ -414,6 +421,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         if (activePluginRef?.get() === this) {
             activePluginRef = null
+        }
+        activeLocationCancelSignal?.let { sig ->
+            activeLocationCancelSignal = null
+            runCatching { sig.cancel() }
         }
         unregisterWindowDragAndDropListener()
         unregisterPowerThermalMonitors()
@@ -825,12 +836,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        val safeName = rawName
-                            .replace(Regex("""[/\\:*?"<>|\r\n]+"""), "_")
-                            .trim()
-                            .ifEmpty { "GrassBag-Backup.gbag.enc" }
+                        val safeName = sanitizeSafeFileName(rawName, "GrassBag-Backup.gbag.enc")
                         val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
                         val dest = File(shareDir, safeName)
+                        if (dest.canonicalFile.parentFile != shareDir.canonicalFile) {
+                            replySafe(result) { it.success(false) }
+                            return@runBg
+                        }
                         src.copyTo(dest, overwrite = true)
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", dest)
                         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -1567,8 +1579,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                                     pages.add(mapOf("width" to page.width, "height" to page.height))
                                 }
                             }
-                            synchronized(pdfLock) {
-                                openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
+                            val stored = synchronized(pdfLock) {
+                                if (detached) {
+                                    false
+                                } else {
+                                    openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
+                                    true
+                                }
+                            }
+                            if (!stored) {
+                                runCatching { renderer.close() }
+                                runCatching { pfd.close() }
+                                runCatching { tmpFile.delete() }
+                                return@runCatching mapOf("ok" to false, "error" to "插件已销毁")
                             }
                         } catch (e: Throwable) {
                             runCatching { renderer.close() }
@@ -1642,12 +1665,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             replySafe(result) { it.success(false) }
                             return@runBg
                         }
-                        val safeName = rawName
-                            .replace(Regex("""[/\\:*?"<>|\r\n]+"""), "_")
-                            .trim()
-                            .ifEmpty { "grassbag-file.bin" }
+                        val safeName = sanitizeSafeFileName(rawName, "grassbag-file.bin")
                         val shareDir = File(activity.cacheDir, if (temporary) "ephemeral_share" else "share").apply { mkdirs() }
                         val file = File(shareDir, safeName)
+                        if (file.canonicalFile.parentFile != shareDir.canonicalFile) {
+                            replySafe(result) { it.success(false) }
+                            return@runBg
+                        }
                         file.writeBytes(payload)
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
                         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -1682,10 +1706,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         if (rawBytes == null || rawBytes.isEmpty()) {
                             return@runCatching mapOf("ok" to false, "error" to "图片数据为空")
                         }
-                        var safeName = rawName
-                            .replace(Regex("""[/\\:*?"<>|\r\n]+"""), "_")
-                            .trim()
-                            .ifEmpty { "grassbag-${System.currentTimeMillis()}.png" }
+                        var safeName = sanitizeSafeFileName(rawName, "grassbag-${System.currentTimeMillis()}.png")
                         if (!safeName.contains('.')) {
                             val ext = when {
                                 mimeType.contains("jpeg") || mimeType.contains("jpg") -> "jpg"
@@ -2879,38 +2900,59 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runCatching {
             val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return
-            unregisterNetworkChangeCallback()
-            val initialHandle = cm.activeNetwork?.networkHandle
-            lastObservedNetworkHandle = initialHandle
-            val req = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                .build()
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val h = network.networkHandle
-                    val prev = lastObservedNetworkHandle
-                    lastObservedNetworkHandle = h
-                    if (prev != null && prev != h) {
-                        sendEvent("network.changed", mapOf("reason" to "switched"))
+            val registeredCb: ConnectivityManager.NetworkCallback
+            synchronized(lifecycleLock) {
+                if (detached) return
+                wifiNetworkCallback?.let { old ->
+                    wifiNetworkCallback = null
+                    runCatching { cm.unregisterNetworkCallback(old) }
+                }
+                val initialHandle = cm.activeNetwork?.networkHandle
+                lastObservedNetworkHandle = initialHandle
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        if (detached) return
+                        val h = network.networkHandle
+                        val prev = lastObservedNetworkHandle
+                        lastObservedNetworkHandle = h
+                        if (prev != null && prev != h) {
+                            sendEvent("network.changed", mapOf("reason" to "switched"))
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (detached) return
+                        if (lastObservedNetworkHandle == network.networkHandle) {
+                            lastObservedNetworkHandle = null
+                        }
+                        sendEvent("network.changed", mapOf("reason" to "lost"))
                     }
                 }
-
-                override fun onLost(network: Network) {
-                    if (lastObservedNetworkHandle == network.networkHandle) {
-                        lastObservedNetworkHandle = null
+                cm.registerNetworkCallback(req, cb)
+                registeredCb = cb
+                wifiNetworkCallback = cb
+            }
+            if (detached) {
+                synchronized(lifecycleLock) {
+                    if (wifiNetworkCallback === registeredCb) {
+                        wifiNetworkCallback = null
+                        runCatching { cm.unregisterNetworkCallback(registeredCb) }
                     }
-                    sendEvent("network.changed", mapOf("reason" to "lost"))
                 }
             }
-            cm.registerNetworkCallback(req, cb)
-            wifiNetworkCallback = cb
         }
     }
 
     private fun unregisterNetworkChangeCallback() {
-        val cb = wifiNetworkCallback ?: return
-        wifiNetworkCallback = null
+        val cb = synchronized(lifecycleLock) {
+            val cur = wifiNetworkCallback
+            wifiNetworkCallback = null
+            cur
+        } ?: return
         runCatching {
             val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             cm?.unregisterNetworkCallback(cb)
@@ -3371,35 +3413,42 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
 
     private fun registerPowerThermalMonitors() {
+        unregisterPowerThermalMonitors()
         val ctx = activity.applicationContext
         runCatching {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
+                    if (detached) return
                     mainHandler.post {
-                        (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                        if (!detached) {
+                            (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                        }
                     }
                     emitPowerThermalState()
                 }
             }
-            powerSaveReceiver = receiver
             ContextCompat.registerReceiver(
                 ctx,
                 receiver,
                 IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
+            powerSaveReceiver = receiver
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runCatching
                 val listener = PowerManager.OnThermalStatusChangedListener { _ ->
+                    if (detached) return@OnThermalStatusChangedListener
                     mainHandler.post {
-                        (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                        if (!detached) {
+                            (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                        }
                     }
                     emitPowerThermalState()
                 }
-                thermalListenerObj = listener
                 pm.addThermalStatusListener(listener)
+                thermalListenerObj = listener
             }
         }
     }
@@ -3466,15 +3515,21 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
-    private fun stopAudioPlayer() {
-        synchronized(audioLock) {
-            mediaPlayer?.let { mp ->
-                runCatching { if (mp.isPlaying) mp.stop() }
-                runCatching { mp.reset() }
-                runCatching { mp.release() }
-            }
+    private fun releaseMediaPlayerQuietly(mp: MediaPlayer?) {
+        if (mp == null) return
+        runCatching { if (mp.isPlaying) mp.stop() }
+        runCatching { mp.reset() }
+        runCatching { mp.release() }
+    }
+
+    private fun stopAudioPlayer(expected: MediaPlayer? = null) {
+        val toRelease = synchronized(audioLock) {
+            val cur = mediaPlayer
+            if (expected != null && cur !== expected) return
             mediaPlayer = null
+            cur
         }
+        releaseMediaPlayerQuietly(toRelease)
     }
 
     private fun playAudioAndroid(source: String, volume: Float, result: MethodChannel.Result) {
@@ -3483,39 +3538,73 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             return
         }
         runBg {
+            var localMp: MediaPlayer? = null
             try {
+                if (detached) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
+                    return@runBg
+                }
                 stopAudioPlayer()
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    if (source.startsWith("file://")) {
-                        setDataSource(source.toUri().path ?: source)
+                val mp = MediaPlayer()
+                localMp = mp
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                if (source.startsWith("file://")) {
+                    mp.setDataSource(source.toUri().path ?: source)
+                } else {
+                    mp.setDataSource(source)
+                }
+                mp.setVolume(volume, volume)
+                mp.setOnPreparedListener { player ->
+                    val shouldStart = synchronized(audioLock) {
+                        !detached && mediaPlayer === player
+                    }
+                    if (shouldStart) {
+                        runCatching { player.start() }.onFailure { stopAudioPlayer(player) }
                     } else {
-                        setDataSource(source)
+                        releaseMediaPlayerQuietly(player)
                     }
-                    setVolume(volume, volume)
-                    setOnPreparedListener { player ->
-                        runCatching { player.start() }
-                    }
-                    setOnCompletionListener {
-                        stopAudioPlayer()
-                    }
-                    setOnErrorListener { _, _, _ ->
-                        stopAudioPlayer()
+                }
+                mp.setOnCompletionListener { player ->
+                    stopAudioPlayer(player)
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    stopAudioPlayer(player)
+                    true
+                }
+                val replaced: MediaPlayer?
+                val accepted = synchronized(audioLock) {
+                    if (detached) {
+                        replaced = null
+                        false
+                    } else {
+                        replaced = mediaPlayer
+                        mediaPlayer = mp
                         true
                     }
-                    prepareAsync()
                 }
-                synchronized(audioLock) {
-                    mediaPlayer = mp
+                releaseMediaPlayerQuietly(replaced)
+                if (!accepted) {
+                    releaseMediaPlayerQuietly(mp)
+                    localMp = null
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
+                    return@runBg
                 }
+                mp.prepareAsync()
+                localMp = null
                 replySafe(result) { it.success(mapOf("ok" to true, "source" to source)) }
             } catch (e: Throwable) {
-                stopAudioPlayer()
+                val leaked = localMp
+                if (leaked != null) {
+                    stopAudioPlayer(leaked)
+                    releaseMediaPlayerQuietly(leaked)
+                } else {
+                    stopAudioPlayer()
+                }
                 replySafe(result) {
                     it.success(mapOf("ok" to false, "error" to (e.message ?: "音频播放失败")))
                 }
@@ -3595,7 +3684,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activeProvider != null) {
             val guarded = wrapOnce(result)
             val fallbackLoc = bestLast
-            mainHandler.postDelayed({
+            val cancelSignal = CancellationSignal()
+            activeLocationCancelSignal?.let { runCatching { it.cancel() } }
+            activeLocationCancelSignal = cancelSignal
+            val timeoutRunnable = Runnable {
+                runCatching { cancelSignal.cancel() }
+                if (activeLocationCancelSignal === cancelSignal) {
+                    activeLocationCancelSignal = null
+                }
                 replySafe(guarded) {
                     if (fallbackLoc != null) {
                         it.success(formatLoc(fallbackLoc))
@@ -3611,9 +3707,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         )
                     }
                 }
-            }, 6000L)
+            }
+            mainHandler.postDelayed(timeoutRunnable, 6000L)
             runCatching {
-                lm.getCurrentLocation(activeProvider, null, activity.mainExecutor) { loc ->
+                lm.getCurrentLocation(activeProvider, cancelSignal, activity.mainExecutor) { loc ->
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    if (activeLocationCancelSignal === cancelSignal) {
+                        activeLocationCancelSignal = null
+                    }
                     replySafe(guarded) {
                         if (loc != null) {
                             it.success(formatLoc(loc))
@@ -3633,6 +3734,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }
                 }
             }.onFailure { err ->
+                mainHandler.removeCallbacks(timeoutRunnable)
+                runCatching { cancelSignal.cancel() }
+                if (activeLocationCancelSignal === cancelSignal) {
+                    activeLocationCancelSignal = null
+                }
                 replySafe(guarded) {
                     if (fallbackLoc != null) {
                         it.success(formatLoc(fallbackLoc))
@@ -3860,8 +3966,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     private fun unregisterWindowDragAndDropListener() {
         windowDragListenerAttached = false
-        mainHandler.post {
-            runCatching { activity.window?.decorView?.setOnDragListener(null) }
+        runOnMainNowOrPost {
+            activity.window?.decorView?.setOnDragListener(null)
         }
     }
 
@@ -4252,19 +4358,25 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             currentTtsUtteranceId = utteranceId
             if (existing == null) {
                 ttsReady = false
-                ttsEngine = TextToSpeech(activity.applicationContext) { status ->
-                    mainHandler.post {
+                var createdTts: TextToSpeech? = null
+                createdTts = TextToSpeech(activity.applicationContext) { status ->
+                    runOnMainNowOrPost {
+                        val instance = createdTts
                         val targetId = pendingTtsSpeech?.second ?: utteranceId
-                        if (detached || status != TextToSpeech.SUCCESS) {
-                            ttsReady = false
-                            pendingTtsSpeech = null
-                            currentTtsUtteranceId = null
-                            runCatching { ttsEngine?.shutdown() }
-                            ttsEngine = null
-                            sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to targetId))
-                            return@post
+                        if (detached || instance == null || ttsEngine !== instance || status != TextToSpeech.SUCCESS) {
+                            runCatching { instance?.shutdown() }
+                            if (ttsEngine === instance) {
+                                ttsEngine = null
+                                ttsReady = false
+                                pendingTtsSpeech = null
+                                currentTtsUtteranceId = null
+                            }
+                            if (!detached) {
+                                sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to targetId))
+                            }
+                            return@runOnMainNowOrPost
                         }
-                        val eng = ttsEngine ?: return@post
+                        val eng = instance
                         ttsReady = true
                         runCatching { eng.language = Locale.getDefault() }
                         eng.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -4306,6 +4418,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         }
                     }
                 }
+                ttsEngine = createdTts
             }
             replySafe(result) { it.success(true) }
         }
@@ -4320,7 +4433,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             wavRecordThread = null
         }
         pendingTtsSpeech = null
-        mainHandler.post {
+        currentTtsUtteranceId = null
+        runOnMainNowOrPost {
             runCatching { speechRecognizer?.cancel() }
             runCatching { speechRecognizer?.destroy() }
             speechRecognizer = null
@@ -4335,6 +4449,36 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         const val METHOD_CHANNEL = "dev.grassbag/native"
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
         private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
+        private val UNSAFE_FILE_CHARS_REGEX = Regex("""[/\\:*?"<>|\r\n]+""")
+
+        internal fun sanitizeCacheFileName(raw: String?): String? {
+            val clean = raw?.trim() ?: return null
+            if (clean.isEmpty() || clean.length > 64) return null
+            if (clean == "." || clean == ".." || clean.startsWith("..") || clean.contains("..")) return null
+            if (!SAFE_CACHE_NAME_REGEX.matches(clean)) return null
+            return clean
+        }
+
+        internal fun sanitizeSafeFileName(raw: String?, fallback: String): String {
+            val src = raw ?: return fallback
+            if (src.indexOf('\u0000') >= 0) return fallback
+            val stripped = buildString(src.length) {
+                for (ch in src) {
+                    val c = ch.code
+                    if (c < 0x20 || c == 0x7F) continue
+                    append(ch)
+                }
+            }
+            val cleaned = UNSAFE_FILE_CHARS_REGEX
+                .replace(stripped, "_")
+                .trim()
+                .trimStart('.', '_')
+                .trim()
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.all { it == '.' || it == '_' }) {
+                return fallback
+            }
+            return cleaned.take(128)
+        }
         private const val REQ_PICK_FILE = 4101
         private const val REQ_CAMERA = 4102
         private const val REQ_RUNTIME_PERM = 4103

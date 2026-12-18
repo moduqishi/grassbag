@@ -1091,6 +1091,7 @@ object PrivilegedVirtualDisplayMain {
         if (expectedAppUid <= 0) exitProcess(2)
 
         if (Looper.myLooper() == null) {
+            @Suppress("DEPRECATION")
             Looper.prepareMainLooper()
         }
         val sysContext = resolveSystemContext()

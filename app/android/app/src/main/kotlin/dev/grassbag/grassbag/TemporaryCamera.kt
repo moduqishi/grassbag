@@ -93,7 +93,11 @@ internal class TemporaryCamera(private val activity: Activity, private val backg
     private fun finish(shot: Shot, value: Any?) {
         if (active !== shot) return
         active = null
+        if (permissionFor == shot.ticket) {
+            permissionFor = null
+        }
         shot.timeout?.let(handler::removeCallbacks)
+        shot.timeout = null
         runCatching {
             val owned = listOfNotNull(shot.preview, shot.capture)
             if (owned.isNotEmpty()) shot.provider?.unbind(*owned.toTypedArray())
@@ -162,6 +166,7 @@ internal class TemporaryCamera(private val activity: Activity, private val backg
         if (active !== shot || shot.taking) return
         val still = shot.capture ?: return finish(shot, failure())
         shot.taking = true
+        shot.timeout?.let(handler::removeCallbacks)
         shot.timeout = Runnable { finish(shot, failure()) }.also { handler.postDelayed(it, 10_000L) }
         runCatching {
             still.targetRotation = shot.dialog?.window?.decorView?.display?.rotation ?: Surface.ROTATION_0

@@ -194,8 +194,8 @@ abstract final class GrassBagGlassConfig {
         shadow: const [],
       );
     }
-    if (tier == GrassBagGlassTier.frosted || kIsWeb) {
-      final blurSigma = elevated ? 14.0 : 10.0;
+    if (tier == GrassBagGlassTier.frosted) {
+      final blurSigma = elevated ? (kIsWeb ? 11.0 : 14.0) : (kIsWeb ? 8.5 : 10.0);
       if (t.isDark) {
         return LiquidGlassSettings(
           glassColor: Color.lerp(t.cardSolid, const Color(0xFF1A2231), 0.5)!
@@ -241,6 +241,73 @@ abstract final class GrassBagGlassConfig {
         edgeAbsorption: 0.012,
         rimShade: 0.0,
         rimLight: 0.0,
+        bodyShade: 0.0,
+        specularSharpness: GlassSpecularSharpness.medium,
+        shadow: [
+          BoxShadow(
+            color: const Color(0x0E0A1424),
+            blurRadius: elevated ? 16 : 12,
+            offset: Offset(0, elevated ? 5 : 4),
+          ),
+        ],
+      );
+    }
+
+    if (kIsWeb) {
+      // Calibrated Apple iOS 27 WebGL Liquid Glass for `lightweight_glass.frag`:
+      // - Real live `BackdropFilter` blur (tuned sigma 7.5–9.5 for crisp translucency + 60fps WebGL)
+      // - Vibrant Rec.709 backdrop saturation (`1.42–1.54`) so scrolled colors shine through
+      // - Native iOS 27 dual-lobe `rimLight`, meniscus `rimShade`, Beer-Lambert `edgeAbsorption`,
+      //   and curved-corner grazing `fresnelStrength` rendered directly in WebGL.
+      final s = opticalStrength.clamp(0.0, 1.0);
+      final thickness = elevated ? (22.0 + 8.0 * s) : (20.0 + 8.0 * s);
+      final ior = 1.20 + 0.10 * s;
+      if (t.isDark) {
+        return LiquidGlassSettings(
+          glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.18 : 0.12),
+          blur: elevated ? 9.5 : 7.5,
+          frost: 0.0,
+          frostOpacity: 0.0,
+          thickness: thickness,
+          refractiveIndex: ior,
+          lensModel: GlassLensModel.paraxial,
+          chromaticAberration: 0.0,
+          saturation: elevated ? 1.42 : 1.50,
+          lightAngle: 0.75 * math.pi,
+          lightIntensity: 0.16,
+          ambientStrength: 0.04,
+          ambientRim: 0.0,
+          fresnelStrength: 0.34,
+          edgeAbsorption: 0.045,
+          rimShade: elevated ? 0.66 : 0.54,
+          rimShadeEnds: 0.0,
+          rimLight: elevated ? 0.96 : 1.00,
+          bodyShade: elevated ? 0.22 : 0.14,
+          specularSharpness: GlassSpecularSharpness.medium,
+          shadow: const [],
+        );
+      }
+      return LiquidGlassSettings(
+        glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.42 : 0.24),
+        blur: elevated ? 9.5 : 7.5,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: thickness,
+        refractiveIndex: ior,
+        lensModel: GlassLensModel.paraxial,
+        chromaticAberration: 0.0,
+        saturation: elevated ? 1.46 : 1.54,
+        lightAngle: 0.75 * math.pi,
+        lightIntensity: 0.14,
+        ambientStrength: 0.03,
+        ambientRim: 0.0,
+        fresnelStrength: 0.36,
+        whitenStrength: elevated ? 0.06 : 0.08,
+        whitenGated: true,
+        edgeAbsorption: 0.042,
+        rimShade: elevated ? 0.62 : 0.50,
+        rimShadeEnds: 0.20,
+        rimLight: elevated ? 0.92 : 0.98,
         bodyShade: 0.0,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: [
@@ -341,8 +408,8 @@ abstract final class GrassBagGlassConfig {
     if (tier == GrassBagGlassTier.solid) {
       return surfaceSettings(t, tier, opticalStrength: opticalStrength);
     }
-    if (tier == GrassBagGlassTier.frosted || kIsWeb) {
-      const blurSigma = 12.0;
+    if (tier == GrassBagGlassTier.frosted) {
+      const blurSigma = kIsWeb ? 9.5 : 12.0;
       if (t.isDark) {
         return LiquidGlassSettings(
           glassColor: Color.lerp(t.cardSolid, const Color(0xFF1B2332), 0.5)!
@@ -388,6 +455,73 @@ abstract final class GrassBagGlassConfig {
         edgeAbsorption: 0.014,
         rimShade: 0.0,
         rimLight: 0.0,
+        bodyShade: 0.0,
+        specularSharpness: GlassSpecularSharpness.medium,
+        shadow: const [
+          BoxShadow(
+            color: Color(0x0A0A1424),
+            blurRadius: 3,
+            offset: Offset(0, 1),
+          ),
+          BoxShadow(
+            color: Color(0x100A1424),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      );
+    }
+
+    if (kIsWeb) {
+      final s = opticalStrength.clamp(0.0, 1.0);
+      final thickness = 22.0 + 8.0 * s;
+      final ior = 1.22 + 0.10 * s;
+      if (t.isDark) {
+        return LiquidGlassSettings(
+          glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.15),
+          blur: 8.0,
+          frost: 0.0,
+          frostOpacity: 0.0,
+          thickness: thickness,
+          refractiveIndex: ior,
+          lensModel: GlassLensModel.paraxial,
+          chromaticAberration: 0.0,
+          saturation: 1.48,
+          lightAngle: 0.75 * math.pi,
+          lightIntensity: 0.18,
+          ambientStrength: 0.04,
+          ambientRim: 0.0,
+          fresnelStrength: 0.36,
+          edgeAbsorption: 0.044,
+          rimShade: 0.70,
+          rimShadeEnds: 0.0,
+          rimLight: 0.98,
+          bodyShade: 0.22,
+          specularSharpness: GlassSpecularSharpness.medium,
+          shadow: const [],
+        );
+      }
+      return LiquidGlassSettings(
+        glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.32),
+        blur: 8.0,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: thickness,
+        refractiveIndex: ior,
+        lensModel: GlassLensModel.paraxial,
+        chromaticAberration: 0.0,
+        saturation: 1.50,
+        lightAngle: 0.75 * math.pi,
+        lightIntensity: 0.15,
+        ambientStrength: 0.03,
+        ambientRim: 0.0,
+        fresnelStrength: 0.38,
+        whitenStrength: 0.07,
+        whitenGated: true,
+        edgeAbsorption: 0.044,
+        rimShade: 0.64,
+        rimShadeEnds: 0.20,
+        rimLight: 0.94,
         bodyShade: 0.0,
         specularSharpness: GlassSpecularSharpness.medium,
         shadow: const [
@@ -500,13 +634,13 @@ abstract final class GrassBagGlassConfig {
     if (tier == GrassBagGlassTier.solid) {
       return base;
     }
-    if (tier != GrassBagGlassTier.liquid || kIsWeb) {
+    if (tier != GrassBagGlassTier.liquid) {
       return base.copyWith(
         glassColor: t.isDark
             ? Color.lerp(t.cardSolid, const Color(0xFF19202D), 0.5)!
                 .withValues(alpha: isDialog ? 0.88 : 0.82)
             : const Color(0xFFFBFBFF).withValues(alpha: isDialog ? 0.88 : 0.82),
-        blur: kIsWeb ? 12.0 : (isDialog ? 16.0 : 14.0),
+        blur: kIsWeb ? 11.0 : (isDialog ? 16.0 : 14.0),
         frost: 0.0,
         frostOpacity: 0.0,
         thickness: 1.0,
@@ -522,6 +656,45 @@ abstract final class GrassBagGlassConfig {
         ambientRim: 0.0,
         chromaticAberration: 0.0,
         bodyShade: t.isDark ? 0.04 : 0.0,
+      );
+    }
+    if (kIsWeb) {
+      final s = opticalStrength.clamp(0.0, 1.0);
+      return base.copyWith(
+        glassColor: t.isDark
+            ? Color.lerp(t.cardSolid, const Color(0xFF1A2230), 0.45)!
+                .withValues(alpha: isDialog ? 0.64 : 0.54)
+            : const Color(0xFFFBFBFF).withValues(alpha: isDialog ? 0.68 : 0.58),
+        blur: isDialog ? 11.5 : 10.5,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: isDialog ? (22.0 + 6.0 * s) : (24.0 + 6.0 * s),
+        refractiveIndex: isDialog ? (1.19 + 0.08 * s) : (1.20 + 0.08 * s),
+        lensModel: GlassLensModel.paraxial,
+        chromaticAberration: 0.0,
+        saturation: t.isDark ? 1.40 : 1.54,
+        bodyShade: t.isDark ? (isDialog ? 0.20 : 0.24) : 0.0,
+        whitenStrength: t.isDark ? 0.0 : (isDialog ? 0.02 : 0.05),
+        whitenGated: true,
+        lightAngle: 0.75 * math.pi,
+        lightIntensity: t.isDark ? 0.14 : 0.13,
+        ambientStrength: 0.04,
+        ambientRim: 0.0,
+        fresnelStrength: 0.34,
+        edgeAbsorption: 0.040,
+        rimLight: isDialog ? (t.isDark ? 0.92 : 0.88) : (t.isDark ? 0.96 : 0.92),
+        rimShade: t.isDark ? 0.68 : 0.60,
+        rimShadeEnds: t.isDark ? 0.0 : 0.20,
+        specularSharpness: GlassSpecularSharpness.soft,
+        shadow: t.isDark
+            ? const []
+            : const [
+                BoxShadow(
+                  color: Color(0x140A1424),
+                  blurRadius: 22,
+                  offset: Offset(0, 8),
+                ),
+              ],
       );
     }
     final s = opticalStrength.clamp(0.0, 1.0);
@@ -574,8 +747,36 @@ abstract final class GrassBagGlassConfig {
     GrassBagGlassTier tier, {
     double opticalStrength = defaultOpticalStrength,
   }) {
-    if (tier != GrassBagGlassTier.liquid || kIsWeb) {
+    if (tier != GrassBagGlassTier.liquid) {
       return surfaceSettings(t, tier, opticalStrength: opticalStrength);
+    }
+    if (kIsWeb) {
+      final s = opticalStrength.clamp(0.0, 1.0);
+      return LiquidGlassSettings(
+        glassColor: t.isDark
+            ? const Color(0xFFFFFFFF).withValues(alpha: 0.10)
+            : const Color(0xFFFBFBFF).withValues(alpha: 0.16),
+        blur: 5.0,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: 26.0 + 10.0 * s,
+        refractiveIndex: 1.24 + 0.14 * s,
+        lensModel: GlassLensModel.paraxial,
+        chromaticAberration: 0.0,
+        saturation: t.isDark ? 1.54 : 1.72,
+        lightAngle: 0.75 * math.pi,
+        lightIntensity: 0.22,
+        ambientStrength: 0.04,
+        ambientRim: 0.0,
+        fresnelStrength: 0.48,
+        edgeAbsorption: 0.042,
+        rimShade: t.isDark ? 0.65 : 0.56,
+        rimShadeEnds: t.isDark ? 0.0 : 0.20,
+        rimLight: 1.0,
+        bodyShade: t.isDark ? 0.14 : 0.0,
+        specularSharpness: GlassSpecularSharpness.medium,
+        shadow: const [],
+      );
     }
     final s = opticalStrength.clamp(0.0, 1.0);
     return LiquidGlassSettings(
@@ -622,7 +823,7 @@ abstract final class GrassBagGlassConfig {
       );
     }
 
-    final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final isFrosted = tier == GrassBagGlassTier.frosted;
     final s = opticalStrength.clamp(0.0, 1.0);
     final lightSurf = surfaceSettings(
       lightTokens,
@@ -1521,15 +1722,19 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
               ));
 
     final hasElevationShadow = elevated && !innerWell;
-    final solidShadows = (!hasElevationShadow || !isSolid)
+    // On CanvasKit Web, use `BlurStyle.outer` directly on `ShapeDecoration` so translucent
+    // cards never spawn an extra `Stack` + `ClipPath(evenOdd RSuperellipse)` stencil pass!
+    final useInlineOuterShadow = hasElevationShadow && (isSolid || kIsWeb);
+    final solidShadows = !useInlineOuterShadow
         ? null
         : [
             BoxShadow(
               color: t.isDark
-                  ? Colors.black.withValues(alpha: 0.22)
-                  : const Color(0x0A000000),
-              blurRadius: 12,
-              offset: const Offset(0, 3),
+                  ? Colors.black.withValues(alpha: isSolid ? 0.22 : 0.18)
+                  : (isSolid ? const Color(0x0A000000) : const Color(0x080E223A)),
+              blurRadius: isSolid ? 12 : 14,
+              blurStyle: isSolid ? BlurStyle.normal : BlurStyle.outer,
+              offset: Offset(0, isSolid ? 3 : 2),
             ),
           ];
 
@@ -1589,7 +1794,7 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
     // Clip translucent card shadows strictly to the unshifted exterior (`_InverseGlassShapeClipper`
     // + `BlurStyle.normal`) so there is ZERO shadow bleed inside translucent cards AND ZERO 3px
     // unshadowed crescent gap under the bottom edge!
-    if (hasElevationShadow && !isSolid) {
+    if (hasElevationShadow && !isSolid && !kIsWeb) {
       final shadowShape = isCircle
           ? const CircleBorder()
           : (isCapsuleShape
@@ -2344,7 +2549,7 @@ class GrassBagGlass extends StatelessWidget {
           )
         : clippedChild;
 
-    final Widget interactiveGlass = GlassContainer(
+    final Widget rawInteractiveGlass = GlassContainer(
       useOwnLayer: effectiveOwnLayer,
       platformViewBackdrop: platformViewBackdrop,
       quality: effectiveQuality,
@@ -2357,6 +2562,12 @@ class GrassBagGlass extends StatelessWidget {
       settings: effectiveOwnLayer ? clampedSettings : null,
       child: innerContent,
     );
+    // Isolate standalone WebGL glass surfaces in their own RepaintBoundary so sibling
+    // repaints (blinking carets, status dots, hover highlights) do not force CanvasKit
+    // to re-rasterize unrelated BackdropFilter glass layers on every frame.
+    final Widget interactiveGlass = (kIsWeb && effectiveOwnLayer)
+        ? RepaintBoundary(child: rawInteractiveGlass)
+        : rawInteractiveGlass;
 
     if (externalizeDarkShadow || externalizeLightShadow) {
       final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -2397,6 +2608,37 @@ class GrassBagGlass extends StatelessWidget {
         ];
       }
       Widget wrapOuterShadow(double materialize, Widget inner) {
+        if (kIsWeb) {
+          // On WebGL CanvasKit, `BlurStyle.outer` renders strictly outside the shape
+          // without allocating an expensive `PathFillType.evenOdd` `ClipPath` stencil mask.
+          return Stack(
+            fit: StackFit.passthrough,
+            clipBehavior: Clip.none,
+            children: [
+              if (materialize > 0.01)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        shape: matchingFlutterShape,
+                        shadows: [
+                          for (final s in baseShadows)
+                            BoxShadow(
+                              color: s.color.withValues(alpha: s.color.a * materialize),
+                              blurRadius: s.blurRadius,
+                              spreadRadius: s.spreadRadius,
+                              blurStyle: BlurStyle.outer,
+                              offset: s.offset,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              inner,
+            ],
+          );
+        }
         return Stack(
           fit: StackFit.passthrough,
           clipBehavior: Clip.none,
@@ -2693,41 +2935,71 @@ class GrassBagGlassCircleButton extends StatelessWidget {
       ),
     );
     if (!platformViewBackdrop) {
-      final dpr = MediaQuery.devicePixelRatioOf(context);
-      final outset = (effectiveQuality == GlassQuality.premium && dpr > 0)
-          ? (math.max(1.0, dpr / 3.0) / dpr)
-          : 0.0;
-      btn = Stack(
-        fit: StackFit.passthrough,
-        clipBehavior: Clip.none,
-        children: [
-          btn,
-          Positioned.fill(
-            child: IgnorePointer(
-              child: ClipPath(
-                clipper: _InverseGlassShapeClipper(
-                  borderRadius: size * 0.5,
-                  isOval: true,
-                  outset: outset,
+      if (kIsWeb) {
+        btn = RepaintBoundary(
+          child: Stack(
+            fit: StackFit.passthrough,
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: const CircleBorder(),
+                      shadows: [
+                        BoxShadow(
+                          color: (tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424)))
+                              .withValues(alpha: t.isDark ? 0.24 : 0.065),
+                          blurRadius: 11,
+                          blurStyle: BlurStyle.outer,
+                          offset: const Offset(0, 3.5),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                child: DecoratedBox(
-                  decoration: ShapeDecoration(
-                    shape: const CircleBorder(),
-                    shadows: [
-                      BoxShadow(
-                        color: (tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424)))
-                            .withValues(alpha: t.isDark ? 0.24 : 0.065),
-                        blurRadius: 11,
-                        offset: const Offset(0, 3.5),
-                      ),
-                    ],
+              ),
+              btn,
+            ],
+          ),
+        );
+      } else {
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final outset = (effectiveQuality == GlassQuality.premium && dpr > 0)
+            ? (math.max(1.0, dpr / 3.0) / dpr)
+            : 0.0;
+        btn = Stack(
+          fit: StackFit.passthrough,
+          clipBehavior: Clip.none,
+          children: [
+            btn,
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ClipPath(
+                  clipper: _InverseGlassShapeClipper(
+                    borderRadius: size * 0.5,
+                    isOval: true,
+                    outset: outset,
+                  ),
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: const CircleBorder(),
+                      shadows: [
+                        BoxShadow(
+                          color: (tintColor ?? (t.isDark ? Colors.black : const Color(0xFF0A1424)))
+                              .withValues(alpha: t.isDark ? 0.24 : 0.065),
+                          blurRadius: 11,
+                          offset: const Offset(0, 3.5),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
-      );
+          ],
+        );
+      }
     }
     return tooltip != null
         ? Tooltip(message: tooltip!, excludeFromSemantics: true, child: btn)
@@ -2894,7 +3166,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
       effectiveTier,
       opticalStrength: opticalStrength,
     );
-    final isLiquid = effectiveTier == GrassBagGlassTier.liquid && !kIsWeb;
+    final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
     final clampedBevel = math.min(baseSettings.thickness, math.min(height * 0.43, 18.0));
     final resolvedSettings = !effectiveOwnLayer
         ? null
@@ -2978,40 +3250,71 @@ class GrassBagGlassPillButton extends StatelessWidget {
       final shadowSeed = prominent
           ? (tintColor ?? t.primary)
           : (t.isDark ? Colors.black : const Color(0xFF0A1424));
-      pillBtn = Stack(
-        fit: StackFit.passthrough,
-        clipBehavior: Clip.none,
-        children: [
-          pillBtn,
-          Positioned.fill(
-            child: IgnorePointer(
-              child: ClipPath(
-                clipper: _InverseGlassShapeClipper(
-                  borderRadius: borderRadius,
-                  isOval: false,
-                  isCapsule: isCapsulePill,
-                  useCircularRRect: useCircularPillRRect,
-                  outset: outset,
-                ),
-                child: DecoratedBox(
-                  decoration: ShapeDecoration(
-                    shape: shadowShape,
-                    shadows: [
-                      BoxShadow(
-                        color: shadowSeed.withValues(
-                          alpha: prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065),
+      if (kIsWeb) {
+        pillBtn = RepaintBoundary(
+          child: Stack(
+            fit: StackFit.passthrough,
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: shadowShape,
+                      shadows: [
+                        BoxShadow(
+                          color: shadowSeed.withValues(
+                            alpha: prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065),
+                          ),
+                          blurRadius: 11,
+                          blurStyle: BlurStyle.outer,
+                          offset: const Offset(0, 3.5),
                         ),
-                        blurRadius: 11,
-                        offset: const Offset(0, 3.5),
-                      ),
-                    ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              pillBtn,
+            ],
+          ),
+        );
+      } else {
+        pillBtn = Stack(
+          fit: StackFit.passthrough,
+          clipBehavior: Clip.none,
+          children: [
+            pillBtn,
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ClipPath(
+                  clipper: _InverseGlassShapeClipper(
+                    borderRadius: borderRadius,
+                    isOval: false,
+                    isCapsule: isCapsulePill,
+                    useCircularRRect: useCircularPillRRect,
+                    outset: outset,
+                  ),
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: shadowShape,
+                      shadows: [
+                        BoxShadow(
+                          color: shadowSeed.withValues(
+                            alpha: prominent ? (t.isDark ? 0.26 : 0.18) : (t.isDark ? 0.24 : 0.065),
+                          ),
+                          blurRadius: 11,
+                          offset: const Offset(0, 3.5),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
-      );
+          ],
+        );
+      }
     }
     return pillBtn;
   }
@@ -6206,7 +6509,7 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
       ),
     );
 
-    final isFrosted = effectiveTier == GrassBagGlassTier.frosted || kIsWeb;
+    final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
     final s = resolveAmbientGlassOpticalStrength(context);
 
     if (!renderAsSolidCapsule &&
@@ -6270,21 +6573,21 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
         : LiquidGlassSettings(
             bodyMode: GlassBodyMode.clear,
             glassColor: bg.withValues(alpha: t.isDark ? 0.82 : 0.88),
-            blur: isFrosted ? 8.0 : 2.0,
+            blur: isFrosted ? 8.0 : (kIsWeb ? 6.5 : 2.0),
             frost: 0.0,
             frostOpacity: 0.0,
             thickness: isFrosted ? 1.0 : (14.0 + 6.0 * s),
             refractiveIndex: isFrosted ? 1.01 : (1.16 + 0.08 * s),
             lensModel: GlassLensModel.paraxial,
             chromaticAberration: 0.0,
-            saturation: isFrosted ? 1.0 : (1.12 + 0.16 * s),
+            saturation: isFrosted ? 1.0 : (1.18 + 0.16 * s),
             lightAngle: 0.75 * math.pi,
-            lightIntensity: 0.0,
+            lightIntensity: kIsWeb && !isFrosted ? 0.12 : 0.0,
             ambientStrength: 0.0,
-            fresnelStrength: 0.0,
+            fresnelStrength: kIsWeb && !isFrosted ? 0.28 : 0.0,
             edgeAbsorption: 0.0,
-            rimLight: isFrosted ? 0.30 : (0.58 + 0.22 * s),
-            rimShade: t.isDark ? 0.0 : 0.12,
+            rimLight: isFrosted ? 0.30 : (0.64 + 0.22 * s),
+            rimShade: t.isDark ? 0.0 : 0.14,
             bodyShade: 0.0,
             specularSharpness: GlassSpecularSharpness.medium,
             shadow: [
@@ -6445,7 +6748,7 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
       ),
     );
 
-    final isFrosted = effectiveTier == GrassBagGlassTier.frosted || kIsWeb;
+    final isFrosted = effectiveTier == GrassBagGlassTier.frosted;
     final s = resolveAmbientGlassOpticalStrength(context);
 
     if (!renderAsSolidCapsule &&
@@ -6498,21 +6801,21 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
         : LiquidGlassSettings(
             bodyMode: GlassBodyMode.clear,
             glassColor: glassTint,
-            blur: isFrosted ? 8.0 : 2.5,
+            blur: isFrosted ? 8.0 : (kIsWeb ? 6.5 : 2.5),
             frost: 0.0,
             frostOpacity: 0.0,
             thickness: isFrosted ? 1.0 : (14.0 + 6.0 * s),
             refractiveIndex: isFrosted ? 1.01 : (1.16 + 0.08 * s),
             lensModel: GlassLensModel.paraxial,
             chromaticAberration: 0.0,
-            saturation: isFrosted ? 1.0 : (1.16 + 0.16 * s),
+            saturation: isFrosted ? 1.0 : (1.22 + 0.16 * s),
             lightAngle: 0.75 * math.pi,
-            lightIntensity: 0.0,
+            lightIntensity: kIsWeb && !isFrosted ? 0.12 : 0.0,
             ambientStrength: 0.0,
-            fresnelStrength: 0.0,
+            fresnelStrength: kIsWeb && !isFrosted ? 0.28 : 0.0,
             edgeAbsorption: 0.0,
-            rimLight: isFrosted ? 0.30 : (0.58 + 0.24 * s),
-            rimShade: t.isDark ? 0.0 : 0.16,
+            rimLight: isFrosted ? 0.30 : (0.66 + 0.24 * s),
+            rimShade: t.isDark ? 0.0 : 0.18,
             bodyShade: 0.0,
             whitenGated: !t.isDark,
             specularSharpness: GlassSpecularSharpness.medium,
@@ -6730,7 +7033,7 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
         .clamp(sStatus + 0.14, 0.72);
     final sBelowBar = ((baseTop + 58.0 + extra * (hard ? 0.76 : 0.65)) / capH)
         .clamp(sMidBar + 0.10, 0.90);
-    final isLiquid = effectiveTier == GrassBagGlassTier.liquid && !kIsWeb;
+    final isLiquid = effectiveTier == GrassBagGlassTier.liquid;
     final restAlphas = isSolid
         ? const [0.68, 0.42, 0.14, 0.0, 0.0]
         : isLiquid

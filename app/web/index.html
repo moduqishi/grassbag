@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
   <!--
     If you are serving your web app in a path other than the root, change the
@@ -17,30 +17,463 @@
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="GrassBag — 跨平台 AI 工作空间客户端">
+  <meta name="theme-color" content="#F2F6FB" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#192130" media="(prefers-color-scheme: dark)">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="GrassBag">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
-  <link rel="icon" type="image/png" href="favicon.png"/>
+  <link rel="icon" type="image/png" href="favicon.png">
 
   <title>GrassBag</title>
   <link rel="manifest" href="manifest.json">
+
+  <style>
+    :root {
+      color-scheme: light dark;
+      --gb-bg-top: #F2F6FB;
+      --gb-bg-solid: #F4F7FB;
+      --gb-bg-bottom: #EEF3F9;
+      --gb-glow-tr: rgba(144, 197, 236, 0.34);
+      --gb-glow-bl: rgba(185, 201, 236, 0.28);
+      --gb-surface: rgba(255, 255, 255, 0.90);
+      --gb-border: rgba(22, 46, 66, 0.10);
+      --gb-shadow: 0 18px 42px rgba(22, 46, 66, 0.10), 0 2px 8px rgba(22, 46, 66, 0.05);
+      --gb-text: #0F1D29;
+      --gb-text2: #3A4F61;
+      --gb-text3: #506678;
+      --gb-primary: #1F5F87;
+      --gb-primary-hi: #266E9E;
+      --gb-on-primary: #FFFFFF;
+      --gb-primary-soft: rgba(31, 95, 135, 0.14);
+      --gb-halo: rgba(86, 176, 238, 0.28);
+      --gb-err: #AD312D;
+      --gb-err-soft: rgba(173, 49, 45, 0.10);
+      --gb-btn-sec-bg: rgba(22, 46, 66, 0.06);
+      --gb-btn-sec-hover: rgba(22, 46, 66, 0.11);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --gb-bg-top: #1B2333;
+        --gb-bg-solid: #192130;
+        --gb-bg-bottom: #121824;
+        --gb-glow-tr: rgba(77, 166, 232, 0.20);
+        --gb-glow-bl: rgba(107, 127, 227, 0.16);
+        --gb-surface: rgba(36, 45, 62, 0.88);
+        --gb-border: rgba(255, 255, 255, 0.13);
+        --gb-shadow: 0 22px 48px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.24);
+        --gb-text: #EFF2F7;
+        --gb-text2: #BAC4D4;
+        --gb-text3: #A8B5C9;
+        --gb-primary: #56B0EE;
+        --gb-primary-hi: #7DC4F7;
+        --gb-on-primary: #0A1622;
+        --gb-primary-soft: rgba(86, 176, 238, 0.18);
+        --gb-halo: rgba(86, 176, 238, 0.24);
+        --gb-err: #FF8582;
+        --gb-err-soft: rgba(255, 133, 130, 0.14);
+        --gb-btn-sec-bg: rgba(255, 255, 255, 0.08);
+        --gb-btn-sec-hover: rgba(255, 255, 255, 0.14);
+      }
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: var(--gb-bg-solid);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+        "Microsoft YaHei", "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #gb-boot-splash {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background:
+        radial-gradient(62% 52% at 80% 10%, var(--gb-glow-tr), transparent 72%),
+        radial-gradient(58% 52% at 22% 90%, var(--gb-glow-bl), transparent 72%),
+        linear-gradient(180deg, var(--gb-bg-top) 0%, var(--gb-bg-solid) 52%, var(--gb-bg-bottom) 100%);
+      color: var(--gb-text);
+      opacity: 1;
+      transition: opacity 260ms ease-out;
+    }
+
+    #gb-boot-splash.gb-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .gb-boot-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      max-width: 380px;
+      width: 100%;
+    }
+
+    .gb-mark-wrap {
+      position: relative;
+      width: 80px;
+      height: 80px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 22px;
+    }
+
+    .gb-mark-halo {
+      position: absolute;
+      inset: -12px;
+      border-radius: 30px;
+      background: radial-gradient(circle, var(--gb-halo) 0%, transparent 70%);
+      animation: gb-breathe 2.6s ease-in-out infinite;
+    }
+
+    .gb-mark-tile {
+      position: relative;
+      width: 76px;
+      height: 76px;
+      border-radius: 22px;
+      background: var(--gb-surface);
+      border: 1px solid var(--gb-border);
+      box-shadow: var(--gb-shadow);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .gb-mark-svg {
+      width: 50px;
+      height: 50px;
+      display: block;
+    }
+
+    .gb-status-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+
+    .gb-spinner {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 2.2px solid var(--gb-primary-soft);
+      border-top-color: var(--gb-primary);
+      animation: gb-spin 0.85s linear infinite;
+      flex-shrink: 0;
+    }
+
+    .gb-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--gb-text);
+    }
+
+    .gb-detail {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--gb-text2);
+    }
+
+    .gb-slow-hint {
+      margin-top: 14px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--gb-text3);
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 240ms ease, transform 240ms ease;
+    }
+
+    .gb-slow-hint.gb-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .gb-error-card {
+      display: none;
+      margin-top: 18px;
+      padding: 16px 18px;
+      border-radius: 18px;
+      background: var(--gb-surface);
+      border: 1px solid var(--gb-border);
+      box-shadow: var(--gb-shadow);
+      width: 100%;
+      box-sizing: border-box;
+    }
+
+    .gb-error-card.gb-visible {
+      display: block;
+    }
+
+    .gb-error-badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--gb-err-soft);
+      color: var(--gb-err);
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    .gb-error-msg {
+      margin: 0 0 14px 0;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--gb-text2);
+      word-break: break-word;
+    }
+
+    .gb-actions {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+
+    .gb-btn {
+      appearance: none;
+      border: none;
+      border-radius: 12px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background-color 140ms ease, transform 100ms ease;
+    }
+
+    .gb-btn:active {
+      transform: scale(0.98);
+    }
+
+    .gb-btn-primary {
+      background: var(--gb-primary);
+      color: var(--gb-on-primary);
+    }
+
+    .gb-btn-primary:hover {
+      background: var(--gb-primary-hi);
+    }
+
+    .gb-btn-secondary {
+      background: var(--gb-btn-sec-bg);
+      color: var(--gb-text);
+    }
+
+    .gb-btn-secondary:hover {
+      background: var(--gb-btn-sec-hover);
+    }
+
+    .gb-is-error .gb-spinner {
+      display: none;
+    }
+
+    @keyframes gb-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @keyframes gb-breathe {
+      0%, 100% {
+        opacity: 0.55;
+        transform: scale(0.94);
+      }
+      50% {
+        opacity: 1;
+        transform: scale(1.06);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .gb-mark-halo, .gb-spinner {
+        animation: none;
+      }
+      #gb-boot-splash, .gb-slow-hint {
+        transition: none;
+      }
+    }
+  </style>
 </head>
 <body>
-  <!--
-    You can customize the "flutter_bootstrap.js" script.
-    This is useful to provide a custom configuration to the Flutter loader
-    or to give the user feedback during the initialization process.
+  <div id="gb-boot-splash" role="status" aria-live="polite" aria-label="正在加载 GrassBag 网页版">
+    <div class="gb-boot-stack">
+      <div class="gb-mark-wrap" aria-hidden="true">
+        <div class="gb-mark-halo"></div>
+        <div class="gb-mark-tile">
+          <svg class="gb-mark-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+            <defs>
+              <linearGradient id="gbBootGrad" x1="14%" y1="6%" x2="86%" y2="94%">
+                <stop offset="0%" stop-color="#58A6D4"/>
+                <stop offset="50%" stop-color="#296E96"/>
+                <stop offset="100%" stop-color="#194866"/>
+              </linearGradient>
+              <mask id="gbBootCut">
+                <rect width="64" height="64" fill="white"/>
+                <path d="M21 21.6 Q32 25.6 43 21.6" fill="none" stroke="black" stroke-width="2.7" stroke-linecap="round"/>
+                <rect x="25.6" y="34.2" width="4.4" height="7.4" rx="2.2" fill="black"/>
+                <rect x="36.4" y="34.2" width="4.4" height="7.4" rx="2.2" fill="black"/>
+              </mask>
+            </defs>
+            <g mask="url(#gbBootCut)">
+              <path d="M30.2 19.6 C24.6 15.8 20.4 10.6 23.6 7.4 C26.6 4.4 31.8 9.2 32.4 18.2 Z" fill="url(#gbBootGrad)"/>
+              <path d="M33.4 19.2 C34.8 9.6 41.2 4.6 45.2 7.2 C49.0 9.6 45.2 16.0 37.2 19.8 Z" fill="url(#gbBootGrad)"/>
+              <path d="M24.2 19.8 C27.2 18.6 36.8 18.6 39.8 19.8 C40.8 20.2 41.6 21.0 42.2 21.8 C49.4 25.4 52.8 34.4 51.6 43.4 C50.3 52.6 42.8 57.2 32 57.2 C21.2 57.2 13.7 52.6 12.4 43.4 C11.2 34.4 14.6 25.4 21.8 21.8 C22.4 21.0 23.2 20.2 24.2 19.8 Z" fill="url(#gbBootGrad)"/>
+              <path d="M22.5 25.5 C17.6 29.2 15.8 35.8 16.8 42.5 C18.5 34.8 23.6 29.2 33.5 27.6 C28.5 25.2 25.0 24.6 22.5 25.5 Z" fill="#FFFFFF" opacity="0.22"/>
+            </g>
+          </svg>
+        </div>
+      </div>
 
-    For more details:
-    * https://docs.flutter.dev/platform-integration/web/initialization
-  -->
-  <script src="flutter_bootstrap.js" async></script>
+      <div class="gb-status-row">
+        <span class="gb-spinner" aria-hidden="true"></span>
+        <p id="gb-boot-title" class="gb-title">正在加载 GrassBag 网页版…</p>
+      </div>
+      <p id="gb-boot-detail" class="gb-detail">正在准备本地渲染引擎与中文字体…</p>
+      <p id="gb-boot-slow" class="gb-slow-hint">首次加载需下载渲染引擎与中文字体，正在继续加载中…</p>
+
+      <div id="gb-boot-error" class="gb-error-card" role="alert">
+        <span class="gb-error-badge">加载中断</span>
+        <p id="gb-boot-error-msg" class="gb-error-msg"></p>
+        <div class="gb-actions">
+          <button id="gb-boot-retry" type="button" class="gb-btn gb-btn-primary">刷新重试</button>
+          <button id="gb-boot-reset" type="button" class="gb-btn gb-btn-secondary">清理缓存并重试</button>
+        </div>
+      </div>
+
+      <noscript>
+        <p class="gb-detail" style="margin-top: 16px;">GrassBag 网页版需要启用 JavaScript 才能运行。</p>
+      </noscript>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var splash = document.getElementById('gb-boot-splash');
+      var titleEl = document.getElementById('gb-boot-title');
+      var detailEl = document.getElementById('gb-boot-detail');
+      var slowEl = document.getElementById('gb-boot-slow');
+      var errorCard = document.getElementById('gb-boot-error');
+      var errorMsg = document.getElementById('gb-boot-error-msg');
+      var retryBtn = document.getElementById('gb-boot-retry');
+      var resetBtn = document.getElementById('gb-boot-reset');
+      var dismissed = false;
+      var failed = false;
+
+      var slowTimer = window.setTimeout(function () {
+        if (!dismissed && !failed && slowEl) {
+          slowEl.classList.add('gb-visible');
+        }
+      }, 10000);
+
+      var timeoutTimer = window.setTimeout(function () {
+        if (!dismissed && !failed) {
+          api.showError(
+            'GrassBag 网页版加载超时',
+            '资源下载耗时过长或网络已中断，请点击下方按钮重试。'
+          );
+        }
+      }, 45000);
+
+      function clearTimers() {
+        window.clearTimeout(slowTimer);
+        window.clearTimeout(timeoutTimer);
+      }
+
+      if (retryBtn) {
+        retryBtn.addEventListener('click', function () {
+          window.location.reload();
+        });
+      }
+
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+          resetBtn.disabled = true;
+          resetBtn.textContent = '正在清理…';
+          var tasks = [];
+          if ('serviceWorker' in navigator) {
+            tasks.push(
+              navigator.serviceWorker.getRegistrations().then(function (regs) {
+                return Promise.all(regs.map(function (r) { return r.unregister(); }));
+              }).catch(function () {})
+            );
+          }
+          if ('caches' in window) {
+            tasks.push(
+              caches.keys().then(function (keys) {
+                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+              }).catch(function () {})
+            );
+          }
+          Promise.all(tasks).finally(function () {
+            window.location.reload();
+          });
+        });
+      }
+
+      var api = {
+        setStage: function (title, detail) {
+          if (dismissed || failed) return;
+          if (title && titleEl) titleEl.textContent = title;
+          if (detail && detailEl) detailEl.textContent = detail;
+        },
+        showError: function (title, detail) {
+          if (dismissed) return;
+          failed = true;
+          clearTimers();
+          if (splash) splash.classList.add('gb-is-error');
+          if (title && titleEl) titleEl.textContent = title;
+          if (detailEl) detailEl.textContent = '请检查网络连接或浏览器兼容性后重试。';
+          if (slowEl) slowEl.classList.remove('gb-visible');
+          if (errorMsg) errorMsg.textContent = detail || '未知加载错误。';
+          if (errorCard) errorCard.classList.add('gb-visible');
+        },
+        dismiss: function () {
+          if (dismissed) return;
+          dismissed = true;
+          clearTimers();
+          if (!splash) return;
+          splash.classList.add('gb-hidden');
+          window.setTimeout(function () {
+            if (splash && splash.parentNode) {
+              splash.parentNode.removeChild(splash);
+            }
+          }, 300);
+        }
+      };
+
+      window.__grassbagBoot = api;
+      window.addEventListener('flutter-first-frame', api.dismiss, { once: true });
+    })();
+  </script>
+  <script
+    src="flutter_bootstrap.js"
+    async
+    onerror="window.__grassbagBoot && window.__grassbagBoot.showError('GrassBag 网页版引导脚本加载失败', '无法获取 flutter_bootstrap.js，请刷新页面重试。')"
+  ></script>
 </body>
 </html>

@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 /// 6 OKLCH-calibrated accent presets (Default = Ocean-Slate Blue `teal`).
@@ -715,8 +716,20 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
       outline: sepStrong,
       outlineVariant: sep,
     );
+    // On Flutter Web (CanvasKit), bind every Material & Cupertino text style to the
+    // self-hosted `'Roboto'` CJK variable font in `FontManifest.json`. Without this,
+    // macOS/iOS browsers resolve `CupertinoSystemText` / system families that are absent
+    // from `SkiaFontCollection.familyToFontMap`, causing `FontFallbackManager` to retry
+    // `fonts.gstatic.com` chunks and re-parse fonts (`sfnt_init_face`) on every frame!
+    const webFontFamily = kIsWeb ? 'Roboto' : null;
+    const webFontFallback = kIsWeb ? <String>['Roboto'] : null;
     final rawTextTheme = (isDark ? Typography.material2021().white : Typography.material2021().black)
-        .apply(bodyColor: text, displayColor: text);
+        .apply(
+          bodyColor: text,
+          displayColor: text,
+          fontFamily: webFontFamily,
+          fontFamilyFallback: webFontFallback,
+        );
     // Apply Apple HIG SF Pro tracking metrics instead of Material Roboto positive letter-spacing:
     final baseTextTheme = rawTextTheme.copyWith(
       displayLarge: rawTextTheme.displayLarge?.copyWith(letterSpacing: -0.70, height: 1.12),
@@ -738,6 +751,8 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
     final built = ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamily: webFontFamily,
+      fontFamilyFallback: webFontFallback,
       colorScheme: scheme,
       cupertinoOverrideTheme: CupertinoThemeData(
         brightness: brightness,
@@ -745,18 +760,50 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
         scaffoldBackgroundColor: bgSolid,
         textTheme: CupertinoTextThemeData(
           primaryColor: primary,
-          textStyle: TextStyle(color: text, letterSpacing: -0.16),
+          textStyle: TextStyle(
+            color: text,
+            letterSpacing: -0.16,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
+          ),
+          actionTextStyle: TextStyle(
+            color: primary,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
+          ),
+          tabLabelTextStyle: TextStyle(
+            fontSize: 10,
+            color: text2,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
+          ),
           navTitleTextStyle: TextStyle(
             fontSize: 16,
             fontWeight: FontWeight.w600,
             letterSpacing: -0.32,
             color: text,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
           ),
           navLargeTitleTextStyle: TextStyle(
             fontSize: 30,
             fontWeight: FontWeight.w700,
             letterSpacing: -0.65,
             color: text,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
+          ),
+          pickerTextStyle: TextStyle(
+            fontSize: 21,
+            color: text,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
+          ),
+          dateTimePickerTextStyle: TextStyle(
+            fontSize: 21,
+            color: text,
+            fontFamily: webFontFamily,
+            fontFamilyFallback: webFontFallback,
           ),
         ),
       ),
@@ -822,6 +869,8 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
           fontWeight: FontWeight.w500,
           letterSpacing: -0.1,
           color: text,
+          fontFamily: webFontFamily,
+          fontFamilyFallback: webFontFallback,
         ),
         decoration: ShapeDecoration(
           gradient: LinearGradient(

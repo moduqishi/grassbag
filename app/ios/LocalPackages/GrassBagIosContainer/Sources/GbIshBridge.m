@@ -291,11 +291,17 @@ static int gb_linux_signal_from_name(NSString *name) {
 // ============================================================================
 // PTY Session Context
 // ============================================================================
+// Lock ordering invariant for PTY lifecycle:
+//   g_spawnMutex -> g_registryLock (never held across _ttyLock)
+//   _ttyLock -> tty->lock (never acquire g_registryLock / g_spawnMutex / g_governorMutex / pids_lock
+//   or invoke onOutput/onExit while holding _ttyLock; gb_pty_tty_write runs under tty->lock and
+//   therefore must never acquire _ttyLock).
 @interface GbIshPtySession : NSObject {
 @public
   struct tty_driver _driver;
   struct tty *_tty;
   atomic_bool _closed;
+  NSLock *_ttyLock;
 }
 @property (nonatomic, copy) NSString *tabId;
 @property (nonatomic) int shellPid;
@@ -309,6 +315,7 @@ static int gb_linux_signal_from_name(NSString *name) {
     memset(&_driver, 0, sizeof(_driver));
     _tty = NULL;
     atomic_init(&_closed, false);
+    _ttyLock = [[NSLock alloc] init];
   }
   return self;
 }
@@ -410,15 +417,26 @@ static void gb_ish_process_exit_hook(struct task *task, int code) {
   }
 
   for (GbIshPtySession *sess in exitedPtys) {
+    BOOL shouldNotify = NO;
+    GbIshExitCallback cb = nil;
+    [sess->_ttyLock lock];
     if (!atomic_exchange(&sess->_closed, true)) {
-      if (sess->_tty) sess->_tty->data = NULL;
+      shouldNotify = YES;
+      cb = sess.onExit;
+    }
+    struct tty *tty = sess->_tty;
+    sess->_tty = NULL;
+    if (tty != NULL) {
+      lock(&tty->lock);
+      tty->data = NULL;
+      unlock(&tty->lock);
+    }
+    [sess->_ttyLock unlock];
+    if (shouldNotify && cb) {
       int normalizedCode = ((code & 0x7f) == 0) ? ((code >> 8) & 0xff) : (128 + (code & 0x7f));
-      GbIshExitCallback cb = sess.onExit;
-      if (cb) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          cb(normalizedCode);
-        });
-      }
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cb(normalizedCode);
+      });
     }
   }
 }
@@ -1086,8 +1104,16 @@ static void gb_build_envp_buffer(
     [g_registryLock lock];
     [g_activePtys removeObjectForKey:tabId];
     [g_registryLock unlock];
-    tty->data = NULL;
+    [sess->_ttyLock lock];
+    atomic_store(&sess->_closed, true);
+    struct tty *failedTty = sess->_tty;
     sess->_tty = NULL;
+    if (failedTty != NULL) {
+      lock(&failedTty->lock);
+      failedTty->data = NULL;
+      unlock(&failedTty->lock);
+    }
+    [sess->_ttyLock unlock];
     gb_ish_destroy_unstarted_task(task);
     lock(&ttys_lock);
     tty_release(tty);
@@ -1115,8 +1141,15 @@ static void gb_build_envp_buffer(
   [g_registryLock lock];
   sess = g_activePtys[tabId];
   [g_registryLock unlock];
-  if (!sess || sess->_tty == NULL || atomic_load(&sess->_closed)) return NO;
-  tty_input(sess->_tty, (const char *)data.bytes, data.length, false);
+  if (!sess) return NO;
+  [sess->_ttyLock lock];
+  struct tty *tty = sess->_tty;
+  if (tty == NULL || atomic_load(&sess->_closed)) {
+    [sess->_ttyLock unlock];
+    return NO;
+  }
+  tty_input(tty, (const char *)data.bytes, data.length, false);
+  [sess->_ttyLock unlock];
   return YES;
 #else
   (void)tabId; (void)data;
@@ -1126,20 +1159,28 @@ static void gb_build_envp_buffer(
 
 - (BOOL)resizePtyTab:(NSString *)tabId cols:(int)cols rows:(int)rows {
 #if defined(GRASSBAG_HAS_ISH) && GRASSBAG_HAS_ISH
+  if (tabId.length == 0) return NO;
   GbIshPtySession *sess = nil;
   [g_registryLock lock];
   sess = g_activePtys[tabId];
   [g_registryLock unlock];
-  if (!sess || sess->_tty == NULL || atomic_load(&sess->_closed)) return NO;
+  if (!sess) return NO;
   struct winsize_ ws = {
     .row = (word_t)MAX(8, MIN(200, rows)),
     .col = (word_t)MAX(20, MIN(400, cols)),
     .xpixel = 0,
     .ypixel = 0,
   };
-  lock(&sess->_tty->lock);
-  tty_set_winsize(sess->_tty, ws);
-  unlock(&sess->_tty->lock);
+  [sess->_ttyLock lock];
+  struct tty *tty = sess->_tty;
+  if (tty == NULL || atomic_load(&sess->_closed)) {
+    [sess->_ttyLock unlock];
+    return NO;
+  }
+  lock(&tty->lock);
+  tty_set_winsize(tty, ws);
+  unlock(&tty->lock);
+  [sess->_ttyLock unlock];
   return YES;
 #else
   (void)tabId; (void)cols; (void)rows;
@@ -1149,23 +1190,35 @@ static void gb_build_envp_buffer(
 
 - (BOOL)signalPtyTab:(NSString *)tabId signalName:(NSString *)signalName {
 #if defined(GRASSBAG_HAS_ISH) && GRASSBAG_HAS_ISH
+  if (tabId.length == 0) return NO;
   GbIshPtySession *sess = nil;
   [g_registryLock lock];
   sess = g_activePtys[tabId];
   [g_registryLock unlock];
-  if (!sess || sess->_tty == NULL || atomic_load(&sess->_closed)) return NO;
+  if (!sess) return NO;
 
-  if ([[signalName uppercaseString] isEqualToString:@"SIGINT"]) {
+  BOOL isSigInt = [[signalName uppercaseString] isEqualToString:@"SIGINT"];
+  int sig = isSigInt ? SIGINT_ : gb_linux_signal_from_name(signalName);
+  pid_t_ fg = 0;
+  pid_t_ sid = 0;
+
+  [sess->_ttyLock lock];
+  struct tty *tty = sess->_tty;
+  if (tty == NULL || atomic_load(&sess->_closed)) {
+    [sess->_ttyLock unlock];
+    return NO;
+  }
+  if (isSigInt) {
     const char ctrlC = 0x03;
-    tty_input(sess->_tty, &ctrlC, 1, false);
+    tty_input(tty, &ctrlC, 1, false);
+    [sess->_ttyLock unlock];
     return YES;
   }
-
-  int sig = gb_linux_signal_from_name(signalName);
-  lock(&sess->_tty->lock);
-  pid_t_ fg = sess->_tty->fg_group;
-  pid_t_ sid = sess->_tty->session;
-  unlock(&sess->_tty->lock);
+  lock(&tty->lock);
+  fg = tty->fg_group;
+  sid = tty->session;
+  unlock(&tty->lock);
+  [sess->_ttyLock unlock];
 
   lock(&pids_lock);
   if (fg > 1) {
@@ -1192,28 +1245,31 @@ static void gb_build_envp_buffer(
   if (!sess) return;
   gb_ish_sync_memory_governor_timer();
 
+  pid_t_ sid = 0;
+  [sess->_ttyLock lock];
   atomic_store(&sess->_closed, true);
   struct tty *tty = sess->_tty;
+  sess->_tty = NULL;
   if (tty != NULL) {
+    lock(&tty->lock);
     tty->data = NULL;
-    lock(&tty->lock);
-    pid_t_ sid = tty->session;
-    unlock(&tty->lock);
-    if (sid > 1) {
-      lock(&pids_lock);
-      struct pid *pid = pid_get((dword_t)sid);
-      if (pid != NULL) {
-        struct tgroup *group;
-        list_for_each_entry(&pid->session, group, session) {
-          send_signal(group->leader, SIGHUP_, SIGINFO_NIL);
-          send_signal(group->leader, SIGKILL_, SIGINFO_NIL);
-        }
-      }
-      unlock(&pids_lock);
-    }
-    lock(&tty->lock);
+    sid = tty->session;
     tty_hangup(tty);
     unlock(&tty->lock);
+  }
+  [sess->_ttyLock unlock];
+
+  if (sid > 1) {
+    lock(&pids_lock);
+    struct pid *pid = pid_get((dword_t)sid);
+    if (pid != NULL) {
+      struct tgroup *group;
+      list_for_each_entry(&pid->session, group, session) {
+        send_signal(group->leader, SIGHUP_, SIGINFO_NIL);
+        send_signal(group->leader, SIGKILL_, SIGINFO_NIL);
+      }
+    }
+    unlock(&pids_lock);
   }
 #else
   (void)tabId;

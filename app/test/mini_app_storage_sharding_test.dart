@@ -581,6 +581,9 @@ void main() {
       const relativePaths = <String>[
         'lib/data/grassbag_storage.dart',
         'lib/ui_adapter/mini_app_registry.dart',
+        'lib/ui_adapter/mini_app_io_io.dart',
+        'lib/ui_adapter/mini_app_io_web.dart',
+        'lib/ui_adapter/mini_app_io_stub.dart',
       ];
 
       for (final rel in relativePaths) {
@@ -752,6 +755,7 @@ void main() {
       expect(await storage.loadMiniAppPermissions(appId), isEmpty);
       expect(await sandbox.exists('${sandbox.documentsPath}/data.txt'), isFalse);
       expect(await sandbox.exists('${sandbox.tempPath}/scratch.tmp'), isFalse);
+      expect(Directory(sandbox.rootPath).existsSync(), isFalse);
     });
 
     test('installSelection rejects negative, out-of-bounds, and empty indices cleanly', () async {
@@ -836,6 +840,302 @@ void main() {
       await Future.wait([saveV2Future, forceReloadFuture]);
       expect(forceReloadFinished, isTrue);
       expect(registry.findById('race-app')?.version, '2.0.0');
+    });
+  });
+
+  group('R7-A1: Shard delete backfill, transient read guard, sandbox ID boundary & async purge', () {
+    late Map<String, String> diskFiles;
+    late List<String> writtenFiles;
+    late List<String> deletedFiles;
+    Set<String> failWriteFiles = <String>{};
+    Set<String> nullReadFiles = <String>{};
+    Set<String> throwReadFiles = <String>{};
+
+    setUp(() {
+      diskFiles = <String, String>{};
+      writtenFiles = <String>[];
+      deletedFiles = <String>[];
+      failWriteFiles = <String>{};
+      nullReadFiles = <String>{};
+      throwReadFiles = <String>{};
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      permissions.resetForTest();
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      GrassBagNativeBridge.instance.setPluginVerifiedForTest(true);
+      messenger.setMockMethodCallHandler(_kNativeChannel, (call) async {
+        final args = call.arguments is Map
+            ? Map<Object?, Object?>.from(call.arguments as Map)
+            : const <Object?, Object?>{};
+        switch (call.method) {
+          case 'storage.readJson':
+            final name = args['name']?.toString() ?? '';
+            if (throwReadFiles.contains(name)) {
+              throw PlatformException(code: 'IO_TRANSIENT', message: 'transient disk error');
+            }
+            if (nullReadFiles.contains(name)) {
+              return null;
+            }
+            return diskFiles[name];
+          case 'storage.writeJson':
+            final name = args['name']?.toString() ?? '';
+            final data = args['data']?.toString() ?? '';
+            writtenFiles.add(name);
+            if (failWriteFiles.contains(name)) {
+              return false;
+            }
+            diskFiles[name] = data;
+            return true;
+          case 'storage.deleteJson':
+            final name = args['name']?.toString() ?? '';
+            deletedFiles.add(name);
+            diskFiles.remove(name);
+            return true;
+          case 'miniapp.retireHome':
+          case 'vault.delete':
+            return true;
+        }
+        return null;
+      });
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(_kNativeChannel, null);
+      debugDefaultTargetPlatformOverride = null;
+      GrassBagNativeBridge.instance.setPluginVerifiedForTest(false);
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      permissions.resetForTest();
+    });
+
+    test(
+        'P0: deleteCustomMiniAppShard after partial legacy migration backfills remaining shards, scrubs legacy key, and survives cold restart',
+        () async {
+      final appA = _makeScriptingApp('legacy-del-a', version: '1.0.0');
+      final appB = _makeScriptingApp('legacy-del-b', version: '2.0.0');
+      final appC = _makeScriptingApp('legacy-del-c', version: '3.0.0');
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'grassbag_mini_apps_v1': jsonEncode([appA.toJson(), appB.toJson(), appC.toJson()]),
+      });
+      storage.resetCacheForTest();
+
+      // Simulate initial migration failing mid-way on appB so no index is written
+      // and legacy SharedPreferences key remains intact.
+      failWriteFiles = <String>{GrassBagStorage.miniAppShardFileName('legacy-del-b')};
+      await registry.ensureLoaded();
+      expect(registry.customApps.map((a) => a.id), ['legacy-del-a', 'legacy-del-b', 'legacy-del-c']);
+      expect(diskFiles.containsKey('miniapps_index_v1.json'), isFalse);
+      final prefsBefore = await SharedPreferences.getInstance();
+      expect(prefsBefore.containsKey('grassbag_mini_apps_v1'), isTrue);
+
+      // Clear transient write error, then delete 1 app ('legacy-del-a').
+      failWriteFiles = <String>{};
+      writtenFiles.clear();
+      await registry.deleteCustomApp('legacy-del-a');
+
+      // Remaining shards ('legacy-del-b' & 'legacy-del-c') MUST be backfilled before index write.
+      final shardB = GrassBagStorage.miniAppShardFileName('legacy-del-b');
+      final shardC = GrassBagStorage.miniAppShardFileName('legacy-del-c');
+      final shardA = GrassBagStorage.miniAppShardFileName('legacy-del-a');
+      expect(diskFiles.containsKey(shardB), isTrue);
+      expect(diskFiles.containsKey(shardC), isTrue);
+      expect(diskFiles.containsKey(shardA), isFalse);
+      expect(diskFiles.containsKey('miniapps_index_v1.json'), isTrue);
+      expect(writtenFiles.indexOf(shardB), lessThan(writtenFiles.indexOf('miniapps_index_v1.json')));
+      expect(writtenFiles.indexOf(shardC), lessThan(writtenFiles.indexOf('miniapps_index_v1.json')));
+      expect((await SharedPreferences.getInstance()).containsKey('grassbag_mini_apps_v1'), isFalse);
+
+      // Cold restart: remaining apps must reload 100% intact.
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      await registry.ensureLoaded();
+      expect(registry.customApps.map((a) => a.id), ['legacy-del-b', 'legacy-del-c']);
+      expect(registry.findById('legacy-del-b')?.version, '2.0.0');
+      expect(registry.findById('legacy-del-c')?.version, '3.0.0');
+    });
+
+    test(
+        'P0: partial missingIds backfill failure during delete never scrubs legacy key or loses user data',
+        () async {
+      final appA = _makeScriptingApp('safe-del-a', version: '1.0.0');
+      final appB = _makeScriptingApp('safe-del-b', version: '2.0.0');
+      final appC = _makeScriptingApp('safe-del-c', version: '3.0.0');
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'grassbag_mini_apps_v1': jsonEncode([appA.toJson(), appB.toJson(), appC.toJson()]),
+      });
+      storage.resetCacheForTest();
+
+      // Fail initial migration on appB so all apps fall back to legacy key.
+      failWriteFiles = <String>{GrassBagStorage.miniAppShardFileName('safe-del-b')};
+      await registry.ensureLoaded();
+      expect(registry.customApps, hasLength(3));
+
+      // Now during delete of appA, allow appB backfill to succeed but fail appC backfill.
+      failWriteFiles = <String>{GrassBagStorage.miniAppShardFileName('safe-del-c')};
+      await expectLater(registry.deleteCustomApp('safe-del-a'), throwsStateError);
+
+      // Index MUST NOT be written, legacy key MUST NOT be scrubbed, and in-memory apps stay intact!
+      expect(diskFiles.containsKey('miniapps_index_v1.json'), isFalse);
+      expect((await SharedPreferences.getInstance()).containsKey('grassbag_mini_apps_v1'), isTrue);
+      expect(registry.customApps.map((a) => a.id), ['safe-del-a', 'safe-del-b', 'safe-del-c']);
+
+      // Cold restart after storage recovers: ALL 3 apps survive with zero data loss!
+      failWriteFiles = <String>{};
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      await registry.ensureLoaded();
+      expect(registry.customApps.map((a) => a.id), ['safe-del-a', 'safe-del-b', 'safe-del-c']);
+    });
+
+    test(
+        'transient shard read failure (null & I/O exception) preserves missing shards across sibling upsert/delete, while explicit JSON corruption & explicit delete still recover',
+        () async {
+      // Persist 4 healthy apps first.
+      await registry.upsertCustomApp(_makeScriptingApp('stay-ok', version: '1.0.0'));
+      await registry.upsertCustomApp(_makeScriptingApp('glitch-null', version: '2.0.0'));
+      await registry.upsertCustomApp(_makeScriptingApp('glitch-io', version: '3.0.0'));
+      await registry.upsertCustomApp(_makeScriptingApp('corrupt-json', version: '4.0.0'));
+      final nullShard = GrassBagStorage.miniAppShardFileName('glitch-null');
+      final ioShard = GrassBagStorage.miniAppShardFileName('glitch-io');
+      final corruptShard = GrassBagStorage.miniAppShardFileName('corrupt-json');
+
+      // Corrupt 'corrupt-json' explicitly, and simulate transient null & PlatformException reads
+      // for 'glitch-null' and 'glitch-io' on reload.
+      diskFiles[corruptShard] = '{not-valid-json';
+      nullReadFiles = <String>{nullShard};
+      throwReadFiles = <String>{ioShard};
+
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      await registry.ensureLoaded();
+
+      // Only 'stay-ok' loaded; transient failures are tracked, corrupt JSON is NOT locked in protection set.
+      expect(registry.customApps.map((a) => a.id), ['stay-ok']);
+      expect(
+        storage.transientMissingMiniAppShardIdsForTest,
+        containsAll(<String>['glitch-null', 'glitch-io']),
+      );
+      expect(storage.transientMissingMiniAppShardIdsForTest, isNot(contains('corrupt-json')));
+
+      // Add a new sibling app & delete 'stay-ok' while transient glitches persist.
+      await registry.upsertCustomApp(_makeScriptingApp('brand-new', version: '5.0.0'));
+      await registry.deleteCustomApp('stay-ok');
+
+      // Transiently missing shards MUST still be present in index and on disk!
+      final indexAfter =
+          jsonDecode(diskFiles['miniapps_index_v1.json']!) as Map<String, dynamic>;
+      final indexIds = (indexAfter['ids'] as List).cast<String>();
+      expect(indexIds, containsAll(<String>['brand-new', 'glitch-null', 'glitch-io']));
+      expect(indexIds, isNot(contains('stay-ok')));
+      expect(indexIds, isNot(contains('corrupt-json')));
+      expect(diskFiles.containsKey(nullShard), isTrue);
+      expect(diskFiles.containsKey(ioShard), isTrue);
+
+      // Explicit delete of a transiently-unavailable ID MUST still remove it cleanly.
+      await storage.deleteCustomMiniAppShard(
+        appId: 'glitch-io',
+        orderedIds: <String>['brand-new'],
+        fallbackAllAppsJson: () => [registry.findById('brand-new')!.toJson()],
+      );
+      expect(diskFiles.containsKey(ioShard), isFalse);
+      expect(storage.transientMissingMiniAppShardIdsForTest, isNot(contains('glitch-io')));
+
+      // Transient glitch resolves -> cold restart restores both 'brand-new' and 'glitch-null' 100% intact!
+      nullReadFiles = <String>{};
+      throwReadFiles = <String>{};
+      storage.resetCacheForTest();
+      registry.resetForTest();
+      await registry.ensureLoaded();
+      expect(registry.customApps.map((a) => a.id), ['brand-new', 'glitch-null']);
+      expect(registry.findById('glitch-null')?.version, '2.0.0');
+    });
+
+    test(
+        'MiniAppFileSandbox blocks ., .., ../escape, and empty IDs inside <systemTemp>/grassbag_miniapps/',
+        () {
+      final baseNormalized =
+          '${Directory.systemTemp.path.replaceAll('\\', '/').replaceFirst(RegExp(r'/+$'), '')}/grassbag_miniapps';
+      final maliciousIds = <String>[
+        '.',
+        '..',
+        '../escape',
+        r'..\escape',
+        'foo..bar',
+        '...',
+        '.hidden',
+        '',
+        '   ',
+      ];
+      final roots = <String>{};
+      for (final badId in maliciousIds) {
+        final sandbox = MiniAppFileSandbox(badId);
+        final normRoot = sandbox.rootPath.replaceAll('\\', '/');
+        expect(normRoot.startsWith('$baseNormalized/'), isTrue, reason: 'badId=$badId -> $normRoot');
+        expect(normRoot, isNot(equals(baseNormalized)), reason: 'badId=$badId');
+        final leaf = normRoot.substring(baseNormalized.length + 1);
+        expect(leaf.startsWith('app_'), isTrue, reason: 'badId=$badId -> leaf=$leaf');
+        expect(leaf.contains('..'), isFalse, reason: 'badId=$badId -> leaf=$leaf');
+        expect(leaf.contains('/'), isFalse, reason: 'badId=$badId -> leaf=$leaf');
+        expect(roots.add(normRoot), isTrue, reason: 'Collision for badId=$badId -> $normRoot');
+      }
+
+      // Deterministic across repeated instantiations.
+      expect(MiniAppFileSandbox('..').rootPath, MiniAppFileSandbox('..').rootPath);
+      expect(MiniAppFileSandbox('../escape').rootPath, MiniAppFileSandbox('../escape').rootPath);
+    });
+
+    test(
+        'purgeSandbox() and deleteCustomApp() are safe no-ops on missing sandboxes and remove empty root directories cleanly',
+        () async {
+      // 1) Non-existent sandbox: purgeSandbox() must NOT create root, Documents/, or tmp/.
+      final ghostId = 'ghost_sandbox_${DateTime.now().microsecondsSinceEpoch}';
+      final ghostSandbox = MiniAppFileSandbox(ghostId);
+      expect(Directory(ghostSandbox.rootPath).existsSync(), isFalse);
+      await ghostSandbox.purgeSandbox();
+      expect(Directory(ghostSandbox.rootPath).existsSync(), isFalse);
+      expect(Directory(ghostSandbox.documentsPath).existsSync(), isFalse);
+      expect(Directory(ghostSandbox.tempPath).existsSync(), isFalse);
+
+      // 2) Populated sandbox: purgeSandbox() removes all files and the <appId> root directory itself.
+      final realId = 'purge_real_${DateTime.now().microsecondsSinceEpoch}';
+      final realSandbox = MiniAppFileSandbox(realId);
+      await realSandbox.writeAsString('${realSandbox.documentsPath}/note.txt', 'hello');
+      await realSandbox.writeAsString('${realSandbox.tempPath}/cache.bin', 'tmp');
+      expect(Directory(realSandbox.rootPath).existsSync(), isTrue);
+      await realSandbox.purgeSandbox();
+      expect(Directory(realSandbox.rootPath).existsSync(), isFalse);
+
+      // 3) deleteCustomApp() on an app that never touched its sandbox does not create any directory.
+      final cleanAppId = 'never_opened_${DateTime.now().microsecondsSinceEpoch}';
+      await registry.upsertCustomApp(_makeScriptingApp(cleanAppId));
+      final cleanSandbox = MiniAppFileSandbox(cleanAppId);
+      expect(Directory(cleanSandbox.rootPath).existsSync(), isFalse);
+      await registry.deleteCustomApp(cleanAppId);
+      expect(Directory(cleanSandbox.rootPath).existsSync(), isFalse);
+      expect(Directory(cleanSandbox.documentsPath).existsSync(), isFalse);
+      expect(Directory(cleanSandbox.tempPath).existsSync(), isFalse);
+    });
+
+    test('built-in mini-app showcase copy contains no user-visible DSH hardcoding', () {
+      for (final app in registry.builtInApps) {
+        expect(app.name, isNot(contains('DSH')), reason: 'app=${app.id} name');
+        expect(app.subtitle, isNot(contains('DSH')), reason: 'app=${app.id} subtitle');
+        expect(
+          jsonEncode(app.initialState),
+          isNot(contains('DSH')),
+          reason: 'app=${app.id} initialState',
+        );
+        for (final page in app.pages.values) {
+          expect(page.title, isNot(contains('DSH')), reason: 'app=${app.id} page=${page.id}');
+          expect(page.subtitle, isNot(contains('DSH')), reason: 'app=${app.id} page=${page.id}');
+          expect(
+            jsonEncode(page.body),
+            isNot(contains('DSH')),
+            reason: 'app=${app.id} page=${page.id} body',
+          );
+        }
+      }
     });
   });
 }

@@ -375,18 +375,57 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   }
 }
 
+String _sandboxIdHash(String input) {
+  final bytes = utf8.encode(input);
+  var h1 = 0x811c9dc5;
+  var h2 = 0x9e3779b9;
+  for (var i = 0; i < bytes.length; i++) {
+    final b = bytes[i];
+    h1 ^= b;
+    h1 = (h1 * 0x01000193) & 0xffffffff;
+    h2 ^= b ^ ((i * 31) & 0xff);
+    h2 = (h2 * 0x01000193) & 0xffffffff;
+  }
+  return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+}
+
+String _sanitizeSandboxAppId(String appId) {
+  final trimmed = appId.trim();
+  if (trimmed.isEmpty) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  final cleaned = trimmed.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  if (cleaned.isEmpty ||
+      cleaned == '.' ||
+      cleaned == '..' ||
+      cleaned.contains('..') ||
+      cleaned.startsWith('.') ||
+      cleaned.endsWith('.') ||
+      cleaned.length > 96) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  return cleaned;
+}
+
 /// Real sandboxed filesystem rooted under `<systemTemp>/grassbag_miniapps/<safeAppId>/`
 /// with strict path-traversal containment so Mini-Apps can read/write files safely.
 class MiniAppFileSandbox {
-  MiniAppFileSandbox(String appId)
-      : _safeId = appId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_').isEmpty
-            ? 'default'
-            : appId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  MiniAppFileSandbox(String appId) : _safeId = _sanitizeSandboxAppId(appId) {
+    final normBase = _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(_baseDir.path)));
+    final normRoot = _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(_rootDir.path)));
+    if (normRoot == normBase || !_isWithinCanonicalRoot(normRoot, normBase)) {
+      throw StateError('沙盒根目录越界，拒绝初始化: $_safeId');
+    }
+  }
 
   final String _safeId;
 
-  Directory get _rootDir =>
-      Directory('${Directory.systemTemp.path}/grassbag_miniapps/$_safeId');
+  static String get _basePath =>
+      '${_stripTrailingSlash(_normalizeSlashes(Directory.systemTemp.path))}/grassbag_miniapps';
+
+  static Directory get _baseDir => Directory(_basePath);
+
+  Directory get _rootDir => Directory('$_basePath/$_safeId');
 
   String get rootPath => _rootDir.path;
   String get documentsPath => '${_rootDir.path}/Documents';
@@ -541,7 +580,7 @@ class MiniAppFileSandbox {
 
   Future<void> remove(String path) async {
     final resolved = _resolveInsideSandbox(path);
-    if (resolved == _rootDir.path.replaceAll('\\', '/')) return;
+    if (resolved == _stripTrailingSlash(_normalizeSlashes(_rootDir.path))) return;
     final f = File(resolved);
     if (await f.exists()) {
       await f.delete();
@@ -550,6 +589,64 @@ class MiniAppFileSandbox {
     final d = Directory(resolved);
     if (await d.exists()) {
       await d.delete(recursive: true);
+    }
+  }
+
+  /// Asynchronously deletes the entire `<appId>` sandbox root directory after strict
+  /// lexical and canonical containment verification. Safe no-op when the directory does
+  /// not exist (never recreates `Documents/` or `tmp/`).
+  Future<void> purgeSandbox() async {
+    final rootDir = _rootDir;
+    final baseDir = _baseDir;
+    final normBaseLex =
+        _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(baseDir.path)));
+    final normRootLex =
+        _lexicalNormalizePosix(_stripTrailingSlash(_normalizeSlashes(rootDir.path)));
+    if (normRootLex == normBaseLex || !_isWithinCanonicalRoot(normRootLex, normBaseLex)) {
+      throw FileSystemException('沙盒根目录越界，拒绝执行卸载清理', rootDir.path);
+    }
+
+    final entityType = await FileSystemEntity.type(rootDir.path, followLinks: false);
+    if (entityType == FileSystemEntityType.notFound) return;
+
+    if (!await baseDir.exists()) return;
+    final canonicalBase =
+        _stripTrailingSlash(_normalizeSlashes(await baseDir.resolveSymbolicLinks()));
+
+    if (entityType == FileSystemEntityType.link) {
+      final canonicalParent =
+          _stripTrailingSlash(_normalizeSlashes(await rootDir.parent.resolveSymbolicLinks()));
+      if (canonicalParent != canonicalBase) {
+        throw FileSystemException('沙盒符号链接父目录越界，拒绝执行卸载清理', rootDir.path);
+      }
+      try {
+        await Link(rootDir.path).delete();
+      } on FileSystemException {
+        if (await FileSystemEntity.type(rootDir.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          rethrow;
+        }
+      }
+      return;
+    }
+
+    final canonicalRoot =
+        _stripTrailingSlash(_normalizeSlashes(await rootDir.resolveSymbolicLinks()));
+    if (canonicalRoot == canonicalBase || !_isWithinCanonicalRoot(canonicalRoot, canonicalBase)) {
+      throw FileSystemException('沙盒真实路径越界，拒绝执行卸载清理', rootDir.path);
+    }
+
+    try {
+      if (entityType == FileSystemEntityType.directory) {
+        await rootDir.delete(recursive: true);
+      } else if (entityType == FileSystemEntityType.file) {
+        await File(rootDir.path).delete();
+      }
+    } on FileSystemException {
+      if (await FileSystemEntity.type(rootDir.path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        rethrow;
+      }
     }
   }
 
@@ -1151,7 +1248,7 @@ Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCom
       ok: false,
       exitCode: -1,
       stdout: '',
-      stderr: '移动端沙盒不支持本地 ssh 子进程，请改用 GrassBag.host 宿主机或 DSH 通道执行远程命令',
+      stderr: '移动端沙盒不支持本地 ssh 子进程，请改用 GrassBag.host 宿主机或主控端通道执行远程命令',
     );
   }
   final res = await miniAppRunBoundedProcess(
@@ -1178,7 +1275,7 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
     return (
       ok: false,
       path: '',
-      error: '移动端由内置 Skill 引擎直接注入，无需写入桌面 ~/.dsh/skills 目录',
+      error: '移动端由内置 Skill 引擎直接注入，无需写入桌面服务核心本地技能目录',
     );
   }
   try {
@@ -1187,7 +1284,7 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
     final home = (env['HOME'] ?? env['USERPROFILE'] ?? '').trim();
     final baseDir = dshHome.isNotEmpty ? dshHome : (home.isNotEmpty ? '$home/.dsh' : '');
     if (baseDir.isEmpty) {
-      return (ok: false, path: '', error: '无法定位本机 DSH 目录（HOME / DSH_HOME 未设置）');
+      return (ok: false, path: '', error: '无法定位本机服务核心目录（HOME / 服务核心数据目录环境变量未设置）');
     }
     final cleanName = skillName.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
     if (cleanName.isEmpty) {

@@ -10,6 +10,7 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/app_update_service.dart' show LocalBridgeReleaseCheck;
+import '../../services/diagnostics_report.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/android_glass_tuning.dart';
@@ -80,7 +81,7 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.permissions:
       '权限 无障碍 受限设置 电池 保活 悬浮窗 存储 sdcard 麦克风 通知 shizuku adb 无线调试 配对 一键开放权限 accessibility battery overlay storage wireless debugging',
   SettingsSection.phone: '操控 手机 自动化 安全护栏 急停 无障碍 safetygate phone control accessibility',
-  SettingsSection.diagnostics: '诊断 日志 报错 告警 接口 模块 源码 log error diagnostics schema sdui',
+  SettingsSection.diagnostics: '诊断 日志 报错 告警 接口 模块 源码 脱敏 报告 导出 剪贴板 log error diagnostics schema sdui report export bundle',
   SettingsSection.about: '关于 更新 新版本 检查更新 版本号 apk release github changelog update version about',
   SettingsSection.webui: '官方 网页 web 浏览器',
 };
@@ -2619,6 +2620,19 @@ class _SettingsDetailBody extends ConsumerWidget {
               dividerIndent: 56,
               children: [
                 GrassBagListTile(
+                  key: const ValueKey('copy-diagnostics-report-tile'),
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.doc_on_clipboard,
+                    color: t.ok,
+                    size: 32,
+                    iconSize: 15,
+                  ),
+                  title: const Text('复制脱敏诊断报告'),
+                  subtitle: const Text('汇总环境、连接与日志摘要，自动擦除凭据'),
+                  trailing: _SmallPill(label: '复制', bg: t.fill1, fg: t.primary),
+                  onTap: () => unawaited(_copyRedactedDiagnosticsReport(state, ctrl)),
+                ),
+                GrassBagListTile(
                   leading: GrassBagSquircleIcon(
                     icon: CupertinoIcons.chart_bar_alt_fill,
                     color: t.primary,
@@ -2674,6 +2688,15 @@ class _SettingsDetailBody extends ConsumerWidget {
         );
     }
   }
+}
+
+Future<void> _copyRedactedDiagnosticsReport(
+  GrassBagAppState state,
+  GrassBagController ctrl,
+) async {
+  final report = DiagnosticsReportBuilder.generate(state);
+  await Clipboard.setData(ClipboardData(text: report));
+  ctrl.showToast('已复制脱敏诊断报告', tone: ToastTone.ok);
 }
 
 /// Connection and capability discovery are independent. The direct adapter

@@ -683,6 +683,9 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 relayoutHudWindow(animate = true)
             }
             fxCanvasView?.setAuroraActive(false)
+            if (fxCanvasView?.hasActiveAnimations() != true) {
+                removeFxLayerImmediate()
+            }
 
             if (autoReturn && !isStopped) {
                 mainHandler.postDelayed({ bringGrassBagToFrontNow() }, 420L)
@@ -748,6 +751,13 @@ class PhoneOverlayController private constructor(private val appContext: Context
     @SuppressLint("ClickableViewAccessibility")
     private fun ensureHudMounted() {
         if (hudAttached && hudRootSurface != null && hudWindowManager != null) {
+            hudRootSurface?.let { existing ->
+                existing.animate().cancel()
+                existing.scaleX = 1f
+                existing.scaleY = 1f
+                existing.alpha = if (hudForm == PhoneOverlayGeometry.HudForm.ORB && orbTucked) 0.74f else 1f
+                existing.visibility = if (hiddenForScreenshot) View.INVISIBLE else View.VISIBLE
+            }
             ensurePulseLoopRunning()
             return
         }
@@ -814,7 +824,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-            LiquidGlassOverlayKit.applyWindowBackdropBlur(host.context, this, palette)
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
         }
 
         applyFormVisibilityImmediate(hudForm)
@@ -863,7 +873,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         val nextFlags = baseHudWindowFlags()
         if (lp.flags != nextFlags) {
             lp.flags = nextFlags
-            LiquidGlassOverlayKit.applyWindowBackdropBlur(appContext, lp, palette)
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
             runCatching { wm.updateViewLayout(surface, lp) }
         }
     }
@@ -1656,7 +1666,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         capsuleChevronView?.updatePalette(palette)
         cardAppTitleText?.setTextColor(palette.inkPrimary)
         hudLayoutParams?.let { lp ->
-            LiquidGlassOverlayKit.applyWindowBackdropBlur(appContext, lp, palette)
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(lp)
         }
         refreshHudControlsState()
     }
@@ -1988,6 +1998,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         hudScreenBoundsRef.set(null)
         LiquidGlassOverlayKit.EdgeSlotRegistry.phoneControlOrbSlot = null
         if (wm != null && v != null) {
+            v.animate().cancel()
             runCatching { wm.removeViewImmediate(v) }.recoverCatching { wm.removeView(v) }
         }
     }
@@ -2251,7 +2262,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 gravity = Gravity.BOTTOM or Gravity.START
                 x = leftX
                 y = bottomOffset
-                LiquidGlassOverlayKit.applyWindowBackdropBlur(host.context, this, palette)
+                LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
             }
 
             runCatching {
@@ -2323,6 +2334,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         confirmRootView = null
         confirmLayoutParams = null
         if (wm != null && v != null) {
+            v.animate().cancel()
             runCatching { wm.removeViewImmediate(v) }.recoverCatching { wm.removeView(v) }
         }
     }
@@ -2481,7 +2493,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
                 gravity = Gravity.TOP or Gravity.START
                 x = startX
                 y = startY
-                LiquidGlassOverlayKit.applyWindowBackdropBlur(host.context, this, palette)
+                LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
             }
 
             // Draggable anywhere on screen so user can uncover login/verification inputs underneath
@@ -2548,6 +2560,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         handoffRootView = null
         handoffLayoutParams = null
         if (wm != null && v != null) {
+            v.animate().cancel()
             runCatching { wm.removeViewImmediate(v) }.recoverCatching { wm.removeView(v) }
         }
     }
@@ -2722,6 +2735,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            LiquidGlassOverlayKit.ensureClearOverlayWindow(this)
         }
         runCatching {
             host.wm.addView(fxView, lp)
@@ -2736,6 +2750,7 @@ class PhoneOverlayController private constructor(private val appContext: Context
         fxWindowManager = null
         fxCanvasView = null
         if (wm != null && v != null) {
+            v.animate().cancel()
             runCatching { wm.removeViewImmediate(v) }.recoverCatching { wm.removeView(v) }
         }
     }

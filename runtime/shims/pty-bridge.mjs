@@ -97,6 +97,37 @@ function createControlStripper({ onResize, onSignal, onFlushData }) {
   };
 }
 
+const isBrokenStreamError = (err) =>
+  err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED';
+
+const isProcessGroupAlive = (pid) => {
+  if (typeof pid !== 'number' || pid <= 1) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+};
+
+let shutdownActive = null;
+let streamBrokenBeforeInit = false;
+let streamBrokenExitCode = 0;
+
+const handleStdStreamError = (err) => {
+  const code = isBrokenStreamError(err) ? 0 : 1;
+  if (shutdownActive) {
+    shutdownActive(code);
+    return;
+  }
+  streamBrokenBeforeInit = true;
+  streamBrokenExitCode = code;
+  process.exit(code);
+};
+
+process.stdout.on('error', handleStdStreamError);
+process.stderr.on('error', handleStdStreamError);
+
 let ptyMod = null;
 try {
   const req = createRequire('/opt/dsh-slots/current/package.json');
@@ -121,34 +152,90 @@ if (ptyMod && typeof ptyMod.spawn === 'function') {
 }
 
 if (term) {
-  try { process.stdout.write('\x1b]777;gbmode;pty\x07'); } catch {}
+  let cleaningUp = false;
+  let termExited = false;
+  let exitTimer = null;
+  let pendingExitCode = 0;
 
-  const cleanupPty = () => {
+  const finishExit = (code) => {
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    process.exit(code);
+  };
+
+  const cleanupPty = (exitCode = 0) => {
+    if (cleaningUp) return;
+    cleaningUp = true;
+    pendingExitCode = exitCode;
     const pid = typeof term.pid === 'number' && term.pid > 1 ? term.pid : null;
-    try {
-      if (pid) process.kill(-pid, 'SIGHUP');
-    } catch {}
-    try { term.kill('SIGHUP'); } catch {}
-    try { term.kill('SIGTERM'); } catch {}
+    try { process.stdin.pause(); } catch {}
     if (pid) {
-      setTimeout(() => {
+      try { process.kill(-pid, 'SIGTERM'); } catch {}
+      try { process.kill(-pid, 'SIGHUP'); } catch {}
+    }
+    try { term.kill('SIGTERM'); } catch {}
+    try { term.kill('SIGHUP'); } catch {}
+
+    if (!pid) {
+      finishExit(exitCode);
+      return;
+    }
+
+    // Keep timer ref'd so Node does not exit before escalating stubborn detached groups to SIGKILL.
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      if (isProcessGroupAlive(pid)) {
         try { process.kill(-pid, 'SIGKILL'); } catch {}
-      }, 90).unref?.();
+      }
+      if (!termExited) {
+        try { term.kill('SIGKILL'); } catch {}
+      }
+      process.exit(pendingExitCode);
+    }, 90);
+  };
+
+  shutdownActive = cleanupPty;
+  if (streamBrokenBeforeInit) {
+    cleanupPty(streamBrokenExitCode);
+  }
+
+  const writeStdout = (data) => {
+    if (cleaningUp || process.stdout.destroyed) return;
+    try {
+      process.stdout.write(data);
+    } catch (err) {
+      if (isBrokenStreamError(err)) {
+        cleanupPty(0);
+      }
     }
   };
 
+  writeStdout('\x1b]777;gbmode;pty\x07');
+
   term.onData((data) => {
-    try { process.stdout.write(data); } catch {}
+    writeStdout(data);
   });
   term.onExit(({ exitCode }) => {
+    termExited = true;
+    if (cleaningUp) {
+      const pid = typeof term.pid === 'number' && term.pid > 1 ? term.pid : null;
+      if (!isProcessGroupAlive(pid)) {
+        finishExit(pendingExitCode);
+      }
+      return;
+    }
     process.exit(typeof exitCode === 'number' ? exitCode : 0);
   });
 
   const strip = createControlStripper({
     onResize: (c, r) => {
+      if (cleaningUp) return;
       try { term.resize(c, r); } catch {}
     },
     onSignal: (sig) => {
+      if (cleaningUp) return;
       if (sig === 'SIGINT') {
         try { term.write('\x03'); } catch {}
       } else {
@@ -159,65 +246,135 @@ if (term) {
       }
     },
     onFlushData: (data) => {
+      if (cleaningUp) return;
       try { term.write(data); } catch {}
     },
   });
 
   process.stdin.setEncoding('utf8');
+  process.stdin.on('error', () => cleanupPty(0));
   process.stdin.on('data', (chunk) => {
+    if (cleaningUp) return;
     const clean = strip(String(chunk));
     if (clean.length > 0) {
       try { term.write(clean); } catch {}
     }
   });
-  process.stdin.on('end', () => {
-    cleanupPty();
-    setTimeout(() => process.exit(0), 130).unref?.();
-  });
-  process.on('SIGTERM', () => { cleanupPty(); setTimeout(() => process.exit(0), 120).unref?.(); });
-  process.on('SIGHUP', () => { cleanupPty(); setTimeout(() => process.exit(0), 120).unref?.(); });
-  process.on('SIGINT', () => { cleanupPty(); setTimeout(() => process.exit(0), 120).unref?.(); });
+  process.stdin.on('end', () => cleanupPty(0));
+  process.on('SIGTERM', () => cleanupPty(0));
+  process.on('SIGHUP', () => cleanupPty(0));
+  process.on('SIGINT', () => cleanupPty(0));
 } else {
-  try { process.stdout.write('\x1b]777;gbmode;pipe\x07'); } catch {}
-
   const child = cpSpawn(shell, ['-i'], {
     cwd,
     env: process.env,
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+
+  let cleaningUp = false;
+  let childClosed = false;
+  let exitTimer = null;
+  let pendingExitCode = 0;
+
+  const finishExit = (code) => {
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    process.exit(code);
+  };
+
+  const cleanupChild = (exitCode = 0) => {
+    if (cleaningUp) return;
+    cleaningUp = true;
+    pendingExitCode = exitCode;
+    const pid = typeof child.pid === 'number' && child.pid > 1 ? child.pid : null;
+    try { process.stdin.pause(); } catch {}
+    try { child.stdin?.end(); } catch {}
+    if (pid) {
+      try { process.kill(-pid, 'SIGTERM'); } catch {}
+      try { process.kill(-pid, 'SIGHUP'); } catch {}
+    }
+    try { child.kill('SIGTERM'); } catch {}
+
+    if (!pid) {
+      finishExit(exitCode);
+      return;
+    }
+
+    // Keep timer ref'd so Node does not exit early and leak orphan detached process groups.
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      if (isProcessGroupAlive(pid)) {
+        try { process.kill(-pid, 'SIGKILL'); } catch {}
+      }
+      if (!childClosed) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      process.exit(pendingExitCode);
+    }, 90);
+  };
+
+  shutdownActive = cleanupChild;
+  if (streamBrokenBeforeInit) {
+    cleanupChild(streamBrokenExitCode);
+  }
+
+  const writeStdout = (data) => {
+    if (cleaningUp || process.stdout.destroyed) return;
+    try {
+      process.stdout.write(data);
+    } catch (err) {
+      if (isBrokenStreamError(err)) {
+        cleanupChild(0);
+      }
+    }
+  };
+
+  const writeChildStdin = (data) => {
+    if (cleaningUp || !data || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+      return;
+    }
+    try {
+      child.stdin.write(data);
+    } catch {}
+  };
+
+  writeStdout('\x1b]777;gbmode;pipe\x07');
+
   child.on('error', (err) => {
     try {
       process.stderr.write(`pty-bridge spawn error: ${err?.message || err}\r\n`);
     } catch {}
-    process.exit(1);
+    finishExit(1);
   });
   child.stdin.on('error', () => {});
-  const cleanupChild = () => {
-    const pid = typeof child.pid === 'number' && child.pid > 1 ? child.pid : null;
-    try { child.stdin.end(); } catch {}
-    try {
-      if (pid) process.kill(-pid, 'SIGHUP');
-    } catch {}
-    try { child.kill('SIGTERM'); } catch {}
-    if (pid) {
-      setTimeout(() => {
-        try { process.kill(-pid, 'SIGKILL'); } catch {}
-        try { child.kill('SIGKILL'); } catch {}
-      }, 90).unref?.();
-    }
-  };
+  child.stdout.on('error', () => {});
+  child.stderr.on('error', () => {});
+
   child.stdout.on('data', (d) => {
-    try { process.stdout.write(d); } catch {}
+    writeStdout(d);
   });
   child.stderr.on('data', (d) => {
-    try { process.stdout.write(d); } catch {}
+    writeStdout(d);
   });
-  child.on('close', (code) => process.exit(code ?? 0));
+  child.on('close', (code) => {
+    childClosed = true;
+    if (cleaningUp) {
+      const pid = typeof child.pid === 'number' && child.pid > 1 ? child.pid : null;
+      if (!isProcessGroupAlive(pid)) {
+        finishExit(pendingExitCode);
+      }
+      return;
+    }
+    process.exit(code ?? 0);
+  });
 
   const strip = createControlStripper({
     onResize: () => {},
     onSignal: (sig) => {
+      if (cleaningUp) return;
       const safeSig = sig === 'SIGTERM' || sig === 'SIGKILL' ? sig : 'SIGINT';
       try {
         if (typeof child.pid === 'number' && child.pid > 1) {
@@ -228,23 +385,20 @@ if (term) {
       try { child.kill(safeSig); } catch {}
     },
     onFlushData: (data) => {
-      if (child.stdin.writable) {
-        try { child.stdin.write(data); } catch {}
-      }
+      writeChildStdin(data);
     },
   });
   process.stdin.setEncoding('utf8');
+  process.stdin.on('error', () => cleanupChild(0));
   process.stdin.on('data', (chunk) => {
+    if (cleaningUp) return;
     const clean = strip(String(chunk));
-    if (clean.length > 0 && child.stdin.writable) {
-      child.stdin.write(clean);
+    if (clean.length > 0) {
+      writeChildStdin(clean);
     }
   });
-  process.stdin.on('end', () => {
-    cleanupChild();
-    setTimeout(() => process.exit(0), 130).unref?.();
-  });
-  process.on('SIGTERM', () => { cleanupChild(); setTimeout(() => process.exit(0), 120).unref?.(); });
-  process.on('SIGHUP', () => { cleanupChild(); setTimeout(() => process.exit(0), 120).unref?.(); });
-  process.on('SIGINT', () => { cleanupChild(); setTimeout(() => process.exit(0), 120).unref?.(); });
+  process.stdin.on('end', () => cleanupChild(0));
+  process.on('SIGTERM', () => cleanupChild(0));
+  process.on('SIGHUP', () => cleanupChild(0));
+  process.on('SIGINT', () => cleanupChild(0));
 }

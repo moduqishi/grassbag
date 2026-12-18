@@ -11,6 +11,7 @@ import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.util.Size
+import android.view.Surface
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -163,7 +164,7 @@ internal class TemporaryCamera(private val activity: Activity, private val backg
         shot.taking = true
         shot.timeout = Runnable { finish(shot, failure()) }.also { handler.postDelayed(it, 10_000L) }
         runCatching {
-            still.targetRotation = shot.dialog?.window?.decorView?.display?.rotation ?: 0
+            still.targetRotation = shot.dialog?.window?.decorView?.display?.rotation ?: Surface.ROTATION_0
             still.takePicture(main, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onError(exception: ImageCaptureException) {
                     finish(shot, failure())

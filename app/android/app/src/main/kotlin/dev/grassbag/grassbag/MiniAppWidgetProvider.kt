@@ -157,7 +157,7 @@ internal object MiniAppCards {
                 val bound = ours(c)
                 book.restore(old, fresh, bound)
                 save()
-                if (Build.VERSION.SDK_INT >= 29) for (id in fresh) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) for (id in fresh) {
                     if (id !in bound) continue
                     val opts = Bundle().apply {
                         putBoolean(AppWidgetManager.OPTION_APPWIDGET_RESTORE_COMPLETED, true)

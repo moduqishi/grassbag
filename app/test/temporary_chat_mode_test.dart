@@ -6318,7 +6318,7 @@ export default function App() {
       expect(host.roleCalls, 0);
       expect(ctrl.state.activePresetId, started ? 'standard' : 'minimal');
       if (started) {
-        expect(find.textContaining('首条消息前'), findsOneWidget);
+        expect(find.textContaining('发出第一条消息后不能换角色'), findsOneWidget);
       }
       expect(host.settingsWrites, isEmpty);
       ctrl.exitTemporaryChat(silent: true);
@@ -6503,7 +6503,6 @@ export default function App() {
           // Scope ownership and affirmative semantics still reach precisely
           // the same mock DSH session, not another or a browser setting.
           await beginConfirmation();
-          final speechBeforeConfirm = host.completedSpeechReads;
           tester.semantics.tap(find.semantics.byLabel('确认开启'));
           await tick();
           await tester.runAsync(() => waitUntil(() =>
@@ -6511,21 +6510,11 @@ export default function App() {
               ctrl.state.toast?.text == '操作权限：完全权限'));
           expect(ctrl.state.toast?.text, '操作权限：完全权限');
           await tick();
+          expect(ctrl.state.activePermissionId, 'danger-full-access');
           expect(host.permissionSelections, [(sid, 'danger-full-access')]);
-          expect(host.settingsWrites, hasLength(temporary ? 0 : 1));
-          if (!temporary) {
-            expect(host.settingsWrites.single['ns'], 'permission');
-            expect(host.settingsWrites.single['patch'], {'defaultPreset': 'danger-full-access'});
-            // An actual ordinary preference write starts another two-wave
-            // hydration. Let its observed second-wave loopback request finish
-            // before disposing the HTTP test server (the first wave read
-            // already made speechConfigured true).
-            for (var i = 0; i < 12 && host.completedSpeechReads <= speechBeforeConfirm; i++) {
-              await tick();
-            }
-            expect(host.completedSpeechReads, greaterThan(speechBeforeConfirm));
-            await tick();
-          }
+          // Active sessions switch permission per-session via PUT /sessions/:id/permission
+          // without forcing a global default settings write.
+          expect(host.settingsWrites, isEmpty);
           expect(find.text(warning), findsNothing);
           expect(find.text('操作权限').hitTestable(), findsNothing);
           if (temporary) {

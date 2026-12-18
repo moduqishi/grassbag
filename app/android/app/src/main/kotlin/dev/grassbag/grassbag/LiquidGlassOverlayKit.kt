@@ -72,8 +72,7 @@ internal object LiquidGlassOverlayKit {
         val rimHighlight: Int,
         val rimMid: Int,
         val rimShade: Int,
-        val hairlineDivider: Int,
-        val blurBehindRadiusDp: Int
+        val hairlineDivider: Int
     ) {
         fun statusColor(tone: StatusTone): Int = when (tone) {
             StatusTone.ACTIVE -> accent
@@ -144,17 +143,18 @@ internal object LiquidGlassOverlayKit {
         val inkSecondary = Color.parseColor(if (isDark) "#B2C2CF" else "#495E6D")
         val inkTertiary = Color.parseColor(if (isDark) "#7C90A0" else "#748999")
 
-        // Calibrated frosted glass translucency: lets `FLAG_BLUR_BEHIND` shine through while
-        // preserving razor-sharp WCAG AAA legibility over pure white or pure black apps.
+        // Calibrated self-contained translucent Liquid Glass alpha: delivers a crisp frosted glass
+        // look with WCAG AAA legibility over pure white or pure black apps without using window-level
+        // `FLAG_BLUR_BEHIND` (which blurs the entire screen outside the overlay bounds on Android 12+).
         val alphaTop = when {
-            isDark && intensity == 0 -> 236
-            isDark && intensity == 1 -> 216
-            isDark -> 202
-            intensity == 0 -> 244
-            intensity == 1 -> 228
-            else -> 214
+            isDark && intensity == 0 -> 242
+            isDark && intensity == 1 -> 228
+            isDark -> 216
+            intensity == 0 -> 246
+            intensity == 1 -> 236
+            else -> 224
         }
-        val alphaBottom = (alphaTop + 10).coerceAtMost(248)
+        val alphaBottom = (alphaTop + 8).coerceAtMost(250)
 
         val baseTop = if (isDark) Color.parseColor("#182530") else Color.parseColor("#FFFFFF")
         val baseBottom = if (isDark) Color.parseColor("#0F1820") else Color.parseColor("#EEF4F8")
@@ -194,11 +194,6 @@ internal object LiquidGlassOverlayKit {
         } else {
             Color.argb(26, 15, 32, 46)
         }
-        val blurDp = when (intensity) {
-            0 -> 14
-            1 -> 24
-            else -> 32
-        }
 
         return GlassPalette(
             isDark = isDark,
@@ -218,8 +213,7 @@ internal object LiquidGlassOverlayKit {
             rimHighlight = rimHighlight,
             rimMid = rimMid,
             rimShade = rimShade,
-            hairlineDivider = hairlineDivider,
-            blurBehindRadiusDp = blurDp
+            hairlineDivider = hairlineDivider
         )
     }
 
@@ -231,14 +225,22 @@ internal object LiquidGlassOverlayKit {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
 
     /**
-     * Applies native Android 12+ (`API 31+`) real-time `SurfaceFlinger` backdrop blur behind an
-     * overlay window so the frosted glass refracts live app content underneath at 60/120fps.
+     * Explicitly guarantees an overlay window never enables full-screen backdrop blur or dim
+     * (`FLAG_BLUR_BEHIND` / `blurBehindRadius` / `FLAG_DIM_BEHIND` / `dimAmount`).
+     *
+     * On Android 12+ (`API 31+`) and OEM compositors (OriginOS / HyperOS / ColorOS / OneUI),
+     * `FLAG_BLUR_BEHIND` with `blurBehindRadius > 0` blurs the entire screen behind the window
+     * rather than clipping to the floating overlay bounds. Glass aesthetics are instead rendered
+     * strictly inside [LiquidGlassSurfaceView]'s clipped outline so the underlying phone screen
+     * stays 100% razor-sharp.
      */
-    fun applyWindowBackdropBlur(context: Context, lp: WindowManager.LayoutParams, palette: GlassPalette) {
+    fun ensureClearOverlayWindow(lp: WindowManager.LayoutParams) {
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND.inv()
+        lp.dimAmount = 0f
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
-                lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-                lp.blurBehindRadius = dp(context, palette.blurBehindRadiusDp.toFloat())
+                lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
+                lp.blurBehindRadius = 0
             }
         }
     }
@@ -598,20 +600,17 @@ internal object LiquidGlassOverlayKit {
             return super.onFilterTouchEventForSecurity(event)
         }
 
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    pressedVisual = true
-                    animate().scaleX(0.91f).scaleY(0.91f).setDuration(90L).start()
-                    invalidate()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pressedVisual = false
-                    animate().scaleX(1f).scaleY(1f).setDuration(150L).start()
-                    invalidate()
-                }
+        override fun setPressed(pressed: Boolean) {
+            super.setPressed(pressed)
+            if (pressedVisual != pressed) {
+                pressedVisual = pressed
+                animate()
+                    .scaleX(if (pressed) 0.91f else 1f)
+                    .scaleY(if (pressed) 0.91f else 1f)
+                    .setDuration(if (pressed) 90L else 150L)
+                    .start()
+                invalidate()
             }
-            return super.onTouchEvent(event)
         }
 
         override fun onDraw(canvas: Canvas) {

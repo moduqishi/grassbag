@@ -2657,7 +2657,7 @@ object AdbPrivilegeController {
         }
 
         // 5. Notifications (Android 13+ POST_NOTIFICATIONS + AppOps)
-        if (sdk >= 33) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pmGrant(Manifest.permission.POST_NOTIFICATIONS)
         }
         appOpsAllow("POST_NOTIFICATION")

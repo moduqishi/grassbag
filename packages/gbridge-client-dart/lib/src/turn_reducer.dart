@@ -345,15 +345,20 @@ class TurnStreamReducer {
     switch (type) {
       case 'turn.start':
       case 'session.turn_start':
-        _flushBuffers();
         final turnId = (data['turnId'] ?? 'turn-$fallbackIdSeq').toString();
         final existingIdx = _turns.indexWhere((t) => t.turnId == turnId);
         if (existingIdx >= 0) {
-          _turns[existingIdx] = _turns[existingIdx].copyWith(
+          final existing = _turns[existingIdx];
+          if (!existing.isStreaming && eventSeq > 0 && eventSeq <= existing.seqEnd) {
+            return false;
+          }
+          _flushBuffers();
+          _turns[existingIdx] = existing.copyWith(
             status: 'streaming',
-            seqEnd: eventSeq > _turns[existingIdx].seqEnd ? eventSeq : _turns[existingIdx].seqEnd,
+            seqEnd: eventSeq > existing.seqEnd ? eventSeq : existing.seqEnd,
           );
         } else {
+          _flushBuffers();
           final userMsg = data['userMessage'] is Map<String, dynamic>
               ? NormalizedUserMessage.fromJson(data['userMessage'] as Map<String, dynamic>)
               : null;
@@ -402,7 +407,9 @@ class TurnStreamReducer {
       case 'session.text_delta':
         final delta = (data['delta'] ?? data['text'] ?? data['chunk'] ?? '').toString();
         if (delta.isEmpty) return false;
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) return false;
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _appendAssistantText(idx, delta, eventSeq);
         return true;
 
@@ -411,14 +418,18 @@ class TurnStreamReducer {
       case 'session.reasoning_delta':
         final delta = (data['delta'] ?? data['text'] ?? data['chunk'] ?? '').toString();
         if (delta.isEmpty) return false;
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) return false;
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _appendReasoningText(idx, data['id']?.toString(), delta, eventSeq);
         return true;
 
       case 'tool.call':
       case 'session.tool_call':
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) return false;
         _flushBuffers();
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _finalizeOpenReasoningSteps(idx);
         final cur = _turns[idx];
         final callId = (data['callId'] ?? data['id'] ?? 'call-$fallbackIdSeq').toString();
@@ -1107,13 +1118,16 @@ class TurnStreamReducer {
         continue;
       }
       if (cType == 'turn/start') {
-        _flushBuffers();
         final explicitDataTid = data['turnId']?.toString();
         final tid = (explicitDataTid != null && explicitDataTid.startsWith('steer-'))
             ? explicitDataTid
             : (rawChunk['turn'] != null
                 ? 'turn-${rawChunk['turn']}'
                 : (explicitDataTid ?? 'turn-$fallbackIdSeq'));
+        if (_isStaleReplayForFinalizedTurn(tid, eventSeq)) {
+          continue;
+        }
+        _flushBuffers();
         if (_turns.isNotEmpty &&
             _turns.last.isStreaming &&
             _turns.last.isSteer &&
@@ -1198,20 +1212,26 @@ class TurnStreamReducer {
         changed = true;
       } else if (cType.contains('reason') || cType.contains('think')) {
         if (text.isEmpty) continue;
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) continue;
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _appendReasoningText(idx, rawChunk['id']?.toString(), text, eventSeq);
         changed = true;
       } else if (cType.contains('text')) {
         if (text.isEmpty) continue;
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) continue;
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _appendAssistantText(idx, text, eventSeq);
         changed = true;
       } else if (cType.contains('tool')) {
-        _flushBuffers();
         final callId = (rawChunk['callId'] ?? rawChunk['id'] ?? '').toString();
         final name = (rawChunk['name'] ?? '').toString();
         if (callId.isEmpty && name.isEmpty) continue;
-        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final targetTurnId = data['turnId']?.toString();
+        if (_isStaleReplayForFinalizedTurn(targetTurnId, eventSeq)) continue;
+        _flushBuffers();
+        final idx = _ensureActiveTurnIndex(targetTurnId, eventSeq);
         _finalizeOpenReasoningSteps(idx);
         final cur = _turns[idx];
         final steps = List<NormalizedStep>.of(cur.steps);
@@ -1657,6 +1677,14 @@ class TurnStreamReducer {
       return _turns.length - 1;
     }
     return -1;
+  }
+
+  bool _isStaleReplayForFinalizedTurn(String? turnId, int eventSeq) {
+    if (eventSeq <= 0 || turnId == null || turnId.isEmpty) return false;
+    final idx = _turns.lastIndexWhere((t) => t.turnId == turnId);
+    if (idx < 0) return false;
+    final existing = _turns[idx];
+    return !existing.isStreaming && eventSeq <= existing.seqEnd;
   }
 
   int _ensureActiveTurnIndex(String? turnId, int seq) {

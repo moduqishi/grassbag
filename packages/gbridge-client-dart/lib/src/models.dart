@@ -1201,3 +1201,130 @@ class PreviewHttpResult {
   final Uint8List bytes;
   final String? upstreamLocation;
 }
+
+/// A highlighted sub-range within a matched line returned by workspace content search.
+@immutable
+class WorkspaceSearchSubmatch {
+  const WorkspaceSearchSubmatch({
+    required this.start,
+    required this.end,
+    required this.match,
+  });
+
+  factory WorkspaceSearchSubmatch.fromJson(Map<String, dynamic> json) {
+    final start = (json['start'] as num?)?.toInt() ?? 0;
+    final end = (json['end'] as num?)?.toInt() ?? start;
+    return WorkspaceSearchSubmatch(
+      start: start,
+      end: end,
+      match: json['match']?.toString() ?? '',
+    );
+  }
+
+  final int start;
+  final int end;
+  final String match;
+
+  Map<String, dynamic> toJson() => {
+        'start': start,
+        'end': end,
+        'match': match,
+      };
+}
+
+/// A single matching line returned by `GET /gbridge/v1/workspaces/:id/files/search`.
+@immutable
+class WorkspaceSearchMatch {
+  const WorkspaceSearchMatch({
+    required this.path,
+    required this.line,
+    required this.column,
+    required this.text,
+    this.submatches = const [],
+  });
+
+  factory WorkspaceSearchMatch.fromJson(Map<String, dynamic> json) {
+    final rawSubmatches = json['submatches'];
+    final submatches = rawSubmatches is List
+        ? List<WorkspaceSearchSubmatch>.unmodifiable(
+            rawSubmatches
+                .whereType<Map>()
+                .map((m) => WorkspaceSearchSubmatch.fromJson(Map<String, dynamic>.from(m))),
+          )
+        : const <WorkspaceSearchSubmatch>[];
+    return WorkspaceSearchMatch(
+      path: json['path']?.toString() ?? '',
+      line: (json['line'] as num?)?.toInt() ?? 1,
+      column: (json['column'] as num?)?.toInt() ?? 1,
+      text: json['text']?.toString() ?? '',
+      submatches: submatches,
+    );
+  }
+
+  final String path;
+  final int line;
+  final int column;
+  final String text;
+  final List<WorkspaceSearchSubmatch> submatches;
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'line': line,
+        'column': column,
+        'text': text,
+        if (submatches.isNotEmpty)
+          'submatches': submatches.map((s) => s.toJson()).toList(growable: false),
+      };
+}
+
+/// Bounded full-text content search response from `GET /gbridge/v1/workspaces/:id/files/search`.
+@immutable
+class WorkspaceSearchResult {
+  const WorkspaceSearchResult({
+    required this.ok,
+    required this.query,
+    required this.engine,
+    required this.truncated,
+    required this.durationMs,
+    required this.totalMatches,
+    required this.matches,
+  });
+
+  factory WorkspaceSearchResult.fromJson(Map<String, dynamic> json) {
+    final rawMatches = json['matches'];
+    final matches = rawMatches is List
+        ? List<WorkspaceSearchMatch>.unmodifiable(
+            rawMatches
+                .whereType<Map>()
+                .map((m) => WorkspaceSearchMatch.fromJson(Map<String, dynamic>.from(m))),
+          )
+        : const <WorkspaceSearchMatch>[];
+    return WorkspaceSearchResult(
+      ok: json['ok'] != false,
+      query: json['query']?.toString() ?? '',
+      engine: json['engine']?.toString() ?? 'node',
+      truncated: json['truncated'] == true,
+      durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
+      totalMatches: (json['totalMatches'] as num?)?.toInt() ?? matches.length,
+      matches: matches,
+    );
+  }
+
+  final bool ok;
+  final String query;
+  final String engine;
+  final bool truncated;
+  final int durationMs;
+  final int totalMatches;
+  final List<WorkspaceSearchMatch> matches;
+
+  Map<String, dynamic> toJson() => {
+        'ok': ok,
+        'query': query,
+        'engine': engine,
+        'truncated': truncated,
+        'durationMs': durationMs,
+        'totalMatches': totalMatches,
+        'matches': matches.map((m) => m.toJson()).toList(growable: false),
+      };
+}

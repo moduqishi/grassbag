@@ -436,3 +436,184 @@ test('android-shim recycles real Node Undici Agent + Dispatcher1Wrapper without 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('android-shim writeAllBuffersSync and writeAllBuffersAsync batch <=256 buffers across >1024 entries and handle short writes', async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-writev-test-'));
+  const syncOutFile = join(root, 'sync-out.bin');
+  const asyncOutFile = join(root, 'async-out.bin');
+  try {
+    const runner = `
+      import fs from 'node:fs';
+      const shim = await import(${JSON.stringify(SHIM_PATH)});
+
+      // Construct 1,300 buffers (> Linux IOV_MAX=1024) including interspersed empty buffers.
+      const buffers = [];
+      for (let i = 0; i < 1300; i++) {
+        if (i % 17 === 0) {
+          buffers.push(Buffer.alloc(0));
+        } else {
+          buffers.push(Buffer.from(\`chunk-\${i}-\${'x'.repeat((i % 23) + 1)}|\`, 'utf8'));
+        }
+      }
+      const expected = Buffer.concat(buffers);
+
+      // 1. Test writeAllBuffersSync with strict IOV_MAX <= 256 guard and simulated short writes.
+      const origWritevSync = fs.writevSync.bind(fs);
+      const shortCaps = [1, 7, 19, 64, 13, 257, 3, 41];
+      let syncCalls = 0;
+      let syncMaxBatch = 0;
+      fs.writevSync = (fd, batch) => {
+        if (batch.length > 256) {
+          throw Object.assign(new Error('EINVAL: iovcnt > 256'), { code: 'EINVAL' });
+        }
+        syncMaxBatch = Math.max(syncMaxBatch, batch.length);
+        const cap = shortCaps[syncCalls++ % shortCaps.length];
+        const joined = Buffer.concat(batch);
+        const slice = joined.subarray(0, Math.min(cap, joined.length));
+        return origWritevSync(fd, [slice]);
+      };
+      const fd = fs.openSync(${JSON.stringify(syncOutFile)}, 'w');
+      let syncTotal = 0;
+      try {
+        syncTotal = shim.writeAllBuffersSync(fd, buffers);
+      } finally {
+        fs.closeSync(fd);
+        fs.writevSync = origWritevSync;
+      }
+
+      // 2. Test writeAllBuffersAsync with strict IOV_MAX <= 256 guard and simulated short writes.
+      const asyncChunks = [];
+      let asyncCalls = 0;
+      let asyncMaxBatch = 0;
+      const fakeFh = {
+        async writev(batch) {
+          if (batch.length > 256) {
+            throw Object.assign(new Error('EINVAL: iovcnt > 256'), { code: 'EINVAL' });
+          }
+          asyncMaxBatch = Math.max(asyncMaxBatch, batch.length);
+          const cap = shortCaps[(asyncCalls++ + 3) % shortCaps.length];
+          const joined = Buffer.concat(batch);
+          const slice = joined.subarray(0, Math.min(cap, joined.length));
+          asyncChunks.push(slice);
+          return { bytesWritten: slice.length, buffers: batch };
+        },
+      };
+      const asyncTotal = await shim.writeAllBuffersAsync(fakeFh, buffers);
+      fs.writeFileSync(${JSON.stringify(asyncOutFile)}, Buffer.concat(asyncChunks));
+
+      // 3. Test zero-progress guard throws instead of infinite loop.
+      let stallThrew = false;
+      try {
+        await shim.writeAllBuffersAsync({ async writev() { return { bytesWritten: 0 }; } }, [Buffer.from('abc')]);
+      } catch {
+        stallThrew = true;
+      }
+
+      console.log(JSON.stringify({
+        expectedLen: expected.length,
+        syncTotal,
+        syncCalls,
+        syncMaxBatch,
+        syncMatches: fs.readFileSync(${JSON.stringify(syncOutFile)}).equals(expected),
+        asyncTotal,
+        asyncCalls,
+        asyncMaxBatch,
+        asyncMatches: fs.readFileSync(${JSON.stringify(asyncOutFile)}).equals(expected),
+        stallThrew,
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+      timeout: 15000,
+      env: { ...process.env, GBRIDGE_LOCAL_ANDROID: '1' },
+    });
+    const res = JSON.parse(stdout.trim());
+    assert.equal(res.syncTotal, res.expectedLen);
+    assert.equal(res.syncMatches, true, 'sync writev short-write output must match byte-for-byte');
+    assert.ok(res.syncMaxBatch <= 256 && res.syncMaxBatch > 0, `expected sync batch <= 256, got ${res.syncMaxBatch}`);
+    assert.ok(res.syncCalls > 10);
+    assert.equal(res.asyncTotal, res.expectedLen);
+    assert.equal(res.asyncMatches, true, 'async writev short-write output must match byte-for-byte');
+    assert.ok(res.asyncMaxBatch <= 256 && res.asyncMaxBatch > 0, `expected async batch <= 256, got ${res.asyncMaxBatch}`);
+    assert.ok(res.asyncCalls > 10);
+    assert.equal(res.stallThrew, true, '0-byte writev stall must throw instead of looping forever');
+    assert.equal(readFileSync(syncOutFile).equals(readFileSync(asyncOutFile)), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('android-shim EXDEV rename fallback supports Buffer paths across renameSync, rename, and promises.rename', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-exdev-buf-'));
+  const srcDir = join(root, 'src');
+  const dstDir = join(root, 'dst');
+  mkdirSync(srcDir, { recursive: true });
+  mkdirSync(dstDir, { recursive: true });
+  try {
+    writeFileSync(join(srcDir, 'sync.txt'), 'sync-buffer-payload');
+    writeFileSync(join(srcDir, 'cb.txt'), 'cb-buffer-payload');
+    writeFileSync(join(srcDir, 'async.txt'), 'async-buffer-payload');
+
+    const runner = `
+      import fs from 'node:fs';
+      import { join } from 'node:path';
+      const srcDir = ${JSON.stringify(srcDir)};
+      const dstDir = ${JSON.stringify(dstDir)};
+
+      const toStr = (p) => (Buffer.isBuffer(p) ? p.toString('utf8') : String(p));
+      const makeExdev = () => Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
+
+      // Wrap native rename primitives BEFORE importing android-shim so origRename* throws EXDEV for srcDir -> dstDir.
+      const realRenameSync = fs.renameSync.bind(fs);
+      fs.renameSync = (oldPath, newPath) => {
+        if (toStr(oldPath).startsWith(srcDir)) throw makeExdev();
+        return realRenameSync(oldPath, newPath);
+      };
+      const realRenameCb = fs.rename.bind(fs);
+      fs.rename = (oldPath, newPath, cb) => {
+        if (toStr(oldPath).startsWith(srcDir)) {
+          queueMicrotask(() => cb(makeExdev()));
+          return;
+        }
+        return realRenameCb(oldPath, newPath, cb);
+      };
+      const realRenameAsync = fs.promises.rename.bind(fs.promises);
+      fs.promises.rename = async (oldPath, newPath) => {
+        if (toStr(oldPath).startsWith(srcDir)) throw makeExdev();
+        return realRenameAsync(oldPath, newPath);
+      };
+
+      const shim = await import(${JSON.stringify(SHIM_PATH)});
+      const sibling = shim.makeExdevTempSibling(Buffer.from(join(dstDir, 'probe.bin')));
+
+      fs.renameSync(Buffer.from(join(srcDir, 'sync.txt')), Buffer.from(join(dstDir, 'sync.txt')));
+      await new Promise((resolve, reject) => {
+        fs.rename(Buffer.from(join(srcDir, 'cb.txt')), Buffer.from(join(dstDir, 'cb.txt')), (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      await fs.promises.rename(Buffer.from(join(srcDir, 'async.txt')), Buffer.from(join(dstDir, 'async.txt')));
+
+      console.log(JSON.stringify({ sibling }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+      timeout: 15000,
+      env: { ...process.env, GBRIDGE_LOCAL_ANDROID: '1' },
+    });
+    const res = JSON.parse(stdout.trim());
+    assert.ok(res.sibling.startsWith(join(dstDir, '.probe.bin.gb-exdev-')));
+    assert.equal(readFileSync(join(dstDir, 'sync.txt'), 'utf8'), 'sync-buffer-payload');
+    assert.equal(readFileSync(join(dstDir, 'cb.txt'), 'utf8'), 'cb-buffer-payload');
+    assert.equal(readFileSync(join(dstDir, 'async.txt'), 'utf8'), 'async-buffer-payload');
+    assert.equal(existsSync(join(srcDir, 'sync.txt')), false);
+    assert.equal(existsSync(join(srcDir, 'cb.txt')), false);
+    assert.equal(existsSync(join(srcDir, 'async.txt')), false);
+    assert.deepEqual(readdirSync(dstDir).sort(), ['async.txt', 'cb.txt', 'sync.txt']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

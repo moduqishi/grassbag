@@ -2884,6 +2884,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Timer? _miniAppCatalogSyncTimer;
   Timer? _appUpdateTimer;
   Timer? _remotePluginUpdateTimer;
+  Timer? _backgroundStreamFlushTimer;
   AppUpdateService _appUpdateService = const AppUpdateService();
   bool _appUpdateDownloadCancelled = false;
   DateTime? _lastDownloadProgressEmit;
@@ -3019,7 +3020,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       })> _sessionUiStateMemory = {};
   static const int _maxCachedSessionUiStates = 16;
   final Map<String, TurnStreamReducer> _backgroundSessionReducers = {};
+  final Set<String> _dirtyBackgroundSessionIds = <String>{};
+  int _backgroundStreamFlushCount = 0;
   static const int _maxBackgroundReducers = 2;
+  static const Duration _backgroundStreamCoalesceInterval = Duration(milliseconds: 250);
+
+  @visibleForTesting
+  int get debugBackgroundStreamFlushCountForTest => _backgroundStreamFlushCount;
+
+  void _clearDirtyBackgroundSession(String sessionId) {
+    _dirtyBackgroundSessionIds.remove(sessionId);
+    if (_dirtyBackgroundSessionIds.isEmpty) {
+      _backgroundStreamFlushTimer?.cancel();
+      _backgroundStreamFlushTimer = null;
+    }
+  }
+
+  void _scheduleBackgroundSessionFlush(String sessionId) {
+    _dirtyBackgroundSessionIds.add(sessionId);
+    _backgroundStreamFlushTimer ??= Timer(
+      _backgroundStreamCoalesceInterval,
+      _flushDirtyBackgroundSessions,
+    );
+  }
+
+  void _flushDirtyBackgroundSessions() {
+    _backgroundStreamFlushTimer?.cancel();
+    _backgroundStreamFlushTimer = null;
+    if (!mounted) {
+      _dirtyBackgroundSessionIds.clear();
+      return;
+    }
+    final pendingIds = _dirtyBackgroundSessionIds.toList(growable: false);
+    _dirtyBackgroundSessionIds.clear();
+    for (final sid in pendingIds) {
+      final bgReducer = _backgroundSessionReducers[sid];
+      if (bgReducer == null) continue;
+      final turns = bgReducer.turns;
+      if (turns.isNotEmpty) {
+        _backgroundStreamFlushCount++;
+        _cacheSessionTurns(sid, turns);
+      }
+    }
+  }
   final Map<String, Set<String>> _allowedCommandPrefixesByScope = {};
   String? _pendingTurnZeroBranchParentId;
   bool _userEditedTabletWorkbenchWidth = false;
@@ -3359,6 +3402,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _sessionStreamRetryTimers.remove(sid)?.cancel();
       _sessionStreamRetryCount.remove(sid);
       _sessionStreamSeq.remove(sid);
+      _clearDirtyBackgroundSession(sid);
       _backgroundSessionReducers.remove(sid);
       _sessionTurnsMemory.remove(sid);
       _sessionPaginationMemory.remove(sid);
@@ -10285,17 +10329,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           // Keep up to 2 background TurnStreamReducers warm while switching (e.g. parent <-> subagent)
           // so live tokens continue accumulating without a blank gap on return!
           final bg = TurnStreamReducer()..replaceAll(livePrevTurns);
+          _clearDirtyBackgroundSession(prevSid);
           _backgroundSessionReducers.remove(prevSid);
           _backgroundSessionReducers[prevSid] = bg;
           while (_backgroundSessionReducers.length > _maxBackgroundReducers) {
             final evictedSid = _backgroundSessionReducers.keys.first;
+            _clearDirtyBackgroundSession(evictedSid);
             final evictedReducer = _backgroundSessionReducers.remove(evictedSid);
-            if (evictedReducer != null && evictedReducer.turns.isNotEmpty) {
-              _cacheSessionTurns(evictedSid, evictedReducer.turns);
+            final evictedTurns = evictedReducer?.turns;
+            if (evictedTurns != null && evictedTurns.isNotEmpty) {
+              _backgroundStreamFlushCount++;
+              _cacheSessionTurns(evictedSid, evictedTurns);
             }
             _liveClient?.stream.unsubscribe('session:$evictedSid');
           }
         } else {
+          _clearDirtyBackgroundSession(prevSid);
           _backgroundSessionReducers.remove(prevSid);
           _liveClient?.stream.unsubscribe('session:$prevSid');
         }
@@ -10320,9 +10369,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       target = target.copyWith(unread: false);
     }
     _ensureOfflineTurnsLoadedForSession(state.activeHostId, sessionId);
+    _clearDirtyBackgroundSession(sessionId);
     final bgReducer = _backgroundSessionReducers.remove(sessionId);
-    final rawCachedTurns = (bgReducer != null && bgReducer.turns.isNotEmpty)
-        ? bgReducer.turns
+    final bgTurns = bgReducer?.turns;
+    if (bgTurns != null && bgTurns.isNotEmpty) {
+      _backgroundStreamFlushCount++;
+      _cacheSessionTurns(sessionId, bgTurns);
+    }
+    final rawCachedTurns = (bgTurns != null && bgTurns.isNotEmpty)
+        ? bgTurns
         : (_sessionTurnsMemory[sessionId] ?? const <NormalizedTurn>[]);
     // If a cached session finished in the background (`target?.running == false`), don't render
     // a stale live streaming cursor while the fresh authoritative bundle loads!
@@ -12439,6 +12494,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _sessionQueuedMemory.remove(_attachmentsScopeKey(activeHostId, id));
       _authoritativeQueueSessions.remove(id);
       _sessionUiStateMemory.remove('$activeHostId::$id');
+      _clearDirtyBackgroundSession(id);
       if (_backgroundSessionReducers.remove(id) != null && id != currentActiveId) {
         client?.stream.unsubscribe('session:$id');
       }
@@ -14695,25 +14751,62 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  bool _isSameWorkspaceGitScope(
+    GbridgeClient client, {
+    required String hostId,
+    required String activeWorkspace,
+    required ({String scopeId, String? sessionId}) scope,
+  }) {
+    if (!_isStillLive(client) ||
+        state.activeHostId != hostId ||
+        state.activeWorkspace != activeWorkspace) {
+      return false;
+    }
+    final current = _resolveWorkspaceFileScope();
+    return current.scopeId == scope.scopeId && current.sessionId == scope.sessionId;
+  }
+
   Future<Map<String, dynamic>> getWorkspaceGitStatus() async {
     final client = _liveClient;
-    if (client == null) return const {'isRepo': false};
+    if (client == null) return const {'error': '尚未连接到运行中的主机'};
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return const {'isRepo': false};
     try {
       final resp = await client.getWorkspaceGitStatus(scope.scopeId, sessionId: scope.sessionId);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return const {'stale': true};
+      }
       final st = resp['status'];
       return st is Map<String, dynamic>
           ? st
           : (st is Map ? Map<String, dynamic>.from(st) : const {'isRepo': false});
-    } catch (_) {
-      return const {'isRepo': false};
+    } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return const {'stale': true};
+      }
+      return <String, dynamic>{
+        'error': formatReadableError(e),
+      };
     }
   }
 
   Future<bool> stageWorkspaceGit({List<String>? paths, bool all = false}) async {
     final client = _liveClient;
     if (client == null) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
@@ -14723,9 +14816,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         all: all,
         sessionId: scope.sessionId,
       );
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       await refreshWorkspaceDiffs(silent: true);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('Git 暂存失败', error: e);
       return false;
     }
@@ -14734,6 +14851,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> unstageWorkspaceGit({List<String>? paths, bool all = false}) async {
     final client = _liveClient;
     if (client == null) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
@@ -14743,9 +14862,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         all: all,
         sessionId: scope.sessionId,
       );
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       await refreshWorkspaceDiffs(silent: true);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('取消暂存失败', error: e);
       return false;
     }
@@ -14754,6 +14897,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> discardWorkspaceGit(List<String> paths) async {
     final client = _liveClient;
     if (client == null || paths.isEmpty) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
@@ -14762,7 +14907,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         paths: paths,
         sessionId: scope.sessionId,
       );
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       await refreshWorkspaceDiffs(silent: true);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       unawaited(
         loadWorkspaceDirectory(
           path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
@@ -14772,6 +14933,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('已丢弃 ${paths.length} 个文件的未提交改动', tone: ToastTone.ok);
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('丢弃改动失败', error: e);
       return false;
     }
@@ -14780,6 +14949,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> commitWorkspaceGit(String message, {bool stageAll = false}) async {
     final client = _liveClient;
     if (client == null) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
@@ -14789,11 +14960,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         stageAll: stageAll,
         sessionId: scope.sessionId,
       );
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       await refreshWorkspaceDiffs(silent: true);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       final sha = resp['sha']?.toString() ?? '';
       showToast(sha.isNotEmpty ? '已提交 Commit ($sha)' : '已成功创建 Git 提交', tone: ToastTone.ok);
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('Git 提交失败', error: e);
       return false;
     }
@@ -14802,13 +14997,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> pushWorkspaceGit() async {
     final client = _liveClient;
     if (client == null) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
       await client.pushWorkspaceGit(scope.scopeId, sessionId: scope.sessionId);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showToast('已推送到远程仓库', tone: ToastTone.ok);
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('Git 推送失败', error: e);
       return false;
     }
@@ -14817,6 +15030,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> checkoutWorkspaceGit(String branch, {bool create = false}) async {
     final client = _liveClient;
     if (client == null) return false;
+    final hostId = state.activeHostId;
+    final activeWs = state.activeWorkspace;
     final scope = _resolveWorkspaceFileScope();
     if (scope.scopeId.isEmpty) return false;
     try {
@@ -14826,7 +15041,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         create: create,
         sessionId: scope.sessionId,
       );
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       await refreshWorkspaceDiffs(silent: true);
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       unawaited(
         loadWorkspaceDirectory(
           path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
@@ -14836,6 +15067,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('已切换到分支 $branch', tone: ToastTone.ok);
       return true;
     } catch (e) {
+      if (!_isSameWorkspaceGitScope(
+        client,
+        hostId: hostId,
+        activeWorkspace: activeWs,
+        scope: scope,
+      )) {
+        return false;
+      }
       showError('切换分支失败', error: e);
       return false;
     }
@@ -15819,22 +16058,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> refreshSchedules({bool silent = false}) async {
-    if (_liveClient == null) {
-      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+    final client = _liveClient;
+    if (client == null) {
+      if (!silent) showToast('请先连接到运行中的主机', tone: ToastTone.warn);
       return;
     }
-    await _refreshSchedulesOnly();
-    if (!silent && mounted) {
-      showToast('已刷新定时任务（${state.schedules.length} 个）', tone: ToastTone.info);
+    final result = await _refreshSchedulesOnly(clientOverride: client);
+    if (!_isStillLive(client)) return;
+    if (result.ok) {
+      if (!silent) {
+        showToast('已刷新定时任务（${state.schedules.length} 个）', tone: ToastTone.info);
+      }
+    } else if (!silent) {
+      showError('刷新定时任务失败', error: result.error);
     }
   }
 
-  Future<void> _refreshSchedulesOnly() async {
-    final client = _liveClient;
-    if (client == null) return;
+  Future<({bool ok, Object? error})> _refreshSchedulesOnly({GbridgeClient? clientOverride}) async {
+    final client = clientOverride ?? _liveClient;
+    if (client == null) return (ok: false, error: null);
     try {
       final resp = await client.listSchedules();
-      if (!mounted || !identical(_liveClient, client)) return;
+      if (!_isStillLive(client)) return (ok: false, error: null);
       final raw = resp['schedules'];
       if (raw is List) {
         final prevHistoryById = {for (final s in state.schedules) s.id: s.history};
@@ -15850,15 +16095,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             .toList(growable: false);
         state = state.copyWith(schedules: list);
       }
-    } catch (_) {}
+      return (ok: true, error: null);
+    } catch (e) {
+      return (ok: false, error: e);
+    }
   }
 
-  Future<void> loadScheduleHistory(String id) async {
+  Future<bool> loadScheduleHistory(String id, {bool silent = false}) async {
     final client = _liveClient;
-    if (client == null) return;
+    if (client == null) return false;
     try {
       final resp = await client.getScheduleHistory(id);
-      if (!mounted || !identical(_liveClient, client)) return;
+      if (!_isStillLive(client)) return false;
       final rawHist = resp['history'];
       final List<dynamic> rawEntries;
       if (rawHist is List) {
@@ -15896,7 +16144,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           for (final s in state.schedules) s.id == id ? s.copyWith(history: lines) : s,
         ],
       );
-    } catch (_) {}
+      return true;
+    } catch (e) {
+      if (!_isStillLive(client)) return false;
+      if (!silent) {
+        showToast('加载定时任务执行记录失败：${formatReadableError(e)}', tone: ToastTone.warn);
+      }
+      return false;
+    }
   }
 
   Future<void> toggleSchedule(String id) async {
@@ -15939,7 +16194,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!_isStillLive(client)) return;
       await _refreshSchedulesOnly();
       if (!_isStillLive(client)) return;
-      await loadScheduleHistory(id);
+      await loadScheduleHistory(id, silent: true);
       if (!_isStillLive(client)) return;
       showToast('已触发定时任务：${target.name}');
     } catch (e) {
@@ -20326,6 +20581,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     state = state.copyWith(lastRemovedQueuedMessage: target);
     _removedQueuedUndoTimer = Timer(const Duration(seconds: 6), () {
+      _removedQueuedUndoTimer = null;
       if (mounted && state.queueScope == scope && state.lastRemovedQueuedMessage?.id == id) {
         state = state.copyWith(clearLastRemovedQueuedMessage: true);
       }
@@ -24201,6 +24457,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _localConnectRetryTimer = null;
     _remotePluginUpdateTimer?.cancel();
     _remotePluginUpdateTimer = null;
+    _removedQueuedUndoTimer?.cancel();
+    _removedQueuedUndoTimer = null;
+    _backgroundStreamFlushTimer?.cancel();
+    _backgroundStreamFlushTimer = null;
+    _dirtyBackgroundSessionIds.clear();
     _reconnectStreamCheckTimer?.cancel();
     _reconnectStreamCheckTimer = null;
     _hydrationGen++;
@@ -28980,24 +29241,46 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final bgReducer = _backgroundSessionReducers[bgSid];
       if (bgReducer != null) {
         final applied = bgReducer.apply(frame);
-        if (applied && bgReducer.turns.isNotEmpty) {
-          _cacheSessionTurns(bgSid, bgReducer.turns);
-        }
-        final settled = type == 'turn.completed' ||
+        final isTerminalEvent = type == 'turn.completed' ||
             type == 'turn.end' ||
             type == 'session.turn_end' ||
             type == 'turn.error' ||
             type == 'session.stream_error' ||
-            type == 'session.stream_end' ||
-            (bgReducer.turns.isNotEmpty && !bgReducer.turns.last.isStreaming);
+            type == 'session.stream_end';
+        final isStructuralEvent = type == 'turn.start' ||
+            type == 'session.turn_start' ||
+            type == 'turn.snapshot' ||
+            type == 'tool.call' ||
+            type == 'tool.result' ||
+            type == 'session.tool_call' ||
+            type == 'session.tool_result' ||
+            type.contains('action_card') ||
+            type.contains('sdui') ||
+            type.contains('error');
+        // Zero-flush O(1) streaming tail check so hot text/reasoning deltas never invoke
+        // `bgReducer.turns` (`_flushBuffers` -> StringBuffer.toString()) per token.
+        final hasStreamingTail = bgReducer.activeTurnHasOutput || bgReducer.isActiveTurnEmpty;
+        List<NormalizedTurn>? flushedTurns;
+        List<NormalizedTurn> readTurnsOnce() => flushedTurns ??= bgReducer.turns;
+
+        final settled = isTerminalEvent ||
+            (!hasStreamingTail &&
+                readTurnsOnce().isNotEmpty &&
+                !readTurnsOnce().last.isStreaming);
         if (settled) {
+          _clearDirtyBackgroundSession(bgSid);
+          final turns = readTurnsOnce();
+          if (turns.isNotEmpty) {
+            _backgroundStreamFlushCount++;
+            _cacheSessionTurns(bgSid, turns);
+          }
           _backgroundSessionReducers.remove(bgSid);
           client.stream.unsubscribe(ch);
           if (state.activeHost.isLocal &&
               ownsPhoneControlTurn(
                 sessionId: bgSid,
                 livePhoneSessionId: state.phoneLiveActive ? _activePhoneSessionId : null,
-                turn: bgReducer.turns.lastOrNull,
+                turn: turns.lastOrNull,
               )) {
             unawaited(
               GrassBagNativeBridge.instance.notifyPhoneTurnDone(
@@ -29005,6 +29288,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 reason: 'completed',
               ),
             );
+          }
+        } else if (applied) {
+          if (isStructuralEvent) {
+            _clearDirtyBackgroundSession(bgSid);
+            final turns = readTurnsOnce();
+            if (turns.isNotEmpty) {
+              _backgroundStreamFlushCount++;
+              _cacheSessionTurns(bgSid, turns);
+            }
+          } else {
+            _scheduleBackgroundSessionFlush(bgSid);
           }
         }
       }
@@ -32011,6 +32305,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _attachmentDownloadCacheBytes = 0;
     _inFlightAttachmentDownloads.clear();
     _appUpdateTimer?.cancel();
+    _appUpdateTimer = null;
+    _remotePluginUpdateTimer?.cancel();
+    _remotePluginUpdateTimer = null;
+    _removedQueuedUndoTimer?.cancel();
+    _removedQueuedUndoTimer = null;
+    _backgroundStreamFlushTimer?.cancel();
+    _backgroundStreamFlushTimer = null;
+    _dirtyBackgroundSessionIds.clear();
     _keepaliveStopTimer?.cancel();
     _keepaliveStopTimer = null;
     _keepaliveRenewTimer?.cancel();

@@ -22,9 +22,16 @@ import '../common/preview_highlight_utils.dart';
 import '../features/jobs_page.dart';
 import '../features/subagents_page.dart';
 import '../terminal/terminal_page.dart';
+import 'checkpoint_diff_sheet.dart';
 import 'workspace_search_pane.dart';
 
 export '../common/file_preview_sheet.dart' show showWorkspaceFilePreviewSheet;
+export 'checkpoint_diff_sheet.dart'
+    show
+        CheckpointDiffLoader,
+        CheckpointRestoreExecutor,
+        CheckpointSummary,
+        showCheckpointDiffSheet;
 export 'workspace_search_pane.dart' show WorkspaceSearchExecutor;
 
 /// Session Detail (Phone Full-Screen Page) & Docked Right Workbench (Tablet Inspector)
@@ -42,6 +49,8 @@ class SessionDetailContent extends ConsumerStatefulWidget {
     this.initialTab = 0,
     this.paneWidth = 368.0,
     this.workspaceSearchExecutor,
+    this.checkpointDiffLoader,
+    this.checkpointRestoreExecutor,
   });
 
   /// Workbench segmented tab index for Pocket IDE workspace full-text search.
@@ -56,6 +65,8 @@ class SessionDetailContent extends ConsumerStatefulWidget {
   final int initialTab;
   final double paneWidth;
   final WorkspaceSearchExecutor? workspaceSearchExecutor;
+  final CheckpointDiffLoader? checkpointDiffLoader;
+  final CheckpointRestoreExecutor? checkpointRestoreExecutor;
 
   @override
   ConsumerState<SessionDetailContent> createState() => _SessionDetailContentState();
@@ -5369,14 +5380,49 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     );
   }
 
+  Future<void> _openCheckpointDiffPreview(
+    BuildContext hostCtx,
+    Map<String, dynamic> rawCheckpoint, {
+    bool popParentOnRestore = true,
+  }) async {
+    final summary = CheckpointSummary.fromMap(rawCheckpoint);
+    if (summary.id.isEmpty) return;
+    final outcome = await showCheckpointDiffSheet(
+      hostCtx,
+      checkpoint: summary,
+      diffLoader: widget.checkpointDiffLoader,
+      restoreExecutor: widget.checkpointRestoreExecutor,
+    );
+    if (outcome?.restored == true && mounted) {
+      if (popParentOnRestore && hostCtx.mounted) {
+        Navigator.of(hostCtx).pop();
+      }
+      unawaited(_refreshGitStatus());
+    }
+  }
+
   void _showWorkspaceCheckpointsSheet(BuildContext context) {
     final s = ref.read(appProvider);
+    if (s.isTemporaryChat || !s.kernel.capabilities.workspaceSearch) {
+      unawaited(
+        showCheckpointDiffSheet(
+          context,
+          checkpoint: const CheckpointSummary(
+            id: 'unavailable',
+            label: '代码快照',
+          ),
+          diffLoader: widget.checkpointDiffLoader,
+          restoreExecutor: widget.checkpointRestoreExecutor,
+        ),
+      );
+      return;
+    }
     final ctrl = ref.read(appProvider.notifier);
     final labelCtrl = TextEditingController();
     showGrassBagSheet<void>(
       context,
       title: '代码快照',
-      subtitle: '不影响 Git 历史，回滚前自动备份',
+      subtitle: '不影响 Git 历史，支持差异预览与局部回滚',
       icon: CupertinoIcons.clock_fill,
       expandable: true,
       bodyBuilder: (sheetCtx) {
@@ -5473,30 +5519,18 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                             ),
                             title: Text(label, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                             subtitle: Text([if (branch.isNotEmpty) branch, if (timeStr.isNotEmpty) timeStr].join(' · ')),
+                            onTap: () => unawaited(_openCheckpointDiffPreview(sheetCtx, ckpt)),
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 GrassBagSecondaryGlassButton(
-                                  label: '回滚',
+                                  label: '预览回滚',
                                   height: 30,
                                   padding: const EdgeInsets.symmetric(horizontal: 10),
                                   tier: s.glassTier,
                                   insideGlass: true,
                                   accentForeground: true,
-                                  onTap: () async {
-                                    final ok = await showGrassBagConfirmDialog(
-                                      sheetCtx,
-                                      title: '回滚到此快照？',
-                                      message: '将恢复至「$label」，回滚前会自动备份当前状态。',
-                                      confirmLabel: '回滚',
-                                    );
-                                    if (!ok || !sheetCtx.mounted) return;
-                                    final done = await ctrl.restoreWorkspaceCheckpoint(id);
-                                    if (done && sheetCtx.mounted) {
-                                      Navigator.of(sheetCtx).pop();
-                                      unawaited(_refreshGitStatus());
-                                    }
-                                  },
+                                  onTap: () => unawaited(_openCheckpointDiffPreview(sheetCtx, ckpt)),
                                 ),
                                 const SizedBox(width: 4),
                                 GrassBagSpringTap(

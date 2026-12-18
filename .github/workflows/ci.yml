@@ -66,7 +66,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
           submodules: false
           lfs: false
@@ -75,14 +75,15 @@ jobs:
         shell: bash
         run: |
           python3 -B - <<'PY'
-          import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+          import hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
           from pathlib import Path
 
           # Keep raw build/test output on the disposable runner; never emit it or upload an xcresult.
           HOME = Path(os.environ["GITHUB_WORKSPACE"])
           ROOT = Path(os.environ["RUNNER_TEMP"])
           PUBLIC_BASE = "367af2d3db13ece5ac44ac57de85e239fae03e8a"
-          PREVIOUS_QA = "4e78563f09c3378c09027b2daca556f16562ef3e"
+          PREVIOUS_QA = "33e07e53d4010947f97e62e7cf3dda38de0f7a51"
+          CAMERA_QA = "4e78563f09c3378c09027b2daca556f16562ef3e"
           FLUTTER = "ff37bef603469fb030f2b72995ab929ccfc227f0"
           ARCHIVE_SHA = "16984a0dae1f13c7b3e05b973913a939144b7e9e3aa6439fa3382599a6326f8c"
           SOURCE_PATHS = {
@@ -122,6 +123,100 @@ jobs:
               },
           }
 
+
+          FULL_LOCK = "9e0e52b1848ca290e840587684b4ccee9d31af135684295c38a15a36ec3b21ce"
+          THIN_LOCK = "24fb538f0447961e1583d487bb0c17afa6cbd5158330a681bfb1c891bae7cf3b"
+          FULL_PODSPEC = b"  GrassBagIosContainer: 604ae0eaee5761c52c0d7c341e0fffe5427b16c6\n"
+          THIN_PODSPEC = b"  GrassBagIosContainer: 6696c6914bb0dd6019dc0f437996186eb1720553\n"
+          LOCK_PATH = "app/ios/Podfile.lock"
+          NATIVE_PLUGINS = {"liquid_glass_widgets", "mobile_scanner",
+                            "shared_preferences_foundation", "webview_flutter_wkwebview"}
+          DRIFT_PATHS = {"app/ios/Podfile.lock": "ios_pod_lock", "app/pubspec.lock": "pub_lock",
+                         "app/ios/Podfile": "ios_podfile", "app/ios/Runner/Info.plist": "ios_info",
+                         "app/ios/Runner.xcodeproj/project.pbxproj": "ios_project",
+                         "app/ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme": "ios_scheme",
+                         "app/.gitignore": "app_gitignore"}
+
+          class TrackedDrift(Exception):
+              def __init__(self, paths):
+                  self.count = len(paths)
+                  self.categories = sorted({DRIFT_PATHS.get(p, "other_tracked") for p in paths})
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def thin_lock(data):
+              assert len(data) == 1707 and digest(data) == FULL_LOCK and data.count(FULL_PODSPEC) == 1
+              result = data.replace(FULL_PODSPEC, THIN_PODSPEC, 1)
+              assert len(result) == 1707 and digest(result) == THIN_LOCK
+              return result
+
+          def guard_tree(paths, expected):
+              if paths != expected:
+                  raise TrackedDrift(paths)
+
+          def guard_runtime(container):
+              root = container / "Resources/runtime"
+              marker = root / ".gitkeep"
+              assert root.is_dir() and not root.is_symlink()
+              assert set(root.iterdir()) == {marker} and marker.is_file() and not marker.is_symlink()
+              vendor = container / "Vendor"
+              assert not vendor.exists() and not vendor.is_symlink()
+
+          def generated_ready(app, sdk):
+              ios = app / "ios"
+              values = {}
+              for line in (ios / "Flutter/Generated.xcconfig").read_text().splitlines():
+                  if line.startswith("//") or not line.strip():
+                      continue
+                  m = re.fullmatch(r"\s*([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*=\s*(.*)", line)
+                  assert m and m.group(1) not in values
+                  values[m.group(1)] = m.group(2).strip()
+              expected = {"FLUTTER_ROOT": str(sdk), "FLUTTER_APPLICATION_PATH": str(app),
+                          "FLUTTER_TARGET": "lib/main.dart", "PACKAGE_CONFIG": ".dart_tool/package_config.json"}
+              assert all(values.get(key) == val for key, val in expected.items())
+              assert values.get("FLUTTER_BUILD_MODE", "debug").lower() == "debug"
+              assert "arm64" not in values.get("EXCLUDED_ARCHS[sdk=iphonesimulator*]", "").split()
+              exports = (ios / "Flutter/flutter_export_environment.sh").read_text().splitlines()
+              assert all(exports.count(f'export "{k}={v}"') == 1 for k, v in expected.items())
+              assert (app / ".dart_tool/package_config.json").is_file()
+              assert (ios / "Flutter/ephemeral/flutter_lldbinit").is_file()
+              assert (ios / "Runner/GeneratedPluginRegistrant.h").is_file()
+              graph = json.loads((app / ".flutter-plugins-dependencies").read_bytes())
+              ios_plugins = graph["plugins"]["ios"]
+              assert isinstance(ios_plugins, list)
+              assert {p["name"] for p in ios_plugins if p.get("native_build") is True} == NATIVE_PLUGINS
+              reg = (ios / "Runner/GeneratedPluginRegistrant.m").read_text()
+              assert all(f"@import {name};" in reg for name in NATIVE_PLUGINS)
+              assert reg.count("registerWithRegistrar:") == len(NATIVE_PLUGINS)
+              engine = sdk / "bin/cache/artifacts/engine/ios/Flutter.xcframework"
+              info = plistlib.loads((engine / "Info.plist").read_bytes())
+              assert any(lib.get("SupportedPlatform") == "ios" and
+                         lib.get("SupportedPlatformVariant") == "simulator" and
+                         "arm64" in lib.get("SupportedArchitectures", []) for lib in info["AvailableLibraries"])
+
+          def verify_effective(receipt, target):
+              selected = [row["buildSettings"] for row in receipt if row.get("target") == target]
+              assert len(selected) == 1
+              b = selected[0]
+              assert b["PLATFORM_NAME"] == "iphonesimulator" and b["CONFIGURATION"] == "Debug"
+              assert re.search(r"iPhoneSimulator[0-9.]*\.sdk(?:/)?$", b["SDKROOT"], re.I)
+              assert "arm64" in b["ARCHS"].split() and "arm64" not in b.get("EXCLUDED_ARCHS", "").split()
+              assert b["CODE_SIGNING_ALLOWED"] == "NO"
+              if target == "RunnerTests":
+                  assert re.search(r"(?:^|/)Runner\.app/(?:[^/]*/)*Runner$", b["TEST_HOST"])
+
+          def reason(error):
+              if isinstance(error, subprocess.TimeoutExpired):
+                  return "timeout"
+              if isinstance(error, subprocess.CalledProcessError):
+                  return "nonzero_exit"
+              if isinstance(error, TrackedDrift):
+                  return "tracked_drift"
+              if isinstance(error, AssertionError):
+                  return "gate_rejected"
+              return "execution_error"
+
           def tests_pass(summary, record):
               expected = {(suite, name) for suite, names in METHODS.items() for name in names}
               assert len(expected) == 16
@@ -148,6 +243,13 @@ jobs:
               assert len(observed) == 16 and set(observed) == expected
 
           status = "checkout"
+          phase_started = time.monotonic()
+
+          def phase(name):
+              global status, phase_started
+              status = name
+              phase_started = time.monotonic()
+
           sim = None
           cleaned = True
           passed = False
@@ -163,10 +265,15 @@ jobs:
                       proc = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE if output else log, stderr=log, timeout=timeout, check=True)
                   return proc.stdout.decode("utf-8") if output else ""
+
+              def tracked_paths():
+                  changed = run("git", "diff", "--no-renames", "--name-only", "-z", "HEAD", "--", output=True)
+                  return set(changed.split("\0")[:-1])
               try:
                   head = os.environ["GITHUB_SHA"]
-                  parents = run("git", "rev-list", "--parents", "-n", "2", "HEAD", output=True).splitlines()
-                  assert parents == [f"{head} {PREVIOUS_QA}", f"{PREVIOUS_QA} {PUBLIC_BASE}"]
+                  parents = run("git", "rev-list", "--parents", "-n", "3", "HEAD", output=True).splitlines()
+                  assert parents == [f"{head} {PREVIOUS_QA}", f"{PREVIOUS_QA} {CAMERA_QA}",
+                                     f"{CAMERA_QA} {PUBLIC_BASE}"]
                   def changed_since(base):
                       return set(run("git", "diff", "--no-renames", "--name-only", "-z", base, head,
                                      output=True).split("\0")[:-1])
@@ -174,11 +281,9 @@ jobs:
                   assert changed_since(PUBLIC_BASE) == SOURCE_PATHS
                   assert not run("git", "status", "--porcelain", "--untracked-files=no", output=True)
                   container = HOME / "app/ios/LocalPackages/GrassBagIosContainer"
-                  assert not (container / "Vendor/NodeMobile.xcframework").exists()
-                  assert not (container / "Vendor/ish").exists()
-                  assert not list((container / "Resources/runtime").glob("*.gbag"))
+                  guard_runtime(container)
 
-                  status = "apple_preflight"
+                  phase("apple_preflight")
                   run("xcodebuild", "-showsdks", timeout=25)
                   sdk = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version", timeout=20, output=True).strip()
                   assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", sdk)
@@ -191,7 +296,7 @@ jobs:
                              re.fullmatch(r"com\.apple\.CoreSimulator\.SimDeviceType\.iPhone[A-Za-z0-9-]+",
                                           d.get("deviceTypeIdentifier", ""))]
                   runtime, kind = max(choices, key=lambda row: tuple(int(n) for n in row[0].split(".iOS-", 1)[1].split("-")))
-                  status = "simulator_boot"
+                  phase("simulator_boot")
                   made = run("xcrun", "simctl", "create", "GrassBagSyntheticCameraQA", kind, runtime,
                              timeout=45, output=True).strip()
                   assert re.fullmatch(r"[0-9A-Fa-f-]{36}", made)
@@ -200,7 +305,7 @@ jobs:
                   run("xcrun", "simctl", "bootstatus", sim, "-b", timeout=135)
                   print("Simulator preflight passed. iOS Simulator SDK " + sdk, flush=True)
 
-                  status = "public_flutter_sdk"
+                  phase("public_flutter_sdk")
                   zip_path = work / "flutter.zip"
                   run("curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "280",
                       "--max-filesize", "2500000000",
@@ -216,19 +321,58 @@ jobs:
                   flutter = work / "flutter/bin/flutter"
                   assert run("git", "rev-parse", "HEAD", cwd=work / "flutter", output=True).strip() == FLUTTER
 
-                  status = "locked_flutter_and_pods"
+
                   app = HOME / "app"
                   ios = app / "ios"
-                  run(str(flutter), "pub", "get", "--enforce-lockfile", cwd=app, timeout=180)
-                  run(str(flutter), "build", "ios", "--debug", "--simulator", "--config-only", "--no-pub",
-                      cwd=app, timeout=210)
-                  run("pod", "install", "--deployment", cwd=ios, timeout=210)
-                  assert not run("git", "status", "--porcelain", "--untracked-files=no", output=True)
-                  assert not (container / "Vendor/NodeMobile.xcframework").exists()
-                  assert not (container / "Vendor/ish").exists()
-                  assert not list((container / "Resources/runtime").glob("*.gbag"))
+                  lock = ios / "Podfile.lock"
+                  manifest = ios / "Pods/Manifest.lock"
+                  phase("flutter_ios_precache")
+                  guard_runtime(container)
+                  assert digest(lock.read_bytes()) == FULL_LOCK and not manifest.exists()
+                  run(str(flutter), "precache", "--ios", cwd=app, timeout=320)
 
-                  status = "camera_xctest"
+                  phase("flutter_pub_lock")
+                  run(str(flutter), "pub", "get", "--enforce-lockfile", cwd=app, timeout=200)
+                  assert not manifest.exists() and not manifest.is_symlink()
+                  guard_tree(tracked_paths(), set())
+                  assert digest(lock.read_bytes()) == FULL_LOCK
+
+                  phase("generated_simulator_inputs")
+                  generated_ready(app, work / "flutter")
+                  guard_runtime(container)
+
+                  phase("thin_lock_preflight")
+                  pod = shutil.which("pod", path=env["PATH"])
+                  assert pod and Path(pod).is_absolute()
+                  assert run(pod, "--version", timeout=25, output=True).strip() == "1.17.0"
+                  assert not lock.is_symlink() and lock.is_file()
+                  lock.write_bytes(thin_lock(lock.read_bytes()))
+                  guard_tree(tracked_paths(), {LOCK_PATH})
+                  assert digest(lock.read_bytes()) == THIN_LOCK and not manifest.exists()
+
+                  phase("strict_cocoapods_install")
+                  run(pod, "install", "--deployment", cwd=ios, timeout=240)
+
+                  phase("locked_pods_receipts")
+                  assert not manifest.is_symlink() and manifest.is_file()
+                  assert digest(lock.read_bytes()) == digest(manifest.read_bytes()) == THIN_LOCK
+                  guard_tree(tracked_paths(), {LOCK_PATH})
+                  guard_runtime(container)
+
+                  phase("debug_simulator_settings")
+                  runner_settings = run("xcodebuild", "-workspace", "Runner.xcworkspace", "-scheme", "Runner",
+                      "-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + sim,
+                      "CODE_SIGNING_ALLOWED=NO", "-showBuildSettings", "-json",
+                      cwd=ios, timeout=65, output=True)
+                  verify_effective(json.loads(runner_settings), "Runner")
+                  tests_settings = run("xcodebuild", "-project", "Runner.xcodeproj", "-target", "RunnerTests",
+                      "-configuration", "Debug", "-sdk", "iphonesimulator", "CODE_SIGNING_ALLOWED=NO",
+                      "-showBuildSettings", "-json", cwd=ios, timeout=55, output=True)
+                  verify_effective(json.loads(tests_settings), "RunnerTests")
+                  assert digest(lock.read_bytes()) == digest(manifest.read_bytes()) == THIN_LOCK
+                  guard_tree(tracked_paths(), {LOCK_PATH})
+
+                  phase("camera_xctest")
                   result = work / "Camera.xcresult"
                   selectors = tuple("-only-testing:RunnerTests/" + name for name in METHODS)
                   run("xcodebuild", "test", "-workspace", "Runner.xcworkspace", "-scheme", "Runner",
@@ -237,15 +381,20 @@ jobs:
                       "-parallel-testing-enabled", "NO", *selectors, "CODE_SIGNING_ALLOWED=NO",
                       cwd=ios, timeout=900)
 
-                  status = "exact_xcresult_receipts"
+                  phase("exact_xcresult_receipts")
                   summary = json.loads(run("xcrun", "xcresulttool", "get", "test-results", "summary",
                                            "--path", str(result), timeout=25, output=True))
                   record = json.loads(run("xcrun", "xcresulttool", "get", "test-results", "tests",
                                           "--path", str(result), timeout=25, output=True))
                   tests_pass(summary, record)
+                  assert digest(lock.read_bytes()) == digest(manifest.read_bytes()) == THIN_LOCK
+                  guard_tree(tracked_paths(), {LOCK_PATH})
                   passed = True
-              except Exception:
-                  print("QA stopped: " + status, flush=True)
+              except Exception as error:
+                  elapsed = min(2100, max(0, int(time.monotonic() - phase_started)))
+                  print(f"QA stopped: {status} [{reason(error)}, {elapsed}s]", flush=True)
+                  if isinstance(error, TrackedDrift):
+                      print(f"Tracked paths changed: {error.count}; categories: " + ",".join(error.categories), flush=True)
               finally:
                   if sim:
                       try:

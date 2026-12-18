@@ -772,6 +772,76 @@ class ProviderProfile {
   }
 }
 
+/// Semantic settings domain identifiers decoupled from kernel-specific
+/// namespace names.
+enum SettingsDomain {
+  defaultModel,
+  presetRegistry,
+  permissions,
+  conversation,
+  theme,
+  chatDisplay,
+  locale,
+  accountOptions,
+  sessionTelemetry,
+  webSearch,
+  mcpManager,
+  subagent,
+  subagentModelSelection,
+  agentLoop,
+  shellSandbox,
+  multiProviderRegistry,
+  builtinOfficialProvider,
+  builtinAccountProvider,
+  builtinCommandCodeProvider,
+}
+
+/// Semantic UI category for settings modules (used for icons & visual grouping).
+enum SettingsNamespaceCategory {
+  model,
+  sandbox,
+  permission,
+  subagent,
+  preset,
+  web,
+  mcp,
+  appearance,
+  chat,
+  general,
+}
+
+/// Kernel-agnostic entry describing a dynamically loaded runtime module.
+@immutable
+class RuntimeDynamicModuleEntry {
+  const RuntimeDynamicModuleEntry({
+    required this.id,
+    required this.name,
+    required this.status,
+    this.description = '',
+    this.agentId = '',
+  });
+
+  final String id;
+  final String name;
+  final String status;
+  final String description;
+  final String agentId;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RuntimeDynamicModuleEntry &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          status == other.status &&
+          description == other.description &&
+          agentId == other.agentId;
+
+  @override
+  int get hashCode => Object.hash(id, name, status, description, agentId);
+}
+
 /// Encoded settings mutation plan produced by [ProviderCodecPort].
 @immutable
 class ProviderSavePatch {
@@ -795,6 +865,22 @@ class ProviderSavePatch {
 
   bool get hasChanges =>
       (replaceNamespace && replacementValue != null) || mutationOps.isNotEmpty;
+}
+
+/// Encoded provider removal plan produced by [ProviderCodecPort].
+@immutable
+class ProviderDeletePatch {
+  const ProviderDeletePatch({
+    required this.targetNamespace,
+    required this.replacementValue,
+    this.changed = false,
+    this.removedCredentialEnvRef = '',
+  });
+
+  final String targetNamespace;
+  final Map<String, dynamic> replacementValue;
+  final bool changed;
+  final String removedCredentialEnvRef;
 }
 
 dynamic _deepCopyFormValue(dynamic src) {

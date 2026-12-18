@@ -70,9 +70,10 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
     return sid.length > 16 ? '${sid.substring(0, 14)}…' : sid;
   }
 
-  String _interactionSummary(PendingInteraction item) {
+  String _interactionSummary(PendingInteraction item, AgentKernelPort kernel) {
     final p = item.payload;
-    if (item.kind == 'user_questions') {
+    final kind = kernel.classifyInteractionKind(item.kind);
+    if (kind == InteractionKind.userQuestions) {
       final qs = p['questions'];
       if (qs is List && qs.isNotEmpty && qs.first is Map) {
         final qMap = qs.first as Map;
@@ -82,10 +83,17 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
       }
       return (p['title'] ?? p['prompt'] ?? '助手正在等待你的回答').toString();
     }
-    if (item.kind == 'cordis_run') {
-      final name = (p['pluginName'] ?? p['name'] ?? '动态插件').toString();
-      final reason = (p['summary'] ?? p['reason'] ?? '请求运行动态插件').toString();
-      return '$name · $reason';
+    if (kind == InteractionKind.runtimeModuleApproval) {
+      final approval = kernel.decodeRuntimeModuleApproval(
+        interactionId: item.id,
+        wireKind: item.kind,
+        payload: p,
+        defaultModuleName: '动态插件',
+        defaultSummary: '请求运行动态插件',
+      );
+      if (approval != null) {
+        return '${approval.moduleName} · ${approval.summary}';
+      }
     }
     final args = p['args'] is Map ? p['args'] as Map : (p['input'] is Map ? p['input'] as Map : null);
     final cmd = (p['command'] ?? args?['command'] ?? args?['cmd'])?.toString().trim();
@@ -147,6 +155,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
       ),
     );
     final fullState = ref.read(appProvider);
+    final kernel = fullState.kernel;
     final sessionTitles = <String, String>{
       for (final s in fullState.sessions) s.id: s.title,
     };
@@ -161,10 +170,10 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
       (item) => !widget.backgroundOnly || !ctrl.interactionInCurrentChat(item),
     );
     final approvals = pending
-        .where((i) => i.kind != 'user_questions')
+        .where((i) => kernel.classifyInteractionKind(i.kind) != InteractionKind.userQuestions)
         .toList(growable: false);
     final questions = pending
-        .where((i) => i.kind == 'user_questions')
+        .where((i) => kernel.classifyInteractionKind(i.kind) == InteractionKind.userQuestions)
         .toList(growable: false);
     final failedJobs = fullState.failedJobs;
     final unsentItems = fullState.unsentOutboxForActiveHost;
@@ -309,7 +318,9 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
               builder: (_) {
                 final busy = _busyInteractionIds.contains(item.id);
                 final expanded = _expandedInteractionIds.contains(item.id);
-                final summary = _interactionSummary(item);
+                final isRuntimeModule =
+                    kernel.classifyInteractionKind(item.kind) == InteractionKind.runtimeModuleApproval;
+                final summary = _interactionSummary(item, kernel);
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: GrassBagFresnelGlassSurface(
@@ -323,7 +334,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                         Row(
                           children: [
                             Icon(
-                              item.kind == 'cordis_run'
+                              isRuntimeModule
                                   ? CupertinoIcons.cube_fill
                                   : CupertinoIcons.shield_lefthalf_fill,
                               size: 14,
@@ -394,8 +405,8 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                               summary,
                               maxLines: expanded ? null : 3,
                               overflow: expanded ? TextOverflow.visible : TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: item.kind == 'cordis_run' ? null : 'monospace',
+                                style: TextStyle(
+                                fontFamily: isRuntimeModule ? null : 'monospace',
                                 fontSize: 12,
                                 height: 1.38,
                                 color: t.text,
@@ -461,7 +472,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      _interactionSummary(item),
+                      _interactionSummary(item, kernel),
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text),

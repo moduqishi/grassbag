@@ -11,8 +11,9 @@ import '../features/presets_manager_page.dart';
 import '../sdui/schemastery_form.dart';
 import 'model_config_view.dart';
 
-/// Build live dynamic schema option map from connected DSH host metadata.
+/// Build live dynamic schema option map from connected host metadata.
 Map<String, List<SchemaDynamicOption>> buildDynamicSchemaOptions(GrassBagAppState state) {
+  final settingsPort = state.kernel.settingsPort;
   final out = <String, List<SchemaDynamicOption>>{};
   for (final e in state.dshDynamicOptions.entries) {
     out[e.key] = [
@@ -20,15 +21,19 @@ Map<String, List<SchemaDynamicOption>> buildDynamicSchemaOptions(GrassBagAppStat
         SchemaDynamicOption(value: o.value, label: o.label, description: o.description),
     ];
   }
-  if (!out.containsKey('permission.defaultPreset') && state.effectivePermissionTiers.isNotEmpty) {
-    out['permission.defaultPreset'] = [
+  final permKey =
+      settingsPort.dynamicOptionKey(SettingsDomain.permissions, 'defaultPreset');
+  if (!out.containsKey(permKey) && state.effectivePermissionTiers.isNotEmpty) {
+    out[permKey] = [
       for (final p in state.effectivePermissionTiers)
         if (p.id != 'auto')
           SchemaDynamicOption(value: p.id, label: p.name, description: p.desc),
     ];
   }
-  if (!out.containsKey('agent-preset-registry.selectedDefault') && state.presets.isNotEmpty) {
-    out['agent-preset-registry.selectedDefault'] = [
+  final presetKey = settingsPort.dynamicOptionKey(
+      SettingsDomain.presetRegistry, 'selectedDefault');
+  if (!out.containsKey(presetKey) && state.presets.isNotEmpty) {
+    out[presetKey] = [
       for (final p in state.presets)
         SchemaDynamicOption(value: p.id, label: p.name, description: p.desc),
     ];
@@ -96,6 +101,7 @@ void showDshNamespaceEditorSheet(
         final liveNs = currentNs ?? ns;
         return SchemasteryForm(
           ownsViewport: nativeViewport,
+          kernel: state.kernel,
           namespaceId: liveNs.ns,
           secretPaths: liveNs.secrets,
           schema: liveNs.schema,
@@ -119,11 +125,14 @@ void showDshNamespaceEditorSheet(
             if (latest.revision != (editedRevision ?? liveNs.revision)) {
               return '配置已在其他位置更新。请复制当前修改后重新打开，避免覆盖较新的设置。';
             }
-            final ops = computeSchemasteryMutationOps(
-              liveNs.value,
-              vals,
-              secretPaths: liveNs.secrets.toSet(),
-            );
+            final ops = [
+              for (final op in current.kernel.schemaNormalizer.computeMutationOps(
+                liveNs.value,
+                vals,
+                secretPaths: liveNs.secrets.toSet(),
+              ))
+                op.toWireMap(),
+            ];
             if (ops.isEmpty) {
               isDirty = false;
               ctrl.showToast('配置未发生变化', tone: ToastTone.info);
@@ -224,7 +233,7 @@ class _SearchableProviderCredentialsBodyState
               showVisualProviderEditorSheet(
                 navCtx,
                 providerId: '',
-                settingsNs: 'llm-pi-ai',
+                settingsNs: st.kernel.providerCodec.multiProviderNamespace,
                 initialDisplayName: '',
                 initialBaseUrl: '',
                 initialEnvRef: '',
@@ -306,12 +315,14 @@ class _SearchableProviderCredentialsBodyState
                   ),
                   onTap: () {
                     final navCtx = Navigator.of(context, rootNavigator: true).context;
-                    final piAiNs = st.effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-                    final providersMap = piAiNs != null && piAiNs.value['providers'] is Map
-                        ? piAiNs.value['providers'] as Map
-                        : const {};
-                    final piCfg = providersMap[p.id] is Map ? providersMap[p.id] as Map : null;
-                    final proto = resolveProviderApiProtocol(
+                    final codec = st.kernel.providerCodec;
+                    final piAiNs = st.effectiveDshNamespaces
+                        .where((n) => n.ns == codec.multiProviderNamespace)
+                        .firstOrNull;
+                    final piCfg = piAiNs != null
+                        ? codec.extractProviderEntry(piAiNs.value, p.id)
+                        : null;
+                    final proto = codec.resolveApiProtocol(
                       explicit: piCfg?['api']?.toString() ?? p.description,
                       providerId: p.id,
                       baseUrl: p.baseUrl,

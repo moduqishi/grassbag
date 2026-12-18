@@ -93,6 +93,8 @@ class DshAuthPolicy implements KernelAuthPolicy {
       final value = m.group(2)!;
       final scrubbed = value.replaceAllMapped(_cookiePairPattern, (pair) {
         final name = pair.group(1)!;
+        final rawVal = pair.group(2)!;
+        if (rawVal.startsWith('[REDACTED')) return pair.group(0)!;
         if (!isSensitiveCookieName(name)) return pair.group(0)!;
         return '$name=$replacement';
       });

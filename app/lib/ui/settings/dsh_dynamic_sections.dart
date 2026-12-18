@@ -76,9 +76,8 @@ class _DshOfflineBannerCard extends StatelessWidget {
   }
 }
 
-/// DSH General & Conversation Settings Page (`general` manifest section — mirrors
-/// `@deepseek-ai/dsh-client-ui-settings-general`, `ui-chat`, `ui-conversation`,
-/// `permission`, `agent-preset-registry`, and `session-log-deepseek`).
+/// General & Conversation Settings Page (`general` manifest section, driven by
+/// [KernelSettingsPort] semantic domains).
 class DshGeneralSettingsView extends ConsumerWidget {
   const DshGeneralSettingsView({super.key});
 
@@ -106,15 +105,20 @@ class DshGeneralSettingsView extends ConsumerWidget {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final settingsPort = state.kernel.settingsPort;
+    final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
-    final sessionLogNs = nsMap['session-log-deepseek'];
-    final presetRegistryNs = nsMap['agent-preset-registry'];
+    final sessionLogNsKey =
+        settingsPort.namespaceFor(SettingsDomain.sessionTelemetry);
+    final sessionLogNs = nsMap[sessionLogNsKey];
+    final presetRegistryNs =
+        nsMap[settingsPort.namespaceFor(SettingsDomain.presetRegistry)];
     final sessionLogEnabled = sessionLogNs?.value['enabled'] == true;
     final permTiers = state.effectivePermissionTiers.where((o) => o.id != 'auto').toList(growable: false);
     final defaultPermId = _effectiveDefaultPermissionId(state, nsMap);
 
     final convNamespaces = [
-      for (final id in const ['ui-chat', 'ui-conversation', 'ui-theme', 'locale', 'ui-settings-account'])
+      for (final id in settingsPort.conversationSectionNamespaces)
         if (nsMap.containsKey(id)) nsMap[id]!,
     ];
 
@@ -244,13 +248,13 @@ class DshGeneralSettingsView extends ConsumerWidget {
               for (final ns in convNamespaces)
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
-                    icon: _iconForNs(ns.ns),
+                    icon: _iconForNs(ns.ns, settingsPort),
                     color: t.primary,
                     size: 30,
                     iconSize: 14,
                   ),
                   title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w500, color: t.text)),
-                  subtitle: Text(_summarizeNamespaceValue(ns)),
+                  subtitle: Text(_summarizeNamespaceValue(ns, normalizer)),
                   showChevron: true,
                   onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
                 ),
@@ -360,7 +364,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   tier: state.glassTier,
                   activeColor: t.ok,
                   onChanged: sessionLogNs.writable && state.isDshConnected
-                      ? (v) => ctrl.patchDshNamespace('session-log-deepseek', {'enabled': v})
+                      ? (v) => ctrl.patchDshNamespace(sessionLogNsKey, {'enabled': v})
                       : null,
                 ),
               ),
@@ -418,16 +422,20 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final settingsPort = state.kernel.settingsPort;
+    final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
-    final webNs = nsMap['web'];
+    final webNsKey = settingsPort.namespaceFor(SettingsDomain.webSearch);
+    final webNs = nsMap[webNsKey];
 
     final extraWebNs = <DshSettingsNamespace>[
       for (final id in widget.namespaces)
-        if (id != 'web' && nsMap.containsKey(id)) nsMap[id]!,
+        if (id != webNsKey && nsMap.containsKey(id)) nsMap[id]!,
     ];
     if (extraWebNs.isEmpty) {
       for (final ns in state.effectiveDshNamespaces) {
-        if (ns.ns.startsWith('web-') && !extraWebNs.any((e) => e.ns == ns.ns)) {
+        if (settingsPort.isWebExtensionNamespace(ns.ns) &&
+            !extraWebNs.any((e) => e.ns == ns.ns)) {
           extraWebNs.add(ns);
         }
       }
@@ -466,6 +474,7 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
           if (webNs != null) ...[
             SchemasteryForm(
               key: ValueKey('${state.activeHostId}:${webNs.ns}'),
+              kernel: state.kernel,
               namespaceId: webNs.ns,
               secretPaths: webNs.secrets,
               schema: webNs.schema,
@@ -485,11 +494,14 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
                 }
               },
               onSubmit: (vals) async {
-                final ops = computeSchemasteryMutationOps(
-                  webNs.value,
-                  vals,
-                  secretPaths: webNs.secrets.toSet(),
-                );
+                final ops = [
+                  for (final op in normalizer.computeMutationOps(
+                    webNs.value,
+                    vals,
+                    secretPaths: webNs.secrets.toSet(),
+                  ))
+                    op.toWireMap(),
+                ];
                 if (ops.isEmpty) {
                   ctrl.showToast('配置未发生变化', tone: ToastTone.info);
                   return null;
@@ -513,7 +525,7 @@ class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsV
                       iconSize: 15,
                     ),
                     title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                    subtitle: Text(_summarizeNamespaceValue(ns)),
+                    subtitle: Text(_summarizeNamespaceValue(ns, normalizer)),
                     showChevron: true,
                     onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
                   ),
@@ -547,10 +559,12 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
+    final settingsPort = state.kernel.settingsPort;
+    final normalizer = state.kernel.schemaNormalizer;
     final nsMap = {for (final n in state.effectiveDshNamespaces) n.ns: n};
     final targetIds = namespaces.isNotEmpty
         ? namespaces
-        : const ['subagent', 'subagent-model-selection-settings', 'agent-loop', 'bash-sandbox'];
+        : settingsPort.agentRuntimeSectionNamespaces;
     final items = [for (final id in targetIds) if (nsMap.containsKey(id)) nsMap[id]!];
 
     if (items.isEmpty) {
@@ -577,13 +591,13 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
             for (final ns in items)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
-                  icon: _iconForNs(ns.ns),
+                  icon: _iconForNs(ns.ns, settingsPort),
                   color: t.isDark ? const Color(0xFF4AC885) : t.ok,
                   size: 34,
                   iconSize: 16,
                 ),
                 title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                subtitle: Text(_summarizeNamespaceValue(ns)),
+                subtitle: Text(_summarizeNamespaceValue(ns, normalizer)),
                 showChevron: true,
                 onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
               ),
@@ -594,8 +608,8 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
   }
 }
 
-/// DSH MCP Servers Management Page (`mcp` manifest section):
-/// Live runtime server cards with Probe/Restart + inline recursive `mcp-manager` editor!
+/// MCP Servers Management Page (`mcp` manifest section):
+/// Live runtime server cards with Probe/Restart + inline recursive MCP editor.
 class DshMcpSettingsView extends ConsumerStatefulWidget {
   const DshMcpSettingsView({super.key});
 
@@ -798,7 +812,10 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final mcpNs = state.effectiveDshNamespaces.where((n) => n.ns == 'mcp-manager').firstOrNull;
+    final settingsPort = state.kernel.settingsPort;
+    final normalizer = state.kernel.schemaNormalizer;
+    final mcpNsKey = settingsPort.namespaceFor(SettingsDomain.mcpManager);
+    final mcpNs = state.effectiveDshNamespaces.where((n) => n.ns == mcpNsKey).firstOrNull;
 
     if (!state.isDshConnected && mcpNs == null && state.mcpServers.isEmpty) {
       return GrassBagEmptyStateCard(
@@ -898,6 +915,7 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
           if (mcpNs != null)
             SchemasteryForm(
               key: ValueKey('${state.activeHostId}:${mcpNs.ns}'),
+              kernel: state.kernel,
               namespaceId: mcpNs.ns,
               secretPaths: mcpNs.secrets,
               schema: mcpNs.schema,
@@ -915,11 +933,14 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                 }
               },
               onSubmit: (vals) async {
-                final ops = computeSchemasteryMutationOps(
-                  mcpNs.value,
-                  vals,
-                  secretPaths: mcpNs.secrets.toSet(),
-                );
+                final ops = [
+                  for (final op in normalizer.computeMutationOps(
+                    mcpNs.value,
+                    vals,
+                    secretPaths: mcpNs.secrets.toSet(),
+                  ))
+                    op.toWireMap(),
+                ];
                 if (ops.isEmpty) {
                   ctrl.showToast('配置未发生变化', tone: ToastTone.info);
                   return null;
@@ -937,7 +958,7 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
             GrassBagEmptyStateCard(
               icon: CupertinoIcons.antenna_radiowaves_left_right,
               title: '当前主机未启用 MCP 管理插件',
-              subtitle: '在插件中心启用 mcp-manager 后即可在此添加 stdio / HTTP MCP 服务。',
+              subtitle: settingsPort.formatMcpPluginDisabledHint(),
               actionLabel: '打开插件中心',
               actionIcon: CupertinoIcons.square_stack_3d_up,
               onAction: () => Navigator.of(context).push(
@@ -1021,7 +1042,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
                     iconSize: 15,
                   ),
                   title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                  subtitle: Text(_summarizeNamespaceValue(ns)),
+                  subtitle: Text(_summarizeNamespaceValue(ns, state.kernel.schemaNormalizer)),
                   showChevron: true,
                   onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
                 ),
@@ -1198,13 +1219,13 @@ void showAllRawNamespacesSheet(BuildContext context, WidgetRef ref) {
                     for (final ns in list)
                       GrassBagListTile(
                         leading: GrassBagSquircleIcon(
-                          icon: _iconForNs(ns.ns),
+                          icon: _iconForNs(ns.ns, state.kernel.settingsPort),
                           color: t.primary,
                           size: 30,
                           iconSize: 14,
                         ),
                         title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w500, color: t.text)),
-                        subtitle: Text('${ns.ns} · ${_summarizeNamespaceValue(ns)}'),
+                        subtitle: Text('${ns.ns} · ${_summarizeNamespaceValue(ns, state.kernel.schemaNormalizer)}'),
                         showChevron: true,
                         onTap: () => showDshNamespaceEditorSheet(ctx, ref, ns),
                       ),
@@ -1366,17 +1387,22 @@ class RecentErrorsDiagnosticsCard extends StatelessWidget {
   }
 }
 
-IconData _iconForNs(String ns) {
-  if (ns.contains('model') || ns.startsWith('llm-')) return CupertinoIcons.sparkles;
-  if (ns.contains('sandbox') || ns.contains('bash')) return CupertinoIcons.chevron_left_slash_chevron_right;
-  if (ns.contains('permission')) return CupertinoIcons.shield_lefthalf_fill;
-  if (ns.contains('subagent') || ns.contains('loop')) return CupertinoIcons.person_2_fill;
-  if (ns.contains('preset')) return CupertinoIcons.compass_fill;
-  if (ns.contains('web')) return CupertinoIcons.globe;
-  if (ns.contains('mcp')) return CupertinoIcons.antenna_radiowaves_left_right;
-  if (ns.contains('theme') || ns.contains('locale')) return CupertinoIcons.paintbrush_fill;
-  if (ns.contains('chat') || ns.contains('conversation')) return CupertinoIcons.chat_bubble_2_fill;
-  return CupertinoIcons.slider_horizontal_3;
+IconData _iconForNs(String ns, KernelSettingsPort settingsPort) {
+  return switch (settingsPort.classifyNamespaceCategory(ns)) {
+    SettingsNamespaceCategory.model => CupertinoIcons.sparkles,
+    SettingsNamespaceCategory.sandbox =>
+      CupertinoIcons.chevron_left_slash_chevron_right,
+    SettingsNamespaceCategory.permission =>
+      CupertinoIcons.shield_lefthalf_fill,
+    SettingsNamespaceCategory.subagent => CupertinoIcons.person_2_fill,
+    SettingsNamespaceCategory.preset => CupertinoIcons.compass_fill,
+    SettingsNamespaceCategory.web => CupertinoIcons.globe,
+    SettingsNamespaceCategory.mcp =>
+      CupertinoIcons.antenna_radiowaves_left_right,
+    SettingsNamespaceCategory.appearance => CupertinoIcons.paintbrush_fill,
+    SettingsNamespaceCategory.chat => CupertinoIcons.chat_bubble_2_fill,
+    SettingsNamespaceCategory.general => CupertinoIcons.slider_horizontal_3,
+  };
 }
 
 final RegExp _secretKeyRe = RegExp(
@@ -1384,14 +1410,17 @@ final RegExp _secretKeyRe = RegExp(
   caseSensitive: false,
 );
 
-String _summarizeNamespaceValue(DshSettingsNamespace ns) {
+String _summarizeNamespaceValue(
+  DshSettingsNamespace ns,
+  SchemaNormalizerPort normalizer,
+) {
   if (ns.value.isEmpty) return ns.subtitle;
   final secretKeys = ns.secrets.toSet();
   final bits = <String>[];
   for (final e in ns.value.entries) {
     if (bits.length >= 3) break;
     final key = e.key;
-    final label = kDshFieldCatalog[key]?.$1 ?? key;
+    final label = normalizer.resolveFieldTitle(key);
     final isSecret = secretKeys.contains(key) ||
         secretKeys.any((p) => p.startsWith('$key.')) ||
         (_secretKeyRe.hasMatch(key) && !key.toLowerCase().endsWith('env'));
@@ -1405,7 +1434,7 @@ String _summarizeNamespaceValue(DshSettingsNamespace ns) {
     } else if (v is bool) {
       bits.add('$label: ${v ? '开' : '关'}');
     } else if (v != null && v.toString().isNotEmpty) {
-      final str = kDshOptionLabels[v.toString()] ?? v.toString();
+      final str = normalizer.resolveOptionLabel(v);
       bits.add('$label: $str');
     }
   }

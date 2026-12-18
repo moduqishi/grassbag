@@ -9,7 +9,7 @@ import 'native_bridge.dart';
 ///
 /// Guarantees:
 /// - Never emits raw Bearer tokens, auth/API keys, URL secret query parameters,
-///   session/auth cookies (`dsh-auth*`, `gbridge-lan-auth*`, `session=`, `token=`),
+///   kernel session/auth cookies (delegated to [KernelAuthPolicy]),
 ///   or user credentials embedded in URLs.
 /// - Zero-trace guard for temporary/ephemeral chats: never reads chat message
 ///   bodies, temporary workspace paths, or ephemeral session IDs from state, and
@@ -72,6 +72,7 @@ class DiagnosticsReportBuilder {
           raw,
           ephemeralPaths: scrubPaths,
           ephemeralSessionIds: scrubIds,
+          authPolicy: state.kernel.authPolicy,
         );
 
     final buf = StringBuffer();
@@ -532,37 +533,6 @@ class DiagnosticsRedactor {
     caseSensitive: false,
   );
 
-  // Named GrassBag/DSH cookies anywhere in logs or headers.
-  static final RegExp _namedAuthCookieRe = RegExp(
-    r'''\b(dsh-auth[A-Za-z0-9_-]*|gbridge-lan-auth[A-Za-z0-9_-]*)=([^;\s"'`<>},]+)''',
-    caseSensitive: false,
-  );
-
-  // Cookie / Set-Cookie header lines (captures the header value to redact sensitive cookie pairs).
-  static final RegExp _cookieHeaderLineRe = RegExp(
-    r'''(["']?(?:Set-)?Cookie["']?\s*:\s*["']?)([^\r\n"']+)''',
-    caseSensitive: false,
-  );
-
-  static final RegExp _cookiePairRe = RegExp(
-    r'''([^=;\s]+)=([^;\s"'`<>},]+)''',
-  );
-
-  static const Set<String> _safeCookieAttributes = {
-    'path',
-    'domain',
-    'expires',
-    'max-age',
-    'samesite',
-    'priority',
-    'partitioned',
-  };
-
-  static final RegExp _sensitiveCookieNameRe = RegExp(
-    r'(?:^dsh-auth|^gbridge-lan-auth|session|token|auth|secret|key|jwt|csrf|sid|pass)',
-    caseSensitive: false,
-  );
-
   // URL userinfo: `https://user:pass@host`
   static final RegExp _urlUserInfoRe = RegExp(
     r'''(\b(?:https?|wss?)://)([^/\s:@"'`<>]+:[^/\s@"'`<>]+)@''',
@@ -618,6 +588,7 @@ class DiagnosticsRedactor {
     Iterable<String> ephemeralPaths = const [],
     Iterable<String> ephemeralSessionIds = const [],
     bool maskPublicIps = true,
+    KernelAuthPolicy? authPolicy,
   }) {
     if (input.isEmpty) return input;
     var out = input;
@@ -668,27 +639,12 @@ class DiagnosticsRedactor {
       (m) => '${m.group(1)}[REDACTED_TOKEN]',
     );
 
-    // 5. Cookies (`dsh-auth*`, `gbridge-lan-auth*`, Cookie/Set-Cookie headers).
-    out = out.replaceAllMapped(
-      _namedAuthCookieRe,
-      (m) => '${m.group(1)}=[REDACTED_COOKIE]',
+    // 5. Sensitive session & auth cookies delegated to active KernelAuthPolicy.
+    final resolvedAuthPolicy = authPolicy ?? kDefaultAgentKernel.authPolicy;
+    out = resolvedAuthPolicy.redactSensitiveCookies(
+      out,
+      replacement: '[REDACTED_COOKIE]',
     );
-    out = out.replaceAllMapped(_cookieHeaderLineRe, (m) {
-      final prefix = m.group(1)!;
-      final value = m.group(2)!;
-      final scrubbedValue = value.replaceAllMapped(_cookiePairRe, (pair) {
-        final name = pair.group(1)!;
-        final rawVal = pair.group(2)!;
-        if (rawVal.startsWith('[REDACTED')) return pair.group(0)!;
-        final lower = name.toLowerCase();
-        if (_safeCookieAttributes.contains(lower)) return pair.group(0)!;
-        if (_sensitiveCookieNameRe.hasMatch(lower)) {
-          return '$name=[REDACTED_COOKIE]';
-        }
-        return pair.group(0)!;
-      });
-      return '$prefix$scrubbedValue';
-    });
 
     // 6. URL userinfo & sensitive query parameters.
     out = out.replaceAllMapped(

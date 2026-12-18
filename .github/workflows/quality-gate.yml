@@ -141,6 +141,7 @@ jobs:
         working-directory: app
         run: |
           flutter pub get
+          # 覆盖 R5 既有 16 项 + R6/R7 增补 11 项（共 27 项纯离线、零 Golden、零外网依赖核心回归单测套件）
           flutter test \
             test/kernel_adapter_decoupling_test.dart \
             test/dsh_provider_diff_patch_test.dart \
@@ -157,4 +158,15 @@ jobs:
             test/command_palette_test.dart \
             test/state_lifecycle_and_git_race_test.dart \
             test/network_isolation_test.dart \
-            test/shell_search_and_composer_leak_test.dart
+            test/shell_search_and_composer_leak_test.dart \
+            test/mini_app_storage_sharding_test.dart \
+            test/mini_app_hardening_r6_test.dart \
+            test/mini_app_preview_push_test.dart \
+            test/mini_app_ai_workflow_and_skills_test.dart \
+            test/mini_app_theme_test.dart \
+            test/mini_app_surface_theme_test.dart \
+            test/mini_app_modern_components_test.dart \
+            test/web_liquid_glass_engine_test.dart \
+            test/subagent_topology_tree_test.dart \
+            test/workspace_search_pane_test.dart \
+            test/ipad_local_runtime_download_contract_test.dart

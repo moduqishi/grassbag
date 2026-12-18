@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -26,20 +26,22 @@ function loadArchiveInspector() {
 
 const execFileAsync = promisify(execFile);
 
-function assertContainedWorkspacePath(baseDir, requestedPath) {
-  const realBase = safeRealpath(baseDir);
+export function assertContainedWorkspacePath(baseDir, requestedPath) {
+  // Security boundary check: always resolve live realpaths without touching SAFE_REALPATH_CACHE
+  // so symlink swaps cannot bypass containment during any cache TTL window (TOCTOU).
+  const realBase = resolveRealpathUncached(baseDir);
   if (!realBase) {
     throw new GbridgeError(400, 'gbridge/validation_error', 'workspace base directory could not be resolved');
   }
   const cleanRel = typeof requestedPath === 'string' && requestedPath.trim() ? requestedPath.trim() : '.';
   const candidate = isAbsolute(cleanRel) ? resolve(cleanRel) : resolve(realBase, cleanRel);
-  // Check both lexical resolution and symlink-resolved target when it exists.
+  // Check both lexical resolution and live symlink-resolved target.
   const relLex = relative(realBase, candidate);
   if (relLex === '..' || relLex.startsWith('..' + sep) || isAbsolute(relLex)) {
     throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested path escapes workspace root');
   }
-  const realTarget = safeRealpath(candidate);
-  if (realTarget !== realBase && !realTarget.startsWith(realBase + sep)) {
+  const realTarget = resolveRealpathUncached(candidate);
+  if (!realTarget || (realTarget !== realBase && !realTarget.startsWith(realBase + sep))) {
     throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'resolved symlink escapes workspace root');
   }
   return { realBase, fullPath: realTarget };
@@ -60,6 +62,45 @@ const SAFE_REALPATH_CACHE = new Map(); // abs -> { ts, value }
 const SAFE_REALPATH_TTL_MS = 10_000;
 const SAFE_REALPATH_MAX = 512;
 
+function resolveRealpathUncached(p, depth = 0) {
+  const expanded = expandHomePath(p);
+  if (!expanded) return '';
+  const abs = resolve(expanded);
+  try {
+    return realpathSync(abs);
+  } catch (err) {
+    if (err?.code === 'ELOOP') return '';
+    // Walk up until the deepest existing ancestor (or dangling symlink) is resolved so non-existent
+    // paths beneath an escaping symlink cannot bypass containment checks.
+    const trailing = [];
+    let cur = abs;
+    while (true) {
+      if (depth < 16) {
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            const linkTarget = readlinkSync(cur);
+            const nextBase = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cur), linkTarget);
+            const nextPath = trailing.length > 0 ? join(nextBase, ...trailing) : nextBase;
+            return resolveRealpathUncached(nextPath, depth + 1);
+          }
+        } catch {
+          // Entry does not exist; keep walking up to parent.
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      trailing.unshift(basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = realpathSync(cur);
+        return join(realAncestor, ...trailing);
+      } catch (_ancestorMissing) {
+        // Keep walking up until an existing ancestor directory is found.
+      }
+    }
+  }
+}
+
 function safeRealpath(p) {
   const expanded = expandHomePath(p);
   if (!expanded) return '';
@@ -69,29 +110,7 @@ function safeRealpath(p) {
   if (cached && (now - cached.ts) < SAFE_REALPATH_TTL_MS) {
     return cached.value;
   }
-  let resolved;
-  try {
-    resolved = realpathSync(abs);
-  } catch {
-    // Walk up until the deepest existing ancestor is realpath'd so non-existent paths beneath
-    // a symlink pointing outside the workspace root cannot bypass containment checks.
-    const trailing = [];
-    let cur = abs;
-    resolved = abs;
-    while (true) {
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      trailing.unshift(basename(cur));
-      cur = parent;
-      try {
-        const realAncestor = realpathSync(cur);
-        resolved = join(realAncestor, ...trailing);
-        break;
-      } catch (_ancestorMissing) {
-        // Keep walking up until an existing ancestor directory is found.
-      }
-    }
-  }
+  const resolved = resolveRealpathUncached(abs) || abs;
   if (SAFE_REALPATH_CACHE.size >= SAFE_REALPATH_MAX) {
     const firstKey = SAFE_REALPATH_CACHE.keys().next().value;
     if (firstKey !== undefined) SAFE_REALPATH_CACHE.delete(firstKey);
@@ -930,7 +949,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }
 
   async function assertAllowedBrowsePath(targetPath, peer) {
-    const realTarget = safeRealpath(targetPath || homedir());
+    const realTarget = resolveRealpathUncached(targetPath || homedir());
     if (!realTarget) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'directory path could not be resolved');
     }
@@ -1031,7 +1050,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
     let sid = querySessionId || null;
     const requestedPath = isFilesystemPath(idParam) ? expandHomePath(idParam) : null;
-    const requestedReal = requestedPath ? safeRealpath(requestedPath) : null;
+    const requestedReal = requestedPath ? resolveRealpathUncached(requestedPath) : null;
     if (requestedReal && isBareFilesystemRoot(requestedReal)) {
       return { sid: null, dirPath: null };
     }

@@ -90,7 +90,7 @@ static void *gb_nodemobile_thread_main(void *ctx) {
 - (gb_node_start_fn)resolveNodeStartSymbol {
   if (_resolvedEntry != NULL) return _resolvedEntry;
   NSOperatingSystemVersion ver = NSProcessInfo.processInfo.operatingSystemVersion;
-  if (ver.majorVersion < 17) {
+  if (ver.majorVersion < gb_minimum_mobile_os_major) {
     return NULL;
   }
   void *sym = dlsym(RTLD_DEFAULT, "node_start");
@@ -163,6 +163,12 @@ static void *gb_nodemobile_thread_main(void *ctx) {
             (long)self.minimumOSMajor, (long)ver.majorVersion, (long)ver.minorVersion];
   }
   if ([code isEqualToString:@"host_unavailable"]) {
+    [_lock lock];
+    NSString *loadErr = _lastLoadError;
+    [_lock unlock];
+    if (loadErr.length > 0) {
+      return [NSString stringWithFormat:@"NodeMobile.framework 加载失败：%@", loadErr];
+    }
     return @"当前安装包不含可用的本机运行组件。";
   }
   return nil;

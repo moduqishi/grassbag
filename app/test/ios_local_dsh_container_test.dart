@@ -54,8 +54,38 @@ void main() {
     expect(bridge.supportsInAppSelfUpdate, isFalse);
     expect(
       ManagedHost.defaultLocalContainerEnv(),
+      'NodeMobile 24 (轻量模式)',
+    );
+    expect(
+      ManagedHost.defaultLocalContainerEnv(ishAvailable: true),
       'Alpine 3.21 aarch64 (iSH) · NodeMobile 24',
     );
+  });
+
+  test('NativeRuntimeStatus parses ishAvailable with legacy executorMode fallback', () {
+    final explicitFalse = NativeRuntimeStatus.fromMap(<String, Object?>{
+      'executorMode': 'ish+nodemobile',
+      'ishAvailable': false,
+    });
+    expect(explicitFalse.ishAvailable, isFalse);
+
+    final explicitTrue = NativeRuntimeStatus.fromMap(<String, Object?>{
+      'executorMode': 'nodemobile-only',
+      'ishAvailable': true,
+    });
+    expect(explicitTrue.ishAvailable, isTrue);
+
+    final legacyLite = NativeRuntimeStatus.fromMap(<String, Object?>{
+      'executorMode': 'nodemobile-only',
+    });
+    expect(legacyLite.ishAvailable, isFalse);
+
+    final legacyDefault = NativeRuntimeStatus.fromMap(<String, Object?>{
+      'executorMode': 'proot',
+    });
+    expect(legacyDefault.ishAvailable, isTrue);
+    expect(legacyDefault.copyWith(ishAvailable: false).ishAvailable, isFalse);
+    expect(legacyDefault, isNot(equals(legacyDefault.copyWith(ishAvailable: false))));
   });
 
   test('getRuntimeStatus(forRebuild: true) accepts iOS 64-hex rebuildToken across bundled and remote quotes', () async {

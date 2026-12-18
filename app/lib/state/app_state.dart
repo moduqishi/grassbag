@@ -437,10 +437,14 @@ class ManagedHost {
     return RegExp(r'\d').hasMatch(trimmed) ? trimmed : null;
   }
 
-  static String defaultLocalContainerEnv() {
+  static String defaultLocalContainerEnv({bool ishAvailable = false}) {
     final native = GrassBagNativeBridge.instance;
     if (native.isMacOsNative) return 'macOS（检测中）';
-    if (native.isIosNative) return 'Alpine 3.21 aarch64 (iSH) · NodeMobile 24';
+    if (native.isIosNative) {
+      return ishAvailable
+          ? 'Alpine 3.21 aarch64 (iSH) · NodeMobile 24'
+          : 'NodeMobile 24 (轻量模式)';
+    }
     if (kIsWeb) return 'Web 浏览器';
     return 'Ubuntu 24.04.5 · Node 24.22.3';
   }
@@ -6780,6 +6784,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final token = evt.data['bridgeToken']?.toString() ?? '';
           final dshVer = evt.data['dshVersion']?.toString() ?? '';
           final execMode = evt.data['executorMode']?.toString() ?? '';
+          final rawIshAvailable = evt.data['ishAvailable'];
+          final bool? ishAvailable = rawIshAvailable is bool
+              ? rawIshAvailable
+              : (execMode.isNotEmpty ? execMode != 'nodemobile-only' : null);
           final udsReady = evt.data['udsReady'] != false;
           // Invalidate any stale in-flight `getRuntimeStatus()` snapshot from before `engine_ready`.
           _nativeStatusSeq++;
@@ -6802,6 +6810,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               bridgeToken: token.isNotEmpty ? token : state.nativeRuntimeStatus.bridgeToken,
               dshVersion: dshVer.isNotEmpty ? dshVer : state.nativeRuntimeStatus.dshVersion,
               executorMode: execMode.isNotEmpty ? execMode : state.nativeRuntimeStatus.executorMode,
+              ishAvailable: ishAvailable ?? state.nativeRuntimeStatus.ishAvailable,
             ),
           );
           if (!state.nativeRuntimeStatus.containerExtracted ||
@@ -19064,7 +19073,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (state.activeHost.isLocal) {
           state = state.copyWith(engineLogs: logs);
         }
-        final distroLabel = native.isIosNative ? 'Alpine + NodeMobile' : 'Ubuntu';
+        final distroLabel = native.isIosNative
+            ? (state.nativeRuntimeStatus.ishAvailable ? 'Alpine + NodeMobile' : 'NodeMobile')
+            : 'Ubuntu';
         showToast(
           res['ok'] == true ? '本机 $distroLabel + $_kernelName 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
           tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
@@ -19159,8 +19170,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final coreEpoch = _bootstrapCoreEpoch;
       bool sameOwner() => mounted && coreEpoch == _bootstrapCoreEpoch &&
           !state.coreUpdateBlocksContainerMaintenance;
-      final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
-      showToast('正在保留 /root 重建 $distro 容器…', tone: ToastTone.info);
+      final rebuildTarget = native.isIosNative
+          ? (state.nativeRuntimeStatus.ishAvailable ? 'Alpine 容器' : 'NodeMobile 运行时')
+          : 'Ubuntu 容器';
+      showToast('正在保留 /root 重建 $rebuildTarget…', tone: ToastTone.info);
       final isLocalActive = state.activeHost.isLocal;
       final gen = isLocalActive ? ++_hostConnectGen : null;
       _userStoppedLocalEngine = false;
@@ -19203,10 +19216,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (idx < 0 || state.containerToolkits[idx].installed || state.containerToolkits[idx].installing) return;
     final item = state.containerToolkits[idx];
     final native = GrassBagNativeBridge.instance;
-    final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
+    final hasIosIsh = state.nativeRuntimeStatus.ishAvailable;
+    final distro = native.isIosNative ? (hasIosIsh ? 'Alpine' : 'NodeMobile') : 'Ubuntu';
     final pkgMgr = native.isIosNative ? 'apk' : 'apt';
     if (!native.supportsMobileContainer) {
       showToast('容器工具链扩展仅适用于移动端本机内置 Linux 容器', tone: ToastTone.info);
+      return;
+    }
+    if (native.isIosNative && !hasIosIsh) {
+      showToast('当前版本为轻量化模式（已默认关闭 iSH），暂不支持安装本机容器工具链', tone: ToastTone.warn);
       return;
     }
     if (!state.nativeRuntimeStatus.containerExtracted) {

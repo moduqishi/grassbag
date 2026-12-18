@@ -1185,8 +1185,17 @@ class _RenderWebBackdropHost extends RenderRepaintBoundary {
     }
     if (node is TransformLayer) {
       final transform = node.transform;
+      final offset = node.offset;
       if (transform != null) {
-        owned.add(builder.pushTransform(transform.storage));
+        final effective = offset != Offset.zero
+            ? (Matrix4.translationValues(offset.dx, offset.dy, 0.0)
+                ..multiply(transform))
+            : transform;
+        owned.add(builder.pushTransform(effective.storage));
+        _emitChildrenIntoIsolatedScene(node, builder, owned);
+        builder.pop();
+      } else if (offset != Offset.zero) {
+        owned.add(builder.pushOffset(offset.dx, offset.dy));
         _emitChildrenIntoIsolatedScene(node, builder, owned);
         builder.pop();
       } else {
@@ -1323,7 +1332,14 @@ class _RenderWebBackdropHost extends RenderRepaintBoundary {
       final first = node.firstChild;
       if (first == null) return;
       final mat = Matrix4.identity();
-      node.applyTransform(first, mat);
+      try {
+        if (node.getLastTransform() == null && node.unlinkedOffset == null) {
+          return;
+        }
+        node.applyTransform(first, mat);
+      } catch (_) {
+        return;
+      }
       owned.add(builder.pushTransform(mat.storage));
       _emitChildrenIntoIsolatedScene(node, builder, owned);
       builder.pop();

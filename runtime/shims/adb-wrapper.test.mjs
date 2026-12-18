@@ -163,3 +163,150 @@ test('adb-wrapper refuses to show fake shizuku-local device and fails fast when 
     },
   );
 });
+
+test('adb-wrapper strips standard adb shell leading options (-n, -T, -t, -x, -e, --) before bridging to Shizuku', async () => {
+  const executedCmds = [];
+  await withMockDroidServer(
+    (payload) => {
+      if (payload.action === 'adb_status') {
+        return { ok: true, shizukuAuthorized: true, adbConnected: false };
+      }
+      if (payload.action === 'adb_exec') {
+        executedCmds.push(payload.args);
+        return { ok: true, stdout: 'OK\n', stderr: '', exitCode: 0 };
+      }
+      return { ok: false };
+    },
+    async ({ dir, sock }) => {
+      const fakeAdb = join(dir, 'fake-adb');
+      writeFileSync(
+        fakeAdb,
+        '#!/usr/bin/env sh\nif [ "$1" = "devices" ]; then\n  printf "List of devices attached\\n\\n"\n  exit 0\nfi\nprintf "SHOULD_NOT_CALL_REAL_ADB\\n" >&2\nexit 1\n',
+      );
+      chmodSync(fakeAdb, 0o755);
+
+      const env = {
+        ...process.env,
+        HOME: dir,
+        GRASSBAG_REAL_ADB_BIN: fakeAdb,
+        DROID_BRIDGE_SOCKET: sock,
+        DROID_BRIDGE_TOKEN: 'test-droid-tok',
+      };
+
+      const r1 = await execFileAsync(
+        process.execPath,
+        [WRAPPER_PATH, 'shell', '-n', 'pm', 'list', 'packages'],
+        { env },
+      );
+      assert.equal(r1.stdout, 'OK\n');
+
+      const r2 = await execFileAsync(
+        process.execPath,
+        [WRAPPER_PATH, 'shell', '-T', '-e', 'none', 'echo', '-n', 'hello'],
+        { env },
+      );
+      assert.equal(r2.stdout, 'OK\n');
+
+      const r3 = await execFileAsync(
+        process.execPath,
+        [WRAPPER_PATH, 'shell', '-nTx', '-e~', '--', 'sh', '-c', 'echo ok'],
+        { env },
+      );
+      assert.equal(r3.stdout, 'OK\n');
+
+      const r4 = await execFileAsync(
+        process.execPath,
+        [WRAPPER_PATH, '-s', 'shizuku-local', 'shell', '-n', '-t', 'uname -a'],
+        { env },
+      );
+      assert.equal(r4.stdout, 'OK\n');
+
+      assert.deepEqual(executedCmds, [
+        ['pm list packages'],
+        ['echo -n hello'],
+        ["sh -c 'echo ok'"],
+        ['uname -a'],
+      ]);
+    },
+  );
+});
+
+test('adb-wrapper fails with Shizuku bridge error on shizuku-local timeout or disconnect without falling back to real adb', async () => {
+  const { existsSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'gb-adb-timeout-'));
+  const sock = join(dir, 'droid.sock');
+  const realAdbMarker = join(dir, 'real-adb-called');
+  let mode = 'timeout';
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (payload.action === 'adb_status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, shizukuAuthorized: true, adbConnected: false }));
+        return;
+      }
+      if (payload.action === 'adb_exec') {
+        if (mode === 'disconnect') {
+          req.socket.destroy();
+          return;
+        }
+        // Hold open until client times out; timer is unref'd so server closes cleanly.
+        setTimeout(() => {
+          if (!res.destroyed) res.end();
+        }, 5000).unref?.();
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(sock, resolve));
+  try {
+    const fakeAdb = join(dir, 'fake-adb');
+    writeFileSync(
+      fakeAdb,
+      `#!/usr/bin/env sh\necho "$*" > ${JSON.stringify(realAdbMarker)}\nprintf "error: device shizuku-local not found\\n" >&2\nexit 1\n`,
+    );
+    chmodSync(fakeAdb, 0o755);
+
+    const env = {
+      ...process.env,
+      HOME: dir,
+      GRASSBAG_REAL_ADB_BIN: fakeAdb,
+      DROID_BRIDGE_SOCKET: sock,
+      DROID_BRIDGE_TOKEN: 'test-droid-tok',
+      GRASSBAG_ADB_EXEC_TIMEOUT_MS: '200',
+    };
+
+    // 1. Bridge timeout on `-s shizuku-local`
+    mode = 'timeout';
+    await assert.rejects(
+      execFileAsync(process.execPath, [WRAPPER_PATH, '-s', 'shizuku-local', 'shell', 'id'], { env }),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Shizuku 桥接执行超时或连接中断/);
+        assert.doesNotMatch(err.stderr, /device shizuku-local not found/);
+        return true;
+      },
+    );
+    assert.equal(existsSync(realAdbMarker), false, 'must NOT fall back to real /usr/bin/adb -s shizuku-local on timeout');
+
+    // 2. Bridge abrupt disconnect on `-s shizuku-local`
+    mode = 'disconnect';
+    await assert.rejects(
+      execFileAsync(process.execPath, [WRAPPER_PATH, '-s', 'shizuku-local', 'shell', '-n', 'id'], { env }),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Shizuku 桥接执行超时或连接中断/);
+        assert.doesNotMatch(err.stderr, /device shizuku-local not found/);
+        return true;
+      },
+    );
+    assert.equal(existsSync(realAdbMarker), false, 'must NOT fall back to real /usr/bin/adb -s shizuku-local on disconnect');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

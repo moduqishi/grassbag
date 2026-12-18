@@ -8,6 +8,7 @@ import '../data/grassbag_storage.dart';
 import '../services/native_bridge.dart';
 import 'mini_app_home.dart';
 import 'mini_app_import_plan.dart';
+import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
 import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
@@ -46,9 +47,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
     return null;
   }
 
-  Future<void> ensureLoaded({bool force = false}) async {
-    if (_loaded && !force) return;
-    final rawList = await GrassBagStorage.instance.loadCustomMiniApps();
+  void _applyLoadedApps(List<Map<String, dynamic>> rawList) {
     final parsed = <GbMiniAppPackage>[];
     for (final map in rawList) {
       try {
@@ -58,36 +57,102 @@ class GbMiniAppRegistry extends ChangeNotifier {
         }
       } catch (_) {}
     }
-    if (_loaded && !force) return;
     _customApps = parsed;
     _loaded = true;
     notifyListeners();
   }
 
+  Future<void> ensureLoaded({bool force = false}) async {
+    if (_loaded && !force) return;
+    if (force) {
+      // Wait for all pending/in-flight writes so a forced reload never reads
+      // stale storage and clobbers a newly saved custom mini-app.
+      while (true) {
+        while (_writes != null) {
+          await _writes;
+        }
+        final writeEpoch = _writeSeq;
+        final rawList = await GrassBagStorage.instance.loadCustomMiniApps();
+        if (_writes == null && _writeSeq == writeEpoch) {
+          _applyLoadedApps(rawList);
+          return;
+        }
+      }
+    }
+    final rawList = await GrassBagStorage.instance.loadCustomMiniApps();
+    if (_loaded) return;
+    _applyLoadedApps(rawList);
+  }
+
   // Serialize read-modify-write across incoming files, the IDE and AI RPCs.
   // Do not mutate the in-memory catalog until storage acknowledged the batch.
   Future<void>? _writes;
+  int _writeSeq = 0;
   final _previous = <String, ({GbMiniAppPackage package, int units})>{};
 
   Future<T> _write<T>(Future<T> Function() body) async {
     final pending = _writes;
     final done = Completer<void>();
     _writes = done.future;
+    _writeSeq++;
     try {
       if (pending != null) await pending;
       await ensureLoaded();
       return await body();
     } finally {
+      _writeSeq++;
       if (identical(_writes, done.future)) _writes = null;
       done.complete();
     }
   }
 
-  Future<void> _persist(List<GbMiniAppPackage> next) async {
-    await GrassBagStorage.instance.saveCustomMiniApps(
-      [for (final app in next) app.toJson()],
+  Future<void> _persistUpsert(
+    GbMiniAppPackage changed,
+    Map<String, dynamic> changedJson,
+    List<GbMiniAppPackage> next,
+  ) async {
+    await GrassBagStorage.instance.upsertCustomMiniAppShards(
+      changedAppsJson: <String, Map<String, dynamic>>{changed.id: changedJson},
+      orderedIds: <String>[for (final app in next) app.id],
+      fallbackAllAppsJson: () => <Map<String, dynamic>>[
+        for (final app in next) app.id == changed.id ? changedJson : app.toJson(),
+      ],
     );
     _customApps = next;
+  }
+
+  Future<void> _persistBatch(
+    List<GbMiniAppPackage> added,
+    List<GbMiniAppPackage> next,
+  ) async {
+    final addedJson = <String, Map<String, dynamic>>{
+      for (final app in added) app.id: app.toJson(),
+    };
+    await GrassBagStorage.instance.upsertCustomMiniAppShards(
+      changedAppsJson: addedJson,
+      orderedIds: <String>[for (final app in next) app.id],
+      fallbackAllAppsJson: () => <Map<String, dynamic>>[
+        for (final app in next) addedJson[app.id] ?? app.toJson(),
+      ],
+    );
+    _customApps = next;
+  }
+
+  Future<void> _persistDelete(String deletedId, List<GbMiniAppPackage> next) async {
+    await GrassBagStorage.instance.deleteCustomMiniAppShard(
+      appId: deletedId,
+      orderedIds: <String>[for (final app in next) app.id],
+      fallbackAllAppsJson: () => <Map<String, dynamic>>[
+        for (final app in next) app.toJson(),
+      ],
+    );
+    _customApps = next;
+  }
+
+  Future<void> _safeCleanup(Future<void> Function() step) async {
+    try {
+      await step();
+    } catch (_) {}
   }
 
   static const importPrefix = 'gb-import-';
@@ -115,6 +180,41 @@ class GbMiniAppRegistry extends ChangeNotifier {
     return a.runtimeType == b.runtimeType && a == b;
   }
 
+  static bool _samePackageContent(Map<String, dynamic> a, Map<String, dynamic> b) {
+    final aLen = a.length - (a.containsKey('updatedAtMs') ? 1 : 0);
+    final bLen = b.length - (b.containsKey('updatedAtMs') ? 1 : 0);
+    if (aLen != bLen) return false;
+    for (final entry in a.entries) {
+      if (entry.key == 'updatedAtMs') continue;
+      if (!b.containsKey(entry.key) || !_sameContent(entry.value, b[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static int _estimateJsonUnits(Object? value) {
+    if (value == null) return 4;
+    if (value is String) return value.length + 2;
+    if (value is num) return value.toString().length;
+    if (value is bool) return value ? 4 : 5;
+    if (value is Map) {
+      var units = 2;
+      for (final entry in value.entries) {
+        units += entry.key.toString().length + 4 + _estimateJsonUnits(entry.value);
+      }
+      return units;
+    }
+    if (value is Iterable) {
+      var units = 2;
+      for (final item in value) {
+        units += 1 + _estimateJsonUnits(item);
+      }
+      return units;
+    }
+    return 8;
+  }
+
   /// One in-memory source revision per project. The entire snapshot (even
   /// declarative pages with no files) counts toward the 8 Mi code-unit limit.
   /// This does not snapshot runtime state or permission grants.
@@ -140,19 +240,20 @@ class GbMiniAppRegistry extends ChangeNotifier {
           ? {...package.scriptingMeta, '_gbAiReview': true}
           : package.scriptingMeta,
     );
-    final oldContent = old == null || old.builtIn ? null : (old.toJson()..remove('updatedAtMs'));
-    final changed =
-        oldContent != null && !_sameContent(oldContent, stamped.toJson()..remove('updatedAtMs'));
+    final stampedJson = stamped.toJson();
+    final oldJson = old == null || old.builtIn ? null : old.toJson();
+    final changed = oldJson != null && !_samePackageContent(oldJson, stampedJson);
     // A desktop entry authorizes one exact installed revision. A user saving
     // without any content change has not created a new revision or approved a
     // new program. Keep the current object and its existing tickets untouched.
     if (keepUnchangedHomeRevision && !changed && old != null && MiniAppHome.eligible(old)) return;
-    final snapshotUnits = changed ? jsonEncode(oldContent).length : null;
-    await _persist([
+    final snapshotUnits = changed ? _estimateJsonUnits(oldJson) : null;
+    final next = <GbMiniAppPackage>[
       stamped,
       for (final a in _customApps)
-        if (a.id != stamped.id) a
-    ]);
+        if (a.id != stamped.id) a,
+    ];
+    await _persistUpsert(stamped, stampedJson, next);
     if (old != null && old.isScripting && !old.builtIn && !old.importedCopy) {
       unawaited(GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(old.id)));
     }
@@ -186,12 +287,36 @@ class GbMiniAppRegistry extends ChangeNotifier {
   Future<void> deleteCustomApp(String id) => _write(() async {
         final next = _customApps.where((a) => a.id != id).toList(growable: false);
         if (next.length == _customApps.length) return;
-        await _persist(next);
+        await _persistDelete(id, next);
         _previous.remove(id);
-        await GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(id));
-        await GrassBagStorage.instance.clearMiniAppState(id);
-        await GrassBagStorage.instance.clearMiniAppKv(id);
-        await GbMiniAppPermissionManager.instance.revokeAll(id);
+        await _safeCleanup(
+          () => GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(id)),
+        );
+        await _safeCleanup(() => GrassBagStorage.instance.clearMiniAppState(id));
+        await _safeCleanup(() => GrassBagStorage.instance.clearMiniAppKv(id));
+        await _safeCleanup(() => GbMiniAppPermissionManager.instance.revokeAll(id));
+        await _safeCleanup(() async {
+          final kcKey = 'gb_miniapp_kc_$id';
+          final native = GrassBagNativeBridge.instance;
+          if (!native.hasNativeChannel ||
+              native.isPluginVerified ||
+              GrassBagStorage.isLiveNativeRuntime) {
+            await native.deleteSecret(kcKey);
+          } else {
+            await GrassBagStorage.instance.deleteWebSecret(kcKey);
+          }
+        });
+        await _safeCleanup(() async {
+          final sandbox = MiniAppFileSandbox(id);
+          if (sandbox.existsSync(sandbox.rootPath)) {
+            final entries = sandbox.listContentsSync(sandbox.rootPath);
+            for (final entry in entries) {
+              try {
+                sandbox.removeSync('${sandbox.rootPath}/$entry');
+              } catch (_) {}
+            }
+          }
+        });
         notifyListeners();
       });
 
@@ -232,8 +357,18 @@ class GbMiniAppRegistry extends ChangeNotifier {
   /// Only the rows and local names the user saw can be committed. Never
   /// silently recalculate the alias or install over a stale source comparison.
   Future<List<GbMiniAppPackage>?> installSelection(MiniAppImportPlan plan, Set<int> selected,
-      {required bool Function() stillCurrent}) {
-    final rows = [for (final i in selected) plan.items[i]];
+      {required bool Function() stillCurrent}) async {
+    if (selected.isEmpty) {
+      throw ArgumentError.value(selected, 'selected', '至少需要选择一个有效导入项');
+    }
+    final count = plan.items.length;
+    final rows = <MiniAppImportItem>[];
+    for (final i in selected) {
+      if (i < 0 || i >= count) {
+        throw RangeError.index(i, plan.items, 'selected', '导入选择下标越界');
+      }
+      rows.add(plan.items[i]);
+    }
     return _write<List<GbMiniAppPackage>?>(() async {
       if (!stillCurrent() || !plan.matches(allApps)) return null;
       return _installCopies(rows);
@@ -254,7 +389,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       ));
     }
-    await _persist([...installed, ..._customApps]);
+    await _persistBatch(installed, [...installed, ..._customApps]);
     notifyListeners();
     return installed;
   }
@@ -281,7 +416,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
           files: Map<String, String>.of(source.files),
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
         );
-        await _persist([copy, ..._customApps]);
+        await _persistUpsert(copy, copy.toJson(), [copy, ..._customApps]);
         notifyListeners();
         return copy;
       });
@@ -290,6 +425,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
   void resetForTest() {
     _loaded = false;
     _writes = null;
+    _writeSeq = 0;
     _previous.clear();
     _customApps = const [];
   }

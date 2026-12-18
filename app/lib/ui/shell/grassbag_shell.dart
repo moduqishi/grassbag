@@ -3831,34 +3831,30 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                             message: shellSlice.isEmptyChat
                                                 ? '点击管理主机 · 长按快速切换'
                                                 : '对话操作菜单（搜索 / 大纲 / 重命名 / 导出）',
-                                            child: _ShellOpticalGlassOverlay(
-                                              isPill: true,
-                                              accent: shellSlice.isTemporaryChat ? t.dusk : t.primaryHi,
-                                              child: GrassBagGlassPillButton(
-                                                key: _titlePillKey,
-                                                tier: shellSlice.glassTier,
-                                                height: 44,
-                                                useOwnLayer: false,
-                                                padding: EdgeInsets.symmetric(
-                                                  horizontal: barBox.maxWidth < 350 ? 10 : 14,
-                                                ),
-                                                onTap: shellSlice.isEmptyChat
-                                                    ? () {
-                                                        _dismissKeyboardAndPopovers();
-                                                        showHostQuickSheet(
-                                                          context,
-                                                          ref,
-                                                          onOpenHostSettings: () => _openSettings(
-                                                            initialSection: SettingsSection.hosts,
-                                                          ),
-                                                        );
-                                                      }
-                                                    : () {
-                                                        _dismissKeyboardAndPopovers();
-                                                        _openSessionTitleAction();
-                                                      },
-                                                child: pillContent,
+                                            child: GrassBagGlassPillButton(
+                                              key: _titlePillKey,
+                                              tier: shellSlice.glassTier,
+                                              height: 44,
+                                              useOwnLayer: false,
+                                              padding: EdgeInsets.symmetric(
+                                                horizontal: barBox.maxWidth < 350 ? 10 : 14,
                                               ),
+                                              onTap: shellSlice.isEmptyChat
+                                                  ? () {
+                                                      _dismissKeyboardAndPopovers();
+                                                      showHostQuickSheet(
+                                                        context,
+                                                        ref,
+                                                        onOpenHostSettings: () => _openSettings(
+                                                          initialSection: SettingsSection.hosts,
+                                                        ),
+                                                      );
+                                                    }
+                                                  : () {
+                                                      _dismissKeyboardAndPopovers();
+                                                      _openSessionTitleAction();
+                                                    },
+                                              child: pillContent,
                                             ),
                                           );
                                           return GrassBagGlassLongPressTrigger(
@@ -3908,31 +3904,27 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                   tier: shellSlice.glassTier,
                                                   onTap: () {},
                                                 ),
-                                                child: _ShellOpticalGlassOverlay(
-                                                  isCircle: true,
-                                                  accent: t.primaryHi,
-                                                  child: GrassBagGlassCircleButton(
-                                                    key: ValueKey('top-left-$isTab'),
-                                                    icon: (isTab || GrassBagAppleNativeUi.isMacOs)
-                                                        ? CupertinoIcons.sidebar_left
-                                                        : CupertinoIcons.line_horizontal_3,
-                                                    iconSize: 20.5,
-                                                    useOwnLayer: false,
-                                                    tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
-                                                    tier: shellSlice.glassTier,
-                                                    onTap: () {
-                                                      _dismissKeyboardAndPopovers();
-                                                      if (isTab) {
-                                                        if (!canDualPane &&
-                                                            shellSlice.tabletWorkbenchOpen) {
-                                                          ctrl.setTabletWorkbenchOpen(false);
-                                                        }
-                                                        ctrl.setTabletSidebarOpen(true);
-                                                      } else {
-                                                        _openPhoneDrawer();
+                                                child: GrassBagGlassCircleButton(
+                                                  key: ValueKey('top-left-$isTab'),
+                                                  icon: (isTab || GrassBagAppleNativeUi.isMacOs)
+                                                      ? CupertinoIcons.sidebar_left
+                                                      : CupertinoIcons.line_horizontal_3,
+                                                  iconSize: 20.5,
+                                                  useOwnLayer: false,
+                                                  tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
+                                                  tier: shellSlice.glassTier,
+                                                  onTap: () {
+                                                    _dismissKeyboardAndPopovers();
+                                                    if (isTab) {
+                                                      if (!canDualPane &&
+                                                          shellSlice.tabletWorkbenchOpen) {
+                                                        ctrl.setTabletWorkbenchOpen(false);
                                                       }
-                                                    },
-                                                  ),
+                                                      ctrl.setTabletSidebarOpen(true);
+                                                    } else {
+                                                      _openPhoneDrawer();
+                                                    }
+                                                  },
                                                 ),
                                               ),
                                               const Positioned(
@@ -4049,30 +4041,26 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                               tier: shellSlice.glassTier,
                                               onTap: () {},
                                             ),
-                                            child: _ShellOpticalGlassOverlay(
-                                              isCircle: true,
-                                              accent: t.primaryHi,
-                                              child: GrassBagGlassCircleButton(
-                                                key: ValueKey('top-right-$isTab'),
-                                                icon: isTab
-                                                    ? CupertinoIcons.sidebar_right
-                                                    : CupertinoIcons.square_pencil,
-                                                iconSize: 20.0,
-                                                useOwnLayer: false,
-                                                tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
-                                                tier: shellSlice.glassTier,
-                                                onTap: () {
-                                                  _dismissKeyboardAndPopovers();
-                                                  if (isTab) {
-                                                    if (!canDualPane && shellSlice.tabletSidebarOpen) {
-                                                      ctrl.setTabletSidebarOpen(false);
-                                                    }
-                                                    ctrl.setTabletWorkbenchOpen(true);
-                                                  } else {
-                                                    _requestStartNewChat();
+                                            child: GrassBagGlassCircleButton(
+                                              key: ValueKey('top-right-$isTab'),
+                                              icon: isTab
+                                                  ? CupertinoIcons.sidebar_right
+                                                  : CupertinoIcons.square_pencil,
+                                              iconSize: 20.0,
+                                              useOwnLayer: false,
+                                              tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
+                                              tier: shellSlice.glassTier,
+                                              onTap: () {
+                                                _dismissKeyboardAndPopovers();
+                                                if (isTab) {
+                                                  if (!canDualPane && shellSlice.tabletSidebarOpen) {
+                                                    ctrl.setTabletSidebarOpen(false);
                                                   }
-                                                },
-                                              ),
+                                                  ctrl.setTabletWorkbenchOpen(true);
+                                                } else {
+                                                  _requestStartNewChat();
+                                                }
+                                              },
                                             ),
                                           ),
                                         ),
@@ -8149,8 +8137,8 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
   }
 }
 
-/// Luminous concentric host status dot for the floating top navigation capsule:
-/// soft translucent outer halo ring cradling the crisp [GrassBagStatusDot] core.
+/// Restrained host status dot for the floating top navigation capsule:
+/// soft flat translucent outer ring cradling the crisp [GrassBagStatusDot] core.
 class _HeaderStatusHaloDot extends StatelessWidget {
   const _HeaderStatusHaloDot({
     required this.color,
@@ -8173,30 +8161,21 @@ class _HeaderStatusHaloDot extends StatelessWidget {
       pulsing: pulsing,
     );
     if (!showHalo) return core;
-    final outerSize = size + 6.0;
+    final outerSize = size + 5.0;
     return Container(
       width: outerSize,
       height: outerSize,
       alignment: Alignment.center,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        gradient: RadialGradient(
-          colors: [
-            color.withValues(alpha: isDark ? 0.32 : 0.22),
-            color.withValues(alpha: isDark ? 0.10 : 0.06),
-          ],
-        ),
-        border: Border.all(
-          color: color.withValues(alpha: isDark ? 0.28 : 0.18),
-          width: 0.5,
-        ),
+        color: color.withValues(alpha: isDark ? 0.20 : 0.15),
       ),
       child: core,
     );
   }
 }
 
-/// Feather-light translucent Apple Liquid Glass mode micro-badge for the top host capsule.
+/// Clean flat modern iOS 27 mode micro-badge for the top host capsule (zero glossy rim).
 class _HeaderHostModeBadge extends StatelessWidget {
   const _HeaderHostModeBadge({
     required this.label,
@@ -8214,22 +8193,8 @@ class _HeaderHostModeBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
       decoration: ShapeDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Color.lerp(accent, Colors.white, isDark ? 0.18 : 0.25)!
-                .withValues(alpha: isDark ? 0.24 : 0.14),
-            accent.withValues(alpha: isDark ? 0.12 : 0.07),
-          ],
-        ),
-        shape: StadiumBorder(
-          side: BorderSide(
-            color: Color.lerp(accent, Colors.white, isDark ? 0.24 : 0.35)!
-                .withValues(alpha: isDark ? 0.38 : 0.28),
-            width: 0.55,
-          ),
-        ),
+        color: accent.withValues(alpha: isDark ? 0.16 : 0.11),
+        shape: const StadiumBorder(),
       ),
       child: Text(
         label,
@@ -8246,137 +8211,6 @@ class _HeaderHostModeBadge extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Optical Apple iOS 26/27 specular Fresnel rim & curved top-edge liquid meniscus
-/// overlay shared across top floating navigation pills, circular glass buttons, and
-/// floating status banners (zero gray wireframe, zero dirty drop shadows).
-class _ShellOpticalGlassOverlay extends StatelessWidget {
-  const _ShellOpticalGlassOverlay({
-    required this.child,
-    this.isPill = false,
-    this.isCircle = false,
-    required this.accent,
-  });
-
-  final Widget child;
-  final bool isPill;
-  final bool isCircle;
-  final Color accent;
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = GrassBagTokens.of(context).isDark;
-    return CustomPaint(
-      foregroundPainter: _ShellOpticalSpecularRimPainter(
-        isDark: isDark,
-        isPill: isPill,
-        isCircle: isCircle,
-        accent: accent,
-      ),
-      child: child,
-    );
-  }
-}
-
-class _ShellOpticalSpecularRimPainter extends CustomPainter {
-  const _ShellOpticalSpecularRimPainter({
-    required this.isDark,
-    required this.isPill,
-    required this.isCircle,
-    required this.accent,
-  });
-
-  final bool isDark;
-  final bool isPill;
-  final bool isCircle;
-  final Color accent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 1.0 || size.height <= 1.0) return;
-    final rect = Offset.zero & size;
-    final side = (size.width + size.height) * 0.5;
-    final diagRect = Rect.fromCenter(center: rect.center, width: side, height: side);
-    final ShapeBorder shape = isCircle ? const CircleBorder() : const StadiumBorder();
-
-    // Curved top-edge liquid meniscus specular catchlight
-    final clipPath = shape.getOuterPath(rect);
-    canvas.save();
-    canvas.clipPath(clipPath);
-    final sheenH = math.min(size.height * 0.36, 15.0);
-    final sheenRect = Rect.fromLTWH(0, 0, size.width, sheenH);
-    canvas.drawRect(
-      sheenRect,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.white.withValues(alpha: isDark ? 0.14 : 0.56),
-            Colors.white.withValues(alpha: isDark ? 0.025 : 0.12),
-            Colors.transparent,
-          ],
-          stops: const [0.0, 0.45, 1.0],
-        ).createShader(sheenRect),
-    );
-    canvas.restore();
-
-    if (!isDark) {
-      final outerPath = shape.getOuterPath(rect.deflate(0.3));
-      canvas.drawPath(
-        outerPath,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.6
-          ..shader = LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              const Color(0xFF164870).withValues(alpha: 0.13),
-              const Color(0xFF164870).withValues(alpha: 0.07),
-            ],
-          ).createShader(diagRect),
-      );
-    }
-
-    final rimPath = shape.getOuterPath(rect.deflate(isDark ? 0.45 : 0.85));
-    final coolIce = Color.lerp(Colors.white, accent, isDark ? 0.24 : 0.08)!;
-    final colors = isDark
-        ? [
-            coolIce.withValues(alpha: 0.36),
-            coolIce.withValues(alpha: 0.15),
-            Colors.white.withValues(alpha: 0.025),
-            Colors.white.withValues(alpha: 0.03),
-            coolIce.withValues(alpha: 0.15),
-          ]
-        : [
-            Colors.white.withValues(alpha: 0.96),
-            const Color(0xFFEAF5FF).withValues(alpha: 0.72),
-            Colors.white.withValues(alpha: 0.16),
-            Colors.white.withValues(alpha: 0.28),
-            const Color(0xFFE0F1FF).withValues(alpha: 0.56),
-          ];
-    canvas.drawPath(
-      rimPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = isDark ? 0.9 : 1.05
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: colors,
-          stops: const [0.0, 0.24, 0.50, 0.78, 1.0],
-        ).createShader(diagRect),
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _ShellOpticalSpecularRimPainter oldDelegate) =>
-      oldDelegate.isDark != isDark ||
-      oldDelegate.isPill != isPill ||
-      oldDelegate.isCircle != isCircle ||
-      oldDelegate.accent != accent;
 }
 
 /// Single-line title text with pure-Alpha `ShaderMask(BlendMode.dstIn)` trailing edge fade
@@ -8916,54 +8750,46 @@ class _BackgroundApprovalBannerPillState
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Flexible(
-                      child: _ShellOpticalGlassOverlay(
-                        isPill: true,
-                        accent: t.warn,
-                        child: GrassBagGlassPillButton(
-                          tier: widget.tier,
-                          height: 36,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              GrassBagStatusDot(color: t.warn, pulsing: true, size: 7),
-                              const SizedBox(width: 7),
-                              Flexible(
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 210),
-                                  child: Text(
-                                    '「${bgPending.title}」有新请求 · 前往处理',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: t.warn,
-                                    ),
+                      child: GrassBagGlassPillButton(
+                        tier: widget.tier,
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GrassBagStatusDot(color: t.warn, pulsing: true, size: 7),
+                            const SizedBox(width: 7),
+                            Flexible(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 210),
+                                child: Text(
+                                  '「${bgPending.title}」有新请求 · 前往处理',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.warn,
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 4),
-                              Icon(CupertinoIcons.chevron_right, size: 11.5, color: t.warn),
-                            ],
-                          ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(CupertinoIcons.chevron_right, size: 11.5, color: t.warn),
+                          ],
                         ),
                       ),
                     ),
                     const SizedBox(width: 6),
-                    _ShellOpticalGlassOverlay(
-                      isCircle: true,
-                      accent: t.primaryHi,
-                      child: GrassBagGlassCircleButton(
-                        tier: widget.tier,
-                        size: 36,
-                        iconSize: 13,
-                        icon: CupertinoIcons.xmark,
-                        iconColor: t.text2,
-                        tooltip: '暂不提示',
-                        onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
-                      ),
+                    GrassBagGlassCircleButton(
+                      tier: widget.tier,
+                      size: 36,
+                      iconSize: 13,
+                      icon: CupertinoIcons.xmark,
+                      iconColor: t.text2,
+                      tooltip: '暂不提示',
+                      onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
                     ),
                   ],
                 ),

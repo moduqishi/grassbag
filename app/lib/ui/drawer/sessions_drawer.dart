@@ -1031,27 +1031,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   vertical: isDocked ? 5 : 6,
                                 ),
                           decoration: ShapeDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [
-                                Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.08 : 0.12)!,
-                                t.primary,
-                              ],
-                            ),
-                            shape: StadiumBorder(
-                              side: BorderSide(
-                                color: Colors.white.withValues(alpha: t.isDark ? 0.30 : 0.44),
-                                width: 0.65,
-                              ),
-                            ),
-                            shadows: [
-                              BoxShadow(
-                                color: t.primary.withValues(alpha: t.isDark ? 0.24 : 0.16),
-                                blurRadius: 7,
-                                offset: const Offset(0, 2),
-                              ),
-                            ],
+                            color: t.primary,
+                            shape: const StadiumBorder(),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -2117,24 +2098,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (!isFirstGroup)
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(28, 13, 28, 3),
-                              child: Container(
-                                height: 0.5,
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    colors: [
-                                      Colors.transparent,
-                                      (t.isDark ? Colors.white : t.primary)
-                                          .withValues(alpha: t.isDark ? 0.09 : 0.08),
-                                      Colors.transparent,
-                                    ],
-                                    stops: const [0.0, 0.5, 1.0],
-                                  ),
-                                ),
-                              ),
-                            ),
+                          if (!isFirstGroup) const SizedBox(height: 12),
                           GrassBagSpringTap(
                             pressedScale: 0.985,
                             enablePointerGlow: false,
@@ -2237,23 +2201,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                     ),
                                   ),
                                   Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 7.0, vertical: 2.0),
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
                                     decoration: ShapeDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topLeft,
-                                        end: Alignment.bottomRight,
-                                        colors: item.hasActiveSession
-                                            ? [
-                                                t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14),
-                                                t.primary.withValues(alpha: t.isDark ? 0.11 : 0.07),
-                                              ]
-                                            : [
-                                                (t.isDark ? Colors.white : t.primary)
-                                                    .withValues(alpha: t.isDark ? 0.08 : 0.06),
-                                                (t.isDark ? Colors.white : t.primary)
-                                                    .withValues(alpha: t.isDark ? 0.04 : 0.03),
-                                              ],
-                                      ),
+                                      color: item.hasActiveSession
+                                          ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
+                                          : (t.isDark
+                                              ? Colors.white.withValues(alpha: 0.07)
+                                              : const Color(0xFF0F2236).withValues(alpha: 0.05)),
                                       shape: const StadiumBorder(),
                                     ),
                                     child: Text(
@@ -2444,26 +2398,18 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           clipBehavior: Clip.none,
                           children: [
                             Container(
-                              width: 36,
-                              height: 36,
+                              width: 34,
+                              height: 34,
                               alignment: Alignment.center,
                               decoration: ShapeDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: [
-                                    Color.lerp(t.primary, Colors.white, t.isDark ? 0.16 : 0.25)!
-                                        .withValues(alpha: t.isDark ? 0.28 : 0.18),
-                                    t.primary.withValues(alpha: t.isDark ? 0.12 : 0.08),
-                                  ],
-                                ),
+                                color: t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11),
                                 shape: const CircleBorder(),
                               ),
                               child: Icon(
                                 state.isActiveHostDesktop
                                     ? CupertinoIcons.desktopcomputer
                                     : CupertinoIcons.device_phone_portrait,
-                                size: 17,
+                                size: 16.5,
                                 color: t.isDark ? t.primaryHi : t.primary,
                               ),
                             ),
@@ -2550,65 +2496,24 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   widget.onOpenSettings();
                 },
               );
-              // Unified seamless Apple Liquid Glass floating bottom dock (zero boxy rectangles!)
-              return CustomPaint(
-                foregroundPainter: _DrawerOpticalRimPainter(
-                  isDark: t.isDark,
-                  borderRadius: 22,
-                  accent: t.primaryHi,
-                  seamlessInnerGlow: true,
-                ),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(9, 7, 9, 8),
-                  decoration: ShapeDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: t.isDark
-                          ? [
-                              Colors.white.withValues(alpha: 0.085),
-                              Colors.white.withValues(alpha: 0.032),
-                            ]
-                          : [
-                              Colors.white.withValues(alpha: 0.78),
-                              const Color(0xFFEEF5FD).withValues(alpha: 0.58),
-                            ],
-                    ),
-                    shape: RoundedSuperellipseBorder(
-                      borderRadius: BorderRadius.circular(22),
-                    ),
-                  ),
-                  child: compact
-                      ? Row(children: [Expanded(child: hostButton), features, settings])
-                      : Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            hostButton,
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                              child: Container(
-                                height: 0.5,
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    colors: [
-                                      Colors.transparent,
-                                      (t.isDark ? Colors.white : t.primary)
-                                          .withValues(alpha: t.isDark ? 0.11 : 0.10),
-                                      Colors.transparent,
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Row(children: [
-                              Expanded(child: features),
-                              const SizedBox(width: 7),
-                              Expanded(child: settings),
-                            ]),
-                          ],
-                        ),
-                ),
+              // Light, unboxed modern iOS 27 footer (zero heavy convex dock frame or rigid divider)
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
+                child: compact
+                    ? Row(children: [Expanded(child: hostButton), features, settings])
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          hostButton,
+                          const SizedBox(height: 8),
+                          Row(children: [
+                            Expanded(child: features),
+                            const SizedBox(width: 8),
+                            Expanded(child: settings),
+                          ]),
+                        ],
+                      ),
               );
             },
           ),
@@ -2620,22 +2525,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       return Container(
         width: widget.dockedWidth,
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Color.lerp(t.sidebarDocked, Colors.white, t.isDark ? 0.028 : 0.34)!,
-              t.sidebarDocked,
-            ],
-          ),
+          color: t.sidebarDocked,
           border: Border(right: BorderSide(color: t.sep, width: 0.5)),
         ),
         child: content,
       );
     }
 
-    // Phone floating iOS 26–27 Liquid Glass Drawer: symmetrical floating margins + luminous
-    // sheet-grade refractive glass platter so chat backdrop colors refract cleanly along all 4 edges!
+    // Phone floating modern iOS 27 Liquid Glass Drawer: clean single-edge translucent sheet
     return Padding(
       padding: EdgeInsets.fromLTRB(
         10,
@@ -2643,24 +2540,16 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         10,
         botInset > 0 ? botInset + 6 : 10,
       ),
-      child: CustomPaint(
-        foregroundPainter: _DrawerOpticalRimPainter(
-          isDark: t.isDark,
-          borderRadius: 30,
-          accent: t.primaryHi,
-          seamlessInnerGlow: false,
-        ),
-        child: GrassBagGlass(
-          tier: state.glassTier,
-          borderRadius: 30,
-          elevated: true,
-          interactiveGlow: false,
-          useSheetSettings: true,
-          isDialog: false,
-          clipBehavior: Clip.antiAlias,
-          // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
-          child: RepaintBoundary(child: content),
-        ),
+      child: GrassBagGlass(
+        tier: state.glassTier,
+        borderRadius: 28,
+        elevated: true,
+        interactiveGlow: false,
+        useSheetSettings: true,
+        isDialog: false,
+        clipBehavior: Clip.antiAlias,
+        // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
+        child: RepaintBoundary(child: content),
       ),
     );
   }
@@ -3130,30 +3019,6 @@ class _SessionListRowState extends State<_SessionListRow>
                 )
               : const SizedBox.shrink(),
         ),
-        if (highlighted && !widget.multiSelectMode) ...[
-          Container(
-            width: 3.0,
-            height: 20.0,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  t.primaryHi,
-                  t.primary,
-                ],
-              ),
-              borderRadius: BorderRadius.circular(999),
-              boxShadow: [
-                BoxShadow(
-                  color: t.primary.withValues(alpha: t.isDark ? 0.45 : 0.25),
-                  blurRadius: 5,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-        ],
         if (s.pinned) ...[
           Icon(CupertinoIcons.pin_fill, size: 11.5, color: t.primary),
           const SizedBox(width: 5),
@@ -3414,57 +3279,29 @@ class _SessionListRowState extends State<_SessionListRow>
                     : 1.0,
                 duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 110)),
                 curve: Curves.easeOutCubic,
-                child: CustomPaint(
-                  foregroundPainter: highlighted
-                      ? _DrawerOpticalRimPainter(
-                          isDark: t.isDark,
-                          borderRadius: 18,
-                          accent: t.primaryHi,
-                          seamlessInnerGlow: true,
-                        )
-                      : null,
-                  child: AnimatedContainer(
-                    duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 120)),
-                    curve: Curves.easeOutCubic,
-                    constraints: BoxConstraints(
-                      minHeight: (showSnippet || showMetaLine) ? 56 : 46,
-                    ),
-                    padding: EdgeInsets.fromLTRB(
-                      highlighted && !widget.multiSelectMode ? 10 : 13,
-                      (showSnippet || showMetaLine) ? 8.5 : 4.5,
-                      10,
-                      (showSnippet || showMetaLine) ? 8.5 : 4.5,
-                    ),
-                    decoration: ShapeDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: highlighted
-                            ? [
-                                Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.16 : 0.28)!
-                                    .withValues(alpha: t.isDark ? 0.22 : 0.16),
-                                t.primary.withValues(alpha: t.isDark ? 0.11 : 0.08),
-                                t.primary.withValues(alpha: t.isDark ? 0.06 : 0.03),
-                              ]
-                            : [
-                                showActiveFill
-                                    ? t.fill2
-                                    : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
-                                showActiveFill
-                                    ? t.fill2
-                                    : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
-                                showActiveFill
-                                    ? t.fill2
-                                    : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
-                              ],
-                        stops: const [0.0, 0.45, 1.0],
-                      ),
-                      shape: RoundedSuperellipseBorder(
-                        borderRadius: BorderRadius.circular(18),
-                      ),
-                    ),
-                    child: child,
+                child: AnimatedContainer(
+                  duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 120)),
+                  curve: Curves.easeOutCubic,
+                  constraints: BoxConstraints(
+                    minHeight: (showSnippet || showMetaLine) ? 56 : 46,
                   ),
+                  padding: EdgeInsets.fromLTRB(
+                    12,
+                    (showSnippet || showMetaLine) ? 8.5 : 4.5,
+                    10,
+                    (showSnippet || showMetaLine) ? 8.5 : 4.5,
+                  ),
+                  decoration: ShapeDecoration(
+                    color: highlighted
+                        ? t.primary.withValues(alpha: t.isDark ? 0.16 : 0.11)
+                        : (showActiveFill
+                            ? t.fill2
+                            : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0))),
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  child: child,
                 ),
               );
             },
@@ -3756,54 +3593,34 @@ class _FooterIconButton extends StatelessWidget {
       haptic: true,
       child: ConstrainedBox(
         constraints: BoxConstraints(minWidth: hasLabel ? 48 : 36),
-        child: CustomPaint(
-          foregroundPainter: _DrawerOpticalRimPainter(
-            isDark: t.isDark,
-            borderRadius: 999,
-            isPill: hasLabel,
-            isCircle: !hasLabel,
-            accent: t.primaryHi,
-            seamlessInnerGlow: true,
+        child: Container(
+          height: 36,
+          width: hasLabel ? null : 36,
+          padding: EdgeInsets.symmetric(horizontal: hasLabel ? 10 : 0),
+          alignment: Alignment.center,
+          decoration: ShapeDecoration(
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.075)
+                : const Color(0xFF0F2236).withValues(alpha: 0.048),
+            shape: hasLabel ? const StadiumBorder() : const CircleBorder(),
           ),
-          child: Container(
-            height: 35,
-            width: hasLabel ? null : 35,
-            padding: EdgeInsets.symmetric(horizontal: hasLabel ? 10 : 0),
-            alignment: Alignment.center,
-            decoration: ShapeDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: t.isDark
-                    ? [
-                        Colors.white.withValues(alpha: 0.11),
-                        Colors.white.withValues(alpha: 0.045),
-                      ]
-                    : [
-                        Colors.white.withValues(alpha: 0.88),
-                        const Color(0xFFEEF5FD).withValues(alpha: 0.68),
-                      ],
-              ),
-              shape: hasLabel ? const StadiumBorder() : const CircleBorder(),
-            ),
-            child: hasLabel
-                ? Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(icon, size: 15.5, color: t.text2),
-                      const SizedBox(width: 4.5),
-                      Text(
-                        label!,
-                        style: TextStyle(
-                          fontSize: 12.8,
-                          fontWeight: FontWeight.w500,
-                          color: t.text2,
-                        ),
+          child: hasLabel
+              ? Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon, size: 15.5, color: t.text2),
+                    const SizedBox(width: 4.5),
+                    Text(
+                      label!,
+                      style: TextStyle(
+                        fontSize: 12.8,
+                        fontWeight: FontWeight.w500,
+                        color: t.text2,
                       ),
-                    ],
-                  )
-                : Icon(icon, size: 17.5, color: t.text2),
-          ),
+                    ),
+                  ],
+                )
+              : Icon(icon, size: 17.5, color: t.text2),
         ),
       ),
     );
@@ -3840,104 +3657,6 @@ class _FooterIconButton extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Optical Apple Liquid Glass 135° specular rim painter for drawer shell, seamless
-/// active-session inner glow capsule, and unified floating footer dock (zero rigid wireframes!).
-class _DrawerOpticalRimPainter extends CustomPainter {
-  const _DrawerOpticalRimPainter({
-    required this.isDark,
-    required this.borderRadius,
-    required this.accent,
-    this.isPill = false,
-    this.isCircle = false,
-    this.seamlessInnerGlow = false,
-  });
-
-  final bool isDark;
-  final double borderRadius;
-  final Color accent;
-  final bool isPill;
-  final bool isCircle;
-  final bool seamlessInnerGlow;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 1.0 || size.height <= 1.0) return;
-    final rect = Offset.zero & size;
-    final side = (size.width + size.height) * 0.5;
-    final diagRect = Rect.fromCenter(center: rect.center, width: side, height: side);
-    final ShapeBorder shape = isCircle
-        ? const CircleBorder()
-        : (isPill || borderRadius >= 900
-            ? const StadiumBorder()
-            : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius)));
-
-    // Subtle top-edge curved meniscus sheen
-    final clipPath = shape.getOuterPath(rect);
-    canvas.save();
-    canvas.clipPath(clipPath);
-    final sheenH = math.min(size.height * (seamlessInnerGlow ? 0.32 : 0.14), seamlessInnerGlow ? 16.0 : 28.0);
-    final sheenRect = Rect.fromLTWH(0, 0, size.width, sheenH);
-    canvas.drawRect(
-      sheenRect,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Colors.white.withValues(
-              alpha: isDark
-                  ? (seamlessInnerGlow ? 0.08 : 0.11)
-                  : (seamlessInnerGlow ? 0.42 : 0.52),
-            ),
-            Colors.transparent,
-          ],
-        ).createShader(sheenRect),
-    );
-    canvas.restore();
-
-    // Directional 135° optical specular rim — melts cleanly to transparent along the waist
-    // so active rows & footer dock never look like rigid wireframe boxes!
-    final rimPath = shape.getOuterPath(rect.deflate(0.45));
-    final coolIce = Color.lerp(Colors.white, accent, isDark ? 0.24 : 0.10)!;
-    final colors = isDark
-        ? [
-            coolIce.withValues(alpha: seamlessInnerGlow ? 0.22 : 0.30),
-            coolIce.withValues(alpha: seamlessInnerGlow ? 0.08 : 0.12),
-            Colors.transparent,
-            Colors.transparent,
-            coolIce.withValues(alpha: seamlessInnerGlow ? 0.05 : 0.11),
-          ]
-        : [
-            Colors.white.withValues(alpha: seamlessInnerGlow ? 0.78 : 0.90),
-            const Color(0xFFEAF5FF).withValues(alpha: seamlessInnerGlow ? 0.40 : 0.58),
-            Colors.transparent,
-            Colors.white.withValues(alpha: seamlessInnerGlow ? 0.14 : 0.24),
-            const Color(0xFFE0F1FF).withValues(alpha: seamlessInnerGlow ? 0.34 : 0.46),
-          ];
-    canvas.drawPath(
-      rimPath,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = seamlessInnerGlow ? 0.65 : 0.9
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: colors,
-          stops: const [0.0, 0.22, 0.48, 0.80, 1.0],
-        ).createShader(diagRect),
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _DrawerOpticalRimPainter oldDelegate) =>
-      oldDelegate.isDark != isDark ||
-      oldDelegate.borderRadius != borderRadius ||
-      oldDelegate.accent != accent ||
-      oldDelegate.isPill != isPill ||
-      oldDelegate.isCircle != isCircle ||
-      oldDelegate.seamlessInnerGlow != seamlessInnerGlow;
 }
 
 @immutable

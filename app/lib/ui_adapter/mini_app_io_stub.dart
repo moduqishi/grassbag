@@ -33,15 +33,48 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   throw UnsupportedError('当前 Web 运行环境暂不支持原生 Socket 直连 fetch，请通过宿主网络接口访问。');
 }
 
+String _sandboxIdHash(String input) {
+  final bytes = utf8.encode(input);
+  var h1 = 0x811c9dc5;
+  var h2 = 0x9e3779b9;
+  for (var i = 0; i < bytes.length; i++) {
+    final b = bytes[i];
+    h1 ^= b;
+    h1 = (h1 * 0x01000193) & 0xffffffff;
+    h2 ^= b ^ ((i * 31) & 0xff);
+    h2 = (h2 * 0x01000193) & 0xffffffff;
+  }
+  return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+}
+
+String _sanitizeSandboxAppId(String appId) {
+  final trimmed = appId.trim();
+  if (trimmed.isEmpty) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  final cleaned = trimmed.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  if (cleaned.isEmpty ||
+      cleaned == '.' ||
+      cleaned == '..' ||
+      cleaned.contains('..') ||
+      cleaned.startsWith('.') ||
+      cleaned.endsWith('.') ||
+      cleaned.length > 96) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  return cleaned;
+}
+
 /// Pure in-memory virtual sandboxed filesystem (used on Web & headless tests).
 class MiniAppFileSandbox {
-  MiniAppFileSandbox(this.appId);
+  MiniAppFileSandbox(this.appId) : _safeId = _sanitizeSandboxAppId(appId);
 
   final String appId;
+  final String _safeId;
   final Map<String, Uint8List> _files = <String, Uint8List>{};
   final Set<String> _dirs = <String>{''};
 
-  String get rootPath => '/sandbox/$appId';
+  String get rootPath => '/sandbox/$_safeId';
   String get documentsPath => '$rootPath/Documents';
   String get tempPath => '$rootPath/tmp';
 
@@ -156,6 +189,11 @@ class MiniAppFileSandbox {
       _files.removeWhere((fk, _) => fk.startsWith('$k/'));
       _dirs.removeWhere((dk) => dk.startsWith('$k/'));
     }
+  }
+
+  Future<void> purgeSandbox() async {
+    _files.clear();
+    _dirs.clear();
   }
 
   Future<void> copyFile(String src, String dst) async {
@@ -418,5 +456,5 @@ Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
   required String skillName,
   required String markdown,
 }) async {
-  return (ok: false, path: '', error: '当前平台不支持写入本地 ~/.dsh/skills 目录');
+  return (ok: false, path: '', error: '当前平台不支持写入桌面服务核心本地技能目录');
 }

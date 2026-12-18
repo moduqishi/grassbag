@@ -310,15 +310,48 @@ Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCom
   );
 }
 
+String _sandboxIdHash(String input) {
+  final bytes = utf8.encode(input);
+  var h1 = 0x811c9dc5;
+  var h2 = 0x9e3779b9;
+  for (var i = 0; i < bytes.length; i++) {
+    final b = bytes[i];
+    h1 ^= b;
+    h1 = (h1 * 0x01000193) & 0xffffffff;
+    h2 ^= b ^ ((i * 31) & 0xff);
+    h2 = (h2 * 0x01000193) & 0xffffffff;
+  }
+  return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+}
+
+String _sanitizeSandboxAppId(String appId) {
+  final trimmed = appId.trim();
+  if (trimmed.isEmpty) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  final cleaned = trimmed.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  if (cleaned.isEmpty ||
+      cleaned == '.' ||
+      cleaned == '..' ||
+      cleaned.contains('..') ||
+      cleaned.startsWith('.') ||
+      cleaned.endsWith('.') ||
+      cleaned.length > 96) {
+    return 'app_${_sandboxIdHash(appId)}';
+  }
+  return cleaned;
+}
+
 /// Sandboxed virtual filesystem for Web Mini-Apps (backed in-memory with per-app isolation).
 class MiniAppFileSandbox {
-  MiniAppFileSandbox(this.appId);
+  MiniAppFileSandbox(this.appId) : _safeId = _sanitizeSandboxAppId(appId);
 
   final String appId;
+  final String _safeId;
   final Map<String, Uint8List> _files = <String, Uint8List>{};
   final Set<String> _dirs = <String>{''};
 
-  String get rootPath => '/sandbox/$appId';
+  String get rootPath => '/sandbox/$_safeId';
   String get documentsPath => '$rootPath/Documents';
   String get tempPath => '$rootPath/tmp';
 
@@ -353,6 +386,10 @@ class MiniAppFileSandbox {
   Future<void> createDirectory(String path) async => createDirectorySync(path);
   Future<List<String>> listContents(String path) async => listContentsSync(path);
   Future<void> remove(String path) async => removeSync(path);
+  Future<void> purgeSandbox() async {
+    _files.clear();
+    _dirs.clear();
+  }
   Future<void> copyFile(String src, String dst) async => copyFileSync(src, dst);
   Future<void> moveFile(String src, String dst) async => moveFileSync(src, dst);
 

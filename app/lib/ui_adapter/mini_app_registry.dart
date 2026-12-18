@@ -306,17 +306,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
             await GrassBagStorage.instance.deleteWebSecret(kcKey);
           }
         });
-        await _safeCleanup(() async {
-          final sandbox = MiniAppFileSandbox(id);
-          if (sandbox.existsSync(sandbox.rootPath)) {
-            final entries = sandbox.listContentsSync(sandbox.rootPath);
-            for (final entry in entries) {
-              try {
-                sandbox.removeSync('${sandbox.rootPath}/$entry');
-              } catch (_) {}
-            }
-          }
-        });
+        await _safeCleanup(() => MiniAppFileSandbox(id).purgeSandbox());
         notifyListeners();
       });
 
@@ -1211,7 +1201,7 @@ Navigation.present(<ShowcaseApp />);
       'deepFocus': true,
       'tasks': [
         {'title': '验证 macOS / iOS UI 转接层零挤压布局', 'done': true},
-        {'title': '连接本机 DSH Desktop 并测试会话流', 'done': false},
+        {'title': '连接本机桌面主控端并测试会话流', 'done': false},
         {'title': '用 AI 生成我的第一个自定义原生小程序', 'done': false},
       ],
     },
@@ -1564,7 +1554,7 @@ Navigation.present(<ToolkitPro />);
   GbMiniAppPackage(
     id: 'grassbag-super-agent-hub',
     name: 'GrassBag AI & 全权限超级控制台',
-    subtitle: '超越 iOS Scripting：直连 DSH AI、工作区文件与 Diff、主机遥测、系统权限与架构图渲染',
+    subtitle: '超越 iOS Scripting：直连 AI 服务核心、工作区文件与 Diff、主机遥测、系统权限与架构图渲染',
     icon: 'cpu',
     accent: 'amber',
     version: '2.0.0',
@@ -1707,7 +1697,7 @@ Navigation.present(<SuperAgentHub />);
   GbMiniAppPackage(
     id: 'ai-workflow-launcher',
     name: 'AI 工程工作流启动器',
-    subtitle: '可视化组装代码审查、架构设计与排障指令，一键派发给 DSH',
+    subtitle: '可视化组装代码审查、架构设计与排障指令，一键派发给主控端',
     icon: 'bolt',
     accent: 'indigo',
     version: '1.0.0',
@@ -1791,7 +1781,7 @@ Navigation.present(<SuperAgentHub />);
               'children': [
                 {
                   'type': 'button',
-                  'label': '一键派发给 DSH',
+                  'label': '一键派发给主控端',
                   'icon': 'send',
                   'variant': 'primary',
                   'flex': 2,
@@ -1824,7 +1814,7 @@ Navigation.present(<SuperAgentHub />);
   GbMiniAppPackage(
     id: 'host-control-deck',
     name: '主机与工作台速控面板',
-    subtitle: '实时查看当前 DSH 主机状态、工作区信息与一键健康巡检',
+    subtitle: '实时查看当前主控端主机状态、工作区信息与一键健康巡检',
     icon: 'desktop',
     accent: 'emerald',
     version: '1.0.0',

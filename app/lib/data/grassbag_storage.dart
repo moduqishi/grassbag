@@ -1033,10 +1033,35 @@ class GrassBagStorage {
   // Tracks shards already persisted on native disk so single-app updates only rewrite
   // the touched shard + lightweight index instead of re-serializing all 20+ installed apps.
   final Map<String, ({String file, int len, String hash})> _persistedMiniAppShards = {};
+  // Tracks index-registered shard IDs that failed transiently during `loadCustomMiniApps()`
+  // (returned `null` or threw an unexpected I/O error) so mutations to *other* mini-apps
+  // never silently erase temporarily unreadable shards from the index or disk.
+  final Map<String, String> _transientMissingMiniAppShards = <String, String>{};
   bool _nativeMiniAppsIndexExists = false;
+
+  @visibleForTesting
+  Set<String> get transientMissingMiniAppShardIdsForTest =>
+      Set<String>.unmodifiable(_transientMissingMiniAppShards.keys);
 
   bool _useNativeMiniAppStore(GrassBagNativeBridge native) =>
       native.hasNativeChannel && (native.isPluginVerified || _isLiveNativeBinding());
+
+  Future<({String? data, Object? error})> _readNativeCacheJsonDetailed(
+    GrassBagNativeBridge native,
+    String name,
+  ) async {
+    try {
+      final res = await _kNativeStorageChannel.invokeMethod<String>(
+        'storage.readJson',
+        <String, dynamic>{'name': name},
+      );
+      return (data: res, error: null);
+    } on MissingPluginException {
+      return (data: await native.readCacheJson(name), error: null);
+    } catch (e) {
+      return (data: null, error: e);
+    }
+  }
 
   Future<_NativeJsonWriteOutcome> _writeNativeCacheJsonDetailed(
     GrassBagNativeBridge native,
@@ -1119,6 +1144,7 @@ class GrassBagStorage {
             }
             if (orderedIds.isEmpty) {
               _persistedMiniAppShards.clear();
+              _transientMissingMiniAppShards.clear();
               await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
               return const <Map<String, dynamic>>[];
             }
@@ -1129,34 +1155,74 @@ class GrassBagStorage {
                     ? rawFiles[id].toString().trim()
                     : miniAppShardFileName(id),
             ];
-            final rawShards = await Future.wait<String?>(
-              shardFiles.map(native.readCacheJson),
+            final rawShards = await Future.wait<({String? data, Object? error})>(
+              shardFiles.map((file) => _readNativeCacheJsonDetailed(native, file)),
             );
             if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
 
             final parsedApps = <Map<String, dynamic>>[];
             final nextShards = <String, ({String file, int len, String hash})>{};
+            final nextTransientMissing = <String, String>{};
             for (var i = 0; i < orderedIds.length; i++) {
-              final rawShard = rawShards[i];
-              if (rawShard == null || rawShard.isEmpty) continue;
+              final id = orderedIds[i];
+              final shardFile = shardFiles[i];
+              final readResult = rawShards[i];
+              final rawShard = readResult.data;
+              if (readResult.error != null || rawShard == null) {
+                debugPrint(
+                  '[GrassBagStorage] transient shard read failure for mini-app "$id" '
+                  '($shardFile): ${readResult.error ?? 'null payload'}; '
+                  'preserving index entry to avoid silent data loss',
+                );
+                nextTransientMissing[id] = shardFile;
+                continue;
+              }
+              if (rawShard.trim().isEmpty) {
+                debugPrint(
+                  '[GrassBagStorage] empty shard payload for mini-app "$id" ($shardFile); '
+                  'skipping corrupted entry for recovery',
+                );
+                continue;
+              }
               try {
                 final decodedShard = await _decodeJsonOffUiIfLarge(rawShard);
                 if (myEpoch != _resetEpoch) return const <Map<String, dynamic>>[];
                 if (decodedShard is Map) {
                   final appMap = Map<String, dynamic>.from(decodedShard);
                   parsedApps.add(appMap);
-                  nextShards[orderedIds[i]] = (
-                    file: shardFiles[i],
+                  nextShards[id] = (
+                    file: shardFile,
                     len: rawShard.length,
                     hash: _fingerprint64Hex(rawShard),
                   );
+                } else {
+                  debugPrint(
+                    '[GrassBagStorage] invalid non-object JSON in mini-app shard "$id" '
+                    '($shardFile); skipping corrupted entry for recovery',
+                  );
                 }
-              } catch (_) {}
+              } on FormatException catch (e) {
+                debugPrint(
+                  '[GrassBagStorage] corrupt JSON in mini-app shard "$id" ($shardFile): $e; '
+                  'skipping corrupted entry for recovery',
+                );
+              } catch (e) {
+                debugPrint(
+                  '[GrassBagStorage] unexpected error decoding mini-app shard "$id" '
+                  '($shardFile): $e; preserving index entry to avoid silent data loss',
+                );
+                nextTransientMissing[id] = shardFile;
+              }
             }
             _persistedMiniAppShards
               ..clear()
               ..addAll(nextShards);
-            await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+            _transientMissingMiniAppShards
+              ..clear()
+              ..addAll(nextTransientMissing);
+            if (nextTransientMissing.isEmpty) {
+              await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+            }
             return parsedApps;
           } catch (_) {
             // Verified-native guard: when the native index exists but fails to parse,
@@ -1225,6 +1291,7 @@ class GrassBagStorage {
               _persistedMiniAppShards
                 ..clear()
                 ..addAll(nextShards);
+              _transientMissingMiniAppShards.clear();
               _nativeMiniAppsIndexExists = true;
               await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
             }
@@ -1290,6 +1357,13 @@ class GrassBagStorage {
           nextShards[id] = (file: shardFile, len: encoded.length, hash: hash);
         }
 
+        for (final entry in _transientMissingMiniAppShards.entries) {
+          final preservedId = entry.key;
+          if (!seen.add(preservedId)) continue;
+          orderedIds.add(preservedId);
+          filesMap[preservedId] = entry.value;
+        }
+
         final indexJson = jsonEncode(<String, dynamic>{
           'v': 1,
           'ids': orderedIds,
@@ -1305,9 +1379,12 @@ class GrassBagStorage {
           throw StateError('项目保存失败，请检查可用空间');
         }
 
+        for (final id in nextShards.keys) {
+          _transientMissingMiniAppShards.remove(id);
+        }
         final removedFiles = <String>[
           for (final entry in _persistedMiniAppShards.entries)
-            if (!nextShards.containsKey(entry.key)) entry.value.file,
+            if (!seen.contains(entry.key)) entry.value.file,
         ];
         _persistedMiniAppShards
           ..clear()
@@ -1318,7 +1395,9 @@ class GrassBagStorage {
             await native.deleteCacheJson(staleFile);
           } catch (_) {}
         }
-        await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+        if (_transientMissingMiniAppShards.isEmpty) {
+          await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+        }
         return;
       }
 
@@ -1343,17 +1422,32 @@ class GrassBagStorage {
         return;
       }
 
-      final toWrite = <String, Map<String, dynamic>>{...changedAppsJson};
-      final missingIds = <String>[
-        for (final id in orderedIds)
-          if (!toWrite.containsKey(id) && !_persistedMiniAppShards.containsKey(id)) id,
-      ];
+      final toWrite = <String, Map<String, dynamic>>{
+        for (final entry in changedAppsJson.entries)
+          if (entry.key.trim().isNotEmpty) entry.key.trim(): entry.value,
+      };
+      final missingIds = <String>[];
+      final missingSeen = <String>{};
+      for (final rawId in orderedIds) {
+        final id = rawId.trim();
+        if (id.isEmpty || !missingSeen.add(id)) continue;
+        if (!toWrite.containsKey(id) &&
+            !_persistedMiniAppShards.containsKey(id) &&
+            !_transientMissingMiniAppShards.containsKey(id)) {
+          missingIds.add(id);
+        }
+      }
       if (missingIds.isNotEmpty) {
         final missingSet = missingIds.toSet();
         for (final app in fallbackAllAppsJson()) {
           final id = app['id']?.toString().trim() ?? '';
           if (id.isNotEmpty && missingSet.contains(id)) {
             toWrite[id] = app;
+          }
+        }
+        for (final id in missingIds) {
+          if (!toWrite.containsKey(id)) {
+            throw StateError('项目保存失败，缺少待补写小程序分片数据');
           }
         }
       }
@@ -1386,7 +1480,15 @@ class GrassBagStorage {
         final id = rawId.trim();
         if (id.isEmpty || !seen.add(id)) continue;
         cleanIds.add(id);
-        filesMap[id] = updatedShards[id]?.file ?? miniAppShardFileName(id);
+        filesMap[id] = updatedShards[id]?.file ??
+            _transientMissingMiniAppShards[id] ??
+            miniAppShardFileName(id);
+      }
+      for (final entry in _transientMissingMiniAppShards.entries) {
+        final preservedId = entry.key;
+        if (!seen.add(preservedId)) continue;
+        cleanIds.add(preservedId);
+        filesMap[preservedId] = entry.value;
       }
 
       final indexJson = jsonEncode(<String, dynamic>{
@@ -1404,6 +1506,9 @@ class GrassBagStorage {
         throw StateError('项目保存失败，请检查可用空间');
       }
 
+      for (final id in toWrite.keys) {
+        _transientMissingMiniAppShards.remove(id);
+      }
       final removedFiles = <String>[
         for (final entry in _persistedMiniAppShards.entries)
           if (!seen.contains(entry.key)) entry.value.file,
@@ -1419,7 +1524,9 @@ class GrassBagStorage {
           await native.deleteCacheJson(staleFile);
         } catch (_) {}
       }
-      await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+      if (_transientMissingMiniAppShards.isEmpty) {
+        await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+      }
     });
   }
 
@@ -1438,14 +1545,67 @@ class GrassBagStorage {
         return;
       }
 
+      final targetId = appId.trim();
       final cleanIds = <String>[];
       final seen = <String>{};
-      final filesMap = <String, String>{};
       for (final rawId in orderedIds) {
         final id = rawId.trim();
-        if (id.isEmpty || id == appId || !seen.add(id)) continue;
+        if (id.isEmpty || id == targetId || !seen.add(id)) continue;
         cleanIds.add(id);
-        filesMap[id] = _persistedMiniAppShards[id]?.file ?? miniAppShardFileName(id);
+      }
+
+      // Backfill any remaining apps whose shards have not yet been persisted on native disk
+      // (for example, after an interrupted legacy single-key migration) BEFORE writing the new
+      // index or scrubbing the legacy SharedPreferences key.
+      final missingIds = <String>[
+        for (final id in cleanIds)
+          if (!_persistedMiniAppShards.containsKey(id) &&
+              !_transientMissingMiniAppShards.containsKey(id))
+            id,
+      ];
+      final updatedShards = Map<String, ({String file, int len, String hash})>.of(
+        _persistedMiniAppShards,
+      );
+      if (missingIds.isNotEmpty) {
+        final fallbackById = <String, Map<String, dynamic>>{};
+        for (final app in fallbackAllAppsJson()) {
+          final id = app['id']?.toString().trim() ?? '';
+          if (id.isNotEmpty) {
+            fallbackById[id] = app;
+          }
+        }
+        for (final id in missingIds) {
+          final appJson = fallbackById[id];
+          if (appJson == null) {
+            throw StateError('项目保存失败，缺少待补写小程序分片数据');
+          }
+          final shardFile = miniAppShardFileName(id);
+          final encoded = await _encodeJsonValueOffUiIfLarge(appJson);
+          if (myEpoch != _resetEpoch) return;
+          final hash = _fingerprint64Hex(encoded);
+          final outcome = await _writeNativeCacheJsonDetailed(native, shardFile, encoded);
+          if (outcome == _NativeJsonWriteOutcome.unimplemented) {
+            await _saveCustomMiniAppsToPrefs(fallbackAllAppsJson());
+            return;
+          }
+          if (outcome != _NativeJsonWriteOutcome.saved) {
+            throw StateError('项目保存失败，请检查可用空间');
+          }
+          updatedShards[id] = (file: shardFile, len: encoded.length, hash: hash);
+        }
+      }
+
+      final filesMap = <String, String>{};
+      for (final id in cleanIds) {
+        filesMap[id] = updatedShards[id]?.file ??
+            _transientMissingMiniAppShards[id] ??
+            miniAppShardFileName(id);
+      }
+      for (final entry in _transientMissingMiniAppShards.entries) {
+        final preservedId = entry.key;
+        if (preservedId == targetId || !seen.add(preservedId)) continue;
+        cleanIds.add(preservedId);
+        filesMap[preservedId] = entry.value;
       }
 
       final indexJson = jsonEncode(<String, dynamic>{
@@ -1463,12 +1623,22 @@ class GrassBagStorage {
         throw StateError('项目保存失败，请检查可用空间');
       }
 
-      final targetFile = _persistedMiniAppShards.remove(appId)?.file ?? miniAppShardFileName(appId);
+      final removedTransientFile = _transientMissingMiniAppShards.remove(targetId);
+      final targetFile = updatedShards.remove(targetId)?.file ??
+          removedTransientFile ??
+          miniAppShardFileName(targetId);
+      _persistedMiniAppShards
+        ..clear()
+        ..addEntries(
+          updatedShards.entries.where((e) => seen.contains(e.key)),
+        );
       _nativeMiniAppsIndexExists = true;
       try {
         await native.deleteCacheJson(targetFile);
       } catch (_) {}
-      await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+      if (_transientMissingMiniAppShards.isEmpty) {
+        await _scrubLegacyMiniAppsPrefIfPresent(myEpoch);
+      }
     });
   }
 
@@ -1794,6 +1964,7 @@ class GrassBagStorage {
     _miniAppsLock = Future<void>.value();
     _miniAppsLockZone = null;
     _persistedMiniAppShards.clear();
+    _transientMissingMiniAppShards.clear();
     _nativeMiniAppsIndexExists = false;
   }
 }

@@ -264,16 +264,17 @@ class ChatEmptyState extends ConsumerWidget {
         (mediaSize.height - mediaViewPad.vertical - 224.0);
     final compactStage = effectiveAvailH < 540.0;
     final ultraCompactStage = effectiveAvailH < 430.0;
-    // Keep a clean, frameless floating mascot anchor directly on the canvas so
-    // empty-state hierarchy stays airy and unclipped across 390×844 and compact heights.
-    final mascotGlyphSize = ultraCompactStage ? 46.0 : (compactStage ? 52.0 : 56.0);
-    final heroTitleSize = ultraCompactStage ? 21.5 : (compactStage ? 23.0 : 24.5);
-    final afterMascotGap = ultraCompactStage ? 6.0 : (compactStage ? 8.0 : 10.0);
-    final afterGreetingGap = ultraCompactStage ? 8.5 : (compactStage ? 10.5 : 13.0);
-    final setupGap = ultraCompactStage ? 7.0 : (compactStage ? 8.0 : 9.5);
-    final deckTopGap = ultraCompactStage ? 10.5 : (compactStage ? 13.0 : 16.0);
+    // Keep a warm, friendly frosted Apple Liquid Glass mascot badge + comfortable
+    // vertical 2×2 suggestion cards that stay 100% unclipped on 390×844 and compact viewports.
+    final mascotBadgeSize = ultraCompactStage ? 48.0 : (compactStage ? 56.0 : 62.0);
+    final mascotGlyphSize = ultraCompactStage ? 34.0 : (compactStage ? 40.0 : 44.0);
+    final heroTitleSize = ultraCompactStage ? 21.0 : (compactStage ? 22.5 : 24.5);
+    final afterMascotGap = ultraCompactStage ? 5.5 : (compactStage ? 7.5 : 10.0);
+    final afterGreetingGap = ultraCompactStage ? 7.5 : (compactStage ? 9.5 : 12.5);
+    final setupGap = ultraCompactStage ? 6.5 : (compactStage ? 7.5 : 9.0);
+    final deckTopGap = ultraCompactStage ? 9.5 : (compactStage ? 12.0 : 15.0);
     final gridRowGap = ultraCompactStage ? 8.0 : 9.5;
-    final tipTopGap = ultraCompactStage ? 8.5 : (compactStage ? 10.0 : 12.5);
+    final tipTopGap = ultraCompactStage ? 7.5 : (compactStage ? 9.0 : 12.0);
 
     Widget buildHeroHeader() {
       final accentColor = state.isTemporaryChat ? t.dusk : t.primary;
@@ -282,27 +283,39 @@ class ChatEmptyState extends ConsumerWidget {
           : (state.hostIsLocal ? t.primary : t.ok);
       final mascot = RepaintBoundary(
         child: SizedBox(
-          width: mascotGlyphSize + 16,
-          height: mascotGlyphSize + 6,
+          width: mascotBadgeSize + 18,
+          height: mascotBadgeSize + 8,
           child: Stack(
             clipBehavior: Clip.none,
             alignment: Alignment.center,
             children: [
-              // Whisper-soft ambient mist behind the frameless mascot (zero glossy box frame)
+              // Soft atmospheric radial aura behind the friendly frosted brand badge
               Container(
-                width: mascotGlyphSize + 20,
-                height: mascotGlyphSize + 20,
+                width: mascotBadgeSize + 24,
+                height: mascotBadgeSize + 24,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
                     colors: [
-                      accentColor.withValues(alpha: t.isDark ? 0.13 : 0.08),
+                      accentColor.withValues(alpha: t.isDark ? 0.17 : 0.12),
                       accentColor.withValues(alpha: 0.0),
                     ],
                   ),
                 ),
               ),
-              _FloatingMascot(size: mascotGlyphSize),
+              // Friendly frosted superellipse Liquid Glass emblem (aligned with R4-U6 hero badge)
+              GrassBagFresnelGlassSurface(
+                width: mascotBadgeSize,
+                height: mascotBadgeSize,
+                borderRadius: mascotBadgeSize * 0.31,
+                elevated: true,
+                paintTopSheen: false,
+                alignment: Alignment.center,
+                tintColor: t.isDark
+                    ? Colors.white.withValues(alpha: 0.085)
+                    : Colors.white.withValues(alpha: 0.78),
+                child: _FloatingMascot(size: mascotGlyphSize),
+              ),
               if (state.isTemporaryChat)
                 Positioned(
                   right: 6,
@@ -438,7 +451,7 @@ class ChatEmptyState extends ConsumerWidget {
           child: _EmptyGlassSurface(
             isPill: true,
             height: compactStage ? 34 : 36,
-            elevated: false,
+            elevated: true,
             padding: EdgeInsets.symmetric(horizontal: compactStage ? 13.5 : 15),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1597,8 +1610,13 @@ class _SuggestionTileState extends State<_SuggestionTile> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final badgeSize = widget.compact ? 28.0 : 30.0;
-    final iconSize = widget.compact ? 14.0 : 15.0;
+    final badgeSize = widget.compact ? 30.0 : 34.0;
+    final iconSize = widget.compact ? 15.0 : 16.5;
+    final iconFg = t.isDark
+        ? Color.lerp(widget.accent, Colors.white, 0.24)!
+        : widget.accent;
+    final badgeBg = widget.accent.withValues(alpha: t.isDark ? 0.17 : 0.11);
+    final badgeRim = widget.accent.withValues(alpha: t.isDark ? 0.26 : 0.17);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) {
@@ -1617,14 +1635,14 @@ class _SuggestionTileState extends State<_SuggestionTile> {
           duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
           curve: Curves.easeOutCubic,
           child: _EmptyGlassSurface(
-            borderRadius: 18.0,
+            borderRadius: 20.0,
             elevated: true,
             hovered: _hovered,
             padding: EdgeInsets.fromLTRB(
+              13.0,
+              widget.compact ? 10.5 : 12.5,
               12.0,
-              widget.compact ? 10.5 : 12.0,
-              11.5,
-              widget.compact ? 10.5 : 12.0,
+              widget.compact ? 10.5 : 12.5,
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1633,44 +1651,44 @@ class _SuggestionTileState extends State<_SuggestionTile> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    // Flat modern semantic-tinted squircle icon platter (zero glossy border)
+                    // Soft frosted superellipse icon badge (aligned with R4-U6 mini_apps_page.dart)
                     Container(
                       width: badgeSize,
                       height: badgeSize,
                       alignment: Alignment.center,
                       decoration: ShapeDecoration(
-                        color: widget.accent.withValues(alpha: t.isDark ? 0.17 : 0.12),
+                        color: badgeBg,
                         shape: RoundedSuperellipseBorder(
-                          borderRadius: BorderRadius.circular(8.5),
+                          borderRadius: BorderRadius.circular(10.0),
+                          side: BorderSide(color: badgeRim, width: 0.5),
                         ),
                       ),
-                      child: Icon(widget.icon, size: iconSize, color: widget.accent),
+                      child: Icon(widget.icon, size: iconSize, color: iconFg),
                     ),
-                    const SizedBox(width: 8.5),
-                    Expanded(
-                      child: Text(
-                        widget.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.2,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: -0.2,
-                          color: t.text,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
+                    const Spacer(),
                     Icon(
                       CupertinoIcons.arrow_up_right,
-                      size: 11.5,
+                      size: 12.0,
                       color: _hovered
-                          ? widget.accent
-                          : t.text3.withValues(alpha: t.isDark ? 0.50 : 0.42),
+                          ? iconFg
+                          : t.text3.withValues(alpha: t.isDark ? 0.54 : 0.45),
                     ),
                   ],
                 ),
-                SizedBox(height: widget.compact ? 5.5 : 6.5),
+                SizedBox(height: widget.compact ? 7.5 : 9.0),
+                Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.4,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    height: 1.24,
+                    color: t.text,
+                  ),
+                ),
+                const SizedBox(height: 2.5),
                 Text(
                   widget.subtitle,
                   maxLines: 1,
@@ -1706,13 +1724,14 @@ class _EmptyRibbonDivider extends StatelessWidget {
   }
 }
 
-/// Restrained modern Apple iOS 27 flat translucent frosted glass surface:
-/// single calm neutral frosted layer + uniform 0.5px hairline outline + whisper lift
-/// (zero white top-edge highlight strips, zero beveled specular arcs, zero colored card glows).
+/// Friendly, crystal-translucent Apple Liquid Glass surface backed by native
+/// [GrassBagFresnelGlassSurface] (aligned with R4-U6 / U2 approved styling):
+/// neutral translucent glass that lets the atmospheric canvas breathe through
+/// with delicate continuous Fresnel rim highlights and zero muddy opaque fills.
 class _EmptyGlassSurface extends StatelessWidget {
   const _EmptyGlassSurface({
     required this.child,
-    this.borderRadius = 18.0,
+    this.borderRadius = 20.0,
     this.isPill = false,
     this.elevated = false,
     this.subtleFill = false,
@@ -1733,43 +1752,44 @@ class _EmptyGlassSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isDark = t.isDark;
-    final Color fill = isDark
-        ? Color.lerp(t.cardSolid, Colors.white, hovered ? 0.06 : (subtleFill ? 0.02 : 0.038))!
-            .withValues(alpha: subtleFill ? 0.56 : 0.70)
-        : Colors.white.withValues(
-            alpha: hovered ? 0.88 : (subtleFill ? 0.72 : 0.80),
-          );
-    final BorderSide side = BorderSide(
-      color: isDark
-          ? Colors.white.withValues(alpha: subtleFill ? 0.075 : 0.095)
-          : const Color(0xFF0F2236).withValues(alpha: subtleFill ? 0.06 : 0.075),
-      width: 0.5,
-    );
-    final ShapeBorder shape = isPill
-        ? StadiumBorder(side: side)
-        : RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(borderRadius),
-            side: side,
-          );
-    final List<BoxShadow>? shadows = (!isDark && elevated)
-        ? const [
-            BoxShadow(
-              color: Color(0x090F2236),
-              blurRadius: 12,
-              offset: Offset(0, 3),
-            ),
-          ]
-        : null;
+    final ambientTier = resolveAmbientGlassTier(context);
+    final isSolid = ambientTier == GrassBagGlassTier.solid;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final Color fill = isSolid
+        ? t.cardSolid
+        : (t.isDark
+            ? (subtleFill
+                ? Colors.white.withValues(alpha: 0.075)
+                : Color.lerp(t.cardSolid, Colors.white, hovered ? 0.085 : 0.055)!
+                    .withValues(alpha: hovered ? 0.66 : 0.58))
+            : Colors.white.withValues(
+                alpha: hovered ? 0.88 : (subtleFill ? 0.66 : 0.76),
+              ));
 
-    return Container(
+    if (highContrast) {
+      final ShapeBorder shape = isPill
+          ? StadiumBorder(side: BorderSide(color: t.sepStrong, width: 1.0))
+          : RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(borderRadius),
+              side: BorderSide(color: t.sepStrong, width: 1.0),
+            );
+      return Container(
+        height: height,
+        padding: padding,
+        decoration: ShapeDecoration(color: fill, shape: shape),
+        child: child,
+      );
+    }
+
+    return GrassBagFresnelGlassSurface(
+      borderRadius: borderRadius,
+      isPill: isPill,
+      elevated: elevated,
+      paintTopSheen: false,
       height: height,
       padding: padding,
-      decoration: ShapeDecoration(
-        color: fill,
-        shape: shape,
-        shadows: shadows,
-      ),
+      tintColor: fill,
+      clipBehavior: Clip.antiAlias,
       child: child,
     );
   }

@@ -8269,36 +8269,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       child: c,
                                     ),
                                   ),
-                                  child: DecoratedBox(
-                                    decoration: ShapeDecoration(
-                                      shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(26),
-                                      ),
-                                      shadows: t.isDark
-                                          ? null
-                                          : const [
-                                              BoxShadow(
-                                                color: Color(0x0B0F2236),
-                                                blurRadius: 16,
-                                                offset: Offset(0, 4),
-                                              ),
-                                            ],
-                                    ),
-                                    child: GrassBagGlass(
-                                      key: const ValueKey('composer-pill'),
-                                      tier: state.glassTier,
-                                      borderRadius: 26,
-                                      elevated: true,
-                                      // Keep live glass behind the editor's own ink.
-                                      androidForegroundLegibility: widget.immersiveBackdrop,
-                                      useCardQuality: false,
-                                      interactiveGlow: false,
-                                      tintColor: t.isDark
-                                          ? Color.lerp(t.cardSolid, Colors.white, 0.03)!
-                                              .withValues(alpha: 0.78)
-                                          : Colors.white.withValues(alpha: 0.82),
-                                      padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
-                                      child: Column(
+                                  child: GrassBagGlass(
+                                    key: const ValueKey('composer-pill'),
+                                    tier: state.glassTier,
+                                    borderRadius: 28,
+                                    elevated: true,
+                                    // Keep live glass behind the editor's own ink.
+                                    androidForegroundLegibility: widget.immersiveBackdrop,
+                                    useCardQuality: false,
+                                    interactiveGlow: false,
+                                    padding: EdgeInsets.fromLTRB(10, 8, 10, 8 - inset),
+                                    child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     if ((widget.editingContextNotifier?.value == null
@@ -10060,6 +10041,15 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 decoration: ShapeDecoration(
                                                   color: t.primary.withValues(alpha: alpha),
                                                   shape: const CircleBorder(),
+                                                  shadows: [
+                                                    BoxShadow(
+                                                      color: t.primary.withValues(
+                                                        alpha: (t.isDark ? 0.24 : 0.16) * alpha,
+                                                      ),
+                                                      blurRadius: 8,
+                                                      offset: const Offset(0, 2),
+                                                    ),
+                                                  ],
                                                 ),
                                               );
                                             },
@@ -10117,7 +10107,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         ],
                       ),
                     ),
-                                  ),
                                 ),
                               ),
                   ),
@@ -10190,8 +10179,8 @@ class _ComposerAlphaFadeRail extends StatelessWidget {
   }
 }
 
-/// Restrained modern Apple iOS 27 flat translucent secondary pill/orb inside the
-/// floating composer dock (zero glossy gradients, zero top-edge sheen strips).
+/// Friendly frosted inner glass pill/orb inside the floating composer dock,
+/// backed by native [GrassBagFresnelGlassSurface] for luminous translucent cohesion.
 class _ComposerFlatGlassPill extends StatelessWidget {
   const _ComposerFlatGlassPill({
     required this.child,
@@ -10215,21 +10204,18 @@ class _ComposerFlatGlassPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final isDark = t.isDark;
-    final Color fill = accentTint != null
-        ? accentTint!.withValues(alpha: isDark ? 0.16 : 0.10)
-        : (isDark
-            ? Colors.white.withValues(alpha: 0.075)
-            : const Color(0xFF0F2236).withValues(alpha: 0.048));
-    final ShapeBorder shape = isCircle ? const CircleBorder() : const StadiumBorder();
-    return Container(
+    final Color? tint = accentTint?.withValues(alpha: isDark ? 0.18 : 0.11);
+    return GrassBagFresnelGlassSurface(
+      isCircle: isCircle,
+      isPill: !isCircle,
+      innerWell: true,
+      elevated: false,
+      paintTopSheen: false,
       width: width,
       height: height,
       padding: padding,
       alignment: alignment,
-      decoration: ShapeDecoration(
-        color: fill,
-        shape: shape,
-      ),
+      tintColor: tint,
       child: child,
     );
   }

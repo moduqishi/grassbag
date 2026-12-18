@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui show ImageFilter;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -2133,14 +2134,19 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   const SizedBox(width: 6),
                                   if (item.isWorkspace) ...[
                                     Container(
-                                      width: 20,
-                                      height: 20,
+                                      width: 21,
+                                      height: 21,
                                       alignment: Alignment.center,
                                       decoration: ShapeDecoration(
                                         color: (item.isExplicitWorkspace ? t.primary : t.text3)
                                             .withValues(alpha: t.isDark ? 0.16 : 0.10),
                                         shape: RoundedSuperellipseBorder(
                                           borderRadius: BorderRadius.circular(6.5),
+                                          side: BorderSide(
+                                            color: (item.isExplicitWorkspace ? t.primary : t.text3)
+                                                .withValues(alpha: t.isDark ? 0.24 : 0.16),
+                                            width: 0.5,
+                                          ),
                                         ),
                                       ),
                                       child: Icon(
@@ -2148,7 +2154,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                             ? CupertinoIcons.folder_fill
                                             : CupertinoIcons.folder,
                                         size: 11.5,
-                                        color: item.isExplicitWorkspace ? t.primary : t.text3,
+                                        color: item.isExplicitWorkspace
+                                            ? (t.isDark
+                                                ? Color.lerp(t.primary, Colors.white, 0.22)!
+                                                : t.primary)
+                                            : t.text3,
                                       ),
                                     ),
                                     const SizedBox(width: 7),
@@ -2496,7 +2506,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   widget.onOpenSettings();
                 },
               );
-              // Light, unboxed modern iOS 27 footer (zero heavy convex dock frame or rigid divider)
+              // Light, airy frosted Apple Liquid Glass footer (host capsule + soft frosted action pills)
               return Padding(
                 padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
                 child: compact
@@ -2505,7 +2515,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          hostButton,
+                          GrassBagFresnelGlassSurface(
+                            borderRadius: 18,
+                            innerWell: true,
+                            elevated: false,
+                            paintTopSheen: false,
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            child: hostButton,
+                          ),
                           const SizedBox(height: 8),
                           Row(children: [
                             Expanded(child: features),
@@ -2532,15 +2549,48 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       );
     }
 
-    // Phone floating modern iOS 27 Liquid Glass Drawer: clean single-edge translucent sheet
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        10,
-        topInset > 0 ? topInset + 6 : 10,
-        10,
-        botInset > 0 ? botInset + 6 : 10,
-      ),
-      child: GrassBagGlass(
+    // Phone floating Apple Liquid Glass Drawer:
+    // - Frosted tier: true translucent BackdropFilter blur + native GrassBagFresnelGlassSurface
+    //   (aligned with approved Command Palette PR #71 so the atmospheric canvas glows softly through!)
+    // - Liquid / Solid tier: native GrassBagGlass sheet platter.
+    final effectiveTier = resolveEffectiveGlassTier(context, state.glassTier);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final Widget drawerSurface;
+    if (effectiveTier == GrassBagGlassTier.frosted && !highContrast) {
+      final drawerTint = t.isDark
+          ? Color.lerp(t.cardSolid, t.bgTop, 0.18)!.withValues(alpha: 0.62)
+          : Color.lerp(Colors.white, t.bgTop, 0.12)!.withValues(alpha: 0.78);
+      drawerSurface = DecoratedBox(
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(28),
+          ),
+          shadows: [
+            BoxShadow(
+              color: t.isDark ? const Color(0x32060B15) : const Color(0x140E2238),
+              blurRadius: 28,
+              spreadRadius: -4,
+              offset: const Offset(0, 10),
+            ),
+          ],
+        ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(28),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+            child: GrassBagFresnelGlassSurface(
+              borderRadius: 28,
+              elevated: false,
+              paintTopSheen: false,
+              tintColor: drawerTint,
+              clipBehavior: Clip.antiAlias,
+              child: RepaintBoundary(child: content),
+            ),
+          ),
+        ),
+      );
+    } else {
+      drawerSurface = GrassBagGlass(
         tier: state.glassTier,
         borderRadius: 28,
         elevated: true,
@@ -2550,7 +2600,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         clipBehavior: Clip.antiAlias,
         // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
         child: RepaintBoundary(child: content),
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10,
+        topInset > 0 ? topInset + 6 : 10,
+        10,
+        botInset > 0 ? botInset + 6 : 10,
       ),
+      child: drawerSurface,
     );
   }
 }
@@ -3019,6 +3079,18 @@ class _SessionListRowState extends State<_SessionListRow>
                 )
               : const SizedBox.shrink(),
         ),
+        // Slim left theme accent bar aligned with approved U2 Settings & Command Palette PR #71
+        if (highlighted && !widget.multiSelectMode) ...[
+          Container(
+            width: 3.0,
+            height: 18.0,
+            decoration: BoxDecoration(
+              color: t.primary,
+              borderRadius: BorderRadius.circular(2.0),
+            ),
+          ),
+          const SizedBox(width: 7.5),
+        ],
         if (s.pinned) ...[
           Icon(CupertinoIcons.pin_fill, size: 11.5, color: t.primary),
           const SizedBox(width: 5),
@@ -3286,19 +3358,25 @@ class _SessionListRowState extends State<_SessionListRow>
                     minHeight: (showSnippet || showMetaLine) ? 56 : 46,
                   ),
                   padding: EdgeInsets.fromLTRB(
-                    12,
+                    highlighted && !widget.multiSelectMode ? 9 : 12,
                     (showSnippet || showMetaLine) ? 8.5 : 4.5,
                     10,
                     (showSnippet || showMetaLine) ? 8.5 : 4.5,
                   ),
                   decoration: ShapeDecoration(
                     color: highlighted
-                        ? t.primary.withValues(alpha: t.isDark ? 0.16 : 0.11)
+                        ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.10)
                         : (showActiveFill
                             ? t.fill2
                             : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0))),
                     shape: RoundedSuperellipseBorder(
                       borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(
+                        color: highlighted
+                            ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                            : Colors.transparent,
+                        width: 0.5,
+                      ),
                     ),
                   ),
                   child: child,
@@ -3593,17 +3671,16 @@ class _FooterIconButton extends StatelessWidget {
       haptic: true,
       child: ConstrainedBox(
         constraints: BoxConstraints(minWidth: hasLabel ? 48 : 36),
-        child: Container(
+        child: GrassBagFresnelGlassSurface(
+          isPill: hasLabel,
+          isCircle: !hasLabel,
+          innerWell: true,
+          elevated: false,
+          paintTopSheen: false,
           height: 36,
           width: hasLabel ? null : 36,
           padding: EdgeInsets.symmetric(horizontal: hasLabel ? 10 : 0),
           alignment: Alignment.center,
-          decoration: ShapeDecoration(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.075)
-                : const Color(0xFF0F2236).withValues(alpha: 0.048),
-            shape: hasLabel ? const StadiumBorder() : const CircleBorder(),
-          ),
           child: hasLabel
               ? Row(
                   mainAxisAlignment: MainAxisAlignment.center,

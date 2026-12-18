@@ -8175,7 +8175,7 @@ class _HeaderStatusHaloDot extends StatelessWidget {
   }
 }
 
-/// Clean flat modern iOS 27 mode micro-badge for the top host capsule (zero glossy rim).
+/// Friendly frosted micro-badge for the top floating host capsule (aligned with R4-U6 / U2).
 class _HeaderHostModeBadge extends StatelessWidget {
   const _HeaderHostModeBadge({
     required this.label,
@@ -8190,11 +8190,17 @@ class _HeaderHostModeBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = GrassBagTokens.of(context).isDark;
+    final fg = isDark ? Color.lerp(accent, Colors.white, 0.22)! : accent;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
       decoration: ShapeDecoration(
-        color: accent.withValues(alpha: isDark ? 0.16 : 0.11),
-        shape: const StadiumBorder(),
+        color: accent.withValues(alpha: isDark ? 0.17 : 0.11),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: accent.withValues(alpha: isDark ? 0.26 : 0.18),
+            width: 0.5,
+          ),
+        ),
       ),
       child: Text(
         label,
@@ -8206,7 +8212,7 @@ class _HeaderHostModeBadge extends StatelessWidget {
           fontWeight: FontWeight.w600,
           height: 1.15,
           letterSpacing: 0.1,
-          color: accent,
+          color: fg,
         ),
       ),
     );

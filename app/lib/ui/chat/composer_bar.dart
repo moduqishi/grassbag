@@ -8283,7 +8283,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       );
                                       final useLiveFrost =
                                           composerTier != GrassBagGlassTier.solid &&
-                                          !GrassBagGlassConfig.useKyantLiquidEngine;
+                                          !GrassBagGlassConfig.useKyantLiquidEngine &&
+                                          !GrassBagGlassConfig.supportsNativeShaderBackdrop;
                                       final liveTint = useLiveFrost
                                           ? (t.isDark
                                               ? Color.lerp(

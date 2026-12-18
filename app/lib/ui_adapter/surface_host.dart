@@ -55,16 +55,39 @@ class GbPageRoot extends StatefulWidget {
 
 class _GbPageRootState extends State<GbPageRoot> {
   GbPageBackend? _backend;
+  bool _connecting = false;
+
+  void _ensureConnected() {
+    if (_backend != null || _connecting) return;
+    if (!GrassBagAppleNativeUi.isApplePlatform ||
+        !const bool.fromEnvironment('GRASSBAG_APPLE_SURFACES',
+            defaultValue: true)) {
+      return;
+    }
+    _connecting = true;
+    unawaited(GbSwiftBackend.connect().then((backend) {
+      _connecting = false;
+      if (mounted && backend != null) setState(() => _backend = backend);
+    }));
+  }
+
+  void _onNativeEnabledChanged() {
+    if (GrassBagAppleNativeUi.enabled.value) {
+      _ensureConnected();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    if (GrassBagAppleNativeUi.isApplePlatform &&
-        const bool.fromEnvironment('GRASSBAG_APPLE_SURFACES',
-            defaultValue: true)) {
-      unawaited(GbSwiftBackend.connect().then((backend) {
-        if (mounted && backend != null) setState(() => _backend = backend);
-      }));
-    }
+    GrassBagAppleNativeUi.enabled.addListener(_onNativeEnabledChanged);
+    _ensureConnected();
+  }
+
+  @override
+  void dispose() {
+    GrassBagAppleNativeUi.enabled.removeListener(_onNativeEnabledChanged);
+    super.dispose();
   }
 
   @override

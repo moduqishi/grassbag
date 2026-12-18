@@ -3185,7 +3185,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     final useLiveBackdropDrawer =
         effectiveTier != GrassBagGlassTier.solid &&
         !highContrast &&
-        !GrassBagGlassConfig.useKyantLiquidEngine;
+        !GrassBagGlassConfig.useKyantLiquidEngine &&
+        !GrassBagGlassConfig.supportsNativeShaderBackdrop;
     final Widget drawerSurface;
     if (useLiveBackdropDrawer) {
       final drawerTint = t.isDark

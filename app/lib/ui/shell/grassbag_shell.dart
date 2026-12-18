@@ -2446,7 +2446,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   ) {
     final eff = resolveEffectiveGlassTier(context, tier);
     if (eff == GrassBagGlassTier.solid ||
-        GrassBagGlassConfig.useKyantLiquidEngine) {
+        GrassBagGlassConfig.useKyantLiquidEngine ||
+        GrassBagGlassConfig.supportsNativeShaderBackdrop) {
       return null;
     }
     final base = GrassBagGlassConfig.navBarSettings(
@@ -8486,7 +8487,8 @@ class _TopFloatingGlassLens extends StatelessWidget {
   Widget build(BuildContext context) {
     final effective = resolveEffectiveGlassTier(context, tier);
     if (effective == GrassBagGlassTier.solid ||
-        GrassBagGlassConfig.useKyantLiquidEngine) {
+        GrassBagGlassConfig.useKyantLiquidEngine ||
+        GrassBagGlassConfig.supportsNativeShaderBackdrop) {
       return child;
     }
     final isDark = GrassBagTokens.of(context).isDark;

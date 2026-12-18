@@ -193,6 +193,138 @@ test('create_reproducible_tar_gz is bit-for-bit identical under umask 0022 vs um
   }
 });
 
+test('build-ios-runtime-bundle.sh appends fallback PATH entries without shadowing CI-pinned Node/npm toolchains', () => {
+  const script = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  assert.doesNotMatch(
+    script,
+    /^export PATH="\/opt\/homebrew\/bin:\/usr\/local\/bin:\$PATH"$/m,
+    'must not prepend /usr/local/bin ahead of caller/CI PATH (shadows actions/setup-node on ubuntu-24.04)',
+  );
+  assert.match(
+    script,
+    /^export PATH="\$\{PATH:\+\$PATH:\}\/opt\/homebrew\/bin:\/usr\/local\/bin"$/m,
+    'must append fallback tool directories after existing PATH',
+  );
+
+  // Extract the exact PATH export line and verify a caller-pinned toolchain beats /usr/local/bin.
+  const pathLine = script.match(/^export PATH=.*$/m)?.[0];
+  assert.ok(pathLine, 'export PATH line must exist');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-ios-path-repro-'));
+  try {
+    const pinnedDir = path.join(root, 'hostedtoolcache-node24');
+    fs.mkdirSync(pinnedDir, { recursive: true });
+    const fakeNode = path.join(pinnedDir, 'node');
+    fs.writeFileSync(fakeNode, '#!/bin/sh\necho pinned-v24.24.0\n', { mode: 0o755 });
+
+    const res = spawnSync(
+      'bash',
+      ['-euo', 'pipefail', '-c', `${pathLine}\ncommand -v node\nnode --version`],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${pinnedDir}:/usr/local/bin:/usr/bin:/bin` },
+        timeout: 10000,
+      },
+    );
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const lines = res.stdout.trim().split('\n');
+    assert.equal(lines[0], fakeNode, 'caller-pinned node must not be shadowed by /usr/local/bin');
+    assert.equal(lines[1], 'pinned-v24.24.0');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('build-ios-runtime-bundle.sh engine staging cleanup eliminates npm-version and cross-arch optional package drift', () => {
+  const script = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  const fnSource = extractReproducibleTarGzFunction(script);
+
+  const cleanupStart = script.indexOf('  rm -rf \\\n    "$ENGINE_STAGE/node_modules/.package-lock.json"');
+  assert.ok(cleanupStart >= 0, 'engine staging rm -rf block must strip node_modules/.package-lock.json');
+  const cleanupEnd = script.indexOf('\n\n  find "$ENGINE_STAGE/node_modules"', cleanupStart);
+  assert.ok(cleanupEnd > cleanupStart, 'engine staging cleanup block boundary not found');
+  const cleanupBlock = script.slice(cleanupStart, cleanupEnd);
+
+  assert.match(cleanupBlock, /@deepseek-ai\/libreoffice-kit-"\*/);
+  assert.match(cleanupBlock, /@deepseek-ai\/node-addon-system-"\*/);
+  assert.match(cleanupBlock, /@emnapi/);
+  assert.match(cleanupBlock, /@koromix/);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-ios-crossarch-repro-'));
+  try {
+    const outAmd64Npm10 = path.join(root, 'amd64-npm10.gbag');
+    const outArm64Npm11 = path.join(root, 'arm64-npm11.gbag');
+
+    // Stage A: simulates linux/amd64 + npm 10.9.9 (writes extra @emnapi/runtime + x64 native dirs + different .package-lock.json)
+    const stageA = path.join(root, 'stage-amd64-npm10');
+    // Stage B: simulates linux/arm64 + npm 11.21.3 (arm64 native dirs + different .package-lock.json)
+    const stageB = path.join(root, 'stage-arm64-npm11');
+
+    for (const [stage, cfg] of [
+      [
+        stageA,
+        {
+          lockBody: '{"name":"dsh","lockfileVersion":3,"packages":{"node_modules/@emnapi/runtime":{"version":"1.11.3"}}}\n',
+          extraDirs: [
+            'node_modules/@emnapi/runtime/dist',
+            'node_modules/@deepseek-ai/libreoffice-kit-linux-x64-glibc/bin',
+            'node_modules/@deepseek-ai/node-addon-system-linux-x64',
+            'node_modules/@koromix/koffi-linux-x64',
+            'node_modules/@deepseek-ai/dsh-cua-windows/lib',
+          ],
+          out: outAmd64Npm10,
+        },
+      ],
+      [
+        stageB,
+        {
+          lockBody: '{"name":"dsh","lockfileVersion":3,"packages":{}}\n',
+          extraDirs: [
+            'node_modules/@deepseek-ai/libreoffice-kit-linux-arm64-glibc/bin',
+            'node_modules/@deepseek-ai/node-addon-system-linux-arm64',
+            'node_modules/@koromix/koffi-linux-arm64',
+          ],
+          out: outArm64Npm11,
+        },
+      ],
+    ]) {
+      const coreDir = path.join(stage, 'node_modules', '@deepseek-ai', 'dsh');
+      const loCoreDir = path.join(stage, 'node_modules', '@deepseek-ai', 'libreoffice-kit');
+      fs.mkdirSync(coreDir, { recursive: true });
+      fs.mkdirSync(loCoreDir, { recursive: true });
+      fs.writeFileSync(path.join(stage, 'package.json'), '{"name":"dsh-linux-arm64"}\n');
+      fs.writeFileSync(path.join(coreDir, 'index.js'), 'export const ok = true;\n');
+      fs.writeFileSync(path.join(loCoreDir, 'package.json'), '{"name":"@deepseek-ai/libreoffice-kit"}\n');
+      fs.writeFileSync(path.join(stage, 'node_modules', '.package-lock.json'), cfg.lockBody);
+      for (const rel of cfg.extraDirs) {
+        const dir = path.join(stage, rel);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'payload.bin'), `host-specific-${rel}\n`);
+      }
+
+      const cmd = `
+        ENGINE_STAGE="$1"
+        ${cleanupBlock}
+        ${fnSource}
+        create_reproducible_tar_gz "$ENGINE_STAGE" "$2"
+      `;
+      const res = spawnSync('bash', ['-euo', 'pipefail', '-c', cmd, '_', stage, cfg.out], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+    }
+
+    const bytesA = fs.readFileSync(outAmd64Npm10);
+    const bytesB = fs.readFileSync(outArm64Npm11);
+    assert.equal(bytesA.length, bytesB.length, 'cross-arch & cross-npm engine archives must have identical byte size');
+    assert.equal(sha256Bytes(bytesA), sha256Bytes(bytesB), 'cross-arch & cross-npm engine archives must have identical SHA-256');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('build-ios-runtime-bundle.sh --thin filters retired ghfast.top and includes gh-proxy.org + direct GitHub fallback', () => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grassbag-ios-thin-'));
   try {

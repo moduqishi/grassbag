@@ -421,30 +421,28 @@
 })();
 
 // ---------------------------------------------------------------------------
-// 6. Core Workbench — 3-State Tabs + Diff Expand + 一键接管
+// 6. Act 4 Mobile-First Complete Experience (多代理 / 代码台 / 操作手机)
 // ---------------------------------------------------------------------------
 (() => {
   const meta = {
     multi: {
-      title: '拆给多个代理，同步推进。',
-      sub: '谁在定位问题、谁在写代码、谁在跑单测，一个窗口一眼看清。',
+      bar: 'GrassBag · 多代理',
       panel: 'panelMulti',
     },
     code: {
-      title: '改了哪一行，抬眼看清。',
-      sub: '清晰高亮的差异视图与上下行展开，在手机或桌面都能安心审查。',
+      bar: 'GrassBag · 代码台',
       panel: 'panelCode',
     },
     screen: {
-      title: '后台安静跑完，等你点头确认。',
-      sub: '自动化流程在独立虚拟屏里默默推进，关键一步随时一键接管。',
+      bar: 'GrassBag · 操作手机',
       panel: 'panelScreen',
     },
   };
 
   const tabs = Array.from(document.querySelectorAll('.wb-tab'));
-  const titleEl = document.getElementById('wbTitle');
-  const subEl = document.getElementById('wbSub');
+  const copyCards = Array.from(document.querySelectorAll('.mob-exp-card'));
+  const shellEl = document.getElementById('mobPhoneShell');
+  const barTitle = document.getElementById('mobBarTitle');
 
   function activate(mode) {
     const m = meta[mode];
@@ -454,8 +452,13 @@
       tab.classList.toggle('is-active', active);
       tab.setAttribute('aria-selected', String(active));
     });
-    if (titleEl) titleEl.textContent = m.title;
-    if (subEl) subEl.textContent = m.sub;
+    copyCards.forEach((c) => {
+      const show = c.dataset.copy === mode;
+      c.hidden = !show;
+      c.classList.toggle('is-active', show);
+    });
+    if (shellEl) shellEl.dataset.mode = mode;
+    if (barTitle) barTitle.textContent = m.bar;
     Object.values(meta).forEach(({ panel }) => {
       const el = document.getElementById(panel);
       if (!el) return;
@@ -476,33 +479,44 @@
     expandBtn.addEventListener('click', () => {
       const open = diffExtra.hidden;
       diffExtra.hidden = !open;
-      expandBtn.textContent = open ? '收起上下文' : '展开上下文 (2 行)';
+      expandBtn.textContent = open ? '收起上下文' : '展开上下文';
     });
   }
 
-  // Virtual display 一键接管
+  // 操作手机: virtual screen toggle, inline supplement note, warm amber 一键接管
   const takeoverBtn = document.getElementById('takeoverBtn');
   const vdispPill = document.getElementById('vdispPill');
+  const capText = document.getElementById('pcCapText');
+  const vdispToggle = document.getElementById('pcVdispToggle');
   const vdispViewport = document.getElementById('vdispViewport');
   const vdispModeLabel = document.getElementById('vdispModeLabel');
   const vdispTip = document.getElementById('vdispTip');
   const vcConfirmBtn = document.getElementById('vcConfirmBtn');
+  const suppInput = document.getElementById('pcSuppInput');
+  const suppBtn = document.getElementById('pcSuppBtn');
   let manual = false;
+  let bgVirtual = true;
 
   function renderTakeover() {
-    if (!takeoverBtn) return;
-    takeoverBtn.dataset.manual = String(manual);
-    takeoverBtn.textContent = manual ? '交回后台自动执行' : '一键接管';
-    if (vdispPill) {
-      vdispPill.dataset.manual = String(manual);
-      vdispPill.textContent = manual ? '已人工接管' : '自动执行中';
+    if (takeoverBtn) {
+      takeoverBtn.dataset.manual = String(manual);
+      takeoverBtn.textContent = manual ? '交回自动执行' : '一键接管';
     }
+    if (shellEl) shellEl.dataset.manual = String(manual);
+    if (vdispPill) vdispPill.dataset.manual = String(manual);
     if (vdispViewport) vdispViewport.dataset.manual = String(manual);
-    if (vdispModeLabel) vdispModeLabel.textContent = manual ? '你正在操作' : '后台托管';
+    if (capText) capText.textContent = manual ? '已人工接管 · 可自由操作' : '自动操作中 · 第 2/4 步';
+    if (vdispModeLabel) {
+      vdispModeLabel.textContent = manual
+        ? '你正在亲自操作'
+        : bgVirtual
+          ? '后台虚拟屏运行中'
+          : '前台胶囊控制中';
+    }
     if (vdispTip) {
       vdispTip.textContent = manual
-        ? '你已获得完整控制权，处理完成后点上方按钮即可让任务继续在后台跑。'
-        : '后台执行期间不打断你的前台操作，需要时点一下就能立刻接手。';
+        ? '已交给你完全控制，核对完成后点左侧即可交回继续执行。'
+        : '点一下即可人工接手，处理完随时交回继续跑。';
     }
   }
 
@@ -512,12 +526,27 @@
       renderTakeover();
     });
   }
-
+  if (vdispToggle) {
+    vdispToggle.addEventListener('click', () => {
+      bgVirtual = !bgVirtual;
+      vdispToggle.setAttribute('aria-pressed', String(bgVirtual));
+      vdispToggle.textContent = bgVirtual ? '虚拟屏' : '前台';
+      renderTakeover();
+    });
+  }
   if (vcConfirmBtn) {
     vcConfirmBtn.addEventListener('click', () => {
-      vcConfirmBtn.textContent = '已确认 · 等待合入';
+      vcConfirmBtn.textContent = '已确认';
       vcConfirmBtn.disabled = true;
       vcConfirmBtn.style.background = '#0f7a52';
+      if (capText) capText.textContent = '正在收尾 · 第 4/4 步';
+    });
+  }
+  if (suppBtn && suppInput) {
+    suppBtn.addEventListener('click', () => {
+      const note = suppInput.value.trim() || '顺便挑次日达的';
+      if (capText) capText.textContent = `已补充：「${note.slice(0, 10)}」`;
+      suppInput.value = '';
     });
   }
 })();

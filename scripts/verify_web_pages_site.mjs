@@ -207,6 +207,7 @@ function verifySiteDirectory(siteDir, errors) {
     'assets/renders/device-phone.webp',
     'assets/renders/device-laptop.webp',
     'assets/renders/studio-cyclorama.webp',
+    'assets/renders/screen-phone-hero-home.webp',
     'assets/renders/screen-phone-connected.webp',
     'assets/renders/screen-phone-detached.webp',
     'assets/renders/screen-phone-home-empty.webp',

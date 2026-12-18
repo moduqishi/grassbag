@@ -141,7 +141,7 @@ const finaleEl = document.getElementById('finale');
 const finaleHudEl = document.querySelector('.finale-hud');
 const finaleTitleBefore = document.getElementById('finaleTitleBefore');
 const finaleTitleAfter = document.getElementById('finaleTitleAfter');
-const finaleCards = Array.from(document.querySelectorAll('.f-card'));
+const finaleCards = Array.from(document.querySelectorAll('.fc-mini'));
 const finaleLogoFlyer = document.getElementById('finaleLogoFlyer');
 
 let lastDetachedState = null;
@@ -250,8 +250,8 @@ function applyRelayUI(p, relaySafeRect) {
     }
     if (relayBadgeText) {
       relayBadgeText.textContent = isDetached
-        ? '已离机 · 本机引擎已接管'
-        : '已桥接 · 桌面算力协同中';
+        ? '已断开 · 独立使用'
+        : '已连接电脑';
     }
     if (relayTitleConnected && relayTitleDetached) {
       relayTitleConnected.classList.toggle('is-active', !isDetached);
@@ -444,8 +444,9 @@ function applyFinaleProgress(p, finaleSafeRect) {
   const fRect = finaleSafeRect || { left: 24, top: 180, width: vw - 48, height: window.innerHeight - 210 };
   const xMul = clamp((fRect.width - 120) / 860, 0.28, 1.0);
   const yMul = clamp((fRect.height - 60) / 460, 0.34, 1.0);
-  const cardT = smoothstep(0.06, 0.58, p);
-  const logoT = smoothstep(0.24, 0.72, p);
+  // Act 5 · 3-Stage 3D Miniature Card Fan Convergence → Intact Icon Landing
+  const cardT = smoothstep(0.14, 0.62, p);
+  const logoT = smoothstep(0.32, 0.72, p);
   const showAfter = p >= 0.56;
 
   if (finaleTitleBefore && finaleTitleAfter) {
@@ -453,20 +454,23 @@ function applyFinaleProgress(p, finaleSafeRect) {
     finaleTitleAfter.classList.toggle('is-active', showAfter);
   }
 
-  // Center floating micro-cards vertically inside the safe rect so they never overlap .finale-hud!
   const safeCenterY = fRect.top + fRect.height * 0.44;
   finaleCards.forEach((el, idx) => {
     const fx = parseFloat(el.style.getPropertyValue('--fx')) || 0;
     const fy = parseFloat(el.style.getPropertyValue('--fy')) || 0;
-    const stagger = (idx % 4) * 0.045;
+    const fr = parseFloat(el.style.getPropertyValue('--fr')) || 0;
+    const stagger = (idx % 3) * 0.04;
     const lt = clamp((cardT - stagger) / (1 - stagger * 0.6), 0, 1);
     const tx = lerp(fx * xMul, 0, lt);
     const ty = lerp(fy * yMul, 0, lt);
-    const sc = lerp(1, 0.42, lt);
-    const op = lerp(1, 0, smoothstep(0.55, 0.96, lt));
+    const tz = lerp(0, -140, lt);
+    const rotY = lerp(fr, 0, lt);
+    const rotZ = lerp(fr * 0.28, 0, lt);
+    const sc = lerp(1, 0.32, lt);
+    const op = lerp(1, 0, smoothstep(0.58, 0.96, lt));
     el.style.top = `${safeCenterY.toFixed(1)}px`;
     el.style.left = `${(vw * 0.5).toFixed(1)}px`;
-    el.style.transform = `translate(calc(-50% + ${tx.toFixed(1)}px), calc(-50% + ${ty.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+    el.style.transform = `perspective(1000px) translate3d(calc(-50% + ${tx.toFixed(1)}px), calc(-50% + ${ty.toFixed(1)}px), ${tz.toFixed(1)}px) rotateY(${rotY.toFixed(1)}deg) rotateZ(${rotZ.toFixed(1)}deg) scale(${sc.toFixed(3)})`;
     el.style.opacity = op.toFixed(3);
   });
 
@@ -482,15 +486,14 @@ function applyFinaleProgress(p, finaleSafeRect) {
         slotPx = iconPos.slotPx;
       }
     }
-    // Rise subtly from below the slot (NEVER crosses over the 09:41 clock digits!)
+    // Scale & lock smoothly from slightly in front of slot (NEVER overlaps 09:41!)
     const startX = vw * 0.5;
-    const startY = Math.min(window.innerHeight - 60, targetY + Math.min(54, fRect.height * 0.12));
+    const startY = targetY + Math.min(34, fRect.height * 0.06);
     const curX = lerp(startX, targetX, logoT);
     const curY = lerp(startY, targetY, logoT);
-    // Match exact rendered slot width at arrival (0.0px mismatch across ALL 6 monitors!)
-    const startSize = clamp(slotPx * 1.42, 52, 92);
-    const curSize = lerp(startSize, slotPx, logoT);
-    const op = smoothstep(0.26, 0.38, p) * (1 - smoothstep(0.68, 0.72, p));
+    const startSize = clamp(slotPx * 1.48, 56, 98);
+    const curSize = lerp(startSize, slotPx, easeOutBack(logoT, 1.15));
+    const op = smoothstep(0.28, 0.40, p) * (1 - smoothstep(0.69, 0.72, p));
     finaleLogoFlyer.style.width = `${curSize.toFixed(1)}px`;
     finaleLogoFlyer.style.height = `${curSize.toFixed(1)}px`;
     finaleLogoFlyer.style.borderRadius = `${(curSize * 0.25).toFixed(1)}px`;

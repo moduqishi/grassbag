@@ -680,6 +680,7 @@ export function createGrassBag3DStage(container) {
   }
 
   const phoneTextures = {
+    'hero-home': loadScreenTex('./assets/renders/screen-phone-hero-home.webp'),
     connected: loadScreenTex('./assets/renders/screen-phone-connected.webp'),
     detached: loadScreenTex('./assets/renders/screen-phone-detached.webp'),
     'home-empty': loadScreenTex('./assets/renders/screen-phone-home-empty.webp'),
@@ -694,7 +695,7 @@ export function createGrassBag3DStage(container) {
   const phoneAlphaMask = createSquircleAlphaMap(540, 1170, 82);
   const laptopAlphaMask = createSquircleAlphaMap(512, 320, 10);
 
-  let currentPhoneMode = 'connected';
+  let currentPhoneMode = 'hero-home';
   let currentLaptopDetached = false;
 
   function refreshPhoneTexture(mode) {
@@ -781,7 +782,7 @@ export function createGrassBag3DStage(container) {
   const screenW = pW - 0.072;
   const screenH = pH - 0.072;
   const phoneScreenMat = new THREE.MeshBasicMaterial({
-    map: phoneTextures.connected,
+    map: phoneTextures['hero-home'],
     alphaMap: phoneAlphaMask,
     transparent: true,
     toneMapped: false,
@@ -1423,7 +1424,7 @@ export function createGrassBag3DStage(container) {
       phoneShadowAmbient.visible = true;
       phoneShadowAO.visible = true;
 
-      refreshPhoneTexture('connected');
+      refreshPhoneTexture('hero-home');
 
       const sr = state.safeRects.hero || defaultSafeRect(84, 34, isNarrow ? 20 : vw * 0.48);
       state.lastSolvedSafe = sr;

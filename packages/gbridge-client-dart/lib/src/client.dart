@@ -1130,6 +1130,39 @@ class GbridgeClient {
     );
   }
 
+  Future<WorkspaceSearchResult> searchWorkspaceFiles(
+    String workspaceId, {
+    required String query,
+    bool regex = false,
+    bool caseSensitive = false,
+    String? glob,
+    int? maxResults,
+    String? path,
+    String? sessionId,
+  }) async {
+    if (_vanilla != null) {
+      throw const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '工作区全文搜索需要启用 GrassBag 桥接服务',
+      );
+    }
+    final data = await _transport.requestJson(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/search',
+      query: {
+        'q': query,
+        if (regex) 'regex': '1',
+        if (caseSensitive) 'caseSensitive': '1',
+        if (glob != null && glob.isNotEmpty) 'glob': glob,
+        if (maxResults != null) 'maxResults': '$maxResults',
+        if (path != null && path.isNotEmpty) 'path': path,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
+    );
+    return WorkspaceSearchResult.fromJson(data);
+  }
+
   Future<Map<String, dynamic>> readWorkspaceFile(
     String workspaceId,
     String path, {

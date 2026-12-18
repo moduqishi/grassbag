@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, readRawBody, securityHeaders, sendBinary, sendJson } from '../http-util.js';
 import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
+import { searchWorkspaceContent } from '../workspace-search.js';
 
 let archiveInspectorModulePromise = null;
 function loadArchiveInspector() {
@@ -1087,6 +1088,33 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, {
       v: 1,
       entries: await fallbackBrowseDir(targetDir, { relativeTo: realBase, includeDotfiles: true }),
+    });
+  }, { domain: 'files' });
+
+  router.get('/workspaces/:id/files/search', async (_req, res, { params, searchParams, peer }) => {
+    const q = searchParams.get('q');
+    const regex = searchParams.get('regex');
+    const caseSensitive = searchParams.get('caseSensitive');
+    const globs = searchParams.getAll('glob');
+    const maxResults = searchParams.get('maxResults');
+    const subPath = searchParams.get('path');
+    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    if (!dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    // Enforce workspace containment before handing off to the search engine.
+    const { realBase } = assertContainedWorkspacePath(dirPath, subPath);
+    const result = await searchWorkspaceContent(realBase, {
+      q,
+      regex,
+      caseSensitive,
+      glob: globs.length > 0 ? globs : undefined,
+      maxResults,
+      path: subPath,
+    });
+    sendJson(res, 200, {
+      v: 1,
+      ...result,
     });
   }, { domain: 'files' });
 

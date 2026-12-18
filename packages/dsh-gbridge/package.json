@@ -22,6 +22,8 @@
     "skills/**/*",
     "test/*.test.mjs",
     "!test/ephemeral-sessions.test.mjs",
+    "!test/domains.test.mjs",
+    "!test/workspace-search.test.mjs",
     "test/dsh-test-context.mjs",
     "README.md"
   ],

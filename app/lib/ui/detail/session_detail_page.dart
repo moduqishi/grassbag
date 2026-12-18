@@ -22,12 +22,14 @@ import '../common/preview_highlight_utils.dart';
 import '../features/jobs_page.dart';
 import '../features/subagents_page.dart';
 import '../terminal/terminal_page.dart';
+import 'workspace_search_pane.dart';
 
 export '../common/file_preview_sheet.dart' show showWorkspaceFilePreviewSheet;
+export 'workspace_search_pane.dart' show WorkspaceSearchExecutor;
 
 /// Session Detail (Phone Full-Screen Page) & Docked Right Workbench (Tablet Inspector)
-/// implementing all 6 Workbench tabs from `docs/ia-and-flows.md`:
-/// `文件 · 改动 · 终端 · 进度 · 轨迹 · 子代理`.
+/// implementing the Workbench tabs:
+/// `文件 · 改动 · 终端 · 进度 · 轨迹 · 子代理 · 搜索`.
 class SessionDetailContent extends ConsumerStatefulWidget {
   const SessionDetailContent({
     super.key,
@@ -39,7 +41,11 @@ class SessionDetailContent extends ConsumerStatefulWidget {
     this.onClose,
     this.initialTab = 0,
     this.paneWidth = 368.0,
+    this.workspaceSearchExecutor,
   });
+
+  /// Workbench segmented tab index for Pocket IDE workspace full-text search.
+  static const int kSearchTabIndex = 6;
 
   final bool isTabletPane;
   final VoidCallback onOpenTerminal;
@@ -49,6 +55,7 @@ class SessionDetailContent extends ConsumerStatefulWidget {
   final VoidCallback? onClose;
   final int initialTab;
   final double paneWidth;
+  final WorkspaceSearchExecutor? workspaceSearchExecutor;
 
   @override
   ConsumerState<SessionDetailContent> createState() => _SessionDetailContentState();
@@ -84,6 +91,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   bool _committingGit = false;
   bool _pushingGit = false;
   final Set<String> _busyGitPaths = <String>{};
+  int _searchRefreshTick = 0;
 
   void _scrollBreadcrumbsToEnd({bool animate = true}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -103,7 +111,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     });
   }
 
-  static const _tabLabels = ['文件', '改动', '终端', '进度', '轨迹', '子代理'];
+  static const _tabLabels = ['文件', '改动', '终端', '进度', '轨迹', '子代理', '搜索'];
 
   SessionMarkdownExportResult _buildMarkdownExportResult(
     GrassBagAppState snap, {
@@ -585,6 +593,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         await ctrl.probeAndRefreshHost(s.activeHostId);
       case 5:
         await ctrl.refreshSubagentsOnly();
+      case SessionDetailContent.kSearchTabIndex:
+        if (mounted) {
+          setState(() => _searchRefreshTick++);
+        }
     }
   }
 
@@ -594,6 +606,23 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       path: node.path,
       title: node.name,
       inlineContent: node.content,
+    );
+  }
+
+  void _openSearchMatchPreview(BuildContext context, WorkspaceSearchMatch match) {
+    final cleanPath = match.path.trim();
+    if (cleanPath.isEmpty) return;
+    final parts = cleanPath
+        .split(RegExp(r'[/\\]'))
+        .where((p) => p.isNotEmpty)
+        .toList(growable: false);
+    final fileName = parts.isNotEmpty ? parts.last : cleanPath;
+    showWorkspaceFilePreviewSheet(
+      context,
+      path: cleanPath,
+      title: fileName,
+      initialLine: match.line,
+      highlightEndLine: match.line,
     );
   }
 
@@ -752,6 +781,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               // Consumer below so streaming tokens NEVER rebuild the whole Workbench page!
               4 => s.connectionPhase,
               5 => (s.subagents, s.teamMode, s.connectionPhase),
+              SessionDetailContent.kSearchTabIndex => (
+                  s.connectionPhase,
+                  s.liveCapabilities,
+                  s.kernel,
+                  s.activeHost.directMode,
+                  s.activeWorkspace,
+                  s.temporaryChatCwd,
+                ),
               _ => (s.subagents, s.teamMode, s.connectionPhase),
             },
           );
@@ -895,6 +932,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             }(),
             '轨迹',
             state.subagents.isNotEmpty ? '子代理 ${state.subagents.length}' : '子代理',
+            '搜索',
           ],
           selectedIndex: _tab,
           tier: state.glassTier,
@@ -944,6 +982,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                     },
                   ),
                 ),
+              5 => _buildSubagentsTab(context, state, ctrl, t),
+              SessionDetailContent.kSearchTabIndex => _buildSearchTab(context),
               _ => _buildSubagentsTab(context, state, ctrl, t),
             },
           ),
@@ -1175,6 +1215,17 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   }
 
   // ---------------------------------------------------------------------------
+  // Tab 6: 搜索 (Pocket IDE Full-Text Workspace Code Search)
+  // ---------------------------------------------------------------------------
+  Widget _buildSearchTab(BuildContext context) {
+    return WorkspaceSearchPane(
+      searchExecutor: widget.workspaceSearchExecutor,
+      refreshTick: _searchRefreshTick,
+      onOpenMatch: (match) => _openSearchMatchPreview(context, match),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Tab 0: 文件 (Navigable Directory Tree + Deliverables)
   // ---------------------------------------------------------------------------
   Widget _buildFilesTab(
@@ -1352,6 +1403,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     }
 
     Widget buildFilesActionPill({
+      Key? key,
       required String label,
       required IconData icon,
       required Color color,
@@ -1368,6 +1420,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               ? Colors.white.withValues(alpha: 0.08)
               : Colors.white.withValues(alpha: 0.68));
       return GrassBagSpringTap(
+        key: key,
         enabled: enabled,
         enablePointerGlow: false,
         haptic: true,
@@ -1523,6 +1576,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 ),
               ),
               const Spacer(),
+              buildFilesActionPill(
+                key: const ValueKey('workbench-quick-search-pill'),
+                label: '搜索',
+                icon: CupertinoIcons.search,
+                color: t.isDark ? t.primaryHi : t.primary,
+                onTap: () => _selectTab(SessionDetailContent.kSearchTabIndex),
+              ),
+              const SizedBox(width: 6),
               if (!state.activeHost.directMode) ...[
                 buildFilesActionPill(
                   label: '新建',

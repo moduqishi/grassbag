@@ -12,6 +12,43 @@ import '../../theme/grassbag_theme.dart';
 import 'grassbag_sheets.dart';
 import 'live_port_proxy_stub.dart' if (dart.library.io) 'live_port_proxy_io.dart';
 
+final RegExp _livePortNavControlChars = RegExp(r'[\x00-\x1F\x7F]');
+
+/// Allowlist guard for WebView navigations inside the Live Port Preview sheet.
+///
+/// Only permits `about:blank` and `http://127.0.0.1:<proxyPort>` /
+/// `http://localhost:<proxyPort>` so the unrestricted JS + `GrassBagInspector`
+/// bridge cannot escape to external origins, other local ports, or dangerous
+/// schemes (`javascript:`, `file:`, `data:`, `intent:`, `blob:`, etc.).
+bool isAllowedLivePortNavigation(String url, {required int proxyPort}) {
+  if (url.isEmpty || _livePortNavControlChars.hasMatch(url)) {
+    return false;
+  }
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) {
+    return false;
+  }
+  if (trimmed.toLowerCase() == 'about:blank') {
+    return true;
+  }
+  if (proxyPort <= 0 || proxyPort > 65535) {
+    return false;
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      !uri.hasScheme ||
+      uri.scheme.toLowerCase() != 'http' ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty) {
+    return false;
+  }
+  final host = uri.host.toLowerCase();
+  if (host != '127.0.0.1' && host != 'localhost') {
+    return false;
+  }
+  return uri.port == proxyPort;
+}
+
 const String _kGrassBagInspectorJs = r'''
 (function() {
   if (window.__gbInspectorInstalled) return;
@@ -151,8 +188,12 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
   final TextEditingController _portCtrl = TextEditingController();
   List<Map<String, dynamic>> _discoveredPorts = const [];
   LivePortLoopbackProxy? _proxy;
+  int? _proxyPort;
   WebViewController? _webCtrl;
   int? _activePort;
+  int _openSeq = 0;
+  int _scanSeq = 0;
+  bool _disposed = false;
   bool _scanningPorts = true;
   bool _loadingPage = false;
   bool _inspectMode = false;
@@ -168,22 +209,78 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
     unawaited(_scanAndConnect(preferredPort: widget.initialPort));
   }
 
-  @override
-  void dispose() {
-    _portCtrl.dispose();
+  void _disposeProxy() {
     final oldProxy = _proxy;
     _proxy = null;
+    _proxyPort = null;
     if (oldProxy != null) {
       unawaited(oldProxy.dispose());
     }
+  }
+
+  void _handleHostChanged() {
+    _openSeq++;
+    _scanSeq++;
+    _disposeProxy();
+    final oldWebCtrl = _webCtrl;
+    _webCtrl = null;
+    if (oldWebCtrl != null) {
+      unawaited(oldWebCtrl.loadRequest(Uri.parse('about:blank')).catchError((Object _) {}));
+    }
+    if (!mounted || _disposed) return;
+    setState(() {
+      _discoveredPorts = const [];
+      _activePort = null;
+      _portCtrl.clear();
+      _scanningPorts = true;
+      _loadingPage = false;
+      _inspectMode = false;
+      _capturedErrors.clear();
+      _proxyError = null;
+    });
+    unawaited(_scanAndConnect());
+  }
+
+  NavigationDecision _handleNavigationRequest(NavigationRequest request) {
+    final url = request.url;
+    if (url.trim().toLowerCase() == 'about:blank') {
+      return NavigationDecision.navigate;
+    }
+    final proxyPort = _proxyPort;
+    if (proxyPort != null && isAllowedLivePortNavigation(url, proxyPort: proxyPort)) {
+      return NavigationDecision.navigate;
+    }
+    if (mounted && !_disposed && request.isMainFrame) {
+      setState(() => _loadingPage = false);
+      ref.read(appProvider.notifier).showToast(
+            '已拦截非本地预览地址跳转，保护调试桥接安全',
+            tone: ToastTone.warn,
+          );
+    }
+    return NavigationDecision.prevent;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _openSeq++;
+    _scanSeq++;
+    _portCtrl.dispose();
+    _disposeProxy();
     super.dispose();
   }
 
   Future<void> _scanAndConnect({int? preferredPort}) async {
-    setState(() => _scanningPorts = true);
+    final scanSeq = ++_scanSeq;
+    final hostIdAtStart = ref.read(appProvider).activeHostId;
+    if (mounted && !_disposed) {
+      setState(() => _scanningPorts = true);
+    }
     final ctrl = ref.read(appProvider.notifier);
     final ports = await ctrl.listListeningPorts();
-    if (!mounted) return;
+    if (!mounted || _disposed || scanSeq != _scanSeq || ref.read(appProvider).activeHostId != hostIdAtStart) {
+      return;
+    }
     int? chosen = preferredPort ?? _activePort;
     if (chosen == null && ports.isNotEmpty) {
       chosen = (ports.first['port'] as num?)?.toInt();
@@ -205,9 +302,17 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
       ref.read(appProvider.notifier).showToast('请输入 1024–65535 之间的开发端口号', tone: ToastTone.warn);
       return;
     }
+    final seq = ++_openSeq;
+    final hostIdAtStart = ref.read(appProvider).activeHostId;
     final client = ref.read(appProvider.notifier).liveClient;
     if (client == null) {
-      setState(() => _proxyError = '当前未连接到 DSH 主机');
+      _disposeProxy();
+      if (!mounted || _disposed) return;
+      setState(() {
+        _loadingPage = false;
+        _activePort = null;
+        _proxyError = '当前未连接到主机';
+      });
       return;
     }
     setState(() {
@@ -218,18 +323,16 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
       _activePort = port;
       _portCtrl.text = '$port';
     });
-    final prevProxy = _proxy;
-    _proxy = null;
-    if (prevProxy != null) {
-      unawaited(prevProxy.dispose());
-    }
+    _disposeProxy();
     final nextProxy = await startLivePortLoopbackProxy(
       client: client,
       targetPort: port,
       inspectorScript: _kGrassBagInspectorJs,
     );
-    if (!mounted) {
-      if (nextProxy != null) unawaited(nextProxy.dispose());
+    if (seq != _openSeq || !mounted || _disposed || ref.read(appProvider).activeHostId != hostIdAtStart) {
+      if (nextProxy != null) {
+        unawaited(nextProxy.dispose());
+      }
       return;
     }
     if (nextProxy == null) {
@@ -239,8 +342,12 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
       });
       return;
     }
+    _disposeProxy();
     _proxy = nextProxy;
+    final parsedRoot = Uri.tryParse(nextProxy.rootUrl);
+    _proxyPort = (parsedRoot != null && parsedRoot.hasPort) ? parsedRoot.port : null;
     if (WebViewPlatform.instance == null) {
+      _disposeProxy();
       setState(() {
         _loadingPage = false;
         _proxyError = '当前运行环境未挂载原生 WebView 组件';
@@ -258,11 +365,12 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
           )
           ..setNavigationDelegate(
             NavigationDelegate(
+              onNavigationRequest: _handleNavigationRequest,
               onPageFinished: (_) {
-                if (mounted) setState(() => _loadingPage = false);
+                if (mounted && !_disposed) setState(() => _loadingPage = false);
               },
               onWebResourceError: (_) {
-                if (mounted) setState(() => _loadingPage = false);
+                if (mounted && !_disposed) setState(() => _loadingPage = false);
               },
             ),
           ));
@@ -340,6 +448,11 @@ class _LivePortPreviewBodyState extends ConsumerState<_LivePortPreviewBody> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
+      if (prev != null && prev != next) {
+        _handleHostChanged();
+      }
+    });
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     return Column(

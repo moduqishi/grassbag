@@ -78,6 +78,92 @@ String sanitizeLoopbackRedirectTarget(String rawRest, {String? rawQuery}) {
   return candidate;
 }
 
+bool _isLoopbackHost(String host) {
+  final lower = host.toLowerCase();
+  return lower == '127.0.0.1' ||
+      lower == 'localhost' ||
+      lower == '::1' ||
+      lower == '0.0.0.0';
+}
+
+/// Sanitizes an upstream HTTP `Location` header before forwarding it from the local
+/// loopback reverse proxy to the preview WebView.
+///
+/// - Rejects headers containing CR/LF or any ASCII control characters (raw or percent-encoded).
+/// - Rejects protocol-relative (`//`, `/\`) and backslash-smuggled targets.
+/// - Blocks dangerous/untrusted schemes (`javascript:`, `file:`, `data:`, `intent:`, `blob:`, etc.)
+///   as well as external origins outside the proxied loopback host.
+/// - Rewrites absolute loopback URLs targeting the proxied service to
+///   `http://127.0.0.1:<proxyPort>/...`, preserving safe path/query/fragment.
+/// - Preserves safe relative redirect targets (e.g. `/app/index.html`, `./login`).
+String? sanitizeLivePortProxyLocation(
+  String? rawLocation, {
+  required int proxyPort,
+  int? targetPort,
+}) {
+  if (rawLocation == null || proxyPort <= 0 || proxyPort > 65535) {
+    return null;
+  }
+  if (_controlCharsPattern.hasMatch(rawLocation)) {
+    return null;
+  }
+  final trimmed = rawLocation.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  final decoded = _decodePercentAscii(trimmed);
+  if (_controlCharsPattern.hasMatch(decoded)) {
+    return null;
+  }
+  if (trimmed.startsWith('//') ||
+      decoded.startsWith('//') ||
+      trimmed.contains(r'\') ||
+      decoded.contains(r'\')) {
+    return null;
+  }
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null) {
+    return null;
+  }
+
+  if (uri.hasScheme) {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      return null;
+    }
+    if (!uri.hasAuthority || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    if (!_isLoopbackHost(uri.host)) {
+      return null;
+    }
+    if (targetPort != null && uri.port != targetPort && uri.port != proxyPort) {
+      return null;
+    }
+    final decodedPath = _decodePercentAscii(uri.path);
+    if (uri.path.startsWith('//') ||
+        decodedPath.startsWith('//') ||
+        uri.path.contains(r'\') ||
+        decodedPath.contains(r'\')) {
+      return null;
+    }
+    final rewritten = uri.replace(
+      scheme: 'http',
+      userInfo: '',
+      host: '127.0.0.1',
+      port: proxyPort,
+      path: uri.path.isEmpty ? '/' : null,
+    );
+    return rewritten.toString();
+  }
+
+  if (uri.hasAuthority) {
+    return null;
+  }
+  return trimmed;
+}
+
 Future<void> _rejectPayloadTooLarge(HttpRequest req) async {
   req.response.statusCode = HttpStatus.requestEntityTooLarge;
   req.response.persistentConnection = false;
@@ -265,8 +351,13 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
         req.response.statusCode = proxied.statusCode;
         final ctLower = proxied.contentType.toLowerCase();
         req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
-        if (proxied.upstreamLocation != null && proxied.upstreamLocation!.isNotEmpty) {
-          req.response.headers.set(HttpHeaders.locationHeader, proxied.upstreamLocation!);
+        final safeLocation = sanitizeLivePortProxyLocation(
+          proxied.upstreamLocation,
+          proxyPort: server.port,
+          targetPort: targetPort,
+        );
+        if (safeLocation != null) {
+          req.response.headers.set(HttpHeaders.locationHeader, safeLocation);
         }
 
         if (ctLower.contains('text/html') && inspectorScript.isNotEmpty) {

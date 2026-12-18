@@ -662,10 +662,19 @@ test('ios-ish-subprocess-plugin reuses native rg fast path and iSH concurrency s
         'export class SubprocessRuntime { constructor(ctx) { this.ctx = ctx; } }\n' +
         'export function scrubbedParentEnv() { return { PATH: "/usr/bin:/bin" }; }\n',
     );
+  const sandboxStubUrl =
+    'data:text/javascript,' +
+    encodeURIComponent(
+      'export class SandboxProvider { constructor(ctx) { this.ctx = ctx; } }\n' +
+        'export function writableRoots() { return []; }\n',
+    );
   const hook = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === '@deepseek-ai/dsh-subprocess') {
         return { url: stubUrl, format: 'module', shortCircuit: true };
+      }
+      if (specifier === '@deepseek-ai/dsh-sandbox') {
+        return { url: sandboxStubUrl, format: 'module', shortCircuit: true };
       }
       return nextResolve(specifier, context);
     },

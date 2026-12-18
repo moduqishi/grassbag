@@ -17,6 +17,7 @@ import 'flutter_impeller_backend.dart';
 import 'gb_rich_components.dart';
 import 'mini_app_floating_capsule.dart';
 import 'mini_app_io.dart';
+import 'mini_app_permissions.dart';
 import 'scripting_runtime.dart';
 import 'scripting_webview_bridge.dart';
 import 'ui_backend.dart';
@@ -2570,9 +2571,25 @@ class _ScNodeWidget extends StatelessWidget {
           }
         }
       }
-      final diskBytes = miniAppReadLocalFileBytesSync(localRef);
-      if (diskBytes != null && diskBytes.isNotEmpty) {
-        return wrapMemImage(diskBytes);
+      final sandboxRoot = engine.sandboxRoot;
+      final appId = engine.packageId;
+      final canReadSandboxDisk = !engine.restrictedPreview &&
+          sandboxRoot != null &&
+          sandboxRoot.isNotEmpty &&
+          appId != null &&
+          appId.isNotEmpty &&
+          GbMiniAppPermissionManager.instance.isEffectiveGranted(
+            appId,
+            GbMiniAppPermission.files,
+          );
+      if (canReadSandboxDisk) {
+        final diskBytes = miniAppReadLocalFileBytesSync(
+          localRef,
+          sandboxRoot: sandboxRoot,
+        );
+        if (diskBytes != null && diskBytes.isNotEmpty) {
+          return wrapMemImage(diskBytes);
+        }
       }
     }
 

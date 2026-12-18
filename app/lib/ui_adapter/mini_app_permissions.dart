@@ -220,6 +220,11 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
   final Map<String, Map<String, GbPermissionGrant>> _grants = {};
   final Map<String, Set<String>> _sessionOnceGrants = {};
 
+  /// Test-only opt-in for legacy headless tests that exercise medium-risk capabilities
+  /// without mounting a UI [BuildContext]. Production default is strictly fail-closed (`false`).
+  @visibleForTesting
+  bool allowHeadlessMediumRiskForTest = false;
+
   bool get loaded => _loaded;
 
   Future<void> ensureLoaded({bool force = false}) async {
@@ -310,9 +315,8 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
   /// - Medium & high-risk permissions prompt the user via a Liquid Glass consent sheet
   ///   offering "允许一次", "始终允许", or "拒绝", and forward OS runtime permissions
   ///   (notifications, camera, microphone, photos) via [GrassBagNativeBridge].
-  /// - If called in headless unit tests without a [BuildContext], non-high-risk permissions
-  ///   are allowed unless explicitly set to `denied`, while high-risk permissions require
-  ///   explicit grant.
+  /// - When called without a mounted [BuildContext] (headless or after widget unmount),
+  ///   any non-granted (`ask`) permission fails closed (`false`) by default.
   Future<bool> ensurePermission(
     String appId,
     String appName,
@@ -330,7 +334,10 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
     if (current == GbPermissionGrant.denied) return false;
 
     if (context == null || !context.mounted) {
-      return perm.risk != GbPermissionRisk.high;
+      if (allowHeadlessMediumRiskForTest && perm.risk != GbPermissionRisk.high) {
+        return true;
+      }
+      return false;
     }
 
     final choice = await _showPermissionPromptDialog(
@@ -534,6 +541,7 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
     _loaded = false;
     _grants.clear();
     _sessionOnceGrants.clear();
+    allowHeadlessMediumRiskForTest = false;
   }
 }
 

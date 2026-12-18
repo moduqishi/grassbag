@@ -113,9 +113,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
     return _jsIdentifierPattern.hasMatch(name) && !_disallowedJsIdentifiers.contains(name);
   }
 
-  /// Returns whether [rawUrl] uses an allowed WebView navigation scheme
-  /// (`http://`, `https://`, `about:blank`, or `data:`), rejecting local file
-  /// schemes such as `file://` and `content://`.
+  /// Returns whether [rawUrl] uses an allowed WebView `loadURL` scheme
+  /// (`http://`, `https://`, `about:blank`, or harmless non-HTML `data:` media),
+  /// rejecting active document data URLs (`data:text/html`, `data:application/xhtml+xml`,
+  /// `data:image/svg+xml`, XML) and unsafe schemes (`javascript:`, `file:`, `content:`, `intent:`, `tel:`, `itms-apps:`).
   static bool isAllowedNavigationUrl(String rawUrl) {
     final clean = rawUrl.trim();
     if (clean.isEmpty) return false;
@@ -129,7 +130,45 @@ class GbScriptingWebViewSession extends ChangeNotifier {
       return clean.toLowerCase() == 'about:blank';
     }
     if (scheme == 'data') {
-      return true;
+      final afterScheme = clean.substring(5).trimLeft();
+      final commaIdx = afterScheme.indexOf(',');
+      if (commaIdx < 0) return false;
+      final meta = afterScheme.substring(0, commaIdx).toLowerCase();
+      final mediaType = meta.split(';').first.replaceAll(RegExp(r'\s+'), '');
+      if (mediaType == 'text/html' ||
+          mediaType == 'application/xhtml+xml' ||
+          mediaType == 'image/svg+xml' ||
+          mediaType == 'text/xml' ||
+          mediaType == 'application/xml') {
+        return false;
+      }
+      return mediaType.isEmpty ||
+          mediaType == 'text/plain' ||
+          mediaType == 'image/png' ||
+          mediaType == 'image/jpeg' ||
+          mediaType == 'image/gif' ||
+          mediaType == 'image/webp' ||
+          mediaType == 'audio/mpeg' ||
+          mediaType == 'audio/wav' ||
+          mediaType == 'video/mp4';
+    }
+    return false;
+  }
+
+  /// Strict allowlist for platform WebView `onNavigationRequest`:
+  /// permits ONLY `http://`, `https://`, and `about:blank`, blocking
+  /// `javascript:`, `intent:`, `tel:`, `itms-apps:`, `file:`, `content:`, `data:`, etc.
+  static bool isAllowedWebViewNavigationRequest(String rawUrl) {
+    final clean = rawUrl.trim();
+    if (clean.isEmpty) return false;
+    final uri = Uri.tryParse(clean);
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'http' || scheme == 'https') {
+      return uri.host.isNotEmpty;
+    }
+    if (scheme == 'about') {
+      return clean.toLowerCase() == 'about:blank';
     }
     return false;
   }
@@ -154,7 +193,53 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   Completer<bool>? _loadCompleter;
   int _userScriptSeq = 0;
 
+  @override
+  void addListener(VoidCallback listener) {
+    if (isDisposed) return;
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    if (isDisposed) return;
+    super.removeListener(listener);
+  }
+
+  @override
+  void notifyListeners() {
+    if (isDisposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (isDisposed) return;
+    isDisposed = true;
+    isLoading = false;
+    _completeLoad(false);
+    scriptMessageHandlers.clear();
+    eventListeners.clear();
+    userScripts.clear();
+    contentRuleLists.clear();
+    cookies.clear();
+    history.clear();
+    historyIndex = -1;
+    canNavigateBack = false;
+    canNavigateForward = false;
+    onNavigationAction = null;
+    onNavigationResponse = null;
+    shouldAllowRequest = null;
+    html = null;
+    url = null;
+    baseUrl = null;
+    title = null;
+    _platformController = null;
+    isAttached = false;
+    super.dispose();
+  }
+
   void attachPlatformController(wv.WebViewController? ctrl) {
+    if (isDisposed) return;
     _platformController = ctrl;
     isAttached = ctrl != null;
     if (ctrl != null) {
@@ -238,45 +323,54 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   }
 
   Future<void> onPlatformPageStarted(String nextUrl) async {
+    if (isDisposed) return;
     url = nextUrl;
     isLoading = true;
     estimatedProgress = 0.15;
     hasOnlySecureContent = nextUrl.startsWith('https://') || nextUrl == 'about:blank';
     _emitEvent('loadStart', {'url': nextUrl});
     final ctrl = _platformController;
-    if (ctrl != null) {
+    if (ctrl != null && !isDisposed) {
       try {
         await ctrl.runJavaScript(_buildBridgeBootstrapJs());
       } catch (_) {}
     }
+    if (isDisposed) return;
     notifyListeners();
   }
 
   Future<void> onPlatformPageFinished(String nextUrl) async {
+    if (isDisposed) return;
     url = nextUrl;
     isLoading = false;
     estimatedProgress = 1.0;
     final ctrl = _platformController;
-    if (ctrl != null) {
+    if (ctrl != null && !isDisposed) {
       try {
         await ctrl.runJavaScript(_buildBridgeBootstrapJs());
+        if (isDisposed) return;
         title = await ctrl.getTitle();
+        if (isDisposed) return;
         canNavigateBack = await ctrl.canGoBack();
+        if (isDisposed) return;
         canNavigateForward = await ctrl.canGoForward();
       } catch (_) {}
     }
+    if (isDisposed) return;
     _completeLoad(true);
     _emitEvent('loadFinish', {'url': nextUrl, 'title': title});
     notifyListeners();
   }
 
   void onPlatformProgress(int progress) {
+    if (isDisposed) return;
     estimatedProgress = (progress / 100.0).clamp(0.0, 1.0);
     _emitEvent('progress', {'estimatedProgress': estimatedProgress});
     notifyListeners();
   }
 
   void onPlatformError(String desc) {
+    if (isDisposed) return;
     isLoading = false;
     _completeLoad(false);
     _emitEvent('error', {'message': desc, 'url': url});
@@ -284,6 +378,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
   }
 
   Future<void> handleIncomingBridgeJson(String raw) async {
+    if (isDisposed) return;
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return;
@@ -301,8 +396,10 @@ class GbScriptingWebViewSession extends ChangeNotifier {
         'isMainFrame': true,
       };
       final res = await engine.invokeCallback(handler, [payload, info]);
+      if (isDisposed) return;
       await _replyToWeb(callId, ok: true, value: res);
     } catch (e) {
+      if (isDisposed) return;
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map && decoded['callId'] != null) {
@@ -872,14 +969,7 @@ class GbScriptingWebViewSession extends ChangeNotifier {
         return true;
       }),
       'dispose': ScriptingHostFunction.sync((_) {
-        isDisposed = true;
-        _completeLoad(false);
-        scriptMessageHandlers.clear();
-        eventListeners.clear();
-        userScripts.clear();
-        contentRuleLists.clear();
-        _platformController = null;
-        isAttached = false;
+        dispose();
         return null;
       }),
     };
@@ -960,8 +1050,10 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
             onProgress: (p) => widget.session.onPlatformProgress(p),
             onWebResourceError: (err) => widget.session.onPlatformError(err.description),
             onNavigationRequest: (req) async {
-              final scheme = Uri.tryParse(req.url.trim())?.scheme.toLowerCase() ?? '';
-              if (scheme == 'file' || scheme == 'content') {
+              if (widget.session.isDisposed) {
+                return wv.NavigationDecision.prevent;
+              }
+              if (!GbScriptingWebViewSession.isAllowedWebViewNavigationRequest(req.url)) {
                 return wv.NavigationDecision.prevent;
               }
               final cb = widget.session.onNavigationAction ?? widget.session.shouldAllowRequest;
@@ -976,7 +1068,7 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
                       'navigationType': 'linkActivated',
                     },
                   ]);
-                  if (res == false || res == 'cancel') {
+                  if (widget.session.isDisposed || res == false || res == 'cancel') {
                     return wv.NavigationDecision.prevent;
                   }
                 } catch (_) {}

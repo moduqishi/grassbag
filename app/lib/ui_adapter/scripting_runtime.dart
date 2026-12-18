@@ -419,7 +419,11 @@ class ScriptingEngine extends ChangeNotifier {
     this.onExitRequested,
     this.restrictedPreview = false,
     this.isolationLabel = '试用中已隔离',
-  }) : _hostBindingsBuilder = hostBindingsBuilder;
+    String? packageId,
+    String? sandboxRoot,
+  })  : _hostBindingsBuilder = hostBindingsBuilder,
+        _packageId = packageId,
+        _sandboxRoot = sandboxRoot;
 
   final Map<String, String> files;
   final String entryFile;
@@ -433,7 +437,26 @@ class ScriptingEngine extends ChangeNotifier {
   /// images or access platform UI, even when script bindings are isolated.
   final bool restrictedPreview;
 
+  String? _packageId;
+  String? _sandboxRoot;
+
+  /// Host-bound package ID (immutable from JS), used by native renderers for permission checks.
+  String? get packageId => _packageId;
+
+  /// Host-bound sandbox root directory (immutable from JS), used by native renderers for file reads.
+  String? get sandboxRoot => _sandboxRoot;
+
+  /// Called by the Dart host bridge when attaching bindings so scripts cannot spoof `Script.directory`.
+  void configureHostSandbox({
+    required String packageId,
+    required String sandboxRoot,
+  }) {
+    _packageId = packageId;
+    _sandboxRoot = sandboxRoot;
+  }
+
   static const int _maxSteps = 500000;
+  static const int maxActiveTimers = 256;
   int _steps = 0;
   Map<String, Object?>? _cachedScriptingExports;
   bool _disposed = false;
@@ -449,6 +472,17 @@ class ScriptingEngine extends ChangeNotifier {
   final List<_PendingEffect> _pendingEffects = <_PendingEffect>[];
   final Map<int, Timer> _timers = <int, Timer>{};
   int _nextTimerId = 1;
+
+  @visibleForTesting
+  int get activeTimerCount => _timers.length;
+
+  void _ensureTimerCapacity() {
+    if (_timers.length >= maxActiveTimers) {
+      throw const ScriptingRuntimeError(
+        '活跃定时器数量已达到安全上限 ($maxActiveTimers)，请先调用 clearTimeout / clearInterval 释放',
+      );
+    }
+  }
 
   // Root UI element (either from `export default`, `Navigation.present`, or `Widget.present`)
   ScriptingVNode? _rootElement;
@@ -2600,6 +2634,7 @@ class ScriptingEngine extends ChangeNotifier {
     // Safe auto-cleaned Timers (supporting official Scripting variadic callback args + Node compat)
     env.define('setTimeout', ScriptingHostFunction.sync((args) {
       if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return 0;
+      _ensureTimerCapacity();
       final cb = args.first as ScriptingCallable;
       final ms = args.length > 1 ? _toNum(args[1]).toInt().clamp(0, 3600000) : 0;
       final extra = args.length > 2 ? args.sublist(2) : const <Object?>[];
@@ -2620,6 +2655,7 @@ class ScriptingEngine extends ChangeNotifier {
     }));
     env.define('setInterval', ScriptingHostFunction.sync((args) {
       if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return 0;
+      _ensureTimerCapacity();
       final cb = args.first as ScriptingCallable;
       final ms = args.length > 1 ? _toNum(args[1]).toInt().clamp(16, 3600000) : 1000;
       final extra = args.length > 2 ? args.sublist(2) : const <Object?>[];
@@ -2639,6 +2675,7 @@ class ScriptingEngine extends ChangeNotifier {
     }));
     env.define('setImmediate', ScriptingHostFunction.sync((args) {
       if (args.isEmpty || args.first is! ScriptingCallable || _disposed) return <String, Object?>{'__gb_timer_id__': 0};
+      _ensureTimerCapacity();
       final cb = args.first as ScriptingCallable;
       final extra = args.length > 1 ? args.sublist(1) : const <Object?>[];
       final id = _nextTimerId++;
@@ -2856,6 +2893,7 @@ class ScriptingEngine extends ChangeNotifier {
               return null;
             }),
           };
+          _ensureTimerCapacity();
           final id = _nextTimerId++;
           _timers[id] = Timer(Duration(milliseconds: ms), () {
             _timers.remove(id);

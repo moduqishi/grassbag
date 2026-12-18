@@ -27,6 +27,8 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   Map<String, String> headers = const {},
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
+  int maxRedirects = 5,
+  bool treatInitialHostAsExternalForTest = false,
 }) async {
   throw UnsupportedError('当前 Web 运行环境暂不支持原生 Socket 直连 fetch，请通过宿主网络接口访问。');
 }
@@ -299,7 +301,11 @@ class MiniAppFileSandbox {
   Future<Map<String, Object?>> stat(String path) async => statSync(path);
 }
 
-Uint8List? miniAppReadLocalFileBytesSync(String path) => null;
+Uint8List? miniAppReadLocalFileBytesSync(
+  String path, {
+  required String sandboxRoot,
+}) =>
+    null;
 
 class MiniAppWebSocketHandle {
   MiniAppWebSocketHandle.connect(
@@ -326,14 +332,85 @@ class MiniAppWebSocketHandle {
   void close([int code = 1000, String reason = '']) {}
 }
 
+final RegExp _kStubSshHostAllowlist = RegExp(r'^[A-Za-z0-9._:\[\]-]+$');
+final RegExp _kStubSshUserAllowlist = RegExp(r'^[A-Za-z0-9._-]+$');
+
+List<String> buildValidatedMiniAppSshArgs({
+  required String host,
+  int port = 22,
+  required String username,
+  required String command,
+  String? identityFile,
+  String? sandboxRoot,
+}) {
+  final cleanHost = host.trim();
+  if (cleanHost.isEmpty ||
+      cleanHost.startsWith('-') ||
+      !_kStubSshHostAllowlist.hasMatch(cleanHost)) {
+    throw ArgumentError.value(host, 'host', 'SSH host 包含非法字符或前导连字符，已拦截');
+  }
+  final cleanUser = username.trim();
+  if (cleanUser.isEmpty ||
+      cleanUser.startsWith('-') ||
+      !_kStubSshUserAllowlist.hasMatch(cleanUser)) {
+    throw ArgumentError.value(username, 'username', 'SSH username 包含非法字符或前导连字符，已拦截');
+  }
+  if (port < 1 || port > 65535) {
+    throw ArgumentError.value(port, 'port', 'SSH port 必须在 1..65535 范围内');
+  }
+  if (command.contains('\u0000')) {
+    throw ArgumentError.value(command, 'command', 'SSH command 包含非法空字节');
+  }
+  if (identityFile != null && identityFile.trim().isNotEmpty) {
+    final cleanId = identityFile.trim();
+    if (cleanId.startsWith('-') ||
+        cleanId.contains('\u0000') ||
+        RegExp(r'[\r\n]').hasMatch(cleanId) ||
+        sandboxRoot == null ||
+        sandboxRoot.trim().isEmpty) {
+      throw ArgumentError.value(identityFile, 'identityFile', 'SSH identityFile 路径非法');
+    }
+  }
+  return <String>[
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=8',
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    'PermitLocalCommand=no',
+    '-o',
+    'ProxyCommand=none',
+    '-p',
+    port.toString(),
+    '--',
+    '$cleanUser@$cleanHost',
+    command,
+  ];
+}
+
 Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCommand({
   required String host,
   int port = 22,
   required String username,
   required String command,
   String? identityFile,
+  String? sandboxRoot,
   Duration timeout = const Duration(seconds: 20),
 }) async {
+  try {
+    buildValidatedMiniAppSshArgs(
+      host: host,
+      port: port,
+      username: username,
+      command: command,
+      identityFile: identityFile,
+      sandboxRoot: sandboxRoot,
+    );
+  } on ArgumentError catch (e) {
+    return (ok: false, exitCode: -1, stdout: '', stderr: e.toString());
+  }
   return (ok: false, exitCode: -1, stdout: '', stderr: '当前平台不支持原生 SSH 进程');
 }
 

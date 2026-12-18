@@ -420,6 +420,11 @@ Navigation.present(<Text>{summary}</Text>);
         files: const {'index.tsx': tsx},
       );
 
+      await GbMiniAppPermissionManager.instance.setGrant(
+        pkg.id,
+        GbMiniAppPermission.keychain,
+        GbPermissionGrant.granted,
+      );
       final bridge = MiniAppHostBridge(package: pkg, persistKv: false);
       await bridge.hydrate();
       final engine = ScriptingEngine(

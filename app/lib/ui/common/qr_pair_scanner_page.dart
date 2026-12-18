@@ -16,6 +16,144 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import 'qr_temp_file_stub.dart' if (dart.library.io) 'qr_temp_file_io.dart';
 
+/// Maximum image payload size (20 MiB) accepted for gallery/clipboard QR
+/// decoding to avoid excessive memory allocation and temp storage usage.
+const int kMaxQrImageBytes = 20 * 1024 * 1024;
+
+/// Validation outcome for a QR image buffer prior to decoding.
+enum QrImageValidationResult {
+  ok,
+  empty,
+  tooLarge,
+}
+
+/// Pure size guard for gallery/clipboard QR image payloads.
+QrImageValidationResult validateQrImageByteLength(
+  int byteLength, {
+  int maxBytes = kMaxQrImageBytes,
+}) {
+  if (byteLength <= 0) return QrImageValidationResult.empty;
+  if (byteLength > maxBytes) return QrImageValidationResult.tooLarge;
+  return QrImageValidationResult.ok;
+}
+
+/// Serializes camera lifecycle transitions (`start`, `stop`, `restart`,
+/// `runCameraTask`, `dispose`) behind a single async queue and enforces a
+/// permanent disposed terminal state.
+///
+/// Guarantees:
+/// - `dispose()` is idempotent, drains any in-flight camera task first, and
+///   always invokes `stop()` before `dispose()`.
+/// - No `start()` / `restart()` / `runCameraTask()` executes once `dispose()`
+///   has been requested.
+@visibleForTesting
+class QrScannerLifecycleCoordinator {
+  QrScannerLifecycleCoordinator({
+    required Future<void> Function() onStart,
+    required Future<void> Function() onStop,
+    required Future<void> Function() onDispose,
+  })  : _onStart = onStart,
+        _onStop = onStop,
+        _onDispose = onDispose;
+
+  final Future<void> Function() _onStart;
+  final Future<void> Function() _onStop;
+  final Future<void> Function() _onDispose;
+
+  bool _disposed = false;
+  Future<void> _queue = Future<void>.value();
+  Future<void>? _disposeFuture;
+
+  bool get isDisposed => _disposed;
+
+  Future<T?> _enqueue<T>(Future<T?> Function() action) {
+    final completer = Completer<T?>();
+    _queue = _queue.then((_) async {
+      try {
+        final result = await action();
+        completer.complete(result);
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<bool> start({
+    bool Function()? canStart,
+    bool rethrowErrors = false,
+  }) async {
+    if (_disposed) return false;
+    final started = await _enqueue<bool>(() async {
+      if (_disposed) return false;
+      if (canStart != null && !canStart()) return false;
+      try {
+        await _onStart();
+        return true;
+      } catch (_) {
+        if (rethrowErrors) rethrow;
+        return false;
+      }
+    });
+    return started ?? false;
+  }
+
+  Future<void> stop() async {
+    if (_disposed) return;
+    await _enqueue<void>(() async {
+      if (_disposed) return;
+      try {
+        await _onStop();
+      } catch (_) {}
+    });
+  }
+
+  Future<bool> restart({
+    bool Function()? canStart,
+    bool rethrowStartErrors = false,
+  }) async {
+    if (_disposed) return false;
+    final started = await _enqueue<bool>(() async {
+      if (_disposed) return false;
+      try {
+        await _onStop();
+      } catch (_) {}
+      if (_disposed) return false;
+      if (canStart != null && !canStart()) return false;
+      try {
+        await _onStart();
+        return true;
+      } catch (_) {
+        if (rethrowStartErrors) rethrow;
+        return false;
+      }
+    });
+    return started ?? false;
+  }
+
+  Future<T?> runCameraTask<T>(Future<T?> Function() task) async {
+    if (_disposed) return null;
+    return _enqueue<T>(() async {
+      if (_disposed) return null;
+      return await task();
+    });
+  }
+
+  Future<void> dispose() {
+    if (_disposeFuture != null) return _disposeFuture!;
+    _disposed = true;
+    _disposeFuture = _enqueue<void>(() async {
+      try {
+        await _onStop();
+      } catch (_) {}
+      try {
+        await _onDispose();
+      } catch (_) {}
+    });
+    return _disposeFuture!;
+  }
+}
+
 /// Full-screen Liquid Glass QR code scanner for instant 1-scan GrassBag pairing with
 /// `dsh-gbridge` Desktop/Web QR codes (`grassbag://pair?...` or `http://<ip>:<port>/?token=...`).
 class QrPairScannerPage extends ConsumerStatefulWidget {
@@ -28,7 +166,9 @@ class QrPairScannerPage extends ConsumerStatefulWidget {
 class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final MobileScannerController _scannerCtrl;
+  late final QrScannerLifecycleCoordinator _cameraLifecycle;
   late final AnimationController _beamCtrl;
+  bool _disposed = false;
   bool _handled = false;
   bool _analyzingImage = false;
   bool _readingClipboard = false;
@@ -41,7 +181,11 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   String? _hintMessage;
   Timer? _hintTimer;
 
+  bool _canStartCamera() =>
+      mounted && !_disposed && !_handled && !_analyzingImage && _lifecycleResumed;
+
   void _syncBeamTicker() {
+    if (_disposed) return;
     final shouldRun = _lifecycleResumed &&
         !_handled &&
         !_analyzingImage &&
@@ -57,6 +201,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   }
 
   void _onScannerStateChanged() {
+    if (_disposed || !mounted) return;
     final err = _scannerCtrl.value.error != null;
     if (err != _cameraHasError) {
       _cameraHasError = err;
@@ -73,6 +218,11 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       formats: const [BarcodeFormat.qrCode],
       facing: GrassBagAppleNativeUi.isMacOs ? CameraFacing.front : CameraFacing.back,
     )..addListener(_onScannerStateChanged);
+    _cameraLifecycle = QrScannerLifecycleCoordinator(
+      onStart: _scannerCtrl.start,
+      onStop: _scannerCtrl.stop,
+      onDispose: _scannerCtrl.dispose,
+    );
     _beamCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 2200),
@@ -91,33 +241,32 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
     _lifecycleResumed = state == AppLifecycleState.resumed;
     _syncBeamTicker();
     if (!mounted || _handled) return;
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      unawaited(_scannerCtrl.stop().catchError((_) {}));
+      unawaited(_cameraLifecycle.stop());
     } else if (state == AppLifecycleState.resumed && !_analyzingImage) {
       if (_cameraHasError) {
-        unawaited(() async {
-          await _scannerCtrl.stop().catchError((_) {});
-          if (!mounted || _handled) return;
-          await _scannerCtrl.start().catchError((_) {});
-        }());
+        unawaited(_cameraLifecycle.restart(canStart: _canStartCamera));
       } else {
-        unawaited(_scannerCtrl.start().catchError((_) {}));
+        unawaited(_cameraLifecycle.start(canStart: _canStartCamera));
       }
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _hintTimer?.cancel();
+    _hintTimer = null;
     _scannerCtrl.removeListener(_onScannerStateChanged);
     _beamCtrl.dispose();
-    unawaited(_scannerCtrl.dispose());
+    unawaited(_cameraLifecycle.dispose());
     super.dispose();
   }
 
@@ -131,7 +280,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   }
 
   void _handleDecodedBarcodes(List<Barcode> barcodes) {
-    if (_handled || !mounted) return;
+    if (_disposed || _handled || !mounted) return;
     for (final code in barcodes) {
       final raw = code.rawValue?.trim() ?? '';
       if (raw.isEmpty) continue;
@@ -148,21 +297,24 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   }
 
   Future<void> _toggleTorch() async {
+    if (_disposed || !mounted) return;
     try {
-      await _scannerCtrl.toggleTorch();
+      await _cameraLifecycle.runCameraTask(() => _scannerCtrl.toggleTorch());
     } catch (_) {
-      _showInlineHint('当前设备不支持切换闪光灯');
+      if (mounted && !_disposed) {
+        _showInlineHint('当前设备不支持切换闪光灯');
+      }
     }
   }
 
   Future<void> _scanFromGallery() async {
-    if (_analyzingImage || _handled) return;
+    if (_disposed || _analyzingImage || _handled) return;
     setState(() => _analyzingImage = true);
     _syncBeamTicker();
     String? tempPath;
     try {
       final picked = await GrassBagNativeBridge.instance.pickAttachment(mime: 'image/*');
-      if (!mounted) return;
+      if (_disposed || !mounted) return;
       if (picked == null) {
         return;
       }
@@ -170,14 +322,19 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         _showInlineHint(picked.error!.trim());
         return;
       }
-      if (picked.bytes.isEmpty) {
+      final sizeCheck = validateQrImageByteLength(picked.bytes.length);
+      if (sizeCheck == QrImageValidationResult.empty) {
         _showInlineHint('所选图片为空或无法读取');
+        return;
+      }
+      if (sizeCheck == QrImageValidationResult.tooLarge) {
+        _showInlineHint('所选图片过大（超过 20 MB），请选择更小的二维码截图');
         return;
       }
       if (GrassBagAppleNativeUi.isApplePlatform) {
         final visionPayload =
             await GrassBagNativeBridge.instance.decodeQrImageBytes(picked.bytes);
-        if (!mounted) return;
+        if (_disposed || !mounted) return;
         if (visionPayload != null && visionPayload.isNotEmpty) {
           final parsed = parseRemoteHostInput(visionPayload, strictQr: true) ??
               parseRemoteHostInput(visionPayload);
@@ -192,38 +349,55 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
           return;
         }
       }
+      if (_disposed || !mounted) return;
       tempPath = await writeTempQrImageFile(picked.bytes, picked.name);
+      if (_disposed || !mounted) return;
       if (tempPath == null) {
         _showInlineHint('无法读取所选图片');
         return;
       }
-      final capture = await _scannerCtrl.analyzeImage(tempPath);
-      if (!mounted) return;
+      final pathToAnalyze = tempPath;
+      final capture = await _cameraLifecycle.runCameraTask(
+        () => _scannerCtrl.analyzeImage(pathToAnalyze),
+      );
+      if (_disposed || !mounted) return;
       if (capture == null || capture.barcodes.isEmpty) {
         _showInlineHint('所选图片中未检测到有效二维码');
         return;
       }
       _handleDecodedBarcodes(capture.barcodes);
     } catch (_) {
-      _showInlineHint('识别相册图片失败，请尝试直接扫码或粘贴链接');
+      if (mounted && !_disposed) {
+        _showInlineHint('识别相册图片失败，请尝试直接扫码或粘贴链接');
+      }
     } finally {
-      unawaited(deleteTempQrImageFile(tempPath));
-      if (mounted) {
+      final pathToDelete = tempPath;
+      tempPath = null;
+      if (pathToDelete != null) {
+        try {
+          await deleteTempQrImageFile(pathToDelete);
+        } catch (_) {}
+      }
+      if (mounted && !_disposed) {
         setState(() => _analyzingImage = false);
         _syncBeamTicker();
         if (!_handled && _lifecycleResumed && !_cameraHasError) {
-          unawaited(_scannerCtrl.start().catchError((_) {}));
+          unawaited(
+            _cameraLifecycle.start(
+              canStart: () => _canStartCamera() && !_cameraHasError,
+            ),
+          );
         }
       }
     }
   }
 
   Future<void> _useClipboardFallback() async {
-    if (_handled || _readingClipboard) return;
+    if (_disposed || _handled || _readingClipboard) return;
     _readingClipboard = true;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if (!mounted || _handled) return;
+      if (_disposed || !mounted || _handled) return;
       final text = data?.text?.trim() ?? '';
       if (text.isNotEmpty && parseRemoteHostInput(text) != null) {
         _handled = true;
@@ -233,11 +407,16 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       }
       // Also support pasting a copied QR code screenshot directly from clipboard!
       final clipImg = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
-      if (!mounted || _handled) return;
+      if (_disposed || !mounted || _handled) return;
       if (clipImg != null && clipImg.bytes.isNotEmpty) {
+        if (validateQrImageByteLength(clipImg.bytes.length) ==
+            QrImageValidationResult.tooLarge) {
+          _showInlineHint('剪贴板图片过大（超过 20 MB），请改用配对链接或较小截图');
+          return;
+        }
         final qrFromClip =
             await GrassBagNativeBridge.instance.decodeQrImageBytes(clipImg.bytes);
-        if (!mounted || _handled) return;
+        if (_disposed || !mounted || _handled) return;
         if (qrFromClip != null && parseRemoteHostInput(qrFromClip) != null) {
           _handled = true;
           GrassBagHaptics.confirm();
@@ -379,12 +558,26 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                         tier: tier,
                                         insideGlass: true,
                                         onTap: () => unawaited(() async {
-                                          await _scannerCtrl.stop().catchError((_) {});
-                                          if (!mounted || _handled) return;
                                           try {
-                                            await _scannerCtrl.start();
+                                            final started = await _cameraLifecycle.restart(
+                                              canStart: () =>
+                                                  mounted &&
+                                                  !_disposed &&
+                                                  !_handled &&
+                                                  !_analyzingImage,
+                                              rethrowStartErrors: true,
+                                            );
+                                            if (!started &&
+                                                mounted &&
+                                                !_disposed &&
+                                                !_handled &&
+                                                !_analyzingImage) {
+                                              _showInlineHint('相机启动失败，请检查权限或使用相册/粘贴');
+                                            }
                                           } catch (_) {
-                                            _showInlineHint('相机启动失败，请检查权限或使用相册/粘贴');
+                                            if (mounted && !_disposed) {
+                                              _showInlineHint('相机启动失败，请检查权限或使用相册/粘贴');
+                                            }
                                           }
                                         }()),
                                       ),

@@ -14,6 +14,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import 'web_embed.dart';
+import 'web_ssl_utils.dart' as web_ssl;
 
 /// Official DSH WebUI page using GrassBag's unified 44px Liquid Glass header,
 /// real one-time `/gbridge/v1/web-ticket` auto-login exchange, real HTML iframe
@@ -28,6 +29,7 @@ class OfficialWebPage extends ConsumerStatefulWidget {
     this.customTitle,
     this.navKind,
     this.navTarget,
+    this.sessionCookiePolicy = web_ssl.WebSessionCookiePolicy.standard,
   });
 
   final String? initialUrl;
@@ -36,35 +38,13 @@ class OfficialWebPage extends ConsumerStatefulWidget {
   final String? customTitle;
   final String? navKind;
   final String? navTarget;
+  final web_ssl.WebSessionCookiePolicy sessionCookiePolicy;
 
   /// Extracts host from a `webview_flutter` `PlatformSslAuthError` / `SslAuthError`
   /// (unwrapping `.platform` first since `url` / `host` live on the platform subclass).
   @visibleForTesting
-  static String? extractSslErrorHost(Object request) {
-    final candidates = <dynamic>[];
-    final dynamic dyn = request;
-    try {
-      final platform = dyn.platform;
-      if (platform != null) candidates.add(platform);
-    } catch (_) {}
-    candidates.add(dyn);
-    for (final candidate in candidates) {
-      try {
-        final rawUrl = candidate.url;
-        if (rawUrl is String && rawUrl.isNotEmpty) {
-          final uri = Uri.tryParse(rawUrl);
-          if (uri != null && uri.host.isNotEmpty) return uri.host.toLowerCase();
-        }
-      } catch (_) {}
-      try {
-        final rawHost = candidate.host;
-        if (rawHost is String && rawHost.isNotEmpty) {
-          return rawHost.toLowerCase();
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
+  static String? extractSslErrorHost(Object request) =>
+      web_ssl.extractSslErrorHost(request);
 
   @override
   ConsumerState<OfficialWebPage> createState() => _OfficialWebPageState();
@@ -165,6 +145,12 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
   void dispose() {
     if (supportsWebIframeEmbed) {
       disposeWebIframe(_iframeViewType);
+    }
+    final ctrl = _webController;
+    if (ctrl != null) {
+      try {
+        unawaited(ctrl.loadRequest(Uri.parse('about:blank')).catchError((_) {}));
+      } catch (_) {}
     }
     super.dispose();
   }
@@ -333,7 +319,15 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
       });
     }
     if (clearPrevious && _webController != null) {
-      await _webController!.clearCache().catchError((_) {});
+      // Reset only this WebView page's volatile in-page state without wiping
+      // the shared global WebView disk cache used by other pages and mini-apps.
+      try {
+        await _webController!
+            .runJavaScript(
+              'try { window.sessionStorage && window.sessionStorage.clear(); } catch (_) {}',
+            )
+            .catchError((_) {});
+      } catch (_) {}
       await _webController!.loadRequest(Uri.parse('about:blank')).catchError((_) {});
       if (!mounted || seq != _loadSeq || ref.read(appProvider).activeHostId != targetHostId) {
         return;
@@ -400,18 +394,12 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
 
   Future<void> _syncRemoteHostCookiesFromWebView(String finishedUrl) async {
     if (!mounted || !_supportsNativeWebView) return;
-    final finUri = Uri.tryParse(finishedUrl);
-    if (finUri == null || !finUri.hasScheme || finUri.host.isEmpty) return;
     final state = ref.read(appProvider);
     final activeHost = state.activeHost;
     // Strictly scope cookie capture to the currently active remote host so redirects never
     // bleed cookies across hosts.
     if (activeHost.isLocal) return;
-    final hUri = Uri.tryParse(activeHost.address);
-    if (hUri == null ||
-        hUri.host.toLowerCase() != finUri.host.toLowerCase() ||
-        (hUri.hasPort ? hUri.port : (hUri.scheme == 'https' ? 443 : 80)) !=
-            (finUri.hasPort ? finUri.port : (finUri.scheme == 'https' ? 443 : 80))) {
+    if (!web_ssl.isSameHostPort(finishedUrl, activeHost.address)) {
       return;
     }
     final cookies = await GrassBagNativeBridge.instance.getWebViewCookies(activeHost.address);
@@ -422,7 +410,10 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         cookies == activeHost.sessionCookie) {
       return;
     }
-    if (cookies.contains('dsh-auth-') || !activeHost.hasSavedCookie) {
+    if (widget.sessionCookiePolicy.shouldPersistCookies(
+      cookieHeader: cookies,
+      hasSavedCookie: activeHost.hasSavedCookie,
+    )) {
       await ref
           .read(appProvider.notifier)
           .updateHostCookie(activeHost.id, cookies, switchAndConnect: false);

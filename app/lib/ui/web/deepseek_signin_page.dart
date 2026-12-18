@@ -15,6 +15,43 @@ import '../common/grassbag_sheets.dart';
 
 bool _signInFlowLaunching = false;
 
+/// Single-flight gate that prevents periodic background account polls from
+/// stacking concurrent `refreshAccount` requests on slow networks.
+@visibleForTesting
+class DeepSeekPollGate {
+  bool _inFlight = false;
+
+  bool get isInFlight => _inFlight;
+
+  /// Invokes [action] only when no previous poll is still running and [canRun]
+  /// (when provided) returns `true`.
+  Future<bool> runIfIdle(
+    Future<void> Function() action, {
+    bool Function()? canRun,
+  }) async {
+    if (_inFlight) return false;
+    if (canRun != null && !canRun()) return false;
+    _inFlight = true;
+    try {
+      await action();
+      return true;
+    } finally {
+      _inFlight = false;
+    }
+  }
+}
+
+/// Pure predicate deciding whether `DeepSeekSignInPage.dispose` should cancel
+/// an in-progress OAuth attempt (e.g. when the route is popped programmatically).
+@visibleForTesting
+bool shouldCancelOAuthOnDispose({
+  required bool completed,
+  required bool handedOffExternally,
+  required bool cancelAlreadySent,
+  required bool isAccountSignedIn,
+}) =>
+    !completed && !handedOffExternally && !cancelAlreadySent && !isAccountSignedIn;
+
 /// Unified DeepSeek OAuth entry point:
 /// - On Android / iOS: initiates OAuth via DSH and opens the authorization flow **entirely inside GrassBag**
 ///   using an embedded WebView that auto-closes the instant DSH finishes storing credentials.
@@ -81,6 +118,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   bool _handedOffExternally = false;
   bool _manualChecking = false;
   bool _canGoBack = false;
+  bool _cancelSignInSent = false;
+  bool _lastKnownSignedIn = false;
+  final DeepSeekPollGate _bgPollGate = DeepSeekPollGate();
+  late final GrassBagController _appController;
+  ProviderContainer? _providerContainer;
   Timer? _bgAccountPollTimer;
 
   Future<void> _syncCanGoBack() async {
@@ -95,7 +137,14 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   @override
   void initState() {
     super.initState();
+    _appController = ref.read(appProvider.notifier);
+    try {
+      _providerContainer = ProviderScope.containerOf(context, listen: false);
+    } catch (_) {
+      _providerContainer = null;
+    }
     final initialState = ref.read(appProvider);
+    _lastKnownSignedIn = initialState.isAccountSignedIn;
     if (initialState.isAccountSignedIn) {
       _completed = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -120,7 +169,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             if (uri != null && _isLoopbackHost(uri.host)) {
               final appState = ref.read(appProvider);
               if (!appState.activeHost.isLocal) {
-                _callbackHit = true;
+                if (mounted) {
+                  setState(() => _callbackHit = true);
+                } else {
+                  _callbackHit = true;
+                }
                 unawaited(_relayRemoteLoopbackCallback(req.url));
                 return NavigationDecision.prevent;
               }
@@ -136,12 +189,10 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             final uri = Uri.tryParse(url);
             final isLoopback = uri != null && _isLoopbackHost(uri.host);
             if (isLoopback) {
-              _callbackHit = true;
               unawaited(_pollFastAfterCallback());
-            } else {
-              _callbackHit = false;
             }
             setState(() {
+              _callbackHit = isLoopback;
               _loadError = null;
               if (uri != null && uri.host.isNotEmpty) {
                 _currentHost = isLoopback ? '正在完成本机授权校验…' : uri.host;
@@ -197,11 +248,20 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         _loadError = '授权地址格式无效：${widget.initialUrl}';
       }
       _bgAccountPollTimer = Timer.periodic(const Duration(milliseconds: 2200), (_) {
-        if (!mounted || _completed || _pollingAfterCallback || _manualChecking) return;
-        final st = ref.read(appProvider);
-        if (!st.activeHost.isLocal || _handedOffExternally) {
-          unawaited(ref.read(appProvider.notifier).refreshAccount(silent: true));
-        }
+        unawaited(
+          _bgPollGate
+              .runIfIdle(
+                () => ref.read(appProvider.notifier).refreshAccount(silent: true),
+                canRun: () {
+                  if (!mounted || _completed || _pollingAfterCallback || _manualChecking) {
+                    return false;
+                  }
+                  final st = ref.read(appProvider);
+                  return !st.activeHost.isLocal || _handedOffExternally;
+                },
+              )
+              .catchError((_) => false),
+        );
       });
     }
   }
@@ -209,6 +269,36 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   @override
   void dispose() {
     _bgAccountPollTimer?.cancel();
+    _bgAccountPollTimer = null;
+    try {
+      unawaited(_controller.loadRequest(Uri.parse('about:blank')).catchError((_) {}));
+    } catch (_) {}
+    if (shouldCancelOAuthOnDispose(
+      completed: _completed,
+      handedOffExternally: _handedOffExternally,
+      cancelAlreadySent: _cancelSignInSent,
+      isAccountSignedIn: _lastKnownSignedIn,
+    )) {
+      _cancelSignInSent = true;
+      final ctrl = _appController;
+      final container = _providerContainer;
+      unawaited(
+        Future<void>.microtask(() {
+          if (!ctrl.mounted) return;
+          var signedIn = _lastKnownSignedIn;
+          if (container != null) {
+            try {
+              signedIn = container.read(appProvider).isAccountSignedIn;
+            } catch (_) {
+              return;
+            }
+          }
+          if (!signedIn) {
+            unawaited(ctrl.cancelDeepSeekSignIn());
+          }
+        }),
+      );
+    }
     _progress.dispose();
     super.dispose();
   }
@@ -221,6 +311,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       await ctrl.refreshAccount(silent: true);
       if (!mounted || _completed) return;
       if (ref.read(appProvider).isAccountSignedIn) {
+        _lastKnownSignedIn = true;
         _completed = true;
         if (!_popped) {
           _popped = true;
@@ -276,6 +367,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         await _pollFastAfterCallback();
         if (!mounted) return;
         if (ref.read(appProvider).isAccountSignedIn) {
+          _lastKnownSignedIn = true;
           _completed = true;
           _progress.value = 1.0;
           if (!_popped) {
@@ -344,7 +436,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
     if (_popped || !mounted) return;
     _popped = true;
     // Do NOT cancel the DSH OAuth session if the user handed off to an external browser or copied the link!
-    if (!_completed && !_handedOffExternally && !ref.read(appProvider).isAccountSignedIn) {
+    if (!_completed &&
+        !_handedOffExternally &&
+        !_cancelSignInSent &&
+        !ref.read(appProvider).isAccountSignedIn) {
+      _cancelSignInSent = true;
       unawaited(ref.read(appProvider.notifier).cancelDeepSeekSignIn());
     }
     if (mounted) Navigator.of(context).pop();
@@ -355,6 +451,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
     ref.listen<bool>(
       appProvider.select((s) => s.isAccountSignedIn),
       (prev, next) {
+        _lastKnownSignedIn = next;
         if (next && !_completed && !_popped && mounted) {
           _completed = true;
           _popped = true;
@@ -409,19 +506,27 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                           tier: glassTier,
                           useOwnLayer: false,
                           onTap: () {
-                            _callbackHit = false;
                             if (_loadError != null) {
                               final retryUri = Uri.tryParse(widget.initialUrl);
                               if (retryUri != null &&
                                   (retryUri.scheme == 'http' || retryUri.scheme == 'https')) {
                                 _progress.value = 0.12;
-                                setState(() => _loadError = null);
+                                setState(() {
+                                  _callbackHit = false;
+                                  _loadError = null;
+                                });
                                 unawaited(_controller.loadRequest(retryUri));
                               } else {
                                 _progress.value = 1.0;
-                                setState(() => _loadError = '授权地址格式无效：${widget.initialUrl}');
+                                setState(() {
+                                  _callbackHit = false;
+                                  _loadError = '授权地址格式无效：${widget.initialUrl}';
+                                });
                               }
                               return;
+                            }
+                            if (_callbackHit) {
+                              setState(() => _callbackHit = false);
                             }
                             _progress.value = 0.12;
                             _controller.reload();

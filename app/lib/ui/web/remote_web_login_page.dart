@@ -13,6 +13,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import 'web_ssl_utils.dart';
 
 /// In-App WebView authentication & automatic 30-day session cookie capture page
 /// for remote DSH hosts (supports reverse proxies, Cloudflare Access, Authelia/SSO,
@@ -80,41 +81,6 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
     return '页面加载失败：${description.isNotEmpty ? description : '错误码 $errorCode'}';
   }
 
-  static String? _extractSslErrorHost(Object request) {
-    final candidates = <dynamic>[];
-    final dynamic dyn = request;
-    try {
-      final platform = dyn.platform;
-      if (platform != null) candidates.add(platform);
-    } catch (_) {}
-    candidates.add(dyn);
-    for (final candidate in candidates) {
-      try {
-        final rawUrl = candidate.url;
-        if (rawUrl is String && rawUrl.isNotEmpty) {
-          final uri = Uri.tryParse(rawUrl);
-          if (uri != null && uri.host.isNotEmpty) return uri.host.toLowerCase();
-        }
-      } catch (_) {}
-      try {
-        final rawHost = candidate.host;
-        if (rawHost is String && rawHost.isNotEmpty) {
-          return rawHost.toLowerCase();
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
-
-  static bool _isSameHostPort(String urlA, String urlB) {
-    final a = Uri.tryParse(urlA);
-    final b = Uri.tryParse(urlB);
-    if (a == null || b == null || a.host.isEmpty || b.host.isEmpty) return false;
-    final portA = a.hasPort ? a.port : (a.scheme == 'https' ? 443 : 80);
-    final portB = b.hasPort ? b.port : (b.scheme == 'https' ? 443 : 80);
-    return a.host.toLowerCase() == b.host.toLowerCase() && portA == portB;
-  }
-
   Future<void> _syncCanGoBack() async {
     final ctrl = _controller;
     if (ctrl == null) return;
@@ -178,7 +144,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
               onSslAuthError: (request) async {
                 final targetUri = Uri.tryParse(widget.baseAddress);
                 final targetHost = targetUri?.host.toLowerCase() ?? '';
-                final errHost = _extractSslErrorHost(request);
+                final errHost = extractSslErrorHost(request);
                 final hostMatches =
                     targetHost.isNotEmpty && errHost != null && errHost == targetHost;
                 if (widget.allowBadCertificates && hostMatches) {
@@ -228,6 +194,17 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
 
   Future<void> _checkCookiesAndComplete({required bool silent}) async {
     if (!mounted || _completed) return;
+    // Unified entry hard guard: never collect native cookies or `document.cookie`
+    // while the WebView is still on a third-party SSO/IdP or non-matching origin.
+    if (!canCaptureWebViewCookies(
+      currentUrl: _currentUrl,
+      targetBaseAddress: widget.baseAddress,
+    )) {
+      if (!silent && mounted) {
+        setState(() => _statusText = '当前仍停留在第三方认证页面，请完成跳转回目标主机后再验证');
+      }
+      return;
+    }
     if (_verifying) {
       if (!silent) {
         _pendingManualVerify = true;
@@ -246,31 +223,18 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
       });
     }
     try {
-      final baseCookie = await GrassBagNativeBridge.instance.getWebViewCookies(widget.baseAddress);
+      final ctrl = _controller;
+      final merged = await collectSameOriginWebViewCookies(
+        currentUrl: _currentUrl,
+        targetBaseAddress: widget.baseAddress,
+        readNativeCookies: GrassBagNativeBridge.instance.getWebViewCookies,
+        readDocumentCookie: ctrl == null
+            ? null
+            : () => ctrl.runJavaScriptReturningResult('document.cookie'),
+        getCurrentUrl: () => _currentUrl,
+        shouldAbort: () => !mounted || _completed,
+      );
       if (!mounted || _completed) return;
-      // Only merge cookies from `_currentUrl` when it matches the target host & port
-      // so third-party SSO/IdP domain cookies are never leaked to the remote DSH host.
-      final curCookie = (_currentUrl.startsWith('http') &&
-              _currentUrl != widget.baseAddress &&
-              _isSameHostPort(_currentUrl, widget.baseAddress))
-          ? await GrassBagNativeBridge.instance.getWebViewCookies(_currentUrl)
-          : null;
-      if (!mounted || _completed) return;
-      var merged = _mergeCookieHeaders(baseCookie, curCookie);
-      if (merged.isEmpty && _controller != null) {
-        try {
-          final jsRaw = await _controller!.runJavaScriptReturningResult('document.cookie');
-          var docCookie = jsRaw.toString().trim();
-          if (docCookie.length >= 2 &&
-              docCookie.startsWith('"') &&
-              docCookie.endsWith('"')) {
-            docCookie = docCookie.substring(1, docCookie.length - 1);
-          }
-          if (docCookie != 'null' && docCookie.contains('=')) {
-            merged = _mergeCookieHeaders(merged, docCookie);
-          }
-        } catch (_) {}
-      }
       if (merged.isEmpty) {
         if (!silent && mounted) {
           setState(() => _statusText = '尚未检测到登录凭证，请先在网页中完成认证');
@@ -334,7 +298,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
             queryParameters: {...baseUri.queryParameters, 'token': parsed.token!},
           )
         : baseUri;
-    if (!_isSameHostPort(target.toString(), widget.baseAddress)) {
+    if (!isSameHostPort(target.toString(), widget.baseAddress)) {
       ref.read(appProvider.notifier).showToast(
             '粘贴链接的主机地址与当前目标「${widget.hostName}」不一致，已取消跳转',
             tone: ToastTone.warn,
@@ -406,20 +370,6 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
     } finally {
       if (mounted && !_completed) setState(() => _manualVerifying = false);
     }
-  }
-
-  static String _mergeCookieHeaders(String? a, String? b) {
-    final map = <String, String>{};
-    for (final raw in [a, b]) {
-      if (raw == null || raw.trim().isEmpty) continue;
-      for (final part in raw.split(';')) {
-        final idx = part.indexOf('=');
-        if (idx > 0) {
-          map[part.substring(0, idx).trim()] = part.substring(idx + 1).trim();
-        }
-      }
-    }
-    return map.entries.map((e) => '${e.key}=${e.value}').join('; ');
   }
 
   void _reloadOrRetry() {

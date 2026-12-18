@@ -361,13 +361,13 @@ String _trimStartupSnapshotToBudget(Map<String, dynamic> source, String initialE
         // Prefer removing the item with the oldest timestamp (if present); otherwise drop tail.
         var oldestIdx = sessions.length - 1;
         var hasTimestamp = false;
-        var oldestTs = 0x7fffffffffffffff;
+        int? oldestTs;
         for (var i = 0; i < sessions.length; i++) {
           final item = sessions[i];
           if (item is Map && (item.containsKey('updatedAt') || item.containsKey('updatedAtMs'))) {
             hasTimestamp = true;
             final ts = _timestampOf(item, const ['updatedAt', 'updatedAtMs'], i);
-            if (ts < oldestTs) {
+            if (oldestTs == null || ts < oldestTs) {
               oldestTs = ts;
               oldestIdx = i;
             }

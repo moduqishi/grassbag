@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -498,6 +499,116 @@ void main() {
       final keptSessions = newHost['sessions'] as List;
       expect(keptSessions, isNotEmpty);
       expect((keptSessions.first as Map)['id'], 'new-s-0');
+    });
+
+    test(
+        'startup_snapshot oldest-entry eviction handles unordered, max-safe-int, tie, and timestamp-less boundaries',
+        () async {
+      // 1) Unordered sessions including JS max safe int (2^53 - 1 = 9007199254740991)
+      //    and oldest item in the middle: oldest entries must be evicted first.
+      const maxSafeJsInt = 0x1fffffffffffff; // 9007199254740991
+      // Each session is ~150 KiB so 4 -> 600 KiB, 3 -> 450 KiB (> 384 KiB), 2 -> 300 KiB (<= 384 KiB).
+      final blob = 'B' * (150 * 1024);
+      final unorderedSnapshot = <String, dynamic>{
+        'host-boundary': <String, dynamic>{
+          'v': 2,
+          'updatedAtMs': maxSafeJsInt,
+          'sessions': [
+            {'id': 'mid-ts', 'title': 'Mid $blob', 'updatedAtMs': maxSafeJsInt - 10},
+            {'id': 'oldest-mid-index', 'title': 'Oldest $blob', 'updatedAtMs': -5},
+            {'id': 'newest-max-safe', 'title': 'Newest $blob', 'updatedAtMs': maxSafeJsInt},
+            {'id': 'second-oldest', 'title': 'Older $blob', 'updatedAt': 100},
+          ],
+        },
+      };
+
+      await storage.saveStartupSnapshot(unorderedSnapshot);
+      final prefs = await SharedPreferences.getInstance();
+      final rawUnordered = prefs.getString('grassbag_startup_snapshot_v1');
+      expect(rawUnordered, isNotNull);
+      expect(utf8.encode(rawUnordered!).length, lessThanOrEqualTo(kWebCacheMaxBytes));
+      final keptUnordered =
+          ((jsonDecode(rawUnordered) as Map<String, dynamic>)['host-boundary'] as Map)['sessions']
+              as List;
+      final keptIds = [for (final s in keptUnordered) (s as Map)['id']];
+      expect(keptIds, contains('newest-max-safe'));
+      expect(keptIds, isNot(contains('oldest-mid-index')));
+      expect(keptIds, isNot(contains('second-oldest')));
+
+      // 2) All timestamps tied at maxSafeJsInt: nullable oldestTs still picks an index and converges.
+      final tiedSnapshot = <String, dynamic>{
+        'host-tie': <String, dynamic>{
+          'v': 2,
+          'updatedAtMs': maxSafeJsInt,
+          'sessions': [
+            for (var i = 0; i < 5; i++)
+              {'id': 'tie-$i', 'title': 'Tie $i $blob', 'updatedAtMs': maxSafeJsInt},
+          ],
+        },
+      };
+      await storage.saveStartupSnapshot(tiedSnapshot);
+      final rawTied = prefs.getString('grassbag_startup_snapshot_v1');
+      expect(rawTied, isNotNull);
+      expect(utf8.encode(rawTied!).length, lessThanOrEqualTo(kWebCacheMaxBytes));
+      final keptTied =
+          ((jsonDecode(rawTied) as Map<String, dynamic>)['host-tie'] as Map)['sessions'] as List;
+      expect(keptTied, isNotEmpty);
+      expect((keptTied.last as Map)['id'], 'tie-4');
+
+      // 3) Sessions with no updatedAt/updatedAtMs fall back to tail truncation keeping head entries.
+      final noTsSnapshot = <String, dynamic>{
+        'host-nots': <String, dynamic>{
+          'v': 2,
+          'sessions': [
+            for (var i = 0; i < 6; i++) {'id': 'nots-$i', 'title': 'NoTs $i $blob'},
+          ],
+        },
+      };
+      await storage.saveStartupSnapshot(noTsSnapshot);
+      final rawNoTs = prefs.getString('grassbag_startup_snapshot_v1');
+      expect(rawNoTs, isNotNull);
+      expect(utf8.encode(rawNoTs!).length, lessThanOrEqualTo(kWebCacheMaxBytes));
+      final keptNoTs =
+          ((jsonDecode(rawNoTs) as Map<String, dynamic>)['host-nots'] as Map)['sessions'] as List;
+      expect(keptNoTs, isNotEmpty);
+      expect((keptNoTs.first as Map)['id'], 'nots-0');
+    });
+
+    test('storage and mini-app registry contain no JS-unsafe (>53-bit) integer literals', () {
+      final maxJsSafe = BigInt.parse('9007199254740991'); // 0x1fffffffffffff
+      final hexRe = RegExp(r'\b0[xX][0-9a-fA-F_]+\b');
+      final decRe = RegExp(r'(?<![.\w])\d{15,}(?![.\w])');
+      const relativePaths = <String>[
+        'lib/data/grassbag_storage.dart',
+        'lib/ui_adapter/mini_app_registry.dart',
+      ];
+
+      for (final rel in relativePaths) {
+        final file = File(rel).existsSync() ? File(rel) : File('app/$rel');
+        expect(file.existsSync(), isTrue, reason: 'Expected source file to exist: $rel');
+        final lines = file.readAsLinesSync();
+        for (var i = 0; i < lines.length; i++) {
+          final line = lines[i];
+          for (final match in hexRe.allMatches(line)) {
+            final raw = match.group(0)!;
+            final value = BigInt.parse(raw.substring(2).replaceAll('_', ''), radix: 16);
+            expect(
+              value <= maxJsSafe,
+              isTrue,
+              reason: '$rel:${i + 1} contains JS-unsafe hex literal $raw (> 0x1fffffffffffff)',
+            );
+          }
+          for (final match in decRe.allMatches(line)) {
+            final raw = match.group(0)!;
+            final value = BigInt.parse(raw);
+            expect(
+              value <= maxJsSafe,
+              isTrue,
+              reason: '$rel:${i + 1} contains JS-unsafe decimal literal $raw (> 9007199254740991)',
+            );
+          }
+        }
+      }
     });
 
     test('quota exhaustion auto-evicts caches to preserve savePrefs, saveHosts, and saveWebSecret',

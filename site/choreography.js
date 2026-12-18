@@ -113,28 +113,28 @@ const clutterTitleAfter = document.getElementById('clutterTitleAfter');
 const clutterAnchorIcon = document.getElementById('clutterAnchorIcon');
 const clutterIcons = Array.from(document.querySelectorAll('.c-icon'));
 
-// Act 3B · Step-by-step App Assembly Refs
+// Act 3B · Single-Stage 3D Magnetic Snap-Assembly Theater Refs
 const builderStageEl = document.getElementById('builder');
-const builderTypedEl = document.getElementById('builderTyped');
-const builderCaretEl = document.getElementById('builderCaret');
-const builderSendBtn = document.getElementById('builderSendBtn');
-const builderSentBubble = document.getElementById('builderSentBubble');
-const builderComposer = document.getElementById('builderComposer');
-const builderStepEls = Array.from(document.querySelectorAll('#builderSteps .b-step'));
-const builderReplayBtn = document.getElementById('builderReplayBtn');
-const builderLivePill = document.getElementById('builderLivePill');
-const builderAppFrame = document.getElementById('builderAppFrame');
-const builderGuides = document.getElementById('builderGuides');
-const bPartHeader = document.getElementById('bPartHeader');
-const bPartDial = document.getElementById('bPartDial');
-const bDialRing = document.getElementById('bDialRing');
-const bDialCenter = document.getElementById('bDialCenter');
-const bChipEls = Array.from(document.querySelectorAll('#bPartChips .b-chip'));
-const bPartCta = document.getElementById('bPartCta');
-const bPartStats = document.getElementById('bPartStats');
+const magPromptPill = document.getElementById('magPromptPill');
+const magTypedEl = document.getElementById('magTyped');
+const magCaretEl = document.getElementById('magCaret');
+const magSendBtn = document.getElementById('magSendBtn');
+const magAppEl = document.getElementById('magApp');
+const magSheenEl = document.getElementById('magSheen');
+const magModHead = document.getElementById('magModHead');
+const magModDial = document.getElementById('magModDial');
+const magDialRing = document.getElementById('magDialRing');
+const magModChips = document.getElementById('magModChips');
+const magModFooter = document.getElementById('magModFooter');
+const magReplayBtn = document.getElementById('magReplayBtn');
 
-const BUILDER_PROMPT = '帮我做一个安静极简的番茄专注，带呼吸进度环和雨声白噪音';
-const DIAL_CIRC = 2 * Math.PI * 80; // r = 80 in 200x200 viewBox
+const MAG_PROMPTS = {
+  focus: '做一款极简深青番茄钟，带呼吸环与松林雨声',
+  page: '做一款暖纸排版的书摘卡片，支持随时翻阅',
+  pulse: '做一款清爽克制的习惯打卡，一眼看到连胜',
+};
+let activeMagPreset = 'focus';
+const MAG_DIAL_CIRC = 2 * Math.PI * 78; // r = 78 in 200x200 viewBox
 
 // Act 5 Finale Refs
 const finaleEl = document.getElementById('finale');
@@ -332,134 +332,111 @@ function applyClutterProgress(p) {
   }
 }
 
-// Act 3B · Step-by-step App Assembly Choreography (0.0 .. 1.0)
+// Act 3B · Snappy 3-Beat 3D Magnetic Snap-Assembly Choreography (0.0 .. 1.0)
 function applyBuilderProgress(pRaw) {
   const p = clamp(pRaw, 0, 1);
+  const promptText = MAG_PROMPTS[activeMagPreset] || MAG_PROMPTS.focus;
 
-  // 0.00 - 0.19: Typewriter message in composer
-  const typeT = clamp((p - 0.02) / 0.17, 0, 1);
-  const charCount = Math.round(BUILDER_PROMPT.length * typeT);
-  if (builderTypedEl) {
-    builderTypedEl.textContent = BUILDER_PROMPT.slice(0, charCount);
-  }
-  if (builderCaretEl) {
-    builderCaretEl.style.opacity = p < 0.21 ? '1' : '0';
-  }
-  const sent = p >= 0.20;
-  if (builderComposer) builderComposer.classList.toggle('is-sent', sent);
-  if (builderSentBubble) {
-    const sOp = smoothstep(0.19, 0.25, p);
-    builderSentBubble.style.opacity = sOp.toFixed(3);
-    builderSentBubble.style.transform = `translateY(${lerp(12, 0, sOp).toFixed(1)}px) scale(${lerp(0.96, 1, sOp).toFixed(3)})`;
-  }
-  if (builderSendBtn) {
-    const popT = p >= 0.17 && p <= 0.24 ? Math.sin(((p - 0.17) / 0.07) * Math.PI) : 0;
-    builderSendBtn.style.transform = `scale(${(1 + popT * 0.18).toFixed(3)})`;
-    builderSendBtn.classList.toggle('is-fired', p >= 0.18);
-  }
+  // Beat 1 (0.00 - 0.22): Centered floating prompt pill types & pops send, glides up into header bar
+  const typeT = clamp((p - 0.01) / 0.16, 0, 1);
+  if (magTypedEl) magTypedEl.textContent = promptText.slice(0, Math.round(promptText.length * typeT));
+  if (magCaretEl) magCaretEl.style.opacity = p < 0.22 ? '1' : '0';
 
-  // 4-step checklist
-  const stepStarts = [0.18, 0.34, 0.52, 0.80];
-  builderStepEls.forEach((el, i) => {
-    const done = p >= stepStarts[i] + 0.08;
-    const active = p >= stepStarts[i] && !done;
-    el.classList.toggle('is-done', done);
-    el.classList.toggle('is-active', active);
-  });
-
-  // Live status pill
-  if (builderLivePill) {
-    if (p < 0.20) {
-      builderLivePill.textContent = '输入需求中';
-      builderLivePill.dataset.ready = 'false';
-    } else if (p < 0.82) {
-      builderLivePill.textContent = '正在实时组装';
-      builderLivePill.dataset.ready = 'false';
-    } else {
-      builderLivePill.textContent = '已就绪 · 可直接操作';
-      builderLivePill.dataset.ready = 'true';
-    }
+  const glideT = smoothstep(0.19, 0.34, p);
+  const isCompact = window.innerHeight < 760 || window.innerWidth < 720;
+  const topOffsetY = isCompact ? -182 : -214;
+  if (magPromptPill) {
+    const curY = lerp(0, topOffsetY, glideT);
+    const sc = lerp(1.0, 0.90, glideT);
+    magPromptPill.style.transform = `translate(-50%, calc(-50% + ${curY.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+    magPromptPill.style.opacity = '1';
+  }
+  if (magSendBtn) {
+    const pop = p >= 0.16 && p <= 0.24 ? Math.sin(((p - 0.16) / 0.08) * Math.PI) : 0;
+    magSendBtn.style.transform = `scale(${(1 + pop * 0.20).toFixed(3)})`;
+    magSendBtn.classList.toggle('is-fired', p >= 0.18);
   }
 
-  // 0.22 - 0.42: Frame & layout guide lines grow smoothly into view
-  const frameT = smoothstep(0.20, 0.36, p);
-  if (builderAppFrame) {
-    builderAppFrame.style.opacity = lerp(0.18, 1, frameT).toFixed(3);
-    builderAppFrame.style.transform = `translateY(${lerp(24, 0, frameT).toFixed(1)}px) scale(${lerp(0.94, 1, frameT).toFixed(3)})`;
-    builderAppFrame.classList.toggle('is-ready', p >= 0.80);
-  }
-  if (builderGuides) {
-    const guideIn = smoothstep(0.22, 0.36, p);
-    const guideOut = 1 - smoothstep(0.76, 0.90, p);
-    builderGuides.style.opacity = (guideIn * guideOut).toFixed(3);
+  // Beat 2 (0.22 - 0.62): Elastic 3D app container + 4 modules magnetically snap from surrounding offsets
+  const shellT = clamp((p - 0.22) / 0.20, 0, 1);
+  const shellEase = easeOutBack(shellT, 1.35);
+  if (magAppEl) {
+    magAppEl.style.opacity = smoothstep(0.20, 0.30, p).toFixed(3);
+    const rx = lerp(10, 0, shellT);
+    magAppEl.style.transform = `translate3d(0, ${lerp(28, 0, shellEase).toFixed(1)}px, ${lerp(-60, 0, shellEase).toFixed(1)}px) rotateX(${rx.toFixed(2)}deg) scale(${lerp(0.84, 1, shellEase).toFixed(3)})`;
   }
 
-  // Part 1: Header drops cleanly
-  const hT = smoothstep(0.28, 0.44, p);
-  if (bPartHeader) {
-    bPartHeader.style.opacity = hT.toFixed(3);
-    bPartHeader.style.transform = `translateY(${lerp(-14, 0, hT).toFixed(1)}px)`;
+  // Module 1: Header (drops from above-front)
+  const m1 = clamp((p - 0.26) / 0.18, 0, 1);
+  const m1e = easeOutBack(m1, 1.45);
+  if (magModHead) {
+    magModHead.style.opacity = smoothstep(0, 0.45, m1).toFixed(3);
+    magModHead.style.transform = `translate3d(0, ${lerp(-34, 0, m1e).toFixed(1)}px, ${lerp(60, 0, m1e).toFixed(1)}px) rotateX(${lerp(-14, 0, m1).toFixed(2)}deg)`;
   }
 
-  // Part 2: Radial SVG stroke-dashoffset dial draws full circle + center 25:00
-  const dialDrawT = smoothstep(0.42, 0.65, p);
-  if (bPartDial) {
-    bPartDial.style.opacity = smoothstep(0.38, 0.46, p).toFixed(3);
+  // Module 2: Dial (snaps in from left-3D + crisp stroke-dashoffset sweep)
+  const m2 = clamp((p - 0.32) / 0.22, 0, 1);
+  const m2e = easeOutBack(m2, 1.35);
+  if (magModDial) {
+    magModDial.style.opacity = smoothstep(0, 0.45, m2).toFixed(3);
+    magModDial.style.transform = `translate3d(${lerp(-62, 0, m2e).toFixed(1)}px, ${lerp(12, 0, m2e).toFixed(1)}px, ${lerp(90, 0, m2e).toFixed(1)}px) rotateY(${lerp(18, 0, m2).toFixed(2)}deg) scale(${lerp(0.80, 1, m2e).toFixed(3)})`;
   }
-  if (bDialRing) {
-    bDialRing.style.strokeDasharray = String(DIAL_CIRC);
-    bDialRing.style.strokeDashoffset = (DIAL_CIRC * (1 - dialDrawT)).toFixed(2);
-  }
-  const numT = smoothstep(0.50, 0.66, p);
-  if (bDialCenter) {
-    bDialCenter.style.opacity = numT.toFixed(3);
-    bDialCenter.style.transform = `scale(${lerp(0.84, 1, easeOutBack(numT, 1.2)).toFixed(3)})`;
+  if (magDialRing) {
+    const drawT = smoothstep(0.36, 0.60, p);
+    magDialRing.style.strokeDasharray = String(MAG_DIAL_CIRC);
+    magDialRing.style.strokeDashoffset = (MAG_DIAL_CIRC * (1 - drawT)).toFixed(2);
   }
 
-  // Part 3: Staggered sound chips spring in
-  bChipEls.forEach((chip, i) => {
-    const start = 0.56 + i * 0.045;
-    const ct = clamp((p - start) / 0.10, 0, 1);
-    const ease = easeOutBack(ct, 1.45);
-    chip.style.opacity = smoothstep(0, 0.5, ct).toFixed(3);
-    chip.style.transform = `translateY(${lerp(14, 0, ease).toFixed(1)}px) scale(${lerp(0.82, 1, ease).toFixed(3)})`;
-  });
-
-  // Part 4: CTA button & bottom stats cards slide up smoothly
-  const ctaT = smoothstep(0.68, 0.80, p);
-  if (bPartCta) {
-    bPartCta.style.opacity = ctaT.toFixed(3);
-    bPartCta.style.transform = `translateY(${lerp(16, 0, ctaT).toFixed(1)}px)`;
+  // Module 3: Sound chips (snaps in from right-3D)
+  const m3 = clamp((p - 0.37) / 0.20, 0, 1);
+  const m3e = easeOutBack(m3, 1.45);
+  if (magModChips) {
+    magModChips.style.opacity = smoothstep(0, 0.45, m3).toFixed(3);
+    magModChips.style.transform = `translate3d(${lerp(68, 0, m3e).toFixed(1)}px, 0, ${lerp(75, 0, m3e).toFixed(1)}px) rotateY(${lerp(-16, 0, m3).toFixed(2)}deg)`;
   }
-  const statT = smoothstep(0.73, 0.86, p);
-  if (bPartStats) {
-    bPartStats.style.opacity = statT.toFixed(3);
-    bPartStats.style.transform = `translateY(${lerp(16, 0, statT).toFixed(1)}px)`;
+
+  // Module 4: Primary CTA + Stats (locks up from bottom-depth)
+  const m4 = clamp((p - 0.42) / 0.20, 0, 1);
+  const m4e = easeOutBack(m4, 1.4);
+  if (magModFooter) {
+    magModFooter.style.opacity = smoothstep(0, 0.45, m4).toFixed(3);
+    magModFooter.style.transform = `translate3d(0, ${lerp(54, 0, m4e).toFixed(1)}px, ${lerp(70, 0, m4e).toFixed(1)}px) rotateX(${lerp(12, 0, m4).toFixed(2)}deg)`;
+  }
+
+  // Subtle diagonal light sweep right as all 4 modules lock flush (0.58 - 0.72)
+  if (magSheenEl) {
+    const sT = clamp((p - 0.56) / 0.16, 0, 1);
+    magSheenEl.style.opacity = (sT > 0 && sT < 1 ? Math.sin(sT * Math.PI) * 0.85 : 0).toFixed(3);
+    magSheenEl.style.transform = `translateX(${lerp(-115, 115, sT).toFixed(1)}%)`;
   }
 }
 
-// Replay button for Act 3B step-by-step assembly
-if (builderReplayBtn) {
-  builderReplayBtn.addEventListener('click', () => {
-    if (builderReplayTween) builderReplayTween.kill();
-    const proxy = { p: 0 };
-    builderManualP = 0;
-    applyBuilderProgress(0);
-    builderReplayTween = gsap.to(proxy, {
-      p: 1,
-      duration: prefersReduced ? 0.01 : 3.2,
-      ease: 'power1.inOut',
-      onUpdate: () => {
-        builderManualP = proxy.p;
-        applyBuilderProgress(proxy.p);
-      },
-      onComplete: () => {
-        builderReplayTween = null;
-        builderManualP = null;
-      },
-    });
+// Instant 0.8s GSAP 3D magnetic re-assembly helper for replay & preset switch
+function triggerMagAssembly(presetKey) {
+  if (presetKey) activeMagPreset = presetKey;
+  if (builderReplayTween) builderReplayTween.kill();
+  const proxy = { p: 0.18 };
+  builderManualP = 0.18;
+  applyBuilderProgress(0.18);
+  builderReplayTween = gsap.to(proxy, {
+    p: 1,
+    duration: prefersReduced ? 0.01 : 0.82,
+    ease: 'power2.out',
+    onUpdate: () => {
+      builderManualP = proxy.p;
+      applyBuilderProgress(proxy.p);
+    },
+    onComplete: () => {
+      builderReplayTween = null;
+      builderManualP = 1;
+    },
   });
 }
+
+if (magReplayBtn) {
+  magReplayBtn.addEventListener('click', () => triggerMagAssembly(activeMagPreset));
+}
+window.__GB_TRIGGER_MAG__ = triggerMagAssembly;
 
 // Act 5 Finale micro-card convergence & exact 3D-projected icon landing
 function applyFinaleProgress(p, finaleSafeRect) {
@@ -505,14 +482,15 @@ function applyFinaleProgress(p, finaleSafeRect) {
         slotPx = iconPos.slotPx;
       }
     }
+    // Rise subtly from below the slot (NEVER crosses over the 09:41 clock digits!)
     const startX = vw * 0.5;
-    const startY = Math.max(fRect.top + 32, targetY - Math.min(200, fRect.height * 0.42));
+    const startY = Math.min(window.innerHeight - 60, targetY + Math.min(54, fRect.height * 0.12));
     const curX = lerp(startX, targetX, logoT);
-    const curY = lerp(startY, targetY, logoT) - Math.sin(logoT * Math.PI) * 20;
+    const curY = lerp(startY, targetY, logoT);
     // Match exact rendered slot width at arrival (0.0px mismatch across ALL 6 monitors!)
-    const startSize = clamp(slotPx * 1.38, 52, 92);
+    const startSize = clamp(slotPx * 1.42, 52, 92);
     const curSize = lerp(startSize, slotPx, logoT);
-    const op = smoothstep(0.24, 0.34, p) * (1 - smoothstep(0.68, 0.72, p));
+    const op = smoothstep(0.26, 0.38, p) * (1 - smoothstep(0.68, 0.72, p));
     finaleLogoFlyer.style.width = `${curSize.toFixed(1)}px`;
     finaleLogoFlyer.style.height = `${curSize.toFixed(1)}px`;
     finaleLogoFlyer.style.borderRadius = `${(curSize * 0.25).toFixed(1)}px`;

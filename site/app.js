@@ -321,14 +321,45 @@
 })();
 
 // ---------------------------------------------------------------------------
-// 5. Act 3B Generated Mini-App Interactive Controls (live timer + chips!)
+// 5. Act 3B Magnetic Mini-App Interactive Controls + Preset Switcher
 // ---------------------------------------------------------------------------
 (() => {
-  const startBtn = document.getElementById('bStartBtn');
-  const timeEl = document.getElementById('bDialTime');
-  const subEl = document.getElementById('bDialSub');
-  const badgeEl = document.getElementById('bSoundBadge');
-  const chips = Array.from(document.querySelectorAll('#bPartChips .b-chip'));
+  const appEl = document.getElementById('magApp');
+  const nameEl = document.getElementById('magAppName');
+  const tagEl = document.getElementById('magAppTag');
+  const badgeEl = document.getElementById('magAppBadge');
+  const views = {
+    focus: document.getElementById('magViewFocus'),
+    page: document.getElementById('magViewPage'),
+    pulse: document.getElementById('magViewPulse'),
+  };
+  const presetBtns = Array.from(document.querySelectorAll('.mag-preset-btn'));
+  const startBtn = document.getElementById('magStartBtn');
+  const timeEl = document.getElementById('magDialTime');
+  const subEl = document.getElementById('magDialSub');
+  const chips = Array.from(document.querySelectorAll('#magModChips .mag-chip'));
+
+  const presetMeta = {
+    focus: { name: '澄息', tag: '番茄专注', badge: '松林微雨' },
+    page: { name: '拾页', tag: '书摘卡片', badge: '已收藏' },
+    pulse: { name: '脉搏', tag: '习惯打卡', badge: '今日 67%' },
+  };
+
+  presetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.preset || 'focus';
+      presetBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      if (appEl) appEl.dataset.preset = key;
+      const m = presetMeta[key] || presetMeta.focus;
+      if (nameEl) nameEl.textContent = m.name;
+      if (tagEl) tagEl.textContent = m.tag;
+      if (badgeEl) badgeEl.textContent = m.badge;
+      Object.entries(views).forEach(([k, el]) => {
+        if (el) el.hidden = k !== key;
+      });
+      if (window.__GB_TRIGGER_MAG__) window.__GB_TRIGGER_MAG__(key);
+    });
+  });
 
   if (!startBtn || !timeEl) return;
 
@@ -371,7 +402,9 @@
     chip.addEventListener('click', () => {
       chips.forEach((c) => c.classList.remove('is-active'));
       chip.classList.add('is-active');
-      if (badgeEl) badgeEl.textContent = chip.dataset.track || '松林微雨';
+      if (badgeEl && appEl?.dataset.preset === 'focus') {
+        badgeEl.textContent = chip.dataset.track || '松林微雨';
+      }
       const min = Number(chip.dataset.min || 25);
       if (timer) {
         clearInterval(timer);
@@ -490,9 +523,124 @@
 })();
 
 // ---------------------------------------------------------------------------
-// 7. Release Manifest Hydration & CLI Copy
+// 7. Hero Smart Multi-Platform Split Download Pill + Release Hydration
 // ---------------------------------------------------------------------------
 (() => {
+  const splitEl = document.getElementById('heroDlSplit');
+  const primaryLink = document.getElementById('heroDlPrimary');
+  const primaryLabel = document.getElementById('heroDlLabel');
+  const toggleBtn = document.getElementById('heroDlToggle');
+  const menuEl = document.getElementById('heroDlMenu');
+  const menuListEl = document.getElementById('heroDlPopoverList');
+  const menuVerEl = document.getElementById('heroDlPopoverVer');
+
+  const fallbackPlatforms = {
+    macos: {
+      key: 'macos',
+      name: 'macOS',
+      format: 'ZIP',
+      btnLabel: '下载 macOS 版',
+      note: 'M 系列原生桌面端',
+      sizeLabel: '16.5 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-macos-arm64.zip',
+    },
+    android: {
+      key: 'android',
+      name: 'Android',
+      format: 'APK',
+      btnLabel: '下载 Android 版',
+      note: 'Android 8.0+ · ARM64',
+      sizeLabel: '45.0 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-arm64-v8a.apk',
+    },
+    ios: {
+      key: 'ios',
+      name: 'iOS / iPadOS',
+      format: 'IPA',
+      btnLabel: '下载 iOS / iPadOS 版',
+      note: '15+ 远程 · 17+ 本机引擎',
+      sizeLabel: '34.2 MB',
+      downloadUrl: 'https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa',
+    },
+  };
+
+  function detectDeviceKey() {
+    const uad = navigator.userAgentData?.platform || '';
+    const plat = navigator.platform || '';
+    const ua = navigator.userAgent || '';
+    const touch = navigator.maxTouchPoints || 0;
+    const hint = `${uad} ${plat} ${ua}`.toLowerCase();
+
+    if (/android/.test(hint)) return 'android';
+    if (/iphone|ipad|ipod/.test(hint)) return 'ios';
+    if (/macintel|macintosh/.test(hint) && touch > 1) return 'ios';
+    if (/mac/.test(hint)) return 'macos';
+    return 'other';
+  }
+
+  function setMenuOpen(open) {
+    if (!menuEl || !toggleBtn) return;
+    menuEl.hidden = !open;
+    toggleBtn.setAttribute('aria-expanded', String(open));
+    if (splitEl) splitEl.classList.toggle('is-open', open);
+  }
+
+  function renderHeroSplit(platforms, tag) {
+    if (!primaryLink || !primaryLabel || !menuListEl) return;
+    const detected = detectDeviceKey();
+    const order = ['macos', 'android', 'ios'];
+    if (menuVerEl && tag) menuVerEl.textContent = tag;
+
+    if (detected === 'other') {
+      primaryLink.href = '#download';
+      primaryLink.removeAttribute('target');
+      primaryLabel.textContent = '下载客户端';
+    } else {
+      const cur = platforms[detected];
+      primaryLink.href = cur.downloadUrl;
+      primaryLabel.textContent = cur.btnLabel;
+    }
+
+    const others = detected === 'other' ? order : order.filter((k) => k !== detected);
+    menuListEl.innerHTML = '';
+    others.forEach((key) => {
+      const p = platforms[key];
+      const a = document.createElement('a');
+      a.className = 'dl-popover-item';
+      a.href = p.downloadUrl;
+      a.setAttribute('role', 'menuitem');
+      a.setAttribute('rel', 'noopener');
+      a.innerHTML = `
+        <div class="dpi-left">
+          <strong>${p.name}</strong>
+          <span>${p.note}</span>
+        </div>
+        <div class="dpi-right">
+          <span class="dpi-size">${p.sizeLabel}</span>
+          <span class="dpi-fmt">${p.format}</span>
+        </div>
+      `;
+      menuListEl.appendChild(a);
+    });
+  }
+
+  if (toggleBtn && menuEl) {
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMenuOpen(menuEl.hidden);
+    });
+    document.addEventListener('click', (e) => {
+      if (splitEl && !splitEl.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    });
+  }
+
+  renderHeroSplit(fallbackPlatforms, 'v2.2.6');
+
   const copyBtn = document.getElementById('cliCopyBtn');
   const cliCmd = document.getElementById('cliCmd');
   if (copyBtn && cliCmd) {
@@ -520,6 +668,18 @@
       if (heroTag) heroTag.textContent = tag;
       const dlVer = document.getElementById('dlVersionText');
       if (dlVer) dlVer.textContent = `最新版本 ${tag} · ${date}`;
+
+      const hydrated = { ...fallbackPlatforms };
+      ['android', 'macos', 'ios'].forEach((key) => {
+        const p = data.platforms?.[key];
+        if (!p) return;
+        hydrated[key] = {
+          ...hydrated[key],
+          sizeLabel: p.sizeLabel || hydrated[key].sizeLabel,
+          downloadUrl: p.downloadUrl || hydrated[key].downloadUrl,
+        };
+      });
+      renderHeroSplit(hydrated, tag);
 
       const map = [
         ['android', 'sizeAndroid', 'linkAndroid', false],

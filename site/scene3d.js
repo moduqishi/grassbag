@@ -472,25 +472,25 @@ function createStudioEnvironment(renderer) {
     return m;
   };
 
-  addPanel(20, 2.8, new THREE.Color(3.6, 3.55, 3.45), [0, 7.2, 1.5], false, [Math.PI / 2, 0, 0]);
-  addPanel(16, 8, new THREE.Color(1.45, 1.5, 1.58), [0, 7.6, -2.5], false, [Math.PI / 2, 0, 0]);
-  addPanel(7.5, 10.5, new THREE.Color(3.9, 3.76, 3.58), [-7.5, 4.2, 7.0]);
-  addPanel(5.2, 12.5, new THREE.Color(2.55, 2.9, 3.45), [8.8, 2.6, -1.8]);
-  addPanel(1.05, 14, new THREE.Color(4.8, 4.9, 5.1), [4.9, 0.8, 6.8]);
-  addPanel(0.95, 14, new THREE.Color(4.1, 4.15, 4.35), [-5.6, 1.2, 6.2]);
+  addPanel(20, 3.0, new THREE.Color(3.65, 3.60, 3.52), [0, 7.2, 1.5], false, [Math.PI / 2, 0, 0]);
+  addPanel(16, 8, new THREE.Color(1.52, 1.56, 1.64), [0, 7.6, -2.5], false, [Math.PI / 2, 0, 0]);
+  addPanel(8.2, 11.2, new THREE.Color(4.0, 3.88, 3.72), [-7.5, 4.2, 7.0]);
+  addPanel(5.8, 13.0, new THREE.Color(2.75, 3.08, 3.62), [8.8, 2.6, -1.8]);
+  addPanel(1.35, 14, new THREE.Color(4.9, 5.0, 5.2), [4.9, 0.8, 6.8]);
+  addPanel(1.25, 14, new THREE.Color(4.4, 4.48, 4.65), [-5.6, 1.2, 6.2]);
 
   // Strategic deep charcoal negative-fill black flags
-  const flagDark = new THREE.Color(0.035, 0.04, 0.055);
-  const flagMid = new THREE.Color(0.08, 0.09, 0.115);
+  const flagDark = new THREE.Color(0.032, 0.038, 0.052);
+  const flagMid = new THREE.Color(0.075, 0.088, 0.112);
 
   addPanel(5.4, 13.5, flagDark, [7.2, 0.2, 4.2]);
   addPanel(5.8, 10.0, flagDark, [-7.8, -1.2, 2.4]);
   addPanel(14.0, 4.8, flagMid, [0, 3.6, -8.2]);
   addPanel(12.0, 2.4, flagMid, [0, -2.8, 7.8]);
   addPanel(6.0, 12.0, flagDark, [3.2, 1.6, -8.5]);
-  addPanel(28, 28, new THREE.Color(1.22, 1.25, 1.32), [0, -4.6, 0], false, [-Math.PI / 2, 0, 0]);
+  addPanel(28, 28, new THREE.Color(1.28, 1.32, 1.38), [0, -4.6, 0], false, [-Math.PI / 2, 0, 0]);
 
-  const rt = pmrem.fromScene(envScene, 0.022);
+  const rt = pmrem.fromScene(envScene, 0.026);
   pmrem.dispose();
   return rt.texture;
 }
@@ -1430,9 +1430,9 @@ export function createGrassBag3DStage(container) {
       const world = screenRectToWorld(sr, 0);
 
       // Fit phone cleanly inside safe DOM slot with generous shadow breathing margin
-      const maxScale = isNarrow ? 1.05 : 1.55;
+      const maxScale = isNarrow ? 1.05 : (vw >= 2100 ? 1.78 : vw >= 1800 ? 1.62 : 1.50);
       const pScale = clamp(
-        Math.min((world.w * 0.84) / PHONE_BOUND_W, (world.h * 0.84) / PHONE_BOUND_H),
+        Math.min((world.w * 0.86) / PHONE_BOUND_W, (world.h * 0.86) / PHONE_BOUND_H),
         0.42,
         maxScale
       );
@@ -1482,12 +1482,13 @@ export function createGrassBag3DStage(container) {
       const world = screenRectToWorld(sr, 0);
 
       // Compute exact pair scale so ENTIRE laptop + gap + phone fit safely at EVERY aspect ratio!
-      const pairGapLocal = isNarrow ? 1.05 : 1.75; // magnetic clasp bridge space
+      const pairGapLocal = isNarrow ? 1.05 : 1.72; // magnetic clasp bridge space
       const pairTotalW = LAP_BOUND_W + pairGapLocal + PHONE_BOUND_W;
+      const pairMaxScale = vw >= 2100 ? 1.48 : vw >= 1800 ? 1.30 : 1.18;
       const pairScale = clamp(
-        Math.min((world.w * 0.92) / pairTotalW, (world.h * 0.86) / Math.max(LAP_BOUND_H, PHONE_BOUND_H)),
+        Math.min((world.w * 0.93) / pairTotalW, (world.h * 0.88) / Math.max(LAP_BOUND_H, PHONE_BOUND_H)),
         0.26,
-        1.18
+        pairMaxScale
       );
 
       // Anchor pair horizontally centered inside safe zone
@@ -1503,11 +1504,13 @@ export function createGrassBag3DStage(container) {
       const lapCenterYOffset = world.y - (LAP_BOUND_H * 0.5 - 0.18) * pairScale + 0.08 * pairScale;
       const lapBaseY = Math.max(baselineWorldY + 0.06 * pairScale, lapCenterYOffset);
 
-      // Solo closeup phone scale fits cleanly in safe rect height & width
+      // Solo closeup phone fills 94% of safe band height (approx. 62-68% viewport height!)
+      const soloMaxScale = vw >= 2100 ? 1.72 : vw >= 1800 ? 1.58 : 1.48;
+      const soloWorldH = (state.width >= 980 ? world.h * 0.95 : world.h * 0.90);
       const soloPhoneScale = clamp(
-        Math.min((world.w * 0.72) / PHONE_BOUND_W, (world.h * 0.88) / PHONE_BOUND_H),
+        Math.min((world.w * 0.78) / PHONE_BOUND_W, soloWorldH / PHONE_BOUND_H),
         0.42,
-        1.32
+        soloMaxScale
       );
 
       // Slide laptop completely off left edge of frustum on closeup so it never peeks awkwardly!
@@ -1537,13 +1540,13 @@ export function createGrassBag3DStage(container) {
         lerp(1.0, 0.0, closeupT)
       );
 
-      // Phone stays aligned on table in connected state, then glides smoothly to center for solo closeup
+      // Phone stays aligned on table in connected state, then glides forward & dead-center for bold solo closeup
       const phPairY = lapBaseY + (PHONE_BOUND_H * 0.42) * pairScale;
       const phClampedY = Math.min(world.y + (world.h * 0.5) - (PHONE_BOUND_H * 0.52) * pairScale, phPairY);
-      const phSoloY = world.y + 0.04 * soloPhoneScale;
+      const phSoloY = world.y + 0.02 * soloPhoneScale;
       const phX = lerp(phConnX, world.x, Math.max(handoffT * 0.55, closeupT)) + recoilWave * 0.14 * pairScale;
-      const phY = lerp(phClampedY, phSoloY, closeupT) + breathRaw * 0.016 * soloPhoneScale * (1 - closeupT * 0.6);
-      const phZ = lerp(0.12, 0.24, closeupT);
+      const phY = lerp(phClampedY, phSoloY, closeupT) + breathRaw * 0.012 * soloPhoneScale * (1 - closeupT * 0.7);
+      const phZ = lerp(0.12, 0.34, closeupT);
       const phScale = lerp(pairScale * 1.06, soloPhoneScale, closeupT);
 
       phoneGroup.position.set(phX, phY, phZ);

@@ -1021,6 +1021,149 @@ void main() {
       },
     );
 
+    testWidgets(
+      'Isolated SceneBuilder preserves TransformLayer.offset (with and without transform) and handles uncomposited FollowerLayer safely',
+      (tester) async {
+        GrassBagGlassConfig.webOpticalEngineOverrideForTesting = true;
+        final probeKey = GlobalKey();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: darkTokens.toMaterialTheme(),
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 200,
+                height: 200,
+                child: GrassBagWebBackdropScope(
+                  registerGlobally: true,
+                  child: RepaintBoundary(
+                    key: probeKey,
+                    child: const ColoredBox(color: Color(0xFF102030)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final controller = GrassBagWebBackdropRegistry.current!;
+        final boundary =
+            probeKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        final liveLayer = boundary.debugLayer! as OffsetLayer;
+
+        PictureLayer makeSolidRectLayer(Rect rect, Color color) {
+          final recorder = ui.PictureRecorder();
+          ui.Canvas(recorder).drawRect(rect, ui.Paint()..color = color);
+          return PictureLayer(rect)..picture = recorder.endRecording();
+        }
+
+        // 1. TransformLayer with non-null scale transform AND non-zero offset.
+        // Left-multiplying T(40, 20) * S(2, 2) maps [0,20]x[0,20] -> [40,80]x[20,60].
+        final scale = Matrix4.diagonal3Values(2.0, 2.0, 1.0);
+        final originalStorage = List<double>.from(scale.storage);
+        final redPicture = makeSolidRectLayer(
+          const Rect.fromLTWH(0, 0, 20, 20),
+          const Color(0xFFFF0000),
+        );
+        final scaledTransformLayer = TransformLayer(
+          transform: scale,
+          offset: const Offset(40, 20),
+        )..append(redPicture);
+
+        // 2. TransformLayer with null transform AND non-zero offset.
+        // Maps [0,20]x[0,20] -> [60,80]x[100,120].
+        final greenPicture = makeSolidRectLayer(
+          const Rect.fromLTWH(0, 0, 20, 20),
+          const Color(0xFF00FF00),
+        );
+        final nullTransformLayer = TransformLayer(
+          transform: null,
+          offset: const Offset(60, 100),
+        )..append(greenPicture);
+
+        // 3. FollowerLayer that has never been composited (_lastTransform == null)
+        // with showWhenUnlinked == true and unlinkedOffset == null.
+        final followerPicture = makeSolidRectLayer(
+          const Rect.fromLTWH(0, 0, 10, 10),
+          const Color(0xFF0000FF),
+        );
+        final unlinkedFollowerLayer = FollowerLayer(
+          link: LayerLink(),
+          showWhenUnlinked: true,
+          unlinkedOffset: null,
+        )..append(followerPicture);
+
+        liveLayer.append(scaledTransformLayer);
+        liveLayer.append(nullTransformLayer);
+        liveLayer.append(unlinkedFollowerLayer);
+
+        final beforeCount = controller.captureCount;
+        late final bool captured;
+        try {
+          captured = controller.captureNow();
+        } finally {
+          unlinkedFollowerLayer.remove();
+          nullTransformLayer.remove();
+          scaledTransformLayer.remove();
+        }
+
+        expect(
+          captured,
+          isTrue,
+          reason: 'Uncomposited FollowerLayer with null unlinkedOffset must not abort snapshot capture',
+        );
+        expect(controller.captureCount, beforeCount + 1);
+        expect(scale.storage, orderedEquals(originalStorage));
+
+        final snapshot = controller.snapshot!;
+        expect(snapshot.isValid, isTrue);
+
+        final byteData = await tester.runAsync(() async {
+          return (await snapshot.image.toByteData())!;
+        });
+        final imgW = snapshot.image.width;
+        final imgH = snapshot.image.height;
+        final scaleX = imgW / snapshot.hostLogicalSize.width;
+        final scaleY = imgH / snapshot.hostLogicalSize.height;
+
+        ({int r, int g, int b, int a}) sampleLogical(double lx, double ly) {
+          final x = (lx * scaleX).round().clamp(0, imgW - 1);
+          final y = (ly * scaleY).round().clamp(0, imgH - 1);
+          final idx = (y * imgW + x) * 4;
+          return (
+            r: byteData!.getUint8(idx),
+            g: byteData.getUint8(idx + 1),
+            b: byteData.getUint8(idx + 2),
+            a: byteData.getUint8(idx + 3),
+          );
+        }
+
+        // Background outside all injected rects remains dark blue-gray (#102030).
+        final bg = sampleLogical(10, 10);
+        expect(bg.r, lessThan(40));
+        expect(bg.g, lessThan(50));
+
+        // Red rect landed at [40,80]x[20,60] (not [0,40]x[0,40] and not [80,120]x[40,80]).
+        final redHit = sampleLogical(60, 40);
+        expect(redHit.r, greaterThan(220), reason: 'TransformLayer with transform+offset must land at T*S');
+        expect(redHit.g, lessThan(30));
+
+        final wrongOrder = sampleLogical(90, 50);
+        expect(wrongOrder.r, lessThan(40), reason: 'Offset must be left-multiplied before transform');
+
+        // Green rect landed at [60,80]x[100,120].
+        final greenHit = sampleLogical(70, 110);
+        expect(greenHit.g, greaterThan(220), reason: 'TransformLayer with null transform must push offset');
+        expect(greenHit.r, lessThan(30));
+
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      },
+    );
+
     test('app/web/gb_sw.js routes unhashed app bundles and shaders to NETWORK_FIRST', () {
       final swFile = File('web/gb_sw.js').existsSync()
           ? File('web/gb_sw.js')

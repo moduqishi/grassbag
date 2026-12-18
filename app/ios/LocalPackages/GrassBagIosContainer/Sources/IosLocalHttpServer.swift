@@ -5,9 +5,11 @@ public final class IosHttpStreamWriter {
   private let fd: Int32
   private let lock = NSLock()
   private var closed = false
+  private let onCloseFd: ((Int32) -> Void)?
 
-  init(fd: Int32) {
+  init(fd: Int32, onCloseFd: ((Int32) -> Void)? = nil) {
     self.fd = fd
+    self.onCloseFd = onCloseFd
   }
 
   deinit {
@@ -16,6 +18,20 @@ public final class IosHttpStreamWriter {
     closed = true
     lock.unlock()
     if shouldClose {
+      closeSocket()
+    }
+  }
+
+  internal func markClosed() {
+    lock.lock()
+    closed = true
+    lock.unlock()
+  }
+
+  private func closeSocket() {
+    if let onCloseFd = onCloseFd {
+      onCloseFd(fd)
+    } else {
       Darwin.close(fd)
     }
   }
@@ -35,24 +51,34 @@ public final class IosHttpStreamWriter {
 
   public func writeChunk(_ data: Data) {
     if data.isEmpty { return }
+    var shouldClose = false
     lock.lock()
-    defer { lock.unlock() }
-    if closed { return }
-    let header = Data(String(format: "%x\r\n", data.count).utf8)
-    let footer = Data("\r\n".utf8)
-    if !sendAll(header) || !sendAll(data) || !sendAll(footer) {
-      closed = true
-      Darwin.close(fd)
+    if !closed {
+      let header = Data(String(format: "%x\r\n", data.count).utf8)
+      let footer = Data("\r\n".utf8)
+      if !sendAll(header) || !sendAll(data) || !sendAll(footer) {
+        closed = true
+        shouldClose = true
+      }
+    }
+    lock.unlock()
+    if shouldClose {
+      closeSocket()
     }
   }
 
   public func finish() {
+    var shouldClose = false
     lock.lock()
-    defer { lock.unlock() }
-    if closed { return }
-    _ = sendAll(Data("0\r\n\r\n".utf8))
-    closed = true
-    Darwin.close(fd)
+    if !closed {
+      _ = sendAll(Data("0\r\n\r\n".utf8))
+      closed = true
+      shouldClose = true
+    }
+    lock.unlock()
+    if shouldClose {
+      closeSocket()
+    }
   }
 
   private func sendAll(_ data: Data) -> Bool {
@@ -104,15 +130,38 @@ public final class IosLocalHttpServer {
   private static let streamSendTimeoutSec = 30
   public static let defaultMaxConcurrentConnections = 64
 
+  private final class WeakStreamWriter {
+    weak var value: IosHttpStreamWriter?
+    init(_ value: IosHttpStreamWriter) {
+      self.value = value
+    }
+  }
+
   private let stateLock = NSLock()
   private var listenFd: Int32 = -1
   private var _port: UInt16 = 0
   private var running = false
+  private var activeClientFds: Set<Int32> = []
+  private var activeStreamWriters: [Int32: WeakStreamWriter] = [:]
   private let token: String
   private let handler: Handler
   private let acceptQueue = DispatchQueue(label: "dev.grassbag.ios.local-rpc-accept", qos: .userInitiated)
   private let connQueue = DispatchQueue(label: "dev.grassbag.ios.local-rpc-conn", qos: .userInitiated, attributes: .concurrent)
   private let connectionSemaphore: DispatchSemaphore
+
+  /// Constant-time UTF-8 byte comparison to avoid timing side-channels when validating Bearer tokens.
+  public static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+    let a = Array(lhs.utf8)
+    let b = Array(rhs.utf8)
+    var diff: UInt = UInt(bitPattern: a.count ^ b.count)
+    let maxLen = max(a.count, b.count)
+    for i in 0..<maxLen {
+      let ba: UInt8 = i < a.count ? a[i] : 0
+      let bb: UInt8 = i < b.count ? b[i] : 0
+      diff |= UInt(ba ^ bb)
+    }
+    return diff == 0
+  }
 
   public var port: UInt16 {
     stateLock.lock()
@@ -145,6 +194,38 @@ public final class IosLocalHttpServer {
     stateLock.lock()
     defer { stateLock.unlock() }
     return running && listenFd == expectedFd
+  }
+
+  private func trackClientFd(_ fd: Int32) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard running else { return false }
+    activeClientFds.insert(fd)
+    return true
+  }
+
+  private func isClientFdActive(_ fd: Int32) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return running && activeClientFds.contains(fd)
+  }
+
+  private func registerStreamWriter(_ writer: IosHttpStreamWriter, for fd: Int32) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    guard running, activeClientFds.contains(fd) else { return false }
+    activeStreamWriters[fd] = WeakStreamWriter(writer)
+    return true
+  }
+
+  private func closeTrackedClientFd(_ fd: Int32) {
+    stateLock.lock()
+    activeStreamWriters.removeValue(forKey: fd)
+    let shouldClose = activeClientFds.remove(fd) != nil
+    stateLock.unlock()
+    if shouldClose {
+      Darwin.close(fd)
+    }
   }
 
   public func start() -> Bool {
@@ -211,10 +292,23 @@ public final class IosLocalHttpServer {
     let fd = listenFd
     listenFd = -1
     _port = 0
+    let clientFds = Array(activeClientFds)
+    activeClientFds.removeAll()
+    let streamWriters = activeStreamWriters.values.compactMap { $0.value }
+    activeStreamWriters.removeAll()
     stateLock.unlock()
     if fd >= 0 {
       Darwin.shutdown(fd, SHUT_RDWR)
       Darwin.close(fd)
+    }
+    for cfd in clientFds {
+      Darwin.shutdown(cfd, SHUT_RDWR)
+    }
+    for writer in streamWriters {
+      writer.markClosed()
+    }
+    for cfd in clientFds {
+      Darwin.close(cfd)
     }
   }
 
@@ -229,6 +323,11 @@ public final class IosLocalHttpServer {
       }
       if clientFd < 0 {
         if errno == EINTR { continue }
+        break
+      }
+      if !trackClientFd(clientFd) {
+        Darwin.shutdown(clientFd, SHUT_RDWR)
+        Darwin.close(clientFd)
         break
       }
       var yes: Int32 = 1
@@ -247,7 +346,7 @@ public final class IosLocalHttpServer {
           contentType: "application/json",
           body: Data("{\"ok\":false,\"error\":\"server_busy\"}".utf8)
         )
-        Darwin.close(clientFd)
+        closeTrackedClientFd(clientFd)
         continue
       }
 
@@ -255,7 +354,7 @@ public final class IosLocalHttpServer {
       connQueue.async { [weak self] in
         defer { sem.signal() }
         guard let self else {
-          Darwin.close(clientFd)
+          // If server deinitialized, deinit -> stop() already shut down & closed all tracked FDs.
           return
         }
         self.handleConnection(clientFd)
@@ -264,6 +363,14 @@ public final class IosLocalHttpServer {
   }
 
   private func handleConnection(_ fd: Int32) {
+    var handedOffToStream = false
+    defer {
+      if !handedOffToStream {
+        closeTrackedClientFd(fd)
+      }
+    }
+    guard isClientFdActive(fd) else { return }
+
     var raw = Data()
     var buf = [UInt8](repeating: 0, count: 16384)
     var headerEndIndex: Int?
@@ -273,12 +380,10 @@ public final class IosLocalHttpServer {
       let n = Darwin.recv(fd, &buf, buf.count, 0)
       if n <= 0 {
         if n < 0 && errno == EINTR { continue }
-        Darwin.close(fd)
         return
       }
       raw.append(buf, count: n)
       if raw.count > 65536 {
-        Darwin.close(fd)
         return
       }
       if let range = raw.range(of: Data("\r\n\r\n".utf8)) {
@@ -288,18 +393,15 @@ public final class IosLocalHttpServer {
 
     guard let bodyStart = headerEndIndex,
           let headerText = String(data: raw.prefix(bodyStart - 4), encoding: .utf8) else {
-      Darwin.close(fd)
       return
     }
 
     let lines = headerText.components(separatedBy: "\r\n")
     guard let reqLine = lines.first else {
-      Darwin.close(fd)
       return
     }
     let parts = reqLine.split(separator: " ")
     guard parts.count >= 2 else {
-      Darwin.close(fd)
       return
     }
     let method = String(parts[0]).uppercased()
@@ -316,7 +418,6 @@ public final class IosLocalHttpServer {
     if let clStr = headers["content-length"] {
       guard let cl = Int(clStr), cl >= 0, cl <= 32 * 1024 * 1024 else {
         sendImmediate(fd: fd, status: 400, contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid_content_length\"}".utf8))
-        Darwin.close(fd)
         return
       }
       expectedContentLength = cl
@@ -327,17 +428,16 @@ public final class IosLocalHttpServer {
       let n = Darwin.recv(fd, &buf, min(buf.count, expectedContentLength - body.count), 0)
       if n <= 0 {
         if n < 0 && errno == EINTR { continue }
-        Darwin.close(fd)
         return
       }
       body.append(buf, count: n)
     }
 
-    // Strictly authenticate every call with per-boot Bearer token
+    // Strictly authenticate every call with per-boot Bearer token (constant-time comparison)
     let auth = headers["authorization"] ?? ""
-    if auth != "Bearer \(token)" {
+    let expectedAuth = "Bearer \(token)"
+    if token.isEmpty || !Self.constantTimeEqual(auth, expectedAuth) {
       sendImmediate(fd: fd, status: 401, contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8))
-      Darwin.close(fd)
       return
     }
 
@@ -359,7 +459,6 @@ public final class IosLocalHttpServer {
     switch resp {
     case let .immediate(status, contentType, outBody):
       sendImmediate(fd: fd, status: status, contentType: contentType, body: outBody)
-      Darwin.close(fd)
 
     case let .stream(streamCallback):
       // Long-lived NDJSON / SSE streams must not be aborted by the short request-read timeout.
@@ -378,10 +477,16 @@ public final class IosLocalHttpServer {
         return true
       }
       if !ok {
-        Darwin.close(fd)
         return
       }
-      let writer = IosHttpStreamWriter(fd: fd)
+      let writer = IosHttpStreamWriter(fd: fd) { [weak self] closedFd in
+        self?.closeTrackedClientFd(closedFd)
+      }
+      guard registerStreamWriter(writer, for: fd) else {
+        writer.markClosed()
+        return
+      }
+      handedOffToStream = true
       streamCallback(writer)
     }
   }

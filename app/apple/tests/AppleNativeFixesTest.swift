@@ -1,9 +1,11 @@
 // Standalone offline Apple native fixes test suite.
-// Run with FlutterMacOS.framework built (after `cd app && flutter build macos --debug`):
+// Run with FlutterMacOS.framework (from `app/build/macos/...` or Flutter SDK engine cache):
 //   FW=$(find app/build/macos/Build/Products/Debug -name "FlutterMacOS.framework" -type d | head -n 1)
 //   FW_DIR=$(dirname "$FW")
 //   xcrun swiftc -F "$FW_DIR" -framework FlutterMacOS -Xlinker -rpath -Xlinker "$FW_DIR" \
 //     app/apple/GbSurfaceWire.swift app/apple/GbSurfaceFactory.swift app/apple/GbComposerFactory.swift \
+//     app/macos/Runner/GrassBagMacBridge.swift \
+//     app/ios/LocalPackages/GrassBagIosContainer/Sources/IosLocalHttpServer.swift \
 //     app/apple/tests/AppleNativeFixesTest.swift -o /tmp/gb-apple-fixes-test && /tmp/gb-apple-fixes-test
 
 import AppKit
@@ -430,6 +432,12 @@ private enum AppleNativeFixesTests {
     testBackupExportAndReadSecurityAndLimits()
     testReadBoundedFileDataChunkedAndRejections()
     testRfc6265CookieFiltering()
+    testOpenUrlSchemeAllowlist()
+    testMacOsGbCookieMatchesProduction()
+    testUtf8StreamDecoderAndReadyLineAcrossChunks()
+    testSanitizeStoreKeyAndPathConfinement()
+    testSafeChildProcessGroupGuard()
+    testConstantTimeTokenCompareAndHttpServerStop()
     testSurfaceFactoryDeinitAndProgressClamp()
     testMainThreadSafeChannelTeardownAndSurfaceAppearanceSync()
     testComposerSelectionAndPasteAndAsyncLayout()
@@ -789,6 +797,385 @@ private enum AppleNativeFixesTests {
       domain: "example.com", path: "/", isSecure: false, expiresDate: future,
       requestHost: "notexample.com", requestPath: "/", requestScheme: "https", now: now
     ))
+  }
+
+  private static func testOpenUrlSchemeAllowlist() {
+    // Allowed schemes (case-insensitive normalization)
+    let allowedUrls = [
+      "https://example.com",
+      "https://example.com/path?a=1&b=2#frag",
+      "HTTP://EXAMPLE.COM:8080/hello",
+      "http://127.0.0.1:3080/status",
+      "mailto:support@example.com",
+      "mailto:",
+      "MAILTO:User@Example.com?subject=Hi",
+      "tel:+8613800138000",
+      "tel:",
+      "sms:+8613800138000",
+    ]
+    for raw in allowedUrls {
+      switch gbValidateExternalOpenUrl(raw) {
+      case .allowed(let url):
+        precondition(url.scheme != nil && !url.scheme!.isEmpty, "Allowed URL must keep scheme: \(raw)")
+      case .rejected(let reason):
+        fatalError("Expected URL to be allowed: \(raw), but rejected: \(reason)")
+      }
+    }
+
+    // Disallowed schemes, empty host, empty scheme, and control characters
+    let blockedUrls: [String?] = [
+      nil,
+      "",
+      "   ",
+      "example.com/no-scheme",
+      "://example.com",
+      "file:///etc/passwd",
+      "FILE:///System/Applications/Calculator.app",
+      "smb://evil.local/share",
+      "ssh://root@10.0.0.1",
+      "afp://files.local/vol",
+      "javascript:alert(1)",
+      "JAVASCRIPT:void(0)",
+      "data:text/html,<script>alert(1)</script>",
+      "ftp://ftp.example.com/file.bin",
+      "customscheme://open",
+      "https://",
+      "http://",
+      "https:///only-path",
+      "http://:8080/no-host",
+      "https://?query=only",
+      "https://example.com/a\r\nb",
+      "https://example.com/a\nb",
+      "https://example.com/a\0b",
+      "https://example.com/\u{0007}bell",
+      "mailto:user@example.com\nBcc:evil@example.com",
+    ]
+    for raw in blockedUrls {
+      switch gbValidateExternalOpenUrl(raw) {
+      case .allowed(let url):
+        fatalError("Expected URL to be rejected: \(String(describing: raw)), got allowed: \(url)")
+      case .rejected(let reason):
+        precondition(!reason.isEmpty, "Rejection must carry a clear error message")
+      }
+    }
+  }
+
+  private static func testMacOsGbCookieMatchesProduction() {
+    let now = Date(timeIntervalSince1970: 1_750_000_000)
+    let future = now.addingTimeInterval(3600)
+    let past = now.addingTimeInterval(-1)
+
+    // 1. Valid exact domain + path + secure over https
+    precondition(gbCookieMatches(
+      domain: "example.com", path: "/admin", isSecure: true, expiresDate: future,
+      requestHost: "example.com", requestPath: "/admin", requestScheme: "https", now: now
+    ))
+    // 2. Subdomain + nested path segment
+    precondition(gbCookieMatches(
+      domain: ".example.com", path: "/admin", isSecure: true, expiresDate: nil,
+      requestHost: "sub.example.com", requestPath: "/admin/panel", requestScheme: "HTTPS", now: now
+    ))
+    // 3. Expired cookie rejected (including exact boundary expires == now)
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/", isSecure: false, expiresDate: past,
+      requestHost: "example.com", requestPath: "/", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/", isSecure: false, expiresDate: now,
+      requestHost: "example.com", requestPath: "/", requestScheme: "https", now: now
+    ))
+    // 4. Secure cookie rejected on plaintext http
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/", isSecure: true, expiresDate: future,
+      requestHost: "example.com", requestPath: "/", requestScheme: "http", now: now
+    ))
+    // 5. Domain boundary: evil-example.com & empty host / empty domain rejected
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/", isSecure: false, expiresDate: future,
+      requestHost: "evil-example.com", requestPath: "/", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: "", path: "/", isSecure: false, expiresDate: future,
+      requestHost: "", requestPath: "/", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: ".", path: "/", isSecure: false, expiresDate: future,
+      requestHost: "example.com", requestPath: "/", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/", isSecure: false, expiresDate: future,
+      requestHost: "", requestPath: "/", requestScheme: "https", now: now
+    ))
+    // 6. Path segment boundary: /admin must NOT leak to /administrator or /
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/admin", isSecure: false, expiresDate: future,
+      requestHost: "example.com", requestPath: "/administrator", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/admin", isSecure: false, expiresDate: future,
+      requestHost: "example.com", requestPath: "/", requestScheme: "https", now: now
+    ))
+    precondition(gbCookieMatches(
+      domain: "example.com", path: "/admin/", isSecure: false, expiresDate: future,
+      requestHost: "example.com", requestPath: "/admin/users", requestScheme: "https", now: now
+    ))
+    precondition(!gbCookieMatches(
+      domain: "example.com", path: "/admin/", isSecure: false, expiresDate: future,
+      requestHost: "example.com", requestPath: "/admin", requestScheme: "https", now: now
+    ))
+  }
+
+  private static func testUtf8StreamDecoderAndReadyLineAcrossChunks() {
+    // 1. 3-byte Chinese characters split across every byte boundary (1-byte chunks & arbitrary cuts)
+    let chineseSample = "你好世界！草袋子终端输出测试—中文无撕裂"
+    let chineseBytes = Array(chineseSample.utf8)
+    for chunkSize in [1, 2, 3, 4, 5, 7] {
+      var decoder = GbUtf8StreamDecoder()
+      var assembled = ""
+      var offset = 0
+      while offset < chineseBytes.count {
+        let end = min(chineseBytes.count, offset + chunkSize)
+        assembled += decoder.decode(Array(chineseBytes[offset..<end]))
+        precondition(decoder.utf8Remainder.count <= 3, "UTF-8 remainder must never exceed 3 bytes")
+        offset = end
+      }
+      assembled += decoder.flush()
+      precondition(assembled == chineseSample, "Chinese chunkSize=\(chunkSize) mismatch: \(assembled)")
+      precondition(!assembled.contains("\u{FFFD}"), "Must produce zero U+FFFD for valid Chinese chunks")
+    }
+
+    // 2. 4-byte Emoji & ZWJ sequences split byte-by-byte and across 2/3-byte boundaries
+    let emojiSample = "🚀🎉🧪🔥👨‍👩‍👧‍👦中文+ASCII"
+    let emojiBytes = Array(emojiSample.utf8)
+    for chunkSize in [1, 2, 3, 4, 5] {
+      var decoder = GbUtf8StreamDecoder()
+      var assembled = ""
+      var offset = 0
+      while offset < emojiBytes.count {
+        let end = min(emojiBytes.count, offset + chunkSize)
+        assembled += decoder.decode(Array(emojiBytes[offset..<end]))
+        precondition(decoder.utf8Remainder.count <= 3)
+        offset = end
+      }
+      assembled += decoder.flush()
+      precondition(assembled == emojiSample, "Emoji chunkSize=\(chunkSize) mismatch: \(assembled)")
+      precondition(!assembled.contains("\u{FFFD}"), "Must produce zero U+FFFD for valid Emoji chunks")
+    }
+
+    // 3. Managed engine stdout split right inside a 4-byte emoji immediately before GRASSBAG_READY
+    let engineOutput = "[boot] 引擎启动 🚀\nGRASSBAG_READY {\"url\":\"http://127.0.0.1:43210\",\"profile\":\"web\"}\n"
+    let engineBytes = Array(engineOutput.utf8)
+    // Locate the emoji lead byte 0xF0 and split right after 2 bytes of the 4-byte emoji
+    let f0Idx = engineBytes.firstIndex(of: 0xF0)!
+    let chunk1 = Data(engineBytes[0..<(f0Idx + 2)])
+    let chunk2 = Data(engineBytes[(f0Idx + 2)...])
+    var engDecoder = GbUtf8StreamDecoder()
+    let part1 = engDecoder.decode(chunk1)
+    precondition(engDecoder.utf8Remainder.count == 2)
+    let part2 = engDecoder.decode(chunk2)
+    precondition(engDecoder.utf8Remainder.isEmpty)
+    let fullEngineText = part1 + part2 + engDecoder.flush()
+    precondition(fullEngineText == engineOutput)
+    precondition(fullEngineText.contains("GRASSBAG_READY {\"url\":\"http://127.0.0.1:43210\",\"profile\":\"web\"}"))
+
+    // 4. Truly invalid UTF-8 bytes do not wedge remainder buffer or drop valid trailing text
+    var invalidDecoder = GbUtf8StreamDecoder()
+    let mixedInvalid: [UInt8] = [0xFF, 0xE0, 0x80, 0xED, 0xA0, 0x4F, 0x4B] // invalid + "OK"
+    let decodedMixed = invalidDecoder.decode(mixedInvalid) + invalidDecoder.flush()
+    precondition(invalidDecoder.utf8Remainder.isEmpty)
+    precondition(decodedMixed.hasSuffix("OK"))
+  }
+
+  private static func testSanitizeStoreKeyAndPathConfinement() {
+    let cases: [(raw: String, expectedNonEmpty: Bool)] = [
+      ("settings", true),
+      ("user_profile-v2.1", true),
+      ("../secret", true),
+      ("../../etc/passwd", true),
+      ("..", true),
+      ("...", true),
+      (".", true),
+      ("", true),
+      (".hidden_key", true),
+      ("...leading", true),
+      ("dir/sub/file", true),
+      ("dir\\sub\\file", true),
+      ("a..b..c", true),
+      ("evil\0key", true),
+    ]
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gb_r7s1_json_store_\(UUID().uuidString)", isDirectory: true)
+    let storeDir = root.appendingPathComponent("json_store", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    try! fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+    let canonicalStoreDir = storeDir.standardizedFileURL.resolvingSymlinksInPath().path
+    let storePrefix = canonicalStoreDir.hasSuffix("/") ? canonicalStoreDir : (canonicalStoreDir + "/")
+
+    for item in cases {
+      let safe = gbSanitizeStoreKey(item.raw)
+      precondition(!safe.isEmpty)
+      precondition(!safe.contains(".."), "Sanitized key must not contain '..': \(safe)")
+      precondition(!safe.hasPrefix("."), "Sanitized key must not start with '.': \(safe)")
+      precondition(!safe.contains("/") && !safe.contains("\\"), "Sanitized key must not contain path separators: \(safe)")
+
+      let resolved = gbResolveJsonStoreURL(name: item.raw, baseDirectory: storeDir)
+      let resolvedPath = resolved.standardizedFileURL.resolvingSymlinksInPath().path
+      precondition(
+        resolvedPath != canonicalStoreDir && resolvedPath.hasPrefix(storePrefix),
+        "Resolved JSON store path escaped base directory: \(resolvedPath) vs \(storePrefix)"
+      )
+      precondition(resolved.lastPathComponent.hasSuffix(".json"))
+    }
+
+    // Specific expected normalizations
+    precondition(gbSanitizeStoreKey("") == "default")
+    precondition(gbSanitizeStoreKey(".") == "default")
+    precondition(gbSanitizeStoreKey(".hidden") == "hidden")
+    precondition(gbSanitizeStoreKey("settings") == "settings")
+  }
+
+  private static func testSafeChildProcessGroupGuard() {
+    // Same process group as parent -> MUST return nil to avoid killing parent!
+    precondition(gbSafeChildProcessGroupToSignal(childPid: 200, childPgid: 100, parentPgid: 100) == nil)
+    // Invalid / non-positive PIDs or PGIDs -> MUST return nil
+    precondition(gbSafeChildProcessGroupToSignal(childPid: 0, childPgid: 200, parentPgid: 100) == nil)
+    precondition(gbSafeChildProcessGroupToSignal(childPid: 200, childPgid: -1, parentPgid: 100) == nil)
+    precondition(gbSafeChildProcessGroupToSignal(childPid: 200, childPgid: 200, parentPgid: 0) == nil)
+    // Distinct dedicated child process group -> safe to signal
+    precondition(gbSafeChildProcessGroupToSignal(childPid: 200, childPgid: 200, parentPgid: 100) == 200)
+  }
+
+  private static func testConstantTimeTokenCompareAndHttpServerStop() {
+    // 1. Constant-time comparison correctness
+    precondition(IosLocalHttpServer.constantTimeEqual("", ""))
+    precondition(IosLocalHttpServer.constantTimeEqual("Bearer secret-token-123", "Bearer secret-token-123"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("Bearer secret-token-123", "Bearer secret-token-124"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("Bearer secret-token-123", "bearer secret-token-123"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("Bearer secret-token-123", "Bearer secret-token-12"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("Bearer secret-token-12", "Bearer secret-token-123"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("", "Bearer secret-token-123"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("Bearer secret-token-123", ""))
+    precondition(IosLocalHttpServer.constantTimeEqual("令牌-🚀", "令牌-🚀"))
+    precondition(!IosLocalHttpServer.constantTimeEqual("令牌-🚀", "令牌-🔥"))
+
+    // 2. Live loopback IosLocalHttpServer test: auth check + stop() unblocks active streaming FD
+    let token = "r7s1-test-token-\(UUID().uuidString)"
+    let streamStarted = DispatchSemaphore(value: 0)
+    var heldWriter: IosHttpStreamWriter?
+    let writerLock = NSLock()
+
+    let server = IosLocalHttpServer(token: token) { req in
+      if req.path == "/ping" {
+        return .json(200, ["ok": true])
+      }
+      if req.path == "/stream" {
+        return .stream { writer in
+          writerLock.lock()
+          heldWriter = writer
+          writerLock.unlock()
+          writer.writeNdjson(["event": "ready"])
+          streamStarted.signal()
+          // Deliberately leave stream open until server.stop() shuts down active client FDs.
+        }
+      }
+      return .json(404, ["ok": false])
+    }
+    precondition(server.start(), "Failed to start loopback IosLocalHttpServer")
+    let port = server.port
+    precondition(port > 0)
+
+    func connectLoopback(port: UInt16) -> Int32 {
+      let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+      precondition(fd >= 0)
+      var tv = timeval(tv_sec: 3, tv_usec: 0)
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      var addr = sockaddr_in()
+      addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      addr.sin_family = sa_family_t(AF_INET)
+      addr.sin_port = port.bigEndian
+      addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+          Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      precondition(rc == 0, "Loopback connect failed: errno=\(errno)")
+      return fd
+    }
+
+    func sendText(_ fd: Int32, _ text: String) {
+      let data = Data(text.utf8)
+      data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < data.count {
+          let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+          precondition(n > 0)
+          sent += n
+        }
+      }
+    }
+
+    func readAll(_ fd: Int32) -> String {
+      var out = Data()
+      var buf = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let n = Darwin.recv(fd, &buf, buf.count, 0)
+        if n > 0 {
+          out.append(buf, count: n)
+        } else {
+          break
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    // 2a. Wrong Bearer token -> 401
+    do {
+      let fd = connectLoopback(port: port)
+      defer { Darwin.close(fd) }
+      sendText(fd, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\n\r\n")
+      let resp = readAll(fd)
+      precondition(resp.hasPrefix("HTTP/1.1 401 "), "Expected 401 for wrong token, got: \(resp)")
+    }
+
+    // 2b. Correct Bearer token -> 200
+    do {
+      let fd = connectLoopback(port: port)
+      defer { Darwin.close(fd) }
+      sendText(fd, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\n\r\n")
+      let resp = readAll(fd)
+      precondition(resp.hasPrefix("HTTP/1.1 200 "), "Expected 200 for valid token, got: \(resp)")
+    }
+
+    // 2c. Active streaming connection must terminate promptly when server.stop() runs
+    do {
+      let fd = connectLoopback(port: port)
+      defer { Darwin.close(fd) }
+      sendText(fd, "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\n\r\n")
+      precondition(streamStarted.wait(timeout: .now() + 3.0) == .success, "Stream did not start in time")
+
+      // Drain initial chunk asynchronously, then call stop() and verify recv unblocks promptly with EOF
+      let eofSem = DispatchSemaphore(value: 0)
+      var streamPayload = ""
+      DispatchQueue.global(qos: .userInitiated).async {
+        streamPayload = readAll(fd)
+        eofSem.signal()
+      }
+      Thread.sleep(forTimeInterval: 0.05)
+      server.stop()
+      precondition(eofSem.wait(timeout: .now() + 2.0) == .success, "server.stop() did not close active streaming client FD")
+      precondition(streamPayload.contains("\"event\":\"ready\""))
+
+      writerLock.lock()
+      let closedAfterStop = heldWriter?.isClosed ?? false
+      heldWriter = nil
+      writerLock.unlock()
+      precondition(closedAfterStop, "Active IosHttpStreamWriter must be marked closed after server.stop()")
+    }
   }
 
   @MainActor private static func testSurfaceFactoryDeinitAndProgressClamp() {

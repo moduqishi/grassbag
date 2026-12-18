@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -17,6 +18,7 @@ const DEFAULT_GITHUB_REPO = 'moduqishi/grassbag';
 const DEFAULT_STARTUP_DELAY_MS = 20_000;
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_IDLE_RETRY_MS = 30_000;
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const HEX64_RE = /^[a-f0-9]{64}$/i;
@@ -155,9 +157,19 @@ export function createPluginAutoUpdater({
   startupDelayMs = DEFAULT_STARTUP_DELAY_MS,
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
   idleRetryMs = DEFAULT_IDLE_RETRY_MS,
+  fetchTimeoutMs = undefined,
+  downloadTimeoutMs = undefined,
+  maxTextBytes = MAX_TEXT_BYTES,
+  maxTarballBytes = MAX_TARBALL_BYTES,
   onPluginMutated = undefined,
   logger = console,
 } = {}) {
+  const posInt = (v, fb) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.floor(Number(v)) : fb);
+  const textTimeoutMs = posInt(fetchTimeoutMs, 12_000);
+  const jsonTimeoutMs = posInt(fetchTimeoutMs, 10_000);
+  const dlTimeoutMs = posInt(downloadTimeoutMs ?? fetchTimeoutMs, 25_000);
+  const textMaxBytes = posInt(maxTextBytes, MAX_TEXT_BYTES);
+  const tarballMaxBytes = posInt(maxTarballBytes, MAX_TARBALL_BYTES);
   const dshHome = explicitDshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
   const stateFilePath = join(dshHome, 'gbridge-auto-update.json');
   const cacheDirPath = join(dshHome, 'cache', 'gbridge-updates');
@@ -291,89 +303,124 @@ export function createPluginAutoUpdater({
     return activeTurns === 0 && pendingTimers === 0 && pendingInteractions === 0 && activeEphemeral === 0;
   };
 
-  const fetchWithTimeout = async (url, { timeoutMs = 12_000, headers = {} } = {}) => {
-    if (typeof fetchImpl !== 'function') {
-      throw new Error('fetch implementation unavailable');
-    }
+  const cancelStream = (s, reason) => {
+    try { Promise.resolve(s?.cancel?.(reason)).catch(() => {}); } catch (e) { ignoreCleanupError(e); }
+  };
+
+  const fetchWithTimeout = async (url, { timeoutMs = textTimeoutMs, headers = {}, maxBytes = textMaxBytes, requireNonEmpty = false } = {}) => {
+    if (typeof fetchImpl !== 'function') throw new Error('fetch implementation unavailable');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutErr = Object.assign(new Error(`request timed out after ${timeoutMs}ms: ${url}`), { name: 'AbortError' });
+    let activeReader = null;
+    let timedOut = false;
+    let rejectAbort;
+    const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+    abortPromise.catch(() => {});
+    const race = (p) => { const q = Promise.resolve(p); q.catch(() => {}); return Promise.race([q, abortPromise]); };
+    const abortNow = (err) => {
+      if (!controller.signal.aborted) controller.abort(err);
+      rejectAbort(err);
+      if (activeReader) { const r = activeReader; activeReader = null; cancelStream(r, err); }
+    };
+    const timer = setTimeout(() => { timedOut = true; abortNow(timeoutErr); }, timeoutMs);
     timer.unref?.();
     try {
-      return await fetchImpl(url, {
+      const fp = Promise.resolve().then(() => fetchImpl(url, {
         method: 'GET',
-        headers: {
-          'user-agent': `GrassBag-Gbridge/${bridgeVersion}`,
-          ...headers,
-        },
+        headers: { 'user-agent': `GrassBag-Gbridge/${bridgeVersion}`, ...headers },
         signal: controller.signal,
-      });
+      }));
+      fp.then((r) => { if (controller.signal.aborted) cancelStream(r?.body, controller.signal.reason); }, () => {});
+      const resp = await race(fp);
+      if (!resp?.ok) { cancelStream(resp?.body); throw new Error(`HTTP ${resp?.status ?? 'unknown'} from ${url}`); }
+
+      const rawCl = typeof resp.headers?.get === 'function'
+        ? resp.headers.get('content-length')
+        : (resp.headers?.['content-length'] ?? resp.headers?.['Content-Length']);
+      const cl = rawCl != null && String(rawCl).trim() !== '' ? Number(rawCl) : NaN;
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        const err = new Error(`response Content-Length (${cl} bytes) exceeds limit (${maxBytes} bytes)`);
+        abortNow(err);
+        cancelStream(resp.body, err);
+        throw err;
+      }
+
+      let buf;
+      if (typeof resp.body?.getReader === 'function') {
+        const reader = resp.body.getReader();
+        activeReader = reader;
+        const chunks = [];
+        let total = 0;
+        try {
+          while (true) {
+            if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+            const { done, value } = await race(reader.read());
+            if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+            if (done) break;
+            if (value == null) continue;
+            const c = value instanceof Uint8Array ? value : Buffer.from(value);
+            total += c.byteLength;
+            if (total > maxBytes) {
+              const err = new Error(`response body exceeded limit (${maxBytes} bytes)`);
+              activeReader = null;
+              if (!controller.signal.aborted) controller.abort(err);
+              try {
+                await Promise.race([
+                  Promise.resolve(reader.cancel?.(err)),
+                  new Promise((r) => setTimeout(r, 50).unref?.()),
+                ]);
+              } catch (e) {
+                ignoreCleanupError(e);
+              }
+              throw err;
+            }
+            chunks.push(c);
+          }
+        } finally {
+          if (activeReader === reader) activeReader = null;
+          try { reader.releaseLock?.(); } catch (e) { ignoreCleanupError(e); }
+        }
+        buf = Buffer.concat(chunks, total);
+      } else {
+        if (typeof resp.arrayBuffer === 'function') buf = Buffer.from(await race(resp.arrayBuffer()));
+        else if (typeof resp.text === 'function') buf = Buffer.from(String((await race(resp.text())) ?? ''), 'utf8');
+        else if (typeof resp.json === 'function') buf = Buffer.from(JSON.stringify(await race(resp.json())), 'utf8');
+        else buf = Buffer.alloc(0);
+        if (buf.length > maxBytes) {
+          const err = new Error(`response body exceeded limit (${maxBytes} bytes)`);
+          abortNow(err);
+          throw err;
+        }
+      }
+      if (timedOut || controller.signal.aborted) throw timedOut ? timeoutErr : (controller.signal.reason || new Error('aborted'));
+      if (requireNonEmpty && buf.length === 0) throw new Error('invalid tarball size (0 bytes)');
+      return buf;
     } finally {
       clearTimeout(timer);
+      if (activeReader) { const r = activeReader; activeReader = null; cancelStream(r); }
     }
   };
 
-  const fetchFirstOkText = async (urls, { timeoutMs = 12_000, accept = 'text/plain, */*' } = {}) => {
+  const fetchFirstOk = async (urls, opts, fallbackMsg) => {
     let lastErr = null;
     for (const u of urls) {
-      try {
-        const resp = await fetchWithTimeout(u, { timeoutMs, headers: { accept } });
-        if (!resp.ok) {
-          lastErr = new Error(`HTTP ${resp.status} from ${u}`);
-          continue;
-        }
-        return await resp.text();
-      } catch (err) {
-        lastErr = err;
-      }
+      try { return await fetchWithTimeout(u, opts); } catch (err) { lastErr = err; }
     }
-    throw lastErr || new Error('all download endpoints failed');
+    throw lastErr || new Error(fallbackMsg);
   };
 
-  const fetchFirstOkJson = async (urls, { timeoutMs = 10_000 } = {}) => {
-    let lastErr = null;
-    for (const u of urls) {
-      try {
-        const resp = await fetchWithTimeout(u, {
-          timeoutMs,
-          headers: { accept: 'application/vnd.github+json, application/json' },
-        });
-        if (!resp.ok) {
-          lastErr = new Error(`HTTP ${resp.status} from ${u}`);
-          continue;
-        }
-        return await resp.json();
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr || new Error('failed to fetch release metadata');
-  };
+  const fetchFirstOkText = async (urls, { timeoutMs = textTimeoutMs, accept = 'text/plain, */*', maxBytes = textMaxBytes } = {}) =>
+    (await fetchFirstOk(urls, { timeoutMs, headers: { accept }, maxBytes }, 'all download endpoints failed')).toString('utf8');
 
-  const fetchFirstOkBytes = async (urls, { timeoutMs = 25_000 } = {}) => {
-    let lastErr = null;
-    for (const u of urls) {
-      try {
-        const resp = await fetchWithTimeout(u, {
-          timeoutMs,
-          headers: { accept: 'application/octet-stream, */*' },
-        });
-        if (!resp.ok) {
-          lastErr = new Error(`HTTP ${resp.status} from ${u}`);
-          continue;
-        }
-        const ab = await resp.arrayBuffer();
-        const buf = Buffer.from(ab);
-        if (buf.length === 0 || buf.length > MAX_TARBALL_BYTES) {
-          lastErr = new Error(`invalid tarball size (${buf.length} bytes)`);
-          continue;
-        }
-        return buf;
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr || new Error('failed to download plugin tarball');
-  };
+  const fetchFirstOkJson = async (urls, { timeoutMs = jsonTimeoutMs, maxBytes = textMaxBytes } = {}) =>
+    JSON.parse((await fetchFirstOk(urls, { timeoutMs, headers: { accept: 'application/vnd.github+json, application/json' }, maxBytes }, 'failed to fetch release metadata')).toString('utf8'));
+
+  const fetchFirstOkBytes = (urls, { timeoutMs = dlTimeoutMs, maxBytes = tarballMaxBytes } = {}) =>
+    fetchFirstOk(urls, { timeoutMs, headers: { accept: 'application/octet-stream, */*' }, maxBytes, requireNonEmpty: true }, 'failed to download plugin tarball');
+
+  const sortByMtimeDesc = (paths) => paths
+    .map((full) => { let m = 0; try { m = statSync(full).mtimeMs; } catch (e) { ignoreCleanupError(e); } return { full, m }; })
+    .sort((a, b) => (b.m - a.m) || b.full.localeCompare(a.full));
 
   const checkBridgeRelease = async () => {
     const apiUrls = Array.isArray(releaseApiUrls) && releaseApiUrls.length > 0
@@ -404,7 +451,7 @@ export function createPluginAutoUpdater({
     // Always query direct GitHub FIRST for SHA256SUMS.txt so mirrors cannot spoof expected digests.
     const sumsText = await fetchFirstOkText(
       buildMirrorCandidates(sumsAsset.browser_download_url, { directFirst: true }),
-      { timeoutMs: 10_000 },
+      { timeoutMs: jsonTimeoutMs },
     );
     const expectedSha256 = parseSha256SumsForAsset(sumsText, 'dsh-gbridge.tgz');
     if (!expectedSha256 || !HEX64_RE.test(expectedSha256)) {
@@ -484,14 +531,16 @@ export function createPluginAutoUpdater({
     writeFileSync(tmpPath, buf, { mode: 0o600 });
     renameSync(tmpPath, finalPath);
 
-    // Prune older staged tarballs (keep at most 2 recent files for rollback safety).
+    // Prune older staged tarballs by mtimeMs descending (keep finalPath + newest prior file).
     try {
-      const files = readdirSync(cacheDirPath)
-        .filter((f) => f.startsWith('dsh-gbridge-') && f.endsWith('.tgz') && join(cacheDirPath, f) !== finalPath);
-      if (files.length > 1) {
-        for (const oldFile of files.slice(0, files.length - 1)) {
-          try { unlinkSync(join(cacheDirPath, oldFile)); } catch (e) { ignoreCleanupError(e); }
-        }
+      const prior = sortByMtimeDesc(
+        readdirSync(cacheDirPath)
+          .filter((f) => f.startsWith('dsh-gbridge-') && f.endsWith('.tgz'))
+          .map((f) => join(cacheDirPath, f))
+          .filter((full) => full !== finalPath),
+      );
+      for (const old of prior.slice(1)) {
+        try { unlinkSync(old.full); } catch (e) { ignoreCleanupError(e); }
       }
     } catch (e) {
       ignoreCleanupError(e);
@@ -687,10 +736,12 @@ export function createPluginAutoUpdater({
     }
     try {
       if (existsSync(cacheDirPath)) {
-        const backups = readdirSync(cacheDirPath)
-          .map((f) => join(cacheDirPath, f))
-          .filter((full) => full.endsWith('.tgz') && full !== currentStagedPath && existsSync(full));
-        if (backups.length > 0) return backups[backups.length - 1];
+        const backups = sortByMtimeDesc(
+          readdirSync(cacheDirPath)
+            .map((f) => join(cacheDirPath, f))
+            .filter((full) => full.endsWith('.tgz') && full !== currentStagedPath && existsSync(full)),
+        );
+        if (backups.length > 0) return backups[0].full;
       }
     } catch {
       // No cached fallback tarball available.

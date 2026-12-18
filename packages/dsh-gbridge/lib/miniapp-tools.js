@@ -772,7 +772,7 @@ export function mountMiniAppTools(
               }
               return dispatchRpc('preview_push', checked.normalized, {
                 sessionId,
-                sessionPolicy: miniAppSessionPolicy(ctx, execCtx?.agent?.session),
+                sessionPolicy: miniAppSessionPolicy(ctx, session),
                 signal: execCtx?.signal ?? null,
                 timeoutMs: 30_000,
                 requiredProtocol: MINIAPP_PROTOCOL_V3,
@@ -780,7 +780,7 @@ export function mountMiniAppTools(
             }
             return dispatchRpc(opName, args ?? {}, {
               sessionId,
-              sessionPolicy: miniAppSessionPolicy(ctx, execCtx?.agent?.session),
+              sessionPolicy: miniAppSessionPolicy(ctx, session),
               signal: execCtx?.signal ?? null,
               timeoutMs: opName === 'build' && args?.proposalId ? 135_000 : 65_000,
             });

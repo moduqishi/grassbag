@@ -1,8 +1,16 @@
-import { miniAppRoute } from './miniapp-protocol.js';
+import {
+  MINIAPP_PROTOCOL_V3,
+  MINIAPP_SUPPORTED_PROTOCOLS,
+  miniAppRoute,
+  validatePreviewPushPayload,
+} from './miniapp-protocol.js';
+import { packageMiniAppFiles } from './miniapp-packager.js';
+import { SCAFFOLD_TEMPLATES, scaffoldMiniAppProject } from './miniapp-scaffold.js';
+import { validateMiniAppProject } from './miniapp-validator.js';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { isPlainObject } from './http-util.js';
 
@@ -158,7 +166,120 @@ const MINIAPP_TOOL_DEFS = [
     },
     required: ['appId'],
   },
+  {
+    name: 'miniapp_scaffold',
+    description:
+      'Offline (no device required): generate a clean iOS 27 / GrassBag Scripting TSX mini-app scaffold (script.json, index.tsx, smoke test, optional skills.ts) from built-in templates.',
+    properties: {
+      template: {
+        type: 'string',
+        enum: [...SCAFFOLD_TEMPLATES],
+        description: `Template name (default "liquid-glass-tool"). Options: ${SCAFFOLD_TEMPLATES.join(', ')}.`,
+      },
+      name: { type: 'string', description: 'Display name for the mini-app.' },
+      description: { type: 'string', description: 'Concise description of the mini-app.' },
+      icon: { type: 'string', description: 'SF Symbol / GrassBag icon name.' },
+      themePreset: { type: 'string', description: 'Theme preset (liquidGlass, minimalFlat, editorial, solidNative, custom).' },
+      accentColor: { type: 'string', description: 'Accent color hex (e.g. "#0A84FF").' },
+      includeSkill: { type: 'boolean', description: 'Whether to include a starter skills.ts and skill manifest entry.' },
+    },
+  },
+  {
+    name: 'miniapp_validate',
+    description:
+      'Offline (no device required): run the 6-dimension static Scripting TSX syntax, component whitelist, prop, theme, permission, and iOS 27 design anti-pattern audit with exact file:line:col diagnostics and fix hints.',
+    properties: {
+      files: {
+        type: 'object',
+        additionalProperties: { type: 'string' },
+        description: 'Map of relative file paths to full UTF-8 source contents.',
+      },
+      entryFile: { type: 'string', description: 'Optional entry file path (default from script.json or "index.tsx").' },
+      strictDesignAudit: { type: 'boolean', description: 'When true, design anti-pattern warnings also fail validation.' },
+    },
+    required: ['files'],
+  },
+  {
+    name: 'miniapp_package',
+    description:
+      'Offline (no device required): verify 16 MiB ZIP / 2 MiB file budgets and pack mini-app source files into a deterministic .scripting ZIP archive (returns base64 or writes to a safe workspace-relative outputPath with SHA-256).',
+    properties: {
+      files: {
+        type: 'object',
+        additionalProperties: { type: 'string' },
+        description: 'Map of relative file paths to full UTF-8 source contents.',
+      },
+      entryFile: { type: 'string', description: 'Optional entry file path to verify exists in files.' },
+      outputPath: { type: 'string', description: 'Optional workspace-relative output path (e.g. "dist/app.scripting"); path traversal is blocked.' },
+      includeBase64: { type: 'boolean', description: 'Include base64 archive payload in the response (default true when outputPath is omitted).' },
+    },
+    required: ['files'],
+  },
+  {
+    name: 'miniapp_preview_push',
+    description:
+      'Push mini-app files to a connected GrassBag miniapp:v3 device for transient, sandboxed live hot-preview (never writes to installed registry or persisted Storage) and return structured renderMs, consoleLogs, layoutWarnings, and uiOutline telemetry.',
+    properties: {
+      previewSessionId: {
+        type: 'string',
+        description: 'Optional session ID (1-64 chars, [A-Za-z0-9._:-]) to preserve ephemeral memory Storage across consecutive hot-preview pushes.',
+      },
+      files: {
+        type: 'object',
+        additionalProperties: { type: 'string' },
+        description: 'Map of relative file paths to full UTF-8 source contents.',
+      },
+      entryFile: { type: 'string', description: 'Optional entry file path.' },
+      appId: { type: 'string', description: 'Optional preview app identifier.' },
+      name: { type: 'string', description: 'Optional preview display name.' },
+      theme: { type: 'object', additionalProperties: true, description: 'Optional transient theme override.' },
+      captureTelemetry: { type: 'boolean', description: 'Capture consoleLogs, layoutWarnings, and uiOutline (default true).' },
+      resetStorage: { type: 'boolean', description: 'Clear transient in-memory Storage for previewSessionId before boot (default false).' },
+    },
+    required: ['files'],
+  },
 ];
+
+const UNSAFE_OUTPUT_PATH_RE = /[:\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
+
+async function resolveSafeOutputTarget(baseDir, outputPath) {
+  if (typeof outputPath !== 'string' || !outputPath.trim() || outputPath.length > 512) {
+    return { ok: false, error: 'outputPath 必须是非空相对文件路径。' };
+  }
+  const normalized = outputPath.trim();
+  if (normalized.startsWith('/') || normalized.endsWith('/') || UNSAFE_OUTPUT_PATH_RE.test(normalized)) {
+    return { ok: false, error: `非法输出路径（禁止绝对路径、反斜杠或特殊字符）：${outputPath}` };
+  }
+  const segs = normalized.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..')) {
+    return { ok: false, error: `非法输出路径（禁止 .. 路径穿越）：${outputPath}` };
+  }
+  const rootAbs = resolve(baseDir);
+  const targetAbs = resolve(rootAbs, normalized);
+  const rel = relative(rootAbs, targetAbs);
+  if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+    return { ok: false, error: `输出路径超出允许工作区范围：${outputPath}` };
+  }
+  const rootReal = await realpath(rootAbs).catch(() => rootAbs);
+  const parentAbs = dirname(targetAbs);
+  // Walk up to deepest existing ancestor before creating directories to block symlink escapes.
+  let probe = parentAbs;
+  while (true) {
+    try {
+      const probeReal = await realpath(probe);
+      const probeRel = relative(rootReal, probeReal);
+      if (probeRel.startsWith('..') || isAbsolute(probeRel)) {
+        return { ok: false, error: `输出路径通过符号链接逃逸工作区：${outputPath}` };
+      }
+      break;
+    } catch {
+      const up = dirname(probe);
+      if (up === probe) break;
+      probe = up;
+    }
+  }
+  return { ok: true, rootReal, targetAbs, relPath: rel.replace(/\\/g, '/') };
+}
 
 // ToolExecutionPipeline owns the complete, lossless JSON value returned by
 // execute(). Only this *projection* goes to the model and DSH post-execute
@@ -168,6 +289,12 @@ function formatMiniAppToolOutput(toolName, value) {
   const block = text => [{ type: 'text', text }];
   if (!isPlainObject(value)) return block(String(value ?? 'No result'));
   const { consoleLogs, testMarkdown, markdown, testReport, report, ...details } = value;
+  if (toolName === 'miniapp_preview_push' && consoleLogs !== undefined) {
+    details.consoleLogs = consoleLogs;
+  }
+  if (toolName === 'miniapp_package' && typeof details.base64 === 'string' && details.base64.length > 4096) {
+    details.base64 = `[base64 omitted in preview: ${details.base64.length} chars]`;
+  }
   const readable = [testMarkdown, markdown].find(s => typeof s === 'string' && s.trim());
   // Avoid echoing device logs and duplicate reports. Keep action status,
   // revision, retryability, Skill output and source visible alongside summaries.
@@ -293,7 +420,7 @@ const DEFAULT_MAX_PENDING_CALLS = 64;
 
 export function mountMiniAppTools(
   ctx,
-  { hub, logger = null, dshHome = null, maxPendingCalls = DEFAULT_MAX_PENDING_CALLS } = {},
+  { hub, logger = null, dshHome = null, workspaceRoot = null, maxPendingCalls = DEFAULT_MAX_PENDING_CALLS } = {},
 ) {
   const mountOwnerId = Symbol('gbridge.miniapp.mountOwner');
   const resolvedMaxPendingCalls = Number.isInteger(maxPendingCalls) && maxPendingCalls > 0
@@ -376,14 +503,21 @@ export function mountMiniAppTools(
     if (typeof offDetached === 'function') disposers.push(offDetached);
   }
 
-  function resolveCapabilitiesAndRoute() {
+  function resolveCapabilitiesAndRoute(requiredProtocol = null) {
     const tools = [...new Set([...ownedToolSets.values()].flatMap(entry => entry.names))];
-    const route = miniAppRoute(hub);
+    const route = miniAppRoute(hub, { requiredProtocol });
     const reason = disposed ? 'disposed' : route.reason ?? (tools.length ? 'ready' : 'unregistered');
+    const protocolVersion = route.protocolVersion ?? 2;
     return {
       route,
       caps: {
-        protocol: 2, tools, ready: reason === 'ready', reason,
+        protocol: protocolVersion,
+        ...(route.protocol ? { channel: route.protocol } : {}),
+        supportedProtocols: [...MINIAPP_SUPPORTED_PROTOCOLS],
+        hotPreviewSupported: route.protocol === MINIAPP_PROTOCOL_V3,
+        tools,
+        ready: reason === 'ready',
+        reason,
         ...(route.error ? { error: route.error } : {}),
       },
     };
@@ -393,16 +527,34 @@ export function mountMiniAppTools(
     return resolveCapabilitiesAndRoute().caps;
   }
 
-  function dispatchRpc(op, payload, { signal = null, timeoutMs = 45_000, sessionId = '', sessionPolicy } = {}) {
-    const fail = (code, error) => Promise.resolve({ ok: false, code, retryable: false, error });
+  function dispatchRpc(
+    op,
+    payload,
+    { signal = null, timeoutMs = 45_000, sessionId = '', sessionPolicy, requiredProtocol = null } = {},
+  ) {
+    const fail = (code, error, extra = null) =>
+      Promise.resolve({ ok: false, code, retryable: false, error, ...(extra || {}) });
     if (disposed) return fail('disposed', '小程序插件已卸载');
     if (signal?.aborted) return fail('cancelled', '调用已取消，没有向设备发送。');
-    const { route, caps } = resolveCapabilitiesAndRoute();
+    const effectiveRequired = requiredProtocol ?? (op === 'preview_push' ? MINIAPP_PROTOCOL_V3 : null);
+    const { route, caps } = resolveCapabilitiesAndRoute(effectiveRequired);
     if (!caps.ready || typeof hub?.publish !== 'function') {
       if (op === 'list') {
         return Promise.resolve({
           ok: true, cached: true, capabilities: caps,
           ...(caps.reason === 'offline' ? catalog : { apps: [], skills: [] }),
+        });
+      }
+      if (op === 'preview_push' && route.reason === 'unsupported_v2') {
+        return fail(route.code || 'PREVIEW_PUSH_UNSUPPORTED_ON_V2', route.error, {
+          currentProtocol: route.currentProtocol,
+          requiredProtocol: MINIAPP_PROTOCOL_V3,
+          fallbackTools: ['miniapp_validate', 'miniapp_build'],
+        });
+      }
+      if (op === 'preview_push' && route.reason === 'offline') {
+        return fail('offline', '当前没有在线 GrassBag 设备，无法推送实时热预览。可先调用离线 miniapp_validate 进行静态校验与设计审计。', {
+          fallbackTools: ['miniapp_validate', 'miniapp_package'],
         });
       }
       return fail(caps.reason, caps.error ?? '未注册小程序工具，请检查插件。');
@@ -416,6 +568,7 @@ export function mountMiniAppTools(
     const callId = `ma_${randomUUID()}`;
     const targetClient = route.client ?? null;
     const targetClientId = targetClient?.id ?? null;
+    const wireProtocol = route.protocolVersion ?? 2;
     return new Promise((resolve) => {
       const cleanup = () => {
         const entry = pendingCalls.get(callId);
@@ -456,7 +609,8 @@ export function mountMiniAppTools(
         hub.publish('host', 'miniapp.rpc', {
           callId,
           op,
-          protocol: 2,
+          protocol: wireProtocol,
+          ...(effectiveRequired ? { requiredProtocol: effectiveRequired } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(sessionId && sessionPolicy ? { sessionPolicy } : {}),
           payload,
@@ -466,6 +620,79 @@ export function mountMiniAppTools(
         finish({ ok: false, code: 'outcome_unknown', retryable: false, error: `请先核对，勿自动重试。推送失败: ${err?.message || err}` });
       }
     });
+  }
+
+  async function executeOfflineTool(opName, rawArgs, execCtx) {
+    if (disposed) return { ok: false, code: 'disposed', retryable: false, error: '小程序插件已卸载' };
+    const args = rawArgs ?? {};
+    if (!isPlainObject(args)) {
+      return { ok: false, code: 'invalid_arguments', retryable: true, error: '工具参数必须是 JSON 对象。' };
+    }
+    if (opName === 'scaffold') {
+      const res = scaffoldMiniAppProject(args);
+      return res.ok
+        ? { ...res, offline: true }
+        : { ok: false, offline: true, code: 'INVALID_SCAFFOLD_ARGS', retryable: true, error: res.error };
+    }
+    if (opName === 'validate') {
+      if (!isPlainObject(args.files)) {
+        return { ok: false, offline: true, code: 'INVALID_FILES', retryable: true, error: 'files 必须是路径到源码字符串的映射对象。' };
+      }
+      const res = validateMiniAppProject({
+        files: args.files,
+        entryFile: typeof args.entryFile === 'string' && args.entryFile.trim() ? args.entryFile.trim() : undefined,
+        strictDesignAudit: Boolean(args.strictDesignAudit),
+      });
+      return { ...res, offline: true };
+    }
+    if (opName === 'package') {
+      if (!isPlainObject(args.files)) {
+        return { ok: false, offline: true, code: 'INVALID_FILES', retryable: true, error: 'files 必须是路径到源码字符串的映射对象。' };
+      }
+      const packed = packageMiniAppFiles({
+        files: args.files,
+        entryFile: typeof args.entryFile === 'string' && args.entryFile.trim() ? args.entryFile.trim() : undefined,
+      });
+      if (!packed.ok) {
+        return { ok: false, offline: true, code: packed.code, retryable: true, error: packed.error };
+      }
+      let writtenRelPath = null;
+      if (args.outputPath !== undefined && args.outputPath !== null && args.outputPath !== '') {
+        const baseDir = workspaceRoot || execCtx?.agent?.cwd || execCtx?.cwd || ctx?.config?.workspaceRoot || process.cwd();
+        const safe = await resolveSafeOutputTarget(baseDir, args.outputPath);
+        if (!safe.ok) {
+          return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: safe.error };
+        }
+        await mkdir(dirname(safe.targetAbs), { recursive: true });
+        const parentReal = await realpath(dirname(safe.targetAbs)).catch(() => dirname(safe.targetAbs));
+        const parentRel = relative(safe.rootReal, parentReal);
+        if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
+          return { ok: false, offline: true, code: 'UNSAFE_OUTPUT_PATH', retryable: false, error: '输出目录通过符号链接逃逸工作区。' };
+        }
+        const tmpOut = `${safe.targetAbs}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(tmpOut, packed.zipBuffer);
+          await rename(tmpOut, safe.targetAbs);
+        } catch (err) {
+          await unlink(tmpOut).catch(() => {});
+          return { ok: false, offline: true, code: 'PACKAGE_WRITE_FAILED', retryable: false, error: `写入压缩包失败：${err?.message || err}` };
+        }
+        writtenRelPath = safe.relPath;
+      }
+      const includeBase64 = args.includeBase64 !== undefined ? Boolean(args.includeBase64) : !writtenRelPath;
+      return {
+        ok: true,
+        offline: true,
+        bytes: packed.bytes,
+        unpackedBytes: packed.unpackedBytes,
+        fileCount: packed.fileCount,
+        sha256: packed.sha256,
+        entryFile: packed.entryFile,
+        ...(writtenRelPath ? { outputPath: writtenRelPath } : {}),
+        ...(includeBase64 ? { base64: packed.zipBuffer.toString('base64') } : {}),
+      };
+    }
+    return { ok: false, code: 'unsupported', retryable: false, error: `未知离线工具：${opName}` };
   }
 
   function resolveRpcResult(callId, response) {
@@ -534,6 +761,22 @@ export function mountMiniAppTools(
               (!ephem?.isClosedOrDeletedSession && ephem?.isDeletedSession?.(sessionId))
             ) {
               return { ok: false, retryable: false, code: 'closed_session', error: '已关闭或已删除的会话不会读取或调用小程序。' };
+            }
+            if (opName === 'scaffold' || opName === 'validate' || opName === 'package') {
+              return executeOfflineTool(opName, args, execCtx);
+            }
+            if (opName === 'preview_push') {
+              const checked = validatePreviewPushPayload(args ?? {});
+              if (!checked.ok) {
+                return { ok: false, retryable: true, code: checked.code, error: checked.error };
+              }
+              return dispatchRpc('preview_push', checked.normalized, {
+                sessionId,
+                sessionPolicy: miniAppSessionPolicy(ctx, execCtx?.agent?.session),
+                signal: execCtx?.signal ?? null,
+                timeoutMs: 30_000,
+                requiredProtocol: MINIAPP_PROTOCOL_V3,
+              });
             }
             return dispatchRpc(opName, args ?? {}, {
               sessionId,

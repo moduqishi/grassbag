@@ -57,7 +57,7 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
 
     const state = mountMiniAppTools(ctx, { hub: mockHub, dshHome: tempHome });
     assert.equal(state.active, true);
-    assert.equal(state.registered, 6);
+    assert.equal(state.registered, 10);
     for (const name of [
       'miniapp_list',
       'miniapp_call_skill',
@@ -65,6 +65,10 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
       'miniapp_test',
       'miniapp_inspect',
       'miniapp_open',
+      'miniapp_scaffold',
+      'miniapp_validate',
+      'miniapp_package',
+      'miniapp_preview_push',
     ]) {
       assert.ok(registeredTools.has(name), `expected tool ${name}`);
     }
@@ -122,7 +126,7 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
 
     // Hot-reload safety: mounting a second owner on the same registry atomically evicts the prior owner
     const state2 = mountMiniAppTools(ctx, { hub: mockHub, dshHome: tempHome });
-    assert.equal(state2.registered, 6);
+    assert.equal(state2.registered, 10);
     assert.equal(state.registered, 0);
 
     // Offline client fallback for miniapp_list returns cached snapshot

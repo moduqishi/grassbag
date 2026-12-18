@@ -78,7 +78,7 @@ test('a command only reaches one compatible App, never observers or reconnect re
 
 test('preflight checks actual registration, receiver count, cancellation and private sessions', async t => {
   const { hub, bridge, map } = fixture(t, { omit: 'miniapp_test' });
-  assert.equal(bridge.capabilities().tools.length, 5);
+  assert.equal(bridge.capabilities().tools.length, 9);
   assert.equal(bridge.capabilities().tools.includes('miniapp_test'), false);
   const build = map.get('miniapp_build');
   assert.ok(build.parameters.properties.proposalId);

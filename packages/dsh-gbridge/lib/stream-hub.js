@@ -1,4 +1,4 @@
-import { miniAppRoute } from './miniapp-protocol.js';
+import { MINIAPP_PROTOCOL_V3, miniAppRoute } from './miniapp-protocol.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isPlainObject } from './http-util.js';
@@ -907,7 +907,8 @@ export class StreamHub {
     // A Mini-App request can change device state. It is a one-shot command,
     // never a broadcast, replayable event, or durable snapshot.
     if (channel === 'host' && type === 'miniapp.rpc') {
-      const { client, error } = miniAppRoute(this);
+      const requiredProtocol = data?.requiredProtocol ?? (data?.op === 'preview_push' ? MINIAPP_PROTOCOL_V3 : null);
+      const { client, error } = miniAppRoute(this, { requiredProtocol });
       if (!client || this._disposed) throw new Error(error ?? 'Stream closed');
       this._flushClientDeltas(client);
       client.ws.sendText(JSON.stringify(frame));

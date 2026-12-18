@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -218,13 +219,15 @@ class MiniAppToolAccess {
   final String message;
   bool get canBuild => tools.containsAll({'miniapp_list', 'miniapp_build', 'miniapp_inspect'});
   bool get canInvoke => tools.containsAll({'miniapp_list', 'miniapp_call_skill'});
+  bool get canHotPreview => tools.contains('miniapp_preview_push');
 
   String get invocationMessage =>
       !canInvoke && tools.isNotEmpty ? '当前连接未提供技能调用工具，请更新插件。' : message;
 
   factory MiniAppToolAccess.fromResponse(Map<String, dynamic> response) {
     final caps = response['capabilities'];
-    if (response['ok'] != true || caps is! Map || caps['protocol'] != 2) {
+    final proto = caps is Map ? caps['protocol'] : null;
+    if (response['ok'] != true || caps is! Map || (proto != 2 && proto != 3)) {
       return const MiniAppToolAccess('未检测到新版工具。请更新 App 或电脑端插件，也可以先复制需求。');
     }
     if (caps['ready'] != true) {
@@ -280,6 +283,455 @@ class GbMiniAppTestRunner {
   static final RegExp _bannedDomApiRe = RegExp(
     r'\b(document\.(?:getElementById|querySelector|createElement|body)|window\.alert)\b',
   );
+  static final RegExp _previewSessionIdRe = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$');
+
+  /// Maximum concurrent transient preview sessions retained in memory (LRU evicted).
+  static const int maxTransientPreviewSessions = 8;
+
+  /// Maximum console log entries returned per transient preview push.
+  static const int maxTransientConsoleLogs = 30;
+
+  static const int _maxTransientStorageKeys = 256;
+  static const int _maxLayoutWarnings = 16;
+
+  static final LinkedHashMap<String, Map<String, Object?>> _transientPreviewStorage =
+      LinkedHashMap<String, Map<String, Object?>>();
+
+  /// Clears isolated ephemeral memory storage for a single transient preview session.
+  static void clearTransientPreviewSession(String previewSessionId) {
+    _transientPreviewStorage.remove(previewSessionId);
+  }
+
+  /// Clears all isolated ephemeral memory storage for transient preview sessions.
+  static void clearAllTransientPreviewSessions() {
+    _transientPreviewStorage.clear();
+  }
+
+  /// Exposes active transient preview session count for unit testing & diagnostics.
+  @visibleForTesting
+  static int get transientPreviewSessionCount => _transientPreviewStorage.length;
+
+  /// Returns an isolated snapshot of a transient preview session's memory storage.
+  @visibleForTesting
+  static Map<String, Object?>? debugTransientPreviewStorage(String previewSessionId) {
+    final store = _transientPreviewStorage[previewSessionId];
+    if (store == null) return null;
+    return Map<String, Object?>.unmodifiable(_cloneTransientValue(store) as Map<String, Object?>);
+  }
+
+  static Map<String, Object?> _acquireTransientStorage(
+    String sessionId, {
+    required bool resetStorage,
+  }) {
+    if (resetStorage) {
+      _transientPreviewStorage.remove(sessionId);
+    }
+    final existing = _transientPreviewStorage.remove(sessionId);
+    final store = existing ?? <String, Object?>{};
+    _transientPreviewStorage[sessionId] = store;
+    while (_transientPreviewStorage.length > maxTransientPreviewSessions) {
+      _transientPreviewStorage.remove(_transientPreviewStorage.keys.first);
+    }
+    return store;
+  }
+
+  static Object? _cloneTransientValue(Object? value, {int depth = 0}) {
+    if (depth > 24 || value == null || value is bool || value is num || value is String) {
+      return value;
+    }
+    if (value is List) {
+      return <Object?>[
+        for (final item in value.take(2048)) _cloneTransientValue(item, depth: depth + 1),
+      ];
+    }
+    if (value is Map) {
+      final out = <String, Object?>{};
+      var count = 0;
+      for (final e in value.entries) {
+        if (++count > 1024) break;
+        out[e.key.toString()] = _cloneTransientValue(e.value, depth: depth + 1);
+      }
+      return out;
+    }
+    return value.toString();
+  }
+
+  static Map<String, Object?> _buildTransientStorageApi(Map<String, Object?> store) {
+    Object? getFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return null;
+      return _cloneTransientValue(store[key]);
+    }
+
+    Object? setFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return false;
+      final val = args.length > 1 ? _cloneTransientValue(args[1]) : null;
+      if (val == null) {
+        store.remove(key);
+        return true;
+      }
+      if (!store.containsKey(key) && store.length >= _maxTransientStorageKeys) {
+        return false;
+      }
+      store[key] = val;
+      return true;
+    }
+
+    Object? removeFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return false;
+      return store.remove(key) != null;
+    }
+
+    return <String, Object?>{
+      'get': ScriptingHostFunction.sync(getFn),
+      'getItem': ScriptingHostFunction.sync(getFn),
+      'set': ScriptingHostFunction.sync(setFn),
+      'setItem': ScriptingHostFunction.sync(setFn),
+      'remove': ScriptingHostFunction.sync(removeFn),
+      'removeItem': ScriptingHostFunction.sync(removeFn),
+      'contains': ScriptingHostFunction.sync((args) {
+        final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return key.isNotEmpty && store.containsKey(key);
+      }),
+      'keys': ScriptingHostFunction.sync((_) => store.keys.toList()),
+      'clear': ScriptingHostFunction.sync((_) {
+        store.clear();
+        return true;
+      }),
+    };
+  }
+
+  static void _collectPreviewLayoutWarnings(
+    ScriptingVNode node,
+    List<String> warnings, {
+    String? ancestorCardTag,
+    List<int>? visited,
+  }) {
+    final counter = visited ?? <int>[0];
+    if (warnings.length >= _maxLayoutWarnings || counter[0] >= 512) return;
+    counter[0]++;
+    const cardTags = <String>{'Card', 'Section', 'GroupBox'};
+    var nextCardTag = ancestorCardTag;
+    if (!node.isFragment && node.tag.isNotEmpty) {
+      if (!node.previewSafe) {
+        final msg = '组件 <${node.tag}> 在瞬态安全预览中被限制渲染';
+        if (!warnings.contains(msg)) warnings.add(msg);
+      }
+      if (cardTags.contains(node.tag)) {
+        if (ancestorCardTag != null) {
+          final msg = '检测到嵌套容器：<${node.tag}> 嵌套在 <$ancestorCardTag> 内';
+          if (!warnings.contains(msg)) warnings.add(msg);
+        }
+        nextCardTag = node.tag;
+      }
+    }
+    for (final child in node.children) {
+      if (warnings.length >= _maxLayoutWarnings || counter[0] >= 512) break;
+      if (child is ScriptingVNode) {
+        _collectPreviewLayoutWarnings(
+          child,
+          warnings,
+          ancestorCardTag: nextCardTag,
+          visited: counter,
+        );
+      }
+    }
+  }
+
+  /// Transient, strictly sandboxed hot-preview executor for DSH `miniapp:v3`
+  /// `miniapp_preview_push` RPCs.
+  ///
+  /// Guarantees:
+  /// - Never writes to [GbMiniAppRegistry].
+  /// - Never reads or writes persisted Storage, filesystem, or Keychain.
+  /// - Enforces `restrictedPreview: true` and `validationOnly: true`.
+  /// - Retains isolated in-memory Storage per `previewSessionId` (LRU cap = 8).
+  static Future<Map<String, dynamic>> runTransientPreviewPush(
+    Map<String, dynamic> payload, {
+    Duration runtimeTimeout = const Duration(seconds: 6),
+  }) async {
+    final sw = Stopwatch()..start();
+    final rawSessionId = payload['previewSessionId'];
+    final String sessionId;
+    if (rawSessionId == null || (rawSessionId is String && rawSessionId.trim().isEmpty)) {
+      sessionId = 'pv_${DateTime.now().microsecondsSinceEpoch}';
+    } else if (rawSessionId is String && _previewSessionIdRe.hasMatch(rawSessionId.trim())) {
+      sessionId = rawSessionId.trim();
+    } else {
+      return <String, dynamic>{
+        'ok': false,
+        'code': 'invalid_preview_session_id',
+        'previewSessionId': '',
+        'renderMs': sw.elapsedMilliseconds,
+        'consoleLogs': const <Map<String, dynamic>>[],
+        'layoutWarnings': const <String>[],
+        'uiOutline': '',
+        'errors': const <String>['previewSessionId 仅允许字母、数字与 . _ : -，且长度须在 1-64 字符之间'],
+        'previewActive': false,
+        'transient': true,
+      };
+    }
+
+    Map<String, dynamic> failResult(
+      List<String> errors, {
+      String? code,
+      List<Map<String, dynamic>> consoleLogs = const <Map<String, dynamic>>[],
+      List<String> layoutWarnings = const <String>[],
+      String uiOutline = '',
+      int renderedNodeCount = 0,
+      int interactiveCount = 0,
+    }) =>
+        <String, dynamic>{
+          'ok': false,
+          if (code != null) 'code': code,
+          'previewSessionId': sessionId,
+          'renderMs': sw.elapsedMilliseconds,
+          'consoleLogs': consoleLogs,
+          'layoutWarnings': layoutWarnings,
+          'uiOutline': uiOutline,
+          'errors': errors,
+          'renderedNodeCount': renderedNodeCount,
+          'interactiveCount': interactiveCount,
+          'previewActive': false,
+          'transient': true,
+        };
+
+    final rawFiles = payload['files'];
+    if (rawFiles is! Map || rawFiles.isEmpty || rawFiles.length > 256) {
+      return failResult(
+        const <String>['files 必须是非空相对路径映射对象，最多 256 个文件'],
+        code: 'invalid_files',
+      );
+    }
+
+    final files = <String, String>{};
+    final seenLower = <String>{};
+    var totalBytes = 0;
+    for (final entry in rawFiles.entries) {
+      final k = entry.key;
+      final v = entry.value;
+      if (k is! String || !isSafeScriptingPath(k) || v is! String) {
+        return failResult(
+          <String>['非法文件路径或非文本源码：${k.toString()}'],
+          code: 'invalid_files',
+        );
+      }
+      final lower = k.toLowerCase();
+      if (!seenLower.add(lower)) {
+        return failResult(
+          <String>['存在大小写冲突的重复路径：$k'],
+          code: 'duplicate_path',
+        );
+      }
+      final fileBytes = utf8.encode(v).length;
+      if (fileBytes > 2 * 1024 * 1024) {
+        return failResult(
+          <String>['单文件超出 2 MiB 预览上限：$k'],
+          code: 'file_too_large',
+        );
+      }
+      totalBytes += fileBytes;
+      if (totalBytes > 8 * 1024 * 1024) {
+        return failResult(
+          const <String>['预览项目总大小超出 8 MiB 上限'],
+          code: 'payload_too_large',
+        );
+      }
+      files[k] = v;
+    }
+
+    Map<String, dynamic> meta = <String, dynamic>{};
+    if (files.containsKey('script.json')) {
+      try {
+        final decoded = jsonDecode(files['script.json']!);
+        if (decoded is! Map) {
+          return failResult(const <String>['script.json:1:1 应为 JSON 对象'], code: 'invalid_manifest');
+        }
+        meta = Map<String, dynamic>.from(decoded);
+      } catch (e) {
+        return failResult(<String>['script.json: JSON 语法错误 ($e)'], code: 'invalid_manifest');
+      }
+    }
+
+    final rawEntry = payload['entryFile']?.toString().trim() ?? '';
+    final declaredEntry = (meta['entryFile'] ?? meta['entry'])?.toString().trim() ?? '';
+    final resolvedEntry = (rawEntry.isNotEmpty
+            ? rawEntry
+            : (declaredEntry.isNotEmpty ? declaredEntry : 'index.tsx'))
+        .replaceFirst(RegExp(r'^\./'), '');
+
+    if (!isScriptModule(resolvedEntry) ||
+        files[resolvedEntry]?.trim().isNotEmpty != true ||
+        ScriptingPackageImporter.isExtensionOnly(resolvedEntry)) {
+      return failResult(
+        <String>['入口 $resolvedEntry 不存在、为空或仅能作为系统扩展'],
+        code: 'invalid_entry_file',
+      );
+    }
+
+    final errors = <String>[];
+    for (final entry in files.entries) {
+      final path = entry.key;
+      final src = entry.value;
+      final lower = path.toLowerCase();
+      if (src.startsWith('data:') && src.length > 256) continue;
+      if (lower.endsWith('.json') && lower != 'script.json') {
+        try {
+          jsonDecode(src);
+        } catch (e) {
+          errors.add('$path: JSON 语法错误 ($e)');
+        }
+        continue;
+      }
+      if (isScriptModule(lower)) {
+        try {
+          final program = ScriptingParser.parse(src);
+          for (final issue in scriptingDependencyIssues(program, path, files)) {
+            if (issue.missing) {
+              errors.add('$path:${issue.line}:${issue.column} ${issue.message}');
+            }
+          }
+        } catch (e) {
+          errors.add('$path: $e');
+        }
+        final domApi = _bannedDomApiRe.firstMatch(src);
+        if (domApi != null) {
+          errors.add('$path: 不支持的浏览器 DOM API "${domApi.group(1)}"');
+        }
+      }
+    }
+    if (errors.isNotEmpty) {
+      return failResult(errors, code: 'syntax_error');
+    }
+
+    final captureTelemetry = payload['captureTelemetry'] != false;
+    final resetStorage = payload['resetStorage'] == true;
+    final sessionStore = _acquireTransientStorage(sessionId, resetStorage: resetStorage);
+
+    final previewName = (payload['name']?.toString().trim().isNotEmpty == true
+            ? payload['name'].toString().trim()
+            : (meta['name']?.toString().trim().isNotEmpty == true
+                ? meta['name'].toString().trim()
+                : '瞬态热预览'))
+        .toString();
+
+    final transientPkg = GbMiniAppPackage(
+      id: '__transient_preview__$sessionId',
+      name: previewName,
+      subtitle: meta['description']?.toString() ?? '',
+      icon: meta['icon']?.toString() ?? 'sparkles',
+      accent: meta['color']?.toString() ?? 'teal',
+      version: '0.0.0-preview',
+      author: 'Transient Preview',
+      builtIn: false,
+      runtimeKind: GbMiniAppRuntimeKind.scripting,
+      initialPage: 'home',
+      pages: const <String, GbMiniAppPageSpec>{},
+      entryFile: resolvedEntry,
+      files: files,
+      permissions: const <String>[],
+      scriptingMeta: meta,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+
+    final bridge = MiniAppHostBridge(
+      package: transientPkg,
+      validationOnly: true,
+      persistKv: false,
+    );
+    final transientStorageApi = _buildTransientStorageApi(sessionStore);
+    final engine = ScriptingEngine(
+      files: files,
+      entryFile: resolvedEntry,
+      restrictedPreview: true,
+      hostBindingsBuilder: (eng) {
+        final bindings = Map<String, Object?>.of(bridge.buildBindings(eng));
+        bindings['Storage'] = transientStorageApi;
+        bindings['localStorage'] = transientStorageApi;
+        return bindings;
+      },
+    );
+
+    final consoleLogs = <Map<String, dynamic>>[];
+    final layoutWarnings = <String>[];
+    var uiOutline = '';
+    var renderedNodeCount = 0;
+    var interactiveCount = 0;
+    ScriptingVNode? tree;
+
+    try {
+      await engine.start().timeout(runtimeTimeout);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      if (engine.lastError != null && engine.lastError!.trim().isNotEmpty) {
+        errors.add(engine.lastError!.trim());
+      }
+      tree = engine.renderResolvedTree();
+      if (engine.lastError != null &&
+          engine.lastError!.trim().isNotEmpty &&
+          !errors.contains(engine.lastError!.trim())) {
+        errors.add(engine.lastError!.trim());
+      }
+      if (tree != null) {
+        await Future<void>.delayed(Duration.zero);
+        final outlineBuf = StringBuffer();
+        final stats = _walkVNode(tree, outlineBuf, 0, maxLines: 28);
+        renderedNodeCount = stats.nodes;
+        interactiveCount = stats.interactive;
+        if (captureTelemetry) {
+          uiOutline = outlineBuf.toString().trimRight();
+          _collectPreviewLayoutWarnings(tree, layoutWarnings);
+        }
+      } else {
+        errors.add('入口文件未呈现任何视图树（请调用 Navigation.present(<App />) 或 export default function App()）');
+      }
+
+      final entries = engine.consoleEntries;
+      for (final log in entries) {
+        if (log.level == 'error' && log.message.trim().isNotEmpty) {
+          final errText = log.message.trim();
+          if (!errors.contains(errText)) errors.add(errText);
+        }
+      }
+      if (captureTelemetry && entries.isNotEmpty) {
+        final start = math.max(0, entries.length - maxTransientConsoleLogs);
+        for (var i = start; i < entries.length; i++) {
+          final entry = entries[i];
+          final msg = entry.message.length > 400
+              ? '${entry.message.substring(0, 400)}…'
+              : entry.message;
+          consoleLogs.add(<String, dynamic>{
+            'level': entry.level,
+            'message': msg,
+            'timestampMs': entry.timestampMs,
+          });
+        }
+      }
+    } on TimeoutException {
+      errors.add('瞬态预览启动超时（>${runtimeTimeout.inSeconds}s），可能存在死循环或阻塞调用');
+    } catch (e) {
+      errors.add(e.toString());
+    } finally {
+      engine.dispose();
+      bridge.dispose();
+    }
+
+    final ok = errors.isEmpty && tree != null;
+    return <String, dynamic>{
+      'ok': ok,
+      'previewSessionId': sessionId,
+      'renderMs': sw.elapsedMilliseconds,
+      'consoleLogs': consoleLogs,
+      'layoutWarnings': layoutWarnings,
+      'uiOutline': uiOutline,
+      'errors': errors,
+      'renderedNodeCount': renderedNodeCount,
+      'interactiveCount': interactiveCount,
+      'previewActive': ok,
+      'transient': true,
+    };
+  }
 
   /// Executes the full 3-stage headless test suite on [package] (optionally overriding [files]).
   static Future<GbMiniAppTestReport> runFullSuite(
@@ -974,7 +1426,7 @@ class GbMiniAppTestRunner {
       return {'ok': false, 'saved': false, 'retryable': false, 'error': '对话已变化，未继续操作'};
     }
     final targetId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
-    if (op != 'list' && op != 'call_skill' && targetId.startsWith(GbMiniAppRegistry.importPrefix)) {
+    if (op != 'list' && op != 'call_skill' && op != 'preview_push' && targetId.startsWith(GbMiniAppRegistry.importPrefix)) {
       return {'ok': false, 'saved': false, 'retryable': false, 'error': '外部副本需由你在工坊内预览；不会自动读取、修改或运行'};
     }
     switch (op) {
@@ -1140,6 +1592,9 @@ class GbMiniAppTestRunner {
           editScope: editScope,
           stillCurrent: stillCurrent,
         );
+
+      case 'preview_push':
+        return runTransientPreviewPush(payload);
 
       default:
         return <String, dynamic>{'ok': false, 'error': '不支持的 miniapp RPC 操作: $op'};

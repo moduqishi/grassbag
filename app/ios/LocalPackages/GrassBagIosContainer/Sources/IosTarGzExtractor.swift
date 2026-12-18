@@ -205,7 +205,7 @@ public enum IosRuntimeDownloadPolicy {
     guard !filename.isEmpty else { return [] }
     let repo = ((manifest["githubRepo"] as? String) ?? "moduqishi/grassbag")
       .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let tag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r1")
+    let tag = ((manifest["runtimeTag"] as? String) ?? "ios-runtime-arm64-r2")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let directUrl = "https://github.com/\(repo)/releases/download/\(tag)/\(filename)"
 

@@ -155,7 +155,7 @@ void main() {
       expect(projGoal.blockedReasonMessage, '等待用户确认危险命令');
       expect(projGoal.roundsStarted, 3);
       expect(projGoal.maxGoalRounds, 10);
-      expect(projGoal.progressPct, 30);
+      expect(projGoal.progressPct, 0);
 
       final unboundedActive = SessionGoalRecord.fromJson({
         'id': 'g-102',

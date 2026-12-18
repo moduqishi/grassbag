@@ -122,7 +122,7 @@ void main() {
       await tapInlineImage(tester);
       await waitFrame(tester, 6);
       final privateWidgets = find.byType(Image).evaluate().length;
-      print(
+      debugPrint(
           'INLINE ${platform.name}: ordinary cache survives=${cache.statusForKey(key).keepAlive} '
           'private ImageProviders=$privateWidgets cache delta=${cache.currentSize - warmed}');
       expect(find.text('临时图片预览'), findsOneWidget);

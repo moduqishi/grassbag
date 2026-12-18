@@ -1,6 +1,7 @@
-import 'package:gbridge_client/gbridge_client.dart' show NormalizedTurn, ToolStep;
+import 'dart:io';
 
-import '../lib/state/phone_turn_ownership.dart';
+import 'package:gbridge_client/gbridge_client.dart' show NormalizedTurn, ToolStep;
+import 'package:grassbag/state/phone_turn_ownership.dart';
 
 /// Run from app: dart tool/android_phone_directory_completion_test.dart.
 void main() {
@@ -41,5 +42,5 @@ void main() {
       );
     }
   }
-  print('PASS: ${cases.length} phone-directory ownership checks');
+  stdout.writeln('PASS: ${cases.length} phone-directory ownership checks');
 }

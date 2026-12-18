@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1419,7 +1418,7 @@ void main() {
     await _pump(tester);
     await _type(tester);
     expect(_primary(_download).hitTestable(), findsOneWidget);
-    expect(find.textContaining('不进历史'), findsWidgets);
+    expect(find.textContaining('不进聊天列表'), findsWidgets);
     expect(find.byKey(_draftFailure), findsNothing);
     expect(ctrl.activeDraftScope, isNull);
     expect(ctrl.getComposerDraftForActiveHost(), '检查这份布局');

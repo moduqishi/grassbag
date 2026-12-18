@@ -190,11 +190,13 @@ class _SearchableProviderCredentialsBodyState
           providerCredentials: s.providerCredentials,
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
+          kernel: s.kernel,
         ),
       ),
     );
     final st = ref.read(appProvider);
     final t = GrassBagTokens.of(context);
+    final kernelName = st.kernel.descriptor.effectiveShortName;
     final q = _query.trim().toLowerCase();
     final sorted = List<ProviderCredentialItem>.of(st.providerCredentials)
       ..sort((a, b) => (b.configured ? 1 : 0) - (a.configured ? 1 : 0));
@@ -253,7 +255,7 @@ class _SearchableProviderCredentialsBodyState
                 children: [
                   Text(
                     st.providerCredentials.isEmpty
-                        ? '暂未获取到渠道列表，请确认 DSH 主机已连接'
+                        ? '暂未获取到渠道列表，请确认 $kernelName 主机已连接'
                         : '未找到匹配「$_query」的渠道',
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 13, color: t.text3),
@@ -551,8 +553,9 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
 void showCreatePresetSheet(BuildContext context, WidgetRef ref) {
   final state = ref.read(appProvider);
   if (!state.isDshConnected) {
+    final kernelName = state.kernel.descriptor.effectiveShortName;
     ref.read(appProvider.notifier).showToast(
-          '请先连接到运行中的 DSH 主机后再创建或管理角色预设',
+          '请先连接到运行中的 $kernelName 主机后再创建或管理角色预设',
           tone: ToastTone.warn,
         );
     return;

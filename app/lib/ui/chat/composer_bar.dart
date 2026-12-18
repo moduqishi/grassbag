@@ -5266,7 +5266,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             _pickedReferences.clear();
           });
         } else {
-          ctrl.showToast('本机 DSH 引擎正在启动中，已保留输入内容…', tone: ToastTone.info);
+          final kernelName = appSnapshot.kernel.descriptor.effectiveShortName;
+          ctrl.showToast('本机 $kernelName 引擎正在启动中，已保留输入内容…', tone: ToastTone.info);
         }
         return;
       }
@@ -5284,7 +5285,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         );
         return;
       }
-      ctrl.showToast('正在启动本机 DSH 引擎，已保留输入内容…', tone: ToastTone.info);
+      final kernelName = appSnapshot.kernel.descriptor.effectiveShortName;
+      ctrl.showToast('正在启动本机 $kernelName 引擎，已保留输入内容…', tone: ToastTone.info);
       unawaited(ctrl.restartLocalEngine());
       return;
     }
@@ -5898,6 +5900,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             hostNeedsAuth: host.needsAuth,
             routableProvidersCount: s.routableProviders.length,
             offlineUnsentNotice: s.offlineUnsentNotice,
+            kernelShortName: s.kernel.descriptor.effectiveShortName,
+            kernelAccountName: s.kernel.descriptor.effectiveAccountDisplayName,
           );
         },
       ),
@@ -6235,7 +6239,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 : (isHostNeedsAuth
                     ? '请点击下方「待授权」完成授权…'
                     : (needsModelConfig
-                        ? '登录 DeepSeek 或添加 API Key 后即可对话…'
+                        ? '登录 ${state.kernelAccountName} 或添加 API Key 后即可对话…'
                         : (_activeQuote != null
                             ? '输入你对引用内容的提问…'
                             : (state.pendingAttachments.isNotEmpty
@@ -6786,7 +6790,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       Padding(
                                                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                                                         child: Text(
-                                                          '未匹配到内置快捷指令，直接发送将交给 DSH 执行',
+                                                          '未匹配到内置快捷指令，直接发送将交给 ${state.kernelShortName} 执行',
                                                           style: TextStyle(fontSize: 12, color: t.text3),
                                                         ),
                                                       )

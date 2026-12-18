@@ -258,10 +258,15 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
               onWebResourceError: (err) {
                 if (err.isForMainFrame == false) return;
                 if (mounted) {
+                  final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
                   setState(() {
                     _loading = false;
                     _loadProgress = 0;
-                    _loadError = _localizeWebError(err.description, err.errorCode);
+                    _loadError = _localizeWebError(
+                      err.description,
+                      err.errorCode,
+                      kernelName: kernelName,
+                    );
                   });
                 }
               },
@@ -348,10 +353,12 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         if (ticketUrl != null && ticketUrl.isNotEmpty) {
           urlToOpen = ticketUrl;
         } else {
+          final kernelDesc = ref.read(appProvider).kernel.descriptor;
           setState(() {
             _loading = false;
             _resolvedUrl = _fallbackUrl;
-            _loadError = '免登票据签发失败，请确认当前主机已启用 DSH Web 服务（桌面端需运行 dsh web；手机端会自动切换 WebUI 模式）后点击重试。';
+            _loadError =
+                '免登票据签发失败，请确认当前主机已启用 ${kernelDesc.effectiveShortName} Web 服务（桌面端需运行 ${kernelDesc.cliWebCommand}；手机端会自动切换 WebUI 模式）后点击重试。';
           });
           return;
         }
@@ -437,8 +444,9 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
       opened = await GrassBagNativeBridge.instance.openExternalUrl(urlToOpen);
     }
     if (!mounted) return;
+    final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
     ref.read(appProvider.notifier).showToast(
-          opened ? '已在系统浏览器打开 DSH 官方网页版' : '无法调起外部浏览器，请长按地址复制打开',
+          opened ? '已在系统浏览器打开 $kernelName 官方网页版' : '无法调起外部浏览器，请长按地址复制打开',
           tone: opened ? ToastTone.ok : ToastTone.warn,
         );
   }
@@ -560,10 +568,14 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         );
   }
 
-  static String _localizeWebError(String description, int errorCode) {
+  static String _localizeWebError(
+    String description,
+    int errorCode, {
+    String kernelName = '服务核心',
+  }) {
     final upper = description.toUpperCase();
     if (upper.contains('ERR_CONNECTION_REFUSED')) {
-      return '目标主机拒绝连接，请确认 DSH 网页服务正在运行。';
+      return '目标主机拒绝连接，请确认 $kernelName 网页服务正在运行。';
     }
     if (upper.contains('ERR_NAME_NOT_RESOLVED')) {
       return '无法解析主机域名，请检查网络连接或主机地址。';
@@ -641,6 +653,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           activeHostId: s.activeHostId,
           connectionPhase: s.connectionPhase,
           hosts: s.hosts,
+          kernel: s.kernel,
         ),
       ),
     );
@@ -871,6 +884,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
   }
 
   Widget _buildWebSurface(GrassBagTokens t) {
+    final kernelName = ref.read(appProvider).kernel.descriptor.effectiveShortName;
     if (_webController != null) {
       return WebViewWidget(controller: _webController!);
     }
@@ -882,7 +896,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
             children: [
               GrassBagActivityIndicator(radius: 12, color: t.primary),
               const SizedBox(height: 12),
-              Text('正在加载 DSH 网页版…', style: TextStyle(fontSize: 13, color: t.text2)),
+              Text('正在加载 $kernelName 网页版…', style: TextStyle(fontSize: 13, color: t.text2)),
             ],
           ),
         );
@@ -959,7 +973,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
               ),
               const SizedBox(height: 12),
               Text(
-                '官方 DSH 网页界面',
+                '官方 $kernelName 网页界面',
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,

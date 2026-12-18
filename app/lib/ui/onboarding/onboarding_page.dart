@@ -979,8 +979,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final notice = _engineNotice(
       localStep, rt, activeHost, liveConnection, checking: checking,
     );
+    final isIosLightweight = _isIosDevice && rt.executorMode == 'nodemobile-only';
     final launcherDisplay = _isIosDevice
-        ? 'iSH + NodeMobile 双层架构'
+        ? (isIosLightweight ? 'NodeMobile 轻量运行架构' : 'iSH + NodeMobile 双层架构')
         : (rt.executorMode.startsWith('proot') ? '标准兼容内核' : '高速原生内核');
     final localInstalled = _isMobileContainerDevice && rt.initialized;
     final localStopped = localStep == _LocalStep.stopped;
@@ -1000,7 +1001,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           ? (localReady ? '引擎运行中' : '已安装')
           : (isRemoteThin
               ? rt.runtimeDownloadSummary
-              : (_isIosDevice ? '内置 Alpine' : '内置 Ubuntu')),
+              : (_isIosDevice
+                  ? (isIosLightweight ? '内置本机引擎' : '内置 Alpine')
+                  : '内置 Ubuntu')),
     };
 
     return SingleChildScrollView(

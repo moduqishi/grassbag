@@ -4965,6 +4965,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final macCatalog = appState.macDshCatalog;
       final isAndroidOnlyLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
       final isIosLocal = !kIsWeb && GrassBagNativeBridge.instance.isIosNative;
+      final isIosLightweight = isIosLocal && rt.executorMode == 'nodemobile-only';
       final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.supportsMobileContainer;
       final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
       final progressStage = appState.runtimeProgressStage;
@@ -5475,7 +5476,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   iconSize: 16,
                 ),
                 title: Text(
-                  isAndroidLocal ? 'Linux 容器环境' : '宿主机运行环境',
+                  isIosLightweight
+                      ? '本机轻量运行环境'
+                      : (isAndroidLocal ? 'Linux 容器环境' : '宿主机运行环境'),
                   style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                 ),
                 subtitle: Text(containerDisplay),
@@ -5669,8 +5672,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       iconSize: 16,
                     ),
                     title: const Text('运行架构'),
-                    subtitle: Text('NodeMobile 运行 $kernelShortName，iSH 运行终端'),
-                    trailing: Text('iSH + NodeMobile', style: TextStyle(fontSize: 12, color: t.text3)),
+                    subtitle: Text(
+                      isIosLightweight
+                          ? 'NodeMobile 轻量运行 $kernelShortName'
+                          : 'NodeMobile 运行 $kernelShortName，iSH 运行终端',
+                    ),
+                    trailing: Text(
+                      isIosLightweight ? 'NodeMobile 24' : 'iSH + NodeMobile',
+                      style: TextStyle(fontSize: 12, color: t.text3),
+                    ),
                   )
                 else
                 GrassBagListTile(
@@ -5890,7 +5900,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   subtitle: Text(
                     containerMaintenanceBlocked
                         ? '正在更新 $kernelShortName，更新结束后可校验或修复'
-                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? '容器已就绪，点击可原地校验完整性' : (!rt.hasBundledRuntimePayloads ? '${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + $kernelShortName（${rt.runtimeDownloadSummary}）' : '离线解压 ${isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24'} + $kernelShortName')}',
+                        : '系统分区 ${rt.activeSlot} · ${rt.initialized ? (isIosLightweight ? '本机引擎已就绪，点击可原地校验完整性' : '容器已就绪，点击可原地校验完整性') : (!rt.hasBundledRuntimePayloads ? '${isIosLightweight ? 'NodeMobile 24（轻量模式）' : (isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24')} + $kernelShortName（${rt.runtimeDownloadSummary}）' : '离线解压 ${isIosLightweight ? 'NodeMobile 24（轻量模式）' : (isIosLocal ? 'Alpine 3.21 + NodeMobile 24' : 'Ubuntu 24.04.5 + Node 24')} + $kernelShortName')}',
                   ),
                   trailing: _SmallPill(
                     label: rt.initialized
@@ -5924,10 +5934,12 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 16,
                   ),
-                  title: const Text('保留 /root 重建容器'),
+                  title: Text(isIosLightweight ? '保留 /root 重建本机引擎' : '保留 /root 重建容器'),
                   subtitle: Text(containerMaintenanceBlocked
                       ? '$kernelShortName 更新中，稍后可重建'
-                      : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 资料'),
+                      : (isIosLightweight
+                          ? '重装本机引擎，保留 /root 资料'
+                          : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 资料')),
                   showChevron: !containerMaintenanceBlocked,
                   onTap: containerMaintenanceBlocked ? null : () async {
                     if (_confirmingRebuild) return;
@@ -5972,6 +5984,33 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               header: '容器工具链',
               dividerIndent: 56,
               children: [
+                if (isIosLightweight)
+                  GrassBagListTile(
+                    key: const ValueKey('settings-lightweight-toolchain-notice'),
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.desktopcomputer,
+                      color: t.primary,
+                      size: 32,
+                      iconSize: 15,
+                    ),
+                    title: Text(
+                      '轻量模式说明',
+                      style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                    ),
+                    subtitle: const Text(
+                      '当前为轻量模式（未启用 iSH），如需完整 Linux 终端与命令行工具请连接配对 Mac/Linux 主机',
+                    ),
+                    trailing: GrassBagSecondaryGlassButton(
+                      key: const ValueKey('settings-lightweight-connect-host-btn'),
+                      label: '连接主机',
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      tier: tier,
+                      insideGlass: true,
+                      onTap: () => showHostQuickSheet(context, ref),
+                    ),
+                  )
+                else
                 for (final tk in appState.containerToolkits)
                   GrassBagListTile(
                     leading: tk.installing

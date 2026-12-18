@@ -10411,7 +10411,9 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
 }
 
 Future<bool> _confirmContainerRebuild(BuildContext context, NativeRuntimeStatus rt) {
-  final distro = GrassBagNativeBridge.instance.isIosNative ? 'Alpine' : 'Ubuntu';
+  final isIosLocal = GrassBagNativeBridge.instance.isIosNative;
+  final isIosLightweight = isIosLocal && rt.executorMode == 'nodemobile-only';
+  final distro = isIosLightweight ? '本机引擎' : (isIosLocal ? 'Alpine' : 'Ubuntu');
   final download = switch (rt.runtimeDelivery) {
     'bundled' => '从安装包重建，无需下载。',
     'verified-cache' => '本地安装包已校验，无需下载。',
@@ -10419,11 +10421,17 @@ Future<bool> _confirmContainerRebuild(BuildContext context, NativeRuntimeStatus 
     _ when rt.hasPartialDownload => '还需下载约 ${rt.formattedDownloadSize}。缓存校验失败时可能需要重新下载。',
     _ => '预计下载约 ${rt.formattedDownloadSize}。',
   };
+  final stopScope = isIosLightweight
+      ? '将停止引擎并重建 $distro'
+      : '将停止引擎、关闭终端并重建 $distro';
+  final otherChangesNote = isIosLightweight
+      ? '运行时缓存和其他临时改动可能丢失。'
+      : '容器内其他位置的改动可能丢失。';
   return showGrassBagConfirmDialog(
     context,
-    title: '保留 /root 重建容器？',
-    message: '将停止引擎、关闭终端并重建 $distro。/root 下的项目、密钥和对话会保留，'
-        '容器内其他位置的改动可能丢失。\n\n$download${rt.isMeteredNetwork ? '当前网络按流量计费。' : ''}',
+    title: isIosLightweight ? '保留 /root 重建本机引擎？' : '保留 /root 重建容器？',
+    message: '$stopScope。/root 下的项目、密钥和对话会保留，'
+        '$otherChangesNote\n\n$download${rt.isMeteredNetwork ? '当前网络按流量计费。' : ''}',
     confirmLabel: '开始重建',
     isDestructive: true,
   );
@@ -10501,11 +10509,14 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
       final amount = rt.formattedDownloadSize.isEmpty
           ? '下载量暂无法确认'
           : '${rt.hasPartialDownload ? '还需' : '预计'}下载约 ${rt.formattedDownloadSize}';
-      final distro = native.isIosNative ? 'Alpine' : 'Ubuntu';
       final kernelShortName = ref.read(appProvider).kernel.kernelShortName;
+      final isIosLightweight = native.isIosNative && rt.executorMode == 'nodemobile-only';
+      final envSummary = isIosLightweight
+          ? 'NodeMobile 运行环境（轻量模式）和 $kernelShortName'
+          : '${native.isIosNative ? 'Alpine' : 'Ubuntu'}、Node 24 和 $kernelShortName';
       final detail = cached
           ? '先校验已缓存的安装包。校验失败时会重新下载受影响的文件。'
-          : '本机环境包含 $distro、Node 24 和 $kernelShortName。$amount，支持断点续传。';
+          : '本机环境包含 $envSummary。$amount，支持断点续传。';
       final ok = await showGrassBagConfirmDialog(
         context,
         title: title,

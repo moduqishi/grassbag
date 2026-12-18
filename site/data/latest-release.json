@@ -1,17 +1,21 @@
 {
   "schemaVersion": 1,
   "repo": "moduqishi/grassbag",
-  "generatedAt": "2026-12-18T18:06:05.041Z",
+  "generatedAt": "2026-12-18T18:36:36.348Z",
   "source": "github-api",
   "release": {
-    "tagName": "v2.2.2",
-    "version": "2.2.2",
-    "name": "GrassBag v2.2.2",
-    "publishedAt": "2026-12-18T16:30:46Z",
-    "htmlUrl": "https://github.com/moduqishi/grassbag/releases/tag/v2.2.2",
+    "tagName": "v2.2.4",
+    "version": "2.2.4",
+    "name": "GrassBag v2.2.4",
+    "publishedAt": "2026-12-18T18:33:45Z",
+    "htmlUrl": "https://github.com/moduqishi/grassbag/releases/tag/v2.2.4",
     "releasesUrl": "https://github.com/moduqishi/grassbag/releases",
     "highlights": [
-      "AI 主导小程序 3 步极简创建引导流、5 大风格微缩选择器与独立 App 启动转场 (M3-A) (#159)"
+      "Apple iPadOS 27 悬浮液态玻璃侧边栏与自适应景深页面转场引擎 (#163)",
+      "阶段二 A 提交合规审计的 ios-runtime-arm64-r2 锁与校验凭据 (#191)",
+      "ci(quality-gate): 补齐 R6/R7 阶段 11 项核心离线 Flutter 回归单测套件 (R7-C1) (#197)",
+      "修复 LayoutOverflowCapture 链式恢复、Sheet 背景状态保活与热预览 theme/预算 (R7-A3) (#192)",
+      "修复液态玻璃空闲抓帧死循环、纹理 UAF、按压光晕与 SW 版本一致性 (R7-A2) (#189)"
     ]
   },
   "platforms": {
@@ -21,11 +25,11 @@
       "arch": "ARM64 (arm64-v8a)",
       "format": "APK",
       "requirement": "Android 8.0+ · 内置本机 Ubuntu DSH 容器",
-      "fileName": "grassbag-v2.2.2+213-arm64-v8a.apk",
-      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-arm64-v8a.apk",
-      "sizeBytes": 46777868,
-      "sizeLabel": "44.6 MB",
-      "sha256": "9cbde099434eab9c0d712b00da5dce9ea815a7b1c1c5269c7c3174cc9db132d3"
+      "fileName": "grassbag-v2.2.4+215-arm64-v8a.apk",
+      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-arm64-v8a.apk",
+      "sizeBytes": 47067202,
+      "sizeLabel": "44.9 MB",
+      "sha256": "48a55eeb6e72928c05942077f763e6d8093daa0ed978c441322e18c7c318ede1"
     },
     "macos": {
       "id": "macos",
@@ -33,11 +37,11 @@
       "arch": "Apple Silicon (arm64)",
       "format": "ZIP",
       "requirement": "macOS 12+ · 原生 Swift 液态玻璃桌面端",
-      "fileName": "grassbag-v2.2.2+213-macos-arm64.zip",
-      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-macos-arm64.zip",
-      "sizeBytes": 16916522,
-      "sizeLabel": "16.1 MB",
-      "sha256": "d25c3fa9d94840f3987b7f01335dae0cb2af575d8a783b74c11655b98e1a1487"
+      "fileName": "grassbag-v2.2.4+215-macos-arm64.zip",
+      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-macos-arm64.zip",
+      "sizeBytes": 17202495,
+      "sizeLabel": "16.4 MB",
+      "sha256": "1c0368b022fc628b3235cd381ea5341920b128a4588b0e1abe52f506a530adb0"
     },
     "ios": {
       "id": "ios",
@@ -45,29 +49,29 @@
       "arch": "arm64 (未签名 IPA)",
       "format": "IPA",
       "requirement": "iOS / iPadOS 15+ 远程 · 17+ 本机容器（需自签）",
-      "fileName": "grassbag-v2.2.2+213-ios-ipados-unsigned.ipa",
-      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.2/grassbag-v2.2.2%2B213-ios-ipados-unsigned.ipa",
-      "sizeBytes": 35728058,
-      "sizeLabel": "34.1 MB",
-      "sha256": "c59216bd49e59c24228b871b4635f0fd50bea9d220046cb9c106fe63461dc165"
+      "fileName": "grassbag-v2.2.4+215-ios-ipados-unsigned.ipa",
+      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.4/grassbag-v2.2.4%2B215-ios-ipados-unsigned.ipa",
+      "sizeBytes": 179522466,
+      "sizeLabel": "171.2 MB",
+      "sha256": "ccbd05e1d7359cfdccd10d9b7ccdd78fbbf761358cbc7679dd31e14d6361cc98"
     }
   },
   "extras": {
     "gbridge": {
       "label": "DSH GBridge 电脑端连接插件",
       "fileName": "dsh-gbridge.tgz",
-      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.2/dsh-gbridge.tgz",
-      "sizeBytes": 436679,
-      "sizeLabel": "426 KB",
-      "sha256": "30d9125fd527b13934fdb40ae2607c492e115256bcd35a6e1dcc32099953e8f3"
+      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.4/dsh-gbridge.tgz",
+      "sizeBytes": 444562,
+      "sizeLabel": "434 KB",
+      "sha256": "e508e8cdc0967371f26c60b58cd4df8a94bf8f256804044badeab117d45ce056"
     },
     "checksums": {
       "label": "SHA256SUMS.txt 校验文件",
       "fileName": "SHA256SUMS.txt",
-      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.2/SHA256SUMS.txt",
+      "downloadUrl": "https://github.com/moduqishi/grassbag/releases/download/v2.2.4/SHA256SUMS.txt",
       "sizeBytes": 394,
       "sizeLabel": "394 B",
-      "sha256": "5a1acbffb25a6184f08d381cd55fbe43bdbd6a248b671605e3a5f74755094c8c"
+      "sha256": "db075272487d7e7613cb84b0c16b902b7cf924b1a7092caa4e0f5c3143ca3c78"
     }
   }
 }

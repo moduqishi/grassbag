@@ -633,12 +633,12 @@ class ChatEmptyState extends ConsumerWidget {
                             children: [
                               Text(
                                 isIosOrIpad
-                                    ? '尚未连接远程电脑主机'
+                                    ? '未连接远程电脑'
                                     : (localNeedsAuth
-                                        ? '已发现本机 DSH Desktop · 待授权'
+                                        ? '本机 DSH 待授权'
                                         : (GrassBagAppleNativeUi.isMacOs
-                                            ? '未检测到本机 Mac DSH 服务'
-                                            : '未连接到本机 DSH 服务')),
+                                            ? '未检测到本机 DSH'
+                                            : '未连接本机 DSH')),
                                 style: TextStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w600,
@@ -648,10 +648,10 @@ class ChatEmptyState extends ConsumerWidget {
                               const SizedBox(height: 2),
                               Text(
                                 isIosOrIpad
-                                    ? '扫码或粘贴电脑端连接链接，即可连接 Mac / Windows / Linux'
+                                    ? '扫码或粘贴连接链接即可接入'
                                     : (localNeedsAuth
-                                        ? '粘贴 DSH Desktop 连接令牌或网页授权一次后即可自动免密连接'
-                                        : '请先启动 DSH Desktop 或 dsh web，或切换至其他远程主机'),
+                                        ? '完成一次授权后即可自动连接'
+                                        : '请启动 DSH，或切换其他主机'),
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
@@ -710,7 +710,7 @@ class ChatEmptyState extends ConsumerWidget {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '尚未配置可用模型渠道',
+                                '未配置模型',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -722,8 +722,8 @@ class ChatEmptyState extends ConsumerWidget {
                               const SizedBox(height: 2),
                               Text(
                                 state.routableProvidersCount > 0
-                                    ? '已配置模型渠道，但当前未启用可用模型，请前往模型设置检查或开启'
-                                    : '一键登录 DeepSeek 账号，或添加常用 API Key / 中转站即可开始对话',
+                                    ? '已配置渠道，但尚未启用模型'
+                                    : '登录 DeepSeek 或添加 API Key 后开始对话',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
@@ -1218,11 +1218,11 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final title = needsAuth
-        ? '「$hostName」需要完成一次授权'
-        : (isTls ? '「$hostName」证书未受信任' : '远程主机「$hostName」暂未连接');
+        ? '「$hostName」需要授权'
+        : (isTls ? '「$hostName」证书未受信任' : '「$hostName」未连接');
     final sub = needsAuth
-        ? '已连通目标设备，粘贴一次启动链接或网页登录后 30 天免填'
-        : (isTls ? '检测到自签名 HTTPS 证书，信任后可立即恢复连接' : '可点击重试连接，或查看桌面端免命令引导 / 切换主机');
+        ? '粘贴链接或网页登录后自动保持连接'
+        : (isTls ? '信任自签名证书后可继续连接' : '请重试，或查看连接引导');
     final primaryLabel = needsAuth ? '去授权' : (isTls ? '信任证书' : '重试连接');
     return GrassBagCard(
       borderRadius: 22,
@@ -1336,17 +1336,17 @@ class _LocalRuntimeBanner extends StatelessWidget {
             : (rt.isMeteredNetwork ? '按流量计费' : '支持断点续传');
         subtitle = '${rt.runtimeDownloadSummary} · $note\nUbuntu 24.04 · Node 24 · ${rt.bootstrapCoreLabel}';
       } else {
-        title = '本机运行环境待部署';
-        subtitle = '已内置 Ubuntu 24.04、Node 24 和 ${rt.bootstrapCoreLabel}，无需下载';
+        title = '本机环境待部署';
+        subtitle = '已内置运行环境，无需下载';
       }
     } else if (hasErr) {
       final error = rt.engineError?.trim().isNotEmpty == true
           ? rt.engineError!.trim()
           : fallbackError?.trim();
-      title = rt.engineRunning ? '本机引擎已启动，连接中断' : '本机 DSH 引擎启动异常';
-      subtitle = error?.isNotEmpty == true ? error! : '请重试或查看引擎日志';
+      title = rt.engineRunning ? '本机引擎连接中断' : '本机引擎启动异常';
+      subtitle = error?.isNotEmpty == true ? error! : '请重试或查看日志';
     } else {
-      title = '本机容器已就绪，引擎未启动';
+      title = '本机引擎未启动';
       subtitle = '启动后即可使用本机工作区';
     }
     final scaler = MediaQuery.textScalerOf(context);

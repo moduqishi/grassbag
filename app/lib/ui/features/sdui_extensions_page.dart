@@ -156,8 +156,8 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                           GrassBagStatusBanner(
                             tone: GrassBagBannerTone.warn,
                             icon: CupertinoIcons.wifi_exclamationmark,
-                            title: '未连接到 DSH 主机',
-                            message: '扩展诊断面板数据实时来源于已连接的 DSH 主机，恢复连接后自动加载。',
+                            title: '未连接主机',
+                            message: '恢复连接后自动加载扩展面板。',
                             borderRadius: 18,
                             padding: const EdgeInsets.all(12),
                             trailing: GrassBagSecondaryGlassButton(
@@ -247,10 +247,10 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                     )
                                   : GrassBagEmptyStateCard(
                                       icon: CupertinoIcons.square_grid_2x2,
-                                      title: surfaces.isNotEmpty ? '加载该面板失败' : '暂无可用扩展面板',
+                                      title: surfaces.isNotEmpty ? '加载面板失败' : '暂无扩展面板',
                                       subtitle: surfaces.isNotEmpty
-                                          ? '未能拉取当前扩展面板视图，请点击下方重新加载'
-                                          : '当已连接的 DSH 主机注册扩展面板时会在此自动渲染',
+                                          ? '请点击下方重新加载'
+                                          : '主机注册扩展面板后会在此显示',
                                       actionLabel: '重新加载',
                                       actionIcon: CupertinoIcons.refresh,
                                       tier: state.glassTier,

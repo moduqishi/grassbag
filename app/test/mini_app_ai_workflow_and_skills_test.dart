@@ -644,7 +644,7 @@ Navigation.present(
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(tester.takeException(), isNull);
-      expect(find.text('小程序 AI 技能中心'), findsOneWidget);
+      expect(find.text('小程序 AI 技能'), findsOneWidget);
       expect(find.textContaining('获取周冲刺评分汇总'), findsOneWidget);
       expect(find.byType(CupertinoSwitch), findsNothing);
       expect(find.byType(GrassBagGlassSwitch), findsWidgets);

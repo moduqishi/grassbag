@@ -113,14 +113,14 @@ class _JobsPageState extends ConsumerState<JobsPage> {
     showGrassBagSheet<void>(
       context,
       title: '启动后台命令',
-      subtitle: '将通过当前对话的助手在工作区后台执行命令并收集输出',
+      subtitle: '在当前工作区后台执行并收集输出',
       onWillDismiss: () async {
         if (!hasDraft || !context.mounted) return true;
         return showGrassBagConfirmDialog(
           context,
           title: '放弃已输入的命令？',
-          message: '关闭后当前命令行输入内容将不会保留。',
-          confirmLabel: '放弃并关闭',
+          message: '关闭后已输入的内容将会丢失。',
+          confirmLabel: '放弃',
           isDestructive: true,
         );
       },
@@ -215,8 +215,8 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                     child: GrassBagStatusBanner(
                                       tone: GrassBagBannerTone.warn,
                                       icon: CupertinoIcons.wifi_exclamationmark,
-                                      title: '未连接到 DSH 主机',
-                                      message: '后台任务运行在已连接的 DSH 主机上，恢复连接后自动同步日志与进程状态。',
+                                      title: '未连接主机',
+                                      message: '恢复连接后自动同步后台任务与日志。',
                                       borderRadius: 18,
                                       padding: const EdgeInsets.all(12),
                                       trailing: GrassBagSecondaryGlassButton(

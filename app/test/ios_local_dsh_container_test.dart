@@ -350,7 +350,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('本机独立 Linux 运行环境'), findsOneWidget);
+    expect(find.text('本机运行环境'), findsOneWidget);
 
     // Advance to Step 1 (Mode selector)
     await tester.tap(find.text('开始配置'));
@@ -361,7 +361,7 @@ void main() {
     expect(find.text('本机 DSH 环境'), findsOneWidget);
 
     // Advance to Step 2 (Readiness hub) -> must NOT render Android Accessibility / Overlay tiles
-    await tester.tap(find.text('稍后配置，继续下一步'));
+    await tester.tap(find.text('稍后配置'));
     await tester.pumpAndSettle();
 
     expect(find.text('无障碍屏幕操控'), findsNothing);
@@ -402,10 +402,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('双层容器运行架构'), findsOneWidget);
-    expect(find.text('系统「文件」App 共享工作区'), findsOneWidget);
+    expect(find.text('运行架构'), findsOneWidget);
+    expect(find.text('「文件」共享目录'), findsOneWidget);
     expect(find.text('保留 /root 重建容器'), findsOneWidget);
-    expect(find.text('容器工具链扩展市场'), findsOneWidget);
+    expect(find.text('容器工具链'), findsOneWidget);
 
     // Android-only container items must stay hidden on iOS/iPadOS
     expect(find.text('容器启动器模式'), findsNothing);

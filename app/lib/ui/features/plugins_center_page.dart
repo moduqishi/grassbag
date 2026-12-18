@@ -102,8 +102,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
   void _openCustomInstallSheet(BuildContext context) {
     showGrassBagSheet<void>(
       context,
-      title: '从包名 / Git / 本地路径安装',
-      subtitle: '支持 npm 包名、Git 仓库 URL、本地目录或 .tgz，支持安装前清单预检与镜像源选择',
+      title: '安装插件',
+      subtitle: '支持 npm 包名、Git 地址、本地目录或 .tgz',
       icon: CupertinoIcons.cloud_download_fill,
       preferredHeight: 540,
       bodyBuilder: (sheetCtx) => const _CustomInstallPluginBody(),
@@ -114,7 +114,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     showGrassBagSheet<void>(
       context,
       title: '运行时插件清单',
-      subtitle: '来自 DSH pluginInventory/list 的实时已加载模块',
+      subtitle: '当前主机已加载模块',
       icon: CupertinoIcons.list_bullet_indent,
       preferredHeight: 540,
       bodyBuilder: (sheetCtx) => const _PluginInventorySheetBody(),
@@ -124,8 +124,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
   void _openMarketIndexesSheet(BuildContext context) {
     showGrassBagSheet<void>(
       context,
-      title: '管理插件市场索引源',
-      subtitle: '配置官方或社区 DSH 插件市场索引 JSON URL',
+      title: '插件市场索引源',
+      subtitle: '配置市场索引 JSON 地址',
       icon: CupertinoIcons.globe,
       preferredHeight: 460,
       bodyBuilder: (sheetCtx) => _MarketIndexesSheetBody(
@@ -516,7 +516,6 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           if (thirdPartyList.isNotEmpty) ...[
             GrassBagGroupedSection(
               header: '第三方插件 (${thirdPartyList.length})',
-              footer: '点击任意插件进入完整详情页（文档、子组件状态、原生参数配置及 Web 交互界面）。',
               dividerIndent: 64,
               children: [
                 for (final p in thirdPartyList) _buildPluginListTile(context, state, ctrl, t, p),
@@ -555,7 +554,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                       '更多扩展与隐藏模块 (${moreList.length})',
                       style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                     ),
-                    subtitle: Text(_showMoreOptional ? '点击收起' : '展开查看默认折叠的官方/实验性模块'),
+                    subtitle: Text(_showMoreOptional ? '点击收起' : '展开官方与实验性模块'),
                     trailing: Icon(
                       _showMoreOptional ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down,
                       size: 16,

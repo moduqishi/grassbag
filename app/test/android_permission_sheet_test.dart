@@ -101,7 +101,7 @@ void main() {
         await t.tap(_tier('danger-full-access'));
         await t.pumpAndSettle();
         expect(find.text('开启高权限模式「完全权限」？'), findsOneWidget);
-        expect(find.textContaining('无需逐条询问'), findsOneWidget);
+        expect(find.textContaining('直接改文件和执行命令'), findsOneWidget);
         expect(ctrl.selected, isEmpty);
         await t.tap(find.text('取消'));
         await t.pumpAndSettle();

@@ -735,7 +735,7 @@ object AdbPrivilegeController {
                     mapOf(
                         "ok" to false,
                         "code" to "shizuku_not_installed",
-                        "error" to "设备未安装 Shizuku，可直接使用下方「无线调试直接配对」模式完成授权",
+                        "error" to "未安装 Shizuku，可改用「无线调试配对」",
                         "status" to getStatusSync()
                     )
                 )
@@ -746,7 +746,7 @@ object AdbPrivilegeController {
                     mapOf(
                         "ok" to false,
                         "code" to "shizuku_not_running",
-                        "error" to "Shizuku 服务尚未启动，请先打开 Shizuku 启动服务，或使用「无线调试直接配对」",
+                        "error" to "Shizuku 未启动，请先启动服务或改用「无线调试配对」",
                         "status" to getStatusSync()
                     )
                 )
@@ -762,7 +762,7 @@ object AdbPrivilegeController {
                     done(mapOf("ok" to true, "authorized" to true, "healthy" to true, "status" to getStatusSync()))
                 } else {
                     val msg = cachedShizukuHealthError
-                        ?: "Shizuku 已授权但服务进程无响应（可能被系统后台冻结），请打开 Shizuku 重启服务或改用「无线调试直接配对」"
+                        ?: "Shizuku 无响应，请重启服务或改用「无线调试配对」"
                     lastErrorMessage = msg
                     done(
                         mapOf(
@@ -786,9 +786,9 @@ object AdbPrivilegeController {
             }
             if (rationaleBlocked) {
                 val msg = if (Build.VERSION.SDK_INT >= 37) {
-                    "此前已在 Shizuku 中设为拒绝且不再询问；Android 17 上官方 Shizuku 应用列表可能为空，请重启一次 Shizuku 服务后重试，或直接使用「无线调试直接配对」"
+                    "此前已在 Shizuku 中拒绝授权，请重启 Shizuku 后重试或改用「无线调试配对」"
                 } else {
-                    "此前已在 Shizuku 中设为拒绝且不再询问，请打开 Shizuku 应用在「已授权应用」中开启 GrassBag"
+                    "此前已在 Shizuku 中拒绝授权，请在 Shizuku「已授权应用」中开启 GrassBag"
                 }
                 lastErrorMessage = msg
                 done(
@@ -1525,7 +1525,7 @@ object AdbPrivilegeController {
                 "无线调试 ADB 配对",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "用于在系统开发者选项显示配对码弹窗时，直接在通知栏输入 6 位配对码完成本机 ADB 配对"
+                description = "用于在通知栏直接输入 6 位配对码完成本机 ADB 配对"
                 setShowBadge(true)
             }
             mgr.createNotificationChannel(ch)
@@ -1712,11 +1712,11 @@ object AdbPrivilegeController {
             discoveredPairingHost = preferredHost
             discoveredPairingPort = port
             if (pairingModeActive && !pairingBusy && changed) {
-                lastStatusMessage = "已发现无线调试配对服务（端口 $port），请在通知栏输入 6 位配对码"
+                lastStatusMessage = "已发现配对端口 $port，请在通知栏输入 6 位配对码"
                 lastErrorMessage = null
                 postOrUpdatePairingNotification(
-                    title = "已发现无线调试配对服务（端口 $port）",
-                    text = "请保持系统配对码弹窗打开，直接在此通知点击「输入 6 位配对码」即可完成配对与连接！",
+                    title = "已发现配对端口 $port",
+                    text = "请保持配对码弹窗打开，直接在此通知输入 6 位配对码",
                     includeRemoteInput = true,
                     ongoing = true
                 )
@@ -1831,18 +1831,18 @@ object AdbPrivilegeController {
 
     fun startWirelessPairingModeSync(): Map<String, Any?> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            val msg = "Android 11 (SDK 30) 及以上系统才支持本机无线调试直接配对；低版本系统请使用电脑 ADB 激活的 Shizuku 授权"
+            val msg = "无线调试配对需要 Android 11+，低版本请使用 Shizuku"
             lastErrorMessage = msg
             return mapOf("ok" to false, "error" to msg, "status" to getStatusSync())
         }
         val rt = ensureRuntime()
         if (rt == null || runCatching { rt.getStatus()["containerExtracted"] != true }.getOrDefault(true)) {
-            val msg = "无线调试直连需要使用预装在容器内的 ADB 组件，请先初始化本机容器（或直接使用 Shizuku 授权）"
+            val msg = "无线调试配对需先初始化本机容器，或改用 Shizuku"
             lastErrorMessage = msg
             return mapOf("ok" to false, "code" to "container_not_initialized", "error" to msg, "status" to getStatusSync())
         }
         if (!rt.ensureContainerAdbOverlaySync() || !rt.isContainerAdbReady()) {
-            val msg = "容器内预装 ADB 组件同步失败，请检查存储空间后重试"
+            val msg = "容器内 ADB 组件同步失败，请检查存储空间后重试"
             lastErrorMessage = msg
             return mapOf("ok" to false, "error" to msg, "status" to getStatusSync())
         }
@@ -1868,15 +1868,15 @@ object AdbPrivilegeController {
 
         if (discoveredPairingPort > 0) {
             postOrUpdatePairingNotification(
-                title = "已发现无线调试配对服务（端口 $discoveredPairingPort）",
-                text = "请直接在此通知点击「输入 6 位配对码」填入数字完成配对与连接！",
+                title = "已发现配对端口 $discoveredPairingPort",
+                text = "请在此通知点击「输入 6 位配对码」完成连接",
                 includeRemoteInput = true,
                 ongoing = true
             )
         } else {
             postOrUpdatePairingNotification(
-                title = "正在搜索无线调试配对服务…",
-                text = "请打开系统「开发者选项 → 无线调试 → 使用配对码配对设备」，发现端口后可直接在通知栏输入 6 位配对码（也支持输入「端口 配对码」）",
+                title = "正在等待无线调试配对…",
+                text = "前往「开发者选项 → 无线调试 → 使用配对码配对设备」，出现弹窗后在此输入 6 位配对码",
                 includeRemoteInput = true,
                 ongoing = true
             )

@@ -1913,9 +1913,9 @@ class _SettingsDetailBody extends ConsumerWidget {
 
       case SettingsSection.appearance:
         final tierHint = switch (state.glassTier) {
-          GrassBagGlassTier.liquid => '动态光学折射与高光边缘',
-          GrassBagGlassTier.frosted => '经典轻量毛玻璃模糊，兼顾流畅与通透',
-          GrassBagGlassTier.solid => '纯色实底卡片，零着色器极致省电',
+          GrassBagGlassTier.liquid => '光学折射与高光',
+          GrassBagGlassTier.frosted => '轻量毛玻璃',
+          GrassBagGlassTier.solid => '纯色实底，最省电',
         };
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1943,11 +1943,11 @@ class _SettingsDetailBody extends ConsumerWidget {
             GrassBagGroupedSection(
               header: '色彩与触感',
               footer: state.effectiveThermalReliefLevel >= 3
-                  ? '系统检测到过热保护（Critical），已临时切换为纯色轻量表面以保障稳定运行，温度回落后将自动恢复液态玻璃。'
+                  ? '设备过热，已临时切换为纯色模式，降温后自动恢复。'
                   : (state.effectiveThermalReliefLevel >= 2
-                      ? '系统检测到明显发热（Severe），已临时将液态玻璃切换为轻磨砂并暂停非必要动效，降温后将自动恢复。'
+                      ? '设备发热，已临时切换为轻磨砂模式，降温后自动恢复。'
                       : (state.effectiveThermalReliefLevel >= 1
-                          ? '当前处于省电或中度温热状态，已限制至 60Hz 并保持单通道液态玻璃渲染。'
+                          ? '省电或温热模式：已限制至 60Hz。'
                           : null)),
               children: [
                 GrassBagListTile(
@@ -1960,7 +1960,6 @@ class _SettingsDetailBody extends ConsumerWidget {
                     iconSize: 16,
                   ),
                   title: const Text('深色模式'),
-                  subtitle: Text(state.isDark ? '深岩低眩光底面，夜间阅读舒适' : '清透浅色底面，日间通透明亮'),
                   trailing: GrassBagGlassSwitch(
                     value: state.isDark,
                     tier: state.glassTier,
@@ -1975,7 +1974,6 @@ class _SettingsDetailBody extends ConsumerWidget {
                     iconSize: 16,
                   ),
                   title: const Text('触感反馈'),
-                  subtitle: const Text('发送、切换分支、审批与滑动快跳时的清脆震动反馈'),
                   trailing: GrassBagGlassSwitch(
                     value: state.hapticsEnabled,
                     tier: state.glassTier,
@@ -1986,8 +1984,7 @@ class _SettingsDetailBody extends ConsumerWidget {
             ),
             const SizedBox(height: 18),
             GrassBagGroupedSection(
-              header: '对话与代码字号',
-              footer: '实时缩放对话消息正文与代码块字体，修改后自动同步至 DSH 界面配置。',
+              header: '字号',
               children: [
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -2108,7 +2105,7 @@ class _SettingsDetailBody extends ConsumerWidget {
             Padding(
               padding: const EdgeInsets.only(left: 12, bottom: 8),
               child: Text(
-                '主题色（6 套护眼均衡配色）',
+                '主题色',
                 style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text3),
               ),
             ),
@@ -2258,7 +2255,7 @@ class _SettingsDetailBody extends ConsumerWidget {
               const SizedBox(height: 16),
               GrassBagGroupedSection(
                 header: 'Apple 原生界面',
-                footer: '开启后，设置导航、通用与对话、智能体与终端设置、全部功能及支持的表单、诊断和小程序使用 SwiftUI。其他页面保留 GrassBag 兼容渲染；关闭后恢复自定义控件。',
+                footer: '开启后，设置、表单与支持的页面优先使用系统原生组件。',
                 children: [
                   GrassBagListTile(
                     leading: GrassBagSquircleIcon(
@@ -2267,11 +2264,11 @@ class _SettingsDetailBody extends ConsumerWidget {
                       size: 34,
                       iconSize: 17,
                     ),
-                    title: const Text('使用 Apple 系统原生组件'),
+                    title: const Text('使用 Apple 原生组件'),
                     subtitle: Text(
                       GrassBagAppleNativeUi.isMacOs
-                          ? 'SwiftUI 页面、AppKit 菜单与系统弹窗'
-                          : 'SwiftUI 页面、UIKit 菜单与系统弹窗',
+                          ? 'SwiftUI 与 AppKit 控件'
+                          : 'SwiftUI 与 UIKit 控件',
                     ),
                     trailing: GrassBagGlassSwitch(
                       value: state.useAppleNativeUi,
@@ -2298,14 +2295,14 @@ class _SettingsDetailBody extends ConsumerWidget {
           children: [
             GrassBagGroupedSection(
               header: GrassBagAppleNativeUi.isMacOs
-                  ? '本机 Mac 引擎（Local DSH）'
-                  : '本机环境（容器与 DSH 引擎）',
+                  ? '本机 Mac 引擎'
+                  : '本机环境',
               footer: isAndroidLocal
                   ? (rt.hasBundledRuntimePayloads
-                      ? '在详情中管理引擎、备份和日志。'
-                      : '支持断点续传，可在详情中切换下载源。')
+                      ? '点进详情管理引擎、备份与日志。'
+                      : '支持断点续传，可在详情切换下载源。')
                   : (GrassBagAppleNativeUi.isMacOs
-                      ? '自动发现并连接这台 Mac 上运行的 DSH Desktop（:3081）或 dsh web（:3080）。'
+                      ? '自动连接本机 DSH Desktop 或 dsh web。'
                       : null),
               dividerIndent: 62,
               children: [
@@ -2639,10 +2636,10 @@ class _SettingsDetailBody extends ConsumerWidget {
                     size: 32,
                     iconSize: 15,
                   ),
-                  title: const Text('SDUI 诊断与扩展面板'),
+                  title: const Text('SDUI 诊断与扩展'),
                   subtitle: Text(state.activeHost.directMode
-                      ? '使用增强桥接后可查看主机扩展'
-                      : '查看桥服务探针与宿主机注册的动态扩展视图'),
+                      ? '需安装连接助手后可用'
+                      : '查看主机探针与动态扩展视图'),
                   showChevron: true,
                   onTap: () => Navigator.of(context).push(
                     GrassBagPageRoute<void>(
@@ -2657,8 +2654,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                     size: 32,
                     iconSize: 15,
                   ),
-                  title: const Text('开发者：全部 DSH 原始命名空间'),
-                  subtitle: Text('直接检视与编辑 ${state.effectiveDshNamespaces.length} 组底层 Schemastery 配置'),
+                  title: const Text('全部 DSH 原始配置'),
+                  subtitle: Text('${state.effectiveDshNamespaces.length} 组命名空间'),
                   showChevron: true,
                   onTap: () => showAllRawNamespacesSheet(context, ref),
                 ),
@@ -3261,10 +3258,10 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                 child: Text(
                   switch (previewTier) {
                     GrassBagGlassTier.liquid => GrassBagGlassConfig.useKyantLiquidEngine
-                        ? '轻点上方文档图标切换背景，对比玻璃在文字和图片上的效果。'
-                        : '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
-                    GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
-                    GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
+                        ? '点上方图标可切换背景，对比文字与图片效果。'
+                        : '光学折射与镜面高光，拖动棱镜可预览。',
+                    GrassBagGlassTier.frosted => '轻量毛玻璃，兼顾流畅与通透。',
+                    GrassBagGlassTier.solid => '纯色表面，零模糊开销，最省电。',
                   },
                   style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
                 ),
@@ -3290,7 +3287,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                       children: [
                         Expanded(
                           child: Text(
-                            '液态玻璃折射与色散强度',
+                            '折射与色散强度',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -3344,16 +3341,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                       ],
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    GrassBagGlassConfig.useKyantLiquidEngine
-                        ? '调整边缘折射，拖动上方棱镜查看色散。'
-                        : '全局实时生效并自动保存 · 可向上拖动棱镜感受液态融球与色散',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: t.text3),
-                  ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   GrassBagGlassSlider(
                     key: const ValueKey('glass-optical-strength-slider'),
                     value: opticalStrength,
@@ -3476,7 +3464,7 @@ class _AndroidGlassControls extends ConsumerWidget {
         adjustment('highlights', '边缘高光', tuning.highlights,
             (t, v) => t.copyWith(highlights: v)),
         Text(
-          '标准柔化保留底图字形。降到 0% 可关闭控件中心柔化，调高则淡化背景。图片预览始终清透。',
+          '0% 关闭中心柔化，调高淡化背景；图片预览不受影响。',
           style: TextStyle(fontSize: 11, color: tokens.text3, height: 1.4),
         ),
         if (tuning != AndroidGlassTuning.defaults)
@@ -4327,13 +4315,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     iconSize: 16,
                   ),
                   title: Text('恢复到上一版本（v${rt.dshPrevVersion}）'),
-                  subtitle: const Text('切回上个稳定版本，保留对话资料'),
+                  subtitle: const Text('切回旧版，保留对话资料'),
                   onTap: () async {
                     final ok = await showGrassBagConfirmDialog(
                       context,
-                      title: '恢复到上一版本（v${rt.dshPrevVersion}）？',
-                      message: '将停止当前引擎并原子切回上一个稳定槽位，/root 资料与历史对话不会丢失。',
-                      confirmLabel: '确认恢复',
+                      title: '恢复到 v${rt.dshPrevVersion}？',
+                      message: '将重启引擎并切回上一版本，/root 资料与历史对话会保留。',
+                      confirmLabel: '恢复',
                       isDestructive: true,
                     );
                     if (ok) unawaited(ctrl.revertLocalDsh());
@@ -4396,8 +4384,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           if (isMacLocal) ...[
             const SizedBox(height: 16),
             GrassBagGroupedSection(
-              header: '本机 DSH 核心管理（零配置托管）',
-              footer: 'GrassBag 会直接静默托管本机 DSH Desktop 或命令行核心并注入内置连接桥，完全无需单独打开 DSH 或手动填写令牌。',
+              header: '本机 DSH 托管',
+              footer: '自动托管本机 DSH 并注入连接桥，无需手动启动或填令牌。',
               dividerIndent: 62,
               children: [
                 Padding(
@@ -4529,7 +4517,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           if (isAndroidLocal) ...[
             const SizedBox(height: 16),
             GrassBagGroupedSection(
-              header: '本机容器初始化与维护',
+              header: '容器维护',
               dividerIndent: 62,
               children: [
                 if (isIosLocal)
@@ -4540,8 +4528,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       size: 34,
                       iconSize: 16,
                     ),
-                    title: const Text('双层容器运行架构'),
-                    subtitle: const Text('NodeMobile 24 原生执行 DSH 核心，iSH-ARM64 运行 Alpine 终端与 Linux 工具'),
+                    title: const Text('运行架构'),
+                    subtitle: const Text('NodeMobile 运行 DSH，iSH 运行终端'),
                     trailing: Text('iSH + NodeMobile', style: TextStyle(fontSize: 12, color: t.text3)),
                   )
                 else
@@ -4585,8 +4573,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     final isProot = rt.configuredExecutorMode.startsWith('proot');
                     showGrassBagSheet<void>(
                       context,
-                      title: '选择容器启动器模式',
-                      subtitle: '切换后需重启本机 DSH 引擎生效',
+                      title: '容器启动器模式',
+                      subtitle: '切换后需重启引擎',
                       bodyBuilder: (sheetCtx) {
                         final st = GrassBagTokens.of(sheetCtx);
                         return GrassBagSheetSection(
@@ -4600,8 +4588,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                                 iconSize: 15,
                                 filled: !isProot,
                               ),
-                              title: const Text('高速模式（推荐 · tawcroot）'),
-                              subtitle: const Text('启动速度提升约 8 倍，绝大多数 Android 机型首选'),
+                              title: const Text('高速模式（推荐）'),
+                              subtitle: const Text('启动更快，多数机型适用'),
                               trailing: !isProot
                                   ? Icon(CupertinoIcons.checkmark_circle_fill, size: 18, color: st.primary)
                                   : null,
@@ -4619,7 +4607,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                                 filled: isProot,
                               ),
                               title: const Text('兼容模式（PRoot）'),
-                              subtitle: const Text('如高速模式在特定机型内核受限无法启动，可切回此模式'),
+                              subtitle: const Text('高速模式无法启动时使用'),
                               trailing: isProot
                                   ? Icon(CupertinoIcons.checkmark_circle_fill, size: 18, color: st.primary)
                                   : null,
@@ -4675,8 +4663,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       size: 34,
                       iconSize: 16,
                     ),
-                    title: const Text('系统「文件」App 共享工作区'),
-                    subtitle: const Text('已在系统「文件 → 我的 iPhone/iPad → GrassBag」开放共享目录'),
+                    title: const Text('「文件」共享目录'),
+                    subtitle: const Text('在系统「文件 → GrassBag」访问工作区'),
                     trailing: Text('已开启', style: TextStyle(fontSize: 12, color: t.ok)),
                   )
                 else
@@ -4694,8 +4682,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       title: const Text('访问手机存储 (/sdcard)'),
                       subtitle: Text(
                         (host.sdcardMounted && needsStoragePerm)
-                            ? '已开启挂载，但尚未授予系统「所有文件访问权限」，点击前往授权'
-                            : '允许读写手机下载与文档目录',
+                            ? '需授予「所有文件访问权限」，点击前往'
+                            : '读写下载与文档目录',
                         style: (host.sdcardMounted && needsStoragePerm)
                             ? TextStyle(color: t.warn)
                             : null,
@@ -4708,9 +4696,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                           if (next && needsStoragePerm && context.mounted) {
                             final go = await showGrassBagConfirmDialog(
                               context,
-                              title: '需要授予系统存储权限',
-                              message: 'Android 11 及以上系统必须授予「所有文件访问权限」，容器内的 /sdcard 才能读写下载与文档目录。现在去授权吗？',
-                              confirmLabel: '前往系统设置',
+                              title: '需要存储权限',
+                              message: '需授予「所有文件访问权限」才能读写下载与文档目录。',
+                              confirmLabel: '前往设置',
                             );
                             if (go) {
                               unawaited(GrassBagNativeBridge.instance.openPermissionSettings('storage'));
@@ -4733,8 +4721,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 16,
                   ),
-                  title: const Text('继承手机系统代理'),
-                  subtitle: const Text('容器内网络请求与 npm 自动同步当前 Wi-Fi HTTP 代理'),
+                  title: const Text('继承系统代理'),
+                  subtitle: const Text('自动同步当前 Wi-Fi 代理'),
                   trailing: GrassBagGlassSwitch(
                     value: appState.useSystemProxy,
                     tier: tier,
@@ -4784,8 +4772,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 15,
                   ),
-                  title: const Text('清理容器临时缓存'),
-                  subtitle: const Text('清理 /tmp、apt/npm 缓存与过期快照，保留 /root 资料'),
+                  title: const Text('清理容器缓存'),
+                  subtitle: const Text('清理临时文件与缓存，保留 /root'),
                   showChevron: true,
                   onTap: ctrl.cleanLocalCache,
                 ),
@@ -4798,8 +4786,8 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   ),
                   title: const Text('保留 /root 重建容器'),
                   subtitle: Text(containerMaintenanceBlocked
-                      ? '正在更新 DSH，更新结束后可重建'
-                      : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 下的项目、密钥和对话'),
+                      ? 'DSH 更新中，稍后可重建'
+                      : '重装 ${isIosLocal ? 'Alpine' : 'Ubuntu'}，保留 /root 资料'),
                   showChevron: !containerMaintenanceBlocked,
                   onTap: containerMaintenanceBlocked ? null : () async {
                     if (_confirmingRebuild) return;
@@ -4818,14 +4806,14 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     size: 34,
                     iconSize: 16,
                   ),
-                  title: const Text('加密备份与校验恢复（.dsh 配置与会话）'),
-                  subtitle: const Text('AES-256-GCM 归档运行时状态与 .dsh 数据，展示遗漏项、支持分享保存与校验恢复'),
+                  title: const Text('加密备份与恢复'),
+                  subtitle: const Text('备份运行时与 .dsh 配置，支持校验恢复'),
                   showChevron: true,
                   onTap: () {
                     showGrassBagSheet<void>(
                       context,
                       title: '加密备份与恢复',
-                      subtitle: '归档范围：运行时元数据与 /root/.dsh（单文件 ≤8 MB、总计 ≤64 MB，不含大型项目代码）',
+                      subtitle: '包含运行时与 /root/.dsh（单文件 ≤8 MB，总计 ≤64 MB）',
                       bodyBuilder: (_) => const _BackupPassphraseSheetBody(),
                     );
                   },
@@ -4841,7 +4829,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
             ),
             const SizedBox(height: 16),
             GrassBagGroupedSection(
-              header: '容器工具链扩展市场',
+              header: '容器工具链',
               dividerIndent: 56,
               children: [
                 for (final tk in appState.containerToolkits)
@@ -5252,10 +5240,10 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               const SizedBox(height: 10),
               Text(
                 isBridgedReady
-                    ? '已启用全部原生能力与连接助手，支持断线增量续传、多步轨迹、终端、文件对比与 SDUI 扩展。'
+                    ? '已安装连接助手，支持断线续传、终端、文件对比与扩展面板。'
                     : (isDirectReady
-                        ? '当前直接通过 DSH 原生协议连接，已完整支持流式对话、思考与工具步骤、模型与渠道配置、工作区文件与实时多标签终端。'
-                        : 'GrassBag 支持免插件直连任何原版 dsh web；仅在需要断线增量续传或 SDUI 扩展时才可选安装助手组件。'),
+                        ? '已通过原生协议直连，支持对话、模型配置、文件与终端。'
+                        : '免插件直连原版 dsh web；需要断线续传或扩展面板时可安装助手。'),
                 style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
               ),
               const SizedBox(height: 14),
@@ -5331,48 +5319,47 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           children: [
             if (canWebViewLogin && !host.isDesktopLanBridge)
               GrassBagListTile(
-                title: const Text('App 内网页登录 / 同步凭证'),
+                title: const Text('App 内网页登录'),
                 subtitle: Text(
                   host.hasSavedCookie
-                      ? '已缓存 30 天免 Token 凭证（点击可刷新登录）'
-                      : '免手动填 Token，支持反向代理 / SSO / 一次性链接',
+                      ? '已缓存 30 天凭证，点击可重新登录'
+                      : '适用于反向代理、SSO 或一次性链接',
                 ),
                 showChevron: true,
                 onTap: openWebLoginPage,
               ),
             GrassBagListTile(
-              title: const Text('编辑主机名称与地址'),
+              title: const Text('名称与地址'),
               subtitle: Text('${host.name} · ${host.address}'),
               showChevron: true,
               onTap: () {
                 showGrassBagSheet<void>(
                   context,
                   title: '编辑远程主机',
-                  subtitle: '修改显示名称或服务地址（支持直接粘贴 dsh web: http://...）',
                   bodyBuilder: (_) => _HostEditSheetBody(host: host),
                 );
               },
             ),
             GrassBagListTile(
-              title: const Text('访问令牌 Token（选填）'),
+              title: const Text('访问令牌 Token'),
               subtitle: Text(
                 (host.token != null && host.token!.isNotEmpty)
-                    ? '已配置（点击修改或清空）'
-                    : (host.hasSavedCookie ? '留空 · 当前使用 30 天免密 Cookie' : '未配置（选填）'),
+                    ? '已配置'
+                    : (host.hasSavedCookie ? '使用网页登录凭证' : '未配置'),
               ),
               showChevron: true,
               onTap: openTokenEditorSheet,
             ),
             if (host.hasSavedCookie)
               GrassBagListTile(
-                title: const Text('清除已缓存的 30 天登录凭证'),
-                subtitle: const Text('下次连接需重新粘贴启动链接或网页登录'),
+                title: const Text('清除登录凭证'),
+                subtitle: const Text('下次连接需重新授权'),
                 onTap: () async {
                   final ok = await showGrassBagConfirmDialog(
                     context,
                     title: '清除「${host.name}」的登录凭证？',
-                    message: '清除后下次接入该主机需重新粘贴启动链接或完成网页登录。',
-                    confirmLabel: '确认清除',
+                    message: '清除后下次连接需重新授权。',
+                    confirmLabel: '清除',
                     isDestructive: true,
                   );
                   if (ok) ctrl.clearHostCookie(host.id);
@@ -5380,7 +5367,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               ),
             GrassBagListTile(
               title: const Text('信任自签名 HTTPS 证书'),
-              subtitle: const Text('用于局域网 / Tailscale / Caddy 自签证书'),
+              subtitle: const Text('用于局域网 / Tailscale / Caddy'),
               trailing: GrassBagGlassSwitch(
                 value: host.allowBadCertificates,
                 tier: tier,
@@ -6161,7 +6148,7 @@ class _InstallHelperSheetBodyState extends ConsumerState<_InstallHelperSheetBody
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          '通过官方预打包 .tgz（零运行时依赖、~91KB）直接挂载到当前 DSH：零冲突端口、内置桌面端扫码配对面板与断线续传。失败不影响当前免插件直连。',
+          '安装官方连接助手包（~91KB），提供扫码配对与断线续传；失败不影响直连。',
           style: TextStyle(fontSize: 12, height: 1.45, color: t.text2),
         ),
         const SizedBox(height: 10),

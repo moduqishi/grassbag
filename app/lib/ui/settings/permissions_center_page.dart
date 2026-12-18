@@ -97,8 +97,8 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
   final native = GrassBagNativeBridge.instance;
   showGrassBagSheet<void>(
     context,
-    title: 'Android 13+ 开启无障碍分步引导',
-    subtitle: '若系统提示「受限设置」或开启开关后服务未生效，按顺序完成以下 3 步即可解锁',
+    title: '无障碍解锁引导',
+    subtitle: '提示「受限设置」或开启无效时，按以下 3 步操作',
     icon: CupertinoIcons.hand_draw_fill,
     bodyBuilder: (ctx) => Consumer(
       builder: (ctx, ref, _) {
@@ -106,18 +106,18 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
         final perms = ref.watch(appProvider.select((s) => s.nativePermissions));
         final steps = <(String, String, bool)>[
           (
-            '1. 打开应用信息 → 允许受限设置',
-            '进入系统「应用信息」页，点右上角「⋮」（部分机型在页面底部），选择「允许受限设置」。',
+            '1. 允许受限设置',
+            '在「应用信息」右上角菜单（⋮）中选择「允许受限设置」。',
             perms.accessibilityEnabled,
           ),
           (
-            '2. 前往无障碍 → 开启 GrassBag 手机操控助手',
-            '找到「GrassBag 手机操控助手」并打开开关；若原本已开但失效，请先关闭再重新打开。',
+            '2. 开启无障碍服务',
+            '开启「GrassBag 手机操控助手」；若已开但无效，请先关再开。',
             perms.accessibilityEnabled,
           ),
           (
-            '3. 关闭电池优化（防止后台掉线）',
-            '将耗电策略设为「无限制」，避免切后台或锁屏后系统自动终止无障碍服务。',
+            '3. 关闭电池优化',
+            '将耗电策略设为「无限制」，避免切后台后服务中断。',
             perms.batteryOptIgnored,
           ),
         ];
@@ -207,8 +207,8 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
 void showWirelessAdbPairingSheet(BuildContext context, GrassBagGlassTier tier) {
   showGrassBagSheet<void>(
     context,
-    title: '无线调试直接配对（本机 ADB）',
-    subtitle: '像 Shizuku 一样免电脑配对：开启后不仅可一键开放全部系统权限，容器内也可直接使用预装的 adb 工具',
+    title: '无线调试配对',
+    subtitle: '免电脑配对本机 ADB，支持一键开放权限',
     icon: CupertinoIcons.wifi,
     bodyBuilder: (_) => _WirelessAdbPairingSheetBody(tier: tier),
   );
@@ -300,8 +300,8 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
         children: [
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.warn,
-            title: '当前系统版本低于 Android 11',
-            message: '系统自带的「无线调试配对码」功能需要 Android 11 (SDK 30) 及以上系统。低版本设备请使用通过电脑 ADB 激活的 Shizuku 授权。',
+            title: '需要 Android 11 及以上系统',
+            message: '无线调试配对码仅支持 Android 11+，低版本请使用 Shizuku。',
           ),
           const SizedBox(height: 12),
           GrassBagPrimaryGlassButton(
@@ -329,12 +329,12 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
         children: [
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.info,
-            title: '需先初始化本机容器以启用预装 ADB',
-            message: 'Android Platform Tools (adb 34.0.4) 已预装在容器更新包中，初始化本机 Ubuntu 容器后即可免装第三方应用直接无线配对；若手机已运行 Shizuku，也可直接用 Shizuku 授权。',
+            title: '需先初始化本机容器',
+            message: '预装 ADB 位于容器内，初始化后即可无线配对；也可直接使用 Shizuku。',
           ),
           const SizedBox(height: 12),
           GrassBagPrimaryGlassButton(
-            label: rt.bootstrapActive ? '本机容器部署中…' : '初始化本机容器（含预装 ADB）',
+            label: rt.bootstrapActive ? '正在部署容器…' : '初始化本机容器',
             icon: CupertinoIcons.cube_box_fill,
             tier: tier,
             insideGlass: true,
@@ -344,7 +344,7 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
           if (adb.shizukuInstalled) ...[
             const SizedBox(height: 8),
             GrassBagSecondaryGlassButton(
-              label: '改用 Shizuku 直接授权（免初始化容器）',
+              label: '改用 Shizuku 授权',
               icon: CupertinoIcons.bolt_fill,
               tier: tier,
               insideGlass: true,
@@ -370,8 +370,8 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
         if (adb.adbConnected)
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.ok,
-            title: '本机无线 ADB 已连接 (${adb.connectedAdbSerial})',
-            message: '容器内 adb 命令与一键权限授权均已就绪，持久密钥已保存在 /root/.android，后续开启无线调试将自动重连。',
+            title: '本机 ADB 已连接 (${adb.connectedAdbSerial})',
+            message: '已就绪，后续开启无线调试将自动重连。',
             action: Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -409,12 +409,12 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
                 ? GrassBagBannerTone.warn
                 : (hasDiscoveredPairPort ? GrassBagBannerTone.ok : GrassBagBannerTone.info),
             title: hasDiscoveredPairPort
-                ? '已自动发现配对端口 :${adb.discoveredPairingPort}'
-                : (adb.pairingModeActive ? '正在监听本机无线调试配对服务…' : '准备启动无线调试配对'),
+                ? '已发现配对端口 :${adb.discoveredPairingPort}'
+                : (adb.pairingModeActive ? '正在等待无线调试配对…' : '准备无线调试配对'),
             message: adb.lastError ??
                 (hasDiscoveredPairPort
-                    ? '请直接在下拉通知栏点击「输入 6 位配对码」发送，或在下方分屏输入 6 位数字。'
-                    : '点击下方按钮前往系统「无线调试 → 使用配对码配对设备」，弹窗出现后直接在下拉通知栏输入 6 位配对码即可（切勿关闭系统配对弹窗）。'),
+                    ? '请在下拉通知栏输入 6 位配对码，或在下方分屏输入。'
+                    : '前往「无线调试 → 使用配对码配对设备」，保持弹窗打开并在通知栏输入 6 位配对码。'),
           ),
 
         const SizedBox(height: 12),
@@ -443,8 +443,8 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
                   const SizedBox(height: 3),
                   Text(
                     adb.developerOptionsEnabled
-                        ? '连接 WLAN 后打开「无线调试」开关（Xiaomi / HyperOS 建议同时开启「USB 调试（安全设置）」）。'
-                        : '若尚未开启开发者选项，请先在「关于手机」中连续点击 7 次版本号开启，再连接 WLAN 打开「无线调试」。',
+                        ? '连接 Wi-Fi 后开启「无线调试」（小米机型建议同时开启 USB 调试安全设置）。'
+                        : '在「关于手机」连续点击 7 次版本号开启开发者选项，再连接 Wi-Fi 打开「无线调试」。',
                     style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
                   ),
                 ],
@@ -456,12 +456,12 @@ class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairin
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '2. 点「使用配对码配对设备」并在通知栏填入',
+                    '2. 在通知栏填入 6 位配对码',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    '系统显示 6 位配对码弹窗时切回其他应用会使配对码立即失效——请保持弹窗打开，直接下拉顶部通知栏，在 GrassBag 通知中点击「输入 6 位配对码」发送！',
+                    '切走会令配对码失效，请保持弹窗打开，直接下拉通知栏输入 6 位数字。',
                     style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
                   ),
                 ],
@@ -660,8 +660,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GrassBagGroupedSection(
-          header: customHeader ?? 'AI 工具与终端操作权限（全平台）',
-          footer: '控制助手读写工作区文件与执行终端命令的默认审批级别；敏感命令的会话级自动放行规则可在此随时撤销。',
+          header: customHeader ?? 'AI 工具与终端权限',
           dividerIndent: 58,
           children: [
             for (final tierOpt in permTiers)
@@ -708,8 +707,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                   if (tierOpt.risky && activePermissionId != tierOpt.id) {
                     final ok = await showGrassBagConfirmDialog(
                       context,
-                      title: '切换到「${tierOpt.name}」高权限模式？',
-                      message: '${tierOpt.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区可信。',
+                      title: '切换到「${tierOpt.name}」？',
+                      message: '${tierOpt.desc}\n\n此级别允许直接修改文件和执行命令，请确认工作区可信。',
                       confirmLabel: '确认开启',
                       isDestructive: true,
                     );
@@ -775,7 +774,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                   const SizedBox(height: 6),
                   if (sortedPrefixes.isEmpty)
                     Text(
-                      '当前会话暂无记住的命令前缀；在审批卡片中点选「本会话允许此类命令」后可在此集中查看与一键撤销。',
+                      '暂无已放行的命令前缀。在审批卡片选择「本会话允许此类命令」后会显示在此处。',
                       style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
                     )
                   else
@@ -868,26 +867,26 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
             key: 'microphone',
             icon: CupertinoIcons.mic_fill,
             color: t.primary,
-            title: '麦克风访问',
-            subtitle: '用于对话语音输入与主机 Whisper 音频录制',
+            title: '麦克风',
+            subtitle: '语音输入与录音',
             granted: perms.microphoneGranted,
           ),
           (
             key: 'speech',
             icon: CupertinoIcons.waveform,
             color: t.dusk,
-            title: '系统语音识别',
-            subtitle: '用于 Apple 原生实时连续语音听写',
+            title: '语音识别',
+            subtitle: '系统实时听写',
             granted: perms.speechGranted,
           ),
           (
             key: 'camera',
             icon: CupertinoIcons.camera_fill,
             color: t.ok,
-            title: '摄像头访问',
+            title: '摄像头',
             subtitle: GrassBagAppleNativeUi.isMacOs
-                ? '用于扫描配对二维码'
-                : '用于扫描电脑端配对二维码与拍摄对话图片附件',
+                ? '扫描配对二维码'
+                : '扫描二维码或拍摄附件',
             granted: perms.cameraGranted,
           ),
           if (GrassBagAppleNativeUi.isIosOrIpad)
@@ -895,16 +894,16 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               key: 'photos',
               icon: CupertinoIcons.photo_fill,
               color: t.warn,
-              title: '保存图片到相册',
-              subtitle: '仅写入权限（选图使用系统隐私 PHPicker，无需读取全相册权限）',
+              title: '保存到相册',
+              subtitle: '仅写入导出图片',
               granted: perms.photosGranted,
             ),
           (
             key: 'notifications',
             icon: CupertinoIcons.bell_fill,
             color: t.primaryHi,
-            title: '系统通知提醒',
-            subtitle: '长任务完成或需要审批确认时发送本地通知',
+            title: '通知',
+            subtitle: '任务完成与审批提醒',
             granted: perms.notificationsGranted,
           ),
         ];
@@ -923,12 +922,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
             ),
             const SizedBox(height: 16),
             GrassBagGroupedSection(
-              header: GrassBagAppleNativeUi.isMacOs
-                  ? 'macOS 系统隐私与硬件权限'
-                  : (GrassBagAppleNativeUi.isIpad(context)
-                      ? 'iPadOS 系统隐私与硬件权限'
-                      : 'iOS 系统隐私与硬件权限'),
-              footer: '本地网络（局域网发现电脑 DSH 服务）权限由系统在首次局域网扫描或连接时自动提示，也可在系统设置中随时调整。',
+              header: '系统隐私权限',
+              footer: '本地网络权限在首次局域网发现时由系统提示。',
               dividerIndent: 58,
               children: [
                 for (final item in appleItems)
@@ -1020,12 +1015,12 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '桌面 / 非 Android 客户端环境',
+                        '当前平台说明',
                         style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        '上方 AI 工具操作权限与会话命令放行规则在所有平台实时生效；Android 专属无障碍屏幕操控、悬浮窗与后台电池保活仅在 Android 手机端显示。',
+                        'AI 工具权限在全平台生效；无障碍与悬浮窗仅 Android 支持。',
                         style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
                       ),
                     ],
@@ -1100,13 +1095,13 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                         Text(
                           needsRetoggle
                               ? ((adbReady || writeSecureReady)
-                                  ? '检测到无障碍服务未绑定，可点击下方通过 ${adb.activeChannelShortLabel} 一键自动修复'
-                                  : '检测到无障碍开关已开但系统未绑定服务，请点击下方修复')
+                                  ? '无障碍未绑定，可通过 ${adb.activeChannelShortLabel} 一键修复'
+                                  : '无障碍未绑定，请先关闭再重新开启')
                               : (adbReady && anyPermMissing
-                                  ? '${adb.activeChannelDetailLabel} 已就绪 · 点击下方免进设置一键开放全部权限'
+                                  ? '${adb.activeChannelDetailLabel} 已就绪，可一键开放全部权限'
                                   : (canOfflineSelfHealA11y
-                                      ? '已持有本机持久化安全权限 · 免连 ADB 即可一键开启无障碍'
-                                      : '集中管理操控手机、后台保活、文件挂载与语音所需权限')),
+                                      ? '已持本机授权，可直接开启无障碍'
+                                      : '管理操控、保活、存储与语音权限')),
                           style: TextStyle(
                             fontSize: 12,
                             height: 1.35,
@@ -1210,8 +1205,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
             padding: const EdgeInsets.only(top: 12),
             child: GrassBagStatusBanner(
               tone: GrassBagBannerTone.error,
-              title: '无障碍服务未绑定 / 系统提示「服务出现故障」',
-              message: '覆盖安装更新、应用被后台强杀或 Android 13+ 受限设置会导致系统开关虽开但底层服务连接已断开（设置中常显示「服务出现故障」）。可直接使用下方 ADB / Shizuku 一键自动重绑修复，或进入无障碍设置关闭后重新开启。',
+              title: '无障碍服务未绑定',
+              message: '覆盖安装、后台查杀或受限设置会导致开关异常断连，可一键修复或先关闭再重开。',
               padding: const EdgeInsets.all(14),
               borderRadius: 20,
               action: Wrap(
@@ -1274,9 +1269,9 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
             child: GrassBagStatusBanner(
               key: const ValueKey('banner-shizuku-unhealthy'),
               tone: GrassBagBannerTone.warn,
-              title: '检测到 Shizuku 服务进程无响应（已自动拦截假在线）',
+              title: 'Shizuku 服务无响应',
               message: adb.lastError ??
-                  'Shizuku 处于已授权状态，但底层 Binder / Shell 未响应（OriginOS / Android 17 后台冻结常见现象）。请打开 Shizuku 先「停止」再「启动」，或直接改用下方更稳定的「无线调试直接配对」。',
+                  '服务可能被后台冻结，请重启 Shizuku 或改用无线调试配对。',
               padding: const EdgeInsets.all(14),
               borderRadius: 20,
               action: Wrap(
@@ -1321,10 +1316,10 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
         // 2c. Shizuku + Direct Wireless ADB Pairing + 1-Tap Grant All Permissions Section
         GrassBagGroupedSection(
-          header: 'ADB 免设置授权与一键开放权限',
+          header: 'ADB 授权',
           footer: adb.sdk37ShizukuAppListBug
-              ? 'ADB 工具链已预装在容器内。注：Android 17 (SDK 37) 变更了系统 IPackageManager 接口，会导致官方 Shizuku (≤13.6.0) 内的「已授权应用」列表显示为空（属 Shizuku 已知兼容问题，不影响 GrassBag 底层 Binder / Rish 直连）；若 Shizuku 后台易被系统冻结，推荐直接使用「无线调试直接配对」。'
-              : 'ADB 工具链已预装在容器内并随更新自动发放。通过 Shizuku 授权或本机无线调试直接配对后，既可在容器与智能体中使用 adb 功能，也能免去逐个进系统设置的繁琐，一键自动开放全部权限。',
+              ? 'Android 17 上 Shizuku 已授权列表可能显示为空（不影响使用）；若易被冻结，建议改用无线调试配对。'
+              : '授权后可一键开放权限，并在容器中使用预装 adb。',
           dividerIndent: 58,
           children: [
             GrassBagListTile(
@@ -1340,17 +1335,17 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: adb.shizukuReady || adb.shizukuUnhealthy,
               ),
-              title: const Text('Shizuku 快捷授权'),
+              title: const Text('Shizuku 授权'),
               subtitle: Text(
                 adb.shizukuUnhealthy
-                    ? 'Shizuku 已授权但服务进程无响应（后台被冻结）· 点此重测或改用无线调试直连'
+                    ? '服务无响应，点击重测或改用无线调试'
                     : (adb.shizukuReady
-                        ? '已通过 Shizuku 授权 (${adb.shizukuUid == 0 ? 'Root UID 0' : 'ADB Shell UID 2000'}) · Binder 直连与容器 adb 自检正常'
+                        ? '已授权 (${adb.shizukuUid == 0 ? 'Root' : 'ADB'})'
                         : (adb.shizukuRunning
-                            ? '检测到 Shizuku 正在运行 · 点击弹窗一键授予 ADB 权限'
+                            ? '运行中 · 点击授予权限'
                             : (adb.shizukuInstalled || perms.shizukuInstalled
-                                ? '已安装 Shizuku 但服务未启动 · 点击打开 Shizuku 启动服务'
-                                : '未安装 Shizuku · 已安装用户可直接授权，免配对使用 ADB'))),
+                                ? '已安装，服务未启动'
+                                : '未安装'))),
               ),
               trailing: _PermBadge(
                 label: adb.shizukuUnhealthy
@@ -1391,17 +1386,17 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: adb.adbConnected || adb.pairingModeActive,
               ),
-              title: const Text('无线调试直接配对（免装 Shizuku）'),
+              title: const Text('无线调试配对'),
               subtitle: Text(
                 adb.adbConnected
-                    ? '已连接本机 ADB (${adb.connectedAdbSerial}) · 容器预装 adb 就绪'
+                    ? '已连接 (${adb.connectedAdbSerial})'
                     : (adb.pairingModeActive
                         ? (adb.discoveredPairingPort > 0
-                            ? '已发现配对端口 :${adb.discoveredPairingPort} · 请在通知栏或点此输入配对码'
-                            : '正在监听无线调试配对服务 · 点此查看配对引导')
+                            ? '已发现端口 :${adb.discoveredPairingPort}，请输入配对码'
+                            : '等待配对中 · 点击查看步骤')
                         : (adb.hasSavedKeypair
-                            ? '已保存配对密钥 · 开启系统无线调试即可自动连接本机预装 ADB'
-                            : 'Android 11+ 免电脑直接配对 · 支持在下拉通知栏直输 6 位配对码')),
+                            ? '已保存密钥 · 开启无线调试自动重连'
+                            : 'Android 11+ 免电脑，通知栏直输配对码')),
               ),
               trailing: _PermBadge(
                 label: adb.adbConnected
@@ -1430,15 +1425,15 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               ),
               title: Text(
                 adb.grantAllBusy
-                    ? '正在通过 ${adb.activeChannelShortLabel} 自动配置权限…'
-                    : '一键开放全部系统权限',
+                    ? '正在配置权限…'
+                    : '一键开放全部权限',
               ),
               subtitle: Text(
                 adbReady
-                    ? '通过 ${adb.activeChannelDetailLabel} 自动开启无障碍（含解锁受限设置与持久化自愈权限）、悬浮窗、电池白名单、存储与通知'
+                    ? '自动开启无障碍、悬浮窗、电池白名单、存储与通知'
                     : (canOfflineSelfHealA11y
-                        ? '当前未连 ADB，但已持有本机持久化安全权限 · 点击可直接自动开启/修复无障碍服务'
-                        : '请先完成上方 Shizuku 授权或无线调试直接配对，即可解锁一键自动配置'),
+                        ? '已持本机授权 · 可直接修复无障碍'
+                        : '完成上方 Shizuku 或无线调试授权后可用'),
               ),
               trailing: _PermBadge(
                 label: adb.grantAllBusy
@@ -1472,8 +1467,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
         // 3. Automation & Phone Control Permissions
         GrassBagGroupedSection(
-          header: '操控手机与屏幕自动化（核心必需）',
-          footer: '开启无障碍服务后，助手可在手机操控安全护栏保护下执行屏幕识别、点击、滑动、输入与打开应用操作。',
+          header: '手机操控',
           dividerIndent: 58,
           children: [
             GrassBagListTile(
@@ -1486,13 +1480,13 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: perms.accessibilityEnabled,
               ),
-              title: const Text('无障碍屏幕操控'),
+              title: const Text('无障碍服务'),
               subtitle: Text(
                 perms.accessibilityEnabled
-                    ? '服务运行正常 · 可识别屏幕内容并执行点击/滑动/输入'
+                    ? '运行正常'
                     : (needsRetoggle
-                        ? '系统开关已开但未绑定，请点此关闭后重新开启'
-                        : '核心必需 · 开启后即可让助手代劳操作手机'),
+                        ? '已开启但未绑定，请先关再开'
+                        : '读屏与跨应用操作必需'),
               ),
               trailing: _PermBadge(
                 label: perms.accessibilityEnabled
@@ -1522,8 +1516,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: perms.overlayGranted,
               ),
-              title: const Text('悬浮窗权限（急停浮球）'),
-              subtitle: const Text('推荐开启 · 跨应用自动操作时显示悬浮状态与一键急停按钮'),
+              title: const Text('悬浮窗权限'),
+              subtitle: const Text('跨应用操作时显示悬浮状态与急停按钮'),
               trailing: _PermBadge(
                 label: perms.overlayGranted ? '已授权' : '去开启',
                 bg: perms.overlayGranted ? t.okSoft : t.warnSoft,
@@ -1540,8 +1534,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                   size: 34,
                   iconSize: 16,
                 ),
-                title: const Text('Android 13+ 受限设置解锁指南'),
-                subtitle: const Text('解决无障碍灰显、无法开启或开启后不生效问题'),
+                title: const Text('受限设置解锁指南'),
+                subtitle: const Text('无障碍灰显或开启无效时查看'),
                 showChevron: true,
                 onTap: () => _showRestrictedSettingsGuide(context, tier),
               ),
@@ -1552,10 +1546,10 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
         // 4. Background Keepalive & Notifications
         GrassBagGroupedSection(
-          header: '后台运行与通知（推荐开启）',
+          header: '后台运行与通知',
           footer: perms.backgroundRestricted
-              ? '检测到系统已限制 GrassBag 后台活动，切到其他应用时极易触发网络断连或任务中断，请立即设为「允许后台高耗电 / 无限制」。'
-              : '开启忽略电池优化并加入厂商后台高耗电与自启动白名单，可防止切到其他应用操作时被系统冻结断网或查杀容器。',
+              ? '系统已限制后台活动，切出应用可能断连，请设为无限制。'
+              : null,
           dividerIndent: 58,
           children: [
             GrassBagListTile(
@@ -1566,11 +1560,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: perms.batteryOptIgnored && !perms.backgroundRestricted,
               ),
-              title: const Text('忽略电池优化（后台保活）'),
+              title: const Text('忽略电池优化'),
               subtitle: Text(
                 perms.backgroundRestricted
-                    ? '当前受系统后台限制，请设为无限制以防止切应用断网'
-                    : '保持本机 DSH 引擎、长对话与无障碍服务稳定在线',
+                    ? '后台受限，请设为无限制'
+                    : '保持引擎与无障碍服务在线',
               ),
               trailing: _PermBadge(
                 label: perms.backgroundRestricted
@@ -1592,11 +1586,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: perms.engineServiceActive,
               ),
-              title: const Text('厂商后台高耗电与自启动白名单'),
+              title: const Text('厂商后台与自启动'),
               subtitle: Text(
                 perms.engineServiceActive
-                    ? '前台保活通道运行中 · OriginOS / HyperOS / ColorOS 建议开启允许后台高耗电与自启动'
-                    : '直达系统后台耗电管理，防止切换其他应用时触发传输中断或杀后台',
+                    ? '前台保活运行中 · 建议允许后台高耗电'
+                    : '防止切出应用时断连或杀后台',
               ),
               showChevron: true,
               onTap: () => native.openPermissionSettings('oem_keepalive'),
@@ -1632,7 +1626,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
         // 5. Storage & Media Permissions
         GrassBagGroupedSection(
-          header: '存储与多媒体（按需开启）',
+          header: '存储与媒体',
           dividerIndent: 58,
           children: [
             GrassBagListTile(
@@ -1643,11 +1637,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 iconSize: 16,
                 filled: perms.allFilesGranted,
               ),
-              title: const Text('手机公共存储（下载、文档等）'),
+              title: const Text('公共存储访问'),
               subtitle: Text(
                 perms.sdkInt >= 30
-                    ? '允许容器读写手机下载、文档目录及导出加密备份'
-                    : '允许访问手机存储空间与读写文件',
+                    ? '读写下载、文档目录与导出备份'
+                    : '访问存储空间与读写文件',
               ),
               trailing: _PermBadge(
                 label: perms.allFilesGranted ? '已授权' : '去开启',
@@ -1672,7 +1666,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 filled: perms.microphoneGranted,
               ),
               title: const Text('麦克风权限'),
-              subtitle: const Text('用于语音输入与语音转写功能'),
+              subtitle: const Text('语音输入与转写'),
               trailing: _PermBadge(
                 label: perms.microphoneGranted ? '已授权' : '点击申请',
                 bg: perms.microphoneGranted ? t.okSoft : t.fill1,
@@ -1694,8 +1688,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 size: 34,
                 iconSize: 16,
               ),
-              title: const Text('系统应用信息页'),
-              subtitle: const Text('进入系统设置管理自启动、省电策略与所有权限'),
+              title: const Text('应用信息'),
+              subtitle: const Text('在系统设置中管理全部权限'),
               showChevron: true,
               onTap: () => native.openPermissionSettings('app_details'),
             ),

@@ -445,12 +445,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我用 DSH Desktop'), findsOneWidget);
       expect(find.text('我已运行 dsh web'), findsOneWidget);
-      expect(find.textContaining('插件 → 添加插件 → 手机连接'), findsOneWidget);
+      expect(find.textContaining('打开指南链接'), findsOneWidget);
       expect(find.byKey(const ValueKey('pair-copy-desktop-guide-btn')), findsOneWidget);
 
       await tester.tap(find.text('我已运行 dsh web'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('启动链接'), findsWidgets);
+      expect(find.textContaining('粘贴连接链接'), findsWidgets);
     });
 
     testWidgets('failure recovery surfaces single targeted CTA for selfDevice/loopback (no 127.0.0.1 command), expired QR, and realtime failure', (tester) async {

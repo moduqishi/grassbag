@@ -445,11 +445,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                         tone: GrassBagBannerTone.info,
                         icon: CupertinoIcons.info_circle_fill,
                         title: isRemoteHost
-                            ? '远程主机「$activeHostName」授权提示'
-                            : '外部浏览器授权进行中',
+                            ? '「$activeHostName」授权提示'
+                            : '外部浏览器授权中',
                         message: isRemoteHost
-                            ? 'DeepSeek 授权回调默认指向目标电脑本机端口；在电脑浏览器完成登录后将自动同步，也可点击下方立即检测。'
-                            : '请在外部浏览器完成 DeepSeek 授权，完成后将自动同步账号状态并返回。',
+                            ? '在电脑浏览器完成登录后自动同步，也可点击下方立即检测。'
+                            : '请在外部浏览器完成登录，完成后自动返回。',
                         borderRadius: 16,
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                         action: Wrap(
@@ -467,7 +467,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                                 onTap: _copySignInUrl,
                               ),
                             GrassBagPrimaryGlassButton(
-                              label: _manualChecking ? '正在检测…' : '我已完成登录 · 检测并返回',
+                              label: _manualChecking ? '检测中…' : '我已登录，检测状态',
                               icon: CupertinoIcons.checkmark_shield_fill,
                               height: 32,
                               tier: glassTier,

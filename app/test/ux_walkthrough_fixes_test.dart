@@ -82,17 +82,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我用 DSH Desktop'), findsOneWidget);
       expect(find.text('我已运行 dsh web'), findsOneWidget);
-      expect(find.text('复制电脑端操作指南链接'), findsOneWidget);
+      expect(find.text('复制电脑端指南链接'), findsOneWidget);
       expect(find.textContaining('dsh plugin add'), findsNothing);
       await tester.tap(find.text('我已运行 dsh web'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('启动链接'), findsWidgets);
+      expect(find.textContaining('粘贴连接链接'), findsWidgets);
 
       // Type a remote address then skip to Step 2
       const typedUrl = 'http://192.168.1.77:8767';
       await tester.enterText(find.byType(CupertinoTextField).first, typedUrl);
       await tester.pump();
-      await tester.tap(find.text('稍后配置，继续下一步'));
+      await tester.tap(find.text('稍后配置'));
       await tester.pumpAndSettle();
 
       // Step 2 when no host is connected MUST NOT show misleading active API Key / DeepSeek bounce buttons!

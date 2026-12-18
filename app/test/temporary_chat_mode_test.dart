@@ -6470,7 +6470,7 @@ export default function App() {
             await tester.tap(find.text('完全权限').hitTestable());
             await tick();
             expect(find.text(warning).hitTestable(), findsOneWidget);
-            expect(find.textContaining('无需逐条询问'), findsOneWidget);
+            expect(find.textContaining('直接改文件和执行命令'), findsOneWidget);
             final actionable = tester.semantics
                 .simulatedAccessibilityTraversal()
                 .map((node) => node.getSemanticsData())

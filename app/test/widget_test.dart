@@ -200,7 +200,7 @@ void main() {
       await tester.tap(find.text('本机与远程主机'));
       await tester.pumpAndSettle();
       expect(find.text('公司 MacBook'), findsNothing);
-      expect(find.text('本机环境（容器与 DSH 引擎）'), findsOneWidget);
+      expect(find.text('本机环境'), findsOneWidget);
 
       await tester.ensureVisible(find.text('外观与主题'));
       await tester.pumpAndSettle();
@@ -642,7 +642,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('浏览与挂载工作区'), findsOneWidget);
+    expect(find.text('挂载工作区'), findsOneWidget);
     expect(find.text('挂载当前目录'), findsOneWidget);
     expect(find.text('主目录 ~'), findsOneWidget);
     expect(find.text('新建'), findsOneWidget);
@@ -723,7 +723,7 @@ void main() {
     await tester.tap(find.text('自定义中转 / 兼容站'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('添加自定义渠道 / 中转站'), findsOneWidget);
+    expect(find.text('添加自定义渠道'), findsOneWidget);
     expect(find.text('OpenAI 兼容'), findsOneWidget);
     expect(find.text('Anthropic'), findsOneWidget);
     expect(find.text('128K'), findsOneWidget);
@@ -750,16 +750,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     // DSH Single Source of Truth: offline save MUST NOT fake-succeed or close the sheet!
-    expect(find.text('添加自定义渠道 / 中转站'), findsOneWidget);
+    expect(find.text('添加自定义渠道'), findsOneWidget);
     expect(find.textContaining('当前未连接到 DSH 核心'), findsWidgets);
 
     // Dismissing a dirty sheet triggers the unsaved-changes confirmation guard!
     await tester.tap(find.byIcon(CupertinoIcons.xmark).first);
     await tester.pumpAndSettle();
-    expect(find.text('放弃未保存的渠道配置？'), findsOneWidget);
-    await tester.tap(find.text('放弃更改'));
+    expect(find.text('放弃更改？'), findsOneWidget);
+    await tester.tap(find.text('放弃'));
     await tester.pumpAndSettle();
-    expect(find.text('添加自定义渠道 / 中转站'), findsNothing);
+    expect(find.text('添加自定义渠道'), findsNothing);
 
     await tester.tap(find.textContaining('全部模型'));
     await tester.pumpAndSettle();
@@ -1870,11 +1870,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我用 DSH Desktop'), findsOneWidget);
       expect(find.text('我已运行 dsh web'), findsOneWidget);
-      expect(find.text('复制电脑端操作指南链接'), findsOneWidget);
+      expect(find.text('复制电脑端指南链接'), findsOneWidget);
 
       await tester.tap(find.text('我已运行 dsh web'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('启动链接'), findsWidgets);
+      expect(find.textContaining('粘贴连接链接'), findsWidgets);
       await tester.tap(find.textContaining('127.0.0.1'));
       await tester.pumpAndSettle();
       expect(find.textContaining('dsh web --host'), findsWidgets);
@@ -2134,7 +2134,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我用 DSH Desktop'), findsOneWidget);
       expect(find.text('我已运行 dsh web'), findsOneWidget);
-      expect(find.text('复制电脑端操作指南链接'), findsOneWidget);
+      expect(find.text('复制电脑端指南链接'), findsOneWidget);
 
       await tester.tap(find.text('我已运行 dsh web'));
       await tester.pumpAndSettle();
@@ -2172,7 +2172,7 @@ void main() {
         ),
       );
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('无障碍服务未绑定 / 系统提示「服务出现故障」'), findsOneWidget);
+      expect(find.text('无障碍服务未绑定'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 5));

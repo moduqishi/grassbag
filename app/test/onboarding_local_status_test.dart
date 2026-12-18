@@ -109,7 +109,7 @@ void main() {
       ),
     );
     await settle(tester);
-    expect(find.text('本机引擎运行正常'), findsOneWidget);
+    expect(find.text('本机引擎运行中'), findsOneWidget);
     expect(button, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 4));
@@ -136,9 +136,9 @@ void main() {
     );
     await settle(tester);
     expect(find.text('已接入'), findsOneWidget);
-    expect(find.text('本机引擎运行正常'), findsNothing);
+    expect(find.text('本机引擎运行中'), findsNothing);
     expect(find.text('启动本机引擎'), findsOneWidget);
-    expect(find.text('本机容器已就绪（引擎未运行）'), findsOneWidget);
+    expect(find.text('本机引擎未启动'), findsOneWidget);
     expect(find.text('继续使用远程主机 · Demo'), findsOneWidget);
     expect(ctrl.state.activeHostId, 'demo');
     ctrl.state =
@@ -146,7 +146,7 @@ void main() {
     await settle(tester);
     expect(find.text('继续使用远程主机 · Demo'), findsNothing);
     expect(find.text('已接入'), findsNothing);
-    expect(find.text('稍后配置，继续下一步'), findsOneWidget);
+    expect(find.text('稍后配置'), findsOneWidget);
     expect(ctrl.state.activeHostId, 'demo');
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
@@ -161,7 +161,7 @@ void main() {
       nativeRuntimeStatus: const NativeRuntimeStatus(engineState: 'error'),
     );
     await settle(tester);
-    expect(find.text('重试部署本机环境'), findsOneWidget);
+    expect(find.text('重试部署'), findsOneWidget);
     expect(find.text('重试启动本机引擎'), findsNothing);
     ctrl.state = ctrl.state.copyWith(
       connectionPhase: ConnectionPhase.bootstrapping,
@@ -172,7 +172,7 @@ void main() {
     );
     await settle(tester);
     expect(find.text('暂停'), findsOneWidget);
-    expect(find.text('重试部署本机环境'), findsNothing);
+    expect(find.text('重试部署'), findsNothing);
     expect(find.text('本机容器启动遇到异常'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));

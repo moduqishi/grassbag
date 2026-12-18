@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart' as wv;
 
+import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/preview_webview_pane.dart';
 import 'scripting_runtime.dart';
@@ -1369,13 +1370,13 @@ class _GbScriptingWebViewPaneState extends State<GbScriptingWebViewPane> {
                   top: 0,
                   left: 0,
                   right: 0,
-                  child: LinearProgressIndicator(
+                  child: GrassBagProgressBar(
                     value: widget.session.estimatedProgress > 0.05
                         ? widget.session.estimatedProgress
                         : null,
-                    minHeight: 2,
-                    backgroundColor: Colors.transparent,
-                    valueColor: AlwaysStoppedAnimation<Color>(t.primary),
+                    height: 2,
+                    color: t.primary,
+                    trackColor: Colors.transparent,
                   ),
                 ),
             ],

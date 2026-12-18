@@ -16,6 +16,10 @@ class ScriptingSyntaxError implements Exception {
   String toString() => 'Scripting 语法错误 (第 $line 行, 第 $column 列): $message';
 }
 
+class _ScriptingRecursionLimitError extends ScriptingSyntaxError {
+  const _ScriptingRecursionLimitError(super.message, {super.line, super.column});
+}
+
 // ---------------------------------------------------------------------------
 // AST Nodes
 // ---------------------------------------------------------------------------
@@ -496,9 +500,12 @@ class ScJsxElementExpr extends ScExpr {
 class ScriptingParser {
   ScriptingParser(this._src) : _len = _src.length;
 
+  static const int maxRecursionDepth = 96;
+
   final String _src;
   final int _len;
   int _pos = 0;
+  int _recursionDepth = 0;
   // A failed arrow-parameter probe can recursively read default expressions twice.
   // Remember negative parenthesized probes, not the AST or user source, so nested
   // assignments in bundled JS do not branch exponentially. Limit hostile inputs.
@@ -513,6 +520,23 @@ class ScriptingParser {
   static ScProgram parse(String source) {
     final p = ScriptingParser(source);
     return p._parseProgram();
+  }
+
+  T _enterDepth<T>(T Function() body) {
+    if (++_recursionDepth > maxRecursionDepth) {
+      _recursionDepth--;
+      final lc = _lineCol();
+      throw _ScriptingRecursionLimitError(
+        '语法嵌套层级超过安全上限 ($maxRecursionDepth)',
+        line: lc.line,
+        column: lc.col,
+      );
+    }
+    try {
+      return body();
+    } finally {
+      _recursionDepth--;
+    }
   }
 
   ({int line, int col}) _lineCol([int? at]) {
@@ -685,7 +709,7 @@ class ScriptingParser {
     'const',
   };
 
-  void _skipTemplateLiteralText() {
+  void _skipTemplateLiteralText() => _enterDepth(() {
     if (_peek() != 0x60 /* ` */) return;
     _pos++;
     while (!_eof) {
@@ -714,7 +738,7 @@ class ScriptingParser {
         }
       }
     }
-  }
+  });
 
   void _skipTypeAnnotation({bool stopAtArrow = false}) {
     _skipWs();
@@ -1186,7 +1210,9 @@ class ScriptingParser {
     return ScProgram(stmts);
   }
 
-  ScStmt _parseStmt() {
+  ScStmt _parseStmt() => _enterDepth(_parseStmtInner);
+
+  ScStmt _parseStmtInner() {
     _skipWs();
     if (_eof) return const ScEmptyStmt();
     if (_peek() == 0x3B) {
@@ -2006,7 +2032,10 @@ class ScriptingParser {
     return ScVarDecl(kind: kind, declarations: decls);
   }
 
-  ScPattern _parsePattern({bool allowDefault = true}) {
+  ScPattern _parsePattern({bool allowDefault = true}) =>
+      _enterDepth(() => _parsePatternInner(allowDefault: allowDefault));
+
+  ScPattern _parsePatternInner({bool allowDefault = true}) {
     _skipWs();
     ScPattern base;
     if (_peek() == 0x5B /* [ */) {
@@ -2227,6 +2256,8 @@ class ScriptingParser {
             body: body,
           );
         }
+      } on _ScriptingRecursionLimitError {
+        rethrow;
       } catch (_) {}
       _pos = saved;
     }
@@ -2353,7 +2384,9 @@ class ScriptingParser {
     return ScSequenceExpr(list);
   }
 
-  ScExpr _parseAssignment() {
+  ScExpr _parseAssignment() => _enterDepth(_parseAssignmentInner);
+
+  ScExpr _parseAssignmentInner() {
     _skipWs();
     final start = _pos;
     if (!_notArrow.contains(start)) {
@@ -2434,6 +2467,8 @@ class ScriptingParser {
         _pos = saved;
         return null;
       }
+    } on _ScriptingRecursionLimitError {
+      rethrow;
     } catch (_) {
       _pos = saved;
       return null;
@@ -2652,7 +2687,7 @@ class ScriptingParser {
     _skipWs();
     if (_startsWith('**') && !_startsWith('**=')) {
       _pos += 2;
-      return ScBinaryExpr('**', left, _parseExponent());
+      return ScBinaryExpr('**', left, _enterDepth(_parseExponent));
     }
     return left;
   }
@@ -2660,7 +2695,7 @@ class ScriptingParser {
   ScExpr _parseUnary() {
     _skipWs();
     if (_matchKeyword('await')) {
-      return ScAwaitExpr(_parseUnary());
+      return ScAwaitExpr(_enterDepth(_parseUnary));
     }
     if (_matchKeyword('yield')) {
       _matchSym('*');
@@ -2670,38 +2705,38 @@ class ScriptingParser {
       return _parseAssignment();
     }
     if (_matchKeyword('typeof')) {
-      return ScUnaryExpr('typeof', _parseUnary());
+      return ScUnaryExpr('typeof', _enterDepth(_parseUnary));
     }
     if (_matchKeyword('void')) {
-      return ScUnaryExpr('void', _parseUnary());
+      return ScUnaryExpr('void', _enterDepth(_parseUnary));
     }
     if (_matchKeyword('delete')) {
-      return ScUnaryExpr('delete', _parseUnary());
+      return ScUnaryExpr('delete', _enterDepth(_parseUnary));
     }
     if (_startsWith('++')) {
       _pos += 2;
-      return ScUpdateExpr('++', _parseUnary(), prefix: true);
+      return ScUpdateExpr('++', _enterDepth(_parseUnary), prefix: true);
     }
     if (_startsWith('--')) {
       _pos += 2;
-      return ScUpdateExpr('--', _parseUnary(), prefix: true);
+      return ScUpdateExpr('--', _enterDepth(_parseUnary), prefix: true);
     }
     final c = _peek();
     if (c == 0x21 /* ! */) {
       _pos++;
-      return ScUnaryExpr('!', _parseUnary());
+      return ScUnaryExpr('!', _enterDepth(_parseUnary));
     }
     if (c == 0x2D /* - */ && _peek(1) != 0x2D) {
       _pos++;
-      return ScUnaryExpr('-', _parseUnary());
+      return ScUnaryExpr('-', _enterDepth(_parseUnary));
     }
     if (c == 0x2B /* + */ && _peek(1) != 0x2B) {
       _pos++;
-      return ScUnaryExpr('+', _parseUnary());
+      return ScUnaryExpr('+', _enterDepth(_parseUnary));
     }
     if (c == 0x7E /* ~ */) {
       _pos++;
-      return ScUnaryExpr('~', _parseUnary());
+      return ScUnaryExpr('~', _enterDepth(_parseUnary));
     }
     return _parsePostfix();
   }
@@ -3301,13 +3336,15 @@ class ScriptingParser {
       _skipWs();
       if (_tsPrimitiveTypeNames.contains(word) && _peek() == 0x3E) {
         _pos++;
-        return _parseUnary();
+        return _enterDepth(_parseUnary);
       }
       _pos = wStart;
     }
     _pos = saved;
     try {
       return _parseJsxElement();
+    } on _ScriptingRecursionLimitError {
+      rethrow;
     } on ScriptingSyntaxError {
       // Fallback for non-JSX `.ts` files using `<MyType>expr` angle-bracket assertions,
       // ONLY if the leading `<...>` has no JSX attributes and is followed by a valid unary expr.
@@ -3317,7 +3354,9 @@ class ScriptingParser {
       if (_pos > saved && !_src.substring(saved, _pos).contains('=') && !_src.substring(saved, _pos).endsWith('/>')) {
         final afterCast = _pos;
         try {
-          return _parseUnary();
+          return _enterDepth(_parseUnary);
+        } on _ScriptingRecursionLimitError {
+          rethrow;
         } catch (_) {
           _pos = afterCast;
         }
@@ -3327,7 +3366,9 @@ class ScriptingParser {
     }
   }
 
-  ScJsxElementExpr _parseJsxElement() {
+  ScJsxElementExpr _parseJsxElement() => _enterDepth(_parseJsxElementInner);
+
+  ScJsxElementExpr _parseJsxElementInner() {
     _expectSym('<');
     // Fragment shorthand `<> ... </>`
     if (_peek() == 0x3E /* > */) {

@@ -198,6 +198,9 @@ class MiniAppHostBridge {
   @visibleForTesting
   static bool hasScriptSessionService(String name) => _scriptSessionServices.containsKey(name);
 
+  static const Duration defaultKeychainHydrateTimeout = Duration(milliseconds: 2000);
+  static final Map<String, Future<void>> _keychainWriteQueues = <String, Future<void>>{};
+
   final Map<String, Map<String, Object?>> _liveActivities = <String, Map<String, Object?>>{};
   final Map<String, ScriptingCallable> _appIntents = <String, ScriptingCallable>{};
   final Map<String, ({Map<String, dynamic> spec, ScriptingCallable handler})> runtimeSkills =
@@ -205,14 +208,108 @@ class MiniAppHostBridge {
   final List<MiniAppWebSocketHandle> _openWebSockets = <MiniAppWebSocketHandle>[];
   int _pendingWebSockets = 0;
   final List<GbScriptingWebViewSession> _webViewSessions = <GbScriptingWebViewSession>[];
+  final Map<String, Timer> _scheduledNotifications = <String, Timer>{};
+  final Set<String> _dispatchedNotificationIds = <String>{};
+  int _notificationSeq = 0;
 
   @visibleForTesting
   int get openWebSocketCount => _openWebSockets.length;
+
+  @visibleForTesting
+  int get scheduledNotificationCount => _scheduledNotifications.length;
+
+  @visibleForTesting
+  Duration keychainHydrateTimeout = defaultKeychainHydrateTimeout;
+
+  @visibleForTesting
+  Future<String?> Function(String key)? keychainGetOverrideForTest;
+
+  @visibleForTesting
+  Future<void> Function(String key, String value)? keychainPutOverrideForTest;
+
+  bool _keychainHydrateFailed = false;
+  final Map<String, String> _keychainPendingSets = <String, String>{};
+  final Set<String> _keychainPendingRemovals = <String>{};
+
+  @visibleForTesting
+  bool get keychainHydrateFailed => _keychainHydrateFailed;
+
+  @visibleForTesting
+  Future<void> flushKeychainForTest() =>
+      _keychainWriteQueues['gb_miniapp_kc_${package.id}'] ?? Future<void>.value();
+
   bool _audioPlayedByBridge = false;
   bool _backgroundKeepAlive = false;
   bool _kvHydrated = false;
   Timer? _kvSaveTimer;
   bool _disposed = false;
+
+  Future<String?> _readKeychainSecret(String secretKey) {
+    final override = keychainGetOverrideForTest;
+    if (override != null) return override(secretKey);
+    return GrassBagNativeBridge.instance.getSecret(secretKey);
+  }
+
+  Future<void> _writeKeychainSecret(String secretKey, String encoded) {
+    final override = keychainPutOverrideForTest;
+    if (override != null) return override(secretKey, encoded);
+    return GrassBagNativeBridge.instance.putSecret(secretKey, encoded);
+  }
+
+  void _enqueueKeychainPersist(Map<String, String> snapshot) {
+    if (!persistKv || validationOnly || _disposed) return;
+    final secretKey = 'gb_miniapp_kc_${package.id}';
+    final prior = _keychainWriteQueues[secretKey];
+    Future<void> run() async {
+      if (prior != null) {
+        try {
+          await prior;
+        } catch (_) {}
+      }
+      try {
+        Map<String, String> payload = snapshot;
+        if (_keychainHydrateFailed) {
+          // Hydration previously timed out or failed; retry loading remote Vault before
+          // persisting so we never overwrite existing remote secrets with a partial snapshot.
+          final rawKc = await _readKeychainSecret(secretKey).timeout(keychainHydrateTimeout);
+          final merged = <String, String>{};
+          if (rawKc != null && rawKc.isNotEmpty) {
+            final decoded = jsonDecode(rawKc);
+            if (decoded is Map) {
+              for (final e in decoded.entries) {
+                merged[e.key.toString()] = e.value?.toString() ?? '';
+              }
+            }
+          }
+          for (final removedKey in _keychainPendingRemovals) {
+            merged.remove(removedKey);
+          }
+          merged.addAll(_keychainPendingSets);
+          _keychainHydrateFailed = false;
+          _keychainPendingSets.clear();
+          _keychainPendingRemovals.clear();
+          if (!_disposed) {
+            _keychainCache
+              ..clear()
+              ..addAll(merged);
+          }
+          payload = merged;
+        }
+        await _writeKeychainSecret(secretKey, jsonEncode(payload));
+      } catch (_) {
+        // Preserve _keychainHydrateFailed if retry failed; never overwrite remote Vault blindly.
+      }
+    }
+
+    late final Future<void> tail;
+    tail = run().whenComplete(() {
+      if (identical(_keychainWriteQueues[secretKey], tail)) {
+        _keychainWriteQueues.remove(secretKey);
+      }
+    });
+    _keychainWriteQueues[secretKey] = tail;
+    unawaited(tail);
+  }
 
   BuildContext? get _ctx {
     final c = contextGetter?.call();
@@ -249,22 +346,29 @@ class MiniAppHostBridge {
     // Only incur a native Keychain/Vault IPC round-trip when this script actually uses Keychain.
     final usesKeychain = package.files.values.any((src) => src.contains('Keychain'));
     if (usesKeychain) {
+      final secretKey = 'gb_miniapp_kc_${package.id}';
       try {
-        final rawKc = await GrassBagNativeBridge.instance
-            .getSecret('gb_miniapp_kc_${package.id}')
-            .timeout(const Duration(milliseconds: 150), onTimeout: () => null);
+        final rawKc = await _readKeychainSecret(secretKey).timeout(keychainHydrateTimeout);
+        _keychainHydrateFailed = false;
         if (!_disposed && rawKc != null && rawKc.isNotEmpty) {
           final decoded = jsonDecode(rawKc);
           if (decoded is Map) {
+            final hydrated = <String, String>{
+              for (final e in decoded.entries) e.key.toString(): e.value?.toString() ?? '',
+            };
+            // Preserve any local writes made before hydrate finished.
+            for (final k in _keychainPendingRemovals) {
+              hydrated.remove(k);
+            }
+            hydrated.addAll(_keychainPendingSets);
             _keychainCache
               ..clear()
-              ..addEntries(
-                decoded.entries.map((e) => MapEntry(e.key.toString(), e.value?.toString() ?? '')),
-              );
+              ..addAll(hydrated);
           }
         }
       } catch (_) {
-        // Non-fatal in headless/test environments without native secret channel
+        // Hydration timed out or failed: guard against blindly wiping existing remote secrets.
+        _keychainHydrateFailed = true;
       }
     }
   }
@@ -313,6 +417,11 @@ class MiniAppHostBridge {
     }
     _disposed = true;
     _kvSaveTimer?.cancel();
+    for (final timer in _scheduledNotifications.values) {
+      timer.cancel();
+    }
+    _scheduledNotifications.clear();
+    _dispatchedNotificationIds.clear();
     for (final serviceId in List<String>.of(_ownedSessionServices)) {
       final entry = _scriptSessionServices[serviceId];
       if (entry != null && identical(entry.owner, this)) {
@@ -1338,19 +1447,39 @@ class MiniAppHostBridge {
     return <String, Object?>{
       'getString': ScriptingHostFunction.async((_) async {
         await _requirePermission(GbMiniAppPermission.clipboard, reason: '读取系统剪贴板文本');
-        final data = await Clipboard.getData(Clipboard.kTextPlain);
-        return data?.text ?? '';
+        try {
+          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          return data?.text ?? '';
+        } on PlatformException {
+          _emitToast('浏览器或系统限制读取剪贴板，请使用快捷键粘贴', ToastTone.warn);
+          return '';
+        } catch (_) {
+          _emitToast('无法读取系统剪贴板，请使用快捷键粘贴', ToastTone.warn);
+          return '';
+        }
       }),
       'setString': ScriptingHostFunction.async((args) async {
         await _requirePermission(GbMiniAppPermission.clipboard, reason: '写入系统剪贴板');
         final text = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
-        await Clipboard.setData(ClipboardData(text: text));
-        return true;
+        try {
+          await Clipboard.setData(ClipboardData(text: text));
+          return true;
+        } on PlatformException {
+          _emitToast('剪贴板写入受限，请手动复制', ToastTone.warn);
+          return false;
+        } catch (_) {
+          _emitToast('剪贴板写入受限，请手动复制', ToastTone.warn);
+          return false;
+        }
       }),
       'hasStrings': ScriptingHostFunction.async((_) async {
         await _requirePermission(GbMiniAppPermission.clipboard, reason: '检测剪贴板内容');
-        final data = await Clipboard.getData(Clipboard.kTextPlain);
-        return (data?.text ?? '').isNotEmpty;
+        try {
+          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          return (data?.text ?? '').isNotEmpty;
+        } catch (_) {
+          return false;
+        }
       }),
     };
   }
@@ -1405,11 +1534,19 @@ class MiniAppHostBridge {
             ? opts['title'].toString().trim()
             : package.name;
         final body = (opts['body'] ?? opts['subtitle'] ?? '').toString();
-        final id = (opts['id'] ?? opts['identifier'] ?? 'gb-miniapp-${package.id}-${DateTime.now().millisecondsSinceEpoch}').toString();
+        final id = (opts['id'] ??
+                opts['identifier'] ??
+                'gb-miniapp-${package.id}-${DateTime.now().millisecondsSinceEpoch}-${++_notificationSeq}')
+            .toString();
         final delaySec = (opts['delaySeconds'] as num?)?.toDouble() ??
             (opts['seconds'] as num?)?.toDouble() ??
             0;
         Future<void> dispatch() async {
+          if (_disposed) return;
+          if (_dispatchedNotificationIds.length >= 256) {
+            _dispatchedNotificationIds.remove(_dispatchedNotificationIds.first);
+          }
+          _dispatchedNotificationIds.add(id);
           if (GrassBagNativeBridge.instance.hasNativeChannel) {
             await GrassBagNativeBridge.instance.postAlertNotification(
               title,
@@ -1423,9 +1560,17 @@ class MiniAppHostBridge {
         }
 
         if (delaySec > 0 && delaySec <= 3600) {
-          Timer(Duration(milliseconds: (delaySec * 1000).round()), () {
+          if (_disposed) return id;
+          _scheduledNotifications.remove(id)?.cancel();
+          late final Timer timer;
+          timer = Timer(Duration(milliseconds: (delaySec * 1000).round()), () {
+            if (identical(_scheduledNotifications[id], timer)) {
+              _scheduledNotifications.remove(id);
+            }
+            if (_disposed) return;
             unawaited(dispatch());
           });
+          _scheduledNotifications[id] = timer;
         } else {
           await dispatch();
         }
@@ -1434,11 +1579,29 @@ class MiniAppHostBridge {
       'cancel': ScriptingHostFunction.async((args) async {
         final id = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         if (id.isNotEmpty) {
-          await GrassBagNativeBridge.instance.cancelAlertNotification(id);
+          _scheduledNotifications.remove(id)?.cancel();
+          _dispatchedNotificationIds.remove(id);
+          try {
+            await GrassBagNativeBridge.instance.cancelAlertNotification(id);
+          } catch (_) {}
         }
         return true;
       }),
-      'cancelAll': ScriptingHostFunction.async((_) async => true),
+      'cancelAll': ScriptingHostFunction.async((_) async {
+        final pendingIds = _scheduledNotifications.keys.toList(growable: false);
+        for (final timer in _scheduledNotifications.values) {
+          timer.cancel();
+        }
+        _scheduledNotifications.clear();
+        final allIds = <String>{...pendingIds, ..._dispatchedNotificationIds};
+        _dispatchedNotificationIds.clear();
+        for (final id in allIds) {
+          try {
+            await GrassBagNativeBridge.instance.cancelAlertNotification(id);
+          } catch (_) {}
+        }
+        return true;
+      }),
     };
   }
 
@@ -1982,8 +2145,13 @@ class MiniAppHostBridge {
         if (GrassBagNativeBridge.instance.hasNativeChannel) {
           await GrassBagNativeBridge.instance.shareText(text);
         } else {
-          await Clipboard.setData(ClipboardData(text: text));
-          _emitToast('已复制到剪贴板以便分享', ToastTone.ok);
+          try {
+            await Clipboard.setData(ClipboardData(text: text));
+            _emitToast('已复制到剪贴板以便分享', ToastTone.ok);
+          } catch (_) {
+            _emitToast('剪贴板写入受限，请手动复制分享', ToastTone.warn);
+            return false;
+          }
         }
         return true;
       }),
@@ -2147,13 +2315,7 @@ class MiniAppHostBridge {
     }
 
     void persistKeychain() {
-      if (!persistKv || validationOnly || _disposed) return;
-      final encoded = jsonEncode(_keychainCache);
-      unawaited(() async {
-        try {
-          await GrassBagNativeBridge.instance.putSecret('gb_miniapp_kc_${package.id}', encoded);
-        } catch (_) {}
-      }());
+      _enqueueKeychainPersist(Map<String, String>.from(_keychainCache));
     }
 
     return <String, Object?>{
@@ -2169,6 +2331,10 @@ class MiniAppHostBridge {
         final v = args.length > 1 ? args[1]?.toString() ?? '' : '';
         if (k.isEmpty) return false;
         _keychainCache[k] = v;
+        if (_keychainHydrateFailed) {
+          _keychainPendingSets[k] = v;
+          _keychainPendingRemovals.remove(k);
+        }
         persistKeychain();
         return true;
       }),
@@ -2177,6 +2343,12 @@ class MiniAppHostBridge {
         final k = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         if (k.isEmpty) return false;
         final removed = _keychainCache.remove(k) != null;
+        if (_keychainHydrateFailed) {
+          _keychainPendingRemovals.add(k);
+          _keychainPendingSets.remove(k);
+          persistKeychain();
+          return true;
+        }
         if (removed) persistKeychain();
         return removed;
       }),
@@ -4586,7 +4758,7 @@ class MiniAppHostBridge {
           if (st == null) {
             return <String, Object?>{
               'available': false,
-              'platform': defaultTargetPlatform.name,
+              'platform': kIsWeb ? 'web' : defaultTargetPlatform.name,
             };
           }
           return <String, Object?>{

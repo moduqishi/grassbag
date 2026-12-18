@@ -946,6 +946,183 @@ List<String> buildValidatedMiniAppSshArgs({
   ];
 }
 
+/// Hard byte cap per stream (stdout / stderr) for SSH and bounded subprocess execution
+/// to prevent remote output floods from causing client OOM.
+const int kMiniAppSshMaxOutputBytes = 1024 * 1024; // 1 MiB per stream
+
+/// Runs a subprocess with strict timeout termination (`SIGKILL`) and bounded
+/// stdout/stderr collection to prevent orphan processes and unbounded memory growth.
+Future<({bool ok, int exitCode, String stdout, String stderr, bool timedOut, bool truncated})>
+miniAppRunBoundedProcess(
+  String executable,
+  List<String> arguments, {
+  Duration timeout = const Duration(seconds: 20),
+  int maxOutputBytes = kMiniAppSshMaxOutputBytes,
+}) async {
+  final effectiveMaxBytes = maxOutputBytes < 1 ? 1 : maxOutputBytes;
+  final effectiveTimeout = timeout.isNegative ? Duration.zero : timeout;
+
+  Process? process;
+  StreamSubscription<List<int>>? stdoutSub;
+  StreamSubscription<List<int>>? stderrSub;
+  Timer? timer;
+
+  try {
+    process = await Process.start(executable, arguments);
+    // Non-interactive execution: close stdin immediately so child never blocks on input.
+    unawaited(process.stdin.close().catchError((_) {}));
+
+    final stdoutBuilder = BytesBuilder(copy: false);
+    final stderrBuilder = BytesBuilder(copy: false);
+    final stdoutDone = Completer<void>();
+    final stderrDone = Completer<void>();
+    var timedOut = false;
+    var stdoutTruncated = false;
+    var stderrTruncated = false;
+    var killed = false;
+
+    void killProcess() {
+      if (killed) return;
+      killed = true;
+      try {
+        process?.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+
+    void completeSafely(Completer<void> c) {
+      if (!c.isCompleted) c.complete();
+    }
+
+    stdoutSub = process.stdout.listen(
+      (chunk) {
+        if (stdoutTruncated) return;
+        final remaining = effectiveMaxBytes - stdoutBuilder.length;
+        if (remaining <= 0) {
+          stdoutTruncated = true;
+          killProcess();
+          completeSafely(stdoutDone);
+          unawaited(stdoutSub?.cancel());
+          return;
+        }
+        if (chunk.length > remaining) {
+          stdoutBuilder.add(chunk.sublist(0, remaining));
+          stdoutTruncated = true;
+          killProcess();
+          completeSafely(stdoutDone);
+          unawaited(stdoutSub?.cancel());
+        } else {
+          stdoutBuilder.add(chunk);
+        }
+      },
+      onError: (_) => completeSafely(stdoutDone),
+      onDone: () => completeSafely(stdoutDone),
+      cancelOnError: true,
+    );
+
+    stderrSub = process.stderr.listen(
+      (chunk) {
+        if (stderrTruncated) return;
+        final remaining = effectiveMaxBytes - stderrBuilder.length;
+        if (remaining <= 0) {
+          stderrTruncated = true;
+          killProcess();
+          completeSafely(stderrDone);
+          unawaited(stderrSub?.cancel());
+          return;
+        }
+        if (chunk.length > remaining) {
+          stderrBuilder.add(chunk.sublist(0, remaining));
+          stderrTruncated = true;
+          killProcess();
+          completeSafely(stderrDone);
+          unawaited(stderrSub?.cancel());
+        } else {
+          stderrBuilder.add(chunk);
+        }
+      },
+      onError: (_) => completeSafely(stderrDone),
+      onDone: () => completeSafely(stderrDone),
+      cancelOnError: true,
+    );
+
+    timer = Timer(effectiveTimeout, () {
+      timedOut = true;
+      killProcess();
+      completeSafely(stdoutDone);
+      completeSafely(stderrDone);
+    });
+
+    final exitCode = await process.exitCode.timeout(
+      effectiveTimeout + const Duration(seconds: 2),
+      onTimeout: () {
+        timedOut = true;
+        killProcess();
+        return -1;
+      },
+    );
+
+    if (!timedOut && !stdoutTruncated && !stderrTruncated) {
+      await Future.wait<void>([stdoutDone.future, stderrDone.future]).timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => const <void>[],
+      );
+    }
+
+    final truncated = stdoutTruncated || stderrTruncated;
+    final outText = utf8.decode(stdoutBuilder.takeBytes(), allowMalformed: true);
+    var errText = utf8.decode(stderrBuilder.takeBytes(), allowMalformed: true);
+
+    if (timedOut) {
+      const notice = '命令执行超时（已强杀子进程）';
+      errText = errText.isEmpty ? notice : '$errText\n$notice';
+      return (
+        ok: false,
+        exitCode: -1,
+        stdout: outText,
+        stderr: errText,
+        timedOut: true,
+        truncated: truncated,
+      );
+    }
+    if (truncated) {
+      final notice = '命令输出超过安全上限（$effectiveMaxBytes bytes），已截断并终止子进程';
+      errText = errText.isEmpty ? notice : '$errText\n$notice';
+      return (
+        ok: false,
+        exitCode: exitCode == 0 ? -1 : exitCode,
+        stdout: outText,
+        stderr: errText,
+        timedOut: false,
+        truncated: true,
+      );
+    }
+    return (
+      ok: exitCode == 0,
+      exitCode: exitCode,
+      stdout: outText,
+      stderr: errText,
+      timedOut: false,
+      truncated: false,
+    );
+  } catch (e) {
+    try {
+      process?.kill(ProcessSignal.sigkill);
+    } catch (_) {}
+    return (
+      ok: false,
+      exitCode: -1,
+      stdout: '',
+      stderr: e.toString(),
+      timedOut: false,
+      truncated: false,
+    );
+  } finally {
+    timer?.cancel();
+    unawaited(stdoutSub?.cancel());
+    unawaited(stderrSub?.cancel());
+  }
+}
+
 /// Runs a non-interactive key-authenticated SSH command on desktop platforms (macOS/Linux/Windows).
 Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCommand({
   required String host,
@@ -977,17 +1154,18 @@ Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCom
       stderr: '移动端沙盒不支持本地 ssh 子进程，请改用 GrassBag.host 宿主机或 DSH 通道执行远程命令',
     );
   }
-  try {
-    final res = await Process.run('ssh', args).timeout(timeout);
-    return (
-      ok: res.exitCode == 0,
-      exitCode: res.exitCode,
-      stdout: res.stdout?.toString() ?? '',
-      stderr: res.stderr?.toString() ?? '',
-    );
-  } catch (e) {
-    return (ok: false, exitCode: -1, stdout: '', stderr: e.toString());
-  }
+  final res = await miniAppRunBoundedProcess(
+    'ssh',
+    args,
+    timeout: timeout,
+    maxOutputBytes: kMiniAppSshMaxOutputBytes,
+  );
+  return (
+    ok: res.ok,
+    exitCode: res.exitCode,
+    stdout: res.stdout,
+    stderr: res.stderr,
+  );
 }
 
 /// Installs or updates a GrassBag built-in Skill (`SKILL.md`) into local `$DSH_HOME/skills/<skillName>/SKILL.md`

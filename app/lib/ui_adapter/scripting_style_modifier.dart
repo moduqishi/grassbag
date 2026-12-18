@@ -420,11 +420,15 @@ abstract final class ScriptingStyleModifier {
             : (mode == ScriptingStyleSurfaceMode.outlined ||
                     mode == ScriptingStyleSurfaceMode.solid ||
                     requestsGlass
-                ? iosStyle.borderWidth
+                ? (iosStyle.highContrast ? 1.0 : 0.5)
                 : 0.0));
 
     final resolvedBorderColor = spec.borderColor ??
-        (iosStyle.highContrast ? iosStyle.borderStrong : iosStyle.border);
+        (iosStyle.highContrast
+            ? iosStyle.borderStrong
+            : (iosStyle.isDark
+                ? Colors.white.withValues(alpha: 0.08)
+                : Colors.black.withValues(alpha: 0.06)));
 
     final borderSide = resolvedBorderWidth > 0
         ? BorderSide(color: resolvedBorderColor, width: resolvedBorderWidth)

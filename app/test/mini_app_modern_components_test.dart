@@ -363,32 +363,35 @@ void main() {
         ),
       );
 
+      String readAnimatedText() {
+        final w = tester.widget<Text>(
+          find.byKey(const ValueKey('scripting-animated-number-text')),
+        );
+        return w.data ?? w.textSpan?.toPlainText() ?? '';
+      }
+
       final textWidget = tester.widget<Text>(
         find.byKey(const ValueKey('scripting-animated-number-text')),
       );
-      expect(textWidget.data, '¥100.0 元');
+      expect(readAnimatedText(), '¥100.0 元');
+      final spans = (textWidget.textSpan as TextSpan?)?.children?.whereType<TextSpan>().toList() ?? [];
       expect(
-        textWidget.style?.fontFeatures,
-        contains(const ui.FontFeature.tabularFigures()),
+        spans.any(
+          (s) => s.style?.fontFeatures?.contains(const ui.FontFeature.tabularFigures()) ?? false,
+        ),
+        isTrue,
       );
 
       // Animate to 200.0
       setHostState(() => current = 200.0);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
-      final midText = tester
-          .widget<Text>(find.byKey(const ValueKey('scripting-animated-number-text')))
-          .data!;
+      final midText = readAnimatedText();
       expect(midText, isNot('¥100.0 元'));
       expect(midText, isNot('¥200.0 元'));
 
       await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<Text>(find.byKey(const ValueKey('scripting-animated-number-text')))
-            .data,
-        '¥200.0 元',
-      );
+      expect(readAnimatedText(), '¥200.0 元');
 
       // With reduceMotion=true, jumps directly without intermediate frames
       setHostState(() {
@@ -396,12 +399,7 @@ void main() {
         current = 550.5;
       });
       await tester.pump();
-      expect(
-        tester
-            .widget<Text>(find.byKey(const ValueKey('scripting-animated-number-text')))
-            .data,
-        '¥550.5 元',
-      );
+      expect(readAnimatedText(), '¥550.5 元');
     });
 
     test('ScriptingReorderableList.normalizeReorderIndex handles edge cases safely', () {
@@ -604,6 +602,15 @@ void main() {
       expect(prevHits, 1);
       expect(nextHits, 1);
       expect(soughtValue, isNotNull);
+
+      // Verify zero-horizontal-inset alignment: AudioPlayerBar scrubber left/right edges
+      // match the current/duration timestamp edges pixel-for-pixel!
+      final scrubberRect =
+          tester.getRect(find.byKey(const ValueKey('scripting-audio-scrubber')));
+      final startTimeRect = tester.getRect(find.text('01:35'));
+      final endTimeRect = tester.getRect(find.text('05:00'));
+      expect((scrubberRect.left - startTimeRect.left).abs(), lessThanOrEqualTo(0.5));
+      expect((scrubberRect.right - endTimeRect.right).abs(), lessThanOrEqualTo(0.5));
     });
 
     testWidgets('<ToastBanner> renders all 4 semantic tones, handles visibility & actions',

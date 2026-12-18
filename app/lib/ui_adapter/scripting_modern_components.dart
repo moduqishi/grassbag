@@ -222,24 +222,64 @@ class _ScriptingAnimatedNumberState extends State<ScriptingAnimatedNumber>
           grouping: widget.grouping,
         );
         final text = '${widget.prefix}$formatted${widget.suffix}';
+        final numberColor = widget.color ?? style.text;
+        final unitSize = (clampedSize * 0.54).clamp(11.5, 20.0).toDouble();
+        final unitColor = (widget.color ?? style.textSecondary).withValues(
+          alpha: style.isDark ? 0.78 : 0.72,
+        );
+        final numberStyle = style.textStyle(
+          fontSize: clampedSize,
+          fontWeight: widget.fontWeight,
+          letterSpacing: tracking,
+          height: 1.10,
+          color: numberColor,
+          fontFeatures: const [ui.FontFeature.tabularFigures()],
+        );
+        final hasAffix =
+            widget.prefix.isNotEmpty || widget.suffix.isNotEmpty;
         return Semantics(
           liveRegion: true,
           value: text,
-          child: Text(
-            text,
-            key: const ValueKey('scripting-animated-number-text'),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: widget.textAlign,
-            style: style.textStyle(
-              fontSize: clampedSize,
-              fontWeight: widget.fontWeight,
-              letterSpacing: tracking,
-              height: 1.12,
-              color: widget.color ?? style.text,
-              fontFeatures: const [ui.FontFeature.tabularFigures()],
-            ),
-          ),
+          child: hasAffix
+              ? Text.rich(
+                  TextSpan(
+                    children: [
+                      if (widget.prefix.isNotEmpty)
+                        TextSpan(
+                          text: widget.prefix,
+                          style: style.textStyle(
+                            fontSize: unitSize,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.1,
+                            color: unitColor,
+                          ),
+                        ),
+                      TextSpan(text: formatted, style: numberStyle),
+                      if (widget.suffix.isNotEmpty)
+                        TextSpan(
+                          text: widget.suffix,
+                          style: style.textStyle(
+                            fontSize: unitSize,
+                            fontWeight: FontWeight.w500,
+                            letterSpacing: -0.1,
+                            color: unitColor,
+                          ),
+                        ),
+                    ],
+                  ),
+                  key: const ValueKey('scripting-animated-number-text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: widget.textAlign,
+                )
+              : Text(
+                  formatted,
+                  key: const ValueKey('scripting-animated-number-text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: widget.textAlign,
+                  style: numberStyle,
+                ),
         );
       },
     );
@@ -274,10 +314,11 @@ class ScriptingReorderableList extends StatelessWidget {
     required this.items,
     required this.onReorder,
     this.showDragHandle = true,
-    this.spacing = 8.0,
+    this.spacing = 0.0,
     this.shrinkWrap = true,
     this.surfaceItems = true,
-    this.itemPadding = const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+    this.dividerIndent = 16.0,
+    this.itemPadding = const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
   });
 
   final List<ScriptingReorderableItem> items;
@@ -286,6 +327,7 @@ class ScriptingReorderableList extends StatelessWidget {
   final double spacing;
   final bool shrinkWrap;
   final bool surfaceItems;
+  final double dividerIndent;
   final EdgeInsetsGeometry itemPadding;
 
   /// Normalizes Flutter's [ReorderableListView] `(oldIndex, rawNewIndex)` pair
@@ -311,10 +353,14 @@ class ScriptingReorderableList extends StatelessWidget {
   Widget build(BuildContext context) {
     if (items.isEmpty) return const SizedBox.shrink();
     final style = GrassBagIos27Style.of(context);
-    final gap = spacing.clamp(0.0, 28.0).toDouble();
-    final rowRadius = style.scaleRadius(16.0);
+    final gap = surfaceItems ? 0.0 : spacing.clamp(0.0, 28.0).toDouble();
+    final cardRadius = style.scaleRadius(20.0);
+    final liftRadius = style.scaleRadius(16.0);
+    final hairlineColor = style.isDark
+        ? Colors.white.withValues(alpha: 0.085)
+        : Colors.black.withValues(alpha: 0.065);
 
-    return ReorderableListView.builder(
+    final listWidget = ReorderableListView.builder(
       key: const ValueKey('scripting-reorderable-list'),
       shrinkWrap: shrinkWrap,
       physics: shrinkWrap
@@ -339,21 +385,23 @@ class ScriptingReorderableList extends StatelessWidget {
                 ? 1.0
                 : Curves.easeOutCubic.transform(animation.value);
             final scale = style.reduceMotion ? 1.0 : ui.lerpDouble(1.0, 1.02, t)!;
-            final shadowAlpha =
-                (style.isDark ? 0.30 : 0.12) * t;
+            final shadowAlpha = (style.isDark ? 0.30 : 0.11) * t;
             return Transform.scale(
               scale: scale,
               child: DecoratedBox(
                 decoration: ShapeDecoration(
+                  color: surfaceItems
+                      ? style.surfaceSolid.withValues(alpha: 0.94 * t)
+                      : Colors.transparent,
                   shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(rowRadius),
+                    borderRadius: BorderRadius.circular(liftRadius),
                   ),
                   shadows: style.highContrast
                       ? null
                       : [
                           BoxShadow(
                             color: Colors.black.withValues(alpha: shadowAlpha),
-                            blurRadius: 20.0 * t,
+                            blurRadius: 22.0 * t,
                             offset: Offset(0, 8.0 * t),
                           ),
                         ],
@@ -370,66 +418,76 @@ class ScriptingReorderableList extends StatelessWidget {
       },
       itemBuilder: (ctx, index) {
         final item = items[index];
-        final rowInner = Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(child: item.child),
-            if (showDragHandle) ...[
-              const SizedBox(width: 10),
-              ReorderableDragStartListener(
-                index: index,
-                child: Semantics(
-                  label: '拖拽排序',
-                  button: true,
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.grab,
-                    child: Container(
-                      key: ValueKey('scripting-reorder-handle-$index'),
-                      width: 32,
-                      height: 32,
-                      alignment: Alignment.center,
-                      decoration: ShapeDecoration(
-                        color: style.text.withValues(
-                          alpha: style.isDark ? 0.07 : 0.045,
-                        ),
-                        shape: RoundedSuperellipseBorder(
-                          borderRadius: BorderRadius.circular(
-                            style.scaleRadius(9.0),
+        final isLast = index == items.length - 1;
+        final rowInner = Padding(
+          padding: itemPadding,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(child: item.child),
+              if (showDragHandle) ...[
+                const SizedBox(width: 10),
+                ReorderableDragStartListener(
+                  index: index,
+                  child: Semantics(
+                    label: '拖拽排序',
+                    button: true,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.grab,
+                      child: SizedBox(
+                        key: ValueKey('scripting-reorder-handle-$index'),
+                        width: 28,
+                        height: 32,
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: Icon(
+                            CupertinoIcons.line_horizontal_3,
+                            size: 17,
+                            color: style.textMuted.withValues(
+                              alpha: style.isDark ? 0.56 : 0.44,
+                            ),
                           ),
                         ),
-                      ),
-                      child: Icon(
-                        CupertinoIcons.line_horizontal_3,
-                        size: 15,
-                        color: style.textMuted.withValues(alpha: 0.80),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         );
 
-        Widget card = surfaceItems
-            ? GrassBagNeutralGlassCard(
-                borderRadius: rowRadius,
-                padding: itemPadding,
-                child: rowInner,
-              )
-            : Padding(padding: itemPadding, child: rowInner);
-
-        card = ReorderableDelayedDragStartListener(
-          index: index,
-          child: card,
+        final rowBody = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            rowInner,
+            if (surfaceItems && !isLast)
+              Divider(
+                height: 0.5,
+                thickness: 0.5,
+                indent: dividerIndent.clamp(0.0, 96.0).toDouble(),
+                endIndent: 16.0,
+                color: hairlineColor,
+              ),
+          ],
         );
 
         return Padding(
           key: ValueKey<String>('reorder-item-${item.itemKey}-$index'),
-          padding: EdgeInsets.only(bottom: index == items.length - 1 ? 0 : gap),
-          child: card,
+          padding: EdgeInsets.only(bottom: isLast ? 0 : gap),
+          child: ReorderableDelayedDragStartListener(
+            index: index,
+            child: rowBody,
+          ),
         );
       },
+    );
+
+    if (!surfaceItems) return listWidget;
+    return GrassBagNeutralGlassCard(
+      borderRadius: cardRadius,
+      child: listWidget,
     );
   }
 }
@@ -567,6 +625,18 @@ class ScriptingFloatingActionBar extends StatelessWidget {
 
     final usesGlass = miniAppShellUsesBackdropGlass(theme, tier: tier);
     if (hasSecondary) {
+      if (usesGlass && hasLeading && actions.isEmpty && children.isEmpty) {
+        rowChildren.add(
+          Container(
+            width: 0.5,
+            height: 16,
+            margin: const EdgeInsets.only(right: 2),
+            color: style.isDark
+                ? Colors.white.withValues(alpha: 0.18)
+                : Colors.black.withValues(alpha: 0.12),
+          ),
+        );
+      }
       rowChildren.add(
         usesGlass
             ? _FloatingGlassSecondaryPill(
@@ -583,7 +653,7 @@ class ScriptingFloatingActionBar extends StatelessWidget {
                 onTap: onSecondary,
               ),
       );
-      if (hasPrimary) rowChildren.add(const SizedBox(width: 8));
+      if (hasPrimary) rowChildren.add(const SizedBox(width: 6));
     }
 
     if (hasPrimary) {
@@ -772,12 +842,30 @@ class ScriptingMediaCard extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            ClipRSuperellipse(
-              borderRadius: BorderRadius.circular(style.scaleRadius(14.0)),
-              child: SizedBox(
-                width: 72,
-                height: 72,
-                child: _buildArtwork(context, style, accent, compactArt: true),
+            DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(style.scaleRadius(14.0)),
+                ),
+                shadows: style.highContrast
+                    ? null
+                    : [
+                        BoxShadow(
+                          color: Colors.black.withValues(
+                            alpha: style.isDark ? 0.30 : 0.10,
+                          ),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+              ),
+              child: ClipRSuperellipse(
+                borderRadius: BorderRadius.circular(style.scaleRadius(14.0)),
+                child: SizedBox(
+                  width: 70,
+                  height: 70,
+                  child: _buildArtwork(context, style, accent, compactArt: true),
+                ),
               ),
             ),
             const SizedBox(width: 13),
@@ -1125,13 +1213,18 @@ class _MediaPlayChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
-    final fg = MiniAppThemeColorUtils.accessibleOnColor(accent);
+    final fill = style.isDark
+        ? accent.withValues(alpha: 0.22)
+        : accent.withValues(alpha: 0.12);
+    final fg = style.isDark
+        ? Color.lerp(accent, Colors.white, 0.28)!
+        : accent;
     final visual = Container(
       width: 34,
       height: 34,
       alignment: Alignment.center,
       decoration: ShapeDecoration(
-        color: accent,
+        color: fill,
         shape: CircleBorder(
           side: style.highContrast
               ? BorderSide(color: style.borderStrong, width: 1.0)
@@ -1249,21 +1342,61 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
     final resolvedDuration = durationLabel ??
         (durationSeconds != null ? formatDuration(durationSeconds!) : null);
 
-    final playFg = MiniAppThemeColorUtils.accessibleOnColor(accent);
+    final artTop = style.isDark
+        ? Color.lerp(style.surfaceSolid, accent, 0.36)!
+        : Color.lerp(style.surfaceSolid, accent, 0.22)!;
+    final artBottom = style.isDark
+        ? Color.lerp(style.background, accent, 0.18)!
+        : Color.lerp(style.surfaceSecondary, accent, 0.10)!;
+    final artRadius = style.scaleRadius(12.0);
+    final artIconFg = style.isDark
+        ? Color.lerp(accent, Colors.white, 0.32)!
+        : accent;
+
+    final artworkThumb = DecoratedBox(
+      decoration: ShapeDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [artTop, artBottom],
+        ),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(artRadius),
+          side: BorderSide(
+            color: style.isDark
+                ? Colors.white.withValues(alpha: 0.12)
+                : Colors.black.withValues(alpha: 0.05),
+            width: 0.5,
+          ),
+        ),
+        shadows: style.highContrast
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: style.isDark ? 0.32 : 0.11,
+                  ),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+      ),
+      child: SizedBox(
+        width: 44,
+        height: 44,
+        child: Icon(icon, size: 20, color: artIconFg),
+      ),
+    );
 
     final content = Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            GrassBagFrostedIconBadge(
-              icon: icon,
-              accent: accent,
-              size: 42.0,
-              iconSize: 19.0,
-            ),
-            const SizedBox(width: 11),
+            artworkThumb,
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1274,20 +1407,20 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: style.textStyle(
-                      fontSize: 14.0,
+                      fontSize: 14.5,
                       fontWeight: FontWeight.w600,
-                      letterSpacing: -0.2,
+                      letterSpacing: -0.25,
                       color: style.text,
                     ),
                   ),
                   if (subtitle != null && subtitle!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 1.5),
+                    const SizedBox(height: 2),
                     Text(
                       subtitle!.trim(),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: style.textStyle(
-                        fontSize: 12.0,
+                        fontSize: 12.2,
                         color: style.textSecondary,
                       ),
                     ),
@@ -1299,10 +1432,10 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
             if (onPrevious != null) ...[
               _AudioTransportIconButton(
                 key: const ValueKey('scripting-audio-prev'),
-                icon: CupertinoIcons.backward_end_fill,
+                icon: CupertinoIcons.backward_fill,
                 onTap: onPrevious,
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 2),
             ],
             Semantics(
               button: true,
@@ -1312,62 +1445,59 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
                     ? SystemMouseCursors.click
                     : SystemMouseCursors.basic,
                 child: GrassBagSpringTap(
-                  pressedScale: 0.92,
+                  pressedScale: 0.88,
                   isCircle: true,
                   onTap: () {
                     if (onTogglePlay == null) return;
                     GrassBagHaptics.selection();
                     onTogglePlay!();
                   },
-                  child: Container(
+                  child: SizedBox(
                     key: const ValueKey('scripting-audio-play-toggle'),
-                    width: 36,
-                    height: 36,
-                    alignment: Alignment.center,
-                    decoration: ShapeDecoration(
-                      color: accent,
-                      shape: CircleBorder(
-                        side: style.highContrast
-                            ? BorderSide(color: style.borderStrong, width: 1.0)
-                            : BorderSide.none,
+                    width: 34,
+                    height: 34,
+                    child: Align(
+                      alignment: onNext == null
+                          ? Alignment.centerRight
+                          : Alignment.center,
+                      child: Icon(
+                        isPlaying
+                            ? CupertinoIcons.pause_fill
+                            : CupertinoIcons.play_fill,
+                        size: 21,
+                        color: style.text,
                       ),
-                    ),
-                    child: Icon(
-                      isPlaying
-                          ? CupertinoIcons.pause_fill
-                          : CupertinoIcons.play_fill,
-                      size: 16,
-                      color: playFg,
                     ),
                   ),
                 ),
               ),
             ),
             if (onNext != null) ...[
-              const SizedBox(width: 4),
+              const SizedBox(width: 2),
               _AudioTransportIconButton(
                 key: const ValueKey('scripting-audio-next'),
-                icon: CupertinoIcons.forward_end_fill,
+                icon: CupertinoIcons.forward_fill,
+                alignRight: true,
                 onTap: onNext,
               ),
             ],
           ],
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 13),
         _AudioHairlineScrubber(
           value: ratio,
           accent: accent,
           onChanged: onSeek,
         ),
         if (resolvedCurrent != null || resolvedDuration != null) ...[
-          const SizedBox(height: 3),
+          const SizedBox(height: 5),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
                 resolvedCurrent ?? '',
                 style: style.textStyle(
-                  fontSize: 10.5,
+                  fontSize: 11.0,
                   fontWeight: FontWeight.w500,
                   color: style.textMuted,
                   fontFeatures: const [ui.FontFeature.tabularFigures()],
@@ -1376,7 +1506,7 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
               Text(
                 resolvedDuration ?? '',
                 style: style.textStyle(
-                  fontSize: 10.5,
+                  fontSize: 11.0,
                   fontWeight: FontWeight.w500,
                   color: style.textMuted,
                   fontFeatures: const [ui.FontFeature.tabularFigures()],
@@ -1397,7 +1527,7 @@ class ScriptingAudioPlayerBar extends StatelessWidget {
       elevated: false,
       clearGlass: false,
       useBackdropFilter: useBackdropFilter,
-      padding: const EdgeInsets.fromLTRB(14, 13, 14, 11),
+      padding: const EdgeInsets.fromLTRB(15, 14, 15, 12),
       child: content,
     );
   }
@@ -1408,10 +1538,12 @@ class _AudioTransportIconButton extends StatelessWidget {
     super.key,
     required this.icon,
     required this.onTap,
+    this.alignRight = false,
   });
 
   final IconData icon;
   final VoidCallback? onTap;
+  final bool alignRight;
 
   @override
   Widget build(BuildContext context) {
@@ -1419,23 +1551,36 @@ class _AudioTransportIconButton extends StatelessWidget {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GrassBagSpringTap(
-        pressedScale: 0.90,
+        pressedScale: 0.88,
         isCircle: true,
         onTap: () {
           GrassBagHaptics.selection();
           onTap?.call();
         },
         child: SizedBox(
-          width: 30,
+          width: 28,
           height: 30,
-          child: Icon(icon, size: 15, color: style.textSecondary),
+          child: Align(
+            alignment: alignRight ? Alignment.centerRight : Alignment.center,
+            child: Icon(
+              icon,
+              size: 16,
+              color: style.text.withValues(alpha: 0.76),
+            ),
+          ),
         ),
       ),
     );
   }
 }
 
-class _AudioHairlineScrubber extends StatelessWidget {
+/// Zero-horizontal-inset Apple Music / Podcasts interactive progress rail.
+///
+/// Aligns pixel-for-pixel with the leading artwork edge & trailing control edge
+/// (eliminating Flutter's default 24px Slider overlay gutter), rendering a sleek
+/// `4.0px` rounded stadium bar at rest with no chunky white knob and gently
+/// expanding to `6.5px` while actively scrubbing.
+class _AudioHairlineScrubber extends StatefulWidget {
   const _AudioHairlineScrubber({
     required this.value,
     required this.accent,
@@ -1447,37 +1592,112 @@ class _AudioHairlineScrubber extends StatelessWidget {
   final ValueChanged<double>? onChanged;
 
   @override
+  State<_AudioHairlineScrubber> createState() => _AudioHairlineScrubberState();
+}
+
+class _AudioHairlineScrubberState extends State<_AudioHairlineScrubber> {
+  bool _scrubbing = false;
+  double? _dragRatio;
+
+  void _emitFromLocalX(double dx, double width) {
+    if (widget.onChanged == null || width <= 0) return;
+    final next = (dx / width).clamp(0.0, 1.0).toDouble();
+    setState(() => _dragRatio = next);
+    widget.onChanged!(next);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
-    final inactiveColor = style.isDark
+    final ratio = (_scrubbing && _dragRatio != null
+            ? _dragRatio!
+            : widget.value)
+        .clamp(0.0, 1.0)
+        .toDouble();
+    final trackBg = style.isDark
         ? Colors.white.withValues(alpha: 0.14)
         : Colors.black.withValues(alpha: 0.09);
+    final activeFill = style.isDark
+        ? Color.lerp(widget.accent, Colors.white, 0.24)!
+        : widget.accent;
+    final barHeight = _scrubbing ? 6.5 : 4.0;
+    final animDuration = style.reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 140);
 
-    return SliderTheme(
-      data: SliderTheme.of(context).copyWith(
-        trackHeight: 3.5,
-        activeTrackColor: accent,
-        inactiveTrackColor: inactiveColor,
-        thumbColor: style.isDark ? Colors.white : accent,
-        overlayColor: accent.withValues(alpha: 0.14),
-        thumbShape: const RoundSliderThumbShape(
-          enabledThumbRadius: 5.5,
-          elevation: 0.0,
-          pressedElevation: 0.0,
-        ),
-        overlayShape: const RoundSliderOverlayShape(overlayRadius: 12.0),
-        trackShape: const RoundedRectSliderTrackShape(),
-      ),
-      child: SizedBox(
-        height: 20,
-        child: Slider(
-          key: const ValueKey('scripting-audio-scrubber'),
-          value: value.clamp(0.0, 1.0),
-          min: 0.0,
-          max: 1.0,
-          onChanged: onChanged,
-        ),
-      ),
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final width = box.maxWidth;
+        return Semantics(
+          slider: true,
+          value: '${(ratio * 100).round()}%',
+          child: MouseRegion(
+            cursor: widget.onChanged != null
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            child: GestureDetector(
+              key: const ValueKey('scripting-audio-scrubber'),
+              behavior: HitTestBehavior.opaque,
+              onTapDown: widget.onChanged == null
+                  ? null
+                  : (details) {
+                      GrassBagHaptics.selection();
+                      _emitFromLocalX(details.localPosition.dx, width);
+                    },
+              onHorizontalDragStart: widget.onChanged == null
+                  ? null
+                  : (details) {
+                      GrassBagHaptics.selection();
+                      setState(() => _scrubbing = true);
+                      _emitFromLocalX(details.localPosition.dx, width);
+                    },
+              onHorizontalDragUpdate: widget.onChanged == null
+                  ? null
+                  : (details) =>
+                      _emitFromLocalX(details.localPosition.dx, width),
+              onHorizontalDragEnd: widget.onChanged == null
+                  ? null
+                  : (_) => setState(() {
+                        _scrubbing = false;
+                        _dragRatio = null;
+                      }),
+              onHorizontalDragCancel: () => setState(() {
+                _scrubbing = false;
+                _dragRatio = null;
+              }),
+              child: SizedBox(
+                height: 16,
+                child: Center(
+                  child: AnimatedContainer(
+                    duration: animDuration,
+                    curve: Curves.easeOutCubic,
+                    height: barHeight,
+                    width: double.infinity,
+                    clipBehavior: Clip.antiAlias,
+                    decoration: ShapeDecoration(
+                      color: trackBg,
+                      shape: const StadiumBorder(),
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FractionallySizedBox(
+                        widthFactor: ratio,
+                        heightFactor: 1.0,
+                        child: DecoratedBox(
+                          decoration: ShapeDecoration(
+                            color: activeFill,
+                            shape: const StadiumBorder(),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1634,39 +1854,36 @@ class ScriptingToastBanner extends StatelessWidget {
             ),
             if (hasAction) ...[
               const SizedBox(width: 10),
+              Container(
+                width: 0.5,
+                height: 14,
+                color: style.isDark
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : Colors.black.withValues(alpha: 0.12),
+              ),
+              const SizedBox(width: 8),
               MouseRegion(
                 cursor: SystemMouseCursors.click,
                 child: GrassBagSpringTap(
-                  pressedScale: 0.95,
+                  pressedScale: 0.94,
                   onTap: () {
                     GrassBagHaptics.selection();
                     onAction!();
                   },
-                  child: Container(
+                  child: Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    decoration: ShapeDecoration(
-                      color: style.isDark
-                          ? Color.alphaBlend(
-                              dotColor.withValues(alpha: 0.24),
-                              style.surfaceSolid.withValues(alpha: 0.68),
-                            )
-                          : Color.alphaBlend(
-                              dotColor.withValues(alpha: 0.14),
-                              Colors.white.withValues(alpha: 0.78),
-                            ),
-                      shape: const StadiumBorder(),
+                      horizontal: 4,
+                      vertical: 3,
                     ),
                     child: Text(
                       actionLabel!.trim(),
                       style: style.textStyle(
-                        fontSize: 11.8,
+                        fontSize: 12.5,
                         fontWeight: FontWeight.w600,
+                        letterSpacing: -0.1,
                         color: style.isDark
-                            ? Color.lerp(dotColor, Colors.white, 0.22)!
-                            : dotColor,
+                            ? Color.lerp(dotColor, Colors.white, 0.34)!
+                            : Color.lerp(dotColor, style.text, 0.22)!,
                       ),
                     ),
                   ),
@@ -1995,8 +2212,10 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
     final side = BorderSide(
       color: theme.highContrast
           ? theme.colors.borderStrong
-          : theme.colors.border,
-      width: theme.surface.borderWidth,
+          : (theme.isDark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.black.withValues(alpha: 0.06)),
+      width: theme.highContrast ? 1.0 : 0.5,
     );
     final shape = isPill
         ? StadiumBorder(side: side)
@@ -2020,11 +2239,17 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
             : [
                 BoxShadow(
                   color: Colors.black.withValues(
-                    alpha: theme.isDark ? 0.24 : 0.065,
+                    alpha: theme.isDark ? 0.24 : 0.055,
                   ),
-                  blurRadius: 16,
-                  offset: const Offset(0, 5),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
                 ),
+                if (!theme.isDark)
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.025),
+                    blurRadius: 4,
+                    offset: const Offset(0, 1),
+                  ),
               ],
       ),
       child: clipped,
@@ -2032,9 +2257,10 @@ class _ScriptingRealLiquidGlassSurface extends StatelessWidget {
   }
 }
 
-/// Calm, borderless translucent secondary pill used inside a refractive
-/// [ScriptingFloatingActionBar] so controls inside live Liquid Glass obey
-/// Apple HIG Rule 2 (zero double-outlined hard boxes inside glass).
+/// Seamless, borderless secondary action used inside a refractive
+/// [ScriptingFloatingActionBar]: renders as pure Apple iOS 27 bare text/icon
+/// directly inside crystal Liquid Glass (zero opaque cream/white sticker box!),
+/// letting only the primary CTA carry the saturated accent capsule.
 class _FloatingGlassSecondaryPill extends StatelessWidget {
   const _FloatingGlassSecondaryPill({
     required this.label,
@@ -2049,30 +2275,22 @@ class _FloatingGlassSecondaryPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final style = GrassBagIos27Style.of(context);
-    final fill = style.isDark
-        ? Colors.white.withValues(alpha: 0.14)
-        : Colors.white.withValues(alpha: 0.56);
-    final content = Container(
-      height: 38.0,
-      padding: const EdgeInsets.symmetric(horizontal: 15),
-      decoration: ShapeDecoration(
-        color: fill,
-        shape: const StadiumBorder(),
-      ),
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (icon != null) ...[
             Icon(icon, size: 15.5, color: style.text),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
           ],
           Text(
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: style.textStyle(
-              fontSize: 13.5,
+              fontSize: 13.8,
               fontWeight: FontWeight.w600,
               letterSpacing: -0.15,
               color: style.text,
@@ -2082,7 +2300,7 @@ class _FloatingGlassSecondaryPill extends StatelessWidget {
       ),
     );
     if (onTap == null) {
-      return Opacity(opacity: 0.46, child: content);
+      return Opacity(opacity: 0.44, child: content);
     }
     return Semantics(
       button: true,
@@ -2090,7 +2308,7 @@ class _FloatingGlassSecondaryPill extends StatelessWidget {
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GrassBagSpringTap(
-          pressedScale: 0.96,
+          pressedScale: 0.94,
           borderRadius: 19.0,
           onTap: () {
             GrassBagHaptics.selection();

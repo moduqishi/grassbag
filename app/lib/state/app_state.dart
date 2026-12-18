@@ -2898,6 +2898,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _localConnectRecoveryRound = 0;
   Timer? _drawerSearchTimer;
   Timer? _accountPollTimer;
+  Timer? _postSignInDeferredTimer;
+  bool _postSignInSyncInFlight = false;
+  bool _accountPollInFlight = false;
+  DateTime? _lastRuntimeStatePushAt;
+  DateTime? _lastNativeStatusRefreshAt;
   Timer? _persistPrefsTimer;
   Timer? _persistHostsTimer;
   Timer? _persistHostContextsTimer;
@@ -6676,7 +6681,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           // A read-only status receipt: do not restart, auto-connect or change a proxy.
           unawaited(_refreshToolkitInventoryOnly(native));
         } else if (evt.type == 'engine_state') {
-          unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
+          if (shouldRefreshNativeStatusForEngineStateEvent(
+            eventData: evt.data,
+            currentStatus: state.nativeRuntimeStatus,
+            nativeStatusHydrated: state.nativeStatusHydrated,
+            isAppleNative: native.isAppleNative,
+            now: DateTime.now(),
+            lastRuntimeStatePushAt: _lastRuntimeStatePushAt,
+            lastNativeStatusRefreshAt: _lastNativeStatusRefreshAt,
+          )) {
+            unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
+          }
         } else if (evt.type == 'accessibility_state') {
           final connected = evt.data['connected'];
           if (connected == false && state.adbPrivilege.privilegeReady) {
@@ -6733,6 +6748,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
         } else if (evt.type == 'runtime.state' && native.isAppleNative) {
           final parsed = NativeRuntimeStatus.fromMap(evt.data);
+          _lastRuntimeStatePushAt = DateTime.now();
           state = state.copyWith(
             nativeStatusHydrated: true,
             nativeRuntimeStatus: parsed,
@@ -6944,17 +6960,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             state = state.copyWith(isDragOverActive: active);
           }
         } else if (evt.type == 'device.power_thermal') {
-          final rawLevel = (evt.data['thermalReliefLevel'] as num?)?.toInt();
-          final thermal = (evt.data['thermalStatus'] as num?)?.toInt() ?? 0;
-          final powerSave = evt.data['powerSaveMode'] == true;
-          final throttledFlag = evt.data['shouldThrottleGlass'] == true;
-          final level = (rawLevel ??
-                  (thermal >= 4
-                      ? 3
-                      : (thermal >= 3 || throttledFlag
-                          ? 2
-                          : ((powerSave || thermal >= 2) ? 1 : 0))))
-              .clamp(0, 3);
+          final level = resolveThermalReliefLevel(
+            evt.data,
+            isAppleThermalScale: native.isAppleNative,
+          );
           _applyThermalReliefLevel(level);
         } else if (evt.type == 'device.memory_pressure') {
           final severe = evt.data['severe'] == true;
@@ -7074,7 +7083,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         final thermal = await native.getPowerThermalStatus();
         if (mounted) {
-          _applyThermalReliefLevel(thermal.thermalReliefLevel);
+          final startupLevel = native.isAppleNative
+              ? resolveThermalReliefLevel(
+                  <String, dynamic>{
+                    'thermalStatus': thermal.thermalStatus,
+                    'powerSaveMode': thermal.powerSaveMode,
+                    'shouldThrottleGlass': thermal.shouldThrottleGlass,
+                  },
+                  isAppleThermalScale: true,
+                )
+              : thermal.thermalReliefLevel;
+          _applyThermalReliefLevel(startupLevel);
         }
         final launchPairLink = await native.takePendingPairLink();
         if (launchPairLink != null && launchPairLink.isNotEmpty && mounted) {
@@ -8096,6 +8115,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     var nextHosts = state.hosts;
     var nextToolkits = state.containerToolkits;
     if (rt != null) {
+      _lastNativeStatusRefreshAt = DateTime.now();
       _attachAndroidNativeEventStream();
       if (rt.useSystemProxy != state.useSystemProxy) {
         unawaited(native.setSystemProxy(state.useSystemProxy));
@@ -18094,10 +18114,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return null;
   }
 
-  Future<void> refreshModelCatalog() async {
+  Future<void> refreshModelCatalog({bool fullHydrate = false}) async {
     final client = _liveClient;
     if (client == null) return;
-    await _hydrateLiveDomains(client);
+    if (fullHydrate) {
+      await _hydrateLiveDomains(client);
+      return;
+    }
+    await _refreshModelsOnly(client);
   }
 
   static String _normalizeProviderBaseUrl(String raw) {
@@ -24497,6 +24521,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _drawerSearchTimer = null;
     _accountPollTimer?.cancel();
     _accountPollTimer = null;
+    _accountPollInFlight = false;
+    _postSignInDeferredTimer?.cancel();
+    _postSignInDeferredTimer = null;
+    _postSignInSyncInFlight = false;
     _jobOutputFlushTimer?.cancel();
     _jobOutputFlushTimer = null;
     _engineLogFlushTimer?.cancel();
@@ -27919,26 +27947,50 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> refreshAccount({bool silent = false}) async {
+  Future<void> refreshAccount({bool silent = false, bool fast = false}) async {
     final client = _liveClient;
     if (client == null) return;
     try {
-      final acct = await client.getAccount();
+      final acct = await client.getAccount(fast: fast);
       if (!mounted || !identical(_liveClient, client)) return;
       final wasSignedIn = state.isAccountSignedIn;
-      final acctChanged = !_deepEquals(acct, state.accountSnapshot);
+      final incomingState = acct['state'];
+      final incomingStatus = incomingState is Map
+          ? (incomingState['status'] ?? incomingState['phase'])?.toString().trim().toLowerCase() ?? ''
+          : '';
+      final incomingSignedIn = incomingStatus == 'credential-stored' || incomingStatus == 'signed-in';
+      final effectiveAcct = (fast &&
+              acct['fast'] == true &&
+              wasSignedIn &&
+              incomingSignedIn &&
+              state.accountSnapshot != null)
+          ? <String, dynamic>{
+              ...state.accountSnapshot!,
+              ...acct,
+              if (acct['profile'] == null && state.accountSnapshot!['profile'] != null)
+                'profile': state.accountSnapshot!['profile'],
+              if (acct['balance'] == null && state.accountSnapshot!['balance'] != null)
+                'balance': state.accountSnapshot!['balance'],
+            }
+          : acct;
+      final acctChanged = !_deepEquals(effectiveAcct, state.accountSnapshot);
       if (acctChanged) {
-        state = state.copyWith(accountSnapshot: acct);
+        state = state.copyWith(accountSnapshot: effectiveAcct);
       }
+      final transitionedToSignedIn = !wasSignedIn && state.isAccountSignedIn;
       if (state.isAccountSignedIn && state.accountSigningIn) {
         _accountPollTimer?.cancel();
         _accountPollTimer = null;
+        _accountPollInFlight = false;
         state = state.copyWith(accountSigningIn: false);
         showToast('DeepSeek 账号登录成功，正在同步可用模型…');
-        if (!wasSignedIn) {
-          unawaited(refreshModelCatalog());
+        if (transitionedToSignedIn) {
+          unawaited(_syncPostSignInLite(client, fetchFullAccountAfterDelay: fast));
         }
         return;
+      }
+      if (transitionedToSignedIn) {
+        unawaited(_syncPostSignInLite(client, fetchFullAccountAfterDelay: fast));
       }
       if (!silent) {
         showToast('已刷新 DeepSeek 账号状态', tone: ToastTone.info);
@@ -27950,9 +28002,71 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  /// Lightweight post-sign-in sync that refreshes ONLY the model catalog immediately
+  /// (`GET /models`, avoiding a 19-request full hydration storm during WebView teardown)
+  /// and defers non-urgent full account profile/balance fetch until the route settles.
+  Future<void> _syncPostSignInLite(
+    GbridgeClient client, {
+    bool fetchFullAccountAfterDelay = false,
+  }) async {
+    if (!mounted || !identical(_liveClient, client) || _postSignInSyncInFlight) return;
+    _postSignInSyncInFlight = true;
+    try {
+      await _refreshModelsOnly(client);
+    } finally {
+      _postSignInSyncInFlight = false;
+    }
+    if (!mounted || !identical(_liveClient, client)) return;
+    _postSignInDeferredTimer?.cancel();
+    _postSignInDeferredTimer = Timer(const Duration(milliseconds: 1200), () {
+      _postSignInDeferredTimer = null;
+      if (!mounted || !identical(_liveClient, client)) return;
+      unawaited(
+        _runDeferredPostSignInRefresh(
+          client,
+          fetchFullAccount:
+              fetchFullAccountAfterDelay || state.accountSnapshot?['fast'] == true,
+        ),
+      );
+    });
+  }
+
+  Future<void> _runDeferredPostSignInRefresh(
+    GbridgeClient client, {
+    required bool fetchFullAccount,
+  }) async {
+    if (!mounted || !identical(_liveClient, client)) return;
+    if (fetchFullAccount && state.isAccountSignedIn) {
+      try {
+        final fullAcct = await client.getAccount(fast: false);
+        if (!mounted || !identical(_liveClient, client)) return;
+        if (fullAcct.isNotEmpty) {
+          final merged = <String, dynamic>{
+            ...?state.accountSnapshot,
+            if (fullAcct['state'] != null) 'state': fullAcct['state'],
+            if (fullAcct['profile'] != null) 'profile': fullAcct['profile'],
+            if (fullAcct['balance'] != null) 'balance': fullAcct['balance'],
+            'fast': false,
+          };
+          if (!_deepEquals(merged, state.accountSnapshot)) {
+            state = state.copyWith(accountSnapshot: merged);
+          }
+        }
+      } catch (_) {}
+    }
+    if (!mounted || !identical(_liveClient, client)) return;
+    if (state.modelGroups.isEmpty) {
+      await _refreshModelsOnly(client);
+    }
+  }
+
   Future<void> cancelDeepSeekSignIn() async {
     _accountPollTimer?.cancel();
     _accountPollTimer = null;
+    _accountPollInFlight = false;
+    _postSignInDeferredTimer?.cancel();
+    _postSignInDeferredTimer = null;
+    _postSignInSyncInFlight = false;
     final attemptId = _activeSignInAttemptId;
     _activeSignInAttemptId = null;
     state = state.copyWith(accountSigningIn: false);
@@ -27996,6 +28110,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _startAccountSignInPolling(GbridgeClient client) {
     _accountPollTimer?.cancel();
+    _accountPollInFlight = false;
     state = state.copyWith(accountSigningIn: true);
     var ticks = 0;
     _accountPollTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
@@ -28003,12 +28118,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted || !identical(_liveClient, client) || ticks > 90) {
         timer.cancel();
         _accountPollTimer = null;
+        _accountPollInFlight = false;
         if (mounted && state.accountSigningIn) {
           state = state.copyWith(accountSigningIn: false);
         }
         return;
       }
-      unawaited(refreshAccount(silent: true));
+      if (_accountPollInFlight) return;
+      _accountPollInFlight = true;
+      unawaited(
+        refreshAccount(silent: true, fast: true).whenComplete(() {
+          _accountPollInFlight = false;
+        }),
+      );
     });
   }
 
@@ -28039,7 +28161,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final deadline = DateTime.now().add(const Duration(seconds: 6));
         while (DateTime.now().isBefore(deadline) && mounted && identical(_liveClient, client)) {
           await Future<void>.delayed(const Duration(milliseconds: 300));
-          final acct = await client.getAccount().catchError((_) => const <String, dynamic>{});
+          final acct =
+              await client.getAccount(fast: true).catchError((_) => const <String, dynamic>{});
           if (!mounted || !identical(_liveClient, client)) return null;
           if (!_deepEquals(acct, state.accountSnapshot)) {
             state = state.copyWith(accountSnapshot: acct);
@@ -28052,7 +28175,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (phase != null && phase != 'initializing' && phase != 'pending') break;
         }
       } else {
-        await refreshAccount(silent: true);
+        await refreshAccount(silent: true, fast: true);
       }
 
       if (!mounted || !identical(_liveClient, client)) return null;
@@ -28142,6 +28265,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (client == null) return;
     _accountPollTimer?.cancel();
     _accountPollTimer = null;
+    _accountPollInFlight = false;
+    _postSignInDeferredTimer?.cancel();
+    _postSignInDeferredTimer = null;
+    _postSignInSyncInFlight = false;
     try {
       await client.accountAction('signOut');
       if (!_isStillLive(client)) return;
@@ -30557,8 +30684,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('容器维护完成后再更新 DSH。', tone: ToastTone.info);
       return;
     }
-    if (local.dshVersion == local.dshLatest) {
-      showToast('当前 DSH v${local.dshVersion} 已是最新版本', tone: ToastTone.info);
+    final normCurrent = normalizeDshVersionTag(local.dshVersion);
+    final normTarget = normalizeDshVersionTag(local.dshLatest);
+    if (local.dshVersion == local.dshLatest ||
+        (normCurrent.isNotEmpty && normCurrent == normTarget)) {
+      final displayVer = normCurrent.isNotEmpty ? normCurrent : local.dshVersion;
+      showToast('当前 DSH v$displayVer 已是最新版本', tone: ToastTone.info);
       return;
     }
     if (native.supportsMobileContainer) _bootstrapCoreEpoch++;
@@ -30572,6 +30703,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (isLocalActive) {
         await _disconnectLiveClients();
       }
+      final targetVersion = local.dshLatest.trim();
       final res = await native.upgradeAbSlot(version: local.dshLatest);
       await refreshNativeStatus(connectGen: gen, forceFresh: true);
       if (!mounted) return;
@@ -30591,7 +30723,39 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         return;
       }
-      final newVer = state.nativeRuntimeStatus.dshVersion;
+      final newVerRaw = state.nativeRuntimeStatus.dshVersion.trim();
+      final normNew = normalizeDshVersionTag(newVerRaw);
+      final verified = didLocalDshUpgradeReachTarget(
+        targetVersion: targetVersion,
+        actualVersion: newVerRaw,
+      );
+      if (!verified) {
+        final actualLabel = normNew.isNotEmpty ? 'v$normNew' : '未知版本';
+        final targetLabel = normTarget.isNotEmpty ? 'v$normTarget' : '';
+        final detailMsg = targetLabel.isNotEmpty
+            ? '核心版本未变更，当前仍为 $actualLabel（目标 $targetLabel），请重试或检查网络'
+            : '核心版本校验失败，当前版本无法确认（$actualLabel），请重试或检查网络';
+        state = state.copyWith(
+          runtimeProgressPct: 0,
+          runtimeProgressMsg: '',
+          runtimeProgressStage: '',
+          runtimeProgressCanCancel: false,
+          hosts: [
+            for (final h in state.hosts)
+              h.isLocal
+                  ? h.copyWith(
+                      updatingDsh: false,
+                      dshVersion: normNew.isNotEmpty ? normNew : local.dshVersion,
+                      dshLatest: targetVersion.isNotEmpty ? targetVersion : h.dshLatest,
+                      lastError: detailMsg,
+                    )
+                  : h,
+          ],
+        );
+        showError('本机核心更新未生效', error: detailMsg);
+        return;
+      }
+      final newVer = normNew.isNotEmpty ? normNew : newVerRaw;
       state = state.copyWith(
         hosts: [
           for (final h in state.hosts)
@@ -32293,6 +32457,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _localConnectRetryTimer?.cancel();
     _drawerSearchTimer?.cancel();
     _accountPollTimer?.cancel();
+    _postSignInDeferredTimer?.cancel();
+    _postSignInDeferredTimer = null;
+    _postSignInSyncInFlight = false;
+    _accountPollInFlight = false;
     // Flush pending debounced persistence writes BEFORE cancelling timers on dispose!
     if (_persistPrefsTimer != null) _persistPrefs(immediate: true);
     if (_persistHostsTimer != null) _persistHosts(immediate: true);
@@ -32354,6 +32522,109 @@ String _encodeBase64Isolate(Uint8List bytes) => base64Encode(bytes);
 Uint8List _decodeBase64Isolate(String raw) => base64Decode(base64.normalize(raw));
 String _prettyPrintJsonIsolate(String raw) =>
     const JsonEncoder.withIndent('  ').convert(jsonDecode(raw));
+
+/// Normalizes a DSH version string by stripping any leading `v`/`V` prefix and
+/// rejecting placeholder strings (`unknown`, `desktop`, etc.).
+@visibleForTesting
+String normalizeDshVersionTag(String? raw) {
+  final sanitized = ManagedHost.sanitizeDshVersion(raw);
+  if (sanitized == null) return '';
+  var s = sanitized.trim();
+  while (s.isNotEmpty && (s[0] == 'v' || s[0] == 'V')) {
+    s = s.substring(1).trimLeft();
+  }
+  return s;
+}
+
+/// Verifies that a local A/B slot upgrade actually landed on [targetVersion]
+/// rather than silently staying on the previous or unknown version.
+@visibleForTesting
+bool didLocalDshUpgradeReachTarget({
+  required String? targetVersion,
+  required String? actualVersion,
+}) {
+  final normActual = normalizeDshVersionTag(actualVersion);
+  if (normActual.isEmpty) return false;
+  final normTarget = normalizeDshVersionTag(targetVersion);
+  if (normTarget.isEmpty) return true;
+  return normActual == normTarget;
+}
+
+/// Resolves the 0..3 thermal relief level across Apple (`ProcessInfo.ThermalState`,
+/// 0..3) and Android (`PowerManager.THERMAL_STATUS_*`, 0..6), always preferring an
+/// explicit native `thermalReliefLevel` when provided.
+@visibleForTesting
+int resolveThermalReliefLevel(
+  Map<String, dynamic> data, {
+  required bool isAppleThermalScale,
+}) {
+  final rawLevel = (data['thermalReliefLevel'] as num?)?.toInt();
+  if (rawLevel != null) {
+    return rawLevel.clamp(0, 3);
+  }
+  final thermal = (data['thermalStatus'] as num?)?.toInt() ?? 0;
+  final powerSave = data['powerSaveMode'] == true;
+  final throttledFlag = data['shouldThrottleGlass'] == true;
+  final platformTag =
+      (data['platform'] ?? data['thermalScale'] ?? '').toString().trim().toLowerCase();
+  final useAppleScale = platformTag == 'ios' ||
+      platformTag == 'macos' ||
+      platformTag == 'apple' ||
+      (platformTag.isEmpty && isAppleThermalScale);
+  if (useAppleScale) {
+    final byThermal = thermal.clamp(0, 3);
+    if (byThermal >= 1) return byThermal;
+    return powerSave ? 1 : 0;
+  }
+  return (thermal >= 4
+          ? 3
+          : (thermal >= 3 || throttledFlag
+              ? 2
+              : ((powerSave || thermal >= 2) ? 1 : 0)))
+      .clamp(0, 3);
+}
+
+/// Determines whether an incoming native `engine_state` event needs to trigger a
+/// full `runtime.status` IPC refresh, suppressing redundant loops right after
+/// Apple `runtime.state` pushes or identical back-to-back state snapshots.
+@visibleForTesting
+bool shouldRefreshNativeStatusForEngineStateEvent({
+  required Map<String, dynamic> eventData,
+  required NativeRuntimeStatus currentStatus,
+  required bool nativeStatusHydrated,
+  required bool isAppleNative,
+  required DateTime now,
+  DateTime? lastRuntimeStatePushAt,
+  DateTime? lastNativeStatusRefreshAt,
+  Duration runtimeStateCooldown = const Duration(milliseconds: 1500),
+  Duration statusRefreshCooldown = const Duration(milliseconds: 800),
+}) {
+  final incomingState =
+      (eventData['engineState'] ?? eventData['state'])?.toString().trim() ?? '';
+  final incomingRunning = eventData['engineRunning'];
+  final incomingError = eventData['error']?.toString().trim() ?? '';
+  final stateMatches =
+      incomingState.isEmpty || incomingState == currentStatus.engineState;
+  final runningMatches =
+      incomingRunning is! bool || incomingRunning == currentStatus.engineRunning;
+  final errorMatches =
+      incomingError.isEmpty || incomingError == currentStatus.engineError;
+  final alreadyInSync =
+      nativeStatusHydrated && stateMatches && runningMatches && errorMatches;
+
+  if (isAppleNative &&
+      lastRuntimeStatePushAt != null &&
+      now.difference(lastRuntimeStatePushAt) < runtimeStateCooldown &&
+      alreadyInSync) {
+    return false;
+  }
+  if (lastNativeStatusRefreshAt != null &&
+      now.difference(lastNativeStatusRefreshAt) < statusRefreshCooldown &&
+      alreadyInSync) {
+    return false;
+  }
+  return true;
+}
 
 final appProvider = StateNotifierProvider<GrassBagController, GrassBagAppState>(
   (ref) => GrassBagController(),

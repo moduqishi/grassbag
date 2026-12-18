@@ -410,9 +410,20 @@ async function runGitAsync(args, execOpts) {
   return typeof stdout === 'string' ? stdout : String(stdout ?? '');
 }
 
-async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
+export function hasGitMarkerUpward(startDir) {
+  if (!startDir || typeof startDir !== 'string') return false;
+  let cur = startDir;
+  while (true) {
+    if (existsSync(join(cur, '.git'))) return true;
+    const parent = dirname(cur);
+    if (!parent || parent === cur) return false;
+    cur = parent;
+  }
+}
+
+export async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
   const dir = safeRealpath(dirPath);
-  if (!dir || !existsSync(dir)) return { base: null, source: 'git-cli', files: [] };
+  if (!dir || !existsSync(dir) || !hasGitMarkerUpward(dir)) return { base: null, source: 'git-cli', files: [] };
   const execOpts = { cwd: dir, encoding: 'utf8', timeout: 3500, maxBuffer: 8 * 1024 * 1024 };
   try {
     const inside = (await runGitAsync(['rev-parse', '--is-inside-work-tree'], execOpts)).trim();
@@ -1651,6 +1662,9 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'workspace directory unavailable');
     }
     const dir = safeRealpath(dirPath);
+    if (!dir || !hasGitMarkerUpward(dir)) {
+      throw new GbridgeError(400, 'gbridge/not_a_git_repo', 'current workspace is not inside a Git repository');
+    }
     const execOpts = { cwd: dir, encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 };
     try {
       const top = (await runGitAsync(['rev-parse', '--show-toplevel'], execOpts)).trim();
@@ -1683,6 +1697,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       return;
     }
     const dir = safeRealpath(dirPath);
+    if (!dir || !hasGitMarkerUpward(dir)) {
+      sendJson(res, 200, { v: 1, status: { isRepo: false } });
+      return;
+    }
     const execOpts = { cwd: dir, encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 };
     try {
       const inside = (await runGitAsync(['rev-parse', '--is-inside-work-tree'], execOpts)).trim();
@@ -2460,7 +2478,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }
       }
     }
-    if (!readProc && process.platform === 'darwin') {
+    if (!readProc && process.platform === 'darwin' && process.env.GBRIDGE_LOCAL_IOS !== '1') {
       let stdout = '';
       for (const lsofBin of ['lsof', '/usr/sbin/lsof']) {
         try {

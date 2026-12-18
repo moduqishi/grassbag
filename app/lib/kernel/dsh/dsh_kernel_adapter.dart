@@ -2,6 +2,7 @@ import '../agent_kernel_port.dart';
 import '../kernel_models.dart';
 import 'dsh_auth_policy.dart';
 import 'dsh_bundle_policy.dart';
+import 'dsh_miniapp_bridge_policy.dart';
 import 'dsh_provider_codec.dart';
 import 'dsh_runtime_descriptor.dart';
 import 'dsh_schema_normalizer.dart';
@@ -12,7 +13,8 @@ import 'dsh_settings_port.dart';
 /// Concentrates every DSH/Cordis/Schemastery protocol rule, capability flag,
 /// auth policy, settings routing, bundle policy, provider codec, and schema
 /// normalizer behind the kernel-agnostic port contract.
-class DshKernelAdapter implements AgentKernelPort {
+class DshKernelAdapter
+    implements AgentKernelPort, MiniAppBridgePolicyProvider {
   const DshKernelAdapter({
     KernelRuntimeDescriptor descriptor = kDshRuntimeDescriptor,
     KernelCapabilities capabilities = kDshRuntimeCapabilities,
@@ -21,13 +23,16 @@ class DshKernelAdapter implements AgentKernelPort {
     KernelBundlePolicy bundlePolicy = DshBundlePolicy.instance,
     SchemaNormalizerPort schemaNormalizer = DshSchemaNormalizer.instance,
     ProviderCodecPort providerCodec = DshProviderCodec.instance,
+    MiniAppKernelBridgePolicy miniAppBridgePolicy =
+        DshMiniAppBridgePolicy.instance,
   })  : _descriptor = descriptor,
         _capabilities = capabilities,
         _authPolicy = authPolicy,
         _settingsPort = settingsPort,
         _bundlePolicy = bundlePolicy,
         _schemaNormalizer = schemaNormalizer,
-        _providerCodec = providerCodec;
+        _providerCodec = providerCodec,
+        _miniAppBridgePolicy = miniAppBridgePolicy;
 
   static const DshKernelAdapter instance = DshKernelAdapter();
 
@@ -42,6 +47,7 @@ class DshKernelAdapter implements AgentKernelPort {
   final KernelBundlePolicy _bundlePolicy;
   final SchemaNormalizerPort _schemaNormalizer;
   final ProviderCodecPort _providerCodec;
+  final MiniAppKernelBridgePolicy _miniAppBridgePolicy;
 
   @override
   KernelRuntimeDescriptor get descriptor => _descriptor;
@@ -63,6 +69,9 @@ class DshKernelAdapter implements AgentKernelPort {
 
   @override
   ProviderCodecPort get providerCodec => _providerCodec;
+
+  @override
+  MiniAppKernelBridgePolicy get miniAppBridgePolicy => _miniAppBridgePolicy;
 
   @override
   InteractionKind classifyInteractionKind(String wireKind) {

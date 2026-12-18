@@ -8824,7 +8824,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _scheduleMiniAppCatalogSync({GbridgeClient? clientOverride}) {
     final target = clientOverride ?? _liveClient;
-    if (target == null || target.isVanillaDirect) {
+    if (!state.kernel.capabilities.miniAppRpcTools ||
+        target == null ||
+        target.isVanillaDirect) {
       _miniAppCatalogSyncTimer?.cancel();
       _miniAppCatalogSyncTimer = null;
       return;
@@ -8834,15 +8836,40 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _miniAppCatalogSyncTimer = null;
       if (!mounted) return;
       final client = clientOverride ?? _liveClient;
-      if (client == null || client.isVanillaDirect) return;
+      if (!state.kernel.capabilities.miniAppRpcTools ||
+          client == null ||
+          client.isVanillaDirect) {
+        return;
+      }
       unawaited(syncMiniAppCatalogNow(clientOverride: client));
     });
   }
 
   Future<MiniAppToolAccess> checkMiniAppTools({GbridgeClient? clientOverride}) async {
+    final kernel = state.kernel;
+    final bridgePolicy = kernel.miniAppBridgePolicy;
+    if (!kernel.capabilities.miniAppRpcTools) {
+      return MiniAppToolAccess(
+        bridgePolicy.formatOfflineDraftFallbackMessage(kernel.descriptor),
+      );
+    }
     final client = clientOverride ?? _liveClient;
-    if (client == null) return const MiniAppToolAccess('当前未连接。可以先写好需求，连接后再发送。');
-    if (client.isVanillaDirect) return const MiniAppToolAccess('直连模式只能生成草稿。设备试用需连接带插件的 DSH。');
+    if (client == null) {
+      return MiniAppToolAccess(
+        bridgePolicy.formatToolsUnavailableMessage(
+          kernel.descriptor,
+          detail: '当前未连接。可以先写好需求，连接后再发送。',
+        ),
+      );
+    }
+    if (client.isVanillaDirect) {
+      return MiniAppToolAccess(
+        bridgePolicy.formatToolsUnavailableMessage(
+          kernel.descriptor,
+          detail: '直连模式只能生成草稿。',
+        ),
+      );
+    }
     final lifetime = _temporaryLifetime;
     final host = state.activeHostId;
     final wasTemp = state.isTemporaryChat;
@@ -8856,7 +8883,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final response = await client.syncMiniAppCatalog(payload).timeout(const Duration(seconds: 4));
       return current() ? MiniAppToolAccess.fromResponse(response) : changed;
     } catch (_) {
-      return const MiniAppToolAccess('未能检查设备工具。请检查连接或复制需求。');
+      return MiniAppToolAccess(
+        bridgePolicy.formatToolsUnavailableMessage(
+          kernel.descriptor,
+          detail: '未能检查设备工具，请检查连接或复制需求。',
+        ),
+      );
     }
   }
 
@@ -9142,6 +9174,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           session == state.activeSessionId &&
           wasTemp == state.isTemporaryChat &&
           lifetime == _temporaryLifetime;
+      if (!state.kernel.capabilities.miniAppRpcTools) {
+        await client.respondMiniAppRpc(
+          callId: callId,
+          ok: false,
+          result: const {'ok': false, 'retryable': false},
+          error: state.kernel.miniAppBridgePolicy
+              .formatOfflineDraftFallbackMessage(state.kernel.descriptor),
+        );
+        return;
+      }
       if (!compatible || !current() || (originSession.isNotEmpty && originSession != session)) {
         await client.respondMiniAppRpc(
           callId: callId,
@@ -26474,7 +26516,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Register desired subscriptions SYNCHRONOUSLY before awaiting `connect()` so the stream
     // client replays them immediately upon `welcome` with zero missed frames in the gap!
     client.stream.subscribe('host');
-    if (!client.isVanillaDirect) client.stream.subscribe('miniapp:v2');
+    if (!client.isVanillaDirect && state.kernel.capabilities.miniAppRpcTools) {
+      for (final protocol
+          in state.kernel.miniAppBridgePolicy.preferredRpcProtocols) {
+        client.stream.subscribe(protocol);
+      }
+    }
     _scheduleMiniAppCatalogSync(clientOverride: client);
     _remotePluginUpdateTimer?.cancel();
     if (hostId != 'local' && !state.activeHost.isLocal && !disableAutoAppUpdateCheck) {
@@ -29027,6 +29074,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final op = data['op']?.toString().trim() ?? '';
         final rawPayload = data['payload'];
         final payload = rawPayload is Map ? Map<String, dynamic>.from(rawPayload) : <String, dynamic>{};
+        final protocolCompatible = state.kernel.capabilities.miniAppRpcTools &&
+            state.kernel.miniAppBridgePolicy
+                .isCompatibleRpcProtocol(data['protocol']);
         if (callId.isNotEmpty && callId.length <= 128 && op.isNotEmpty && _recentMiniAppCalls.add(callId)) {
           if (_recentMiniAppCalls.length > 512) _recentMiniAppCalls.remove(_recentMiniAppCalls.first);
           unawaited(
@@ -29034,7 +29084,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               client,
               callId: callId,
               op: op,
-              compatible: data['protocol'] == 2 && rawPayload is Map,
+              compatible: protocolCompatible && rawPayload is Map,
               originSession: data['sessionId']?.toString() ?? '',
               sessionPolicy: data['sessionPolicy'] is String ? data['sessionPolicy'] as String : null,
               payload: payload,

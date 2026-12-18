@@ -20,6 +20,10 @@ class KernelCapabilities {
     this.sessionGoals = false,
     this.encryptedCredentialVault = false,
     this.sduiExtensions = false,
+    this.miniAppRpcTools = false,
+    this.miniAppHotPreview = false,
+    this.miniAppOfflineValidator = false,
+    this.miniAppSkillAutoSeed = false,
   });
 
   /// Minimal baseline capability profile for generic/unknown kernels.
@@ -35,7 +39,11 @@ class KernelCapabilities {
         scheduledTasks = false,
         sessionGoals = false,
         encryptedCredentialVault = false,
-        sduiExtensions = false;
+        sduiExtensions = false,
+        miniAppRpcTools = false,
+        miniAppHotPreview = false,
+        miniAppOfflineValidator = false,
+        miniAppSkillAutoSeed = false;
 
   /// Full capability profile for kernels implementing the complete feature set.
   const KernelCapabilities.full()
@@ -50,7 +58,11 @@ class KernelCapabilities {
         scheduledTasks = true,
         sessionGoals = true,
         encryptedCredentialVault = true,
-        sduiExtensions = true;
+        sduiExtensions = true,
+        miniAppRpcTools = true,
+        miniAppHotPreview = true,
+        miniAppOfflineValidator = true,
+        miniAppSkillAutoSeed = true;
 
   final bool workspaceSearch;
   final bool streamingFollow;
@@ -65,6 +77,18 @@ class KernelCapabilities {
   final bool encryptedCredentialVault;
   final bool sduiExtensions;
 
+  /// Whether the kernel supports live bidirectional device Mini-App RPC tools (`miniapp:v2/v3`).
+  final bool miniAppRpcTools;
+
+  /// Whether the kernel supports transient hot-reload preview push without persisting and runtime telemetry feedback.
+  final bool miniAppHotPreview;
+
+  /// Whether the kernel provides a built-in offline static validator for Mini-App bundles.
+  final bool miniAppOfflineValidator;
+
+  /// Whether the kernel automatically seeds `grassbag-miniapp-builder` and dynamic Mini-App skills.
+  final bool miniAppSkillAutoSeed;
+
   KernelCapabilities copyWith({
     bool? workspaceSearch,
     bool? streamingFollow,
@@ -78,6 +102,10 @@ class KernelCapabilities {
     bool? sessionGoals,
     bool? encryptedCredentialVault,
     bool? sduiExtensions,
+    bool? miniAppRpcTools,
+    bool? miniAppHotPreview,
+    bool? miniAppOfflineValidator,
+    bool? miniAppSkillAutoSeed,
   }) {
     return KernelCapabilities(
       workspaceSearch: workspaceSearch ?? this.workspaceSearch,
@@ -93,6 +121,11 @@ class KernelCapabilities {
       encryptedCredentialVault:
           encryptedCredentialVault ?? this.encryptedCredentialVault,
       sduiExtensions: sduiExtensions ?? this.sduiExtensions,
+      miniAppRpcTools: miniAppRpcTools ?? this.miniAppRpcTools,
+      miniAppHotPreview: miniAppHotPreview ?? this.miniAppHotPreview,
+      miniAppOfflineValidator:
+          miniAppOfflineValidator ?? this.miniAppOfflineValidator,
+      miniAppSkillAutoSeed: miniAppSkillAutoSeed ?? this.miniAppSkillAutoSeed,
     );
   }
 
@@ -109,6 +142,10 @@ class KernelCapabilities {
         'sessionGoals': sessionGoals,
         'encryptedCredentialVault': encryptedCredentialVault,
         'sduiExtensions': sduiExtensions,
+        'miniAppRpcTools': miniAppRpcTools,
+        'miniAppHotPreview': miniAppHotPreview,
+        'miniAppOfflineValidator': miniAppOfflineValidator,
+        'miniAppSkillAutoSeed': miniAppSkillAutoSeed,
       };
 
   @override
@@ -127,7 +164,11 @@ class KernelCapabilities {
           scheduledTasks == other.scheduledTasks &&
           sessionGoals == other.sessionGoals &&
           encryptedCredentialVault == other.encryptedCredentialVault &&
-          sduiExtensions == other.sduiExtensions;
+          sduiExtensions == other.sduiExtensions &&
+          miniAppRpcTools == other.miniAppRpcTools &&
+          miniAppHotPreview == other.miniAppHotPreview &&
+          miniAppOfflineValidator == other.miniAppOfflineValidator &&
+          miniAppSkillAutoSeed == other.miniAppSkillAutoSeed;
 
   @override
   int get hashCode => Object.hash(
@@ -143,6 +184,10 @@ class KernelCapabilities {
         sessionGoals,
         encryptedCredentialVault,
         sduiExtensions,
+        miniAppRpcTools,
+        miniAppHotPreview,
+        miniAppOfflineValidator,
+        miniAppSkillAutoSeed,
       );
 }
 

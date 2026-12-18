@@ -15,6 +15,12 @@ class ScriptingRuntimeError implements Exception {
   String toString() => message;
 }
 
+/// Fatal resource-guard error (step limit / timer cap) that component-level
+/// [ErrorBoundary] nodes must never swallow or bypass.
+class _ScriptingResourceLimitError extends ScriptingRuntimeError {
+  const _ScriptingResourceLimitError(super.message);
+}
+
 /// Live console log record emitted by `console.log/info/warn/error/debug` inside a Mini-App.
 class ScriptingConsoleEntry {
   const ScriptingConsoleEntry({
@@ -375,10 +381,67 @@ class ScriptingObservable {
       };
 }
 
+class _ScMemoComponent extends ScriptingCallable {
+  _ScMemoComponent({
+    required this.render,
+    this.areEqual,
+  });
+
+  final ScriptingCallable render;
+  final ScriptingCallable? areEqual;
+
+  @override
+  Object? callSync(List<Object?> args, {Object? thisObj}) =>
+      render.callSync(args, thisObj: thisObj);
+
+  @override
+  Future<Object?> callAsync(List<Object?> args, {Object? thisObj}) =>
+      render.callAsync(args, thisObj: thisObj);
+}
+
+class _MemoDeps {
+  bool readTheme = false;
+  Map<String, Object?>? themeSnapshot;
+  bool readReducedMotion = false;
+  bool? reducedMotion;
+  bool readColorScheme = false;
+  String? colorScheme;
+  final Map<Object, Object?> contexts = <Object, Object?>{};
+}
+
+class _MemoDepFrame {
+  _MemoDepFrame({
+    required this.entryThemeSnapshot,
+    required this.entryReducedMotion,
+    required this.entryColorScheme,
+    required this.entryContextDepth,
+  });
+
+  final Map<String, Object?> entryThemeSnapshot;
+  final bool entryReducedMotion;
+  final String entryColorScheme;
+  final int entryContextDepth;
+  final _MemoDeps deps = _MemoDeps();
+}
+
 class _HookSlot {
+  _HookSlot(this.slotKey);
+
+  final String slotKey;
   final List<Object?> hooks = <Object?>[];
+  final Map<int, ScriptingHostFunction> hookSetters = <int, ScriptingHostFunction>{};
+  final Map<int, ScriptingCallable?> hookReducers = <int, ScriptingCallable?>{};
   final Map<int, List<Object?>?> effectDeps = <int, List<Object?>?>{};
   final Map<int, ScriptingCallable?> effectCleanups = <int, ScriptingCallable?>{};
+
+  // Memoization cache for `memo(Component, areEqual?)`
+  bool hasMemoCache = false;
+  ScriptingCallable? memoTarget;
+  ScriptingCallable? memoAreEqual;
+  Map<String, Object?>? memoProps;
+  ScriptingVNode? memoResult;
+  Set<String> memoSubtreePaths = <String>{};
+  _MemoDeps? memoDeps;
 }
 
 class _PendingEffect {
@@ -416,6 +479,8 @@ class ScriptingEngine extends ChangeNotifier {
     required this.entryFile,
     required Map<String, Object?> Function(ScriptingEngine engine) hostBindingsBuilder,
     this.colorSchemeProvider,
+    this.themeSnapshotProvider,
+    this.reducedMotionProvider,
     this.onExitRequested,
     this.restrictedPreview = false,
     this.isolationLabel = '试用中已隔离',
@@ -429,6 +494,8 @@ class ScriptingEngine extends ChangeNotifier {
   final String entryFile;
   final Map<String, Object?> Function(ScriptingEngine engine) _hostBindingsBuilder;
   final String Function()? colorSchemeProvider;
+  final Map<String, dynamic> Function()? themeSnapshotProvider;
+  final bool Function()? reducedMotionProvider;
   final VoidCallback? onExitRequested;
 
   final String isolationLabel;
@@ -458,6 +525,7 @@ class ScriptingEngine extends ChangeNotifier {
   static const int _maxSteps = 500000;
   static const int maxActiveTimers = 256;
   int _steps = 0;
+  int _lastRenderSteps = 0;
   Map<String, Object?>? _cachedScriptingExports;
   bool _disposed = false;
   bool _renderScheduled = false;
@@ -469,6 +537,7 @@ class ScriptingEngine extends ChangeNotifier {
   final Map<String, Map<String, Object?>> _moduleCache = <String, Map<String, Object?>>{};
   final Map<String, _HookSlot> _hookSlots = <String, _HookSlot>{};
   final Set<String> _mountedPathsLastRender = <String>{};
+  final Set<String> _dirtySlotKeys = <String>{};
   final List<_PendingEffect> _pendingEffects = <_PendingEffect>[];
   final Map<int, Timer> _timers = <int, Timer>{};
   int _nextTimerId = 1;
@@ -476,9 +545,16 @@ class ScriptingEngine extends ChangeNotifier {
   @visibleForTesting
   int get activeTimerCount => _timers.length;
 
+  @visibleForTesting
+  int get lastRenderSteps => _lastRenderSteps;
+
+  void _markSlotDirty(String slotKey) {
+    _dirtySlotKeys.add(slotKey);
+  }
+
   void _ensureTimerCapacity() {
     if (_timers.length >= maxActiveTimers) {
-      throw const ScriptingRuntimeError(
+      throw const _ScriptingResourceLimitError(
         '活跃定时器数量已达到安全上限 ($maxActiveTimers)，请先调用 clearTimeout / clearInterval 释放',
       );
     }
@@ -488,6 +564,10 @@ class ScriptingEngine extends ChangeNotifier {
   ScriptingVNode? _rootElement;
   final List<_PresentedEntry> _presentedStack = <_PresentedEntry>[];
   final List<Map<Object, Object?>> _contextStack = <Map<Object, Object?>>[];
+  final List<Map<String, Object?>> _themeStack = <Map<String, Object?>>[];
+  final List<_MemoDepFrame> _memoDepStack = <_MemoDepFrame>[];
+  Map<String, Object?>? _renderRootThemeSnapshot;
+  bool? _renderRootReducedMotion;
 
   // Active component hook cursor during render pass
   _HookSlot? _activeHookSlot;
@@ -625,6 +705,11 @@ class ScriptingEngine extends ChangeNotifier {
     _rootElement = null;
     _presentedStack.clear();
     _moduleCache.clear();
+    _dirtySlotKeys.clear();
+    _themeStack.clear();
+    _memoDepStack.clear();
+    _renderRootThemeSnapshot = null;
+    _renderRootReducedMotion = null;
     _cachedScriptingExports = null;
     try {
       final exports = await _loadModuleAsync(entryFile);
@@ -689,8 +774,14 @@ class ScriptingEngine extends ChangeNotifier {
     _steps = 0;
     final seenPaths = <String>{};
     _pendingEffects.clear();
+    _themeStack.clear();
+    _memoDepStack.clear();
+    _renderRootReducedMotion = reducedMotionProvider?.call();
+    _renderRootThemeSnapshot = _resolveRootThemeSnapshot();
     try {
       final expanded = _expandVNode(active, 'root', seenPaths);
+      _lastRenderSteps = _steps;
+      _dirtySlotKeys.clear();
       // Cleanup unmounted component hooks
       final unmounted = _mountedPathsLastRender.difference(seenPaths);
       for (final path in unmounted) {
@@ -751,9 +842,15 @@ class ScriptingEngine extends ChangeNotifier {
       }
       return expanded;
     } catch (e) {
+      _lastRenderSteps = _steps;
       _lastError = e is _JsThrown ? _formatJsValue(e.value) : e.toString();
       logConsole('error', ['渲染错误:', _lastError]);
       return null;
+    } finally {
+      _themeStack.clear();
+      _memoDepStack.clear();
+      _renderRootThemeSnapshot = null;
+      _renderRootReducedMotion = null;
     }
   }
 
@@ -775,6 +872,18 @@ class ScriptingEngine extends ChangeNotifier {
 
   ScriptingVNode? _expandVNode(ScriptingVNode node, String path, Set<String> seenPaths) {
     _tickStep();
+    // Component-level ErrorBoundary (`<ErrorBoundary fallback={...} onError={...}>`)
+    if (node.props['__gb_error_boundary__'] == true ||
+        (node.componentFn == null && node.tag == 'ErrorBoundary')) {
+      return _expandErrorBoundary(node, path, seenPaths);
+    }
+
+    // Theme context provider (`<ThemeProvider value={...} preset="..." accentColor="..." theme={...}>`)
+    if (node.props['__gb_theme_provider__'] == true ||
+        (node.componentFn == null && node.tag == 'ThemeProvider')) {
+      return _expandThemeProvider(node, path, seenPaths);
+    }
+
     // Context Provider support (`<MyCtx.Provider value={...}>`)
     if (node.props.containsKey('__gb_context_obj__') && node.tag.endsWith('.Provider')) {
       final ctxObj = node.props['__gb_context_obj__']!;
@@ -789,19 +898,29 @@ class ScriptingEngine extends ChangeNotifier {
 
     if (node.componentFn != null) {
       final slotKey = '$path/${node.tag}#${node.key ?? ''}';
+      final slot = _hookSlots.putIfAbsent(slotKey, () => _HookSlot(slotKey));
+      final callProps = <String, Object?>{
+        ...node.props,
+        if (node.children.isNotEmpty)
+          'children': node.children.length == 1 ? node.children.first : node.children,
+      };
+      final fn = node.componentFn!;
+      if (fn is _ScMemoComponent) {
+        return _expandMemoComponent(
+          memoComp: fn,
+          slot: slot,
+          slotKey: slotKey,
+          callProps: callProps,
+          seenPaths: seenPaths,
+        );
+      }
       seenPaths.add(slotKey);
-      final slot = _hookSlots.putIfAbsent(slotKey, _HookSlot.new);
       final prevSlot = _activeHookSlot;
       final prevIdx = _activeHookIndex;
       _activeHookSlot = slot;
       _activeHookIndex = 0;
       try {
-        final callProps = <String, Object?>{
-          ...node.props,
-          if (node.children.isNotEmpty)
-            'children': node.children.length == 1 ? node.children.first : node.children,
-        };
-        final result = node.componentFn!.callSync([callProps]);
+        final result = fn.callSync([callProps]);
         if (result == null || result is bool) return null;
         if (result is ScriptingVNode) {
           return _expandVNode(result, slotKey, seenPaths);
@@ -924,16 +1043,20 @@ class ScriptingEngine extends ChangeNotifier {
       final initVal = rawInit is ScriptingCallable ? rawInit.callSync(const []) : rawInit;
       slot.hooks.add(initVal);
     }
-    final setter = ScriptingHostFunction.sync((sArgs) {
-      final arg = sArgs.isNotEmpty ? sArgs.first : null;
-      final prev = slot.hooks[idx];
-      final next = arg is ScriptingCallable ? arg.callSync([prev]) : arg;
-      if (prev != next || next is List || next is Map) {
-        slot.hooks[idx] = next;
-        _scheduleNotify();
-      }
-      return null;
-    });
+    final setter = slot.hookSetters.putIfAbsent(
+      idx,
+      () => ScriptingHostFunction.sync((sArgs) {
+        final arg = sArgs.isNotEmpty ? sArgs.first : null;
+        final prev = slot.hooks[idx];
+        final next = arg is ScriptingCallable ? arg.callSync([prev]) : arg;
+        if (prev != next || next is List || next is Map) {
+          slot.hooks[idx] = next;
+          _markSlotDirty(slot.slotKey);
+          _scheduleNotify();
+        }
+        return null;
+      }),
+    );
     return <Object?>[slot.hooks[idx], setter];
   }
 
@@ -950,7 +1073,10 @@ class ScriptingEngine extends ChangeNotifier {
       }
       final rawInit = args.isNotEmpty ? args.first : null;
       final initVal = rawInit is ScriptingCallable ? rawInit.callSync(const []) : rawInit;
-      slot.hooks[idx] = ScriptingObservable(initVal, _scheduleNotify);
+      slot.hooks[idx] = ScriptingObservable(initVal, () {
+        _markSlotDirty(slot.slotKey);
+        _scheduleNotify();
+      });
     }
     final obs = slot.hooks[idx] as ScriptingObservable;
     return obs.toJsObject();
@@ -1013,13 +1139,23 @@ class ScriptingEngine extends ChangeNotifier {
       }
       slot.hooks.add(initArg);
     }
-    final dispatch = ScriptingHostFunction.sync((dArgs) {
-      if (reducer == null) return null;
-      final action = dArgs.isNotEmpty ? dArgs.first : null;
-      slot.hooks[idx] = reducer.callSync([slot.hooks[idx], action]);
-      _scheduleNotify();
-      return null;
-    });
+    slot.hookReducers[idx] = reducer;
+    final dispatch = slot.hookSetters.putIfAbsent(
+      idx,
+      () => ScriptingHostFunction.sync((dArgs) {
+        final activeReducer = slot.hookReducers[idx];
+        if (activeReducer == null) return null;
+        final action = dArgs.isNotEmpty ? dArgs.first : null;
+        final prev = slot.hooks[idx];
+        final next = activeReducer.callSync([prev, action]);
+        if (prev != next || next is List || next is Map) {
+          slot.hooks[idx] = next;
+          _markSlotDirty(slot.slotKey);
+          _scheduleNotify();
+        }
+        return null;
+      }),
+    );
     return <Object?>[slot.hooks[idx], dispatch];
   }
 
@@ -1059,10 +1195,10 @@ class ScriptingEngine extends ChangeNotifier {
     return ctxObj;
   }
 
-  Object? _hookUseContext(List<Object?> args) {
-    final ctxObj = args.isNotEmpty ? args.first : null;
-    if (ctxObj == null) return null;
-    for (var i = _contextStack.length - 1; i >= 0; i--) {
+  Object? _lookupContextValue(Object ctxObj, [int? maxDepth]) {
+    final limit = maxDepth ?? _contextStack.length;
+    final start = (limit < _contextStack.length ? limit : _contextStack.length) - 1;
+    for (var i = start; i >= 0; i--) {
       if (_contextStack[i].containsKey(ctxObj)) {
         return _contextStack[i][ctxObj];
       }
@@ -1071,6 +1207,634 @@ class ScriptingEngine extends ChangeNotifier {
       return ctxObj['__default__'];
     }
     return null;
+  }
+
+  Object? _hookUseContext(List<Object?> args) {
+    final ctxObj = args.isNotEmpty ? args.first : null;
+    if (ctxObj == null) return null;
+    for (final frame in _memoDepStack) {
+      frame.deps.contexts.putIfAbsent(
+        ctxObj,
+        () => _lookupContextValue(ctxObj, frame.entryContextDepth),
+      );
+    }
+    return _lookupContextValue(ctxObj);
+  }
+
+  // -------------------------------------------------------------------------
+  // Theme Context, Reduced Motion, ErrorBoundary & Memoization Helpers
+  // -------------------------------------------------------------------------
+
+  /// Built-in default Apple iOS 27 Liquid Glass theme snapshot exposed to scripts
+  /// when no host [themeSnapshotProvider] is injected (or as base for partial overrides).
+  static Map<String, Object?> defaultThemeSnapshot({
+    bool isDark = true,
+    bool reducedMotion = false,
+  }) {
+    final accent = isDark ? '#38BDF8' : '#0284C7';
+    return <String, Object?>{
+      'preset': 'liquidGlass',
+      'surfaceStyle': 'liquidGlass',
+      'colorScheme': isDark ? 'dark' : 'light',
+      'isDark': isDark,
+      'accentColor': accent,
+      'reduceMotion': reducedMotion,
+      'reducedMotion': reducedMotion,
+      'highContrast': false,
+      'glassTier': 'liquidGlass',
+      'density': 'comfortable',
+      'colors': isDark
+          ? <String, Object?>{
+              'primary': accent,
+              'onPrimary': '#082F49',
+              'accent': accent,
+              'surface': 'rgba(28, 36, 52, 0.70)',
+              'surfaceSecondary': 'rgba(38, 48, 68, 0.62)',
+              'background': '#141B29',
+              'backgroundTop': '#1B2333',
+              'backgroundBottom': '#121824',
+              'text': '#F4F7FB',
+              'textSecondary': '#B4C0D2',
+              'textMuted': '#7E8DA4',
+              'border': 'rgba(255, 255, 255, 0.08)',
+              'ok': '#34D399',
+              'warn': '#FBBF24',
+              'error': '#F87171',
+            }
+          : <String, Object?>{
+              'primary': accent,
+              'onPrimary': '#FFFFFF',
+              'accent': accent,
+              'surface': 'rgba(255, 255, 255, 0.78)',
+              'surfaceSecondary': 'rgba(241, 245, 251, 0.84)',
+              'background': '#F2F6FB',
+              'backgroundTop': '#F2F6FB',
+              'backgroundBottom': '#EEF3F9',
+              'text': '#0F172A',
+              'textSecondary': '#475569',
+              'textMuted': '#64748B',
+              'border': 'rgba(14, 30, 50, 0.08)',
+              'ok': '#10B981',
+              'warn': '#D97706',
+              'error': '#DC2626',
+            },
+      'radius': <String, Object?>{
+        'sm': 10.0,
+        'md': 14.0,
+        'lg': 20.0,
+        'xl': 24.0,
+        'pill': 999.0,
+        'card': 20.0,
+        'section': 24.0,
+        'control': 12.0,
+        'badge': 11.5,
+        'scale': 1.0,
+      },
+      'radii': <String, Object?>{
+        'sm': 10.0,
+        'md': 14.0,
+        'lg': 20.0,
+        'xl': 24.0,
+        'pill': 999.0,
+      },
+      'spacing': <String, Object?>{
+        'xs': 4.0,
+        'sm': 8.0,
+        'md': 12.0,
+        'lg': 16.0,
+        'xl': 24.0,
+      },
+      'glass': <String, Object?>{
+        'blur': 20.0,
+        'opacity': isDark ? 0.70 : 0.78,
+        'borderWidth': 0.5,
+        'tier': 'liquidGlass',
+      },
+      'typography': <String, Object?>{
+        'fontFamily': 'system',
+        'scale': 1.0,
+        'largeTitle': 30.0,
+        'title': 22.0,
+        'headline': 17.0,
+        'body': 15.0,
+        'callout': 14.0,
+        'caption': 12.0,
+      },
+    };
+  }
+
+  static String? _defaultSurfaceStyleForPreset(String preset) {
+    switch (preset) {
+      case 'liquidGlass':
+      case 'ios27-liquid-glass':
+        return 'liquidGlass';
+      case 'minimalFlat':
+        return 'outlined';
+      case 'editorial':
+      case 'solidNative':
+        return 'solid';
+      default:
+        return null;
+    }
+  }
+
+  static Object? _deepCloneThemeValue(Object? value) {
+    if (value is Map) {
+      final out = <String, Object?>{};
+      value.forEach((k, v) {
+        out[k.toString()] = _deepCloneThemeValue(v);
+      });
+      return out;
+    }
+    if (value is List) {
+      return <Object?>[for (final item in value) _deepCloneThemeValue(item)];
+    }
+    return value;
+  }
+
+  static Map<String, Object?> _deepCloneThemeMap(Map<Object?, Object?> source) {
+    final out = <String, Object?>{};
+    source.forEach((k, v) {
+      out[k.toString()] = _deepCloneThemeValue(v);
+    });
+    return out;
+  }
+
+  static void _deepMergeMaps(Map<String, Object?> target, Map<Object?, Object?> patch) {
+    patch.forEach((rawKey, rawVal) {
+      final key = rawKey.toString();
+      if (key.startsWith('__gb_')) return;
+      if (rawVal is Map && target[key] is Map<String, Object?>) {
+        _deepMergeMaps(target[key] as Map<String, Object?>, rawVal);
+      } else {
+        target[key] = _deepCloneThemeValue(rawVal);
+      }
+    });
+  }
+
+  static bool _deepValueEquals(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key)) return false;
+        if (!_deepValueEquals(entry.value, b[entry.key])) return false;
+      }
+      return true;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_deepValueEquals(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return _sameValue(a, b);
+  }
+
+  static bool _sameValue(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    if (a is num && b is num) {
+      if (a.isNaN && b.isNaN) return true;
+      return a == b;
+    }
+    return a == b;
+  }
+
+  static bool _shallowPropsEqual(Map<String, Object?>? a, Map<String, Object?> b) {
+    if (a == null) return false;
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (final entry in b.entries) {
+      if (!a.containsKey(entry.key)) return false;
+      if (!_sameValue(a[entry.key], entry.value)) return false;
+    }
+    return true;
+  }
+
+  static void _syncDerivedThemeFields(
+    Map<String, Object?> merged,
+    Map<String, Object?> overrideLayer,
+  ) {
+    final hasExplicitSurface = overrideLayer.containsKey('surfaceStyle');
+    if (!hasExplicitSurface && overrideLayer['preset'] is String) {
+      final derivedSurface = _defaultSurfaceStyleForPreset(overrideLayer['preset'] as String);
+      if (derivedSurface != null) {
+        merged['surfaceStyle'] = derivedSurface;
+      }
+    }
+
+    final hasExplicitIsDark = overrideLayer['isDark'] is bool;
+    final hasExplicitColorScheme = overrideLayer['colorScheme'] is String;
+    if (hasExplicitIsDark && !hasExplicitColorScheme) {
+      merged['colorScheme'] = (overrideLayer['isDark'] as bool) ? 'dark' : 'light';
+    } else if (hasExplicitColorScheme && !hasExplicitIsDark) {
+      merged['isDark'] = (overrideLayer['colorScheme'] as String).toLowerCase() == 'dark';
+    }
+
+    final hasExplicitReduced = overrideLayer['reducedMotion'] is bool;
+    final hasExplicitReduce = overrideLayer['reduceMotion'] is bool;
+    if (hasExplicitReduced && !hasExplicitReduce) {
+      merged['reduceMotion'] = overrideLayer['reducedMotion'];
+    } else if (hasExplicitReduce && !hasExplicitReduced) {
+      merged['reducedMotion'] = overrideLayer['reduceMotion'];
+    }
+
+    final colorsOverride = overrideLayer['colors'] is Map ? overrideLayer['colors'] as Map : null;
+    final hasExplicitPrimary = colorsOverride != null && colorsOverride.containsKey('primary');
+    if (overrideLayer['accentColor'] is String && !hasExplicitPrimary) {
+      final accent = overrideLayer['accentColor'] as String;
+      final colors = merged['colors'] is Map<String, Object?>
+          ? merged['colors'] as Map<String, Object?>
+          : <String, Object?>{};
+      colors['primary'] = accent;
+      if (colorsOverride == null || !colorsOverride.containsKey('accent')) {
+        colors['accent'] = accent;
+      }
+      merged['colors'] = colors;
+    } else if (hasExplicitPrimary &&
+        !overrideLayer.containsKey('accentColor') &&
+        colorsOverride['primary'] is String) {
+      merged['accentColor'] = colorsOverride['primary'];
+    }
+  }
+
+  Map<String, Object?> _resolveRootThemeSnapshot() {
+    final raw = themeSnapshotProvider?.call();
+    final isDark = raw != null && raw['isDark'] is bool
+        ? raw['isDark'] as bool
+        : (raw != null && raw['colorScheme'] is String
+            ? (raw['colorScheme'] as String).toLowerCase() == 'dark'
+            : (colorSchemeProvider?.call() ?? 'dark').toLowerCase() == 'dark');
+    final providerReduced = _renderRootReducedMotion ?? reducedMotionProvider?.call();
+    final reducedMotion = providerReduced ??
+        (raw != null && raw['reducedMotion'] is bool
+            ? raw['reducedMotion'] as bool
+            : (raw != null && raw['reduceMotion'] is bool ? raw['reduceMotion'] as bool : false));
+
+    final merged = defaultThemeSnapshot(isDark: isDark, reducedMotion: reducedMotion);
+    if (raw != null) {
+      final normalizedRaw = _deepCloneThemeMap(raw);
+      _deepMergeMaps(merged, normalizedRaw);
+      _syncDerivedThemeFields(merged, normalizedRaw);
+      if (providerReduced != null) {
+        merged['reducedMotion'] = providerReduced;
+        merged['reduceMotion'] = providerReduced;
+      }
+    }
+    return merged;
+  }
+
+  Map<String, Object?> _currentThemeSnapshot() {
+    if (_themeStack.isNotEmpty) return _themeStack.last;
+    return _renderRootThemeSnapshot ?? _resolveRootThemeSnapshot();
+  }
+
+  bool _currentReducedMotion() {
+    final current = _currentThemeSnapshot();
+    if (current['reducedMotion'] is bool) return current['reducedMotion'] as bool;
+    if (current['reduceMotion'] is bool) return current['reduceMotion'] as bool;
+    return _renderRootReducedMotion ?? reducedMotionProvider?.call() ?? false;
+  }
+
+  Map<String, Object?> _mergeThemeFromProps(
+    Map<String, Object?> parentTheme,
+    Map<String, Object?> props,
+  ) {
+    final merged = _deepCloneThemeMap(parentTheme);
+    final combinedOverride = <String, Object?>{};
+
+    final valueProp = props['value'];
+    if (valueProp is Map) {
+      _deepMergeMaps(combinedOverride, valueProp);
+    }
+    final themeProp = props['theme'];
+    if (themeProp is Map) {
+      _deepMergeMaps(combinedOverride, themeProp);
+    }
+    props.forEach((key, val) {
+      if (key == 'value' ||
+          key == 'theme' ||
+          key == 'children' ||
+          key == 'key' ||
+          key.startsWith('__gb_')) {
+        return;
+      }
+      if (val is Map && combinedOverride[key] is Map<String, Object?>) {
+        _deepMergeMaps(combinedOverride[key] as Map<String, Object?>, val);
+      } else {
+        combinedOverride[key] = _deepCloneThemeValue(val);
+      }
+    });
+
+    if (combinedOverride.isNotEmpty) {
+      _deepMergeMaps(merged, combinedOverride);
+      _syncDerivedThemeFields(merged, combinedOverride);
+    }
+    return merged;
+  }
+
+  ScriptingVNode _expandThemeProvider(
+    ScriptingVNode node,
+    String path,
+    Set<String> seenPaths,
+  ) {
+    final nextTheme = _mergeThemeFromProps(_currentThemeSnapshot(), node.props);
+    _themeStack.add(nextTheme);
+    try {
+      final expandedChildren = _expandChildren(node.children, path, seenPaths);
+      return ScriptingVNode(tag: '', isFragment: true, children: expandedChildren);
+    } finally {
+      _themeStack.removeLast();
+    }
+  }
+
+  Object? _hookUseTheme(List<Object?> args) {
+    for (final frame in _memoDepStack) {
+      if (!frame.deps.readTheme) {
+        frame.deps.readTheme = true;
+        frame.deps.themeSnapshot = _deepCloneThemeMap(frame.entryThemeSnapshot);
+      }
+    }
+    return _deepCloneThemeMap(_currentThemeSnapshot());
+  }
+
+  Object? _hookUseReducedMotion(List<Object?> args) {
+    for (final frame in _memoDepStack) {
+      if (!frame.deps.readReducedMotion) {
+        frame.deps.readReducedMotion = true;
+        frame.deps.reducedMotion = frame.entryReducedMotion;
+      }
+    }
+    return _currentReducedMotion();
+  }
+
+  static Map<String, Object?> _normalizeBoundaryError(Object err) {
+    if (err is _JsThrown) {
+      final raw = err.value;
+      if (raw is Map) {
+        final copy = <String, Object?>{};
+        raw.forEach((k, v) => copy[k.toString()] = v);
+        copy.putIfAbsent('__gb_error__', () => true);
+        copy.putIfAbsent('name', () => 'Error');
+        copy.putIfAbsent('message', () => _formatJsValue(raw));
+        return copy;
+      }
+      return <String, Object?>{
+        '__gb_error__': true,
+        'name': 'Error',
+        'message': _formatJsValue(raw),
+        'value': raw,
+      };
+    }
+    return <String, Object?>{
+      '__gb_error__': true,
+      'name': 'Error',
+      'message': err.toString(),
+    };
+  }
+
+  static ScriptingVNode _defaultErrorBoundaryFallback(String errorMessage) {
+    return ScriptingVNode(
+      tag: 'AlertBanner',
+      props: <String, Object?>{
+        'title': '组件渲染异常',
+        'message': errorMessage,
+        'tone': 'error',
+        'errorBoundaryFallback': true,
+      },
+      children: <Object?>[errorMessage],
+    );
+  }
+
+  ScriptingVNode? _expandErrorBoundary(
+    ScriptingVNode node,
+    String path,
+    Set<String> seenPaths,
+  ) {
+    final effectsBefore = _pendingEffects.length;
+    final seenBefore = Set<String>.of(seenPaths);
+    final ctxDepthBefore = _contextStack.length;
+    final themeDepthBefore = _themeStack.length;
+    final memoDepDepthBefore = _memoDepStack.length;
+    try {
+      final expandedChildren = _expandChildren(node.children, path, seenPaths);
+      return ScriptingVNode(tag: '', isFragment: true, children: expandedChildren);
+    } catch (err) {
+      // Never allow ErrorBoundary to bypass engine resource limit guards (steps / timers).
+      if (err is _ScriptingResourceLimitError) rethrow;
+
+      if (_pendingEffects.length > effectsBefore) {
+        _pendingEffects.removeRange(effectsBefore, _pendingEffects.length);
+      }
+      seenPaths.removeWhere((p) => !seenBefore.contains(p));
+      while (_contextStack.length > ctxDepthBefore) {
+        _contextStack.removeLast();
+      }
+      while (_themeStack.length > themeDepthBefore) {
+        _themeStack.removeLast();
+      }
+      while (_memoDepStack.length > memoDepDepthBefore) {
+        _memoDepStack.removeLast();
+      }
+
+      final errorObj = _normalizeBoundaryError(err);
+      final errorMessage = (errorObj['message'] ?? _formatJsValue(errorObj)).toString();
+      final infoObj = <String, Object?>{
+        'componentStack': path,
+        'boundaryPath': path,
+        'errorMessage': errorMessage,
+      };
+
+      logConsole('warn', ['ErrorBoundary 捕获子组件异常:', errorMessage]);
+
+      final onError = _asCallable(node.props['onError']);
+      if (onError != null) {
+        try {
+          onError.callSync(<Object?>[errorObj, infoObj]);
+        } catch (cbErr) {
+          if (cbErr is _ScriptingResourceLimitError) rethrow;
+          final cbMsg = cbErr is _JsThrown ? _formatJsValue(cbErr.value) : cbErr.toString();
+          logConsole('warn', ['ErrorBoundary onError 回调异常:', cbMsg]);
+        }
+      }
+
+      final fallbackProp = node.props['fallback'] ?? node.props['fallbackRender'];
+      return _resolveErrorBoundaryFallback(
+        fallbackProp,
+        errorObj: errorObj,
+        infoObj: infoObj,
+        errorMessage: errorMessage,
+        path: '$path.fallback',
+        seenPaths: seenPaths,
+      );
+    }
+  }
+
+  ScriptingVNode? _resolveErrorBoundaryFallback(
+    Object? fallbackProp, {
+    required Map<String, Object?> errorObj,
+    required Map<String, Object?> infoObj,
+    required String errorMessage,
+    required String path,
+    required Set<String> seenPaths,
+  }) {
+    if (fallbackProp == null) {
+      return _defaultErrorBoundaryFallback(errorMessage);
+    }
+    try {
+      Object? rawFallback = fallbackProp;
+      final callable = _asCallable(fallbackProp);
+      if (callable != null) {
+        rawFallback = callable.callSync(<Object?>[errorObj, infoObj]);
+      }
+      if (rawFallback == null || rawFallback is bool) return null;
+      if (rawFallback is ScriptingVNode) {
+        return _expandVNode(rawFallback, path, seenPaths);
+      }
+      if (rawFallback is List) {
+        return ScriptingVNode(
+          tag: '',
+          isFragment: true,
+          children: _expandChildren(rawFallback, path, seenPaths),
+        );
+      }
+      return ScriptingVNode(tag: 'Text', children: <Object?>[_toJsString(rawFallback)]);
+    } catch (fbErr) {
+      if (fbErr is _ScriptingResourceLimitError) rethrow;
+      final fbMsg = fbErr is _JsThrown ? _formatJsValue(fbErr.value) : fbErr.toString();
+      logConsole('warn', ['ErrorBoundary fallback 渲染异常:', fbMsg]);
+      return _defaultErrorBoundaryFallback(errorMessage);
+    }
+  }
+
+  Object? _createMemoComponent(List<Object?> args) {
+    final target = args.isNotEmpty ? args[0] : null;
+    final callable = _asCallable(target);
+    if (callable == null) return target;
+    final areEqual = args.length > 1 ? _asCallable(args[1]) : null;
+    return _ScMemoComponent(render: callable, areEqual: areEqual);
+  }
+
+  bool _isSlotOrSubtreeDirty(String slotKey, Set<String> subtreePaths) {
+    if (_dirtySlotKeys.isEmpty) return false;
+    if (_dirtySlotKeys.contains(slotKey)) return true;
+    for (final dirty in _dirtySlotKeys) {
+      if (subtreePaths.contains(dirty)) return true;
+    }
+    return false;
+  }
+
+  bool _memoDepsStillValid(_MemoDeps? deps) {
+    if (deps == null) return true;
+    if (deps.readTheme && !_deepValueEquals(deps.themeSnapshot, _currentThemeSnapshot())) {
+      return false;
+    }
+    if (deps.readReducedMotion && deps.reducedMotion != _currentReducedMotion()) {
+      return false;
+    }
+    if (deps.readColorScheme && deps.colorScheme != (colorSchemeProvider?.call() ?? 'dark')) {
+      return false;
+    }
+    for (final entry in deps.contexts.entries) {
+      if (!_sameValue(entry.value, _lookupContextValue(entry.key))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _propagateMemoDepsToEnclosingFrames(_MemoDeps childDeps) {
+    for (final frame in _memoDepStack) {
+      if (childDeps.readTheme && !frame.deps.readTheme) {
+        frame.deps.readTheme = true;
+        frame.deps.themeSnapshot = _deepCloneThemeMap(frame.entryThemeSnapshot);
+      }
+      if (childDeps.readReducedMotion && !frame.deps.readReducedMotion) {
+        frame.deps.readReducedMotion = true;
+        frame.deps.reducedMotion = frame.entryReducedMotion;
+      }
+      if (childDeps.readColorScheme && !frame.deps.readColorScheme) {
+        frame.deps.readColorScheme = true;
+        frame.deps.colorScheme = frame.entryColorScheme;
+      }
+      for (final ctxObj in childDeps.contexts.keys) {
+        frame.deps.contexts.putIfAbsent(
+          ctxObj,
+          () => _lookupContextValue(ctxObj, frame.entryContextDepth),
+        );
+      }
+    }
+  }
+
+  ScriptingVNode? _expandMemoComponent({
+    required _ScMemoComponent memoComp,
+    required _HookSlot slot,
+    required String slotKey,
+    required Map<String, Object?> callProps,
+    required Set<String> seenPaths,
+  }) {
+    final canCheckCache = slot.hasMemoCache &&
+        identical(slot.memoTarget, memoComp.render) &&
+        identical(slot.memoAreEqual, memoComp.areEqual) &&
+        !_isSlotOrSubtreeDirty(slotKey, slot.memoSubtreePaths) &&
+        _memoDepsStillValid(slot.memoDeps);
+
+    if (canCheckCache) {
+      final propsEqual = memoComp.areEqual != null
+          ? _isTruthy(memoComp.areEqual!.callSync(<Object?>[slot.memoProps, callProps]))
+          : _shallowPropsEqual(slot.memoProps, callProps);
+      if (propsEqual) {
+        seenPaths.add(slotKey);
+        seenPaths.addAll(slot.memoSubtreePaths);
+        if (slot.memoDeps != null) {
+          _propagateMemoDepsToEnclosingFrames(slot.memoDeps!);
+        }
+        return slot.memoResult;
+      }
+    }
+
+    final frame = _MemoDepFrame(
+      entryThemeSnapshot: _currentThemeSnapshot(),
+      entryReducedMotion: _currentReducedMotion(),
+      entryColorScheme: colorSchemeProvider?.call() ?? 'dark',
+      entryContextDepth: _contextStack.length,
+    );
+    _memoDepStack.add(frame);
+    final childSeen = <String>{};
+    final prevSlot = _activeHookSlot;
+    final prevIdx = _activeHookIndex;
+    _activeHookSlot = slot;
+    _activeHookIndex = 0;
+    try {
+      final result = memoComp.render.callSync(<Object?>[callProps]);
+      ScriptingVNode? expanded;
+      if (result == null || result is bool) {
+        expanded = null;
+      } else if (result is ScriptingVNode) {
+        expanded = _expandVNode(result, slotKey, childSeen);
+      } else if (result is List) {
+        final flat = _expandChildren(result, slotKey, childSeen);
+        expanded = ScriptingVNode(tag: '', isFragment: true, children: flat);
+      } else {
+        expanded = ScriptingVNode(tag: 'Text', children: <Object?>[result.toString()]);
+      }
+      seenPaths.add(slotKey);
+      seenPaths.addAll(childSeen);
+      slot.hasMemoCache = true;
+      slot.memoTarget = memoComp.render;
+      slot.memoAreEqual = memoComp.areEqual;
+      slot.memoProps = callProps;
+      slot.memoResult = expanded;
+      slot.memoSubtreePaths = childSeen;
+      slot.memoDeps = frame.deps;
+      return expanded;
+    } finally {
+      _activeHookSlot = prevSlot;
+      _activeHookIndex = prevIdx;
+      _memoDepStack.removeLast();
+      _propagateMemoDepsToEnclosingFrames(frame.deps);
+    }
   }
 
   static bool _depsEqual(List<Object?>? a, List<Object?>? b) {
@@ -1111,7 +1875,45 @@ class ScriptingEngine extends ChangeNotifier {
           return ScriptingObservable(initVal, _scheduleNotify).toJsObject();
         }),
       },
-      'useColorScheme': ScriptingHostFunction.sync((_) => colorSchemeProvider?.call() ?? 'dark'),
+      'useColorScheme': ScriptingHostFunction.sync((_) {
+        for (final frame in _memoDepStack) {
+          if (!frame.deps.readColorScheme) {
+            frame.deps.readColorScheme = true;
+            frame.deps.colorScheme = frame.entryColorScheme;
+          }
+        }
+        return colorSchemeProvider?.call() ?? 'dark';
+      }),
+      'useTheme': ScriptingHostFunction.sync(_hookUseTheme),
+      'useReducedMotion': ScriptingHostFunction.sync(_hookUseReducedMotion),
+      'ThemeProvider': ScriptingHostFunction.sync((pArgs) {
+        final props = pArgs.isNotEmpty && pArgs.first is Map
+            ? Map<String, Object?>.from(pArgs.first as Map)
+            : <String, Object?>{};
+        final children = props.remove('children');
+        return ScriptingVNode(
+          tag: 'ThemeProvider',
+          props: <String, Object?>{...props, '__gb_theme_provider__': true},
+          children: children is List
+              ? children
+              : (children != null ? <Object?>[children] : const <Object?>[]),
+          key: props['key'],
+        );
+      }),
+      'ErrorBoundary': ScriptingHostFunction.sync((pArgs) {
+        final props = pArgs.isNotEmpty && pArgs.first is Map
+            ? Map<String, Object?>.from(pArgs.first as Map)
+            : <String, Object?>{};
+        final children = props.remove('children');
+        return ScriptingVNode(
+          tag: 'ErrorBoundary',
+          props: <String, Object?>{...props, '__gb_error_boundary__': true},
+          children: children is List
+              ? children
+              : (children != null ? <Object?>[children] : const <Object?>[]),
+          key: props['key'],
+        );
+      }),
       'useDismiss': ScriptingHostFunction.sync((_) {
         return ScriptingHostFunction.sync((args) {
           dismissPresented(args.isNotEmpty ? args[0] : null);
@@ -1408,7 +2210,7 @@ class ScriptingEngine extends ChangeNotifier {
         final getSnapshot = a.length > 1 ? a[1] : null;
         return getSnapshot is ScriptingCallable ? getSnapshot.callSync(const []) : null;
       }),
-      'memo': ScriptingHostFunction.sync((a) => a.firstOrNull),
+      'memo': ScriptingHostFunction.sync(_createMemoComponent),
       'forwardRef': ScriptingHostFunction.sync((a) {
         final renderFn = a.firstOrNull;
         if (renderFn is ScriptingCallable) {
@@ -1422,208 +2224,10 @@ class ScriptingEngine extends ChangeNotifier {
       }),
       'Fragment': 'Fragment',
     };
-    // Export every supported Scripting & GrassBag host UI primitive name as its canonical tag string!
-    const uiTagNames = <String>[
-      'Navigation',
-      'NavigationStack',
-      'NavigationSplitView',
-      'NavigationView',
-      'NavigationLink',
-      'Toolbar',
-      'ToolbarItem',
-      'ToolbarItemGroup',
-      'ToolbarSpacer',
-      'DefaultToolbarItem',
-      'VStack',
-      'HStack',
-      'ZStack',
-      'LazyVStack',
-      'LazyHStack',
-      'LazyVGrid',
-      'LazyHGrid',
-      'FlowLayout',
-      'Grid',
-      'GridRow',
-      'GeometryReader',
-      'ScrollViewReader',
-      'EnvironmentValuesReader',
-      'NamespaceReader',
-      'GlassEffectContainer',
-      'ArrangementView',
-      'AccessoryWidgetBackground',
-      'ExternalDisplayContent',
-      'ScrollView',
-      'List',
-      'Form',
-      'Section',
-      'Group',
-      'GroupBox',
-      'ControlGroup',
-      'DisclosureGroup',
-      'LabeledContent',
-      'TabView',
-      'Tab',
-      'TabSection',
-      'Text',
-      'TimerText',
-      'DateLabel',
-      'DateRangeLabel',
-      'DateIntervalLabel',
-      'TimerIntervalLabel',
-      'Label',
-      'Image',
-      'AsyncImage',
-      'SVG',
-      'QRImage',
-      'LivePhotoView',
-      'LiveTextView',
-      'Color',
-      'LinearGradient',
-      'RadialGradient',
-      'AngularGradient',
-      'Button',
-      'EditButton',
-      'Link',
-      'ShareLink',
-      'Toggle',
-      'TextField',
-      'SecureField',
-      'TextEditor',
-      'Editor',
-      'Slider',
-      'Stepper',
-      'Picker',
-      'SegmentedControl',
-      'DatePicker',
-      'ColorPicker',
-      'ProgressView',
-      'Gauge',
-      'Spacer',
-      'Divider',
-      'Menu',
-      'ContentUnavailableView',
-      'DirectoryBrowserView',
-      'Markdown',
-      'WebView',
-      'VideoPlaybackView',
-      'VideoPlaybackPlayer',
-      'AVPlayerView',
-      'VideoPlayer',
-      'VideoPreviewView',
-      'CaptureVideoPreviewView',
-      'VideoRecorderPreviewView',
-      'SampleBufferView',
-      'AirPlayRoutePicker',
-      'AudioUnitView',
-      'RealityView',
-      'Chart',
-      'BarChart',
-      'BarStackChart',
-      'Bar1DChart',
-      'BarGanttChart',
-      'LineChart',
-      'LineCategoryChart',
-      'LinePlot',
-      'AreaChart',
-      'AreaStackChart',
-      'AreaPlot',
-      'RangeAreaChart',
-      'PieChart',
-      'DonutChart',
-      'PointChart',
-      'PointCategoryChart',
-      'Point1DChart',
-      'RuleChart',
-      'RuleLineForLabelChart',
-      'RectChart',
-      'RectAreaChart',
-      'HeatMapChart',
-      'BarMark',
-      'LineMark',
-      'AreaMark',
-      'SectorMark',
-      'PointMark',
-      'RuleMark',
-      'RuleLineForValueChart',
-      'RuleLineForLabelChart',
-      'ChartOverlay',
-      'AnimatedImage',
-      'AnimatedGif',
-      'AnimatedFrames',
-      'MultiPicker',
-      'MultiColumnsPicker',
-      'ControlWidgetButton',
-      'ControlWidgetToggle',
-      'NavigationDestination',
-      'DateIntervalLabel',
-      'DateRangeLabel',
-      'ToolbarSpacer',
-      'DefaultToolbarItem',
-      'EditButton',
-      'GlassEffectContainer',
-      'ArrangementView',
-      'AudioUnitView',
-      'LivePhotoView',
-      'AirPlayRoutePicker',
-      'TabSection',
-      'Canvas',
-      'TimelineCanvas',
-      'Table',
-      'Shape',
-      'PathShape',
-      'CustomShape',
-      'Rectangle',
-      'RoundedRectangle',
-      'UnevenRoundedRectangle',
-      'ConcentricRectangle',
-      'Circle',
-      'Capsule',
-      'Ellipse',
-      'ForEach',
-      'ReorderableForEach',
-      'EmptyView',
-      'Marker',
-      'Annotation',
-      'MapCircle',
-      'MapPolyline',
-      'MapPolygon',
-      'MapReader',
-      'MapCompass',
-      'MapScaleView',
-      'MapPitchToggle',
-      'MapUserLocationButton',
-      'LookAroundPreview',
-      'LiveActivityUI',
-      'LiveActivityUIExpandedLeading',
-      'LiveActivityUIExpandedTrailing',
-      'LiveActivityUIExpandedCenter',
-      'LiveActivityUIExpandedBottom',
-      'LiveActivityUICompactLeading',
-      'LiveActivityUICompactTrailing',
-      'LiveActivityUIMinimal',
-      'WidgetPreview',
-      'RatingStars',
-      // GrassBag flagship extended UI components!
-      'HeroCard',
-      'MetricCard',
-      'MetricGrid',
-      'Badge',
-      'AlertBanner',
-      'Sparkline',
-      'Timeline',
-      'Avatar',
-      'QrCode',
-      'CodeBlock',
-      'Mermaid',
-      'SvgView',
-      'TtsBar',
-      'SearchBar',
-      'Chips',
-      'KvList',
-      'Card',
-    ];
+    // Export every supported Scripting & GrassBag host UI primitive name as its canonical tag string
+    // directly from the authoritative static catalog in `scripting_modules.dart`.
     final out = <String, Object?>{
-      for (final tag in uiTagNames) tag: tag,
+      for (final tag in kScriptingBuiltinUiTagNames) tag: tag,
       // Dual-purpose `Map`: works both as `new Map()` JS collection AND `<Map />` SwiftUI MapKit JSX view!
       'Map': <String, Object?>{
         '__gb_builtin_type__': 'Map',
@@ -4490,7 +5094,7 @@ class ScriptingEngine extends ChangeNotifier {
 
   void _tickStep() {
     if (++_steps > _maxSteps) {
-      throw const ScriptingRuntimeError('脚本执行步数超过安全上限（可能存在死循环），已自动中止');
+      throw const _ScriptingResourceLimitError('脚本执行步数超过安全上限（可能存在死循环），已自动中止');
     }
   }
 
@@ -6795,6 +7399,11 @@ class ScriptingEngine extends ChangeNotifier {
       }
     }
     _hookSlots.clear();
+    _dirtySlotKeys.clear();
+    _themeStack.clear();
+    _memoDepStack.clear();
+    _renderRootThemeSnapshot = null;
+    _renderRootReducedMotion = null;
     while (_presentedStack.isNotEmpty) {
       final top = _presentedStack.removeLast();
       if (!top.completer.isCompleted) top.completer.complete(null);

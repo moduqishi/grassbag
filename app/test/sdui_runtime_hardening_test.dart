@@ -172,8 +172,26 @@ void main() {
         ),
         isNull,
       );
+      expect(
+        sduiValidateAction(actionId: 'grassbag:host-capability-details'),
+        isNull,
+      );
+      expect(
+        sduiValidateAction(actionId: 'plugin.v1:check_health:fast'),
+        isNull,
+      );
       expect(sduiValidateAction(actionId: 'javascript:alert(1)'), isNotNull);
+      expect(sduiValidateAction(actionId: 'JavaScript:void'), isNotNull);
+      expect(sduiValidateAction(actionId: 'vbscript:msgbox'), isNotNull);
+      expect(sduiValidateAction(actionId: 'data:text'), isNotNull);
+      expect(sduiValidateAction(actionId: 'file:passwd'), isNotNull);
+      expect(sduiValidateAction(actionId: 'tel:10086'), isNotNull);
       expect(sduiValidateAction(actionId: 'intent://launch'), isNotNull);
+      expect(
+        sduiValidateAction(actionId: 'grassbag://pair?url=https://evil.com'),
+        isNotNull,
+      );
+      expect(sduiValidateAction(actionId: 'custom://evil/path'), isNotNull);
       expect(sduiValidateAction(actionId: 'ok\r\nInjected'), isNotNull);
       expect(
         sduiValidateAction(

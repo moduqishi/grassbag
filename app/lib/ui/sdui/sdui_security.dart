@@ -31,6 +31,63 @@ final RegExp _kBidiAndZeroWidthControlRe = RegExp(
 final RegExp _kWhitespaceRe = RegExp(r'\s');
 final RegExp _kSchemePrefixRe = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:');
 
+/// Strictly matches colon-namespaced SDUI action identifiers such as
+/// `grassbag:host-capability-details` or `plugin.v1:sync_now` without
+/// allowing authority (`://`), query/fragment, whitespace, or script syntax.
+final RegExp _kNamespacedActionIdRe = RegExp(
+  r'^[a-zA-Z][a-zA-Z0-9._-]*(:[a-zA-Z0-9][a-zA-Z0-9._-]*)+$',
+);
+
+/// URI schemes that must never be accepted as a colon-namespaced action ID
+/// prefix, even when the rest of the string resembles an identifier.
+const Set<String> _kBlockedActionSchemes = {
+  'about',
+  'android-app',
+  'blob',
+  'chrome',
+  'chrome-extension',
+  'cmd',
+  'content',
+  'data',
+  'edge',
+  'file',
+  'filesystem',
+  'ftp',
+  'ftps',
+  'geo',
+  'http',
+  'https',
+  'intent',
+  'itms',
+  'itms-apps',
+  'jar',
+  'javascript',
+  'livescript',
+  'mailto',
+  'market',
+  'mms',
+  'mocha',
+  'ms-settings',
+  'safari',
+  'shell',
+  'sms',
+  'smsto',
+  'tel',
+  'vbscript',
+  'view-source',
+  'ws',
+  'wss',
+  'wyciwyg',
+};
+
+bool _isSafeNamespacedActionId(String trimmedId) {
+  if (!_kNamespacedActionIdRe.hasMatch(trimmedId)) return false;
+  final colonIdx = trimmedId.indexOf(':');
+  if (colonIdx <= 0) return false;
+  final prefix = trimmedId.substring(0, colonIdx).toLowerCase();
+  return !_kBlockedActionSchemes.contains(prefix);
+}
+
 const Set<String> _kStrictUrlFieldKeys = {
   'url',
   'href',
@@ -193,6 +250,7 @@ String? sduiValidateAction({
     return '已拦截空动作标识';
   }
   if (_kSchemePrefixRe.hasMatch(trimmedId) &&
+      !_isSafeNamespacedActionId(trimmedId) &&
       sduiSanitizeExternalUrl(trimmedId) == null) {
     return '已拦截不安全链接协议';
   }

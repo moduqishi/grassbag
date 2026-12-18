@@ -250,6 +250,113 @@ void main() {
       expect(requests, hasLength(1)); // One App offer, no separate bridge request.
     });
 
+    test('filters platform-prefixed runtime asset tags case-insensitively', () {
+      const runtimeTags = [
+        'runtime-arm64-r2',
+        'runtime/arm64-r3',
+        'ios-runtime-arm64-r2',
+        'ios-runtime/arm64-r2',
+        'IOS-RUNTIME-arm64-r2',
+        'android-runtime-arm64-r1',
+        'android-runtime/arm64-r1',
+        'macos-runtime-arm64-r1',
+        'macos-runtime/arm64-r1',
+        '  ios-runtime-arm64-r2  ',
+      ];
+      for (final tag in runtimeTags) {
+        expect(AppReleaseInfo.isRuntimeAssetTag(tag), isTrue, reason: 'Expected runtime tag: $tag');
+        expect(
+          AppReleaseInfo.fromGitHubReleaseJson({'tag_name': tag, 'assets': const []}),
+          isNull,
+          reason: 'Expected fromGitHubReleaseJson to ignore runtime tag: $tag',
+        );
+      }
+
+      const nonRuntimeTags = [
+        'v0.2.0',
+        'v1.4.2',
+        'beta-v1.0.0-rc.1',
+        'my-ios-runtime-r1',
+      ];
+      for (final tag in nonRuntimeTags) {
+        expect(AppReleaseInfo.isRuntimeAssetTag(tag), isFalse, reason: 'Unexpected runtime tag: $tag');
+      }
+    });
+
+    test('non-Android fallback scan skips ios-runtime-* and non-SemVer tags to find real App release', () async {
+      Map<String, dynamic> release(
+        String tag, {
+        bool hasApk = false,
+        bool draft = false,
+        bool prerelease = false,
+      }) => {
+        'tag_name': tag,
+        'name': tag,
+        'draft': draft,
+        'prerelease': prerelease,
+        'assets': [
+          if (hasApk)
+            {
+              'name': 'grassbag-$tag+20-arm64-v8a.apk',
+              'browser_download_url':
+                  'https://github.com/moduqishi/grassbag/releases/download/$tag/grassbag-$tag+20-arm64-v8a.apk',
+              'state': 'uploaded',
+            },
+        ],
+      };
+
+      final latest = release('ios-runtime-arm64-r2');
+      var listed = [
+        latest,
+        release('android-runtime-arm64-r1'),
+        release('macos-runtime/arm64-r1'),
+        release('tooling-snapshot-2026'),
+        release('v1.5.0', draft: true),
+        release('v1.4.5-rc.1', prerelease: true),
+        release('v1.3.0'),
+        release('v1.4.2'),
+      ];
+      final requests = <Uri>[];
+      final service = AppUpdateService(
+        fetcher: (uri, {timeout = const Duration(seconds: 12)}) async {
+          requests.add(uri);
+          return AppUpdateHttpResponse(
+            statusCode: 200,
+            body: jsonEncode(uri.path.endsWith('/latest') ? latest : listed),
+          );
+        },
+      );
+
+      final nonAndroidRes = await service.fetchLatestRelease(requireAndroidApk: false);
+      expect(nonAndroidRes.ok, isTrue);
+      expect(nonAndroidRes.release?.tagName, 'v1.4.2');
+      expect(nonAndroidRes.release?.versionName, '1.4.2');
+      expect(nonAndroidRes.release?.apkDownloadUrl, isNull);
+      expect(requests, hasLength(2));
+
+      // Android still enforces requireAndroidApk: true during fallback scan.
+      final androidNoApkRes = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(androidNoApkRes.ok, isTrue);
+      expect(androidNoApkRes.noReleasePublished, isTrue);
+      expect(androidNoApkRes.release, isNull);
+
+      // When an older SemVer release has an uploaded APK, Android picks it while non-Android picks v1.4.2.
+      listed = [
+        latest,
+        release('tooling-snapshot-2026'),
+        release('v1.3.0', hasApk: true),
+        release('v1.4.2'),
+      ];
+      final androidWithApkRes = await service.fetchLatestRelease(requireAndroidApk: true);
+      expect(androidWithApkRes.ok, isTrue);
+      expect(androidWithApkRes.release?.tagName, 'v1.3.0');
+      expect(androidWithApkRes.release?.apkDownloadUrl, isNotNull);
+
+      final nonAndroidLatestRes = await service.fetchLatestRelease(requireAndroidApk: false);
+      expect(nonAndroidLatestRes.ok, isTrue);
+      expect(nonAndroidLatestRes.release?.tagName, 'v1.4.2');
+    });
+
     test('APK download prioritizes China mirrors (5 mirrors -> GitHub) and fails over automatically', () async {
       const rawApkUrl =
           'https://github.com/moduqishi/grassbag/releases/download/v0.2.2/grassbag-v0.2.2+13-arm64-v8a.apk';

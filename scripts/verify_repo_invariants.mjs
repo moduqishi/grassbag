@@ -1272,45 +1272,10 @@ export const LEGACY_KERNEL_LITERAL_ALLOWLIST = new Map([
     },
   ],
   [
-    'app/lib/ui/common/grassbag_sheets.dart',
-    {
-      literals: new Set(['~/.dsh/']),
-      reason: '三期待收口：局域网配对令牌路径提示待读取 descriptor.configPathHint',
-    },
-  ],
-  [
-    'app/lib/ui/features/presets_manager_page.dart',
-    {
-      literals: new Set(['@deepseek-ai/dsh']),
-      reason: '三期待收口：YAML 示例占位文本待迁出至内核适配层',
-    },
-  ],
-  [
     'app/lib/ui/settings/settings_page.dart',
     {
       literals: new Set(['@deepseek-ai/dsh', 'mcp-manager', 'agent-loop', '~/.dsh/']),
       reason: '三期待收口：主设置页残留命名空间/安装提示待迁移至 AgentKernelPort',
-    },
-  ],
-  [
-    'app/lib/ui/web/remote_web_login_page.dart',
-    {
-      literals: new Set(['dsh-auth-']),
-      reason: '三期待收口：Web 登录页文档注释待清理',
-    },
-  ],
-  [
-    'app/lib/ui/web/web_ssl_utils.dart',
-    {
-      literals: new Set(['dsh-auth-']),
-      reason: '三期待收口：Web Cookie 默认前缀待改为注入 KernelAuthPolicy',
-    },
-  ],
-  [
-    'app/lib/state/domain_models.dart',
-    {
-      literals: new Set(['@deepseek-ai/dsh', 'mcp-manager']),
-      reason: '三期待收口：数据模型文档注释待改为内核无关描述',
     },
   ],
 ]);

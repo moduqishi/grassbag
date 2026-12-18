@@ -13,6 +13,7 @@ import {
   checkRuntimeLocks,
   checkWorkflows,
   formatViolations,
+  LEGACY_KERNEL_LITERAL_ALLOWLIST,
   verifyRepoInvariants,
 } from './verify_repo_invariants.mjs';
 
@@ -769,6 +770,78 @@ test('checkKernelBoundary rejects hardcoded DSH/Cordis protocol literals in new 
           v.file === 'app/lib/kernel/agent_kernel_port.dart' &&
           v.line === 2 &&
           /llm-deepseek/.test(v.message),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('LEGACY_KERNEL_LITERAL_ALLOWLIST excludes R4-A4 decoupled files and rejects re-introduced literals', () => {
+  const remaining = [...LEGACY_KERNEL_LITERAL_ALLOWLIST.keys()].sort();
+  assert.deepEqual(remaining, [
+    'app/lib/ui/chat/composer_bar.dart',
+    'app/lib/ui/chat/turn_process_widget.dart',
+    'app/lib/ui/settings/settings_page.dart',
+  ]);
+
+  const dir = createValidRepoFixture();
+  try {
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/common/grassbag_sheets.dart',
+      "const hint = '~/.dsh/gbridge-lan-token';\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/features/presets_manager_page.dart',
+      "const sample = '@deepseek-ai/dsh-agent-preset';\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/web/remote_web_login_page.dart',
+      "/// mints a dsh-auth-* cookie\nclass RemoteWebLoginPage {}\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/ui/web/web_ssl_utils.dart',
+      "const prefix = 'dsh-auth-';\n",
+    );
+    writeFixtureFile(
+      dir,
+      'app/lib/state/domain_models.dart',
+      "/// @deepseek-ai/dsh mcp-manager\nclass DomainModel {}\n",
+    );
+
+    const violations = checkKernelBoundary(dir);
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/common/grassbag_sheets.dart' && /~\/\.dsh\//.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/features/presets_manager_page.dart' && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/web/remote_web_login_page.dart' && /dsh-auth-/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/ui/web/web_ssl_utils.dart' && /dsh-auth-/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/state/domain_models.dart' && /@deepseek-ai\/dsh/.test(v.message),
+      ),
+    );
+    assert.ok(
+      violations.some(
+        (v) => v.file === 'app/lib/state/domain_models.dart' && /mcp-manager/.test(v.message),
       ),
     );
   } finally {

@@ -3,6 +3,9 @@
 /// policy for embedded WebView pages.
 library;
 
+import '../../kernel/agent_kernel_port.dart';
+import '../../state/app_state.dart' show kDefaultAgentKernel;
+
 /// Extracts the normalized lowercase host from a `webview_flutter`
 /// `PlatformSslAuthError` / `SslAuthError` object.
 ///
@@ -212,34 +215,26 @@ typedef WebSessionCookieMatcher = bool Function(String cookieHeader);
 /// Injectable policy determining whether captured WebView cookies represent a
 /// session credential worth persisting for the active remote host.
 ///
-/// Decouples UI WebView pages from kernel-specific cookie naming conventions;
-/// future adapter layers (e.g. `KernelAuthPolicy`) can supply a custom matcher
-/// directly.
+/// Decouples UI WebView pages from kernel-specific cookie naming conventions by
+/// delegating default session-cookie detection to [KernelAuthPolicy] via
+/// [kDefaultAgentKernel], while preserving custom matcher overrides.
 class WebSessionCookiePolicy {
   const WebSessionCookiePolicy({
     WebSessionCookieMatcher? isSessionCookie,
-  }) : _isSessionCookie = isSessionCookie;
+    KernelAuthPolicy? authPolicy,
+  })  : _isSessionCookie = isSessionCookie,
+        _authPolicy = authPolicy;
 
-  /// Default policy compatible with existing session cookie prefixes.
+  /// Creates a policy backed directly by a specific [KernelAuthPolicy].
+  const WebSessionCookiePolicy.fromAuthPolicy(KernelAuthPolicy authPolicy)
+      : _isSessionCookie = null,
+        _authPolicy = authPolicy;
+
+  /// Default policy delegating to the active kernel's [KernelAuthPolicy].
   static const WebSessionCookiePolicy standard = WebSessionCookiePolicy();
 
-  static const String _defaultSessionCookiePrefix = 'dsh-auth-';
-
   final WebSessionCookieMatcher? _isSessionCookie;
-
-  static bool _defaultMatcher(String cookieHeader) {
-    for (final part in cookieHeader.split(';')) {
-      final eqIdx = part.indexOf('=');
-      if (eqIdx <= 0) continue;
-      final name = part.substring(0, eqIdx).trim();
-      final value = part.substring(eqIdx + 1).trim();
-      if (value.isEmpty) continue;
-      if (name.startsWith(_defaultSessionCookiePrefix)) {
-        return true;
-      }
-    }
-    return false;
-  }
+  final KernelAuthPolicy? _authPolicy;
 
   /// Returns `true` when [cookieHeader] matches a recognized session cookie.
   bool hasAuthCookie(String cookieHeader) {
@@ -247,7 +242,8 @@ class WebSessionCookiePolicy {
     if (trimmed.isEmpty) return false;
     final matcher = _isSessionCookie;
     if (matcher != null) return matcher(trimmed);
-    return _defaultMatcher(trimmed);
+    final policy = _authPolicy ?? kDefaultAgentKernel.authPolicy;
+    return policy.hasSessionCookie(trimmed);
   }
 
   /// Returns `true` when [cookieHeader] should be persisted for a host given

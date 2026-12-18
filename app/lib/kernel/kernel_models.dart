@@ -158,6 +158,9 @@ class KernelRuntimeDescriptor {
     this.versionSpec = '',
     this.defaultPort = 3080,
     this.supportsLocalContainer = false,
+    this.bridgePackageName = '',
+    this.lanTokenPathHint = '',
+    this.presetPatchYamlPlaceholder = '',
   });
 
   final String kernelId;
@@ -168,9 +171,54 @@ class KernelRuntimeDescriptor {
   final String installGuide;
   final int defaultPort;
   final bool supportsLocalContainer;
+  final String bridgePackageName;
+  final String lanTokenPathHint;
+  final String presetPatchYamlPlaceholder;
 
   String get effectiveShortName =>
       shortName.trim().isNotEmpty ? shortName.trim() : displayName;
+
+  /// Directory prefix derived from [configPathHint] (e.g. `~/.agent-runtime`).
+  String get configDirHint {
+    final trimmed = configPathHint.trim();
+    if (trimmed.isEmpty) return '';
+    final normalized = trimmed.replaceAll('\\', '/');
+    final lastSlash = normalized.lastIndexOf('/');
+    if (lastSlash <= 0) return normalized;
+    return normalized.substring(0, lastSlash);
+  }
+
+  /// Display path hint for locating a desktop LAN pairing token file.
+  String get effectiveLanTokenPathHint {
+    final explicit = lanTokenPathHint.trim();
+    if (explicit.isNotEmpty) return explicit;
+    return configPathHint.trim();
+  }
+
+  /// Example YAML patch placeholder shown in the advanced preset editor.
+  String get effectivePresetPatchYamlPlaceholder {
+    final explicit = presetPatchYamlPlaceholder.trim();
+    if (explicit.isNotEmpty) return explicit;
+    return '- insert:\n    - id: preset-my-agent\n      ...';
+  }
+
+  /// Returns true when [pluginId] identifies this kernel's companion bridge plugin.
+  bool isBridgePlugin(String pluginId) {
+    final id = pluginId.trim().toLowerCase();
+    final bridge = bridgePackageName.trim().toLowerCase();
+    if (id.isEmpty || bridge.isEmpty) return false;
+    return id == bridge || id.endsWith('/$bridge');
+  }
+
+  /// Strips a leading `<kernelId>-` prefix from a normalized module token when present.
+  String stripKernelPackagePrefix(String rawModuleName) {
+    final id = kernelId.trim().toLowerCase();
+    if (id.isEmpty) return rawModuleName;
+    final prefix = '$id-';
+    return rawModuleName.toLowerCase().startsWith(prefix)
+        ? rawModuleName.substring(prefix.length)
+        : rawModuleName;
+  }
 
   /// Canonical registry package name extracted from [versionSpec], stripping
   /// any trailing `@<version>` tag while preserving scoped `@scope/name` specs.
@@ -199,7 +247,10 @@ class KernelRuntimeDescriptor {
           configPathHint == other.configPathHint &&
           installGuide == other.installGuide &&
           defaultPort == other.defaultPort &&
-          supportsLocalContainer == other.supportsLocalContainer;
+          supportsLocalContainer == other.supportsLocalContainer &&
+          bridgePackageName == other.bridgePackageName &&
+          lanTokenPathHint == other.lanTokenPathHint &&
+          presetPatchYamlPlaceholder == other.presetPatchYamlPlaceholder;
 
   @override
   int get hashCode => Object.hash(
@@ -211,6 +262,9 @@ class KernelRuntimeDescriptor {
         installGuide,
         defaultPort,
         supportsLocalContainer,
+        bridgePackageName,
+        lanTokenPathHint,
+        presetPatchYamlPlaceholder,
       );
 }
 

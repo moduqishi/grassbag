@@ -5563,6 +5563,9 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
   @override
   Widget build(BuildContext context) {
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final lanTokenPathHint = ref.watch(
+      appProvider.select((s) => s.kernel.lanTokenPathHint),
+    );
     final t = GrassBagTokens.of(context);
     final isHtmlProxy = widget.host.isHtmlProxyAuth;
 
@@ -5725,7 +5728,7 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
               children: [
                 Text(
                   widget.host.isDesktopLanBridge
-                      ? '令牌位于 ~/.dsh/gbridge-lan-token；也可复制下方指令发给电脑端 AI 获取链接。'
+                      ? '令牌位于 $lanTokenPathHint；也可复制下方指令发给电脑端 AI 获取链接。'
                       : '在电脑端运行 dsh web --host <局域网IP> 复制含 ?token= 的链接，或发指令给电脑端 AI 生成。',
                   style: TextStyle(fontSize: 11.5, height: 1.44, color: t.text2),
                 ),

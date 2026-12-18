@@ -1552,6 +1552,9 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
+    final presetYamlPlaceholder = ref.watch(
+      appProvider.select((s) => s.kernel.presetPatchYamlPlaceholder),
+    );
 
     if (ref.watch(appProvider.select((s) => s.chatScope)) != widget.owner) {
       return const Text('主机或对话已切换，请关闭后重新打开。');
@@ -1696,7 +1699,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
           fontSize: _advancedYaml ? 12 : 13,
           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
           placeholder: _advancedYaml
-              ? '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...'
+              ? presetYamlPlaceholder
               : '输入系统人设、工作纪律、回答风格或特殊规则…',
         ),
         const SizedBox(height: 12),

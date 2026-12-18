@@ -181,4 +181,7 @@ class DshKernelAdapter implements AgentKernelPort {
   @override
   String formatDeleteEntryMessage() =>
       '移除该配置条目后，点击底部保存按钮将同步写入当前 ${descriptor.effectiveShortName} 主机。';
+
+  /// Returns true when [pluginId] identifies the DSH companion bridge plugin.
+  bool isBridgePlugin(String pluginId) => descriptor.isBridgePlugin(pluginId);
 }

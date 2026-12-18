@@ -366,3 +366,20 @@ abstract interface class AgentKernelPort {
   /// Localized confirmation message when deleting a complex settings entry.
   String formatDeleteEntryMessage();
 }
+
+/// Read-only convenience accessors on [AgentKernelPort] derived from
+/// [AgentKernelPort.descriptor] and [AgentKernelPort.capabilities].
+///
+/// Exposed as an extension so existing custom [AgentKernelPort] implementations
+/// and test doubles remain source-compatible without boilerplate overrides.
+extension AgentKernelPortHelpers on AgentKernelPort {
+  /// Returns true when [pluginId] identifies this kernel's companion bridge plugin.
+  bool isBridgePlugin(String pluginId) => descriptor.isBridgePlugin(pluginId);
+
+  /// Display path hint for locating a desktop LAN pairing token file.
+  String get lanTokenPathHint => descriptor.effectiveLanTokenPathHint;
+
+  /// Example YAML patch placeholder shown in the advanced preset editor.
+  String get presetPatchYamlPlaceholder =>
+      descriptor.effectivePresetPatchYamlPlaceholder;
+}

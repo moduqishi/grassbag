@@ -13,9 +13,13 @@ import 'package:grassbag/kernel/dsh/dsh_schema_normalizer.dart';
 import 'package:grassbag/kernel/dsh/dsh_settings_port.dart';
 import 'package:grassbag/kernel/kernel_models.dart';
 import 'package:grassbag/services/diagnostics_report.dart';
+import 'package:grassbag/state/app_state.dart'
+    show DshSettingsNamespace, PluginItem;
 import 'package:grassbag/state/dsh_catalog.dart' as compat_catalog;
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/features/plugin_detail_page.dart';
 import 'package:grassbag/ui/sdui/schemastery_form.dart';
+import 'package:grassbag/ui/web/web_ssl_utils.dart';
 
 /// Minimal non-DSH mock kernel used to verify that UI components like
 /// [SchemasteryForm] operate purely on [AgentKernelPort] & [FormFieldSpec] IR.
@@ -29,6 +33,9 @@ class _MockAltKernelAdapter implements AgentKernelPort {
         shortName: 'AltAgent',
         configPathHint: '~/.alt-agent/config.toml',
         installGuide: 'brew install alt-agent',
+        bridgePackageName: 'alt-bridge',
+        lanTokenPathHint: '~/.alt-agent/lan-token',
+        presetPatchYamlPlaceholder: '- insert:\n    - id: alt-preset\n',
       );
 
   @override
@@ -129,8 +136,36 @@ void main() {
       expect(adapter.descriptor.kernelId, 'dsh');
       expect(adapter.descriptor.effectiveShortName, 'DSH');
       expect(adapter.descriptor.configPathHint, isNotEmpty);
+      expect(adapter.descriptor.configDirHint, '~/.dsh');
+      expect(adapter.descriptor.effectiveLanTokenPathHint, '~/.dsh/gbridge-lan-token');
+      expect(adapter.lanTokenPathHint, '~/.dsh/gbridge-lan-token');
+      expect(adapter.presetPatchYamlPlaceholder, contains('@deepseek-ai/dsh-agent-preset'));
+      expect(adapter.descriptor.bridgePackageName, 'dsh-gbridge');
+      expect(adapter.isBridgePlugin('dsh-gbridge'), isTrue);
+      expect(adapter.isBridgePlugin('@grassbag/dsh-gbridge'), isTrue);
+      expect(adapter.isBridgePlugin('third-party-plugin'), isFalse);
+      expect(adapter.isBridgePlugin(''), isFalse);
+      expect(adapter.descriptor.stripKernelPackagePrefix('dsh-weather'), 'weather');
+      expect(adapter.descriptor.stripKernelPackagePrefix('other-weather'), 'other-weather');
       expect(adapter.descriptor.installGuide, isNotEmpty);
       expect(adapter.capabilities, equals(const KernelCapabilities.full()));
+
+      const AgentKernelPort altPort = _MockAltKernelAdapter();
+      expect(altPort.descriptor.configDirHint, '~/.alt-agent');
+      expect(altPort.lanTokenPathHint, '~/.alt-agent/lan-token');
+      expect(altPort.presetPatchYamlPlaceholder, contains('alt-preset'));
+      expect(altPort.isBridgePlugin('alt-bridge'), isTrue);
+      expect(altPort.isBridgePlugin('dsh-gbridge'), isFalse);
+
+      const minimalDescriptor = KernelRuntimeDescriptor(
+        kernelId: 'bare',
+        displayName: 'Bare Runtime',
+        configPathHint: '~/.bare/config.json',
+        installGuide: 'bare init',
+      );
+      expect(minimalDescriptor.effectiveLanTokenPathHint, '~/.bare/config.json');
+      expect(minimalDescriptor.effectivePresetPatchYamlPlaceholder, contains('preset-my-agent'));
+      expect(minimalDescriptor.isBridgePlugin('dsh-gbridge'), isFalse);
 
       expect(
         adapter.classifyInteractionKind('cordis_run'),
@@ -645,6 +680,67 @@ void main() {
       expect(scrubbed, contains('alt-kernel-auth=[REDACTED_COOKIE]'));
       expect(scrubbed, contains('theme=light'));
     });
+
+    test('WebSessionCookiePolicy delegates default and injected session detection to KernelAuthPolicy', () {
+      const standard = WebSessionCookiePolicy.standard;
+      expect(standard.hasAuthCookie('dsh-auth-session=abc123'), isTrue);
+      expect(standard.hasAuthCookie('gbridge-lan-auth-v1=lanTok456'), isTrue);
+      expect(standard.hasAuthCookie('theme=dark'), isFalse);
+
+      const customWebPolicy =
+          WebSessionCookiePolicy.fromAuthPolicy(_CustomCookieAuthPolicy());
+      expect(customWebPolicy.hasAuthCookie('alt-kernel-auth=tok999'), isTrue);
+      expect(customWebPolicy.hasAuthCookie('dsh-auth-session=abc123'), isFalse);
+      expect(
+        customWebPolicy.shouldPersistCookies(
+          cookieHeader: 'alt-kernel-auth=tok999',
+          hasSavedCookie: true,
+        ),
+        isTrue,
+      );
+      expect(
+        customWebPolicy.shouldPersistCookies(
+          cookieHeader: 'dsh-auth-session=abc123',
+          hasSavedCookie: true,
+        ),
+        isFalse,
+      );
+    });
+
+    test('matchPluginNamespaces strips kernel prefix dynamically via injected AgentKernelPort', () {
+      const plugin = PluginItem(
+        id: '@acme/alt-agent-weather',
+        name: 'Weather',
+        desc: 'Weather plugin',
+        version: '1.0.0',
+        enabled: true,
+        removable: true,
+      );
+      const nsList = [
+        DshSettingsNamespace(
+          ns: 'weather',
+          title: '天气配置',
+          group: 'plugins',
+          subtitle: '',
+          schema: {},
+          value: {},
+        ),
+        DshSettingsNamespace(
+          ns: 'unrelated',
+          title: '无关配置',
+          group: 'plugins',
+          subtitle: '',
+          schema: {},
+          value: {},
+        ),
+      ];
+      final matched = matchPluginNamespaces(
+        plugin,
+        nsList,
+        kernel: const _MockAltKernelAdapter(),
+      );
+      expect(matched.map((e) => e.ns).toList(), ['weather']);
+    });
   });
 
   group('DshSettingsPort, DshBundlePolicy & Phase 2 kernel port contracts', () {
@@ -950,26 +1046,37 @@ void main() {
     });
   });
 
-  group('Static architecture decoupling guard (R3-A1 + R3-A2)', () {
-    /// Phase 1 + Phase 2 guarded files: kernel-agnostic contracts, core state,
-    /// settings/model UI, inbox, and diagnostics redaction.
+  group('Static architecture decoupling guard (R3-A1 + R3-A2 + R4-A4)', () {
+    /// Phase 1 + Phase 2 + Phase 3 (R4-A4) guarded files: kernel-agnostic contracts,
+    /// core state/models, settings/model UI, sheets, presets/plugin detail, web auth,
+    /// inbox, and diagnostics redaction.
     ///
-    /// Remaining Phase 3 follow-up files (deferred until PR #42/#43/#44 & bot:dot settle):
-    ///   - [ ] `lib/ui/features/plugins_center_page.dart`
-    ///   - [ ] `lib/ui/features/presets_manager_page.dart`
+    /// Remaining Phase 3 follow-up files (deferred until parallel UI/bot:dot branches settle):
+    ///   - [ ] `lib/ui/chat/composer_bar.dart`
     ///   - [ ] `lib/ui/chat/turn_process_widget.dart`
-    ///   - [ ] `lib/ui/sdui/schema_surface.dart`
-    ///   - [ ] `lib/ui/web/official_web_page.dart` & `remote_web_login_page.dart`
+    ///   - [ ] `lib/ui/settings/settings_page.dart`
+    ///   - [ ] `lib/ui/features/plugins_center_page.dart`
+    ///   - [x] `lib/ui/features/presets_manager_page.dart`
+    ///   - [x] `lib/ui/features/plugin_detail_page.dart`
+    ///   - [x] `lib/ui/common/grassbag_sheets.dart`
+    ///   - [x] `lib/ui/web/remote_web_login_page.dart` & `web_ssl_utils.dart`
+    ///   - [x] `lib/state/domain_models.dart`
     const guardedFiles = [
       'lib/kernel/agent_kernel_port.dart',
       'lib/kernel/kernel_models.dart',
       'lib/ui/sdui/schemastery_form.dart',
       'lib/state/app_state.dart',
+      'lib/state/domain_models.dart',
       'lib/ui/settings/model_config_view.dart',
       'lib/ui/settings/dsh_settings_surface.dart',
       'lib/ui/settings/dsh_dynamic_sections.dart',
       'lib/ui/settings/dsh_settings_sheets.dart',
+      'lib/ui/common/grassbag_sheets.dart',
       'lib/ui/common/pending_inbox_sheet.dart',
+      'lib/ui/features/presets_manager_page.dart',
+      'lib/ui/features/plugin_detail_page.dart',
+      'lib/ui/web/remote_web_login_page.dart',
+      'lib/ui/web/web_ssl_utils.dart',
       'lib/services/diagnostics_report.dart',
     ];
 
@@ -996,6 +1103,7 @@ void main() {
       'agent-loop',
       'customProviders',
       'THINKING_LEVELS',
+      '~/.dsh/',
     ];
 
     String resolveAppFile(String relativePath) {
@@ -1021,15 +1129,21 @@ void main() {
       }
     });
 
-    test('kernel contracts and decoupled Phase 2 UI/service files never import concrete DSH adapters', () {
+    test('kernel contracts and decoupled Phase 2/3 UI/service/model files never import concrete DSH adapters', () {
       for (final relPath in const [
         'lib/kernel/agent_kernel_port.dart',
         'lib/kernel/kernel_models.dart',
+        'lib/state/domain_models.dart',
         'lib/ui/settings/model_config_view.dart',
         'lib/ui/settings/dsh_settings_surface.dart',
         'lib/ui/settings/dsh_dynamic_sections.dart',
         'lib/ui/settings/dsh_settings_sheets.dart',
+        'lib/ui/common/grassbag_sheets.dart',
         'lib/ui/common/pending_inbox_sheet.dart',
+        'lib/ui/features/presets_manager_page.dart',
+        'lib/ui/features/plugin_detail_page.dart',
+        'lib/ui/web/remote_web_login_page.dart',
+        'lib/ui/web/web_ssl_utils.dart',
         'lib/services/diagnostics_report.dart',
       ]) {
         final content = resolveAppFile(relPath);
@@ -1039,6 +1153,12 @@ void main() {
           reason: '$relPath must program strictly against AgentKernelPort and never import kernel/dsh/.',
         );
       }
+    });
+
+    test('plugin_detail_page never hardcodes bridge package identifier directly', () {
+      final content = resolveAppFile('lib/ui/features/plugin_detail_page.dart');
+      expect(content.contains('dsh-gbridge'), isFalse);
+      expect(content.contains('kernel.isBridgePlugin('), isTrue);
     });
 
     test('schemastery_form never parses raw Schemastery {uid, refs} wire graphs directly', () {

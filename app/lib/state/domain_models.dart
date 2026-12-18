@@ -1262,7 +1262,7 @@ class ActiveCordisRunRequest {
       Object.hash(interactionId, pluginName, summary, codePreview, sessionId, subagentLabel);
 }
 
-/// Live `@deepseek-ai/dsh@0.2.2-rc.5` Schemastery settings namespace descriptor.
+/// Live structured settings namespace descriptor provided by the active Agent kernel.
 @immutable
 class DshSettingsNamespace {
   const DshSettingsNamespace({
@@ -1361,7 +1361,7 @@ class ProviderCredentialItem {
       );
 }
 
-/// Live MCP server managed by DSH `mcp-manager` (`/gbridge/v1/mcp`).
+/// Live MCP server managed by the active Agent kernel's MCP extension (`/gbridge/v1/mcp`).
 @immutable
 class McpServerItem {
   const McpServerItem({

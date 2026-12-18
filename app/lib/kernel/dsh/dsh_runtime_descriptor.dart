@@ -10,6 +10,10 @@ const KernelRuntimeDescriptor kDshRuntimeDescriptor = KernelRuntimeDescriptor(
   installGuide: 'npm install -g @deepseek-ai/dsh && dsh web',
   defaultPort: 3080,
   supportsLocalContainer: true,
+  bridgePackageName: 'dsh-gbridge',
+  lanTokenPathHint: '~/.dsh/gbridge-lan-token',
+  presetPatchYamlPlaceholder:
+      '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...',
 );
 
 /// Full capability matrix advertised by the DSH adapter so the App unlocks all

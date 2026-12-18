@@ -115,13 +115,15 @@ class PluginIconAvatar extends StatelessWidget {
   }
 }
 
-/// Matches ALL Schemastery settings namespaces belonging to a given plugin bundle
+/// Matches ALL structured settings namespaces belonging to a given plugin bundle
 /// (via `rows[].rowId`, `rows[].moduleName`, and `plugin.id`).
 List<DshSettingsNamespace> matchPluginNamespaces(
   PluginItem plugin,
-  List<DshSettingsNamespace> allNamespaces,
-) {
+  List<DshSettingsNamespace> allNamespaces, {
+  AgentKernelPort? kernel,
+}) {
   if (allNamespaces.isEmpty) return const [];
+  final activeDescriptor = (kernel ?? kDefaultAgentKernel).descriptor;
   final tokens = <String>{};
   final collapsedTokens = <String>{};
   void addToken(String raw) {
@@ -130,15 +132,15 @@ List<DshSettingsNamespace> matchPluginNamespaces(
     tokens.add(clean);
     final strippedScope = clean.replaceFirst(RegExp(r'^@[^/]+/'), '');
     tokens.add(strippedScope);
-    final strippedDsh = strippedScope.replaceFirst(RegExp(r'^dsh-'), '');
-    if (strippedDsh.isNotEmpty) {
-      tokens.add(strippedDsh);
-      final strippedSuffix = strippedDsh.replaceFirst(RegExp(r'-plugin$'), '');
+    final strippedKernel = activeDescriptor.stripKernelPackagePrefix(strippedScope);
+    if (strippedKernel.isNotEmpty) {
+      tokens.add(strippedKernel);
+      final strippedSuffix = strippedKernel.replaceFirst(RegExp(r'-plugin$'), '');
       if (strippedSuffix.isNotEmpty) tokens.add(strippedSuffix);
     }
-    final slashBase = strippedDsh.split('/').first;
+    final slashBase = strippedKernel.split('/').first;
     if (slashBase.isNotEmpty) tokens.add(slashBase);
-    for (final t in [strippedScope, strippedDsh, slashBase]) {
+    for (final t in [strippedScope, strippedKernel, slashBase]) {
       final collapsed = t.replaceAll(RegExp(r'[-_./]+'), '');
       if (collapsed.length >= 5) collapsedTokens.add(collapsed);
     }
@@ -185,9 +187,11 @@ void launchPluginInteractiveUi(
 }) {
   final state = ref.read(appProvider);
   final ctrl = ref.read(appProvider.notifier);
+  final kernel = state.kernel;
 
-  if (preferredNavKind == 'sdui' ||
-      (preferredNavKind == null && plugin.sduiViewIds.isNotEmpty && !plugin.hasClientUi)) {
+  if (kernel.capabilities.sduiExtensions &&
+      (preferredNavKind == 'sdui' ||
+          (preferredNavKind == null && plugin.sduiViewIds.isNotEmpty && !plugin.hasClientUi))) {
     final targetView = preferredNavTarget ??
         (plugin.sduiViewIds.isNotEmpty ? plugin.sduiViewIds.first : null);
     Navigator.of(context).push(
@@ -205,7 +209,7 @@ void launchPluginInteractiveUi(
 
   if (!state.activeHost.isLocal && state.liveCapabilities?.hasDomain('webTicket') == false) {
     ctrl.showToast(
-      '当前通过桌面端局域网桥接连接，请在电脑端 DSH Desktop 侧栏直接打开「${plugin.name}」面板',
+      '当前通过桌面端局域网桥接连接，请在电脑端 ${kernel.descriptor.effectiveShortName} Desktop 侧栏直接打开「${plugin.name}」面板',
       tone: ToastTone.info,
     );
     return;
@@ -236,10 +240,10 @@ void launchPluginInteractiveUi(
   );
 }
 
-/// Desktop-DSH Parity Plugin Detail Page:
+/// Full-featured Plugin Detail Page:
 /// - Real `meta.icon`, localized title/description, version, badges, switch, update & uninstall
-/// - Prominent Interactive UI launch card for `dsh.client` & SDUI plugins
-/// - Matched native Schemastery config namespaces
+/// - Prominent Interactive UI launch card for web-client & SDUI plugins
+/// - Matched native structured settings namespaces
 /// - Per-component `RowsSection` with live `fiberPhase` status, diagnostics, and per-row toggles
 /// - Localized README Markdown viewer (`pluginManager/readBundleDetail`)
 /// - Available versions & in-place version switcher (`pluginManager/listVersions`)
@@ -325,6 +329,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
           glassTier: s.glassTier,
           isLocalHost: s.activeHost.isLocal,
           isConnected: s.connectionPhase == ConnectionPhase.connected,
+          kernel: s.kernel,
         ),
       ),
     );
@@ -361,7 +366,9 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
       );
     }
 
-    final matchedNamespaces = matchPluginNamespaces(plugin, slice.dshNamespaces);
+    final matchedNamespaces = slice.kernel.capabilities.schemaSettings
+        ? matchPluginNamespaces(plugin, slice.dshNamespaces, kernel: slice.kernel)
+        : const <DshSettingsNamespace>[];
     final failedRows = plugin.rows.where((r) => r.fiberPhase == 'failed').toList(growable: false);
 
     return GrassBagGlassPage(
@@ -388,7 +395,15 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                           sliver: SliverList.list(
                             children: [
                               // 1. Hero header card
-                              _buildHeroCard(context, plugin, slice.glassTier, t, ctrl),
+                              _buildHeroCard(
+                                context,
+                                plugin,
+                                slice.glassTier,
+                                slice.isLocalHost,
+                                slice.kernel,
+                                t,
+                                ctrl,
+                              ),
                               const SizedBox(height: 14),
 
                               // 2. Bundle / Row Error Diagnostic Banner
@@ -409,7 +424,14 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
 
                               // 3. Interactive UI Launch Card (for UI-bearing plugins!)
                               if (plugin.hasInteractiveUi) ...[
-                                _buildInteractiveUiCard(context, plugin, slice.glassTier, slice.isLocalHost, t),
+                                _buildInteractiveUiCard(
+                                  context,
+                                  plugin,
+                                  slice.glassTier,
+                                  slice.isLocalHost,
+                                  slice.kernel,
+                                  t,
+                                ),
                                 const SizedBox(height: 14),
                               ],
 
@@ -437,7 +459,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                                 const SizedBox(height: 16),
                               ],
 
-                              // 5. Component Rows (`RowsSection` — exact Desktop DSH parity!)
+                              // 5. Component Rows (`RowsSection`)
                               if (plugin.rows.isNotEmpty) ...[
                                 GrassBagGroupedSection(
                                   header: '包含组件与运行状态 (${plugin.rows.length})',
@@ -505,6 +527,8 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
     BuildContext context,
     PluginItem plugin,
     GrassBagGlassTier tier,
+    bool isLocalHost,
+    AgentKernelPort kernel,
     GrassBagTokens t,
     GrassBagController ctrl,
   ) {
@@ -647,7 +671,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                       if (plugin.updateKind != null ||
                           plugin.isThirdParty ||
                           plugin.updateAvailable ||
-                          (plugin.id == 'dsh-gbridge' && !ref.read(appProvider).activeHost.isLocal)) ...[
+                          (kernel.isBridgePlugin(plugin.id) && !isLocalHost)) ...[
                         GrassBagSecondaryGlassButton(
                           label: _busyAction
                               ? '处理中…'
@@ -706,10 +730,12 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
     PluginItem plugin,
     GrassBagGlassTier tier,
     bool isLocalHost,
+    AgentKernelPort kernel,
     GrassBagTokens t,
   ) {
+    final supportsSdui = kernel.capabilities.sduiExtensions;
     final slotLabels = <String>[
-      if (plugin.sduiViewIds.isNotEmpty) 'SDUI 原生交互面板',
+      if (supportsSdui && plugin.sduiViewIds.isNotEmpty) 'SDUI 原生交互面板',
       if (plugin.clientPanelIds.isNotEmpty) '侧边栏独立面板 (${plugin.clientPanelIds.join(', ')})',
       if (plugin.clientSlots.contains('plugins.bundle.config') || plugin.clientSlots.contains('plugins.row.config'))
         '插件内嵌配置页',
@@ -758,7 +784,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              if (plugin.sduiViewIds.isNotEmpty)
+              if (supportsSdui && plugin.sduiViewIds.isNotEmpty)
                 GrassBagPrimaryGlassButton(
                   label: '打开原生面板 (SDUI)',
                   icon: CupertinoIcons.sparkles,

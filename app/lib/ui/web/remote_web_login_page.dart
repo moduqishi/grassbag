@@ -16,8 +16,8 @@ import '../common/grassbag_sheets.dart';
 import 'web_ssl_utils.dart';
 
 /// In-App WebView authentication & automatic 30-day session cookie capture page
-/// for remote DSH hosts (supports reverse proxies, Cloudflare Access, Authelia/SSO,
-/// and pasting a one-time `dsh web` URL once to mint a 30-day `dsh-auth-*` cookie).
+/// for remote Agent kernel hosts (supports reverse proxies, Cloudflare Access,
+/// Authelia/SSO, and pasting a one-time launch URL to mint a 30-day session cookie).
 ///
 /// Pops with the captured `Cookie` header string as soon as authentication succeeds,
 /// or `null` if cancelled.

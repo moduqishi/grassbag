@@ -18122,7 +18122,7 @@ class _StalledStreamActionRowState extends State<_StalledStreamActionRow> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (_syncing)
-                  CupertinoActivityIndicator(radius: 6.5, color: t.warn)
+                  GrassBagActivityIndicator(radius: 6.5, color: t.warn)
                 else
                   Icon(CupertinoIcons.arrow_2_circlepath, size: 12.5, color: t.warn),
                 const SizedBox(width: 6),

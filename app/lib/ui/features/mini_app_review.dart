@@ -594,7 +594,7 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
       return Center(child: Text(widget.link != null
           ? '试用失败，请在工坊检查项目入口与依赖。' : '试用失败，返回对话让 AI 调整。'));
     }
-    if (!_ready) return const Center(child: CupertinoActivityIndicator());
+    if (!_ready) return const Center(child: GrassBagActivityIndicator());
     final tree = _engine.renderResolvedTree();
     if (tree == null || _engine.lastError != null) {
       return Center(child: Text(widget.link != null

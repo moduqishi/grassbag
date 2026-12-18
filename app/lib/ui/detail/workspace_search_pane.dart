@@ -1050,7 +1050,7 @@ class _WorkspaceSearchPaneState extends ConsumerState<WorkspaceSearchPane> {
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 46),
         child: Center(
-          child: CupertinoActivityIndicator(
+          child: GrassBagActivityIndicator(
             radius: 13.0,
             color: spinnerColor,
             animating: widget.animateLoadingIndicator,

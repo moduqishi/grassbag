@@ -2171,9 +2171,13 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
           end: Alignment.bottomRight,
           colors: t.isDark
               ? [
-                  Color.lerp(t.userBubble, Colors.white, 0.08)!
+                  Color.lerp(
+                    Color.lerp(t.userBubble, t.primary, 0.12)!,
+                    Colors.white,
+                    0.13,
+                  )!.withValues(alpha: isSolid ? 1.0 : 0.95),
+                  Color.lerp(t.userBubble, Colors.white, 0.04)!
                       .withValues(alpha: isSolid ? 1.0 : 0.90),
-                  t.userBubble.withValues(alpha: isSolid ? 1.0 : 0.82),
                 ]
               : [
                   Color.lerp(t.userBubble, Colors.white, 0.24)!
@@ -2185,21 +2189,28 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
           borderRadius: bubbleRadius,
           side: BorderSide(
             color: widget.isSteer
-                ? t.primary.withValues(alpha: t.isDark ? 0.34 : 0.24)
-                : (isSolid
-                    ? (t.isDark ? Colors.white.withValues(alpha: 0.10) : t.sep)
-                    : (t.isDark
-                        ? Colors.white.withValues(alpha: 0.08)
-                        : t.primary.withValues(alpha: 0.10))),
-            width: widget.isSteer ? 0.8 : 0.55,
+                ? (t.isDark
+                    ? t.primaryHi.withValues(alpha: 0.42)
+                    : t.primary.withValues(alpha: 0.24))
+                : (t.isDark
+                    ? Color.lerp(Colors.white, t.primaryHi, 0.24)!
+                        .withValues(alpha: isSolid ? 0.22 : 0.18)
+                    : (isSolid ? t.sep : t.primary.withValues(alpha: 0.10))),
+            width: widget.isSteer ? 0.85 : (t.isDark ? 0.72 : 0.55),
           ),
         ),
         shadows: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: t.isDark ? 0.16 : 0.045),
-            blurRadius: 12,
-            offset: const Offset(0, 3),
+            color: Colors.black.withValues(alpha: t.isDark ? 0.24 : 0.045),
+            blurRadius: t.isDark ? 16 : 12,
+            offset: Offset(0, t.isDark ? 4 : 3),
           ),
+          if (t.isDark)
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.14),
+              blurRadius: 3,
+              offset: const Offset(0, 1),
+            ),
         ],
       ),
       child: _UserMessageContent(
@@ -7143,264 +7154,386 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                   _ensureLoaded();
                 }
               },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
-              child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: Center(
-                        child: isRunning
-                            ? _BreathingStatusDot(color: t.primary)
-                            : Icon(
-                                icon,
-                                size: 14,
-                                color: isErr
-                                    ? t.err
-                                    : ((isEdit || isPhone) ? t.primary : t.text3),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      verb,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: isErr ? t.err : t.text2,
-                      ),
-                    ),
-                    ...() {
-                      final isRedundantTitle = displayTitle.trim().isEmpty ||
-                          displayTitle.trim() == _humanizeToolName(step.name).trim() ||
-                          displayTitle.trim().toLowerCase() == step.name.trim().toLowerCase();
-                      var shownTitle = isRedundantTitle
-                          ? (isRunning ? '准备参数…' : _humanizeToolName(step.name))
-                          : displayTitle;
-                      if (verb == 'MCP' && shownTitle.startsWith('MCP · ')) {
-                        shownTitle = shownTitle.substring('MCP · '.length);
-                      }
-                      final searchScope = GrassBagChatSearchScope.maybeOf(context);
-                      final searchQ = searchScope?.query.trim() ?? '';
-                      final isActiveTurn = searchScope?.activeTurnId != null &&
-                          widget.turnId != null &&
-                          searchScope!.activeTurnId == widget.turnId;
-                      final titleStyle = TextStyle(
-                        fontFamily: (!isRedundantTitle && (isEdit || isCmd)) ? 'monospace' : null,
-                        fontSize: 12.5,
-                        color: isErr
-                            ? t.err
-                            : (isRedundantTitle && isRunning ? t.text3 : t.text),
-                      );
-                      return [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Container(
-                            width: 3,
-                            height: 3,
-                            decoration: BoxDecoration(color: t.text3, shape: BoxShape.circle),
+            child: () {
+              final railColor = isRunning
+                  ? (t.isDark ? t.primaryHi : t.primary)
+                  : isErr
+                      ? t.err
+                      : isCancelled
+                          ? t.text3.withValues(alpha: t.isDark ? 0.56 : 0.48)
+                          : t.ok.withValues(alpha: t.isDark ? 0.82 : 0.72);
+              final cardBg = isRunning
+                  ? t.primary.withValues(alpha: t.isDark ? 0.085 : 0.055)
+                  : isErr
+                      ? t.err.withValues(alpha: t.isDark ? 0.095 : 0.052)
+                      : isCancelled
+                          ? t.fill1.withValues(alpha: t.isDark ? 0.55 : 0.65)
+                          : (t.isDark
+                              ? Colors.white.withValues(alpha: 0.036)
+                              : Colors.white.withValues(alpha: 0.64));
+              final cardBorder = isRunning
+                  ? t.primary.withValues(alpha: t.isDark ? 0.24 : 0.18)
+                  : isErr
+                      ? t.err.withValues(alpha: t.isDark ? 0.28 : 0.20)
+                      : isCancelled
+                          ? (t.isDark ? Colors.white.withValues(alpha: 0.085) : t.sep)
+                          : (t.isDark
+                              ? Colors.white.withValues(alpha: 0.085)
+                              : t.sep.withValues(alpha: t.sep.a * 0.90));
+
+              final Widget? quickActionPill = (quickFilePath != null && !expanded && !isErr)
+                  ? GestureDetector(
+                      key: isEdit ? ValueKey('tool-quick-diff-${quickFilePath.path}') : null,
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        GrassBagHaptics.selection();
+                        final hasWsDiff = isEdit &&
+                            ref.read(appProvider).workspaceDiffs.any(
+                                  (d) =>
+                                      d.path == quickFilePath.path ||
+                                      quickFilePath.path.endsWith('/${d.path}') ||
+                                      d.path.endsWith('/${quickFilePath.path}'),
+                                );
+                        if (hasWsDiff) {
+                          showDiffSheet(context, quickFilePath.path);
+                        } else {
+                          showWorkspaceFilePreviewSheet(
+                            context,
+                            path: quickFilePath.path,
+                            initialLine: quickFilePath.startLine,
+                            highlightEndLine: quickFilePath.endLine,
+                          );
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: t.primarySoft,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          isEdit ? 'Diff' : '预览',
+                          style: TextStyle(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w600,
+                            color: t.primary,
                           ),
                         ),
-                        Expanded(
-                          child: searchQ.isEmpty
-                              ? Text(
-                                  shownTitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: titleStyle,
-                                )
-                              : Text.rich(
-                                  TextSpan(
-                                    style: titleStyle,
-                                    children: _buildHighlightedTextSpans(
-                                      shownTitle,
-                                      searchQ,
-                                      t,
-                                      isActiveTurn: isActiveTurn,
-                                      baseStyle: titleStyle,
-                                    ),
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                      ),
+                    )
+                  : null;
+
+              final Widget? summaryBadge =
+                  (summaryPill.isNotEmpty && !isErr && !isCancelled && !expanded)
+                      ? ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 112),
+                          child: () {
+                            final isPositiveCmd = isCmd &&
+                                (summaryPill.toLowerCase().contains('exit 0') ||
+                                    summaryPill.toLowerCase() == 'ok' ||
+                                    summaryPill.contains('通过'));
+                            return Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: isPositiveCmd ? t.okSoft : t.fill1,
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                summaryPill,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: isEdit ? 'monospace' : null,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: isPositiveCmd ? t.ok : t.text2,
                                 ),
-                        ),
-                      ];
-                    }(),
-                    if (isRunning) ...[
-                      const SizedBox(width: 6),
-                      _LiveElapsedClock(
-                        startedAtMs: _startedMsForTool(step.callId),
-                        minTenths: 5,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w500,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: t.primary,
-                        ),
-                      ),
-                    ] else if (durLabel != null) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        durLabel,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: isErr ? t.err.withValues(alpha: 0.78) : t.text3,
-                        ),
-                      ),
-                    ],
-                    if (quickFilePath != null && !expanded && !isErr) ...[
-                      const SizedBox(width: 6),
-                      GestureDetector(
-                        key: isEdit ? ValueKey('tool-quick-diff-${quickFilePath.path}') : null,
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          GrassBagHaptics.selection();
-                          final hasWsDiff = isEdit &&
-                              ref.read(appProvider).workspaceDiffs.any(
-                                    (d) =>
-                                        d.path == quickFilePath.path ||
-                                        quickFilePath.path.endsWith('/${d.path}') ||
-                                        d.path.endsWith('/${quickFilePath.path}'),
-                                  );
-                          if (hasWsDiff) {
-                            showDiffSheet(context, quickFilePath.path);
-                          } else {
-                            showWorkspaceFilePreviewSheet(
-                              context,
-                              path: quickFilePath.path,
-                              initialLine: quickFilePath.startLine,
-                              highlightEndLine: quickFilePath.endLine,
+                              ),
                             );
-                          }
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+                          }(),
+                        )
+                      : null;
+
+              final Widget? statusBadge = isCancelled
+                  ? Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: t.fill2,
+                        borderRadius: BorderRadius.circular(99),
+                        border: Border.all(
+                          color: t.isDark ? Colors.white.withValues(alpha: 0.12) : t.sep,
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Text(
+                        '已中断',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.text3,
+                        ),
+                      ),
+                    )
+                  : (isErr
+                      ? Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                           decoration: BoxDecoration(
-                            color: t.primarySoft,
+                            color: t.errSoft,
                             borderRadius: BorderRadius.circular(99),
+                            border: Border.all(
+                              color: t.err.withValues(alpha: t.isDark ? 0.36 : 0.26),
+                              width: 0.65,
+                            ),
                           ),
                           child: Text(
-                            isEdit ? 'Diff' : '预览',
+                            '失败',
                             style: TextStyle(
-                              fontSize: 10.2,
+                              fontSize: 10.5,
                               fontWeight: FontWeight.w600,
-                              color: t.primary,
+                              color: t.err,
                             ),
                           ),
-                        ),
+                        )
+                      : null);
+
+              final Widget? durWidget = isRunning
+                  ? _LiveElapsedClock(
+                      startedAtMs: _startedMsForTool(step.callId),
+                      minTenths: 5,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w500,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: t.primary,
                       ),
-                    ],
-                    if (summaryPill.isNotEmpty && !isErr && !isCancelled && !expanded) ...[
-                      const SizedBox(width: 8),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 112),
-                        child: () {
-                          final isPositiveCmd = isCmd &&
-                              (summaryPill.toLowerCase().contains('exit 0') ||
-                                  summaryPill.toLowerCase() == 'ok' ||
-                                  summaryPill.contains('通过'));
-                          return Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: isPositiveCmd ? t.okSoft : t.fill1,
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            child: Text(
-                              summaryPill,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: isEdit ? 'monospace' : null,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: const [FontFeature.tabularFigures()],
-                                color: isPositiveCmd ? t.ok : t.text2,
+                    )
+                  : (durLabel != null
+                      ? Text(
+                          durLabel,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: isErr ? t.err.withValues(alpha: 0.78) : t.text3,
+                          ),
+                        )
+                      : null);
+
+              return Container(
+                margin: const EdgeInsets.symmetric(vertical: 2.5),
+                decoration: ShapeDecoration(
+                  color: cardBg,
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(11.5),
+                    side: BorderSide(color: cardBorder, width: 0.6),
+                  ),
+                ),
+                child: Stack(
+                  children: [
+                    Positioned(
+                      left: 5,
+                      top: 6.5,
+                      bottom: 6.5,
+                      width: 2.5,
+                      child: DecoratedBox(
+                        key: ValueKey('tool-rail-${step.callId}'),
+                        decoration: BoxDecoration(
+                          color: railColor,
+                          borderRadius: BorderRadius.circular(99),
+                          boxShadow: [
+                            BoxShadow(
+                              color: railColor.withValues(
+                                alpha: isRunning ? 0.45 : (t.isDark ? 0.24 : 0.14),
                               ),
+                              blurRadius: isRunning ? 6 : 3,
                             ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(13, 6.5, 8, 6.5),
+                      child: LayoutBuilder(
+                        builder: (rowCtx, rowBox) {
+                          final isCompactRow = rowBox.maxWidth < 395;
+                          final moveMetaToSubRow = isCompactRow &&
+                              !expanded &&
+                              (quickActionPill != null ||
+                                  summaryBadge != null ||
+                                  (!isRunning && durWidget != null && (isErr || isCancelled)));
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: Center(
+                                      child: isRunning
+                                          ? _BreathingStatusDot(color: t.primary)
+                                          : Icon(
+                                              icon,
+                                              size: 13.5,
+                                              color: isErr
+                                                  ? t.err
+                                                  : ((isEdit || isPhone) ? t.primary : t.text3),
+                                            ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    verb,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: isErr ? t.err : t.text2,
+                                    ),
+                                  ),
+                                  ...() {
+                                    final isRedundantTitle = displayTitle.trim().isEmpty ||
+                                        displayTitle.trim() == _humanizeToolName(step.name).trim() ||
+                                        displayTitle.trim().toLowerCase() ==
+                                            step.name.trim().toLowerCase();
+                                    var shownTitle = isRedundantTitle
+                                        ? (isRunning ? '准备参数…' : _humanizeToolName(step.name))
+                                        : displayTitle;
+                                    if (verb == 'MCP' && shownTitle.startsWith('MCP · ')) {
+                                      shownTitle = shownTitle.substring('MCP · '.length);
+                                    }
+                                    final searchScope = GrassBagChatSearchScope.maybeOf(context);
+                                    final searchQ = searchScope?.query.trim() ?? '';
+                                    final isActiveTurn = searchScope?.activeTurnId != null &&
+                                        widget.turnId != null &&
+                                        searchScope!.activeTurnId == widget.turnId;
+                                    final titleStyle = TextStyle(
+                                      fontFamily:
+                                          (!isRedundantTitle && (isEdit || isCmd))
+                                              ? 'monospace'
+                                              : null,
+                                      fontSize: 12.5,
+                                      color: isErr
+                                          ? t.err
+                                          : (isRedundantTitle && isRunning ? t.text3 : t.text),
+                                    );
+                                    return [
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                                        child: Container(
+                                          width: 3,
+                                          height: 3,
+                                          decoration: BoxDecoration(
+                                            color: t.text3,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                      ),
+                                      Expanded(
+                                        child: searchQ.isEmpty
+                                            ? Text(
+                                                shownTitle,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: titleStyle,
+                                              )
+                                            : Text.rich(
+                                                TextSpan(
+                                                  style: titleStyle,
+                                                  children: _buildHighlightedTextSpans(
+                                                    shownTitle,
+                                                    searchQ,
+                                                    t,
+                                                    isActiveTurn: isActiveTurn,
+                                                    baseStyle: titleStyle,
+                                                  ),
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                      ),
+                                    ];
+                                  }(),
+                                  if (!moveMetaToSubRow && durWidget != null) ...[
+                                    const SizedBox(width: 6),
+                                    durWidget,
+                                  ],
+                                  if (!moveMetaToSubRow && quickActionPill != null) ...[
+                                    const SizedBox(width: 6),
+                                    quickActionPill,
+                                  ],
+                                  if (!moveMetaToSubRow && summaryBadge != null) ...[
+                                    const SizedBox(width: 8),
+                                    summaryBadge,
+                                  ],
+                                  if (statusBadge != null) ...[
+                                    const SizedBox(width: 6),
+                                    statusBadge,
+                                  ],
+                                  const SizedBox(width: 5),
+                                  AnimatedRotation(
+                                    turns: expanded ? 0.5 : 0.0,
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      GrassBagMotion.disclosureDuration,
+                                    ),
+                                    curve: Curves.easeOutCubic,
+                                    child: Icon(
+                                      CupertinoIcons.chevron_down,
+                                      size: 12,
+                                      color: t.text3,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (moveMetaToSubRow)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 26, top: 4.5),
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      if (quickActionPill != null) quickActionPill,
+                                      if (summaryBadge != null) summaryBadge,
+                                      if (durWidget != null) durWidget,
+                                    ],
+                                  ),
+                                ),
+                              GrassBagSmoothDisclosure(
+                                expanded: isErr && !expanded && step.summary.isNotEmpty,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(left: 26, top: 4),
+                                  child: Text(
+                                    _memoSummaryPill.isNotEmpty ? _memoSummaryPill : step.summary,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 11.5,
+                                      height: 1.38,
+                                      color: t.err,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (step.images.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 26, top: 6, bottom: 2),
+                                  child: _ToolResultImageStrip(
+                                    images: step.images,
+                                    toolTitle: _humanizeToolName(step.name),
+                                  ),
+                                ),
+                              _InlineSubagentLivePeekRow(step: step),
+                            ],
                           );
-                        }(),
-                      ),
-                    ],
-                    if (isCancelled) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: t.fill2,
-                          borderRadius: BorderRadius.circular(99),
-                          border: Border.all(
-                            color: t.isDark ? Colors.white.withValues(alpha: 0.12) : t.sep,
-                            width: 0.6,
-                          ),
-                        ),
-                        child: Text(
-                          '已中断',
-                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.text3),
-                        ),
-                      ),
-                    ] else if (isErr) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: t.errSoft,
-                          borderRadius: BorderRadius.circular(99),
-                          border: Border.all(
-                            color: t.err.withValues(alpha: t.isDark ? 0.36 : 0.26),
-                            width: 0.65,
-                          ),
-                        ),
-                        child: Text(
-                          '失败',
-                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.err),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 5),
-                    AnimatedRotation(
-                      turns: expanded ? 0.5 : 0.0,
-                      duration: GrassBagMotion.duration(
-                        context,
-                        GrassBagMotion.disclosureDuration,
-                      ),
-                      curve: Curves.easeOutCubic,
-                      child: Icon(
-                        CupertinoIcons.chevron_down,
-                        size: 12,
-                        color: t.text3,
+                        },
                       ),
                     ),
                   ],
                 ),
-                GrassBagSmoothDisclosure(
-                  expanded: isErr && !expanded && step.summary.isNotEmpty,
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 28, top: 4),
-                    child: Text(
-                      _memoSummaryPill.isNotEmpty ? _memoSummaryPill : step.summary,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, height: 1.38, color: t.err),
-                    ),
-                  ),
-                ),
-                if (step.images.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 28, top: 6, bottom: 2),
-                    child: _ToolResultImageStrip(
-                      images: step.images,
-                      toolTitle: _humanizeToolName(step.name),
-                    ),
-                  ),
-                _InlineSubagentLivePeekRow(step: step),
-              ],
-            ),
-          ),
+              );
+            }(),
           ),
         ),
         ),
@@ -8582,7 +8715,10 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
             (code != null && code.isNotEmpty));
 
     final isSolid = widget.tier == GrassBagGlassTier.solid;
-    final blendedErrBg = Color.alphaBlend(t.errSoft, t.cardSolid);
+    final blendedErrBg = Color.alphaBlend(
+      t.err.withValues(alpha: t.isDark ? 0.085 : 0.042),
+      t.cardSolid,
+    );
     final errBody = Container(
       padding: const EdgeInsets.all(14),
       decoration: ShapeDecoration(
@@ -8596,15 +8732,15 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                   Color.lerp(
                     blendedErrBg,
                     Colors.white,
-                    t.isDark ? 0.04 : 0.14,
-                  )!.withValues(alpha: t.isDark ? 0.92 : 0.95),
-                  blendedErrBg.withValues(alpha: t.isDark ? 0.88 : 0.92),
+                    t.isDark ? 0.045 : 0.35,
+                  )!.withValues(alpha: t.isDark ? 0.94 : 0.97),
+                  blendedErrBg.withValues(alpha: t.isDark ? 0.90 : 0.95),
                 ],
               ),
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-            color: t.err.withValues(alpha: t.isDark ? 0.36 : 0.24),
+            color: t.err.withValues(alpha: t.isDark ? 0.34 : 0.24),
             width: 0.75,
           ),
         ),
@@ -8615,8 +8751,24 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
           SelectionContainer.disabled(
             child: Row(
               children: [
-                Icon(CupertinoIcons.exclamationmark_triangle_fill, size: 16, color: t.err),
-                const SizedBox(width: 7),
+                Container(
+                  width: 24,
+                  height: 24,
+                  decoration: ShapeDecoration(
+                    color: t.errSoft,
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: Center(
+                    child: Icon(
+                      CupertinoIcons.exclamationmark_triangle_fill,
+                      size: 13.5,
+                      color: t.err,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     classified.title,
@@ -8633,17 +8785,23 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                   GrassBagSpringTap(
                     onTap: () => setState(() => _showTechDetail = !_showTechDetail),
                     pressedScale: 0.94,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: ShapeDecoration(
+                        color: t.isDark
+                            ? Colors.white.withValues(alpha: 0.06)
+                            : Colors.black.withValues(alpha: 0.045),
+                        shape: const StadiumBorder(),
+                      ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
                             _showTechDetail ? '收起详情' : '技术详情',
                             style: TextStyle(
-                              fontSize: 11.5,
+                              fontSize: 11.2,
                               fontWeight: FontWeight.w600,
-                              color: t.err.withValues(alpha: 0.85),
+                              color: t.text2,
                             ),
                           ),
                           const SizedBox(width: 3),
@@ -8652,8 +8810,8 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                             duration: const Duration(milliseconds: 180),
                             child: Icon(
                               CupertinoIcons.chevron_down,
-                              size: 11,
-                              color: t.err.withValues(alpha: 0.85),
+                              size: 10.5,
+                              color: t.text2,
                             ),
                           ),
                         ],
@@ -8663,18 +8821,52 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
               ],
             ),
           ),
-          const SizedBox(height: 6),
+          if (code != null && code.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Container(
+                key: const ValueKey('error-card-code-pill'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: ShapeDecoration(
+                  color: t.isDark
+                      ? t.err.withValues(alpha: 0.14)
+                      : t.err.withValues(alpha: 0.085),
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(7),
+                    side: BorderSide(
+                      color: t.err.withValues(alpha: t.isDark ? 0.32 : 0.22),
+                      width: 0.6,
+                    ),
+                  ),
+                ),
+                child: Text(
+                  code,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.0,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.err,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
           GrassBagSelectableScope(
             onSelectionChanged: (c) => _selectedPlainText = c?.plainText ?? '',
             contextMenuBuilder: _quoteErrorMenu(context),
             child: Text(
               primaryBody,
+              key: const ValueKey('error-card-primary-body'),
               maxLines: showCompactRawInDefault ? 6 : null,
               overflow: showCompactRawInDefault ? TextOverflow.ellipsis : null,
               style: TextStyle(
-                fontSize: 12.5,
-                height: 1.48,
-                color: t.isDark ? t.text : Color.lerp(t.err, t.text, 0.42)!,
+                fontSize: 13.0,
+                height: 1.50,
+                color: t.text,
               ),
             ),
           ),
@@ -8682,37 +8874,51 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
               classified.actionKind == null &&
               rawDetail.isNotEmpty &&
               !_showTechDetail) ...[
-            const SizedBox(height: 5),
-            Text(
-              rawDetail,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 11.2,
-                height: 1.42,
-                color: t.isDark
-                    ? t.text2.withValues(alpha: 0.86)
-                    : Color.lerp(t.err, t.text2, 0.55)!,
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: ShapeDecoration(
+                color: t.isDark ? Colors.black.withValues(alpha: 0.24) : t.codeBg,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(
+                    color: t.isDark ? Colors.white.withValues(alpha: 0.08) : t.sep,
+                    width: 0.6,
+                  ),
+                ),
+              ),
+              child: Text(
+                rawDetail,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11.2,
+                  height: 1.44,
+                  color: t.text2,
+                ),
               ),
             ),
           ],
           _SmoothDisclosure(
             expanded: _showTechDetail && hasInspectableDetail,
             builder: () => Padding(
-              padding: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.only(top: 10),
               child: Container(
+                key: const ValueKey('error-card-tech-well'),
                 constraints: const BoxConstraints(maxHeight: 240),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
                 decoration: ShapeDecoration(
                   color: t.isDark
-                      ? Colors.black.withValues(alpha: 0.22)
-                      : Colors.white.withValues(alpha: 0.65),
+                      ? Colors.black.withValues(alpha: 0.30)
+                      : t.codeBg,
                   shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(13),
                     side: BorderSide(
-                      color: t.err.withValues(alpha: 0.20),
-                      width: 0.6,
+                      color: t.isDark
+                          ? Colors.white.withValues(alpha: 0.09)
+                          : t.sep,
+                      width: 0.65,
                     ),
                   ),
                 ),
@@ -8728,8 +8934,8 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                       TextStyle(
                         fontFamily: 'monospace',
                         fontSize: 11.5,
-                        height: 1.45,
-                        color: t.isDark ? t.text2 : Color.lerp(t.err, t.text, 0.30)!,
+                        height: 1.46,
+                        color: t.isDark ? const Color(0xFFD5DFEC) : t.text,
                       ),
                     ),
                   ),
@@ -15143,7 +15349,37 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
     return baseSpan;
   }
 
-  Widget _buildCodeText(String displayText, GrassBagTokens t) {
+  static Color _codeLangDotColor(String lang, GrassBagTokens t) {
+    final l = lang.trim().toLowerCase();
+    return switch (l) {
+      'dart' => t.isDark ? const Color(0xFF40C4FF) : const Color(0xFF0175C2),
+      'ts' || 'tsx' || 'typescript' || 'js' || 'jsx' || 'javascript' || 'mjs' || 'cjs' =>
+        t.isDark ? const Color(0xFFF5B74F) : const Color(0xFFD97706),
+      'py' || 'python' => t.isDark ? const Color(0xFF4ADE80) : const Color(0xFF2F855A),
+      'sh' || 'bash' || 'zsh' || 'shell' || 'fish' || 'powershell' || 'ps1' =>
+        t.isDark ? const Color(0xFFC084FC) : const Color(0xFF7C3AED),
+      'json' || 'jsonc' || 'yaml' || 'yml' || 'toml' =>
+        t.isDark ? const Color(0xFF22D3EE) : const Color(0xFF0891B2),
+      'swift' => t.isDark ? const Color(0xFFFB923C) : const Color(0xFFEA580C),
+      'kt' || 'kotlin' || 'kts' => t.isDark ? const Color(0xFFA78BFA) : const Color(0xFF6D28D9),
+      'go' || 'golang' => t.isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7),
+      'rs' || 'rust' => t.isDark ? const Color(0xFFF97316) : const Color(0xFFC2410C),
+      'html' || 'htm' || 'xml' || 'svg' =>
+        t.isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+      'css' || 'scss' || 'sass' || 'less' =>
+        t.isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB),
+      'sql' => t.isDark ? const Color(0xFF34D399) : const Color(0xFF059669),
+      'c' || 'cpp' || 'c++' || 'cc' || 'h' || 'hpp' || 'objc' || 'java' || 'cs' || 'csharp' =>
+        t.isDark ? const Color(0xFF818CF8) : const Color(0xFF4F46E5),
+      _ => t.text3,
+    };
+  }
+
+  Widget _buildCodeViewport(
+    String displayText,
+    GrassBagTokens t, {
+    required bool collapsedOverlay,
+  }) {
     final effectiveLang = _parsedFenceMeta.lang;
     if (_cachedHighlightSpan == null ||
         _cachedHighlightLang != effectiveLang ||
@@ -15187,6 +15423,15 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
             t,
             isActiveTurn: isActiveTurn,
           );
+    const codeFontSize = 12.0;
+    const codeLineHeight = 1.52;
+    const codeStrut = StrutStyle(
+      fontFamily: 'monospace',
+      fontSize: codeFontSize,
+      height: codeLineHeight,
+      forceStrutHeight: true,
+    );
+    final bottomPad = collapsedOverlay ? 44.0 : 16.0;
     return Consumer(
       builder: (ctx, ref, _) {
         final fontPrefs = ref.watch(
@@ -15206,36 +15451,69 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
           effectiveSpan,
           softWrap: _softWrap,
           textScaler: codeScaler,
+          strutStyle: codeStrut,
         );
-        if (!_showLineNumbers || _softWrap) {
-          return codeWidget;
+        if (_softWrap) {
+          return Padding(
+            padding: EdgeInsets.fromLTRB(12, 11, 12, bottomPad),
+            child: codeWidget,
+          );
+        }
+        if (!_showLineNumbers) {
+          return _HorizontalCodeScroller(
+            controller: _hCtrl,
+            fadeColor: t.codeBg,
+            padding: EdgeInsets.fromLTRB(12, 11, 12, bottomPad),
+            child: codeWidget,
+          );
         }
         final visibleLineCount = _lineCountFor(displayText);
         final digits = math.max(2, visibleLineCount.toString().length);
         final gutterText =
             List<String>.generate(visibleLineCount, (i) => '${i + 1}'.padLeft(digits)).join('\n');
         return Row(
-          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             SelectionContainer.disabled(
-              child: Padding(
-                padding: const EdgeInsets.only(right: 12),
+              child: Container(
+                padding: EdgeInsets.fromLTRB(10, 11, 10, bottomPad),
+                decoration: BoxDecoration(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.028)
+                      : t.primary.withValues(alpha: 0.032),
+                  border: Border(
+                    right: BorderSide(
+                      color: t.isDark
+                          ? Colors.white.withValues(alpha: 0.085)
+                          : t.sep.withValues(alpha: t.sep.a * 0.90),
+                      width: 0.5,
+                    ),
+                  ),
+                ),
                 child: Text(
                   gutterText,
+                  key: const ValueKey('code-line-number-gutter'),
                   textAlign: TextAlign.right,
                   textScaler: codeScaler,
+                  strutStyle: codeStrut,
                   style: TextStyle(
                     fontFamily: 'monospace',
-                    fontSize: 11.2,
-                    height: 1.56,
+                    fontSize: codeFontSize,
+                    height: codeLineHeight,
                     fontFeatures: const [FontFeature.tabularFigures()],
-                    color: t.text3.withValues(alpha: 0.52),
+                    color: t.text3.withValues(alpha: t.isDark ? 0.56 : 0.62),
                   ),
                 ),
               ),
             ),
-            codeWidget,
+            Expanded(
+              child: _HorizontalCodeScroller(
+                controller: _hCtrl,
+                fadeColor: t.codeBg,
+                padding: EdgeInsets.fromLTRB(11, 11, 12, bottomPad),
+                child: codeWidget,
+              ),
+            ),
           ],
         );
       },
@@ -15403,17 +15681,67 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                 const SizedBox(width: 5),
                               ],
                               Flexible(
-                                child: Text(
-                                  cleanLang.isEmpty ? 'code' : cleanLang,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: barMuted,
-                                  ),
-                                ),
+                                child: () {
+                                  final langLabel = cleanLang.isEmpty ? 'code' : cleanLang;
+                                  final dotColor = _codeLangDotColor(cleanLang, t);
+                                  return Container(
+                                    key: ValueKey('code-lang-pill-${langLabel.toLowerCase()}'),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7.5,
+                                      vertical: 2.5,
+                                    ),
+                                    decoration: ShapeDecoration(
+                                      color: t.isDark
+                                          ? Colors.white.withValues(alpha: 0.055)
+                                          : Colors.black.withValues(alpha: 0.04),
+                                      shape: StadiumBorder(
+                                        side: BorderSide(
+                                          color: dotColor.withValues(
+                                            alpha: t.isDark ? 0.30 : 0.24,
+                                          ),
+                                          width: 0.55,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 6.5,
+                                          height: 6.5,
+                                          decoration: BoxDecoration(
+                                            color: dotColor,
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: dotColor.withValues(
+                                                  alpha: t.isDark ? 0.45 : 0.25,
+                                                ),
+                                                blurRadius: 4,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 5.5),
+                                        Flexible(
+                                          child: Text(
+                                            langLabel,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontFamily: 'monospace',
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: t.isDark
+                                                  ? const Color(0xFFD6E0EE)
+                                                  : t.text,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }(),
                               ),
                               if (extractedFilePath != null) ...[
                                 const SizedBox(width: 6),
@@ -15731,20 +16059,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                   ),
                 )
               else if (widget.isStreaming || !isLong)
-                Stack(
-                  children: [
-                    _softWrap
-                        ? Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: _buildCodeText(displayText, t),
-                          )
-                        : _HorizontalCodeScroller(
-                            controller: _hCtrl,
-                            fadeColor: t.codeBg,
-                            child: _buildCodeText(displayText, t),
-                          ),
-                  ],
-                )
+                _buildCodeViewport(displayText, t, collapsedOverlay: false)
               else
                 AnimatedSize(
                   duration: GrassBagMotion.duration(
@@ -15756,32 +16071,92 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                   alignment: Alignment.topCenter,
                   child: Stack(
                     children: [
-                      _softWrap
-                          ? Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: _buildCodeText(displayText, t),
-                            )
-                          : _HorizontalCodeScroller(
-                              controller: _hCtrl,
-                              fadeColor: t.codeBg,
-                              child: _buildCodeText(displayText, t),
-                            ),
+                      _buildCodeViewport(
+                        displayText,
+                        t,
+                        collapsedOverlay: isLong && !_expanded,
+                      ),
                       if (isLong && !_expanded)
                         Positioned(
                           left: 0,
                           right: 0,
                           bottom: 0,
-                          height: 28,
+                          height: 82,
                           child: IgnorePointer(
                             child: DecoratedBox(
                               decoration: BoxDecoration(
                                 gradient: LinearGradient(
                                   begin: Alignment.topCenter,
                                   end: Alignment.bottomCenter,
+                                  stops: const [0.0, 0.42, 0.78, 1.0],
                                   colors: [
                                     t.codeBg.withValues(alpha: 0.0),
-                                    t.codeBg.withValues(alpha: 0.92),
+                                    t.codeBg.withValues(alpha: 0.64),
+                                    t.codeBg.withValues(alpha: 0.94),
+                                    t.codeBg,
                                   ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (isLong && !_expanded)
+                        Positioned(
+                          left: 12,
+                          right: 12,
+                          bottom: 10,
+                          child: Center(
+                            child: SelectionContainer.disabled(
+                              child: Semantics(
+                                button: true,
+                                label: '展开剩余 ${lineCount - _collapsedPreviewLines} 行代码',
+                                child: GrassBagSpringTap(
+                                  key: const ValueKey('code-collapsed-expand-pill'),
+                                  haptic: true,
+                                  pressedScale: 0.97,
+                                  enablePointerGlow: false,
+                                  onTap: () => setState(() {
+                                    _userToggled = true;
+                                    _expanded = true;
+                                    _recordUserExpanded(true);
+                                  }),
+                                  child: GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: false,
+                                    interactive: true,
+                                    tintColor: t.isDark
+                                        ? Color.lerp(t.codeBar, Colors.white, 0.07)!
+                                            .withValues(alpha: 0.90)
+                                        : Colors.white.withValues(alpha: 0.92),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 7,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          CupertinoIcons.chevron_down,
+                                          size: 11.5,
+                                          color: t.isDark ? t.primaryHi : t.primary,
+                                        ),
+                                        const SizedBox(width: 5.5),
+                                        Flexible(
+                                          child: Text(
+                                            '展开剩余 ${lineCount - _collapsedPreviewLines} 行（共 $lineCount 行）',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600,
+                                              fontFeatures: const [FontFeature.tabularFigures()],
+                                              color: t.text,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -15790,47 +16165,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                     ],
                   ),
                 ),
-              if (!showingPreview && isLong && !_expanded)
-                SelectionContainer.disabled(
-                  child: Semantics(
-                    button: true,
-                    label: '展开剩余 ${lineCount - _collapsedPreviewLines} 行代码',
-                    child: GrassBagSpringTap(
-                      haptic: true,
-                      pressedScale: 0.99,
-                      enablePointerGlow: false,
-                      onTap: () => setState(() {
-                        _userToggled = true;
-                        _expanded = true;
-                        _recordUserExpanded(true);
-                      }),
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 36),
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        decoration: BoxDecoration(
-                          color: t.codeBar.withValues(alpha: t.isDark ? 0.72 : 0.84),
-                          border: Border(
-                            top: BorderSide(
-                              color: t.isDark ? Colors.white.withValues(alpha: 0.08) : t.sep,
-                              width: 0.6,
-                            ),
-                          ),
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          '展开剩余 ${lineCount - _collapsedPreviewLines} 行（共 $lineCount 行）',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.text2,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-              else if (!showingPreview && !widget.isStreaming && ((isLong && _expanded) || lineCount >= 20))
+              if (!showingPreview && !widget.isStreaming && ((isLong && _expanded) || (!isLong && lineCount >= 20)))
                 SelectionContainer.disabled(
                   child: Container(
                     constraints: const BoxConstraints(minHeight: 36),
@@ -17526,11 +17861,13 @@ class _HorizontalCodeScroller extends StatefulWidget {
     required this.controller,
     required this.fadeColor,
     required this.child,
+    this.padding = const EdgeInsets.fromLTRB(12, 11, 12, 16),
   });
 
   final ScrollController controller;
   final Color fadeColor;
   final Widget child;
+  final EdgeInsetsGeometry padding;
 
   @override
   State<_HorizontalCodeScroller> createState() => _HorizontalCodeScrollerState();
@@ -17606,7 +17943,7 @@ class _HorizontalCodeScrollerState extends State<_HorizontalCodeScroller> {
                       controller: widget.controller,
                       scrollDirection: Axis.horizontal,
                       physics: const BouncingScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(12, 11, 12, 16),
+                      padding: widget.padding,
                       child: widget.child,
                     ),
                   ),

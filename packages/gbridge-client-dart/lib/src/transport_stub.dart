@@ -56,7 +56,6 @@ class GbridgeHttpTransport {
     String path, {
     Map<String, String>? query,
     Object? body,
-    int maxBytes = defaultMaxJsonBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
   }) async {

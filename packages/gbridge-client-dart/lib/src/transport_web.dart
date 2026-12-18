@@ -399,7 +399,6 @@ class GbridgeHttpTransport {
     String path, {
     Map<String, String>? query,
     Object? body,
-    int maxBytes = defaultMaxJsonBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
     Duration? timeoutOverride,
@@ -462,7 +461,6 @@ class GbridgeHttpTransport {
           path,
           query: query,
           body: body,
-          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
           timeoutOverride: timeoutOverride,
@@ -474,7 +472,7 @@ class GbridgeHttpTransport {
       response,
       fetched.abortCtrl,
       fetched.deadline,
-      maxBytes,
+      defaultMaxJsonBytes,
     );
     final text = utf8.decode(bytes, allowMalformed: true);
     if (status == 503 && reloadRetryAttempt < 4 && _shouldRetry503Text(text, method)) {
@@ -492,7 +490,6 @@ class GbridgeHttpTransport {
         path,
         query: query,
         body: body,
-        maxBytes: maxBytes,
         retryAuth: retryAuth,
         reloadRetryAttempt: reloadRetryAttempt + 1,
         timeoutOverride: timeoutOverride,

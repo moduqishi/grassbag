@@ -580,7 +580,6 @@ class GbridgeHttpTransport {
     String path, {
     Map<String, String>? query,
     Object? body,
-    int maxBytes = defaultMaxJsonBytes,
     bool retryAuth = true,
     int reloadRetryAttempt = 0,
   }) async {
@@ -590,7 +589,7 @@ class GbridgeHttpTransport {
       path,
       query: query,
       jsonBody: body,
-      maxBytes: maxBytes,
+      maxBytes: defaultMaxJsonBytes,
     );
     final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
     if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
@@ -605,7 +604,6 @@ class GbridgeHttpTransport {
         path,
         query: query,
         body: body,
-        maxBytes: maxBytes,
         retryAuth: retryAuth,
         reloadRetryAttempt: reloadRetryAttempt + 1,
       );
@@ -620,7 +618,6 @@ class GbridgeHttpTransport {
           path,
           query: query,
           body: body,
-          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
         );
@@ -637,7 +634,6 @@ class GbridgeHttpTransport {
           path,
           query: query,
           body: body,
-          maxBytes: maxBytes,
           retryAuth: false,
           reloadRetryAttempt: reloadRetryAttempt,
         );

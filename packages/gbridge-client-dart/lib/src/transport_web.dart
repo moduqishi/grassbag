@@ -1471,6 +1471,7 @@ class GbridgeStreamClient {
         final isAuthRejected = err is GbridgeException &&
             (err.status == 401 || err.status == 403 || err.code == 'gbridge/unauthorized');
         if (isAuthRejected) {
+          _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
           final willReconnect =
@@ -1479,6 +1480,7 @@ class GbridgeStreamClient {
             _setPhase(ConnectionPhase.reconnecting);
             if (_reconnectTimer == null) _scheduleReconnect();
           } else {
+            _pendingImmediateReconnect = false;
             _setPhase(_reconnectPaused ? ConnectionPhase.disconnected : ConnectionPhase.error);
           }
         }
@@ -1488,7 +1490,11 @@ class GbridgeStreamClient {
       _activeConnects = _activeConnects > 0 ? _activeConnects - 1 : 0;
       if (_activeConnects == 0 && _pendingImmediateReconnect) {
         _pendingImmediateReconnect = false;
-        if (!_disposed && !_manualDisconnect && !_reconnectPaused && _phase != ConnectionPhase.connected) {
+        if (!_disposed &&
+            !_manualDisconnect &&
+            !_reconnectPaused &&
+            _phase != ConnectionPhase.connected &&
+            _phase != ConnectionPhase.needsAuth) {
           scheduleMicrotask(reconnectNow);
         }
       }
@@ -1785,6 +1791,7 @@ class GbridgeStreamClient {
       return;
     }
     if (isRevoked) {
+      _pendingImmediateReconnect = false;
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
@@ -1817,6 +1824,7 @@ class GbridgeStreamClient {
       if (probeEpoch != _connEpoch) return;
       if (e.status == 401 || e.status == 403) {
         if (!_disposed && !_manualDisconnect) {
+          _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         }
         return;

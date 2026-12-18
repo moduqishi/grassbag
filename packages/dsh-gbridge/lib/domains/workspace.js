@@ -186,6 +186,32 @@ function isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid) {
   return POSIX_BLOCKED_SYSTEM_PREFIXES.some((prefix) => realTarget === prefix || realTarget.startsWith(`${prefix}/`));
 }
 
+export function isBrowseTargetPermitted(realTarget, allowedRoots, homeReal, isLocalAndroid = false) {
+  if (!realTarget) return false;
+  // Explicit user home or registered workspace roots always take precedence (e.g. macOS tmpdir under /private/var/folders in tests).
+  if (allowedRoots.some((root) => isWithinRoot(realTarget, root))) {
+    // Guard against macOS `/Volumes/Macintosh HD` symlink resolving to `/` or system directories!
+    if (realTarget === '/') return false;
+    const withinHome = Boolean(homeReal && homeReal !== '/' && isWithinRoot(realTarget, homeReal));
+    if (
+      !withinHome &&
+      POSIX_BLOCKED_SYSTEM_PREFIXES.some((prefix) =>
+        (realTarget === prefix || realTarget.startsWith(`${prefix}/`)) &&
+        !allowedRoots.some(
+          (r) => r !== '/' && r !== '/Volumes' && isWithinRoot(r, prefix) && isWithinRoot(realTarget, r),
+        ),
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (process.platform === 'win32' && /^[a-zA-Z]:[\\/]/.test(realTarget)) {
+    return !isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid);
+  }
+  return false;
+}
+
 function normalizeExplicitWorkspace(w) {
   if (!w || typeof w !== 'object') return null;
   const id = String(w.workspaceId ?? w.id ?? '');
@@ -936,36 +962,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     return { allowedRoots, homeReal };
   }
 
-  function isBrowseTargetPermitted(realTarget, allowedRoots, homeReal) {
-    if (!realTarget) return false;
-    // Explicit user home or registered workspace roots always take precedence (e.g. macOS tmpdir under /private/var/folders in tests).
-    if (allowedRoots.some((root) => isWithinRoot(realTarget, root))) {
-      // Guard against macOS `/Volumes/Macintosh HD` symlink resolving to `/` or system directories!
-      if (realTarget === '/') return false;
-      if (
-        !isWithinRoot(realTarget, homeReal) &&
-        POSIX_BLOCKED_SYSTEM_PREFIXES.some((prefix) =>
-          !allowedRoots.some((r) => r !== '/Volumes' && isWithinRoot(prefix, r) || isWithinRoot(r, prefix)) &&
-          (realTarget === prefix || realTarget.startsWith(`${prefix}/`)),
-        )
-      ) {
-        return false;
-      }
-      return true;
-    }
-    if (process.platform === 'win32' && /^[a-zA-Z]:[\\/]/.test(realTarget)) {
-      return !isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid);
-    }
-    return false;
-  }
-
   async function assertAllowedBrowsePath(targetPath, peer) {
     const realTarget = resolveRealpathUncached(targetPath || homedir());
     if (!realTarget) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'directory path could not be resolved');
     }
     const { allowedRoots, homeReal } = await collectAllowedBrowseRoots(peer);
-    if (!isBrowseTargetPermitted(realTarget, allowedRoots, homeReal)) {
+    if (!isBrowseTargetPermitted(realTarget, allowedRoots, homeReal, isLocalAndroid)) {
       throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested directory is outside allowed roots');
     }
     return { realTarget, allowedRoots, homeReal };
@@ -978,7 +981,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const filterParent = (candidateParent, curDir) => {
       if (!candidateParent || candidateParent === curDir) return null;
       const parentReal = safeRealpath(candidateParent);
-      return isBrowseTargetPermitted(parentReal, allowedRoots, homeReal) ? candidateParent : null;
+      return isBrowseTargetPermitted(parentReal, allowedRoots, homeReal, isLocalAndroid) ? candidateParent : null;
     };
     if (gateway.has('directoryPicker/list')) {
       try {
@@ -2897,15 +2900,29 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         '临时终端所属会话已过期，请重新打开终端',
       );
     }
-    const termReq = {
-      id: body.id || randomUUID(),
-      cols: parseIntClamped(body.cols ?? 80, 80, 10, 500),
-      rows: parseIntClamped(body.rows ?? 24, 24, 4, 200),
-      ...(body.shellPath || body.shell ? { shellPath: body.shellPath ?? body.shell } : {}),
-    };
+    let termReq;
+    if (body?.request !== undefined) {
+      if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'terminal request must be an object');
+      }
+      const reqSrc = body.request;
+      termReq = {
+        ...reqSrc,
+        id: (typeof reqSrc.id === 'string' && reqSrc.id.trim()) ? reqSrc.id.trim() : (body.id || randomUUID()),
+        cols: parseIntClamped(reqSrc.cols ?? body.cols ?? 80, 80, 10, 500),
+        rows: parseIntClamped(reqSrc.rows ?? body.rows ?? 24, 24, 4, 200),
+      };
+    } else {
+      termReq = {
+        id: body.id || randomUUID(),
+        cols: parseIntClamped(body.cols ?? 80, 80, 10, 500),
+        rows: parseIntClamped(body.rows ?? 24, 24, 4, 200),
+        ...(body.shellPath || body.shell ? { shellPath: body.shellPath ?? body.shell } : {}),
+      };
+    }
     const terminal = await gateway.call('terminal/create', {
       agentId,
-      request: body.request ?? termReq,
+      request: termReq,
     }, { peer });
     const termId = String(terminal?.id ?? termReq.id);
     trackBounded(terminalSessionMap, termId, String(agentId));
@@ -3224,7 +3241,81 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         if (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)) {
           throw new GbridgeError(400, 'gbridge/validation_error', 'schedule request must be an object');
         }
-        requestObj = { ...body.request, id: params.id };
+        const reqSrc = body.request;
+        if (reqSrc.action !== 'update' && reqSrc.action !== 'delete') {
+          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule edit action must be update or delete');
+        }
+        if (
+          reqSrc.expectedUpdatedAt !== undefined &&
+          reqSrc.expectedUpdatedAt !== null &&
+          typeof reqSrc.expectedUpdatedAt !== 'string' &&
+          typeof reqSrc.expectedUpdatedAt !== 'number'
+        ) {
+          throw new GbridgeError(400, 'gbridge/validation_error', 'schedule expectedUpdatedAt must be a string or number');
+        }
+        if (reqSrc.action === 'delete') {
+          requestObj = {
+            id: params.id,
+            action: 'delete',
+            ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}),
+          };
+        } else {
+          if (!reqSrc.patch || typeof reqSrc.patch !== 'object' || Array.isArray(reqSrc.patch)) {
+            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule update patch must be an object');
+          }
+          const patchSrc = reqSrc.patch;
+          const patch = { ...patchSrc };
+          if (patchSrc.title !== undefined || patchSrc.name !== undefined) {
+            const rawTitle = patchSrc.title !== undefined ? patchSrc.title : patchSrc.name;
+            const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+            if (!title) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule title must be a non-empty string');
+            patch.title = title.slice(0, 120);
+          }
+          if (patchSrc.prompt !== undefined || patchSrc.command !== undefined) {
+            const rawPrompt = patchSrc.prompt !== undefined ? patchSrc.prompt : patchSrc.command;
+            const prompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
+            if (!prompt) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule prompt must be a non-empty string');
+            patch.prompt = prompt;
+          }
+          if (patchSrc.timing !== undefined) {
+            const timing = resolveScheduleTiming({ timing: patchSrc.timing });
+            if (!timing) throw new GbridgeError(400, 'gbridge/validation_error', 'schedule timing must specify a valid kind');
+            patch.timing = timing;
+          } else {
+            const timing = resolveScheduleTiming(patchSrc);
+            if (timing) patch.timing = timing;
+          }
+          if (
+            patchSrc.target !== undefined &&
+            (
+              !patchSrc.target ||
+              typeof patchSrc.target !== 'object' ||
+              Array.isArray(patchSrc.target) ||
+              typeof patchSrc.target.kind !== 'string' ||
+              !patchSrc.target.kind.trim()
+            )
+          ) {
+            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule target must specify a valid kind');
+          }
+          if (patchSrc.active !== undefined && typeof patchSrc.active !== 'boolean') {
+            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule active must be a boolean');
+          }
+          if (patchSrc.enabled !== undefined && patchSrc.active === undefined) {
+            if (typeof patchSrc.enabled !== 'boolean') {
+              throw new GbridgeError(400, 'gbridge/validation_error', 'schedule enabled must be a boolean');
+            }
+            patch.active = patchSrc.enabled;
+          }
+          if (Object.keys(patch).length === 0) {
+            throw new GbridgeError(400, 'gbridge/validation_error', 'schedule update patch must not be empty');
+          }
+          requestObj = {
+            id: params.id,
+            action: 'update',
+            patch,
+            ...(reqSrc.expectedUpdatedAt ? { expectedUpdatedAt: reqSrc.expectedUpdatedAt } : {}),
+          };
+        }
       } else if (body?.action === 'delete') {
         requestObj = {
           id: params.id,

@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
 import '../theme/grassbag_glass.dart';
+import '../theme/grassbag_ios27_primitives.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
 import '../ui/sdui/sdui_renderer.dart';
@@ -18,6 +19,8 @@ import 'gb_rich_components.dart';
 import 'mini_app_floating_capsule.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
+import 'mini_app_theme.dart';
+import 'scripting_navigation_shell.dart';
 import 'scripting_runtime.dart';
 import 'scripting_webview_bridge.dart';
 import 'ui_backend.dart';
@@ -79,7 +82,9 @@ class ScriptingVNodeRenderer extends StatefulWidget {
       'Map',
     };
     if (fullScreenTags.contains(root.tag)) return true;
-    if (root.isFragment && root.children.length == 1 && root.children.first is ScriptingVNode) {
+    if ((root.isFragment || root.tag == 'ThemeProvider') &&
+        root.children.length == 1 &&
+        root.children.first is ScriptingVNode) {
       return prefersFullBleedViewport(root.children.first as ScriptingVNode);
     }
     return false;
@@ -91,10 +96,17 @@ class ScriptingVNodeRenderer extends StatefulWidget {
 
 class _ScriptingVNodeRendererState extends State<ScriptingVNodeRenderer> {
   final List<_NavPushedRoute> _navStack = <_NavPushedRoute>[];
+  int _nextRouteSeq = 0;
 
   void _pushDestination(String title, ScriptingVNode dest) {
     setState(() {
-      _navStack.add(_NavPushedRoute(title: title, node: dest));
+      _navStack.add(
+        _NavPushedRoute(
+          id: 'r-${++_nextRouteSeq}',
+          title: title,
+          node: dest,
+        ),
+      );
     });
     GbMiniAppFloatingOverlay.requestAvoidanceRecheck(context);
   }
@@ -105,123 +117,58 @@ class _ScriptingVNodeRendererState extends State<ScriptingVNodeRenderer> {
     GbMiniAppFloatingOverlay.requestAvoidanceRecheck(context);
   }
 
+  String _resolveRootTitle(ScriptingVNode root, {int depth = 3}) {
+    final direct = root.props['navigationTitle']?.toString().trim();
+    if (direct != null && direct.isNotEmpty) return direct;
+    if (depth <= 0) return '返回';
+    for (final child in root.children) {
+      if (child is ScriptingVNode) {
+        final found = _resolveRootTitle(child, depth: depth - 1);
+        if (found != '返回') return found;
+      }
+    }
+    return '返回';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final activeNode = _navStack.isNotEmpty ? _navStack.last.node : widget.node;
-    final t = GrassBagTokens.of(context);
-    final inner = _ScNodeWidget(
-      node: activeNode,
-      engine: widget.engine,
+    final rootTitle = _resolveRootTitle(widget.node);
+    return ScriptingNestedNavHost(
+      rootTitle: rootTitle,
       tier: widget.tier,
-      onPushRoute: _pushDestination,
-      onCopied: widget.onCopied,
-    );
-
-    if (_navStack.isEmpty) return inner;
-
-    return LayoutBuilder(
-      builder: (ctx, box) {
-        final topPad = MediaQuery.paddingOf(ctx).top;
-        final isMac = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-        final leftInset = (box.hasBoundedHeight && isMac && topPad < 12) ? 74.0 : 8.0;
-        final headerBar = Container(
-          padding: EdgeInsets.fromLTRB(leftInset, box.hasBoundedHeight ? topPad + 6 : 4, 12, 8),
-          decoration: BoxDecoration(
-            color: t.isDark
-                ? const Color(0xD4101520)
-                : Colors.white.withValues(alpha: 0.80),
-            border: Border(bottom: BorderSide(color: t.sep.withValues(alpha: 0.55), width: 0.5)),
-          ),
-          child: SizedBox(
-            height: 36,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GrassBagSpringTap(
-                      haptic: true,
-                      onTap: _popDestination,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(CupertinoIcons.chevron_back, size: 20, color: t.primary),
-                            const SizedBox(width: 1),
-                            Text(
-                              '返回',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w500,
-                                letterSpacing: -0.2,
-                                color: t.primary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 76),
-                  child: Text(
-                    _navStack.last.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: -0.25,
-                      color: t.text,
-                    ),
-                  ),
-                ),
-              ],
+      onPop: _popDestination,
+      rootBuilder: (ctx) => _ScNodeWidget(
+        node: widget.node,
+        engine: widget.engine,
+        tier: widget.tier,
+        onPushRoute: _pushDestination,
+        onCopied: widget.onCopied,
+      ),
+      entries: [
+        for (final pushed in _navStack)
+          ScriptingNavEntry(
+            id: pushed.id,
+            title: pushed.title,
+            builder: (ctx) => _ScNodeWidget(
+              node: pushed.node,
+              engine: widget.engine,
+              tier: widget.tier,
+              onPushRoute: _pushDestination,
+              onCopied: widget.onCopied,
             ),
           ),
-        );
-        final header = GbMiniAppAvoidanceRegion(
-          weight: 3.8,
-          label: 'pushed_nav_bar',
-          child: widget.tier == GrassBagGlassTier.solid
-              ? headerBar
-              : ClipRect(
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-                    child: headerBar,
-                  ),
-                ),
-        );
-        if (box.hasBoundedHeight) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              header,
-              Expanded(child: inner),
-            ],
-          );
-        }
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            header,
-            const SizedBox(height: 8),
-            inner,
-          ],
-        );
-      },
+      ],
     );
   }
 }
 
 class _NavPushedRoute {
-  const _NavPushedRoute({required this.title, required this.node});
+  const _NavPushedRoute({
+    required this.id,
+    required this.title,
+    required this.node,
+  });
+  final String id;
   final String title;
   final ScriptingVNode node;
 }
@@ -362,10 +309,10 @@ class _ScNodeWidget extends StatelessWidget {
     final placeholder = (searchCfg['prompt'] ?? searchCfg['placeholder'] ?? '搜索…').toString();
     final onChangedCb = searchCfg['onChanged'] ?? searchCfg['onChange'];
     final onSubmitCb = searchCfg['onSubmit'] ?? searchCfg['onSubmitted'];
-    return GrassBagUiAdapter.of(context).buildSearchBar(
-      context,
+    return _ScIos27SearchBar(
       value: strVal,
       placeholder: placeholder,
+      tier: tier,
       onChanged: (v) {
         obs?.setValue(v);
         if (onChangedCb != null) _fire(onChangedCb, [v]);
@@ -430,6 +377,8 @@ class _ScNodeWidget extends StatelessWidget {
           : _buildVStack(context, t, spacing: 8, fg: effectiveFg);
     } else {
       switch (node.tag) {
+        case 'ThemeProvider':
+          core = _buildThemeProvider(context, t, effectiveFg);
         case 'Navigation' || 'NavigationStack' || 'NavigationView':
           core = _buildNavigationStack(context, t, effectiveFg);
         case 'NavigationSplitView':
@@ -590,7 +539,7 @@ class _ScNodeWidget extends StatelessWidget {
           core = Divider(height: 1, thickness: 0.7, color: t.sep);
         case 'Menu':
           core = _buildMenu(context, t, backend);
-        case 'ContentUnavailableView':
+        case 'ContentUnavailableView' || 'EmptyState':
           core = _buildEmptyView(context, backend);
         case 'WebView':
           core = _buildWebView(context, backend);
@@ -659,19 +608,9 @@ class _ScNodeWidget extends StatelessWidget {
         case 'HeroCard':
           core = _buildHeroCard(context, t, backend);
         case 'MetricCard':
-          core = backend.buildMetric(
-            context,
-            label: (props['label'] ?? props['title'] ?? '').toString(),
-            value: (props['value'] ?? _collectText(node.children)).toString(),
-            delta: props['delta']?.toString() ?? props['hint']?.toString(),
-            tone: _asTone(props['tone'], fallback: GbSemanticTone.accent),
-          );
+          core = _buildMetricCard(context, t, backend);
         case 'Badge':
-          core = backend.buildBadge(
-            context,
-            label: (props['label'] ?? props['title'] ?? _collectText(node.children)).toString(),
-            tone: _asTone(props['tone'], fallback: GbSemanticTone.accent),
-          );
+          core = _buildBadge(context, backend);
         case 'AlertBanner':
           core = backend.buildAlert(
             context,
@@ -726,6 +665,8 @@ class _ScNodeWidget extends StatelessWidget {
             text: (props['text'] ?? _collectText(node.children)).toString(),
             title: (props['title'] ?? '语音朗读').toString(),
           );
+        case 'Chip':
+          core = _buildSingleChip(context, t);
         case 'Chips':
           core = _buildChips(context, backend);
         case 'KvList':
@@ -742,17 +683,135 @@ class _ScNodeWidget extends StatelessWidget {
   }
 
   // ---------------------------------------------------------------------------
-  // Layout & Navigation Primitives
+  // ---------------------------------------------------------------------------
+  // ThemeProvider -> MiniAppThemeScope bridge & Layout / Navigation Primitives
   // ---------------------------------------------------------------------------
 
+  Widget _buildThemeProvider(
+    BuildContext context,
+    GrassBagTokens t,
+    Color? fg,
+  ) {
+    final parentTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final rawMap = <String, dynamic>{};
+    void absorb(Object? source) {
+      if (source is! Map) return;
+      for (final entry in source.entries) {
+        rawMap[entry.key.toString()] = entry.value;
+      }
+    }
+
+    absorb(props['value']);
+    absorb(props['theme']);
+    const directKeys = <String>[
+      'preset',
+      'surfaceStyle',
+      'colorScheme',
+      'accentColor',
+      'accent',
+      'glassBlur',
+      'glassOpacity',
+      'radiusScale',
+      'typographyScale',
+      'density',
+      'fontFamily',
+      'allowUserOverride',
+      'lightPalette',
+      'darkPalette',
+      'background',
+    ];
+    for (final k in directKeys) {
+      if (props.containsKey(k) && props[k] != null) {
+        rawMap[k] = props[k];
+      }
+    }
+
+    final overrideConfig = rawMap.isEmpty
+        ? null
+        : MiniAppThemeConfig.tryParse(rawMap);
+    final explicitReduceMotion = props['reduceMotion'] ??
+        props['reducedMotion'] ??
+        rawMap['reduceMotion'] ??
+        rawMap['reducedMotion'];
+    final effectiveReduceMotion = explicitReduceMotion != null
+        ? _asBool(explicitReduceMotion, fallback: parentTheme.reduceMotion)
+        : parentTheme.reduceMotion;
+
+    final switchedPreset = overrideConfig != null &&
+        rawMap.containsKey('preset') &&
+        overrideConfig.preset != parentTheme.preset;
+    final baseConfig = switchedPreset
+        ? MiniAppThemeConfig(
+            preset: overrideConfig.preset,
+            colorScheme: parentTheme.isDark
+                ? MiniAppColorSchemePreference.dark
+                : MiniAppColorSchemePreference.light,
+            density: parentTheme.density,
+            allowUserOverride: parentTheme.allowUserOverride,
+          )
+        : MiniAppThemeConfig(
+            preset: parentTheme.preset,
+            surfaceStyle: parentTheme.requestedSurfaceStyle,
+            colorScheme: parentTheme.isDark
+                ? MiniAppColorSchemePreference.dark
+                : MiniAppColorSchemePreference.light,
+            accentColor:
+                MiniAppThemeColorUtils.toCssColor(parentTheme.colors.primary),
+            glassBlur: parentTheme.surface.glassBlur,
+            glassOpacity: parentTheme.surface.glassOpacity,
+            radiusScale: parentTheme.radiusScale,
+            typographyScale: parentTheme.typographyScale,
+            density: parentTheme.density,
+            fontFamily: parentTheme.fontFamily,
+            allowUserOverride: parentTheme.allowUserOverride,
+          );
+
+    final derivedTheme = MiniAppThemeResolver.resolve(
+      config: baseConfig,
+      runtimeOverride: overrideConfig,
+      hostBrightness: parentTheme.brightness,
+      hostTokens: Theme.of(context).extension<GrassBagTokens>(),
+      hostGlassTier: tier,
+      highContrast: parentTheme.highContrast,
+      reduceTransparency: parentTheme.reduceTransparency,
+      reduceMotion: effectiveReduceMotion,
+    );
+
+    final kids = [
+      for (final c in node.children)
+        if (c != null && c is! bool) c,
+    ];
+    Widget inner = kids.length == 1
+        ? _renderChild(kids.first, fg: fg)
+        : _buildVStack(context, t, spacing: 8, fg: fg);
+
+    if (derivedTheme.isDark != t.isDark) {
+      final forcedTokens = GrassBagTokens.resolve(
+        t.accent,
+        derivedTheme.brightness,
+        highContrast: derivedTheme.highContrast,
+      );
+      inner = Theme(
+        data: forcedTokens.toMaterialTheme(),
+        child: inner,
+      );
+    }
+
+    return MiniAppThemeScope(
+      theme: derivedTheme,
+      child: inner,
+    );
+  }
+
   Widget _buildNavigationStack(BuildContext context, GrassBagTokens t, Color? fg) {
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
     final navTitle = props['navigationTitle']?.toString() ??
         _findDescendantProp(node.children, 'navigationTitle')?.toString();
-    final displayMode = (props['navigationBarTitleDisplayMode'] ??
-            _findDescendantProp(node.children, 'navigationBarTitleDisplayMode') ??
-            'large')
-        .toString()
-        .toLowerCase();
+    final displayMode = ScriptingNavTitleDisplayMode.parse(
+      props['navigationBarTitleDisplayMode'] ??
+          _findDescendantProp(node.children, 'navigationBarTitleDisplayMode') ??
+          'large',
+    );
     final navHidden = _asBool(props['navigationBarHidden']) ||
         _asBool(_findDescendantProp(node.children, 'navigationBarHidden')) ||
         (props['toolbarVisibility']?.toString().toLowerCase() == 'hidden');
@@ -772,7 +831,6 @@ class _ScNodeWidget extends StatelessWidget {
             principalItems.isNotEmpty ||
             directToolbar != null);
 
-    // Check if the single child is a full-bleed ZStack backdrop (like Emby's WelcomeHome / LibraryHome)
     final validChildren = [
       for (final c in node.children)
         if (c != null && c is! bool) c,
@@ -780,6 +838,28 @@ class _ScNodeWidget extends StatelessWidget {
     final singleZStack = validChildren.length == 1 &&
         validChildren.first is ScriptingVNode &&
         (validChildren.first as ScriptingVNode).tag == 'ZStack';
+
+    final leadingWidgets = <Widget>[
+      for (final item in leadingItems)
+        _renderToolbarItem(context, t, item, fg: fg),
+    ];
+    final trailingWidgets = <Widget>[
+      for (final item in trailingItems)
+        _renderToolbarItem(context, t, item, fg: fg),
+      if (directToolbar != null)
+        _renderChild(directToolbar, fg: fg, inHorizontal: true),
+    ];
+    final Widget? principalWidget = principalItems.isNotEmpty
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final p in principalItems)
+                _renderToolbarItem(context, t, p, fg: fg),
+            ],
+          )
+        : null;
+    final Widget? searchBarWidget =
+        searchCfg is Map ? _buildSearchBarFromConfig(context, searchCfg) : null;
 
     Widget buildBody() {
       final hoistSearch = searchCfg is Map;
@@ -789,275 +869,59 @@ class _ScNodeWidget extends StatelessWidget {
       return _buildVStack(context, t, spacing: 12, fg: fg);
     }
 
-    Widget? buildNavBar(bool bounded, bool translucentOverBackdrop) {
-      if (!hasNavBar && searchCfg is! Map) return null;
-      final isInline = displayMode == 'inline';
-      final topInset = bounded ? MediaQuery.paddingOf(context).top : 0.0;
-      final isMac = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-      final leftPad = (bounded && isMac && topInset < 12) ? 78.0 : 16.0;
-      final navBg = translucentOverBackdrop
-          ? Colors.transparent
-          : (t.isDark ? const Color(0xD40F141E) : Colors.white.withValues(alpha: 0.78));
-
-      final hasLeading = leadingItems.isNotEmpty;
-      final hasTrailing = trailingItems.isNotEmpty || directToolbar != null;
-      final hasTitle = navTitle != null && navTitle.trim().isNotEmpty;
-      // On real iOS, a Large Title nav bar with leading items or 2+ trailing items uses
-      // a crisp 2-row hierarchy (top toolbar row + unobstructed 30pt Large Title below)!
-      final useTwoRowLarge = !isInline &&
-          hasTitle &&
-          (hasLeading || trailingItems.length >= 2 || (hasTrailing && navTitle.trim().length >= 5));
-
-      // Tag ONLY actual leading items, title text, and trailing items (not the full-width bar)
-      // so when top-right is empty, the floating capsule docks naturally in the empty nav corner!
-      final barContainer = Container(
-        decoration: BoxDecoration(
-          color: navBg,
-          border: translucentOverBackdrop
-              ? null
-              : Border(bottom: BorderSide(color: t.sep.withValues(alpha: 0.50), width: 0.5)),
-        ),
-        padding: EdgeInsets.fromLTRB(
-          leftPad,
-          bounded ? (topInset + (isMac ? 10.0 : 8.0)) : 4.0,
-          16.0,
-          hasNavBar ? (isInline ? 8.0 : 10.0) : 4.0,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (hasNavBar)
-              isInline
-                  ? SizedBox(
-                      height: 36,
-                      child: Row(
-                        children: [
-                          if (hasLeading)
-                            GbMiniAppAvoidanceRegion(
-                              weight: 3.8,
-                              label: 'nav_leading',
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  for (var i = 0; i < leadingItems.length; i++) ...[
-                                    if (i > 0) const SizedBox(width: 6),
-                                    _renderToolbarItem(context, t, leadingItems[i], fg: fg),
-                                  ],
-                                ],
-                              ),
-                            )
-                          else if (hasTrailing)
-                            const SizedBox(width: 40),
-                          Expanded(
-                            child: Center(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
-                                child: principalItems.isNotEmpty
-                                    ? GbMiniAppAvoidanceRegion(
-                                        weight: 3.2,
-                                        label: 'nav_principal',
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            for (final p in principalItems)
-                                              _renderToolbarItem(context, t, p, fg: fg),
-                                          ],
-                                        ),
-                                      )
-                                    : (hasTitle
-                                        ? GbMiniAppAvoidanceRegion(
-                                            weight: 3.0,
-                                            label: 'nav_title',
-                                            child: Text(
-                                              navTitle.trim(),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              textAlign: TextAlign.center,
-                                              style: TextStyle(
-                                                fontSize: 17,
-                                                fontWeight: FontWeight.w600,
-                                                letterSpacing: -0.25,
-                                                color: t.text,
-                                              ),
-                                            ),
-                                          )
-                                        : const SizedBox.shrink()),
-                              ),
-                            ),
-                          ),
-                          if (hasTrailing)
-                            GbMiniAppAvoidanceRegion(
-                              weight: 4.5,
-                              label: 'nav_trailing',
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  for (var i = 0; i < trailingItems.length; i++) ...[
-                                    if (i > 0) const SizedBox(width: 6),
-                                    _renderToolbarItem(context, t, trailingItems[i], fg: fg),
-                                  ],
-                                  if (directToolbar != null)
-                                    _renderChild(directToolbar, fg: fg, inHorizontal: true),
-                                ],
-                              ),
-                            )
-                          else if (hasLeading)
-                            const SizedBox(width: 40),
-                        ],
-                      ),
-                    )
-                  : (useTwoRowLarge
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            SizedBox(
-                              height: 34,
-                              child: Row(
-                                children: [
-                                  GbMiniAppAvoidanceRegion(
-                                    weight: 3.8,
-                                    label: 'nav_leading',
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        for (var i = 0; i < leadingItems.length; i++) ...[
-                                          if (i > 0) const SizedBox(width: 6),
-                                          _renderToolbarItem(context, t, leadingItems[i], fg: fg),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                  const Spacer(),
-                                  if (hasTrailing)
-                                    GbMiniAppAvoidanceRegion(
-                                      weight: 4.2,
-                                      label: 'nav_trailing',
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          for (var i = 0; i < trailingItems.length; i++) ...[
-                                            if (i > 0) const SizedBox(width: 6),
-                                            _renderToolbarItem(context, t, trailingItems[i], fg: fg),
-                                          ],
-                                          if (directToolbar != null)
-                                            _renderChild(directToolbar, fg: fg, inHorizontal: true),
-                                        ],
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            GbMiniAppAvoidanceRegion(
-                              weight: 3.0,
-                              label: 'nav_title',
-                              child: Text(
-                                navTitle.trim(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 30,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: -0.65,
-                                  height: 1.15,
-                                  color: t.text,
-                                ),
-                              ),
-                            ),
-                          ],
-                        )
-                      : Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            if (hasTitle)
-                              Flexible(
-                                child: GbMiniAppAvoidanceRegion(
-                                  weight: 3.0,
-                                  label: 'nav_title',
-                                  child: Text(
-                                    navTitle.trim(),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 28,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -0.6,
-                                      height: 1.15,
-                                      color: t.text,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            const Spacer(),
-                            if (hasTrailing) ...[
-                              const SizedBox(width: 8),
-                              GbMiniAppAvoidanceRegion(
-                                weight: 4.2,
-                                label: 'nav_trailing',
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    for (var i = 0; i < trailingItems.length; i++) ...[
-                                      if (i > 0) const SizedBox(width: 6),
-                                      _renderToolbarItem(context, t, trailingItems[i], fg: fg),
-                                    ],
-                                    if (directToolbar != null)
-                                      _renderChild(directToolbar, fg: fg, inHorizontal: true),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ],
-                        )),
-            if (searchCfg is Map)
-              Padding(
-                padding: EdgeInsets.only(top: hasNavBar ? 8 : 0),
-                child: GbMiniAppAvoidanceRegion(
-                  weight: 2.5,
-                  label: 'nav_search',
-                  child: _buildSearchBarFromConfig(context, searchCfg),
-                ),
-              ),
-          ],
-        ),
-      );
-
-      if (translucentOverBackdrop || tier == GrassBagGlassTier.solid) {
-        return barContainer;
-      }
-      return ClipRect(
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-          child: barContainer,
-        ),
-      );
-    }
-
     final botSafeInset = MediaQuery.paddingOf(context).bottom;
-    final Widget? bottomBarWidget = bottomBarItems.isNotEmpty
-        ? GbMiniAppAvoidanceRegion(
-            weight: 3.5,
-            label: 'nav_bottom_bar',
-            child: ClipRect(
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-                child: Container(
-                  padding: EdgeInsets.fromLTRB(16, 8, 16, math.max(10.0, botSafeInset + 6.0)),
-                  decoration: BoxDecoration(
-                    color: t.isDark ? const Color(0xDC101520) : Colors.white.withValues(alpha: 0.84),
-                    border: Border(top: BorderSide(color: t.sep.withValues(alpha: 0.55), width: 0.5)),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      for (final b in bottomBarItems) _renderToolbarItem(context, t, b, fg: fg),
-                    ],
-                  ),
+    final usesBottomGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
+    final bottomBarContainer = bottomBarItems.isNotEmpty
+        ? Container(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              8,
+              16,
+              math.max(10.0, botSafeInset + 6.0),
+            ),
+            decoration: BoxDecoration(
+              color: usesBottomGlass
+                  ? miniAppShellGlassTint(
+                      shellTheme,
+                      lightAlphaScale: 0.84,
+                      darkAlphaScale: 0.84,
+                      minAlpha: 0.58,
+                      maxAlpha: 0.86,
+                    )
+                  : shellTheme.colors.surfaceSolid,
+              border: Border(
+                top: BorderSide(
+                  color: shellTheme.highContrast
+                      ? shellTheme.colors.borderStrong
+                      : shellTheme.colors.border,
+                  width: shellTheme.surface.borderWidth,
                 ),
               ),
             ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                for (final b in bottomBarItems)
+                  _renderToolbarItem(context, t, b, fg: fg),
+              ],
+            ),
+          )
+        : null;
+    final Widget? bottomBarWidget = bottomBarContainer != null
+        ? GbMiniAppAvoidanceRegion(
+            weight: 3.5,
+            label: 'nav_bottom_bar',
+            child: usesBottomGlass
+                ? ClipRect(
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(
+                        sigmaX: shellTheme.surface.glassBlur.clamp(16.0, 24.0),
+                        sigmaY: shellTheme.surface.glassBlur.clamp(16.0, 24.0),
+                      ),
+                      child: bottomBarContainer,
+                    ),
+                  )
+                : bottomBarContainer,
           )
         : null;
 
@@ -1065,7 +929,7 @@ class _ScNodeWidget extends StatelessWidget {
         validChildren.first is ScriptingVNode &&
         _childOwnsScrollOrFullBleed(validChildren.first as ScriptingVNode);
 
-    if (!hasNavBar && searchCfg is! Map && bottomBarWidget == null && singleOwnsScroll) {
+    if (!hasNavBar && searchBarWidget == null && bottomBarWidget == null && singleOwnsScroll) {
       return buildBody();
     }
 
@@ -1074,7 +938,6 @@ class _ScNodeWidget extends StatelessWidget {
         final bounded = box.hasBoundedHeight;
         final body = buildBody();
         if (bounded && singleZStack) {
-          // Overlay transparent Navigation Bar on top of the ZStack backdrop (like native iOS SwiftUI!)
           final znode = validChildren.first as ScriptingVNode;
           final zKids = [
             for (final c in znode.children)
@@ -1090,74 +953,105 @@ class _ScNodeWidget extends StatelessWidget {
             }
           }
           if (backdrops.isNotEmpty) {
-            final navBar = buildNavBar(true, true);
+            final fgContent = fgKids.length == 1
+                ? fgKids.first
+                : Stack(
+                    fit: StackFit.passthrough,
+                    alignment: _parseAlignment(znode.props['alignment']),
+                    children: fgKids,
+                  );
             return Stack(
               fit: StackFit.expand,
               children: [
                 ...backdrops,
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (navBar != null) navBar,
-                    Expanded(
-                      child: fgKids.length == 1
-                          ? fgKids.first
-                          : Stack(
-                              fit: StackFit.passthrough,
-                              alignment: _parseAlignment(znode.props['alignment']),
-                              children: fgKids,
-                            ),
-                    ),
-                    if (bottomBarWidget != null) bottomBarWidget,
-                  ],
+                ScriptingCollapsibleNavBar(
+                  title: navTitle,
+                  displayMode: displayMode,
+                  leading: leadingWidgets,
+                  trailing: trailingWidgets,
+                  principal: principalWidget,
+                  searchBar: searchBarWidget,
+                  bottomBar: bottomBarWidget,
+                  tier: tier,
+                  hasNavBar: hasNavBar,
+                  bounded: true,
+                  translucentOverBackdrop: true,
+                  extendBodyBehindBar: false,
+                  child: fgContent,
                 ),
               ],
             );
           }
         }
 
-        final navBar = buildNavBar(bounded, false);
-        if (bounded) {
-          final ownsScroll = validChildren.length == 1 &&
-              validChildren.first is ScriptingVNode &&
-              _childOwnsScrollOrFullBleed(validChildren.first as ScriptingVNode);
-          final Widget boundedBody = ownsScroll
-              ? body
-              : SingleChildScrollView(
-                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    hasNavBar ? 12 : (MediaQuery.paddingOf(ctx).top + 14),
-                    16,
-                    28 + MediaQuery.paddingOf(ctx).bottom,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: box.maxWidth >= 760.0 ? 740.0 : double.infinity,
-                      ),
-                      child: body,
-                    ),
-                  ),
-                );
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (navBar != null) navBar,
-              Expanded(child: boundedBody),
-              if (bottomBarWidget != null) bottomBarWidget,
-            ],
+        if (!bounded) {
+          return ScriptingCollapsibleNavBar(
+            title: navTitle,
+            displayMode: displayMode,
+            leading: leadingWidgets,
+            trailing: trailingWidgets,
+            principal: principalWidget,
+            searchBar: searchBarWidget,
+            bottomBar: bottomBarWidget,
+            tier: tier,
+            hasNavBar: hasNavBar,
+            bounded: false,
+            extendBodyBehindBar: false,
+            child: body,
           );
         }
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (navBar != null) navBar,
-            body,
-            if (bottomBarWidget != null) bottomBarWidget,
-          ],
+
+        if (singleOwnsScroll) {
+          return ScriptingCollapsibleNavBar(
+            title: navTitle,
+            displayMode: displayMode,
+            leading: leadingWidgets,
+            trailing: trailingWidgets,
+            principal: principalWidget,
+            searchBar: searchBarWidget,
+            bottomBar: bottomBarWidget,
+            tier: tier,
+            hasNavBar: hasNavBar,
+            bounded: true,
+            extendBodyBehindBar: false,
+            child: body,
+          );
+        }
+
+        return ScriptingCollapsibleNavBar(
+          title: navTitle,
+          displayMode: displayMode,
+          leading: leadingWidgets,
+          trailing: trailingWidgets,
+          principal: principalWidget,
+          searchBar: searchBarWidget,
+          bottomBar: bottomBarWidget,
+          tier: tier,
+          hasNavBar: hasNavBar,
+          bounded: true,
+          extendBodyBehindBar: true,
+          bodyBuilder: (scrollCtx, topReserved) => SingleChildScrollView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              hasNavBar
+                  ? topReserved + 8.0
+                  : (MediaQuery.paddingOf(scrollCtx).top + 14.0),
+              16,
+              28 + MediaQuery.paddingOf(scrollCtx).bottom,
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: box.maxWidth >= 760.0 ? 740.0 : double.infinity,
+                ),
+                child: body,
+              ),
+            ),
+          ),
         );
       },
     );
@@ -1231,8 +1125,48 @@ class _ScNodeWidget extends StatelessWidget {
       final color = isDestructive ? t.err : (explicitTint ?? fg ?? t.primary);
       final prominentFg = color == t.primary
           ? t.onPrimary
-          : (color.computeLuminance() > 0.42 ? const Color(0xFF0A1420) : Colors.white);
+          : MiniAppThemeColorUtils.accessibleOnColor(color);
       final iconOnly = sysImg != null && sysImg.isNotEmpty && label.isEmpty;
+      final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+      if (iconOnly && !isProminent) {
+        return GbMiniAppAvoidanceRegion(
+          weight: 3.0,
+          label: 'toolbar_btn',
+          child: ScriptingIos27GlassCircleButton(
+            icon: GrassBagUiAdapter.resolveIcon(sysImg),
+            size: 36,
+            iconSize: 16.5,
+            iconColor: color,
+            tier: tier,
+            theme: shellTheme,
+            onTap: () => _fire(cb),
+          ),
+        );
+      }
+      final Widget pillBody = Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (sysImg != null && sysImg.isNotEmpty) ...[
+            Icon(
+              GrassBagUiAdapter.resolveIcon(sysImg),
+              size: iconOnly ? 16 : 14.5,
+              color: isProminent ? prominentFg : color,
+            ),
+            if (label.isNotEmpty) const SizedBox(width: 5),
+          ],
+          if (label.isNotEmpty)
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.15,
+                color: isProminent ? prominentFg : color,
+              ),
+            ),
+        ],
+      );
       return GbMiniAppAvoidanceRegion(
         weight: 3.0,
         label: 'toolbar_btn',
@@ -1240,60 +1174,33 @@ class _ScNodeWidget extends StatelessWidget {
           cursor: SystemMouseCursors.click,
           child: GrassBagSpringTap(
             haptic: true,
+            pressedScale: 0.94,
             onTap: () => _fire(cb),
-            child: Container(
-              height: 32,
-              constraints: BoxConstraints(minWidth: iconOnly ? 32 : 0),
-              padding: EdgeInsets.symmetric(horizontal: iconOnly ? 7 : 12),
-              decoration: ShapeDecoration(
-                color: isProminent
-                    ? color
-                    : (t.isDark
-                        ? Colors.white.withValues(alpha: 0.11)
-                        : Colors.black.withValues(alpha: 0.055)),
-                shape: iconOnly
-                    ? CircleBorder(
-                        side: BorderSide(
-                          color: t.isDark
-                              ? Colors.white.withValues(alpha: 0.13)
-                              : Colors.black.withValues(alpha: 0.06),
-                          width: 0.5,
-                        ),
-                      )
-                    : StadiumBorder(
-                        side: BorderSide(
-                          color: t.isDark
-                              ? Colors.white.withValues(alpha: 0.13)
-                              : Colors.black.withValues(alpha: 0.06),
-                          width: 0.5,
-                        ),
-                      ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  if (sysImg != null && sysImg.isNotEmpty) ...[
-                    Icon(
-                      GrassBagUiAdapter.resolveIcon(sysImg),
-                      size: iconOnly ? 16 : 14.5,
-                      color: isProminent ? prominentFg : color,
+            child: isProminent
+                ? Container(
+                    height: 36,
+                    constraints: BoxConstraints(minWidth: iconOnly ? 36 : 0),
+                    padding: EdgeInsets.symmetric(horizontal: iconOnly ? 8 : 14),
+                    decoration: ShapeDecoration(
+                      color: color,
+                      shape: iconOnly ? const CircleBorder() : const StadiumBorder(),
                     ),
-                    if (label.isNotEmpty) const SizedBox(width: 5),
-                  ],
-                  if (label.isNotEmpty)
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.15,
-                        color: isProminent ? prominentFg : color,
-                      ),
-                    ),
-                ],
-              ),
-            ),
+                    child: pillBody,
+                  )
+                : ScriptingIos27GlassSurface(
+                    theme: shellTheme,
+                    tier: tier,
+                    isPill: true,
+                    height: 36,
+                    blurSigma: 22.0,
+                    lightTopAlpha: 0.74,
+                    lightBottomAlpha: 0.56,
+                    darkTopAlpha: 0.62,
+                    darkBottomAlpha: 0.48,
+                    padding: const EdgeInsets.symmetric(horizontal: 13),
+                    alignment: Alignment.center,
+                    child: pillBody,
+                  ),
           ),
         ),
       );
@@ -1417,11 +1324,11 @@ class _ScNodeWidget extends StatelessWidget {
       child: backend.buildListTile(
         context,
         leading: iconName != null && iconName.isNotEmpty
-            ? GrassBagSquircleIcon(
+            ? GrassBagFrostedIconBadge(
                 icon: GrassBagUiAdapter.resolveIcon(iconName),
-                color: GrassBagUiAdapter.resolveColor(props['tint'] ?? props['color'], t) ?? t.primary,
-                size: 32,
-                iconSize: 16,
+                accent: GrassBagUiAdapter.resolveColor(props['tint'] ?? props['color'], t) ?? t.primary,
+                size: 34,
+                iconSize: 16.5,
               )
             : null,
         title: title.isNotEmpty ? title : '查看详情',
@@ -2044,9 +1951,10 @@ class _ScNodeWidget extends StatelessWidget {
           ),
         );
       } else {
+        final iosStyle = GrassBagIos27Style.of(context);
         widgets.add(
-          GrassBagCard(
-            borderRadius: 20,
+          GrassBagNeutralGlassCard(
+            borderRadius: iosStyle.scaleRadius(20.0),
             padding: const EdgeInsets.symmetric(vertical: 2),
             child: col,
           ),
@@ -2145,10 +2053,11 @@ class _ScNodeWidget extends StatelessWidget {
     GbUiRenderBackend backend,
     Color? fg,
   ) {
+    final iosStyle = GrassBagIos27Style.of(context);
     final header = props['header'] ?? props['title'];
     final footer = props['footer'] ?? props['subtitle'];
     final hideSep = (props['listRowSeparator'] ?? '').toString().toLowerCase() == 'hidden';
-    final sepTint = GrassBagUiAdapter.resolveColor(props['listRowSeparatorTint'], t) ?? t.sep;
+    final sepTint = GrassBagUiAdapter.resolveColor(props['listRowSeparatorTint'], t) ?? iosStyle.border;
     final validRaw = [
       for (final c in node.children)
         if (c != null && c is! bool) c,
@@ -2168,23 +2077,24 @@ class _ScNodeWidget extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
             child: header is ScriptingVNode
-                ? _renderChild(header, fg: t.text2)
+                ? _renderChild(header, fg: iosStyle.textSecondary)
                 : Text(
                     header.toString(),
-                    style: TextStyle(
+                    style: iosStyle.textStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
                       letterSpacing: 0.1,
-                      color: t.text3,
+                      color: iosStyle.textMuted,
                     ),
                   ),
           ),
         if (singleDisclosure)
           children.first
         else
-          backend.buildCard(
-            context,
-            borderRadius: _asDouble(props['cornerRadius']) ?? 20.0,
+          GrassBagNeutralGlassCard(
+            borderRadius: iosStyle.scaleRadius(
+              _asDouble(props['cornerRadius']) ?? 20.0,
+            ),
             padding: const EdgeInsets.symmetric(vertical: 2),
             child: GbGroupedCardScope(
               child: Column(
@@ -2194,8 +2104,8 @@ class _ScNodeWidget extends StatelessWidget {
                   for (var i = 0; i < children.length; i++) ...[
                     if (i > 0 && !hideSep)
                       Divider(
-                        height: 0.5,
-                        thickness: 0.5,
+                        height: iosStyle.borderWidth,
+                        thickness: iosStyle.borderWidth,
                         indent: 16,
                         color: sepTint,
                       ),
@@ -2212,10 +2122,14 @@ class _ScNodeWidget extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
             child: footer is ScriptingVNode
-                ? _renderChild(footer, fg: t.text3)
+                ? _renderChild(footer, fg: iosStyle.textMuted)
                 : Text(
                     footer.toString(),
-                    style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
+                    style: iosStyle.textStyle(
+                      fontSize: 12,
+                      height: 1.4,
+                      color: iosStyle.textMuted,
+                    ),
                   ),
           ),
       ],
@@ -2732,28 +2646,34 @@ class _ScNodeWidget extends StatelessWidget {
     final tint = GrassBagUiAdapter.resolveColor(props['tint'] ?? props['accentColor'], t);
     final accentColor = isDestructive ? t.err : (tint ?? t.primary);
 
+    final iosStyle = GrassBagIos27Style.of(context);
     final controlSize = (props['controlSize'] ?? '').toString().trim().toLowerCase();
     final double resolvedHeight = _asDouble(props['height']) ??
         switch (controlSize) {
-          'mini' => 28.0,
-          'small' => 33.0,
-          'large' => 46.0,
-          'extralarge' => 52.0,
-          _ => 38.0,
+          'mini' => 30.0,
+          'small' => 36.0,
+          'large' => 44.0,
+          'extralarge' => 44.0,
+          _ => 40.0,
         };
     final double fontSize = switch (controlSize) {
-      'mini' => 12.0,
-      'small' => 13.5,
-      'large' || 'extralarge' => 16.0,
-      _ => 15.0,
+      'mini' => 12.2,
+      'small' => 13.2,
+      'large' || 'extralarge' => 15.0,
+      _ => 14.0,
     };
 
     final borderShapeRaw = (props['buttonBorderShape'] ?? '').toString().trim().toLowerCase();
+    final defaultCtrlRad = iosStyle.controlRadius();
     final ShapeBorder btnShape = switch (borderShapeRaw) {
       'roundedrectangle' || 'rounded' =>
         RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(11)),
       'circle' => const CircleBorder(),
-      _ => const StadiumBorder(),
+      _ => defaultCtrlRad >= 900.0
+          ? const StadiumBorder()
+          : RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(defaultCtrlRad),
+            ),
     };
 
     // Custom child layout button (e.g. <Button action={...}><HStack>...</HStack></Button>)
@@ -2816,7 +2736,7 @@ class _ScNodeWidget extends StatelessWidget {
     // Authentic iOS SwiftUI `borderless` / `plain` / `automatic` (inside Settings List/Section row!)
     final isBorderless = style == 'borderless' ||
         style == 'plain' ||
-        style == 'ghost' ||
+        (style == 'ghost' && inCard) ||
         (style.isEmpty && inCard && !expanded);
     if (isBorderless) {
       final textColor = style == 'plain' ? (isDestructive ? t.err : (fg ?? t.text)) : accentColor;
@@ -2898,39 +2818,66 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // Authentic iOS SwiftUI `bordered` (`UIButton.Configuration.tinted()` soft tinted capsule)
+    // Authentic iOS 27 SwiftUI `bordered` (`UIButton.Configuration.tinted()` soft tinted capsule)
     if (style == 'bordered') {
+      final rimSide = BorderSide(
+        color: accentColor.withValues(alpha: iosStyle.isDark ? 0.30 : 0.22),
+        width: iosStyle.borderWidth,
+      );
+      final ShapeBorder borderedShape = switch (borderShapeRaw) {
+        'roundedrectangle' || 'rounded' => RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(11),
+            side: rimSide,
+          ),
+        'circle' => CircleBorder(side: rimSide),
+        _ => defaultCtrlRad >= 900.0
+            ? StadiumBorder(side: rimSide)
+            : RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(defaultCtrlRad),
+                side: rimSide,
+              ),
+      };
       return wrapInteractive(
         Container(
           height: resolvedHeight,
           width: isCircleShape ? resolvedHeight : null,
           padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
           decoration: ShapeDecoration(
-            color: accentColor.withValues(alpha: t.isDark ? 0.24 : 0.14),
-            shape: btnShape,
+            color: accentColor.withValues(alpha: iosStyle.isDark ? 0.20 : 0.12),
+            shape: borderedShape,
           ),
-          child: buildStyledBtnContent(accentColor),
+          child: buildStyledBtnContent(
+            iosStyle.isDark
+                ? Color.lerp(accentColor, Colors.white, 0.18)!
+                : accentColor,
+          ),
         ),
       );
     }
 
-    // Authentic iOS 26 SwiftUI `glass` / `glassProminent` Liquid Glass capsule button
+    // Authentic iOS 27 SwiftUI `glass` / `glassProminent` optical crystal Liquid Glass capsule
     if (style == 'glass' || style == 'glassprominent') {
       final prominent = style == 'glassprominent';
-      final fgCol = prominent ? Colors.white : accentColor;
+      final fgCol = prominent
+          ? MiniAppThemeColorUtils.accessibleOnColor(accentColor)
+          : (iosStyle.isDark
+              ? Color.lerp(accentColor, Colors.white, 0.18)!
+              : accentColor);
       return wrapInteractive(
-        GrassBagFresnelGlassSurface(
+        ScriptingIos27GlassSurface(
+          tier: tier,
           height: resolvedHeight,
           width: isCircleShape ? resolvedHeight : null,
           isPill: borderShapeRaw != 'roundedrectangle' && !isCircleShape,
           isCircle: isCircleShape,
-          borderRadius: 12,
-          paintTopSheen: true,
-          interactive: true,
+          borderRadius: BorderRadius.circular(12),
+          useBackdropFilter: false,
+          elevatedShadow: false,
           tintColor: prominent
-              ? accentColor.withValues(alpha: t.isDark ? 0.78 : 0.86)
-              : (tint?.withValues(alpha: t.isDark ? 0.22 : 0.14)),
+              ? accentColor.withValues(alpha: iosStyle.isDark ? 0.86 : 0.90)
+              : (tint?.withValues(alpha: iosStyle.isDark ? 0.20 : 0.12)),
           padding: EdgeInsets.symmetric(horizontal: btnHorizPad),
+          alignment: Alignment.center,
           child: buildStyledBtnContent(fgCol),
         ),
       );
@@ -2941,7 +2888,7 @@ class _ScNodeWidget extends StatelessWidget {
     if (isProminent && (tint != null || isDestructive || borderShapeRaw.isNotEmpty)) {
       final fgCol = accentColor == t.primary
           ? t.onPrimary
-          : (accentColor.computeLuminance() > 0.42 ? const Color(0xFF0A1420) : Colors.white);
+          : MiniAppThemeColorUtils.accessibleOnColor(accentColor);
       return wrapInteractive(
         Container(
           height: resolvedHeight,
@@ -2959,6 +2906,7 @@ class _ScNodeWidget extends StatelessWidget {
     final variant = switch (isDestructive ? 'danger' : style) {
       'borderedprominent' || 'primary' || 'prominent' => GbButtonVariant.primary,
       'danger' || 'destructive' => GbButtonVariant.danger,
+      'ghost' => GbButtonVariant.ghost,
       _ => GbButtonVariant.secondary,
     };
 
@@ -2970,10 +2918,10 @@ class _ScNodeWidget extends StatelessWidget {
           opacity: disabled ? 0.45 : 1.0,
           child: IgnorePointer(
             ignoring: disabled,
-            child: GrassBagGlassCircleButton(
+            child: ScriptingIos27GlassCircleButton(
               icon: resolvedIcon,
-              size: 34,
-              iconSize: 16,
+              size: resolvedHeight.clamp(34.0, 42.0),
+              iconSize: 16.5,
               tooltip: displayLabel,
               iconColor: accentColor,
               tier: tier,
@@ -3214,15 +3162,16 @@ class _ScNodeWidget extends StatelessWidget {
           );
 
     return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 38),
+      constraints: const BoxConstraints(minHeight: 40),
       child: Row(
         mainAxisSize: insideHorizontal ? MainAxisSize.min : MainAxisSize.max,
         children: [
           if (sysImg != null && sysImg.isNotEmpty && !hasCustomVNode) ...[
-            Icon(
-              GrassBagUiAdapter.resolveIcon(sysImg),
-              size: 18,
-              color: tint ?? t.primary,
+            GrassBagFrostedIconBadge(
+              icon: GrassBagUiAdapter.resolveIcon(sysImg),
+              accent: tint ?? t.primary,
+              size: 30,
+              iconSize: 15,
             ),
             const SizedBox(width: 10),
           ],
@@ -3271,10 +3220,10 @@ class _ScNodeWidget extends StatelessWidget {
     final placeholder = (props['placeholder'] ?? props['prompt'] ?? '搜索…').toString();
     final onChange = _callbackProp(['onChanged', 'onChange', 'onChangeText']);
     final onSubmit = _callbackProp(['onSubmit', 'onSubmitted']);
-    return backend.buildSearchBar(
-      context,
+    return _ScIos27SearchBar(
       value: value,
       placeholder: placeholder,
+      tier: tier,
       onChanged: (v) {
         obs?.setValue(v);
         if (onChange != null) _fire(onChange, [v]);
@@ -3443,8 +3392,7 @@ class _ScNodeWidget extends StatelessWidget {
 
     if (style == 'segmented' && options.isNotEmpty) {
       final idx = options.indexWhere((o) => o.value == selected);
-      return backend.buildSegmentedControl(
-        context,
+      return ScriptingIos27SegmentedControl(
         labels: [for (final o in options) o.label],
         selectedIndex: idx >= 0 ? idx : 0,
         tier: tier,
@@ -3480,8 +3428,7 @@ class _ScNodeWidget extends StatelessWidget {
         ? unwrapped.toInt().clamp(0, labels.length - 1)
         : math.max(0, labels.indexOf(unwrapped.toString()));
     final cb = _callbackProp(['onChanged', 'onChange', 'onSelected']);
-    return backend.buildSegmentedControl(
-      context,
+    return ScriptingIos27SegmentedControl(
       labels: labels,
       selectedIndex: idx,
       tier: tier,
@@ -3837,13 +3784,13 @@ class _ScNodeWidget extends StatelessWidget {
     final iconName = (props['systemImage'] ?? props['icon'] ?? 'tray').toString();
     final actionLabel = props['actionLabel']?.toString();
     final cb = _callbackProp(['onAction', 'action']);
-    return backend.buildEmptyState(
-      context,
+    return GrassBagFramelessEmptyState(
       icon: GrassBagUiAdapter.resolveIcon(iconName),
       title: title,
       subtitle: desc,
       actionLabel: actionLabel,
       onAction: cb != null ? () => _fire(cb) : null,
+      primaryAction: true,
       tier: tier,
     );
   }
@@ -4136,7 +4083,7 @@ class _ScNodeWidget extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: const Color(0xFF0A0B0F),
+                color: t.isDark ? t.bgSolid : t.text,
                 borderRadius: BorderRadius.circular(24),
                 border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
               ),
@@ -4347,32 +4294,30 @@ class _ScNodeWidget extends StatelessWidget {
   // ---------------------------------------------------------------------------
 
   Widget _buildHeroCard(BuildContext context, GrassBagTokens t, GbUiRenderBackend backend) {
+    final iosStyle = GrassBagIos27Style.of(context);
     final title = (props['title'] ?? '').toString();
     final subtitle = (props['subtitle'] ?? '').toString();
     final badge = props['badge']?.toString();
     final iconName = (props['icon'] ?? props['systemImage'] ?? 'sparkles').toString();
     final tone = _asTone(props['tone'], fallback: GbSemanticTone.accent);
     final accent = switch (tone) {
-      GbSemanticTone.ok => t.ok,
-      GbSemanticTone.warn => t.warn,
-      GbSemanticTone.error => t.err,
-      _ => t.primary,
+      GbSemanticTone.ok => iosStyle.ok,
+      GbSemanticTone.warn => iosStyle.warn,
+      GbSemanticTone.error => iosStyle.error,
+      _ => iosStyle.primary,
     };
 
-    return backend.buildCard(
-      context,
-      borderRadius: 22,
+    return GrassBagNeutralGlassCard(
+      borderRadius: iosStyle.scaleRadius(22.0),
       padding: const EdgeInsets.all(16),
-      elevated: true,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          GrassBagSquircleIcon(
+          GrassBagFrostedIconBadge(
             icon: GrassBagUiAdapter.resolveIcon(iconName),
-            color: accent,
+            accent: accent,
             size: 44,
             iconSize: 21,
-            filled: true,
           ),
           const SizedBox(width: 13),
           Expanded(
@@ -4387,11 +4332,11 @@ class _ScNodeWidget extends StatelessWidget {
                         title,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
+                        style: iosStyle.textStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,
                           letterSpacing: -0.25,
-                          color: t.text,
+                          color: iosStyle.text,
                         ),
                       ),
                     ),
@@ -4405,7 +4350,11 @@ class _ScNodeWidget extends StatelessWidget {
                   const SizedBox(height: 4),
                   Text(
                     subtitle,
-                    style: TextStyle(fontSize: 12.5, height: 1.42, color: t.text2),
+                    style: iosStyle.textStyle(
+                      fontSize: 12.8,
+                      height: 1.42,
+                      color: iosStyle.textSecondary,
+                    ),
                   ),
                 ],
                 if (node.children.isNotEmpty) ...[
@@ -4416,6 +4365,226 @@ class _ScNodeWidget extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildMetricCard(
+    BuildContext context,
+    GrassBagTokens t,
+    GbUiRenderBackend backend,
+  ) {
+    final label = (props['label'] ?? props['title'] ?? '').toString();
+    final value = (props['value'] ?? _collectText(node.children)).toString();
+    final delta = props['delta']?.toString() ?? props['hint']?.toString();
+    final tone = _asTone(props['tone'], fallback: GbSemanticTone.accent);
+    final iconName = (props['icon'] ?? props['systemImage'])?.toString();
+    if (iconName == null || iconName.trim().isEmpty) {
+      return backend.buildMetric(
+        context,
+        label: label,
+        value: value,
+        delta: delta,
+        tone: tone,
+      );
+    }
+
+    final iosStyle = GrassBagIos27Style.of(context);
+    final accent = switch (tone) {
+      GbSemanticTone.ok => iosStyle.ok,
+      GbSemanticTone.warn => iosStyle.warn,
+      GbSemanticTone.error => iosStyle.error,
+      _ => iosStyle.primary,
+    };
+    final valueColor = (tone == GbSemanticTone.neutral || tone == GbSemanticTone.muted)
+        ? iosStyle.text
+        : (iosStyle.isDark ? Color.lerp(accent, Colors.white, 0.16)! : accent);
+
+    return GrassBagNeutralGlassCard(
+      borderRadius: iosStyle.scaleRadius(18.0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              GrassBagFrostedIconBadge(
+                icon: GrassBagUiAdapter.resolveIcon(iconName),
+                accent: accent,
+                size: 28,
+                iconSize: 14,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: iosStyle.textStyle(
+                    fontSize: 12.0,
+                    fontWeight: FontWeight.w500,
+                    color: iosStyle.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: iosStyle.textStyle(
+              fontSize: 19.0,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.35,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: valueColor,
+            ),
+          ),
+          if (delta != null && delta.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: ShapeDecoration(
+                color: accent.withValues(alpha: iosStyle.isDark ? 0.18 : 0.11),
+                shape: const StadiumBorder(),
+              ),
+              child: Text(
+                delta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: iosStyle.textStyle(
+                  fontSize: 11.0,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: valueColor,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBadge(BuildContext context, GbUiRenderBackend backend) {
+    final label = (props['label'] ?? props['title'] ?? _collectText(node.children)).toString();
+    final tone = _asTone(props['tone'], fallback: GbSemanticTone.accent);
+    final showDot = _asBool(props['dot'] ?? props['showDot']);
+    if (!showDot) {
+      return backend.buildBadge(context, label: label, tone: tone);
+    }
+    final iosStyle = GrassBagIos27Style.of(context);
+    final dotColor = switch (tone) {
+      GbSemanticTone.ok => iosStyle.ok,
+      GbSemanticTone.warn => iosStyle.warn,
+      GbSemanticTone.error => iosStyle.error,
+      GbSemanticTone.muted || GbSemanticTone.neutral => iosStyle.textMuted,
+      GbSemanticTone.accent => iosStyle.primary,
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: ShapeDecoration(
+        color: dotColor.withValues(alpha: iosStyle.isDark ? 0.16 : 0.10),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: dotColor.withValues(alpha: iosStyle.isDark ? 0.28 : 0.18),
+            width: iosStyle.borderWidth,
+          ),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: iosStyle.textStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: iosStyle.isDark
+                  ? Color.lerp(dotColor, Colors.white, 0.22)!
+                  : dotColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSingleChip(BuildContext context, GrassBagTokens t) {
+    final iosStyle = GrassBagIos27Style.of(context);
+    final label = (props['label'] ?? props['title'] ?? _collectText(node.children)).toString().trim();
+    final selected = _asBool(props['selected'] ?? props['active']);
+    final iconName = (props['systemImage'] ?? props['icon'])?.toString();
+    final cb = _callbackProp(['onTap', 'onPress', 'onSelected', 'action']);
+    final radius = iosStyle.controlRadius();
+    final isCapsule = radius >= 900.0;
+
+    final bg = selected
+        ? iosStyle.primary
+        : (iosStyle.surfaceStyle == MiniAppSurfaceStyle.outlined
+            ? iosStyle.surfaceSolid
+            : (iosStyle.surfaceStyle == MiniAppSurfaceStyle.solid
+                ? iosStyle.surfaceSecondary
+                : (iosStyle.isDark
+                    ? Colors.white.withValues(alpha: 0.09)
+                    : Colors.white.withValues(alpha: 0.74))));
+    final fg = selected ? iosStyle.onPrimary : iosStyle.textSecondary;
+    final side = selected
+        ? BorderSide.none
+        : BorderSide(color: iosStyle.border, width: iosStyle.borderWidth);
+
+    final chip = AnimatedContainer(
+      duration: iosStyle.reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
+      decoration: ShapeDecoration(
+        color: bg,
+        shape: isCapsule
+            ? StadiumBorder(side: side)
+            : RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(radius),
+                side: side,
+              ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (iconName != null && iconName.isNotEmpty) ...[
+            Icon(GrassBagUiAdapter.resolveIcon(iconName), size: 13.5, color: fg),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: iosStyle.textStyle(
+              fontSize: 12.2,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (cb == null) return chip;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GrassBagSpringTap(
+        haptic: true,
+        pressedScale: 0.96,
+        onTap: () => _fire(cb),
+        child: chip,
       ),
     );
   }
@@ -4691,19 +4860,25 @@ class _ScNodeWidget extends StatelessWidget {
         glassCircle = shapeSpec.isCircle;
         glassRadius = _asDouble(glassRaw['cornerRadius']) ?? glassRadius;
       }
-      final effectiveTint = glassTint != null
-          ? glassTint.withValues(alpha: t.isDark ? 0.30 : 0.18)
-          : (t.isDark ? Colors.white.withValues(alpha: 0.14) : null);
-      w = GrassBagFresnelGlassSurface(
-        borderRadius: glassRadius,
+      final effectiveTint =
+          glassTint?.withValues(alpha: t.isDark ? 0.28 : 0.16);
+      w = ScriptingIos27GlassSurface(
+        tier: tier,
+        borderRadius: BorderRadius.circular(glassRadius),
         isPill: glassPill,
         isCircle: glassCircle,
-        interactive: glassInteractive,
-        paintTopSheen: true,
+        useBackdropFilter: false,
+        elevatedShadow: false,
         tintColor: effectiveTint,
-        clipBehavior: Clip.antiAlias,
         child: w,
       );
+      if (glassInteractive) {
+        w = GrassBagSpringTap(
+          pressedScale: 0.97,
+          onTap: () {},
+          child: w,
+        );
+      }
     }
 
     // 6. background (Color | Material/Glass | Gradient Map | `{ style, shape }` | VNode | `{ alignment, content }`)
@@ -4757,14 +4932,15 @@ class _ScNodeWidget extends StatelessWidget {
     if (isMaterialBg || isUiGlassBg) {
       final matTint = isUiGlassBg
           ? GrassBagUiAdapter.resolveColor(bgStyleSource['__tint__'], t)
-          : (t.isDark ? Colors.white.withValues(alpha: 0.13) : null);
-      w = GrassBagFresnelGlassSurface(
-        borderRadius: bgShape.radius ?? 18.0,
+          : null;
+      w = ScriptingIos27GlassSurface(
+        tier: tier,
+        borderRadius: BorderRadius.circular(bgShape.radius ?? 18.0),
         isPill: bgShape.isPill,
         isCircle: bgShape.isCircle,
-        paintTopSheen: true,
+        useBackdropFilter: false,
+        elevatedShadow: false,
         tintColor: matTint,
-        clipBehavior: Clip.antiAlias,
         child: w,
       );
     } else if (bgVNode != null) {
@@ -5049,7 +5225,7 @@ class _ScNodeWidget extends StatelessWidget {
       );
     }
 
-    // 15. Declarative `sheet` & `fullScreenCover` presentation overlays (authentic iOS modal geometry)
+    // 15. Declarative `sheet` & `fullScreenCover` presentation overlays (multi-detent Liquid Glass sheet)
     final isFullCover = props['fullScreenCover'] is Map &&
         _unwrapBoolProp((props['fullScreenCover'] as Map)['isPresented']);
     final sheetCfg = isFullCover ? props['fullScreenCover'] : props['sheet'];
@@ -5057,146 +5233,24 @@ class _ScNodeWidget extends StatelessWidget {
       final onDismiss = sheetCfg['onDismiss'] ?? sheetCfg['onChanged'];
       final sheetNode = sheetCfg['content'] as ScriptingVNode;
       final sheetTitle = sheetCfg['title']?.toString() ?? '';
+      final detentsRaw = sheetCfg['detents'] ??
+          sheetCfg['presentationDetents'] ??
+          sheetNode.props['presentationDetents'] ??
+          sheetNode.props['detents'];
+      final detents = ScriptingSheetDetent.parseList(detentsRaw);
       final baseW = w;
       w = LayoutBuilder(
         builder: (ctx, box) {
-          final sheetBody = _renderChild(sheetNode);
-          final sheetSurface = ClipRRect(
-            borderRadius: isFullCover
-                ? BorderRadius.zero
-                : const BorderRadius.vertical(top: Radius.circular(28)),
-            child: Container(
-              color: t.isDark ? const Color(0xFF161C28) : t.bgSolid,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: box.hasBoundedHeight ? MainAxisSize.max : MainAxisSize.min,
-                children: [
-                  if (!isFullCover)
-                    Center(
-                      child: Container(
-                        margin: const EdgeInsets.only(top: 9, bottom: 4),
-                        width: 36,
-                        height: 4.5,
-                        decoration: BoxDecoration(
-                          color: t.text3.withValues(alpha: 0.36),
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                      ),
-                    )
-                  else
-                    SizedBox(height: MediaQuery.paddingOf(ctx).top + 6),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 12, 8),
-                    child: SizedBox(
-                      height: 34,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          if (sheetTitle.trim().isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 44),
-                              child: Text(
-                                sheetTitle.trim(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 17,
-                                  fontWeight: FontWeight.w600,
-                                  letterSpacing: -0.25,
-                                  color: t.text,
-                                ),
-                              ),
-                            ),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: MouseRegion(
-                              cursor: SystemMouseCursors.click,
-                              child: GestureDetector(
-                                onTap: () {
-                                  HapticFeedback.selectionClick();
-                                  _dismissPresentedFlag(sheetCfg['isPresented'], onDismiss);
-                                },
-                                child: Container(
-                                  width: 30,
-                                  height: 30,
-                                  decoration: BoxDecoration(
-                                    color: t.fill2,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Divider(height: 0.5, thickness: 0.5, color: t.sep.withValues(alpha: 0.55)),
-                  if (box.hasBoundedHeight)
-                    Expanded(
-                      child: SingleChildScrollView(
-                        padding: EdgeInsets.fromLTRB(
-                          16,
-                          12,
-                          16,
-                          math.max(20.0, MediaQuery.paddingOf(ctx).bottom + 14.0),
-                        ),
-                        child: sheetBody,
-                      ),
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: sheetBody,
-                    ),
-                ],
-              ),
-            ),
-          );
-
-          if (!box.hasBoundedHeight) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                baseW,
-                const SizedBox(height: 12),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(24),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(border: Border.all(color: t.sep, width: 0.6)),
-                    child: sheetSurface,
-                  ),
-                ),
-              ],
-            );
-          }
-
-          return Stack(
-            fit: StackFit.passthrough,
-            children: [
-              baseW,
-              Positioned.fill(
-                child: GestureDetector(
-                  onTap: isFullCover
-                      ? null
-                      : () => _dismissPresentedFlag(sheetCfg['isPresented'], onDismiss),
-                  child: Container(
-                    color: Colors.black.withValues(alpha: isFullCover ? 0.0 : (t.isDark ? 0.52 : 0.34)),
-                    alignment: Alignment.bottomCenter,
-                    child: GestureDetector(
-                      onTap: () {},
-                      child: SizedBox(
-                        width: double.infinity,
-                        height: isFullCover ? box.maxHeight : box.maxHeight * 0.84,
-                        child: sheetSurface,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+          return ScriptingInteractiveSheet(
+            backgroundChild: baseW,
+            sheetChild: _renderChild(sheetNode),
+            isPresented: true,
+            title: sheetTitle,
+            detents: detents,
+            fullScreenCover: isFullCover,
+            onDismiss: () => _dismissPresentedFlag(sheetCfg['isPresented'], onDismiss),
+            tier: tier,
+            bounded: box.hasBoundedHeight,
           );
         },
       );
@@ -5205,10 +5259,14 @@ class _ScNodeWidget extends StatelessWidget {
     // 16. Official Scripting `toast` modifier (boolean or Observable<boolean>)
     final toastCfg = props['toast'];
     if (toastCfg is Map && _unwrapBoolProp(toastCfg['isPresented'])) {
+      final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
       final pos = (toastCfg['position']?.toString() ?? 'bottom').toLowerCase();
       final bgCol = GrassBagUiAdapter.resolveColor(toastCfg['backgroundColor'], t) ??
-          (t.isDark ? const Color(0xEE1D2532) : const Color(0xEE1A2230));
-      final txtCol = GrassBagUiAdapter.resolveColor(toastCfg['textColor'], t) ?? Colors.white;
+          (shellTheme.isDark
+              ? shellTheme.colors.surfaceSolid.withValues(alpha: 0.94)
+              : shellTheme.colors.text.withValues(alpha: 0.90));
+      final txtCol = GrassBagUiAdapter.resolveColor(toastCfg['textColor'], t) ??
+          MiniAppThemeColorUtils.accessibleOnColor(bgCol);
       final rad = _asDouble(toastCfg['cornerRadius']) ?? 14.0;
       final toastContent = toastCfg['content'] is ScriptingVNode
           ? _renderChild(toastCfg['content'], fg: txtCol)
@@ -5279,8 +5337,9 @@ class _ScNodeWidget extends StatelessWidget {
     }
   }
 
-  /// Authentic Apple `UIAlertControllerStyle.alert` frosted glass dialog (270pt width,
-  /// 14pt continuous superellipse, hairline 0.5px dividers, 44pt iOS action buttons).
+  /// Authentic Apple iOS 27 Liquid Glass centered alert dialog (`286pt` width,
+  /// `24pt` continuous superellipse, real `BackdropFilter`, restrained capsule
+  /// action buttons with spring feedback).
   Widget _buildIosAlertDialogModal(
     BuildContext context,
     GrassBagTokens t, {
@@ -5289,36 +5348,64 @@ class _ScNodeWidget extends StatelessWidget {
     required List<({String title, String? icon, String? tint, bool destructive, Object? callback})> items,
     required VoidCallback onDismiss,
   }) {
-    final bgColor = t.isDark ? const Color(0xEB222834) : const Color(0xF2F7F8FA);
-    final divColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.14)
-        : Colors.black.withValues(alpha: 0.12);
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final usesGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
 
-    Widget buildActionBtn(String label, {required bool destructive, required bool bold, required VoidCallback onTap}) {
+    Widget buildCapsuleActionBtn(
+      String label, {
+      required bool destructive,
+      required bool prominent,
+      required VoidCallback onTap,
+    }) {
+      final Color btnBg;
+      final Color btnFg;
+      if (destructive) {
+        btnBg = shellTheme.colors.errorSoft;
+        btnFg = shellTheme.isDark
+            ? Color.lerp(shellTheme.colors.error, Colors.white, 0.14)!
+            : shellTheme.colors.error;
+      } else if (prominent) {
+        btnBg = shellTheme.colors.primary;
+        btnFg = shellTheme.colors.onPrimary;
+      } else {
+        btnBg = shellTheme.isDark
+            ? Colors.white.withValues(alpha: 0.11)
+            : Colors.black.withValues(alpha: 0.06);
+        btnFg = shellTheme.colors.text;
+      }
+
       return MouseRegion(
         cursor: SystemMouseCursors.click,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () {
-            HapticFeedback.selectionClick();
-            onTap();
-          },
-          child: SizedBox(
-            height: 44,
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 16.5,
-                    fontWeight: bold ? FontWeight.w600 : FontWeight.w400,
-                    letterSpacing: -0.2,
-                    color: destructive ? t.err : t.primary,
-                  ),
-                ),
+        child: GrassBagSpringTap(
+          haptic: true,
+          pressedScale: 0.96,
+          onTap: onTap,
+          child: Container(
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: ShapeDecoration(
+              color: btnBg,
+              shape: StadiumBorder(
+                side: prominent
+                    ? BorderSide.none
+                    : BorderSide(
+                        color: destructive
+                            ? shellTheme.colors.error.withValues(alpha: 0.24)
+                            : shellTheme.colors.border,
+                        width: shellTheme.surface.borderWidth,
+                      ),
+              ),
+            ),
+            alignment: Alignment.center,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 15.0,
+                fontWeight: prominent || destructive ? FontWeight.w600 : FontWeight.w500,
+                letterSpacing: -0.2,
+                color: btnFg,
               ),
             ),
           ),
@@ -5327,114 +5414,101 @@ class _ScNodeWidget extends StatelessWidget {
     }
 
     final useHorizontalTwo = items.length == 2;
-    return ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(16),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-        child: Container(
-          width: 274,
-          decoration: ShapeDecoration(
-            color: bgColor,
-            shape: RoundedSuperellipseBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: BorderSide(color: divColor, width: 0.5),
+    return ScriptingIos27GlassSurface(
+      key: const ValueKey('scripting-ios27-alert-dialog'),
+      theme: shellTheme,
+      tier: tier,
+      width: 288,
+      borderRadius: BorderRadius.circular(24),
+      blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(22.0, 28.0) : 0.0,
+      lightTopAlpha: 0.84,
+      lightBottomAlpha: 0.74,
+      darkTopAlpha: 0.74,
+      darkBottomAlpha: 0.64,
+      padding: const EdgeInsets.fromLTRB(18, 20, 18, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.25,
+              color: shellTheme.colors.text,
             ),
-            shadows: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: t.isDark ? 0.42 : 0.18),
-                blurRadius: 28,
-                offset: const Offset(0, 12),
-              ),
-            ],
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      title,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.25,
-                        color: t.text,
-                      ),
-                    ),
-                    if (message.trim().isNotEmpty) ...[
-                      const SizedBox(height: 5),
-                      Text(
-                        message.trim(),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          height: 1.38,
-                          color: t.text2,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+          if (message.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              message.trim(),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13.5,
+                height: 1.40,
+                color: shellTheme.colors.textSecondary,
               ),
-              Divider(height: 0.5, thickness: 0.5, color: divColor),
-              if (items.isEmpty)
-                buildActionBtn('好', destructive: false, bold: true, onTap: onDismiss)
-              else if (useHorizontalTwo)
-                IntrinsicHeight(
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: buildActionBtn(
-                          items[0].title,
-                          destructive: items[0].destructive,
-                          bold: false,
-                          onTap: () {
-                            _fire(items[0].callback);
-                            onDismiss();
-                          },
-                        ),
-                      ),
-                      VerticalDivider(width: 0.5, thickness: 0.5, color: divColor),
-                      Expanded(
-                        child: buildActionBtn(
-                          items[1].title,
-                          destructive: items[1].destructive,
-                          bold: true,
-                          onTap: () {
-                            _fire(items[1].callback);
-                            onDismiss();
-                          },
-                        ),
-                      ),
-                    ],
+            ),
+          ],
+          const SizedBox(height: 18),
+          if (items.isEmpty)
+            buildCapsuleActionBtn('好', destructive: false, prominent: true, onTap: onDismiss)
+          else if (useHorizontalTwo)
+            Row(
+              children: [
+                Expanded(
+                  child: buildCapsuleActionBtn(
+                    items[0].title,
+                    destructive: items[0].destructive,
+                    prominent: false,
+                    onTap: () {
+                      _fire(items[0].callback);
+                      onDismiss();
+                    },
                   ),
-                )
-              else
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: buildCapsuleActionBtn(
+                    items[1].title,
+                    destructive: items[1].destructive,
+                    prominent: !items[1].destructive,
+                    onTap: () {
+                      _fire(items[1].callback);
+                      onDismiss();
+                    },
+                  ),
+                ),
+              ],
+            )
+          else
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 for (var i = 0; i < items.length; i++) ...[
-                  if (i > 0) Divider(height: 0.5, thickness: 0.5, color: divColor),
-                  buildActionBtn(
+                  if (i > 0) const SizedBox(height: 8),
+                  buildCapsuleActionBtn(
                     items[i].title,
                     destructive: items[i].destructive,
-                    bold: i == items.length - 1 && !items[i].destructive,
+                    prominent: i == items.length - 1 && !items[i].destructive,
                     onTap: () {
                       _fire(items[i].callback);
                       onDismiss();
                     },
                   ),
                 ],
-            ],
-          ),
-        ),
+              ],
+            ),
+        ],
       ),
     );
   }
 
-  /// Authentic Apple `UIAlertControllerStyle.actionSheet` bottom frosted sheet + detached Cancel pill.
+  /// Authentic Apple iOS 27 `confirmationDialog` bottom optical Liquid Glass
+  /// action sheet + detached floating capsule Cancel button.
   Widget _buildIosActionSheetModal(
     BuildContext context,
     GrassBagTokens t, {
@@ -5443,11 +5517,11 @@ class _ScNodeWidget extends StatelessWidget {
     required List<({String title, String? icon, String? tint, bool destructive, Object? callback})> items,
     required VoidCallback onDismiss,
   }) {
-    final bgColor = t.isDark ? const Color(0xEB222834) : const Color(0xF5F7F8FA);
-    final cancelBg = t.isDark ? const Color(0xFF283040) : Colors.white;
-    final divColor = t.isDark
-        ? Colors.white.withValues(alpha: 0.13)
-        : Colors.black.withValues(alpha: 0.11);
+    final shellTheme = resolveMiniAppShellTheme(context, tier: tier);
+    final usesGlass = miniAppShellUsesBackdropGlass(shellTheme, tier: tier);
+    final divColor = shellTheme.highContrast
+        ? shellTheme.colors.borderStrong
+        : shellTheme.colors.border;
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 420),
@@ -5455,123 +5529,121 @@ class _ScNodeWidget extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(16),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-              child: Container(
-                decoration: ShapeDecoration(
-                  color: bgColor,
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: BorderSide(color: divColor, width: 0.5),
+          ScriptingIos27GlassSurface(
+            theme: shellTheme,
+            tier: tier,
+            borderRadius: BorderRadius.circular(22),
+            blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(22.0, 28.0) : 0.0,
+            lightTopAlpha: 0.84,
+            lightBottomAlpha: 0.74,
+            darkTopAlpha: 0.74,
+            darkBottomAlpha: 0.64,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (title.trim().isNotEmpty || message.trim().isNotEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (title.trim().isNotEmpty)
+                          Text(
+                            title.trim(),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: shellTheme.colors.textSecondary,
+                            ),
+                          ),
+                        if (message.trim().isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            message.trim(),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12.5, color: shellTheme.colors.textMuted),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (title.trim().isNotEmpty || message.trim().isNotEmpty) ...[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (title.trim().isNotEmpty)
+                  Divider(height: 0.5, thickness: 0.5, color: divColor),
+                ],
+                for (var i = 0; i < items.length; i++) ...[
+                  if (i > 0) Divider(height: 0.5, thickness: 0.5, color: divColor),
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GrassBagSpringTap(
+                      haptic: true,
+                      pressedScale: 0.98,
+                      onTap: () {
+                        _fire(items[i].callback);
+                        onDismiss();
+                      },
+                      child: SizedBox(
+                        height: 52,
+                        child: Center(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (items[i].icon != null) ...[
+                                Icon(
+                                  GrassBagUiAdapter.resolveIcon(items[i].icon),
+                                  size: 18,
+                                  color: items[i].destructive
+                                      ? shellTheme.colors.error
+                                      : shellTheme.colors.primary,
+                                ),
+                                const SizedBox(width: 8),
+                              ],
                               Text(
-                                title.trim(),
-                                textAlign: TextAlign.center,
+                                items[i].title,
                                 style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.text2,
+                                  fontSize: 16.5,
+                                  fontWeight: FontWeight.w500,
+                                  letterSpacing: -0.2,
+                                  color: items[i].destructive
+                                      ? shellTheme.colors.error
+                                      : shellTheme.colors.primary,
                                 ),
                               ),
-                            if (message.trim().isNotEmpty) ...[
-                              const SizedBox(height: 3),
-                              Text(
-                                message.trim(),
-                                textAlign: TextAlign.center,
-                                style: TextStyle(fontSize: 12.5, color: t.text3),
-                              ),
                             ],
-                          ],
-                        ),
-                      ),
-                      Divider(height: 0.5, thickness: 0.5, color: divColor),
-                    ],
-                    for (var i = 0; i < items.length; i++) ...[
-                      if (i > 0) Divider(height: 0.5, thickness: 0.5, color: divColor),
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _fire(items[i].callback);
-                            onDismiss();
-                          },
-                          child: SizedBox(
-                            height: 54,
-                            child: Center(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (items[i].icon != null) ...[
-                                    Icon(
-                                      GrassBagUiAdapter.resolveIcon(items[i].icon),
-                                      size: 18,
-                                      color: items[i].destructive ? t.err : t.primary,
-                                    ),
-                                    const SizedBox(width: 8),
-                                  ],
-                                  Text(
-                                    items[i].title,
-                                    style: TextStyle(
-                                      fontSize: 17.5,
-                                      fontWeight: FontWeight.w400,
-                                      letterSpacing: -0.25,
-                                      color: items[i].destructive ? t.err : t.primary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
                           ),
                         ),
                       ),
-                    ],
-                  ],
-                ),
-              ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           MouseRegion(
             cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                HapticFeedback.selectionClick();
-                onDismiss();
-              },
-              child: Container(
-                height: 54,
-                decoration: ShapeDecoration(
-                  color: cancelBg,
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: BorderSide(color: divColor, width: 0.5),
-                  ),
-                ),
+            child: GrassBagSpringTap(
+              haptic: true,
+              pressedScale: 0.97,
+              onTap: onDismiss,
+              child: ScriptingIos27GlassSurface(
+                theme: shellTheme,
+                tier: tier,
+                isPill: true,
+                height: 50,
+                blurSigma: usesGlass ? shellTheme.surface.glassBlur.clamp(20.0, 26.0) : 0.0,
+                lightTopAlpha: 0.90,
+                lightBottomAlpha: 0.82,
+                darkTopAlpha: 0.78,
+                darkBottomAlpha: 0.68,
                 alignment: Alignment.center,
                 child: Text(
                   '取消',
                   style: TextStyle(
-                    fontSize: 17.5,
+                    fontSize: 16.5,
                     fontWeight: FontWeight.w600,
-                    letterSpacing: -0.25,
-                    color: t.primary,
+                    letterSpacing: -0.2,
+                    color: shellTheme.colors.primary,
                   ),
                 ),
               ),
@@ -5892,22 +5964,43 @@ class _ScNodeWidget extends StatelessWidget {
   }
 
   Widget _buildDirectoryBrowserView(BuildContext context, GrassBagTokens t) {
+    final iosStyle = GrassBagIos27Style.of(context);
     final dirPath = props['path']?.toString() ?? props['directory']?.toString() ?? '/';
-    return GrassBagCard(
-      borderRadius: 16,
+    return GrassBagNeutralGlassCard(
+      borderRadius: iosStyle.scaleRadius(18.0),
       padding: const EdgeInsets.all(14),
       child: Row(
         children: [
-          Icon(CupertinoIcons.folder_fill, color: t.primary, size: 22),
-          const SizedBox(width: 10),
+          GrassBagFrostedIconBadge(
+            icon: CupertinoIcons.folder_fill,
+            accent: iosStyle.primary,
+            size: 38,
+            iconSize: 18,
+          ),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text('目录浏览器', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: t.text)),
+                Text(
+                  '目录浏览器',
+                  style: iosStyle.textStyle(
+                    fontSize: 14.0,
+                    fontWeight: FontWeight.w600,
+                    color: iosStyle.text,
+                  ),
+                ),
                 const SizedBox(height: 2),
-                Text(dirPath, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: t.text3)),
+                Text(
+                  dirPath,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: iosStyle.textStyle(
+                    fontSize: 12.0,
+                    color: iosStyle.textMuted,
+                  ),
+                ),
               ],
             ),
           ),
@@ -5930,9 +6023,10 @@ class _ScNodeWidget extends StatelessWidget {
             gradient: LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
-              colors: t.isDark
-                  ? const [Color(0xFF152536), Color(0xFF0E1B29)]
-                  : const [Color(0xFFDCEEFB), Color(0xFFC5E1F5)],
+              colors: [
+                Color.lerp(t.bgTop, t.primary, t.isDark ? 0.14 : 0.12)!,
+                Color.lerp(t.bgBottom, t.primary, t.isDark ? 0.22 : 0.20)!,
+              ],
             ),
             border: fullBleed ? null : Border.all(color: t.sep),
           ),
@@ -6301,18 +6395,41 @@ class _ScriptingTabViewState extends State<_ScriptingTabView> {
       );
     }
 
-    final activeTabContent = _ScNodeWidget(
-      node: tabs[activeIdx],
-      engine: widget.engine,
-      tier: widget.tier,
-      onPushRoute: widget.onPushRoute,
-      onCopied: widget.onCopied,
+    final tabBarStyle = ScriptingTabBarStyle.parse(
+      widget.node.props['tabBarStyle'] ?? widget.node.props['barStyle'],
     );
+    final explicitAccent = GrassBagUiAdapter.resolveColor(
+      widget.node.props['tint'] ?? widget.node.props['accentColor'],
+      t,
+    );
+    final tabItems = [
+      for (var i = 0; i < tabs.length; i++)
+        ScriptingTabBarItem(
+          label: labels[i],
+          icon: icons[i] != null && icons[i]!.isNotEmpty
+              ? GrassBagUiAdapter.resolveIcon(icons[i])
+              : CupertinoIcons.circle_grid_3x3_fill,
+          badge: badges[i],
+        ),
+    ];
+    final tabChildren = [
+      for (var i = 0; i < tabs.length; i++)
+        KeyedSubtree(
+          key: ValueKey('tab-pane-$i'),
+          child: _ScNodeWidget(
+            node: tabs[i],
+            engine: widget.engine,
+            tier: widget.tier,
+            onPushRoute: widget.onPushRoute,
+            onCopied: widget.onCopied,
+          ),
+        ),
+    ];
 
     return LayoutBuilder(
       builder: (ctx, box) {
         if (!box.hasBoundedHeight) {
-          // Embedded preview / unbounded scroll fallback
+          // Embedded preview / unbounded scroll fallback (preserves tab subtrees via IndexedStack)
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -6325,132 +6442,22 @@ class _ScriptingTabViewState extends State<_ScriptingTabView> {
                 onSelected: selectTab,
               ),
               const SizedBox(height: 12),
-              activeTabContent,
+              IndexedStack(
+                index: activeIdx,
+                children: tabChildren,
+              ),
             ],
           );
         }
 
-        final botSafe = MediaQuery.paddingOf(ctx).bottom;
-        final barBg = t.isDark
-            ? const Color(0xE810141D)
-            : Colors.white.withValues(alpha: 0.88);
-        final barBorder = t.isDark
-            ? Colors.white.withValues(alpha: 0.11)
-            : Colors.black.withValues(alpha: 0.08);
-        final inactiveCol = t.isDark
-            ? Colors.white.withValues(alpha: 0.56)
-            : const Color(0xFF6B7280);
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(child: activeTabContent),
-            GbMiniAppAvoidanceRegion(
-              weight: 4.0,
-              label: 'tab_bar',
-              child: ClipRect(
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-                  child: Container(
-                    padding: EdgeInsets.fromLTRB(8, 6, 8, math.max(8.0, botSafe + 4.0)),
-                    decoration: BoxDecoration(
-                      color: barBg,
-                      border: Border(top: BorderSide(color: barBorder, width: 0.5)),
-                    ),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 640),
-                        child: Row(
-                          children: [
-                            for (var i = 0; i < tabs.length; i++)
-                              Expanded(
-                                child: MouseRegion(
-                                  cursor: SystemMouseCursors.click,
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: () => selectTab(i),
-                                    child: AnimatedContainer(
-                                      duration: const Duration(milliseconds: 180),
-                                      curve: Curves.easeOutCubic,
-                                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
-                                      decoration: BoxDecoration(
-                                        color: i == activeIdx
-                                            ? accentTint.withValues(alpha: t.isDark ? 0.16 : 0.10)
-                                            : Colors.transparent,
-                                        borderRadius: BorderRadius.circular(14),
-                                      ),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Stack(
-                                            clipBehavior: Clip.none,
-                                            children: [
-                                              Icon(
-                                                icons[i] != null && icons[i]!.isNotEmpty
-                                                    ? GrassBagUiAdapter.resolveIcon(icons[i])
-                                                    : CupertinoIcons.circle_grid_3x3_fill,
-                                                size: 22,
-                                                color: i == activeIdx ? accentTint : inactiveCol,
-                                              ),
-                                              if (badges[i] != null &&
-                                                  badges[i]!.isNotEmpty &&
-                                                  badges[i] != '0' &&
-                                                  badges[i] != 'false')
-                                                Positioned(
-                                                  right: -9,
-                                                  top: -4,
-                                                  child: Container(
-                                                    padding: const EdgeInsets.symmetric(
-                                                      horizontal: 4.5,
-                                                      vertical: 1,
-                                                    ),
-                                                    constraints: const BoxConstraints(minWidth: 16),
-                                                    decoration: ShapeDecoration(
-                                                      color: t.err,
-                                                      shape: const StadiumBorder(),
-                                                    ),
-                                                    alignment: Alignment.center,
-                                                    child: Text(
-                                                      badges[i]!,
-                                                      style: const TextStyle(
-                                                        fontSize: 9.5,
-                                                        fontWeight: FontWeight.w700,
-                                                        fontFeatures: [FontFeature.tabularFigures()],
-                                                        color: Colors.white,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 2.5),
-                                          Text(
-                                            labels[i],
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 10.5,
-                                              fontWeight: i == activeIdx
-                                                  ? FontWeight.w600
-                                                  : FontWeight.w500,
-                                              color: i == activeIdx ? accentTint : inactiveCol,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
+        return ScriptingFloatingGlassTabBar(
+          items: tabItems,
+          selectedIndex: activeIdx,
+          onSelected: selectTab,
+          style: tabBarStyle,
+          accentColor: explicitAccent,
+          tier: widget.tier,
+          children: tabChildren,
         );
       },
     );
@@ -6484,11 +6491,20 @@ class _ScControlledTextField extends StatefulWidget {
 
 class _ScControlledTextFieldState extends State<_ScControlledTextField> {
   late final TextEditingController _ctrl;
+  late final FocusNode _focusNode;
+  bool _focused = false;
 
   @override
   void initState() {
     super.initState();
     _ctrl = TextEditingController(text: widget.value);
+    _focusNode = FocusNode()..addListener(_handleFocusChange);
+  }
+
+  void _handleFocusChange() {
+    if (_focused != _focusNode.hasFocus) {
+      setState(() => _focused = _focusNode.hasFocus);
+    }
   }
 
   @override
@@ -6504,21 +6520,250 @@ class _ScControlledTextFieldState extends State<_ScControlledTextField> {
 
   @override
   void dispose() {
+    _focusNode.removeListener(_handleFocusChange);
+    _focusNode.dispose();
     _ctrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return widget.backend.buildTextField(
-      context,
-      controller: _ctrl,
-      label: widget.label,
-      placeholder: widget.placeholder,
-      maxLines: widget.maxLines,
-      obscureText: widget.obscureText,
-      onChanged: widget.onChanged,
-      onSubmitted: widget.onSubmitted,
+    final style = GrassBagIos27Style.of(context);
+    final isGlass = style.surfaceStyle == MiniAppSurfaceStyle.liquidGlass ||
+        style.surfaceStyle == MiniAppSurfaceStyle.frosted;
+    final radius = style.scaleRadius(14.0);
+    final fill = isGlass
+        ? (style.isDark
+            ? Colors.white.withValues(alpha: _focused ? 0.11 : 0.075)
+            : Colors.white.withValues(alpha: _focused ? 0.88 : 0.72))
+        : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
+            ? style.surfaceSolid
+            : style.surfaceSecondary);
+    final borderColor = _focused
+        ? style.primary
+        : (style.highContrast ? style.borderStrong : style.border);
+    final borderWidth = _focused ? 1.25 : style.borderWidth;
+    final focusShadow = _focused && !style.highContrast
+        ? [
+            BoxShadow(
+              color: style.primary.withValues(alpha: style.isDark ? 0.24 : 0.16),
+              blurRadius: 10,
+              spreadRadius: 0.5,
+            ),
+          ]
+        : null;
+
+    final fieldBox = AnimatedContainer(
+      key: const ValueKey('scripting-ios27-text-field'),
+      duration: style.reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      padding: EdgeInsets.symmetric(
+        horizontal: 13,
+        vertical: widget.maxLines > 1 ? 10 : 2,
+      ),
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: BorderSide(color: borderColor, width: borderWidth),
+        ),
+        shadows: focusShadow,
+      ),
+      child: TextField(
+        controller: _ctrl,
+        focusNode: _focusNode,
+        maxLines: widget.obscureText ? 1 : widget.maxLines,
+        obscureText: widget.obscureText,
+        onChanged: widget.onChanged,
+        onSubmitted: widget.onSubmitted,
+        style: style.textStyle(
+          fontSize: 14.5,
+          height: 1.38,
+          color: style.text,
+        ),
+        cursorColor: style.primary,
+        decoration: InputDecoration(
+          isDense: true,
+          border: InputBorder.none,
+          hintText: widget.placeholder,
+          hintStyle: style.textStyle(
+            fontSize: 14.5,
+            color: style.textMuted,
+          ),
+          contentPadding: EdgeInsets.symmetric(
+            vertical: widget.maxLines > 1 ? 2 : 9,
+          ),
+        ),
+      ),
+    );
+
+    if (widget.label == null || widget.label!.trim().isEmpty) {
+      return fieldBox;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: 6),
+          child: Text(
+            widget.label!.trim(),
+            style: style.textStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: style.textSecondary,
+            ),
+          ),
+        ),
+        fieldBox,
+      ],
+    );
+  }
+}
+
+/// Apple iOS 27 translucent Liquid Glass capsule SearchBar with focus halo and
+/// clear button.
+class _ScIos27SearchBar extends StatefulWidget {
+  const _ScIos27SearchBar({
+    required this.value,
+    required this.placeholder,
+    required this.tier,
+    required this.onChanged,
+    this.onSubmitted,
+  });
+
+  final String value;
+  final String placeholder;
+  final GrassBagGlassTier tier;
+  final ValueChanged<String> onChanged;
+  final ValueChanged<String>? onSubmitted;
+
+  @override
+  State<_ScIos27SearchBar> createState() => _ScIos27SearchBarState();
+}
+
+class _ScIos27SearchBarState extends State<_ScIos27SearchBar> {
+  late final TextEditingController _ctrl;
+  late final FocusNode _focusNode;
+  bool _focused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.value);
+    _focusNode = FocusNode()..addListener(_onFocus);
+  }
+
+  void _onFocus() {
+    if (_focused != _focusNode.hasFocus) {
+      setState(() => _focused = _focusNode.hasFocus);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _ScIos27SearchBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.value != _ctrl.text) {
+      _ctrl.value = TextEditingValue(
+        text: widget.value,
+        selection: TextSelection.collapsed(offset: widget.value.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _focusNode.removeListener(_onFocus);
+    _focusNode.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GrassBagIos27Style.of(context);
+    final isGlass = style.surfaceStyle == MiniAppSurfaceStyle.liquidGlass ||
+        style.surfaceStyle == MiniAppSurfaceStyle.frosted;
+    final fill = isGlass
+        ? (style.isDark
+            ? Colors.white.withValues(alpha: _focused ? 0.12 : 0.08)
+            : Colors.white.withValues(alpha: _focused ? 0.88 : 0.72))
+        : (style.surfaceStyle == MiniAppSurfaceStyle.outlined
+            ? style.surfaceSolid
+            : style.surfaceSecondary);
+    final borderColor = _focused
+        ? style.primary
+        : (style.highContrast ? style.borderStrong : style.border);
+
+    return AnimatedContainer(
+      key: const ValueKey('scripting-ios27-search-bar'),
+      duration: style.reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      height: 38,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: borderColor,
+            width: _focused ? 1.2 : style.borderWidth,
+          ),
+        ),
+        shadows: _focused && !style.highContrast
+            ? [
+                BoxShadow(
+                  color: style.primary.withValues(alpha: style.isDark ? 0.22 : 0.14),
+                  blurRadius: 10,
+                ),
+              ]
+            : null,
+      ),
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.search,
+            size: 16,
+            color: _focused ? style.primary : style.textMuted,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: _ctrl,
+              focusNode: _focusNode,
+              onChanged: (v) {
+                setState(() {});
+                widget.onChanged(v);
+              },
+              onSubmitted: widget.onSubmitted,
+              style: style.textStyle(fontSize: 14.0, color: style.text),
+              cursorColor: style.primary,
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                hintText: widget.placeholder,
+                hintStyle: style.textStyle(fontSize: 14.0, color: style.textMuted),
+                contentPadding: const EdgeInsets.symmetric(vertical: 8),
+              ),
+            ),
+          ),
+          if (_ctrl.text.isNotEmpty)
+            GestureDetector(
+              onTap: () {
+                _ctrl.clear();
+                setState(() {});
+                widget.onChanged('');
+              },
+              child: Icon(
+                CupertinoIcons.clear_circled_solid,
+                size: 16,
+                color: style.textMuted,
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -6815,7 +7060,7 @@ class _ScInlineCodeEditorState extends State<_ScInlineCodeEditor> {
       constraints: const BoxConstraints(minHeight: 160),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: t.isDark ? const Color(0xFF0E131A) : const Color(0xFFF6F8FA),
+        color: resolveMiniAppShellTheme(context).colors.backgroundGrouped,
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: t.sep),
       ),

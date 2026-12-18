@@ -29,10 +29,13 @@ class _MockBridgeServer {
   };
   int gitStatusHttpCode = 200;
   Completer<void>? gitStatusGate;
+  Completer<void>? gitStatusArrived;
 
   Completer<void>? gitWriteGate;
+  Completer<void>? gitWriteArrived;
   int gitWriteHttpCode = 200;
   Map<String, dynamic> gitWriteResponse = const {'v': 1, 'ok': true, 'sha': 'abc1234'};
+  int nonGatedInFlightRequests = 0;
 
   int schedulesHttpCode = 200;
   List<Map<String, dynamic>> schedulesList = <Map<String, dynamic>>[];
@@ -246,6 +249,10 @@ class _MockBridgeServer {
       }
 
       if (path.startsWith('/gbridge/v1/workspaces/') && path.endsWith('/git/status')) {
+        final arrived = mock.gitStatusArrived;
+        if (arrived != null && !arrived.isCompleted) {
+          arrived.complete();
+        }
         final gate = mock.gitStatusGate;
         if (gate != null && !gate.isCompleted) {
           await gate.future;
@@ -267,6 +274,10 @@ class _MockBridgeServer {
               path.endsWith('/git/commit') ||
               path.endsWith('/git/push') ||
               path.endsWith('/git/checkout'))) {
+        final arrived = mock.gitWriteArrived;
+        if (arrived != null && !arrived.isCompleted) {
+          arrived.complete();
+        }
         final gate = mock.gitWriteGate;
         if (gate != null && !gate.isCompleted) {
           await gate.future;
@@ -281,34 +292,80 @@ class _MockBridgeServer {
         return;
       }
 
-      if (path.startsWith('/gbridge/v1/workspaces/') && path.endsWith('/files/changes')) {
-        mock.diffRequests++;
-        await reply(200, {'v': 1, 'changes': const []});
-        return;
-      }
+      mock.nonGatedInFlightRequests++;
+      try {
+        if (path.startsWith('/gbridge/v1/workspaces/') && path.endsWith('/files/changes')) {
+          mock.diffRequests++;
+          await reply(200, {'v': 1, 'changes': const []});
+          return;
+        }
 
-      if (path.startsWith('/gbridge/v1/workspaces/') &&
-          (path.endsWith('/files') || path.endsWith('/files/tree'))) {
-        mock.dirRequests++;
-        await reply(200, {'v': 1, 'entries': const [], 'path': '.'});
-        return;
-      }
+        if (path.startsWith('/gbridge/v1/workspaces/') &&
+            (path.endsWith('/files') || path.endsWith('/files/tree'))) {
+          mock.dirRequests++;
+          await reply(200, {'v': 1, 'entries': const [], 'path': '.'});
+          return;
+        }
 
-      await reply(200, {'v': 1, 'ok': true});
+        await reply(200, {'v': 1, 'ok': true});
+      } finally {
+        mock.nonGatedInFlightRequests--;
+      }
     });
 
     return mock;
   }
 }
 
+class _ManualTimer implements Timer {
+  _ManualTimer(this._callback);
+
+  final void Function() _callback;
+  bool _active = true;
+  int _tick = 0;
+
+  @override
+  bool get isActive => _active;
+
+  @override
+  int get tick => _tick;
+
+  @override
+  void cancel() {
+    _active = false;
+  }
+
+  void fire() {
+    if (!_active) return;
+    _active = false;
+    _tick++;
+    _callback();
+  }
+}
+
+Future<void> _drainEventLoop({int turns = 4}) async {
+  for (var i = 0; i < turns; i++) {
+    final c = Completer<void>();
+    Timer.run(c.complete);
+    await c.future;
+  }
+}
+
 Future<void> _waitUntil(
   bool Function() predicate, {
   Duration timeout = const Duration(seconds: 5),
+  String? reason,
 }) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
+  if (predicate()) return;
+  final sw = Stopwatch()..start();
+  while (sw.elapsed < timeout) {
+    final c = Completer<void>();
+    Timer(const Duration(milliseconds: 5), c.complete);
+    await c.future;
     if (predicate()) return;
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  if (!predicate()) {
+    fail(reason ?? 'Timed out waiting for condition after ${timeout.inMilliseconds}ms');
   }
 }
 
@@ -428,7 +485,7 @@ void main() {
         await runZoned(
           () async {
             controller = GrassBagController();
-            await Future<void>.delayed(const Duration(milliseconds: 60));
+            await _drainEventLoop();
             await _addAndConnectHost(controller, server);
             await _waitUntil(() => server.sockets.isNotEmpty);
 
@@ -580,64 +637,128 @@ void main() {
         );
         addTearDown(server.close);
 
-        final controller = GrassBagController();
-        addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-
-        await _addAndConnectHost(controller, server);
-        await _waitUntil(() => server.sockets.isNotEmpty);
-
-        controller.selectSession('s-bg');
-        await _waitUntil(() => controller.state.activeSessionId == 's-bg' && controller.state.isStreaming);
-
-        // Move s-bg into background reducer by switching to s-fg.
-        controller.selectSession('s-fg');
-        await _waitUntil(() => controller.state.activeSessionId == 's-fg');
-
-        final baselineFlushes = controller.debugBackgroundStreamFlushCountForTest;
-
-        // Burst 200 text.delta tokens to the background session within a single event loop tick.
-        for (var i = 0; i < 200; i++) {
-          server.sendWsFrame({
-            'type': 'text.delta',
-            'channel': 'session:s-bg',
-            'seq': 100 + i,
-            'data': {'turnId': 't-bg-1', 'delta': 'w$i '},
-          });
+        bool isBgFlushTimer(Duration duration, String stack) {
+          final lines = stack.split('\n');
+          return duration == const Duration(milliseconds: 250) &&
+              lines.length > 3 &&
+              lines[3].contains('app_state.dart');
         }
 
-        // Wait 60ms (enough for WS delivery, well under the 250ms coalesce window):
-        // must NOT flush per-frame!
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-        expect(
-          controller.debugBackgroundStreamFlushCountForTest - baselineFlushes,
-          0,
-          reason: '200 hot delta frames must be coalesced instead of flushing bgReducer.turns per frame',
+        final capturedFlushTimers = <_ManualTimer>[];
+        late GrassBagController controller;
+
+        await runZoned(
+          () async {
+            controller = GrassBagController();
+            addTearDown(controller.dispose);
+            await _drainEventLoop();
+
+            await _addAndConnectHost(controller, server);
+            await _waitUntil(() => server.sockets.isNotEmpty);
+
+            controller.selectSession('s-bg');
+            await _waitUntil(() => controller.state.activeSessionId == 's-bg' && controller.state.isStreaming);
+
+            // Move s-bg into background reducer by switching to s-fg.
+            controller.selectSession('s-fg');
+            await _waitUntil(() => controller.state.activeSessionId == 's-fg');
+
+            final baselineFlushes = controller.debugBackgroundStreamFlushCountForTest;
+
+            // Burst 200 text.delta tokens to the background session within a single event loop tick,
+            // followed by an in-order sentinel frame on the active session so we know all 200 frames
+            // have been delivered over loopback WebSocket without a wall-clock sleep.
+            for (var i = 0; i < 200; i++) {
+              server.sendWsFrame({
+                'type': 'text.delta',
+                'channel': 'session:s-bg',
+                'seq': 100 + i,
+                'data': {'turnId': 't-bg-1', 'delta': 'w$i '},
+              });
+            }
+            server.sendWsFrame({
+              'op': 'event',
+              'type': 'queue.updated',
+              'channel': 'session:s-fg',
+              'seq': 300,
+              'data': {
+                'queue': [
+                  {
+                    'id': 'sync-burst-1',
+                    'text': 'ws-order-fence-1',
+                    'mode': 'queue',
+                    'createdAt': DateTime.now().millisecondsSinceEpoch,
+                  },
+                ],
+              },
+            });
+            await _waitUntil(
+              () => controller.state.queuedMessages.any((q) => q.id == 'sync-burst-1'),
+            );
+
+            // All 200 frames have been processed, and the 250ms coalesce timer is armed but not yet fired:
+            // must NOT flush per-frame!
+            expect(capturedFlushTimers, hasLength(1));
+            expect(capturedFlushTimers.single.isActive, isTrue);
+            expect(
+              controller.debugBackgroundStreamFlushCountForTest - baselineFlushes,
+              0,
+              reason: '200 hot delta frames must be coalesced instead of flushing bgReducer.turns per frame',
+            );
+
+            // Deterministically fire the 250ms coalesce timer: all 200 frames are flushed in ONE batch.
+            capturedFlushTimers.single.fire();
+            expect(controller.debugBackgroundStreamFlushCountForTest - baselineFlushes, 1);
+
+            // Send 50 more deltas and immediately switch back before the 250ms window expires:
+            // returning to s-bg must flush immediately with all 250 chunks intact.
+            for (var i = 200; i < 250; i++) {
+              server.sendWsFrame({
+                'type': 'text.delta',
+                'channel': 'session:s-bg',
+                'seq': 301 + (i - 200),
+                'data': {'turnId': 't-bg-1', 'delta': 'w$i '},
+              });
+            }
+            server.sendWsFrame({
+              'op': 'event',
+              'type': 'queue.updated',
+              'channel': 'session:s-fg',
+              'seq': 360,
+              'data': {
+                'queue': [
+                  {
+                    'id': 'sync-burst-2',
+                    'text': 'ws-order-fence-2',
+                    'mode': 'queue',
+                    'createdAt': DateTime.now().millisecondsSinceEpoch,
+                  },
+                ],
+              },
+            });
+            await _waitUntil(
+              () => controller.state.queuedMessages.any((q) => q.id == 'sync-burst-2'),
+            );
+            expect(capturedFlushTimers, hasLength(2));
+            expect(capturedFlushTimers.last.isActive, isTrue);
+
+            controller.selectSession('s-bg');
+
+            final restoredText = controller.state.turns.last.assistantText;
+            expect(restoredText, startsWith('w0 w1 '));
+            expect(restoredText, endsWith('w248 w249 '));
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, f) {
+              if (isBgFlushTimer(duration, StackTrace.current.toString())) {
+                final manual = _ManualTimer(f);
+                capturedFlushTimers.add(manual);
+                return manual;
+              }
+              return parent.createTimer(zone, duration, f);
+            },
+          ),
         );
-
-        // After the 250ms coalesce timer fires, all 200 frames are flushed in ONE batch.
-        await _waitUntil(
-          () => controller.debugBackgroundStreamFlushCountForTest - baselineFlushes >= 1,
-          timeout: const Duration(seconds: 2),
-        );
-        expect(controller.debugBackgroundStreamFlushCountForTest - baselineFlushes, 1);
-
-        // Send 50 more deltas and immediately switch back before the 250ms window expires:
-        // returning to s-bg must flush immediately with all 250 chunks intact.
-        for (var i = 200; i < 250; i++) {
-          server.sendWsFrame({
-            'type': 'text.delta',
-            'channel': 'session:s-bg',
-            'seq': 100 + i,
-            'data': {'turnId': 't-bg-1', 'delta': 'w$i '},
-          });
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 40));
-        controller.selectSession('s-bg');
-
-        final restoredText = controller.state.turns.last.assistantText;
-        expect(restoredText, startsWith('w0 w1 '));
-        expect(restoredText, endsWith('w248 w249 '));
       },
     );
 
@@ -691,63 +812,82 @@ void main() {
         );
         addTearDown(server.close);
 
-        final controller = GrassBagController();
-        addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-
-        await _addAndConnectHost(controller, server);
-        await _waitUntil(() => server.sockets.isNotEmpty);
-
-        controller.selectSession('s-bg2');
-        await _waitUntil(() => controller.state.activeSessionId == 's-bg2' && controller.state.isStreaming);
-        controller.selectSession('s-fg2');
-        await _waitUntil(() => controller.state.activeSessionId == 's-fg2');
-
-        final baseFlushes = controller.debugBackgroundStreamFlushCountForTest;
-
-        // Send 30 deltas followed immediately by a structural `tool.call` frame.
-        for (var i = 0; i < 30; i++) {
-          server.sendWsFrame({
-            'type': 'text.delta',
-            'channel': 'session:s-bg2',
-            'seq': 10 + i,
-            'data': {'turnId': 't-term-1', 'delta': 'a'},
-          });
+        bool isBgFlushTimer(Duration duration, String stack) {
+          final lines = stack.split('\n');
+          return duration == const Duration(milliseconds: 250) &&
+              lines.length > 3 &&
+              lines[3].contains('app_state.dart');
         }
-        server.sendWsFrame({
-          'type': 'tool.call',
-          'channel': 'session:s-bg2',
-          'seq': 50,
-          'data': {'turnId': 't-term-1', 'callId': 'c-1', 'name': 'shell', 'summary': 'ls'},
-        });
 
-        await _waitUntil(
-          () => controller.debugBackgroundStreamFlushCountForTest - baseFlushes == 1,
-          timeout: const Duration(milliseconds: 200),
+        await runZoned(
+          () async {
+            final controller = GrassBagController();
+            addTearDown(controller.dispose);
+            await _drainEventLoop();
+
+            await _addAndConnectHost(controller, server);
+            await _waitUntil(() => server.sockets.isNotEmpty);
+
+            controller.selectSession('s-bg2');
+            await _waitUntil(() => controller.state.activeSessionId == 's-bg2' && controller.state.isStreaming);
+            controller.selectSession('s-fg2');
+            await _waitUntil(() => controller.state.activeSessionId == 's-fg2');
+
+            final baseFlushes = controller.debugBackgroundStreamFlushCountForTest;
+
+            // Send 30 deltas followed immediately by a structural `tool.call` frame.
+            // Because the 250ms coalesce timer is held as a manual timer and never fired,
+            // any flush proves immediate structural flushing without a fragile 200ms wall-clock race.
+            for (var i = 0; i < 30; i++) {
+              server.sendWsFrame({
+                'type': 'text.delta',
+                'channel': 'session:s-bg2',
+                'seq': 10 + i,
+                'data': {'turnId': 't-term-1', 'delta': 'a'},
+              });
+            }
+            server.sendWsFrame({
+              'type': 'tool.call',
+              'channel': 'session:s-bg2',
+              'seq': 50,
+              'data': {'turnId': 't-term-1', 'callId': 'c-1', 'name': 'shell', 'summary': 'ls'},
+            });
+
+            await _waitUntil(
+              () => controller.debugBackgroundStreamFlushCountForTest - baseFlushes == 1,
+            );
+            expect(controller.debugBackgroundStreamFlushCountForTest - baseFlushes, 1);
+
+            // Send 30 more deltas followed immediately by `turn.completed`.
+            for (var i = 0; i < 30; i++) {
+              server.sendWsFrame({
+                'type': 'text.delta',
+                'channel': 'session:s-bg2',
+                'seq': 60 + i,
+                'data': {'turnId': 't-term-1', 'delta': 'b'},
+              });
+            }
+            server.sendWsFrame({
+              'type': 'turn.completed',
+              'channel': 'session:s-bg2',
+              'seq': 100,
+              'data': {'turnId': 't-term-1'},
+            });
+
+            await _waitUntil(
+              () => controller.debugBackgroundStreamFlushCountForTest - baseFlushes == 2,
+            );
+            expect(controller.debugBackgroundStreamFlushCountForTest - baseFlushes, 2);
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, f) {
+              if (isBgFlushTimer(duration, StackTrace.current.toString())) {
+                return _ManualTimer(f);
+              }
+              return parent.createTimer(zone, duration, f);
+            },
+          ),
         );
-        expect(controller.debugBackgroundStreamFlushCountForTest - baseFlushes, 1);
-
-        // Send 30 more deltas followed immediately by `turn.completed`.
-        for (var i = 0; i < 30; i++) {
-          server.sendWsFrame({
-            'type': 'text.delta',
-            'channel': 'session:s-bg2',
-            'seq': 60 + i,
-            'data': {'turnId': 't-term-1', 'delta': 'b'},
-          });
-        }
-        server.sendWsFrame({
-          'type': 'turn.completed',
-          'channel': 'session:s-bg2',
-          'seq': 100,
-          'data': {'turnId': 't-term-1'},
-        });
-
-        await _waitUntil(
-          () => controller.debugBackgroundStreamFlushCountForTest - baseFlushes == 2,
-          timeout: const Duration(milliseconds: 200),
-        );
-        expect(controller.debugBackgroundStreamFlushCountForTest - baseFlushes, 2);
       },
     );
   });
@@ -763,7 +903,7 @@ void main() {
 
         final controller = GrassBagController();
         addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _drainEventLoop();
 
         final hostAId = await _addAndConnectHost(controller, hostA);
         final hostBId = await _addAndConnectHost(controller, hostB, connect: false);
@@ -787,12 +927,14 @@ void main() {
             await _waitUntil(() => controller.state.activeSessionId == 'sess-GitHostA-1');
 
             final gate = Completer<void>();
+            final arrived = Completer<void>();
             hostA.gitWriteGate = gate;
+            hostA.gitWriteArrived = arrived;
             hostA.gitWriteHttpCode = httpCode;
 
             final pending = op.invoke();
-            // Let the HTTP request reach Host A before switching.
-            await Future<void>.delayed(const Duration(milliseconds: 30));
+            // Deterministically wait until the HTTP request reaches Host A before switching.
+            await arrived.future.timeout(const Duration(seconds: 5));
 
             await controller.switchHost(hostBId, awaitConnect: true, announce: false);
             await _waitUntil(
@@ -806,7 +948,7 @@ void main() {
             // Release the stale Host A response.
             gate.complete();
             final result = await pending;
-            await Future<void>.delayed(const Duration(milliseconds: 30));
+            await _drainEventLoop();
 
             expect(
               result,
@@ -886,31 +1028,38 @@ void main() {
 
         final controller = GrassBagController();
         addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _drainEventLoop();
 
         await _addAndConnectHost(controller, host);
         controller.selectSession('s-ws1');
         await _waitUntil(() => controller.state.activeSessionId == 's-ws1');
 
         final gate = Completer<void>();
+        final arrived = Completer<void>();
         host.gitWriteGate = gate;
+        host.gitWriteArrived = arrived;
         host.gitWriteHttpCode = 200;
 
         final pending = controller.checkoutWorkspaceGit('feature/x');
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await arrived.future.timeout(const Duration(seconds: 5));
 
         // Switch to a different workspace/session on the same host while checkout is in flight.
         controller.selectSession('s-ws2');
-        await _waitUntil(() => controller.state.activeSessionId == 's-ws2');
-        // Let the new session's initial bundle/diff fetch settle before measuring post-release traffic.
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+        await _waitUntil(
+          () =>
+              controller.state.activeSessionId == 's-ws2' &&
+              !controller.state.loadingSession &&
+              host.recordedPaths.any((p) => p.contains('/sessions/s-ws2/turns')) &&
+              host.nonGatedInFlightRequests == 0,
+        );
+        await _drainEventLoop();
         controller.dismissToast();
         final diffsBefore = host.diffRequests;
         final dirsBefore = host.dirRequests;
 
         gate.complete();
         final ok = await pending;
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await _drainEventLoop();
 
         expect(ok, isFalse);
         expect(host.diffRequests, diffsBefore);
@@ -929,7 +1078,7 @@ void main() {
 
         final controller = GrassBagController();
         addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _drainEventLoop();
 
         await _addAndConnectHost(controller, hostA);
         final hostBId = await _addAndConnectHost(controller, hostB, connect: false);
@@ -966,9 +1115,11 @@ void main() {
         // 4. Stale response after host switch
         hostA.gitStatusHttpCode = 200;
         final gate = Completer<void>();
+        final arrived = Completer<void>();
         hostA.gitStatusGate = gate;
+        hostA.gitStatusArrived = arrived;
         final pendingStatus = controller.getWorkspaceGitStatus();
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        await arrived.future.timeout(const Duration(seconds: 5));
         await controller.switchHost(hostBId, awaitConnect: true, announce: false);
         gate.complete();
         final staleStatus = await pendingStatus;
@@ -987,7 +1138,7 @@ void main() {
 
         final controller = GrassBagController();
         addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _drainEventLoop();
 
         await _addAndConnectHost(controller, server);
 
@@ -1046,7 +1197,7 @@ void main() {
 
         final controller = GrassBagController();
         addTearDown(controller.dispose);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _drainEventLoop();
 
         await _addAndConnectHost(controller, server);
         await controller.refreshSchedules(silent: true);

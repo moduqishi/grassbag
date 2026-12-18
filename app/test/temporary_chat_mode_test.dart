@@ -902,24 +902,130 @@ void main() {
     GrassBagController.allowLoopbackRemoteForTest = false;
   });
 
-  Future<void> waitUntil(
-    bool Function() predicate, {
-    Duration timeout = const Duration(seconds: 4),
-  }) async {
-    final deadline = DateTime.now().add(timeout);
-    while (DateTime.now().isBefore(deadline)) {
-      if (predicate()) return;
-      await Future<void>.delayed(const Duration(milliseconds: 25));
+  Future<void> drainEventLoop({int turns = 4}) async {
+    for (var i = 0; i < turns; i++) {
+      final c = Completer<void>();
+      Timer.run(c.complete);
+      await c.future;
     }
   }
 
-  // The 400 ms second-stage batch uses real loopback sockets. Pumping
-  // Flutter timers is not evidence it finished: wait for its actual result
-  // before the fixture disposes the HTTP transport.
+  Future<void> pauseRealTimer(Duration duration) {
+    final c = Completer<void>();
+    Timer(duration, c.complete);
+    return c.future;
+  }
+
+  Future<void> yieldRealAsync() async {
+    await drainEventLoop(turns: 2);
+    await pauseRealTimer(const Duration(milliseconds: 3));
+  }
+
+  Future<void> settleLoopbackIo() async {
+    await drainEventLoop(turns: 4);
+    await pauseRealTimer(const Duration(milliseconds: 12));
+    await drainEventLoop(turns: 4);
+  }
+
+  Future<void> waitForRealWallClockGuard(
+    WidgetTester tester,
+    Duration duration,
+  ) async {
+    await tester.runAsync(() async {
+      final sw = Stopwatch()..start();
+      while (sw.elapsed < duration) {
+        await pauseRealTimer(duration - sw.elapsed);
+      }
+    });
+  }
+
+  Future<void> waitUntil(
+    bool Function() predicate, {
+    Duration timeout = const Duration(seconds: 4),
+    String? reason,
+  }) async {
+    if (predicate()) return;
+    await drainEventLoop(turns: 2);
+    if (predicate()) return;
+    final sw = Stopwatch()..start();
+    while (sw.elapsed < timeout) {
+      await pauseRealTimer(const Duration(milliseconds: 4));
+      if (predicate()) return;
+    }
+    if (!predicate()) {
+      fail(reason ?? 'Timed out waiting for predicate after ${timeout.inMilliseconds}ms');
+    }
+  }
+
+  Future<void> pumpAsyncFrames(
+    WidgetTester tester, {
+    int count = 5,
+    Duration step = const Duration(milliseconds: 100),
+  }) async {
+    for (var i = 0; i < count; i++) {
+      await tester.runAsync(yieldRealAsync);
+      await tester.pump(step);
+    }
+  }
+
+  Future<void> pumpUntilCondition(
+    WidgetTester tester,
+    bool Function() ready, {
+    Duration? step = const Duration(milliseconds: 16),
+    Duration timeout = const Duration(seconds: 4),
+    bool pumpFrames = true,
+    String? reason,
+  }) async {
+    if (ready()) return;
+    final sw = Stopwatch()..start();
+    while (sw.elapsed < timeout) {
+      await tester.runAsync(() async {
+        await drainEventLoop(turns: 2);
+        if (!ready()) {
+          await pauseRealTimer(const Duration(milliseconds: 4));
+        }
+      });
+      if (pumpFrames) {
+        if (step != null) {
+          await tester.pump(step);
+        } else {
+          await tester.pump();
+        }
+      } else {
+        await tester.idle();
+      }
+      if (ready()) return;
+    }
+    if (!ready()) {
+      fail(reason ?? 'Timed out waiting for widget condition after ${timeout.inMilliseconds}ms');
+    }
+  }
+
+  // The 400 ms second-stage batch uses real loopback sockets, and if re-armed
+  // from a widget callback its delay timer may live on the test fake clock.
+  // Advance both clocks together until hydration finishes before teardown.
   Future<void> finishQueueHydration(WidgetTester tester, GrassBagController ctrl) async {
-    await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
+    await pumpUntilCondition(
+      tester,
+      () => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains,
+      step: const Duration(milliseconds: 50),
+    );
     expect(ctrl.state.speechConfigured, isTrue);
     expect(ctrl.state.hydratingDomains, isFalse);
+  }
+
+  Future<void> finishStage2HydrationIfConnected(
+    WidgetTester tester,
+    GrassBagController ctrl,
+  ) async {
+    if (!ctrl.state.isDshConnected) return;
+    await pumpUntilCondition(
+      tester,
+      () =>
+          !ctrl.state.isDshConnected ||
+          (ctrl.state.speechConfigured && !ctrl.state.hydratingDomains),
+      step: const Duration(milliseconds: 50),
+    );
   }
 
   Future<GrassBagController> connectTemporary(_MockEphemeralHost mockHost,
@@ -930,7 +1036,7 @@ void main() {
     final container = provided ?? ProviderContainer();
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await drainEventLoop();
 
     final addedHost = ctrl.addRemoteHost(
       'http://127.0.0.1:${mockHost.port}/?token=test-tok',
@@ -979,12 +1085,8 @@ void main() {
     ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
     await tester.pumpWidget(UncontrolledProviderScope(container: container,
       child: const GrassBagApp(skipLaunchGate: true)));
-    Future<void> frames([int n = 5]) async {
-      for (var i = 0; i < n; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-    }
+    Future<void> frames([int n = 5]) =>
+        pumpAsyncFrames(tester, count: n, step: const Duration(milliseconds: 100));
     try {
       await frames(7);
       await tester.enterText(find.byType(EditableText).first, '/temp');
@@ -1077,12 +1179,8 @@ void main() {
       ctrl.state = ctrl.state.copyWith(onboardingCompleted: true);
       await tester.pumpWidget(UncontrolledProviderScope(container: c,
         child: const GrassBagApp(skipLaunchGate: true)));
-      Future<void> frames([int count = 5]) async {
-        for (var i = 0; i < count; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-          await tester.pump(const Duration(milliseconds: 100));
-        }
-      }
+      Future<void> frames([int count = 5]) =>
+          pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 100));
       try {
         await frames(9);
         final plus = find.byKey(const ValueKey('composer-plus-btn')).hitTestable();
@@ -1125,10 +1223,9 @@ void main() {
             expect(ctrl.state.pendingAttachments, hasLength(remaining - 1));
           }
           expect(ctrl.state.pendingAttachments, isEmpty);
-          // Let the temporary notice animation and real-time tap debouncer settle.
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+          // Let the temporary notice animation and fake-clock tap debouncer settle.
           await tester.pump(const Duration(seconds: 4));
-          await frames(12);
+          await frames(6);
           expect(tester.widget<EditableText>(edit).controller.text, text);
           expect(action, findsOneWidget);
           await tester.tap(action);
@@ -1367,7 +1464,7 @@ void main() {
         await waitUntil(() => delayed == 'host'
             ? host.completedEphemeralDeletes.contains('ephem-live-1')
             : oldLocalReturned.isCompleted);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await settleLoopbackIo();
         expect(ctrl.state.toast?.id, latestNoticeId);
         expect(ctrl.state.toast?.text, '清理已确认');
         expect(host.deletedNormalIds, isEmpty);
@@ -1733,10 +1830,7 @@ void main() {
       container: scope, child: const GrassBagApp(skipLaunchGate: true),
     ));
     Future<void> frame() async {
-      for (var i = 0; i < 5; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-        await tester.pump(const Duration(milliseconds: 110));
-      }
+      await pumpAsyncFrames(tester, count: 5, step: const Duration(milliseconds: 110));
       expect(tester.takeException(), isNull);
     }
     try {
@@ -1762,6 +1856,7 @@ void main() {
       expect(find.descendant(of: home, matching: find.textContaining('待应用')), findsNothing);
     } finally {
       ctrl.startNewChat();
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     }
@@ -1779,7 +1874,7 @@ void main() {
     await waitUntil(() => host.permissionSelections.isNotEmpty);
     final latest = ctrl.setConversationPermission('workspace-write');
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await settleLoopbackIo();
       expect(host.permissionSelections, [('sess-saved-1', 'read-only')]);
     } finally {
       host.holdPermission!.complete();
@@ -1840,7 +1935,7 @@ void main() {
       await waitUntil(() => host.planControlCommands.isNotEmpty);
       final exit = ctrl.setPlanMode(false);
       try {
-        await Future<void>.delayed(const Duration(milliseconds: 40));
+        await settleLoopbackIo();
         expect(host.planControlCommands, ['/plan']);
         expect(ctrl.state.selectedPlanMode, isFalse);
       } finally {
@@ -1945,10 +2040,7 @@ void main() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container, child: const GrassBagApp(skipLaunchGate: true),
       ));
-      for (var i = 0; i < 5; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-        await tester.pump(const Duration(milliseconds: 140));
-      }
+      await pumpAsyncFrames(tester, count: 5, step: const Duration(milliseconds: 140));
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
       final origin = ctrl.state.chatScope;
@@ -1967,10 +2059,12 @@ void main() {
         });
         // Real socket I/O and widget microtasks have different clocks. Let
         // both deliver the request while withholding the presentation frame.
-        for (var i = 0; i < 100 && !pending.isCompleted && host.miniAppReplies.isEmpty; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.idle();
-        }
+        await pumpUntilCondition(
+          tester,
+          () => pending.isCompleted || host.miniAppReplies.isNotEmpty,
+          pumpFrames: false,
+          reason: 'The decoder must reach the queued request.',
+        );
         expect(pending.isCompleted, isTrue, reason: 'The decoder must reach the queued request.');
         expect(ide, findsNothing);
         if (scenario == 'next-chat') ctrl.startNewChat();
@@ -1980,10 +2074,12 @@ void main() {
         }
 
         await tester.pump();
-        for (var i = 0; i < 90 && host.miniAppReplies.isEmpty; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.pump();
-        }
+        await pumpUntilCondition(
+          tester,
+          () => host.miniAppReplies.isNotEmpty,
+          step: null,
+          reason: 'The host must receive the mini-app reply.',
+        );
         await tester.pump(const Duration(milliseconds: 420));
         expect(host.miniAppReplies, hasLength(1));
         final reply = host.miniAppReplies.single;
@@ -2000,6 +2096,7 @@ void main() {
         expect(host.attemptIds, attemptIds);
         expect(await GrassBagStorage.instance.loadMiniAppState(appId), isNull);
       } finally {
+        await finishStage2HydrationIfConnected(tester, ctrl);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 15));
       }
@@ -2029,10 +2126,7 @@ void main() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container, child: const GrassBagApp(skipLaunchGate: true)));
       Future<void> tick([int count=6]) async {
-        for (var i = 0; i < count; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.pump(const Duration(milliseconds: 100));
-        }
+        await pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 360));
         expect(tester.takeException(), isNull);
       }
@@ -2188,6 +2282,7 @@ void main() {
         expect(stored, isNot(contains('只在此处回答')));
         expect(stored, isNot(contains('趋势图默认显示几天？')));
       }
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     });
@@ -2216,10 +2311,7 @@ void main() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container, child: const GrassBagApp(skipLaunchGate: true)));
       Future<void> tick([int count=6]) async {
-        for (var i = 0; i < count; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.pump(const Duration(milliseconds: 100));
-        }
+        await pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 360));
         expect(tester.takeException(), isNull);
       }
@@ -2234,8 +2326,8 @@ void main() {
         }));
         await tick();
         expect(ctrl.state.pendingApprovalInteractionId, id);
-        // Allow the takeover's wall-clock anti-mistap guard to expire.
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 280)));
+        // Allow the takeover's wall-clock anti-mistap guard (260ms) to expire.
+        await waitForRealWallClockGuard(tester, const Duration(milliseconds: 270));
       }
       Future<void> tap(Finder f) async {
         await tester.ensureVisible(f);
@@ -2345,6 +2437,7 @@ void main() {
         expect(prefs.getKeys().map(prefs.get).join(), isNot(contains('src/focus/timer.ts')));
       }
       expect(host.attemptIds, hasLength(baseline));
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     });
@@ -2450,7 +2543,8 @@ void main() {
     ctrl.exitTemporaryChat(silent:true);
     expect(ctrl.state.lastRemovedQueuedMessage,isNull);
     expect(ctrl.state.pendingOutbox,isEmpty);
-    await Future<void>.delayed(const Duration(milliseconds:450));
+    ctrl.handleAppPaused();
+    await drainEventLoop(turns: 6);
     final prefs=await SharedPreferences.getInstance();
     expect(prefs.getKeys().map(prefs.get).join(),isNot(contains(firstQueued.text)));
   });
@@ -2530,12 +2624,8 @@ void main() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container, child: const GrassBagApp(skipLaunchGate: true),
       ));
-      Future<void> tick([int n = 3]) async {
-        for (var i = 0; i < n; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-          await tester.pump(const Duration(milliseconds: 35));
-        }
-      }
+      Future<void> tick([int n = 3]) =>
+          pumpAsyncFrames(tester, count: n, step: const Duration(milliseconds: 35));
       await tick(16);
       const prompt = '检查同一条消息';
       const reply = '回复已收到';
@@ -2552,8 +2642,8 @@ void main() {
         }));
       }
       for (var n = 1; n <= 2; n++) {
-        // The existing Stop -> Send guard is based on wall time.
-        if (n > 1) await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+        // The existing Stop -> Send guard is based on wall time (320ms).
+        if (n > 1) await waitForRealWallClockGuard(tester, const Duration(milliseconds: 330));
         host.holdMessageResponse = Completer<void>();
         await tester.enterText(editor, prompt);
         await tick();
@@ -2629,6 +2719,7 @@ void main() {
         expect(stored, isNot(contains(prompt)));
         expect(stored, isNot(contains(reply)));
       }
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -2658,20 +2749,11 @@ void main() {
       ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
       await tester.pumpWidget(UncontrolledProviderScope(
           container: container, child: const GrassBagApp(skipLaunchGate: true)));
-      Future<void> settle() async {
-        for (var i = 0; i < 5; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.pump(const Duration(milliseconds: 120));
-        }
-      }
+      Future<void> settle() =>
+          pumpAsyncFrames(tester, count: 5, step: const Duration(milliseconds: 120));
       await settle();
-      Future<void> pumpUntil(bool Function() done) async {
-        for (var i = 0; i < 150 && !done(); i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-          await tester.pump(const Duration(milliseconds: 1));
-        }
-        expect(done(), isTrue);
-      }
+      Future<void> pumpUntil(bool Function() done) =>
+          pumpUntilCondition(tester, done, step: const Duration(milliseconds: 1));
       final editor = find.byType(EditableText).first;
       String draft() => tester.widget<EditableText>(editor).controller.text;
       const queued = '  queuedLine();\n\n';
@@ -2750,12 +2832,8 @@ void main() {
         ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
         await tester.pumpWidget(UncontrolledProviderScope(
             container: container, child: const GrassBagApp(skipLaunchGate: true)));
-        Future<void> tick([int count = 5]) async {
-          for (var i = 0; i < count; i++) {
-            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-            await tester.pump(const Duration(milliseconds: 120));
-          }
-        }
+        Future<void> tick([int count = 5]) =>
+            pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 120));
         await tick();
         final editor = find.byType(EditableText).first;
         Finder key(String value) => find.byKey(ValueKey(value));
@@ -2778,13 +2856,8 @@ void main() {
         // Actual loopback HTTP and the widget's fake timer don't share a
         // clock. Wait for the *state* from the real response while pumping
         // frames without advancing the debounce.
-        Future<void> waitForLoopback(bool Function() ready, String reason) async {
-          for (var i = 0; i < 150 && !ready(); i++) {
-            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-            await tester.pump();
-          }
-          expect(ready(), isTrue, reason: reason);
-        }
+        Future<void> waitForLoopback(bool Function() ready, String reason) =>
+            pumpUntilCondition(tester, ready, step: null, reason: reason);
 
         final sid = ctrl.state.activeSessionId;
         final paused = find.textContaining('已暂停 · 发新消息继续');
@@ -2875,7 +2948,7 @@ void main() {
           final beforeNextReply = host.messageReplies;
           // Composer protects taps for 320 ms of wall-clock time after
           // Stop. Pumping the fake frame clock does not advance that guard.
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+          await waitForRealWallClockGuard(tester, const Duration(milliseconds: 330));
           await send(next);
           // Fixed fake frames don't bound delivery to the loopback host.
           // Require its reply and the editor's completed send, then retain all
@@ -2938,12 +3011,8 @@ void main() {
         ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
         await tester.pumpWidget(UncontrolledProviderScope(
             container: container, child: const GrassBagApp(skipLaunchGate: true)));
-        Future<void> tick([int count = 4]) async {
-          for (var i = 0; i < count; i++) {
-            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-            await tester.pump(const Duration(milliseconds: 90));
-          }
-        }
+        Future<void> tick([int count = 4]) =>
+            pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 90));
         await tick();
         final editor = find.byType(EditableText).first;
         final button = find.byKey(const ValueKey('composer-action-btn'));
@@ -2978,7 +3047,7 @@ void main() {
         host.historyOverride = history;
         final baseLength = history.length;
         host.holdMessageResponse = Completer<void>();
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+        await waitForRealWallClockGuard(tester, const Duration(milliseconds: 330));
         await send(rawNext);
         expect(host.attemptIds, hasLength(before + 3));
         expect(host.attemptIds.toSet(), hasLength(before + 3));
@@ -3181,12 +3250,8 @@ void main() {
         ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: const [stopFirst, stopSecond]);
         await tester.pumpWidget(UncontrolledProviderScope(
             container: container, child: const GrassBagApp(skipLaunchGate: true)));
-        Future<void> tick([int count = 5]) async {
-          for (int i = 0; i < count; i++) {
-            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-            await tester.pump(const Duration(milliseconds: 30));
-          }
-        }
+        Future<void> tick([int count = 5]) =>
+            pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 30));
         await tick(8);
         final editor = find.byType(EditableText).first;
         String draft() => tester.widget<EditableText>(editor).controller.text;
@@ -3535,10 +3600,7 @@ void main() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container:container, child:const GrassBagApp(skipLaunchGate:true)));
       Future<void> tick([int count=4]) async {
-        for (var i=0;i<count;i++) {
-          await tester.runAsync(()=>Future<void>.delayed(const Duration(milliseconds:12)));
-          await tester.pump(const Duration(milliseconds:95));
-        }
+        await pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 95));
         await tester.pump(const Duration(milliseconds:260));
       }
       await tick();
@@ -3649,6 +3711,7 @@ void main() {
         final prefs=await SharedPreferences.getInstance();
         expect(prefs.getKeys().map(prefs.get).join(),isNot(contains(original)));
       }
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds:15));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -3778,12 +3841,8 @@ void main() {
         ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
         await tester.pumpWidget(UncontrolledProviderScope(
           container: container, child: const GrassBagApp(skipLaunchGate: true)));
-        Future<void> tick([int n = 5]) async {
-          for (var i = 0; i < n; ++i) {
-            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 13)));
-            await tester.pump(const Duration(milliseconds: 112));
-          }
-        }
+        Future<void> tick([int n = 5]) =>
+            pumpAsyncFrames(tester, count: n, step: const Duration(milliseconds: 112));
         await tick();
         final editor = find.byType(EditableText).first;
         String draft() => tester.widget<EditableText>(editor).controller.text;
@@ -3994,7 +4053,12 @@ void main() {
           {...row, 'id': 'another-queue-item', 'text': '其他作用域'},
         ]},
       }));
-      await Future<void>.delayed(const Duration(milliseconds: 70));
+      await waitUntil(
+        () => ctrl
+            .queuedSessionsForActiveHost()
+            .expand((session) => session.items)
+            .any((item) => item.id == 'another-queue-item'),
+      );
       expect(witness!.accepted, isFalse);
       expect(ctrl.queuedSessionsForActiveHost().expand((session) => session.items)
           .where((item) => item.id == 'another-queue-item').single.rawSerializedText, isNull);
@@ -4005,7 +4069,7 @@ void main() {
           'op': 'event', 'seq': 62, 'channel': 'session:$sid', 'type': 'queue.updated',
           'data': {'sessionId': sid, 'queue': [row]},
         }));
-        await Future<void>.delayed(const Duration(milliseconds: 70));
+        await settleLoopbackIo();
         expect(ctrl.getComposerDraftForActiveHost(), '普通草稿');
         expect(ctrl.queuedSessionsForActiveHost().expand((session) => session.items)
             .any((item) => item.id == 'different-server-id'), isFalse);
@@ -4058,7 +4122,7 @@ void main() {
     }));
     final pages = host.temporaryPageRequests;
     delayed(80);
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await settleLoopbackIo();
     expect(host.temporaryPageRequests, pages);
     expect(ctrl.queuedSessionsForActiveHost(), isEmpty);
     host.ordinarySessionId = sid;
@@ -4086,12 +4150,8 @@ void main() {
     expect(host.receiptProbes, isEmpty);
   });
 
-  Future<void> pumpInbox(WidgetTester tester) async {
-    for (var i = 0; i < 7; ++i) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-      await tester.pump(const Duration(milliseconds: 91));
-    }
-  }
+  Future<void> pumpInbox(WidgetTester tester) =>
+      pumpAsyncFrames(tester, count: 7, step: const Duration(milliseconds: 91));
 
   testWidgets('background inbox switches to its actual queued conversation', (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -5102,12 +5162,8 @@ export default function App() {
         ))),
       ),
     ));
-    Future<void> tick([int count = 6]) async {
-      for (var i = 0; i < count; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-    }
+    Future<void> tick([int count = 6]) =>
+        pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 100));
     await tester.tap(find.text('收件箱'));
     await tick();
     expect(find.textContaining('暂未找到原对话'), findsOneWidget);
@@ -5133,6 +5189,7 @@ export default function App() {
     expect(ctrl.state.pendingOutbox, isEmpty);
     expect(host.attemptIds, hasLength(1));
     expect(host.createPayloads, isEmpty);
+    await finishStage2HydrationIfConnected(tester, ctrl);
     await tester.pumpWidget(const SizedBox.shrink());
     await tick();
     // Advance past the loopback HTTP client's idle connection timers.
@@ -5223,7 +5280,7 @@ export default function App() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await drainEventLoop();
 
     final addedHost = ctrl.addRemoteHost(
       'http://127.0.0.1:${mockHost.port}/?token=test-tok',
@@ -5286,7 +5343,8 @@ export default function App() {
     expect(await ctrl.forkActiveSession(), isFalse);
 
     // Flush App storage timers and check preferences, offline history and outbox.
-    await Future<void>.delayed(const Duration(milliseconds: 600));
+    ctrl.handleAppPaused();
+    await drainEventLoop(turns: 6);
     final prefs = await SharedPreferences.getInstance();
     for (final key in prefs.getKeys()) {
       final rawVal = prefs.get(key)?.toString() ?? '';
@@ -5301,7 +5359,7 @@ export default function App() {
     // 2. Closing Temporary Chat via `exitTemporaryChat()` immediately fires DELETE ?ephemeral=true,
     //    clears turns & temporary draft, and restores the user's normal `__new__` draft!
     ctrl.exitTemporaryChat();
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await waitUntil(() => mockHost.deletedEphemeralIds.contains('ephem-live-1'));
 
     final afterExit = container.read(appProvider);
     expect(afterExit.isTemporaryChat, isFalse);
@@ -5318,7 +5376,7 @@ export default function App() {
     expect(container.read(appProvider).activeSessionId, 'ephem-live-2');
 
     ctrl.selectSession('sess-saved-1');
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await waitUntil(() => mockHost.deletedEphemeralIds.length >= 2);
     expect(container.read(appProvider).isTemporaryChat, isFalse);
     expect(container.read(appProvider).activeSessionId, 'sess-saved-1');
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1', 'ephem-live-2']);
@@ -5341,7 +5399,7 @@ export default function App() {
         await host.start();
         container = ProviderContainer();
         ctrl = container.read(appProvider.notifier);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await drainEventLoop();
         final remote = ctrl.addRemoteHost('http://127.0.0.1:${host.port}/?token=test-tok',
             name: 'Loopback', silent: true, autoProbe: false)!;
         await ctrl.switchHost(remote.id, awaitConnect: true);
@@ -5367,10 +5425,11 @@ export default function App() {
       await tester.pump(const Duration(milliseconds: 550));
       expect(ctrl.state.isTemporaryChat, isFalse);
       expect(ctrl.state.activeSessionId, isNull);
-      for (var n = 0; n < 40 && !(ctrl.state.isDshConnected && ctrl.state.hasAvailableModels); n++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-        await tester.pump(const Duration(milliseconds: 16));
-      }
+      await pumpUntilCondition(
+        tester,
+        () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels,
+        step: const Duration(milliseconds: 16),
+      );
       expect(ctrl.state.isDshConnected && ctrl.state.hasAvailableModels, true);
       final field = find.byType(EditableText).first;
       const prompt = '普通新对话的首条消息';
@@ -5404,7 +5463,7 @@ export default function App() {
 
       Future<void> pump(String part, [int n = 5]) async {
         for (var i = 0; i < n; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.runAsync(yieldRealAsync);
           await tester.pump(const Duration(milliseconds: 16));
           record(part);
         }
@@ -5534,7 +5593,7 @@ export default function App() {
         await host.start();
         container = ProviderContainer();
         ctrl = container.read(appProvider.notifier);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await drainEventLoop();
         final addedHost = ctrl.addRemoteHost(
           'http://127.0.0.1:${host.port}/?token=test-tok',
           name: 'MacStudio',
@@ -5559,19 +5618,15 @@ export default function App() {
         ),
       ));
       await tester.pump(const Duration(milliseconds: 450));
-      for (var n = 0; n < 60; n++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-        await tester.pump(const Duration(milliseconds: 25));
-        if (ctrl.state.isDshConnected && ctrl.state.hasAvailableModels) break;
-      }
+      await pumpUntilCondition(
+        tester,
+        () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels,
+        step: const Duration(milliseconds: 25),
+      );
       expect(ctrl.state.isDshConnected, isTrue);
       expect(ctrl.state.hasAvailableModels, isTrue);
-      Future<void> tick([int count = 4]) async {
-        for (int i = 0; i < count; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-          await tester.pump(const Duration(milliseconds: 18));
-        }
-      }
+      Future<void> tick([int count = 4]) =>
+          pumpAsyncFrames(tester, count: count, step: const Duration(milliseconds: 18));
       if (temporary) {
         await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
         await tester.pump();
@@ -5674,7 +5729,7 @@ export default function App() {
         await mockHost.start();
         container = ProviderContainer();
         ctrl = container.read(appProvider.notifier);
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await drainEventLoop();
         final addedHost = ctrl.addRemoteHost(
           'http://127.0.0.1:${mockHost.port}/?token=test-tok',
           name: 'MacStudio',
@@ -5715,11 +5770,11 @@ export default function App() {
         ),
       ));
       await tester.pump(const Duration(milliseconds: 450));
-      for (var n = 0; n < 60; n++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-        await tester.pump(const Duration(milliseconds: 25));
-        if (ctrl.state.isDshConnected && ctrl.state.hasAvailableModels) break;
-      }
+      await pumpUntilCondition(
+        tester,
+        () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels,
+        step: const Duration(milliseconds: 25),
+      );
       expect(ctrl.state.isDshConnected, isTrue);
       expect(ctrl.state.hasAvailableModels, isTrue);
       await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
@@ -5766,7 +5821,7 @@ export default function App() {
         expect(ctrl.state.isTemporaryChat, isTrue);
       }
       Future<void> tickFrame() async {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.runAsync(yieldRealAsync);
         await tester.pump(const Duration(milliseconds: 16));
         checkFrame();
       }
@@ -5891,7 +5946,7 @@ export default function App() {
           await tickUntil(() => !ctrl.state.isStreaming);
           await tickUntil(() => mockHost.temporaryPageRequests > 0);
           expect(mockHost.temporaryPageRequests, greaterThan(0));
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 40)));
+          await tester.runAsync(settleLoopbackIo);
           await tester.pump(const Duration(milliseconds: 350));
           expect(ctrl.state.isTemporaryChat, isTrue);
           expect(ctrl.state.turns.single.userMessage?.text, prompt);
@@ -5927,11 +5982,11 @@ export default function App() {
         }
       }
       // Let staged bootstrap requests finish before tearing down the loopback host.
-      await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured));
+      await finishStage2HydrationIfConnected(tester, ctrl);
       final previouslySentFrames = runner?.frames.length ?? 0;
       ctrl.exitTemporaryChat(silent: true);
       await tester.pump();
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 70)));
+      await tester.runAsync(settleLoopbackIo);
       await tester.pump(const Duration(milliseconds: 450));
       expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
       expect(ctrl.state.turns, isEmpty);
@@ -5963,7 +6018,7 @@ export default function App() {
       await mockHost.start();
       container = ProviderContainer();
       ctrl = container.read(appProvider.notifier);
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await drainEventLoop();
       final addedHost = ctrl.addRemoteHost(
         'http://127.0.0.1:${mockHost.port}/?token=test-tok',
         name: 'MacStudio',
@@ -6059,9 +6114,12 @@ export default function App() {
 
     await tester.tap(find.byKey(const ValueKey('exit-temp-chat-btn')));
     await tester.pump();
-    await tester.runAsync(() async {
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-    });
+    await pumpUntilCondition(
+      tester,
+      () => mockHost.deletedEphemeralIds.contains('ephem-live-1'),
+      step: const Duration(milliseconds: 25),
+    );
+    await tester.runAsync(settleLoopbackIo);
     await tester.pump(const Duration(milliseconds: 350));
 
     expect(container.read(appProvider).isTemporaryChat, isFalse);
@@ -6069,8 +6127,10 @@ export default function App() {
     expect(container.read(appProvider).turns, isEmpty);
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1']);
 
-    // Allow the 6s receipt window and the subsequent cleanup warning to finish.
-    await tester.pump(const Duration(seconds: 12));
+    // Allow the 6s receipt window, cleanup warning, and staged hydration to finish cleanly.
+    await finishStage2HydrationIfConnected(tester, ctrl);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 16));
   });
 
   test('temporary model catalog refresh never writes a default the user did not choose', () async {
@@ -6082,7 +6142,7 @@ export default function App() {
     expect(host.settingsWrites, isEmpty);
     host.stableModelDefault = false;
     await ctrl.refreshModelCatalog();
-    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await settleLoopbackIo();
     expect(ctrl.state.hasAvailableModels, isTrue);
     expect(host.settingsWrites.where((body) => body['ns'] == 'agent-default-model'), isEmpty);
     expect(host.createPayloads, isEmpty);
@@ -6220,7 +6280,7 @@ export default function App() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await drainEventLoop();
 
     final addedHost = ctrl.addRemoteHost(
       'http://127.0.0.1:${mockHost.port}/?token=test-tok',
@@ -6287,10 +6347,7 @@ export default function App() {
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container, child: const GrassBagApp(skipLaunchGate: true)));
       Future<void> tick() async {
-        for (var i = 0; i < 6; i++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 13)));
-          await tester.pump(const Duration(milliseconds: 100));
-        }
+        await pumpAsyncFrames(tester, count: 6, step: const Duration(milliseconds: 100));
         expect(tester.takeException(), isNull);
       }
       Finder key(String name) => find.byKey(ValueKey(name));
@@ -6328,7 +6385,7 @@ export default function App() {
       final editor = find.byType(EditableText).first;
       // The previous stream's Stop tap is intentionally guarded for 320ms
       // (wall clock, not the widget test's virtual time).
-      if (started) await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 350)));
+      if (started) await waitForRealWallClockGuard(tester, const Duration(milliseconds: 330));
       await tester.enterText(editor, '普通话题');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
@@ -6343,6 +6400,7 @@ export default function App() {
       expect(host.createPayloads.last['presetId'], 'standard');
       expect(host.settingsWrites, isEmpty);
       ctrl.startNewChat();
+      await finishStage2HydrationIfConnected(tester, ctrl);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -6451,10 +6509,7 @@ export default function App() {
           ));
 
           Future<void> tick() async {
-            for (var index = 0; index < 5; index++) {
-              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
-              await tester.pump(const Duration(milliseconds: 105));
-            }
+            await pumpAsyncFrames(tester, count: 5, step: const Duration(milliseconds: 105));
             expect(tester.takeException(), isNull);
           }
 
@@ -6549,12 +6604,8 @@ export default function App() {
     }))!;
     await tester.pumpWidget(UncontrolledProviderScope(
         container: scope, child: const GrassBagApp(skipLaunchGate: true)));
-    Future<void> tick() async {
-      for (var i = 0; i < 5; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-        await tester.pump(const Duration(milliseconds: 125));
-      }
-    }
+    Future<void> tick() =>
+        pumpAsyncFrames(tester, count: 5, step: const Duration(milliseconds: 125));
     await tick();
     await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
     await tick();
@@ -6575,6 +6626,7 @@ export default function App() {
     expect(host.permissionCalls, 0);
     expect(ctrl.state.activePermissionId, 'workspace-write');
     expect(ctrl.state.isTemporaryChat, isFalse);
+    await finishStage2HydrationIfConnected(tester, ctrl);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 16));
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -6644,7 +6696,7 @@ export default function App() {
     ctrl.exitTemporaryChat(silent: true);
     await waitUntil(() => host.permissionReads > reads);
     expect(host.permissionReads, greaterThan(reads));
-    await Future<void>.delayed(const Duration(milliseconds: 40));
+    await settleLoopbackIo();
     expect(ctrl.state.activePermissionId, 'read-only');
     expect(await ctrl.sendPrompt('明确只读'), isTrue);
     expect(host.createPayloads.single['permission'], 'read-only');
@@ -6694,7 +6746,7 @@ export default function App() {
     host.configuredPermission = 'workspace-write';
     await ctrl.setPermission('workspace-write');
     held.complete();
-    await Future<void>.delayed(const Duration(milliseconds: 75));
+    await settleLoopbackIo();
     expect(host.settingsWrites, hasLength(1));
     expect(ctrl.state.activePermissionId, 'workspace-write');
     expect(await ctrl.sendPrompt('按重新选择的权限发送'), isTrue);
@@ -6799,7 +6851,7 @@ export default function App() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await drainEventLoop();
 
     final addedHost = ctrl.addRemoteHost(
       'http://127.0.0.1:${mockHost.port}/?token=test-tok',
@@ -6895,16 +6947,8 @@ export default function App() {
       await mockHost.stop();
     });
 
-    Future<void> waitUntil(bool Function() pred) async {
-      for (var i = 0; i < 80; i++) {
-        if (pred()) return;
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-      }
-      fail('Timed out waiting for predicate');
-    }
-
     final ctrl = container.read(appProvider.notifier);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    await drainEventLoop();
     final addedHost = ctrl.addRemoteHost(
       'http://127.0.0.1:${mockHost.port}/?token=test-tok',
       name: 'TempFullParityHost',
@@ -6969,7 +7013,7 @@ export default function App() {
 
     // 3. Exit Temporary Chat -> goals, prefix allowlist, turns, and remote ephemeral session are wiped
     ctrl.exitTemporaryChat(silent: true);
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await waitUntil(() => mockHost.deletedEphemeralIds.contains('ephem-live-1'));
     final after = container.read(appProvider);
     expect(after.isTemporaryChat, isFalse);
     expect(after.goals, isEmpty);
@@ -6994,7 +7038,7 @@ export default function App() {
       await mockHost.start();
       container = ProviderContainer();
       ctrl = container.read(appProvider.notifier);
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await drainEventLoop();
       final addedHost = ctrl.addRemoteHost(
         'http://127.0.0.1:${mockHost.port}/?token=test-tok',
         name: 'TermSandboxHost',
@@ -7002,10 +7046,9 @@ export default function App() {
         silent: true,
       )!;
       await ctrl.switchHost(addedHost.id, awaitConnect: true);
-      for (var i = 0; i < 60; i++) {
-        if (container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1')) break;
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-      }
+      await waitUntil(
+        () => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'),
+      );
       // Enter Temporary Chat WITHOUT sending a message yet (`activeSessionId == null`)
       ctrl.startTemporaryChat(announce: false);
     });
@@ -7020,10 +7063,7 @@ export default function App() {
           ),
         ),
       );
-      for (var i = 0; i < 80; i++) {
-        if (mockHost.terminalCreateRequests.isNotEmpty) break;
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-      }
+      await waitUntil(() => mockHost.terminalCreateRequests.isNotEmpty);
     });
     await tester.pump();
 
@@ -7036,13 +7076,11 @@ export default function App() {
     // Exiting Temporary Chat immediately closes the PTY and deletes standalone `ephem-live-1`!
     await tester.runAsync(() async {
       ctrl.exitTemporaryChat(silent: true);
-      for (var i = 0; i < 60; i++) {
-        if (mockHost.deletedEphemeralIds.contains('ephem-live-1') &&
-            mockHost.terminalCreateRequests.length >= 2) {
-          break;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-      }
+      await waitUntil(
+        () =>
+            mockHost.deletedEphemeralIds.contains('ephem-live-1') &&
+            mockHost.terminalCreateRequests.length >= 2,
+      );
     });
     await tester.pump();
 

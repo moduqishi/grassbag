@@ -87,10 +87,16 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "${before}" "${GITHUB_SHA}" -- app packages runtime scripts .github/workflows/android-release.yml)"
+          changed="$(git diff --name-only "${before}" "${GITHUB_SHA}" -- \
+            app packages runtime scripts .github/workflows/android-release.yml \
+            ':(exclude)app/test/**' \
+            ':(exclude)app/android/app/src/test/**' \
+            ':(exclude)app/apple/tests/**' \
+            ':(exclude)**/*.test.mjs' \
+            ':(exclude)packages/*/test/**')"
           if [[ -z "${changed}" ]]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "本次推送仅涉及文档或非构建文件，跳过自动发版。"
+            echo "本次推送仅涉及文档、纯测试或非构建文件，跳过自动发版。"
             exit 0
           fi
 

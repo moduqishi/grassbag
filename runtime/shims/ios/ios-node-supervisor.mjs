@@ -7,6 +7,7 @@
  * (`IosRuntimeController`) can start, stop, restart, and upgrade the DSH Worker thread cleanly,
  * as well as run fast native-ARM64 `node` scripts requested from the iSH-ARM64 Alpine terminal!
  */
+import './ios-intl-segmenter-shim.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -842,6 +843,13 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
+  process.on('uncaughtException', (err) => {
+    emitLogLine(`[grassbag-ios-supervisor] Uncaught exception (recovered): ${err?.stack || err?.message || err}`);
+  });
+  process.on('unhandledRejection', (reason) => {
+    emitLogLine(`[grassbag-ios-supervisor] Unhandled rejection (recovered): ${reason?.stack || reason?.message || reason}`);
+  });
+
   if (!supervisorPort || !supervisorToken) {
     console.error('[grassbag-ios-supervisor] Missing GRASSBAG_IOS_SUPERVISOR_PORT or token');
     process.exit(2);

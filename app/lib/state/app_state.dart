@@ -28085,6 +28085,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!mounted || !identical(_liveClient, client) || _postSignInSyncInFlight) return;
     _postSignInSyncInFlight = true;
     try {
+      // On iOS local container, allow the popped WKWebView a brief settle window to
+      // detach WebContent memory before triggering model catalog hydration.
+      if (GrassBagNativeBridge.instance.isIosNative && state.activeHost.isLocal) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        if (!mounted || !identical(_liveClient, client)) return;
+      }
       await _refreshModelsOnly(client);
     } finally {
       _postSignInSyncInFlight = false;

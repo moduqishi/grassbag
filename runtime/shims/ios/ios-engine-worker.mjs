@@ -7,6 +7,7 @@
  * binds `dsh-gbridge` + `ios-ish-subprocess-plugin.mjs` + `ios-sandbox-plugin.mjs`,
  * picks a free loopback port (13080..13095), and boots `@deepseek-ai/dsh` (`dsh web`).
  */
+import './ios-intl-segmenter-shim.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -282,6 +283,10 @@ async function bootIosEngineWorker() {
       setIshMaxConcurrencyFn = shimMod.setIshMaxConcurrency;
     }
   } catch {}
+
+  process.on('unhandledRejection', (reason) => {
+    console.error(`[grassbag-ios-worker] Unhandled rejection: ${reason?.stack || reason?.message || reason}`);
+  });
 
   parentPort?.on('message', (msg) => {
     handleWorkerControlMessage(msg, { setIshMaxConcurrencyFn });

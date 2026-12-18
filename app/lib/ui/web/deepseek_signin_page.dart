@@ -174,6 +174,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (req) {
+            if (!mounted || _popped) return NavigationDecision.prevent;
             if (!req.isMainFrame) return NavigationDecision.navigate;
             final uri = Uri.tryParse(req.url);
             if (uri != null && _isLoopbackHost(uri.host)) {
@@ -191,11 +192,11 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             return NavigationDecision.navigate;
           },
           onProgress: (p) {
-            if (!mounted) return;
+            if (!mounted || _popped) return;
             _progress.value = (p / 100.0).clamp(0.05, 1.0);
           },
           onPageStarted: (url) {
-            if (!mounted) return;
+            if (!mounted || _popped) return;
             final uri = Uri.tryParse(url);
             final isLoopback = uri != null && _isLoopbackHost(uri.host);
             if (isLoopback) {
@@ -211,7 +212,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             unawaited(_syncCanGoBack());
           },
           onPageFinished: (url) {
-            if (!mounted) return;
+            if (!mounted || _popped) return;
             _progress.value = 1.0;
             final uri = Uri.tryParse(url);
             if (uri != null && _isLoopbackHost(uri.host)) {
@@ -222,7 +223,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             unawaited(_syncCanGoBack());
           },
           onWebResourceError: (err) {
-            if (!mounted || err.isForMainFrame != true) return;
+            if (!mounted || _popped || err.isForMainFrame != true) return;
             _progress.value = 1.0;
             final appState = ref.read(appProvider);
             if (appState.isAccountSignedIn) return;

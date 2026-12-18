@@ -92,6 +92,67 @@ inline dsh-auth-prod=inline_secret_1 and gbridge-lan-auth-9000=inline_secret_2
       expect(redacted, contains('theme=dark'));
     });
 
+    test('redacts generic HTTP Cookie headers, client_secret, private_key, and x-csrf-token', () {
+      const raw = '''
+Cookie: cf_clearance=cf_secret_val_111; __Host-app=host_secret_222; remember_me="quoted_rem_333"; theme=dark
+Cookie: opaque_raw_cookie_blob_444
+{"Cookie": "custom_sid_555=json_cookie_secret_555; another_ck=json_cookie_secret_666"}
+X-CSRF-Token: csrf_header_secret_777
+x-csrf-token: csrf_lower_secret_888
+{"x-csrf-token": "csrf_json_secret_999", "client_secret": "oauth_json_secret_111", "private_key": "raw_priv_json_222"}
+client_secret=oauth_kv_secret_333
+client_secret: oauth_colon_secret_444
+clientSecret="oauth_camel_secret_555"
+private_key=raw_priv_kv_666
+private_key: raw_priv_colon_777
+privateKey='raw_priv_camel_888'
+x-csrf-token=csrf_kv_secret_999
+x_csrf_token: csrf_under_secret_000
+GET https://auth.example.com/token?client_secret=url_cs_123&private_key=url_pk_456&x-csrf-token=url_csrf_789&scope=read
+''';
+      final redacted = DiagnosticsRedactor.redactText(raw);
+
+      for (final secret in const [
+        'cf_secret_val_111',
+        'host_secret_222',
+        'quoted_rem_333',
+        'opaque_raw_cookie_blob_444',
+        'json_cookie_secret_555',
+        'json_cookie_secret_666',
+        'csrf_header_secret_777',
+        'csrf_lower_secret_888',
+        'csrf_json_secret_999',
+        'oauth_json_secret_111',
+        'raw_priv_json_222',
+        'oauth_kv_secret_333',
+        'oauth_colon_secret_444',
+        'oauth_camel_secret_555',
+        'raw_priv_kv_666',
+        'raw_priv_colon_777',
+        'raw_priv_camel_888',
+        'csrf_kv_secret_999',
+        'csrf_under_secret_000',
+        'url_cs_123',
+        'url_pk_456',
+        'url_csrf_789',
+      ]) {
+        expect(redacted, isNot(contains(secret)), reason: 'Should redact $secret');
+      }
+
+      expect(redacted, contains('cf_clearance=[REDACTED_COOKIE]'));
+      expect(redacted, contains('__Host-app=[REDACTED_COOKIE]'));
+      expect(redacted, contains('remember_me=[REDACTED_COOKIE]'));
+      expect(redacted, contains('theme=dark'));
+      expect(redacted, contains('Cookie: [REDACTED_COOKIE]'));
+      expect(redacted, contains('X-CSRF-Token: [REDACTED_TOKEN]'));
+      expect(redacted, contains('x-csrf-token: [REDACTED_TOKEN]'));
+      expect(redacted, contains('"client_secret": "[REDACTED]"'));
+      expect(redacted, contains('"private_key": "[REDACTED]"'));
+      expect(redacted, contains('&scope=read'));
+      // Redaction must remain strictly idempotent on repeated passes.
+      expect(DiagnosticsRedactor.redactText(redacted), redacted);
+    });
+
     test('redacts common API keys, tokens, JWTs, and PEM private keys', () {
       // Build synthetic key fixtures via join() so static secret scanners do not
       // confuse redaction test vectors with real credentials.
@@ -420,6 +481,87 @@ customPath /var/tmp/custom-temp-sandbox-777 and customSid temp_custom_id_999
       expect(report, contains('[log-099]'));
       expect(report, isNot(contains('[log-000]')));
     });
+
+    test('renders custom non-DSH kernel labels dynamically with zero DSH residue and scrubs generic secrets', () {
+      const customKernel = _StubNonDshKernel(
+        descriptor: KernelRuntimeDescriptor(
+          kernelId: 'novacore',
+          displayName: 'NovaCore Runtime',
+          shortName: 'NovaCore',
+          configPathHint: '~/.novacore/config.yml',
+          installGuide: 'npm i -g novacore',
+        ),
+      );
+      const host = ManagedHost(
+        id: 'nova-remote',
+        isLocal: false,
+        name: '工作站',
+        address: 'https://198.51.100.12:8443/api',
+        latency: '12ms',
+        online: true,
+        bridged: true,
+        bridgeMode: 'lan',
+        dshVersion: '2.4.0',
+      );
+      final caps = Capabilities.fromJson({
+        'v': 1,
+        'bridgeMode': 'lan',
+        'bootId': 'boot-nova',
+        'dshVersion': '2.4.0',
+        'endpointsCount': 42,
+        'host': {'name': 'nova-remote', 'isLocalAndroid': false},
+        'domains': {
+          'chat': {'ok': true},
+        },
+      });
+      final state = GrassBagAppState(
+        kernel: customKernel,
+        appVersion: '2.0.0',
+        appBuildNumber: 200,
+        hosts: const [host],
+        activeHostId: host.id,
+        connectionPhase: ConnectionPhase.connected,
+        liveCapabilities: caps,
+        engineLogs: const [
+          'Cookie: custom_nova_cookie=nova_cookie_secret_123',
+          'x-csrf-token: nova_csrf_secret_456',
+          'client_secret=nova_client_secret_789 private_key=nova_priv_key_000',
+        ],
+      );
+
+      final report = DiagnosticsReportBuilder.generate(
+        state,
+        platformLabel: 'macOS',
+        generatedAt: DateTime.utc(2026, 12, 18, 12, 0, 0),
+      );
+
+      expect(report, contains('NovaCore 可用=是'));
+      expect(report, contains('- NovaCore 版本: 2.4.0'));
+      expect(report.toUpperCase(), isNot(contains('DSH')));
+      expect(report, isNot(contains('nova_cookie_secret_123')));
+      expect(report, isNot(contains('nova_csrf_secret_456')));
+      expect(report, isNot(contains('nova_client_secret_789')));
+      expect(report, isNot(contains('nova_priv_key_000')));
+
+      // Empty shortName / displayName falls back cleanly to neutral label with zero DSH residue.
+      const unnamedKernel = _StubNonDshKernel(
+        descriptor: KernelRuntimeDescriptor(
+          kernelId: 'generic',
+          displayName: '   ',
+          shortName: '   ',
+          configPathHint: '~/.generic/config.yml',
+          installGuide: '',
+        ),
+      );
+      final neutralReport = DiagnosticsReportBuilder.generate(
+        state.copyWith(kernel: unnamedKernel),
+        platformLabel: 'macOS',
+        generatedAt: DateTime.utc(2026, 12, 18, 12, 0, 0),
+      );
+      expect(neutralReport, contains('运行时核心 可用=是'));
+      expect(neutralReport, contains('- 运行时核心 版本: 2.4.0'));
+      expect(neutralReport.toUpperCase(), isNot(contains('DSH')));
+    });
   });
 
   group('SettingsPage diagnostics export UI', () {
@@ -555,4 +697,44 @@ customPath /var/tmp/custom-temp-sandbox-777 and customSid temp_custom_id_999
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
   });
+}
+
+class _NeutralStubAuthPolicy implements KernelAuthPolicy {
+  const _NeutralStubAuthPolicy();
+
+  @override
+  List<RegExp> get sensitiveCookiePatterns => const [];
+
+  @override
+  List<String> get sessionCookiePrefixes => const [];
+
+  @override
+  bool hasSessionCookie(String cookies) => false;
+
+  @override
+  bool isSensitiveCookieName(String cookieName) => false;
+
+  @override
+  String redactSensitiveCookies(
+    String input, {
+    String replacement = '[REDACTED]',
+  }) =>
+      input;
+
+  @override
+  KernelAuthGuidance buildAuthGuidance({String? hostAddress}) =>
+      const KernelAuthGuidance(title: 'Sign in', summary: 'Sign in');
+}
+
+class _StubNonDshKernel implements AgentKernelPort {
+  const _StubNonDshKernel({required this.descriptor});
+
+  @override
+  final KernelRuntimeDescriptor descriptor;
+
+  @override
+  KernelAuthPolicy get authPolicy => const _NeutralStubAuthPolicy();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

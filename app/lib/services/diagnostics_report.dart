@@ -104,8 +104,10 @@ class DiagnosticsReportBuilder {
     final activeHost = _resolveActiveHost(state);
     final caps = state.isDshConnected ? state.liveCapabilities : null;
     final remoteHostsCount = state.hosts.where((h) => !h.isLocal).length;
+    final rawKernelName = state.kernel.descriptor.effectiveShortName.trim();
+    final kernelLabel = rawKernelName.isNotEmpty ? rawKernelName : '运行时核心';
     buf.writeln(
-      '- 连接阶段: ${_connectionPhaseLabel(state.connectionPhase)} (${state.connectionPhase.name}) · DSH 可用=${_boolLabel(state.isDshConnected)}',
+      '- 连接阶段: ${_connectionPhaseLabel(state.connectionPhase)} (${state.connectionPhase.name}) · $kernelLabel 可用=${_boolLabel(state.isDshConnected)}',
     );
     buf.writeln(
       '- 传输模式: ${_describeTransportMode(activeHost, state.nativeRuntimeStatus, caps)}',
@@ -136,12 +138,12 @@ class DiagnosticsReportBuilder {
       if (bridgeMode.isNotEmpty) {
         buf.writeln('- 桥接模式: ${scrub(bridgeMode)}');
       }
-      final dshVer = caps?.dshVersion.trim().isNotEmpty == true &&
+      final kernelVer = caps?.dshVersion.trim().isNotEmpty == true &&
               caps!.dshVersion != 'unknown'
           ? caps.dshVersion.trim()
           : activeHost.dshVersion.trim();
-      if (dshVer.isNotEmpty && dshVer != 'unknown') {
-        buf.writeln('- DSH 版本: ${scrub(dshVer)}');
+      if (kernelVer.isNotEmpty && kernelVer != 'unknown') {
+        buf.writeln('- $kernelLabel 版本: ${scrub(kernelVer)}');
       }
       if (activeHost.helperVersion?.trim().isNotEmpty == true) {
         buf.writeln('- Bridge 版本: ${scrub(activeHost.helperVersion!.trim())}');
@@ -527,11 +529,39 @@ class DiagnosticsRedactor {
     caseSensitive: false,
   );
 
-  // Custom token HTTP headers.
+  // Custom token HTTP headers (including CSRF/XSRF headers).
   static final RegExp _customAuthHeaderRe = RegExp(
-    r'''(["']?X-(?:Auth-Token|Api-Key|Bridge-Token|Dsh-Token|Pairing-Token|Session-Token)["']?\s*:\s*["']?)([^\s"'`,;}\]]+)''',
+    r'''(["']?X-(?:Auth-Token|Api-Key|Bridge-Token|Dsh-Token|Pairing-Token|Session-Token|Csrf-Token|Xsrf-Token)["']?\s*:\s*["']?)([^\s"'`,;}\]]+)''',
     caseSensitive: false,
   );
+
+  // Generic HTTP Cookie / Set-Cookie header scrubbers (default-deny for cookie
+  // values except RFC 6265 attributes and harmless UI preference keys).
+  static final RegExp _quotedCookieHeaderRe = RegExp(
+    r'''(?<![A-Za-z0-9_-])(["'](?:Set-)?Cookie["']\s*:\s*)(?:"([^"\r\n]+)"|'([^'\r\n]+)')''',
+    caseSensitive: false,
+  );
+  static final RegExp _rawCookieHeaderRe = RegExp(
+    r'''(?<![A-Za-z0-9_-])((?:Set-)?Cookie\s*:\s*)([^\r\n]+)''',
+    caseSensitive: false,
+  );
+  static final RegExp _cookiePairRe = RegExp(
+    r'''([^=;\s"'`<>},]+)=("[^"\r\n]*"|'[^'\r\n]*'|[^;\s"'`<>},]+)''',
+  );
+  static const Set<String> _safeCookieKeys = {
+    'path',
+    'domain',
+    'expires',
+    'max-age',
+    'samesite',
+    'priority',
+    'partitioned',
+    'secure',
+    'httponly',
+    'theme',
+    'locale',
+    'lang',
+  };
 
   // URL userinfo: `https://user:pass@host`
   static final RegExp _urlUserInfoRe = RegExp(
@@ -541,7 +571,7 @@ class DiagnosticsRedactor {
 
   // Sensitive URL query parameters (`?token=`, `&token=`, `?p=`, `&p=`, `?key=`, `?secret=`, `?pairing=`, etc.)
   static final RegExp _sensitiveQueryParamRe = RegExp(
-    r'''([?&])(token|p|key|api_?key|secret|pairing|pair_?code|pass|password|auth|access_?token|refresh_?token|session|session_?id|sid|cookie|ephemeral_?lease|lease)=([^&#\s"'`<>)\]]+)''',
+    r'''([?&])(token|p|key|api_?key|secret|client[_-]?secret|private[_-]?key|(?:x[_-]?)?csrf[_-]?token|pairing|pair_?code|pass|password|auth|access_?token|refresh_?token|session|session_?id|sid|cookie|ephemeral_?lease|lease)=([^&#\s"'`<>)\]]+)''',
     caseSensitive: false,
   );
 
@@ -565,15 +595,21 @@ class DiagnosticsRedactor {
     r'(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])',
   );
 
-  // JSON secret fields (`"token": "..."`, `"apiKey": "..."`, `"sessionCookie": "..."`, etc.).
+  // JSON secret fields (`"token": "..."`, `"apiKey": "..."`, `"client_secret": "..."`, `"private_key": "..."`, etc.).
   static final RegExp _jsonSecretFieldRe = RegExp(
-    r'("(?:token|access_?token|refresh_?token|api_?key|secret|password|passwd|session_?cookie|session_?token|bridge_?token|pairing_?code|pair_?code|ephemeral_?session(?:_?id)?)"\s*:\s*")([^"]+)(")',
+    r'("(?:token|access_?token|refresh_?token|api_?key|secret|client[_-]?secret|private[_-]?key|(?:x[_-]?)?csrf[_-]?token|x[_-]?xsrf[_-]?token|password|passwd|session_?cookie|session_?token|bridge_?token|pairing_?code|pair_?code|ephemeral_?session(?:_?id)?)"\s*:\s*")([^"]+)(")',
+    caseSensitive: false,
+  );
+
+  // High-value named credential pairs in `key: value` or `key=value` format.
+  static final RegExp _namedCredentialKvRe = RegExp(
+    r'''(?<![A-Za-z0-9_-])(["']?(?:client[_-]?secret|private[_-]?key|(?:x[_-]?)?csrf[_-]?token|x[_-]?xsrf[_-]?token)["']?\s*[:=]\s*["']?)([^\s"'`,;<>}&)\]]+)''',
     caseSensitive: false,
   );
 
   // Standalone sensitive key=value pairs (`session=...`, `token=...`, etc.) outside URLs/cookies.
   static final RegExp _kvSecretRe = RegExp(
-    r'''(?<![A-Za-z0-9_-])(session|session_id|token|access_token|refresh_token|api_key|apikey|secret|pairing_code|password|ephemeral_session|ephemeral_session_id)=([^;\s"'`<>},&)\]]+)''',
+    r'''(?<![A-Za-z0-9_-])(session|session_id|token|access_token|refresh_token|api_key|apikey|secret|client[_-]?secret|private[_-]?key|(?:x[_-]?)?csrf[_-]?token|pairing_code|password|ephemeral_session|ephemeral_session_id)=([^;\s"'`<>},&)\]]+)''',
     caseSensitive: false,
   );
 
@@ -634,27 +670,42 @@ class DiagnosticsRedactor {
       _bearerTokenRe,
       (m) => '${m.group(1)} [REDACTED_TOKEN]',
     );
-    out = out.replaceAllMapped(
-      _customAuthHeaderRe,
-      (m) => '${m.group(1)}[REDACTED_TOKEN]',
-    );
+    out = out.replaceAllMapped(_customAuthHeaderRe, (m) {
+      final val = m.group(2)!;
+      if (val.startsWith('[REDACTED')) return m.group(0)!;
+      return '${m.group(1)}[REDACTED_TOKEN]';
+    });
 
-    // 5. Sensitive session & auth cookies delegated to active KernelAuthPolicy.
+    // 5. Sensitive session & auth cookies delegated to active KernelAuthPolicy,
+    // followed by a generic HTTP Cookie / Set-Cookie header safety pass.
     final resolvedAuthPolicy = authPolicy ?? kDefaultAgentKernel.authPolicy;
     out = resolvedAuthPolicy.redactSensitiveCookies(
       out,
       replacement: '[REDACTED_COOKIE]',
     );
+    out = out.replaceAllMapped(_quotedCookieHeaderRe, (m) {
+      final prefix = m.group(1)!;
+      final doubleQuoted = m.group(2);
+      if (doubleQuoted != null) {
+        return '$prefix"${_scrubCookieHeaderValue(doubleQuoted)}"';
+      }
+      final singleQuoted = m.group(3)!;
+      return "$prefix'${_scrubCookieHeaderValue(singleQuoted)}'";
+    });
+    out = out.replaceAllMapped(_rawCookieHeaderRe, (m) {
+      return '${m.group(1)}${_scrubCookieHeaderValue(m.group(2)!)}';
+    });
 
     // 6. URL userinfo & sensitive query parameters.
     out = out.replaceAllMapped(
       _urlUserInfoRe,
       (m) => '${m.group(1)}[REDACTED_CRED]@',
     );
-    out = out.replaceAllMapped(
-      _sensitiveQueryParamRe,
-      (m) => '${m.group(1)}${m.group(2)}=[REDACTED]',
-    );
+    out = out.replaceAllMapped(_sensitiveQueryParamRe, (m) {
+      final val = m.group(3)!;
+      if (val.startsWith('[REDACTED')) return m.group(0)!;
+      return '${m.group(1)}${m.group(2)}=[REDACTED]';
+    });
 
     // 7. Common API keys & JWTs.
     out = out.replaceAll(_skApiKeyRe, '[REDACTED_API_KEY]');
@@ -664,11 +715,16 @@ class DiagnosticsRedactor {
     out = out.replaceAll(_awsAccessKeyRe, '[REDACTED_API_KEY]');
     out = out.replaceAll(_jwtRe, '[REDACTED_JWT]');
 
-    // 8. JSON secret fields & standalone `session=` / `token=` pairs.
+    // 8. JSON secret fields, named credential headers/kv & standalone `session=` / `token=` pairs.
     out = out.replaceAllMapped(_jsonSecretFieldRe, (m) {
       final val = m.group(2)!;
       if (val.startsWith('[REDACTED')) return m.group(0)!;
       return '${m.group(1)}[REDACTED]${m.group(3)}';
+    });
+    out = out.replaceAllMapped(_namedCredentialKvRe, (m) {
+      final val = m.group(2)!;
+      if (val.startsWith('[REDACTED')) return m.group(0)!;
+      return '${m.group(1)}[REDACTED]';
     });
     out = out.replaceAllMapped(_kvSecretRe, (m) {
       final val = m.group(2)!;
@@ -691,6 +747,23 @@ class DiagnosticsRedactor {
     }
 
     return out;
+  }
+
+  static String _scrubCookieHeaderValue(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty || trimmed.startsWith('[REDACTED')) {
+      return value;
+    }
+    if (!_cookiePairRe.hasMatch(value)) {
+      return '[REDACTED_COOKIE]';
+    }
+    return value.replaceAllMapped(_cookiePairRe, (pair) {
+      final name = pair.group(1)!;
+      final rawVal = pair.group(2)!;
+      if (rawVal.startsWith('[REDACTED')) return pair.group(0)!;
+      if (_safeCookieKeys.contains(name.toLowerCase())) return pair.group(0)!;
+      return '$name=[REDACTED_COOKIE]';
+    });
   }
 
   /// Sanitizes a host display label so hostnames/IPs or tokens never leak raw.

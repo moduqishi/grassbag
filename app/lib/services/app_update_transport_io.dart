@@ -13,8 +13,17 @@ class AppUpdateHttpResponse {
 
 const int kAppUpdateMaxRedirects = 8;
 
+/// Returns true only when [uri]'s host is an official GitHub domain
+/// (`github.com` or a subdomain such as `api.github.com`), preventing path-based
+/// spoofing such as `https://evil.test/github.com/...`.
+bool isAppUpdateGitHubHost(Uri uri) {
+  final host = uri.host.toLowerCase();
+  return host == 'github.com' || host.endsWith('.github.com');
+}
+
 /// Resolves an HTTP redirect `Location` relative to [currentUri] and blocks
-/// insecure protocol downgrades (`https` -> non-`https`) and non-HTTP(S) targets.
+/// non-HTTP(S) schemes, insecure protocol downgrades (`https` -> non-`https`),
+/// and targets missing a hostname.
 Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
   final loc = rawLocation.trim();
   if (loc.isEmpty) {
@@ -28,11 +37,11 @@ Uri resolveSafeAppUpdateRedirectUri(Uri currentUri, String rawLocation) {
   }
   final currentScheme = currentUri.scheme.toLowerCase();
   final nextScheme = nextUri.scheme.toLowerCase();
-  if (currentScheme == 'https' && nextScheme != 'https') {
-    throw HttpException('拒绝不安全的 HTTPS 降级重定向', uri: nextUri);
-  }
   if (nextScheme != 'http' && nextScheme != 'https') {
     throw HttpException('拒绝不支持的重定向协议（$nextScheme）', uri: nextUri);
+  }
+  if (currentScheme == 'https' && nextScheme != 'https') {
+    throw HttpException('拒绝不安全的 HTTPS 降级重定向', uri: nextUri);
   }
   if (nextUri.host.isEmpty) {
     throw HttpException('更新请求重定向目标缺少主机名', uri: nextUri);
@@ -61,7 +70,7 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
     for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       final req = await client.getUrl(currentUri).timeout(remainingBudget());
       req.followRedirects = false;
-      final isGitHubTarget = currentUri.toString().toLowerCase().contains('github.com');
+      final isGitHubTarget = isAppUpdateGitHubHost(currentUri);
       if (isGitHubTarget) {
         req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
         req.headers.set('X-GitHub-Api-Version', '2022-11-28');
@@ -165,7 +174,7 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
 
     var currentUri = uri;
     HttpClientResponse? resp;
-    for (var hop = 0; hop <= 8; hop++) {
+    for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       if (aborted || isCancelled?.call() == true) {
         return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
       }
@@ -183,7 +192,7 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
       if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
         final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
         unawaited(candidateResp.drain<void>().catchError((_) {}));
-        if (loc.isEmpty || hop == 8) {
+        if (hop == kAppUpdateMaxRedirects) {
           return AppUpdateMirrorProbeResult(
             uri: uri,
             label: label,
@@ -192,17 +201,17 @@ Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
             error: 'HTTP $sc 重定向异常',
           );
         }
-        final nextUri = currentUri.resolve(loc);
-        if (currentUri.scheme == 'https' && nextUri.scheme != 'https') {
+        try {
+          currentUri = resolveSafeAppUpdateRedirectUri(currentUri, loc);
+        } on HttpException catch (e) {
           return AppUpdateMirrorProbeResult(
             uri: uri,
             label: label,
             ok: false,
             latencyMs: sw.elapsedMilliseconds,
-            error: '拒绝降级重定向',
+            error: e.message,
           );
         }
-        currentUri = nextUri;
         continue;
       }
       resp = candidateResp;
@@ -386,7 +395,7 @@ Future<String> downloadAppUpdateApk(
     const maxApkBytes = 512 * 1024 * 1024; // 512 MiB hard safety cap
     var currentUri = downloadUri;
     HttpClientResponse? resp;
-    for (var hop = 0; hop <= 8; hop++) {
+    for (var hop = 0; hop <= kAppUpdateMaxRedirects; hop++) {
       if (aborted || isCancelled?.call() == true) {
         throw const AppUpdateDownloadCancelledException();
       }
@@ -405,14 +414,13 @@ Future<String> downloadAppUpdateApk(
       if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
         final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
         unawaited(candidateResp.drain<void>().catchError((_) {}));
-        if (loc.isEmpty || hop == 8) {
-          throw HttpException('APK 下载重定向异常（HTTP $sc）', uri: currentUri);
+        if (hop == kAppUpdateMaxRedirects) {
+          throw HttpException(
+            'APK 下载重定向次数超过 $kAppUpdateMaxRedirects 跳安全上限（HTTP $sc）',
+            uri: currentUri,
+          );
         }
-        final nextUri = currentUri.resolve(loc);
-        if (currentUri.scheme == 'https' && nextUri.scheme != 'https') {
-          throw HttpException('拒绝不安全的 HTTPS 到 HTTP 下载重定向降级', uri: nextUri);
-        }
-        currentUri = nextUri;
+        currentUri = resolveSafeAppUpdateRedirectUri(currentUri, loc);
         continue;
       }
       resp = candidateResp;

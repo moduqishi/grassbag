@@ -9,7 +9,7 @@ import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/services/app_update_service.dart';
 import 'package:grassbag/services/app_update_transport.dart';
 import 'package:grassbag/services/app_update_transport_io.dart'
-    show resolveSafeAppUpdateRedirectUri;
+    show isAppUpdateGitHubHost, resolveSafeAppUpdateRedirectUri;
 import 'package:grassbag/services/models_dev_service.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -128,6 +128,101 @@ class _DowngradeHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     return _FakeDowngradeHttpClient(requestedUris, redirectLocation);
+  }
+}
+
+class _FakeJsonResponse extends Stream<List<int>> implements HttpClientResponse {
+  _FakeJsonResponse(this.statusCode, this._bodyBytes, this.headers);
+
+  @override
+  final int statusCode;
+
+  final List<int> _bodyBytes;
+
+  @override
+  final HttpHeaders headers;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.fromIterable(<List<int>>[_bodyBytes]).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _HeaderCapturingHttpClient implements HttpClient {
+  _HeaderCapturingHttpClient(this.capturedHeadersByUri);
+
+  final Map<Uri, Map<String, String>> capturedHeadersByUri;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    final reqHeaders = _FakeHttpHeaders();
+    final respHeaders = _FakeHttpHeaders()
+      ..set(HttpHeaders.contentTypeHeader, 'application/json');
+    final resp = _FakeJsonResponse(200, utf8.encode('{"ok":true}'), respHeaders);
+    return _CapturingRequest(url, reqHeaders, resp, capturedHeadersByUri);
+  }
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _CapturingRequest implements HttpClientRequest {
+  _CapturingRequest(
+    this._uri,
+    this.headers,
+    this._response,
+    this._capturedHeadersByUri,
+  );
+
+  final Uri _uri;
+  final HttpClientResponse _response;
+  final Map<Uri, Map<String, String>> _capturedHeadersByUri;
+
+  @override
+  bool followRedirects = true;
+
+  @override
+  final _FakeHttpHeaders headers;
+
+  @override
+  Future<HttpClientResponse> close() async {
+    _capturedHeadersByUri[_uri] = <String, String>{
+      for (final entry in headers._map.entries) entry.key: entry.value.join(', '),
+    };
+    return _response;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _HeaderCapturingHttpOverrides extends HttpOverrides {
+  _HeaderCapturingHttpOverrides(this.capturedHeadersByUri);
+
+  final Map<Uri, Map<String, String>> capturedHeadersByUri;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    return _HeaderCapturingHttpClient(capturedHeadersByUri);
   }
 }
 
@@ -262,13 +357,147 @@ void main() {
         throwsA(isA<HttpException>()),
       );
       expect(
+        () => resolveSafeAppUpdateRedirectUri(base, 'HTTP://evil.example.org/latest.json'),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
         () => resolveSafeAppUpdateRedirectUri(base, 'file:///etc/passwd'),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
+        () => resolveSafeAppUpdateRedirectUri(base, 'ftp://evil.example.org/app.apk'),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
+        () => resolveSafeAppUpdateRedirectUri(base, 'https:///no-host.apk'),
+        throwsA(isA<HttpException>()),
+      );
+      expect(
+        () => resolveSafeAppUpdateRedirectUri(base, '//'),
         throwsA(isA<HttpException>()),
       );
       expect(
         () => resolveSafeAppUpdateRedirectUri(base, '   '),
         throwsA(isA<HttpException>()),
       );
+    });
+
+    test('isAppUpdateGitHubHost and fetchAppUpdateJson strictly validate host and reject path spoofing',
+        () async {
+      expect(isAppUpdateGitHubHost(Uri.parse('https://github.com/moduqishi/grassbag')), isTrue);
+      expect(
+        isAppUpdateGitHubHost(Uri.parse('https://api.github.com/repos/moduqishi/grassbag/releases/latest')),
+        isTrue,
+      );
+      expect(
+        isAppUpdateGitHubHost(Uri.parse('https://API.GITHUB.COM/repos/moduqishi/grassbag/releases/latest')),
+        isTrue,
+      );
+      expect(
+        isAppUpdateGitHubHost(Uri.parse('https://evil.test/github.com/repos/moduqishi/grassbag/releases/latest')),
+        isFalse,
+      );
+      expect(
+        isAppUpdateGitHubHost(Uri.parse('https://github.com.evil.test/releases/latest')),
+        isFalse,
+      );
+      expect(
+        isAppUpdateGitHubHost(Uri.parse('https://notgithub.com/releases/latest')),
+        isFalse,
+      );
+
+      final captured = <Uri, Map<String, String>>{};
+      final officialUri = Uri.parse('https://api.github.com/repos/moduqishi/grassbag/releases/latest');
+      final spoofedUri = Uri.parse('https://evil.test/github.com/repos/moduqishi/grassbag/releases/latest');
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final officialResp = await fetchAppUpdateJson(officialUri);
+        expect(officialResp.statusCode, 200);
+        final spoofedResp = await fetchAppUpdateJson(spoofedUri);
+        expect(spoofedResp.statusCode, 200);
+      }, _HeaderCapturingHttpOverrides(captured));
+
+      expect(captured[officialUri]?['accept'], 'application/vnd.github+json');
+      expect(captured[officialUri]?['x-github-api-version'], '2022-11-28');
+      expect(captured[spoofedUri]?['accept'], 'application/json');
+      expect(captured[spoofedUri]?.containsKey('x-github-api-version'), isFalse);
+    });
+
+    test('probeAppUpdateMirror rejects file://, ftp://, uppercase HTTP:// downgrade, and empty-host redirects',
+        () async {
+      final startUri = Uri.parse('https://mirror.example.org/grassbag.apk');
+      final maliciousRedirects = <({String location, String expectedError})>[
+        (location: 'file:///etc/passwd', expectedError: '不支持的重定向协议'),
+        (location: 'ftp://evil.example.org/grassbag.apk', expectedError: '不支持的重定向协议'),
+        (location: 'HTTP://downgraded.evil.test/grassbag.apk', expectedError: 'HTTPS 降级重定向'),
+        (location: 'https:///missing-host.apk', expectedError: '缺少主机名'),
+        (location: '//', expectedError: '缺少主机名'),
+      ];
+
+      for (final testCase in maliciousRedirects) {
+        final requested = <Uri>[];
+        final result = await HttpOverrides.runWithHttpOverrides(
+          () => probeAppUpdateMirror(startUri, label: '镜像测试'),
+          _DowngradeHttpOverrides(requested, testCase.location),
+        );
+
+        expect(result.ok, isFalse, reason: 'Location ${testCase.location} must be rejected');
+        expect(
+          result.error,
+          contains(testCase.expectedError),
+          reason: 'Location ${testCase.location} should surface safe redirect error',
+        );
+        expect(
+          requested,
+          [startUri],
+          reason: 'Must abort before issuing a request to ${testCase.location}',
+        );
+      }
+    });
+
+    test('downloadAppUpdateApk rejects file://, ftp://, uppercase HTTP:// downgrade, and empty-host redirects',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('gb_update_redirect_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final startUri = Uri.parse('https://mirror.example.org/grassbag.apk');
+      final maliciousRedirects = <({String location, String expectedError})>[
+        (location: 'file:///etc/passwd', expectedError: '不支持的重定向协议'),
+        (location: 'ftp://evil.example.org/grassbag.apk', expectedError: '不支持的重定向协议'),
+        (location: 'HTTP://downgraded.evil.test/grassbag.apk', expectedError: 'HTTPS 降级重定向'),
+        (location: 'https:///missing-host.apk', expectedError: '缺少主机名'),
+        (location: '//', expectedError: '缺少主机名'),
+      ];
+
+      for (var i = 0; i < maliciousRedirects.length; i++) {
+        final testCase = maliciousRedirects[i];
+        final requested = <Uri>[];
+        final destPath = '${tempDir.path}/app_$i.apk';
+        await HttpOverrides.runWithHttpOverrides(() async {
+          await expectLater(
+            downloadAppUpdateApk(startUri, destPath),
+            throwsA(
+              isA<HttpException>().having(
+                (e) => e.message,
+                'message',
+                contains(testCase.expectedError),
+              ),
+            ),
+          );
+        }, _DowngradeHttpOverrides(requested, testCase.location));
+
+        expect(
+          requested,
+          [startUri],
+          reason: 'Must abort before downloading from ${testCase.location}',
+        );
+        expect(await File(destPath).exists(), isFalse);
+        expect(await File('$destPath.part').exists(), isFalse);
+      }
     });
 
     test('fetchAppUpdateJson blocks https->http redirect downgrade before contacting http target',

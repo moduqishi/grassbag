@@ -4,684 +4,774 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light" />
-  <meta name="theme-color" content="#fbfbfd" />
-  <title>GrassBag — 一只口袋，装下整个工作台</title>
-  <meta name="description" content="GrassBag 将桌面算力、离机本地运行、独立质感小程序与多代理工作台收进一枚图标，支持 Android、macOS、iOS / iPadOS 与浏览器直接体验。" />
+  <meta name="theme-color" content="#f7f7fa" />
+  <meta name="description" content="GrassBag：把整间工作室，收进随身口袋。离机接力、原生质感小程序、多代理协同与随身代码台，开源免费全平台构建。" />
+  <title>GrassBag — 把整间工作室，收进随身口袋</title>
   <link rel="icon" type="image/svg+xml" href="./assets/brand-mark.svg" />
   <link rel="apple-touch-icon" href="./assets/app-icon-256.png" />
-  <link rel="preload" as="image" href="./assets/renders/studio-cyclorama.webp" />
-  <link rel="preload" as="image" href="./assets/renders/device-laptop.webp" />
-  <link rel="preload" as="image" href="./assets/renders/device-phone.webp" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <header class="site-nav" id="siteNav" aria-label="主导航">
+  <!-- Fixed luminous studio backdrop + persistent WebGL2 3D PBR stage -->
+  <div class="studio-backdrop" aria-hidden="true">
+    <div class="studio-cyclorama-tint"></div>
+    <img class="studio-cyclorama-img" src="./assets/renders/studio-cyclorama.webp" alt="" decoding="async" />
+    <div class="studio-softbox-glow"></div>
+  </div>
+  <div id="webgl-stage" class="webgl-stage" aria-hidden="true"></div>
+
+  <!-- Minimal top navigation -->
+  <header class="site-nav" id="siteNav">
     <div class="nav-inner">
-      <a class="nav-brand" href="#hero" aria-label="返回 GrassBag 首页">
-        <span class="nav-icon-tile" aria-hidden="true">
-          <img src="./assets/brand-mark.svg" alt="" width="18" height="18" />
-        </span>
-        <span class="nav-wordmark">GrassBag</span>
+      <a class="nav-brand" href="#hero" aria-label="GrassBag 首页">
+        <img src="./assets/brand-mark.svg" alt="" width="24" height="24" />
+        <span>GrassBag</span>
       </a>
-
-      <nav class="nav-links" aria-label="页面章节">
-        <a href="#act-handoff">DSH 离机</a>
-        <a href="#act-miniapps">小程序</a>
-        <a href="#act-workbench">工作台</a>
-        <a href="#act-download">下载</a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#relay">离机接力</a>
+        <a href="#miniapps">小程序</a>
+        <a href="#workbench">工作台</a>
+        <a href="#download">下载</a>
       </nav>
-
-      <a class="nav-cta" href="./app/">在线体验 <span aria-hidden="true">→</span></a>
+      <a class="nav-cta" href="./app/">
+        <span>打开网页版</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 8h9M8.5 4l4 4-4 4"/>
+        </svg>
+      </a>
     </div>
   </header>
 
-  <main id="main">
-    <!-- 第 1 幕 · 开场：美术馆晨光初见 -->
-    <section class="act-track act-hero" id="hero" aria-label="开场介绍">
-      <div class="act-sticky hero-sticky">
-        <div class="hero-cyclorama" aria-hidden="true">
-          <img src="./assets/renders/studio-cyclorama.webp" alt="" width="1344" height="756" decoding="async" />
-          <div class="hero-cyclorama-wash"></div>
-        </div>
-
-        <div class="hero-content" id="heroContent">
-          <div class="hero-logo-wrap" id="heroLogo">
-            <div class="gb-squircle gb-squircle--hero">
-              <img src="./assets/brand-mark.svg" alt="GrassBag 图标" width="76" height="76" />
-            </div>
+  <main id="top">
+    <!-- ================================================================ -->
+    <!-- Act 1 · Hero — Monumental Light Studio + 3D Titanium Phone       -->
+    <!-- ================================================================ -->
+    <section class="act act-hero" id="hero" aria-labelledby="heroTitle">
+      <div class="hero-inner">
+        <div class="hero-copy">
+          <div class="hero-brand-pill">
+            <img class="hero-app-tile" src="./assets/grassbag-app-icon.svg" alt="GrassBag 图标" width="28" height="28" />
+            <span>GrassBag 2.2</span>
+            <span class="hero-pill-dot" aria-hidden="true"></span>
+            <span class="hero-pill-ver" id="heroVersionTag">v2.2.6</span>
           </div>
-
-          <div class="hero-copy" id="heroCopy">
-            <h1 class="display-title hero-title">一只口袋，<span class="no-break">装下整个工作台。</span></h1>
-            <p class="hero-subtitle">连上电脑共享算力，离机后本机照样稳稳运行。所有常用小工具，安静收进这一枚图标。</p>
-            <div class="hero-actions">
-              <a class="btn btn--obsidian" href="./app/">在线体验 <span aria-hidden="true">→</span></a>
-              <a class="btn btn--porcelain" href="#act-handoff">下滑探索 <span aria-hidden="true">↓</span></a>
-            </div>
+          <h1 id="heroTitle" class="hero-title">
+            把整间工作室，<br />收进随身口袋。
+          </h1>
+          <p class="hero-sub">
+            连上电脑，它是你的远程驾驶舱；拔掉它，一切依然在你手里运转。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="./app/">
+              <span>打开网页版</span>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3.5 8h9M8.5 4l4 4-4 4"/>
+              </svg>
+            </a>
+            <a class="btn btn-outline" href="#relay">
+              <span>向下滚动</span>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 3.5v9M4 8.5l4 4 4-4"/>
+              </svg>
+            </a>
           </div>
         </div>
-
-        <div class="scroll-cue" id="scrollCue" aria-hidden="true">
-          <span class="scroll-cue-line"></span>
-          <span>向下滚动</span>
+        <!-- Reserve graceful breathing space for the right-side 3D titanium phone -->
+        <div class="hero-visual-spacer" aria-hidden="true">
+          <div class="fallback-hero-phone">
+            <img src="./assets/renders/device-phone.webp" alt="GrassBag 随身终端" />
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- 第 2 幕 · DSH 连接 → 咔吧断开 → 离机本地运行 -->
-    <section class="act-track act-handoff" id="act-handoff" aria-label="DSH 离机本地运行">
-      <div class="act-sticky handoff-sticky">
-        <div class="act-header handoff-header" id="handoffHeader">
-          <p class="eyebrow">DSH 离机接力</p>
-          <div class="headline-swap">
-            <h2 class="section-title swap-item" id="handoffTitleConn">连上电脑是控制台，咔吧拔掉照样跑。</h2>
-            <h2 class="section-title swap-item swap-item--next" id="handoffTitleSolo">断开连接，本机容器依然稳稳运转。</h2>
+    <!-- ================================================================ -->
+    <!-- Act 2 · DSH 咔吧离机 — Pinned 3D PBR Camera Theater              -->
+    <!-- ================================================================ -->
+    <section class="act act-relay" id="relay" aria-label="离机接力">
+      <div class="relay-pin" id="relayPin">
+        <div class="relay-hud">
+          <div class="relay-badge" id="relayBadge" data-state="connected">
+            <span class="relay-badge-dot" aria-hidden="true"></span>
+            <span id="relayBadgeText">已桥接 · 电脑算力协同中</span>
           </div>
-          <p class="section-lead" id="handoffLead">工作区状态与对话上下文留在手边，随时续跑，不必中断思考。</p>
-        </div>
 
-        <div class="handoff-stage" id="handoffStage">
-          <div class="hardware-pair" id="hardwarePair">
-            <!-- 左侧：真实摄影棚银色铝合金笔记本 -->
-            <div class="device-wrap device-wrap--laptop" id="handoffLaptop">
-              <div class="device-frame device-frame--laptop">
-                <div class="device-screen device-screen--laptop">
-                  <div class="ui-desktop">
-                    <aside class="ui-desktop-nav" aria-hidden="true">
-                      <div class="ui-desktop-brand">
-                        <img src="./assets/brand-mark.svg" alt="" width="14" height="14" />
-                        <span>GrassBag</span>
-                      </div>
-                      <div class="ui-desktop-item is-active">工作区</div>
-                      <div class="ui-desktop-item">对话流</div>
-                      <div class="ui-desktop-item">终端</div>
-                      <div class="ui-desktop-item">小程序</div>
-                      <div class="ui-desktop-foot">
-                        <span class="status-dot is-slate"></span>
-                        <span>主工作站在线</span>
-                      </div>
-                    </aside>
+          <div class="relay-headings">
+            <h2 class="relay-title is-active" id="relayTitleConnected">
+              合上电脑前，<br />工作不必停下。
+            </h2>
+            <h2 class="relay-title" id="relayTitleDetached">
+              咔吧一声，<br />带着引擎出门。
+            </h2>
+          </div>
 
-                    <div class="ui-desktop-main">
-                      <div class="ui-desktop-topbar">
-                        <span class="ui-desktop-crumb">grassbag-app / <strong>release-v2.2.6</strong></span>
-                        <span class="ui-chip ui-chip--muted" id="laptopSyncBadge">已镜像至手机</span>
-                      </div>
-                      <div class="ui-desktop-body">
-                        <div class="ui-desktop-chat">
-                          <div class="ui-msg ui-msg--user">核对 v2.2.6 安装包体积并同步更新清单。</div>
-                          <div class="ui-msg ui-msg--agent">
-                            <div class="ui-msg-head">任务执行中</div>
-                            <p>已完成 iOS 轻量化产物校验，IPA 体积已由 171.3 MB 降至 34.2 MB。</p>
-                            <div class="ui-mini-progress"><span style="width: 78%"></span></div>
-                          </div>
-                          <div class="ui-msg ui-msg--meta">SHA-256 已匹配 · 上下文同步中</div>
-                        </div>
-                        <div class="ui-desktop-term" aria-hidden="true">
-                          <div class="ui-term-title">Terminal · dsh-gbridge</div>
-                          <div class="ui-term-line"><span class="t-prompt">$</span> dsh-gbridge serve</div>
-                          <div class="ui-term-line t-ok">✓ dsh-gbridge ready</div>
-                          <div class="ui-term-line t-dim">bridge port 37819</div>
-                          <div class="ui-term-line t-dim">session state mirrored</div>
-                          <div class="ui-term-line t-dim">awaiting handoff...</div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <img class="device-shell" src="./assets/renders/device-laptop.webp" alt="银色铝合金笔记本桌面工作台" width="856" height="636" decoding="async" />
-              </div>
-            </div>
+          <p class="relay-sub" id="relaySub">
+            在桌前借用电脑的完整算力与文件；起身离开，同一段对话与任务就在手机里接着跑——不中断，不重来。
+          </p>
 
-            <!-- 中央：精密银色磁吸卡扣 -->
-            <div class="clasp-bridge" id="claspBridge" aria-hidden="true">
-              <div class="clasp-line clasp-line--left" id="claspLineLeft"></div>
-              <div class="clasp-capsule" id="claspCapsule">
-                <span class="clasp-half clasp-half--left" id="claspHalfLeft">
-                  <span class="clasp-pin"></span>
-                </span>
-                <span class="clasp-seam" id="claspSeam"></span>
-                <span class="clasp-half clasp-half--right" id="claspHalfRight">
-                  <span class="clasp-socket"></span>
-                </span>
-              </div>
-              <div class="clasp-line clasp-line--right" id="claspLineRight"></div>
-              <div class="clasp-caption" id="claspCaption">已连接 · 实时镜像</div>
-            </div>
-
-            <!-- 右侧：真实摄影棚钛银直板手机 -->
-            <div class="device-wrap device-wrap--phone" id="handoffPhone">
-              <div class="device-frame device-frame--phone">
-                <div class="device-screen device-screen--phone">
-                  <div class="ui-phone">
-                    <div class="ui-phone-status" aria-hidden="true">
-                      <span>9:41</span>
-                      <span class="ui-phone-indicators">
-                        <span class="ui-sig"></span>
-                        <span class="ui-bat"></span>
-                      </span>
-                    </div>
-
-                    <div class="ui-phone-header">
-                      <div class="ui-phone-brand">
-                        <img src="./assets/brand-mark.svg" alt="" width="14" height="14" />
-                        <span>GrassBag</span>
-                      </div>
-                      <span class="ui-mode-pill is-connected" id="phoneModePill">
-                        <span class="ui-mode-dot"></span>
-                        <span id="phoneModeText">已连接电脑 · 共享工作区</span>
-                      </span>
-                    </div>
-
-                    <div class="ui-phone-feed">
-                      <div class="ui-p-msg ui-p-msg--user">
-                        核对 v2.2.6 安装包体积，并把验证结果汇总。
-                      </div>
-                      <div class="ui-p-msg ui-p-msg--agent">
-                        <div class="ui-p-meta" id="phoneRunMeta">同步执行 · 主工作区</div>
-                        <p>已接手当前任务，离线校验脚本运行正常。</p>
-                        <div class="ui-p-card">
-                          <div class="ui-p-row"><span>iOS / iPadOS</span><strong>34.2 MB</strong></div>
-                          <div class="ui-p-row"><span>Android APK</span><strong>45.0 MB</strong></div>
-                          <div class="ui-p-row"><span>macOS ARM64</span><strong>16.5 MB</strong></div>
-                        </div>
-                        <div class="ui-p-bar-wrap">
-                          <div class="ui-p-bar"><span id="phoneTaskBar" style="width: 72%"></span></div>
-                          <span class="ui-p-pct" id="phoneTaskPct">72%</span>
-                        </div>
-                      </div>
-                      <div class="ui-p-msg ui-p-msg--live" id="phoneSoloMsg">
-                        <span class="ui-live-dot"></span>
-                        <span>会话未中断，本机容器持续推进中</span>
-                      </div>
-                    </div>
-
-                    <div class="ui-phone-composer" aria-hidden="true">
-                      <span>继续输入或随时插话…</span>
-                      <span class="ui-phone-send">↑</span>
-                    </div>
-                  </div>
-                </div>
-                <img class="device-shell" src="./assets/renders/device-phone.webp" alt="钛银直板手机随身工作台" width="516" height="900" decoding="async" />
-              </div>
-            </div>
+          <div class="relay-controls">
+            <button type="button" class="btn-snap" id="relaySnapBtn" data-snapped="false">
+              <span class="btn-snap-dot" aria-hidden="true"></span>
+              <span id="relaySnapLabel">试着断开</span>
+            </button>
           </div>
         </div>
 
-        <div class="handoff-controls">
-          <button type="button" class="btn btn--porcelain clasp-toggle" id="claspToggle" aria-pressed="false">
-            <span class="clasp-toggle-dot" id="claspToggleDot" aria-hidden="true"></span>
-            <span id="claspToggleLabel">体验断开</span>
-          </button>
+        <!-- Crisp HTML/CSS snap-flash label right over the magnetic clasp zone -->
+        <div class="snap-pop" id="snapPop" aria-hidden="true">咔吧</div>
+
+        <!-- Fallback static devices (only visible if WebGL2 unavailable) -->
+        <div class="fallback-relay-pair" aria-hidden="true">
+          <img src="./assets/renders/device-laptop.webp" alt="" class="fb-laptop" />
+          <img src="./assets/renders/device-phone.webp" alt="" class="fb-phone" />
+        </div>
+
+        <!-- Live progress hairline along bottom edge of stage -->
+        <div class="relay-rail" aria-hidden="true">
+          <div class="relay-rail-fill" id="relayRailFill"></div>
         </div>
       </div>
     </section>
 
-    <!-- 第 3 幕 · 小程序生态：杂乱收拢 → 4 款独立 App 级画廊 -->
-    <section class="act-track act-miniapps" id="act-miniapps" aria-label="小程序画廊与一句话创作">
-      <div class="act-sticky miniapps-sticky">
-        <div class="act-header miniapps-header">
-          <p class="eyebrow">小程序生态</p>
-          <div class="headline-swap">
-            <h2 class="section-title swap-item" id="miniTitleClutter">装十几个小工具太麻烦，<span class="no-break">桌面也乱。</span></h2>
-            <h2 class="section-title swap-item swap-item--next" id="miniTitleClean">质感像独立 App，<span class="no-break">其实全是小程序。</span></h2>
+    <!-- ================================================================ -->
+    <!-- Act 3 · 小程序 — Clutter Fold → Intact Logo → 4 Standalone Apps  -->
+    <!-- ================================================================ -->
+    <section class="act act-miniapps" id="miniapps" aria-label="小程序画廊">
+      <!-- Part 3A: Clutter icons fold behind intact GrassBag Logo -->
+      <div class="clutter-stage" id="clutterStage">
+        <div class="clutter-pin" id="clutterPin">
+          <div class="clutter-heading-wrap">
+            <h2 class="section-title clutter-title is-active" id="clutterTitleBefore">
+              为了十几件小事，<br />装了十几个 App。
+            </h2>
+            <h2 class="section-title clutter-title" id="clutterTitleAfter">
+              好用到像独立 App，<br />其实都住在里面。
+            </h2>
+            <p class="section-sub clutter-sub" id="clutterSub">
+              专注计时、书摘卡片、习惯记录、随手记账……不用下载，没有广告。想要什么，说一句话就当场长出来。
+            </p>
           </div>
-          <p class="section-lead" id="miniLead">只需装一个 GrassBag，还能用一句话随时自己创造。</p>
-        </div>
 
-        <div class="miniapps-stage" id="miniappsStage">
-          <!-- 杂乱小工具层（14 枚浅色圆角图标卡片） -->
           <div class="clutter-field" id="clutterField" aria-hidden="true">
-            <div class="clutter-chip" data-idx="0"><span class="cc-icon cc-blue">☑</span><span class="cc-name">待办清单</span><span class="cc-meta">待更新</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="1"><span class="cc-icon cc-teal">◔</span><span class="cc-name">番茄钟</span><span class="cc-meta">需登录</span></div>
-            <div class="clutter-chip" data-idx="2"><span class="cc-icon cc-sage">¥</span><span class="cc-name">记账本</span><span class="cc-meta">待更新</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="3"><span class="cc-icon cc-sand">¶</span><span class="cc-name">书摘夹</span><span class="cc-meta">2 条通知</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="4"><span class="cc-icon cc-slate">⎘</span><span class="cc-name">剪贴板</span><span class="cc-meta">占用空间</span></div>
-            <div class="clutter-chip" data-idx="5"><span class="cc-icon cc-sky">☼</span><span class="cc-name">天气卡</span><span class="cc-meta">待更新</span></div>
-            <div class="clutter-chip" data-idx="6"><span class="cc-icon cc-clay">⇄</span><span class="cc-name">单位换算</span><span class="cc-meta">广告弹窗</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="7"><span class="cc-icon cc-plum">◷</span><span class="cc-name">倒数日</span><span class="cc-meta">需登录</span></div>
-            <div class="clutter-chip" data-idx="8"><span class="cc-icon cc-indigo">文</span><span class="cc-name">轻翻译</span><span class="cc-meta">待更新</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="9"><span class="cc-icon cc-rust">◈</span><span class="cc-name">习惯格</span><span class="cc-meta">需续费</span></div>
-            <div class="clutter-chip" data-idx="10"><span class="cc-icon cc-mint">¤</span><span class="cc-name">汇率表</span><span class="cc-meta">待更新</span></div>
-            <div class="clutter-chip" data-idx="11"><span class="cc-icon cc-stone">▤</span><span class="cc-name">单词卡</span><span class="cc-meta">需登录</span><i class="cc-dot"></i></div>
-            <div class="clutter-chip" data-idx="12"><span class="cc-icon cc-olive">≈</span><span class="cc-name">白噪音</span><span class="cc-meta">待更新</span></div>
-            <div class="clutter-chip" data-idx="13"><span class="cc-icon cc-charcoal">⊞</span><span class="cc-name">扫码工具</span><span class="cc-meta">权限繁琐</span></div>
-          </div>
+            <!-- 14 refined pastel light squircle app icons folding cleanly behind intact GrassBag icon -->
+            <div class="c-icon" style="--ix:-340;--iy:-112;--ir:-9;--bg:#FFF2EC;--fg:#C45D3A" data-badge="3">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9 2h6"/></svg>
+              <span>番茄钟</span>
+            </div>
+            <div class="c-icon" style="--ix:-215;--iy:-148;--ir:6;--bg:#EEF6F5;--fg:#0D6E6E" data-badge="1">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3s6 6.8 6 11a6 6 0 1 1-12 0c0-4.2 6-11 6-11z"/></svg>
+              <span>喝水提醒</span>
+            </div>
+            <div class="c-icon" style="--ix:220;--iy:-142;--ir:-7;--bg:#F9F4EA;--fg:#9E6B24" data-badge="5">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span>书摘本</span>
+            </div>
+            <div class="c-icon" style="--ix:352;--iy:-102;--ir:10;--bg:#EDF3FE;--fg:#2563EB" data-badge="2">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg>
+              <span>习惯打卡</span>
+            </div>
+            <div class="c-icon" style="--ix:-410;--iy:6;--ir:8;--bg:#EFF7F1;--fg:#15803D" data-badge="9">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18M7 15h3"/></svg>
+              <span>随手记账</span>
+            </div>
+            <div class="c-icon" style="--ix:-262;--iy:-16;--ir:-6;--bg:#F4F2FA;--fg:#6D4BC4">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+              <span>便签</span>
+            </div>
+            <div class="c-icon" style="--ix:262;--iy:-14;--ir:7;--bg:#FFF3F2;--fg:#C2414B" data-badge="4">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="3"/><path d="M8 2v4M16 2v4M3 10h18"/></svg>
+              <span>倒数日</span>
+            </div>
+            <div class="c-icon" style="--ix:412;--iy:10;--ir:-8;--bg:#EEF6FB;--fg:#296E96">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .5-8.97A6 6 0 0 0 6.3 9.2 4 4 0 0 0 7 17h10.5z"/></svg>
+              <span>白噪音</span>
+            </div>
+            <div class="c-icon" style="--ix:-342;--iy:118;--ir:-5;--bg:#F6F3EC;--fg:#7C633A" data-badge="6">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+              <span>清单</span>
+            </div>
+            <div class="c-icon" style="--ix:-196;--iy:128;--ir:9;--bg:#F1F5F9;--fg:#334155">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M8 6h8M8 12h2M14 12h2M8 16h2M14 16h2"/></svg>
+              <span>换算器</span>
+            </div>
+            <div class="c-icon" style="--ix:198;--iy:126;--ir:-8;--bg:#FDF4EE;--fg:#B85D3B">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>翻译卡</span>
+            </div>
+            <div class="c-icon" style="--ix:344;--iy:116;--ir:6;--bg:#EEF8F3;--fg:#0F7A52" data-badge="2">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+              <span>睡眠曲线</span>
+            </div>
+            <div class="c-icon" style="--ix:-96;--iy:-166;--ir:-4;--bg:#F4F6FA;--fg:#475569">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span>世界时钟</span>
+            </div>
+            <div class="c-icon" style="--ix:102;--iy:152;--ir:5;--bg:#F9F2F7;--fg:#A2457A">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+              <span>心情日记</span>
+            </div>
 
-          <!-- 居中完整 GrassBag Logo（小工具收拢于其背后，绝不拆散） -->
-          <div class="miniapps-center-logo" id="miniCenterLogo" aria-hidden="true">
-            <div class="gb-squircle gb-squircle--stage">
-              <img src="./assets/brand-mark.svg" alt="" width="58" height="58" />
+            <!-- Intact official GrassBag App Icon anchored front-and-center -->
+            <div class="clutter-anchor-icon" id="clutterAnchorIcon">
+              <img src="./assets/grassbag-app-icon.svg" alt="GrassBag" width="128" height="128" />
             </div>
           </div>
-
-          <!-- 4 款独立 App 级精品小程序画廊 -->
-          <div class="miniapps-gallery" id="miniappsGallery">
-            <!-- 1. 澄息 · 番茄专注 -->
-            <article class="ma-card ma-card--chengxi" data-miniapp="focus">
-              <header class="ma-head">
-                <span class="ma-kind">小程序 · 专注</span>
-                <span class="ma-name">澄息</span>
-              </header>
-              <div class="ma-chengxi-body">
-                <div class="ma-dial-wrap">
-                  <svg class="ma-dial" viewBox="0 0 120 120" aria-hidden="true">
-                    <circle cx="60" cy="60" r="50" fill="none" stroke="rgba(246,243,234,0.16)" stroke-width="2.2" />
-                    <circle id="chengxiRing" cx="60" cy="60" r="50" fill="none" stroke="#F6F3EA" stroke-width="2.5" stroke-linecap="round"
-                      stroke-dasharray="314.16" stroke-dashoffset="78.54" transform="rotate(-90 60 60)" />
-                  </svg>
-                  <div class="ma-dial-center">
-                    <span class="ma-dial-time" id="chengxiTime">25:00</span>
-                    <span class="ma-dial-label" id="chengxiStatus">深度呼吸</span>
-                  </div>
-                </div>
-                <button type="button" class="ma-chengxi-btn" id="chengxiBtn">开始专注</button>
-              </div>
-            </article>
-
-            <!-- 2. 拾页 · 书摘卡片 -->
-            <article class="ma-card ma-card--shiye" data-miniapp="reading">
-              <header class="ma-head">
-                <span class="ma-kind">小程序 · 阅读</span>
-                <span class="ma-name">拾页</span>
-              </header>
-              <div class="ma-bookmark" aria-hidden="true"></div>
-              <div class="ma-shiye-body">
-                <blockquote class="ma-quote" id="shiyeQuote">「真正的克制，是把复杂的工序藏进安静的界面里。」</blockquote>
-                <div class="ma-quote-meta">
-                  <span id="shiyeSource">《器物与秩序》 · 第 42 页</span>
-                  <button type="button" class="ma-text-btn" id="shiyeNextBtn">换一张 ↻</button>
-                </div>
-              </div>
-            </article>
-
-            <!-- 3. 脉搏 · 习惯打卡 -->
-            <article class="ma-card ma-card--maibo" data-miniapp="habit">
-              <header class="ma-head">
-                <span class="ma-kind">小程序 · 节律</span>
-                <span class="ma-name">脉搏</span>
-              </header>
-              <div class="ma-maibo-body">
-                <div class="ma-metric">
-                  <span class="ma-metric-num" id="maiboStreak">18</span>
-                  <span class="ma-metric-unit">天连续打卡</span>
-                </div>
-                <p class="ma-maibo-sub">晨间阅读 · 点击格子切换今日状态</p>
-                <div class="ma-heatmap" id="maiboGrid" role="group" aria-label="习惯打卡热力格"></div>
-              </div>
-            </article>
-
-            <!-- 4. 微账 · 极简记账 -->
-            <article class="ma-card ma-card--weizhang" data-miniapp="ledger">
-              <header class="ma-head">
-                <span class="ma-kind">小程序 · 记账</span>
-                <span class="ma-name">微账</span>
-              </header>
-              <div class="ma-weizhang-body">
-                <div class="ma-balance-row">
-                  <div>
-                    <div class="ma-balance-label" id="ledgerPeriodLabel">本月结余</div>
-                    <div class="ma-balance-num" id="ledgerAmount">¥4,280.00</div>
-                  </div>
-                  <div class="ma-period-toggle" role="group" aria-label="账单周期">
-                    <button type="button" class="is-active" data-period="month">本月</button>
-                    <button type="button" data-period="quarter">本季</button>
-                  </div>
-                </div>
-                <div class="ma-bars" id="ledgerBars" aria-hidden="true"></div>
-                <div class="ma-bars-x" id="ledgerLabels" aria-hidden="true"></div>
-                <div class="ma-bars-legend" aria-hidden="true">
-                  <span>饮食 32%</span>
-                  <span>通勤 14%</span>
-                  <span>器物 21%</span>
-                  <span>结余 33%</span>
-                </div>
-              </div>
-            </article>
-          </div>
-        </div>
-
-        <!-- 一句话创作条 -->
-        <div class="creator-dock" id="creatorDock">
-          <div class="creator-bar">
-            <span class="creator-badge" aria-hidden="true">
-              <img src="./assets/brand-mark.svg" alt="" width="16" height="16" />
-            </span>
-            <input type="text" id="creatorInput" class="creator-input" placeholder="一句话创造你的小程序，例如：做一个极简番茄专注钟…" aria-label="描述你想创建的小程序" />
-            <button type="button" class="creator-submit" id="creatorSubmit">生成</button>
-          </div>
-          <div class="creator-chips">
-            <button type="button" class="creator-chip" data-target="focus" data-prompt="做一个深矿石青的番茄专注钟">专注计时</button>
-            <button type="button" class="creator-chip" data-target="reading" data-prompt="做一个棉纸质感的读书摘录卡片">读书摘录</button>
-            <button type="button" class="creator-chip" data-target="habit" data-prompt="做一个带热力格的晨间习惯追踪">习惯追踪</button>
-            <button type="button" class="creator-chip" data-target="ledger" data-prompt="做一个纯净极简的月度收支记账">极简记账</button>
-          </div>
-          <p class="creator-feedback" id="creatorFeedback" role="status" aria-live="polite"></p>
         </div>
       </div>
-    </section>
 
-    <!-- 第 4 幕 · 一幕专注一件事：多代理 / 随身代码台 / 后台虚拟屏 -->
-    <section class="act-track act-workbench" id="act-workbench" aria-label="随身工作台核心能力">
-      <div class="act-sticky workbench-sticky">
-        <div class="act-header workbench-header">
-          <p class="eyebrow">随身工作台</p>
-          <h2 class="section-title">每一项拿手能力，都克制而清晰。</h2>
+      <!-- Part 3B: 4 Oversized Standalone-App Mini-App Gallery Cards -->
+      <div class="gallery-wrap">
+        <div class="gallery-grid">
+          <!-- Card 1: 澄息 · 番茄专注 (Deep Teal Dial) -->
+          <article class="ma-card ma-calm" id="cardCalm">
+            <header class="ma-head">
+              <div class="ma-title-group">
+                <span class="ma-dot ma-dot-teal" aria-hidden="true"></span>
+                <h3>澄息</h3>
+                <span class="ma-tag">番茄专注</span>
+              </div>
+              <span class="ma-meta" id="calmTrackBadge">松林微雨</span>
+            </header>
 
-          <div class="segmented" role="tablist" aria-label="切换工作台能力" id="wbSegmented">
-            <span class="segmented-thumb" id="wbThumb" aria-hidden="true"></span>
-            <button type="button" role="tab" aria-selected="true" class="segmented-btn is-active" data-wb-tab="0">多代理协同</button>
-            <button type="button" role="tab" aria-selected="false" class="segmented-btn" data-wb-tab="1">随身代码台</button>
-            <button type="button" role="tab" aria-selected="false" class="segmented-btn" data-wb-tab="2">后台虚拟屏</button>
-          </div>
-        </div>
-
-        <div class="wb-stage">
-          <div class="wb-window">
-            <div class="wb-chrome" aria-hidden="true">
-              <div class="wb-dots"><span></span><span></span><span></span></div>
-              <div class="wb-chrome-title" id="wbChromeTitle">多代理协同 · grassbag-app</div>
-              <div class="wb-chrome-status" id="wbChromeStatus">3 路并行</div>
-            </div>
-
-            <div class="wb-panels">
-              <!-- Panel 0: 多代理协同 -->
-              <div class="wb-panel is-active" data-wb-panel="0" role="tabpanel">
-                <div class="ag-root-card">
-                  <div class="ag-root-meta">
-                    <span class="status-dot is-emerald"></span>
-                    <span>主任务</span>
-                  </div>
-                  <div class="ag-root-title">同步 GrassBag v2.2.6 发布清单并完成离线校验</div>
-                </div>
-
-                <svg class="ag-branches" viewBox="0 0 840 46" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M420 0 V18 M140 18 H700 M140 18 V46 M420 18 V46 M700 18 V46" fill="none" stroke="rgba(17,17,19,0.14)" stroke-width="1.5" />
+            <div class="calm-body">
+              <button type="button" class="calm-dial-btn" id="calmToggleBtn" aria-label="开始或暂停专注倒计时">
+                <svg class="calm-dial-svg" viewBox="0 0 220 220" width="212" height="212" aria-hidden="true">
+                  <g id="calmTicks"></g>
+                  <circle class="calm-track" cx="110" cy="110" r="88" />
+                  <circle class="calm-progress" id="calmProgressRing" cx="110" cy="110" r="88" />
                 </svg>
-
-                <div class="ag-grid">
-                  <div class="ag-card">
-                    <div class="ag-card-head">
-                      <span class="ag-badge">子代理 A</span>
-                      <span class="ag-state is-done">已完成</span>
-                    </div>
-                    <div class="ag-card-title">校验发布产物哈希</div>
-                    <p class="ag-card-desc">核对 Android、macOS、iOS 三端安装包体积与 SHA-256 摘要。</p>
-                    <div class="ag-meter"><span style="width: 100%"></span></div>
-                  </div>
-                  <div class="ag-card">
-                    <div class="ag-card-head">
-                      <span class="ag-badge">子代理 B</span>
-                      <span class="ag-state is-running">运行中</span>
-                    </div>
-                    <div class="ag-card-title">编排页面动效与排版</div>
-                    <p class="ag-card-desc">统一纯浅色视觉节奏，校对真机屏幕坐标与响应断点。</p>
-                    <div class="ag-meter"><span style="width: 82%"></span></div>
-                  </div>
-                  <div class="ag-card">
-                    <div class="ag-card-head">
-                      <span class="ag-badge">子代理 C</span>
-                      <span class="ag-state is-queued">排队中</span>
-                    </div>
-                    <div class="ag-card-title">离线守卫与截屏检查</div>
-                    <p class="ag-card-desc">运行链接、禁词与多视口溢出检测，确保零错误交付。</p>
-                    <div class="ag-meter"><span style="width: 28%"></span></div>
-                  </div>
+                <div class="calm-dial-center">
+                  <span class="calm-time" id="calmTime">25:00</span>
+                  <span class="calm-state" id="calmState">轻点开始</span>
                 </div>
+              </button>
 
-                <div class="ag-queue-bar">
-                  <span class="ag-queue-label">待执行队列</span>
-                  <span class="ag-queue-item" id="agQueueText">「完成后顺便检查移动端 390px 首屏留白」</span>
-                  <button type="button" class="ag-queue-btn" id="agQueueBtn">插话补充</button>
+              <div class="calm-controls">
+                <div class="calm-sound-row" role="group" aria-label="声景选择">
+                  <button type="button" class="calm-chip is-active" data-track="松林微雨" data-min="25">松林微雨</button>
+                  <button type="button" class="calm-chip" data-track="海浪潮汐" data-min="20">海浪潮汐</button>
+                  <button type="button" class="calm-chip" data-track="炉火夜读" data-min="15">炉火夜读</button>
                 </div>
-              </div>
-
-              <!-- Panel 1: 随身代码台 -->
-              <div class="wb-panel" data-wb-panel="1" role="tabpanel">
-                <div class="code-split">
-                  <div class="diff-pane">
-                    <div class="diff-file-head">
-                      <span>site/data/latest-release.json</span>
-                      <span class="diff-stat"><b>+3</b> <em>−3</em></span>
-                    </div>
-                    <div class="diff-lines" aria-label="代码差异对比">
-                      <div class="diff-row">
-                        <span class="ln">7</span><span class="ln">7</span>
-                        <span class="dc">  "release": {</span>
-                      </div>
-                      <div class="diff-row is-del">
-                        <span class="ln">8</span><span class="ln"></span>
-                        <span class="dc">−   "tagName": "v2.2.5",</span>
-                      </div>
-                      <div class="diff-row is-add">
-                        <span class="ln"></span><span class="ln">8</span>
-                        <span class="dc">+   "tagName": "v2.2.6",</span>
-                      </div>
-                      <div class="diff-row">
-                        <span class="ln">52</span><span class="ln">52</span>
-                        <span class="dc">    "ios": {</span>
-                      </div>
-                      <div class="diff-row is-del">
-                        <span class="ln">54</span><span class="ln"></span>
-                        <span class="dc">−     "sizeBytes": 179578380,</span>
-                      </div>
-                      <div class="diff-row is-del">
-                        <span class="ln">55</span><span class="ln"></span>
-                        <span class="dc">−     "sizeLabel": "171.3 MB"</span>
-                      </div>
-                      <div class="diff-row is-add">
-                        <span class="ln"></span><span class="ln">54</span>
-                        <span class="dc">+     "sizeBytes": 35863859,</span>
-                      </div>
-                      <div class="diff-row is-add">
-                        <span class="ln"></span><span class="ln">55</span>
-                        <span class="dc">+     "sizeLabel": "34.2 MB"</span>
-                      </div>
-                    </div>
+                <div class="calm-stats-row">
+                  <div>
+                    <span class="calm-stat-val">185</span>
+                    <span class="calm-stat-lbl">本周静心（分钟）</span>
                   </div>
-
-                  <div class="term-pane">
-                    <div class="term-pane-head">内置终端</div>
-                    <div class="term-pane-body">
-                      <div class="tp-line"><span class="tp-p">$</span> node scripts/verify_web_pages_site.mjs</div>
-                      <div class="tp-line tp-ok">✓ 静态资源与本地图标校验通过</div>
-                      <div class="tp-line tp-ok">✓ 零外部 CDN 与远程字体依赖</div>
-                      <div class="tp-line tp-ok">✓ 发布清单 v2.2.6 字段完整</div>
-                      <div class="tp-line tp-dim">  ios: 34.2 MB · android: 45.0 MB · macos: 16.5 MB</div>
-                      <div class="tp-line tp-dim">  0 error · 0 warning · 0 404</div>
-                      <div class="tp-line"><span class="tp-p">$</span> <span class="tp-cursor" aria-hidden="true"></span></div>
-                    </div>
+                  <div>
+                    <span class="calm-stat-val">12</span>
+                    <span class="calm-stat-lbl">连续专注（天）</span>
                   </div>
-                </div>
-              </div>
-
-              <!-- Panel 2: 后台虚拟屏 -->
-              <div class="wb-panel" data-wb-panel="2" role="tabpanel">
-                <div class="vdisp-layout">
-                  <div class="vdisp-preview">
-                    <div class="vdisp-screen-head">
-                      <span>后台虚拟屏 · 独立静默运行</span>
-                      <span class="vdisp-state" id="vdispBadge">等待确认</span>
-                    </div>
-                    <div class="vdisp-card">
-                      <div class="vdisp-order-title">差旅报销单 #2026-1219</div>
-                      <div class="vdisp-order-meta">
-                        <span>往返高铁 · 二等座</span>
-                        <strong>¥553.00</strong>
-                      </div>
-                      <div class="vdisp-divider"></div>
-                      <div class="vdisp-order-meta">
-                        <span>发票抬头</span>
-                        <span>已自动核验匹配</span>
-                      </div>
-                      <div class="vdisp-amber-bar" id="vdispAmberBar">
-                        <span>关键操作前已自动暂停，请确认提交。</span>
-                      </div>
-                    </div>
-                    <div class="vdisp-actions">
-                      <button type="button" class="vdisp-takeover-btn" id="vdispTakeoverBtn">等待确认 · 一键接管</button>
-                      <button type="button" class="vdisp-reset-btn" id="vdispResetBtn" hidden>恢复静默代操</button>
-                    </div>
-                  </div>
-
-                  <ol class="vdisp-steps">
-                    <li class="is-done">
-                      <span class="vs-idx">1</span>
-                      <div><strong>读取票据与行程</strong><p>从本地文件夹提取 PDF 电子发票。</p></div>
-                    </li>
-                    <li class="is-done">
-                      <span class="vs-idx">2</span>
-                      <div><strong>后台填写报销表单</strong><p>静默完成金额、日期与科目匹配，不打断前台工作。</p></div>
-                    </li>
-                    <li class="is-wait" id="vdispFinalStep">
-                      <span class="vs-idx">3</span>
-                      <div><strong>提交前请求人工确认</strong><p>涉及提交与支付等敏感节点，始终由你亲自拍板。</p></div>
-                    </li>
-                  </ol>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
-      </div>
-    </section>
+          </article>
 
-    <!-- 第 5 幕 · 万物归于完整 Logo → 轻轻落入手机 -->
-    <section class="act-track act-finale" id="act-finale" aria-label="万物归于一枚图标并落入手机">
-      <div class="act-sticky finale-sticky">
-        <div class="act-header finale-header" id="finaleHeader">
-          <p class="eyebrow">化繁为简</p>
-          <h2 class="section-title">所有能力，<span class="no-break">最终收成这一枚图标。</span></h2>
-        </div>
+          <!-- Card 2: 拾页 · 书摘卡片 (Warm Editorial Paper) -->
+          <article class="ma-card ma-editorial" id="cardPage">
+            <header class="ma-head">
+              <div class="ma-title-group">
+                <span class="ma-dot ma-dot-terra" aria-hidden="true"></span>
+                <h3>拾页</h3>
+                <span class="ma-tag">书摘卡片</span>
+              </div>
+              <button type="button" class="page-star-btn" id="pageStarBtn" aria-pressed="true" aria-label="收藏书摘">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.8 1-6.1-4.4-4.3 6.1-.9L12 3z"/>
+                </svg>
+              </button>
+            </header>
 
-        <div class="finale-stage" id="finaleStage">
-          <!-- 7 张微缩精致卡片（绝不是颗粒点阵） -->
-          <div class="gather-cards" id="gatherCards" aria-hidden="true">
-            <div class="g-card g-card--teal" data-g="0"><span class="gc-k">澄息</span><span class="gc-v">25:00</span></div>
-            <div class="g-card g-card--paper" data-g="1"><span class="gc-k">拾页</span><span class="gc-v">书摘卡片</span></div>
-            <div class="g-card g-card--terra" data-g="2"><span class="gc-k">脉搏</span><span class="gc-v">18 天连续</span></div>
-            <div class="g-card g-card--white" data-g="3"><span class="gc-k">微账</span><span class="gc-v">¥4,280</span></div>
-            <div class="g-card g-card--white" data-g="4"><span class="gc-k">多代理</span><span class="gc-v">3 路并行</span></div>
-            <div class="g-card g-card--mint" data-g="5"><span class="gc-k">代码台</span><span class="gc-v">34.2 MB</span></div>
-            <div class="g-card g-card--amber" data-g="6"><span class="gc-k">虚拟屏</span><span class="gc-v">一键接管</span></div>
-          </div>
+            <div class="page-body">
+              <div class="page-sheet" id="pageSheet">
+                <div class="page-category" id="pageCategory">设计美学 · P.42</div>
+                <blockquote class="page-quote" id="pageQuote">
+                  「留白并非空无一物，而是让意义得以呼吸与生长的容器。」
+                </blockquote>
+                <div class="page-note" id="pageNote">
+                  克制的界面层次，恰如一本排版从容的纸质杂志。
+                </div>
+                <div class="page-footer-meta">
+                  <span id="pageSource">《设计中的设计》· 原研哉</span>
+                  <span class="page-index" id="pageIndex">01 / 04</span>
+                </div>
+              </div>
 
-          <!-- 真实摄影棚钛银直板手机从下方优雅升至中央 -->
-          <div class="finale-phone-wrap" id="finalePhone">
-            <div class="device-frame device-frame--phone finale-phone-frame">
-              <div class="device-screen device-screen--phone">
-                <div class="ui-wallpaper">
-                  <div class="ui-phone-status ui-phone-status--wp" aria-hidden="true">
-                    <span>9:41</span>
-                    <span class="ui-phone-indicators">
-                      <span class="ui-sig"></span>
-                      <span class="ui-bat"></span>
+              <div class="page-actions">
+                <button type="button" class="page-next-btn" id="pageNextBtn">
+                  <span>翻阅下一句</span>
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 8h9M8.5 4l4 4-4 4"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 3: 脉搏 · 习惯打卡 (Crisp Swiss Minimal + Heatmap) -->
+          <article class="ma-card ma-pulse" id="cardPulse">
+            <header class="ma-head">
+              <div class="ma-title-group">
+                <span class="ma-dot ma-dot-cobalt" aria-hidden="true"></span>
+                <h3>脉搏</h3>
+                <span class="ma-tag">习惯打卡</span>
+              </div>
+              <div class="pulse-score">
+                <span>今日</span>
+                <strong id="pulsePct">50%</strong>
+              </div>
+            </header>
+
+            <div class="pulse-body">
+              <ul class="pulse-list" id="pulseList">
+                <li>
+                  <button type="button" class="pulse-row is-done" data-idx="0">
+                    <span class="pulse-check" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.2l3.1 3.1 6.5-6.6"/></svg>
                     </span>
-                  </div>
-                  <div class="ui-wp-date" aria-hidden="true">
-                    <span class="ui-wp-sub">随身工作台</span>
-                  </div>
-                  <div class="ui-wp-slot" aria-hidden="true">
-                    <span class="ui-wp-caption" id="wpAppLabel">GrassBag</span>
-                  </div>
-                  <div class="ui-wp-dock" aria-hidden="true">
-                    <span></span><span></span><span></span>
-                  </div>
+                    <span class="pulse-info">
+                      <strong>晨间核心拉伸</strong>
+                      <small>12 分钟 · 唤醒脊柱</small>
+                    </span>
+                    <span class="pulse-streak">14 天</span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="pulse-row is-done" data-idx="1">
+                    <span class="pulse-check" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.2l3.1 3.1 6.5-6.6"/></svg>
+                    </span>
+                    <span class="pulse-info">
+                      <strong>深度专注冲刺</strong>
+                      <small>50 分钟 · 零打断</small>
+                    </span>
+                    <span class="pulse-streak">9 天</span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="pulse-row" data-idx="2">
+                    <span class="pulse-check" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.2l3.1 3.1 6.5-6.6"/></svg>
+                    </span>
+                    <span class="pulse-info">
+                      <strong>专业精读 20 页</strong>
+                      <small>输出 3 条笔记</small>
+                    </span>
+                    <span class="pulse-streak">18 天</span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="pulse-row" data-idx="3">
+                    <span class="pulse-check" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.2l3.1 3.1 6.5-6.6"/></svg>
+                    </span>
+                    <span class="pulse-info">
+                      <strong>23:00 前熄屏</strong>
+                      <small>睡眠节律对齐</small>
+                    </span>
+                    <span class="pulse-streak">6 天</span>
+                  </button>
+                </li>
+              </ul>
+
+              <div class="pulse-heat-wrap">
+                <div class="pulse-heat-head">
+                  <span>近五周活跃度</span>
+                  <span id="pulseStreakBest">最长连胜 18 天</span>
+                </div>
+                <div class="pulse-heat-grid" id="pulseHeatGrid" aria-hidden="true"></div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 4: 微账 · 极简记账 (Refined Graphite & Sage Ledger) -->
+          <article class="ma-card ma-ledger" id="cardLedger">
+            <header class="ma-head">
+              <div class="ma-title-group">
+                <span class="ma-dot ma-dot-sage" aria-hidden="true"></span>
+                <h3>微账</h3>
+                <span class="ma-tag">极简记账</span>
+              </div>
+              <span class="ma-meta">十二月账本</span>
+            </header>
+
+            <div class="ledger-body">
+              <div class="ledger-summary">
+                <div>
+                  <div class="ledger-label">本月支出</div>
+                  <div class="ledger-total" id="ledgerTotal">¥ 2,486.00</div>
+                </div>
+                <div class="ledger-today">
+                  <span>今日</span>
+                  <strong id="ledgerToday">¥ 94.00</strong>
                 </div>
               </div>
-              <img class="device-shell" src="./assets/renders/device-phone.webp" alt="GrassBag 图标安静落入手机屏幕中央" width="516" height="900" decoding="async" />
-            </div>
-          </div>
 
-          <!-- 始终完整无缺的 GrassBag Logo 图标，精准落入手机屏幕正中央 -->
-          <div class="finale-logo-flight" id="finaleLogoFlight" aria-hidden="true">
-            <div class="gb-squircle gb-squircle--finale">
-              <img src="./assets/brand-mark.svg" alt="" width="64" height="64" />
+              <div class="ledger-bars" id="ledgerBars" aria-label="近七日支出柱状图"></div>
+
+              <ul class="ledger-entries" id="ledgerEntries">
+                <li><span>手冲美式 · 街角咖啡</span><strong>¥ 28</strong></li>
+                <li><span>简餐沙拉 · 午间食堂</span><strong>¥ 42</strong></li>
+                <li><span>地铁通勤 · 早高峰</span><strong>¥ 24</strong></li>
+              </ul>
+
+              <div class="ledger-quick-row">
+                <button type="button" class="ledger-add-btn" data-name="手冲咖啡" data-amt="28">+ 咖啡 ¥28</button>
+                <button type="button" class="ledger-add-btn" data-name="工作午餐" data-amt="46">+ 午餐 ¥46</button>
+                <button type="button" class="ledger-add-btn" data-name="独立书店" data-amt="68">+ 书店 ¥68</button>
+              </div>
             </div>
-          </div>
+          </article>
         </div>
 
-        <div class="finale-outro" id="finaleOutro">
-          <h2 class="finale-statement">一个 GrassBag，就够了。</h2>
-          <p class="finale-sub">轻量、克制、随身可用。</p>
+        <!-- One-Sentence Mini-App Composer Bar -->
+        <div class="composer-wrap">
+          <form class="composer-bar" id="composerForm" autocomplete="off">
+            <span class="composer-spark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+            </span>
+            <input
+              type="text"
+              id="composerInput"
+              placeholder="比如：帮我做一个深青色、带呼吸倒计时的番茄钟……"
+              aria-label="用一句话描述你想生成的小程序"
+            />
+            <button type="submit" class="composer-submit" id="composerSubmit">生成</button>
+          </form>
+
+          <div class="composer-chips" aria-label="快捷示例">
+            <button type="button" class="composer-chip" data-prompt="帮我做一个深青色、带呼吸倒计时的番茄钟">深青番茄钟</button>
+            <button type="button" class="composer-chip" data-prompt="做一个暖纸排版的每日书摘卡片本，支持收藏">极简书摘本</button>
+            <button type="button" class="composer-chip" data-prompt="做一个每天八杯水的轻盈喝水提醒器">喝水提醒器</button>
+            <button type="button" class="composer-chip" data-prompt="做一个能看七日趋势的极简通勤记账簿">通勤记账簿</button>
+          </div>
+
+          <div class="composer-feedback" id="composerFeedback" hidden>
+            <div class="cf-dot" aria-hidden="true"></div>
+            <span id="composerFeedbackText">正在整理需求…</span>
+            <span class="cf-step" id="composerFeedbackStep">1 / 3</span>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- 第 6 幕 · 全平台下载终幕（同步 v2.2.6） -->
-    <section class="act-download" id="act-download" aria-label="下载与在线体验">
-      <div class="download-inner">
-        <div class="download-head">
-          <p class="eyebrow">立即获取 · <span id="releaseTag">v2.2.6</span></p>
-          <h2 class="section-title">全平台就绪，也可以直接在浏览器打开。</h2>
-          <p class="section-lead">所有安装包均来自 GitHub Releases 官方构建，附带 SHA-256 校验值。</p>
+    <!-- ================================================================ -->
+    <!-- Act 4 · 核心工作台 — Spacious 1120px 3-State Native Window       -->
+    <!-- ================================================================ -->
+    <section class="act act-workbench" id="workbench" aria-label="核心工作台">
+      <div class="wb-inner">
+        <div class="wb-head">
+          <div class="wb-eyebrow">核心工作台</div>
+          <h2 class="section-title wb-title" id="wbTitle">拆给多个代理，同时推进。</h2>
+          <p class="section-sub wb-sub" id="wbSub">
+            一个窗口里看清任务分工、每一行代码改动，以及后台自动执行的关键节点。
+          </p>
+          <div class="wb-tabs" role="tablist" aria-label="工作台视图切换">
+            <button type="button" role="tab" class="wb-tab is-active" id="tabMulti" aria-selected="true" data-mode="multi">多代理协同</button>
+            <button type="button" role="tab" class="wb-tab" id="tabCode" aria-selected="false" data-mode="code">随身代码台</button>
+            <button type="button" role="tab" class="wb-tab" id="tabScreen" aria-selected="false" data-mode="screen">后台虚拟屏</button>
+          </div>
         </div>
 
-        <div class="download-grid" id="downloadGrid">
-          <article class="dl-card" data-platform="android">
+        <div class="wb-window">
+          <!-- Window chrome bar -->
+          <div class="wb-chrome">
+            <div class="wb-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="wb-chrome-title">
+              <img src="./assets/brand-mark.svg" alt="" width="16" height="16" />
+              <span>grassbag / release-v2.2.6</span>
+            </div>
+            <div class="wb-chrome-status">
+              <span class="status-led" aria-hidden="true"></span>
+              <span>本地引擎就绪</span>
+            </div>
+          </div>
+
+          <div class="wb-body">
+            <!-- Panel 1: 多代理协同 -->
+            <div class="wb-panel is-active" id="panelMulti" role="tabpanel" aria-labelledby="tabMulti">
+              <div class="multi-summary">
+                <div>
+                  <span class="multi-pill">协同任务</span>
+                  <h3>v2.2.6 轻量化发布与全端校验</h3>
+                </div>
+                <div class="multi-meta">3 个子代理并行 · 耗时 02:14</div>
+              </div>
+
+              <div class="multi-grid">
+                <div class="lane-card">
+                  <div class="lane-top">
+                    <span class="lane-name">界面重构</span>
+                    <span class="lane-badge lane-ok">已完成</span>
+                  </div>
+                  <p class="lane-desc">更新三组页面排版与响应式栅格，零横向溢出。</p>
+                  <div class="lane-bar"><span style="width: 100%; background:#10B981"></span></div>
+                  <div class="lane-steps">
+                    <div><i class="ic-ok"></i>桌面 1440px 与移动 390px 校验通过</div>
+                    <div><i class="ic-ok"></i>品牌图标与源资产逐字节一致</div>
+                  </div>
+                </div>
+
+                <div class="lane-card">
+                  <div class="lane-top">
+                    <span class="lane-name">契约与单测</span>
+                    <span class="lane-badge lane-ok">18 / 18</span>
+                  </div>
+                  <p class="lane-desc">离线核验运行时锁、工作流与安全隔离边界。</p>
+                  <div class="lane-bar"><span style="width: 100%; background:#296E96"></span></div>
+                  <div class="lane-steps">
+                    <div><i class="ic-ok"></i>ios-runtime-arm64-r2 校验锁匹配</div>
+                    <div><i class="ic-ok"></i>仓库不变量 5 / 5 全部通过</div>
+                  </div>
+                </div>
+
+                <div class="lane-card">
+                  <div class="lane-top">
+                    <span class="lane-name">打包与瘦身</span>
+                    <span class="lane-badge lane-run">收尾中</span>
+                  </div>
+                  <p class="lane-desc">切换默认 NodeMobile 精简构建，复核 SHA-256。</p>
+                  <div class="lane-bar"><span style="width: 84%; background:#B85D3B"></span></div>
+                  <div class="lane-steps">
+                    <div><i class="ic-ok"></i>IPA 体积 171.3 MB → 34.2 MB (-80.0%)</div>
+                    <div><i class="ic-run"></i>等待生成最终校验汇总报告</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 2: 随身代码台 (Real v2.2.5 → v2.2.6 Diff) -->
+            <div class="wb-panel" id="panelCode" role="tabpanel" aria-labelledby="tabCode" hidden>
+              <div class="code-layout">
+                <aside class="code-tree" aria-label="变更文件">
+                  <div class="code-tree-label">变更文件 (3)</div>
+                  <div class="code-file is-active">
+                    <span>build_ios_ipa.sh</span>
+                    <small class="diff-stat">+6 −3</small>
+                  </div>
+                  <div class="code-file">
+                    <span>ios-runtime-lock.json</span>
+                    <small class="diff-stat">+4 −4</small>
+                  </div>
+                  <div class="code-file">
+                    <span>release-notes.md</span>
+                    <small class="diff-stat">+5 −0</small>
+                  </div>
+                </aside>
+
+                <div class="code-diff-pane">
+                  <div class="diff-header">
+                    <span class="diff-path">scripts/build_ios_ipa.sh</span>
+                    <span class="diff-tag">v2.2.5 → v2.2.6 · iOS 171.3 MB → 34.2 MB</span>
+                  </div>
+                  <pre class="diff-pre"><code><span class="dl ctx"><i>118</i>  RUNTIME_MODE="${IOS_RUNTIME_MODE:-node-mobile}"</span>
+<span class="dl ctx"><i>119</i>  LOCK_FILE="runtime/ios-runtime-lock.json"</span>
+<span class="dl rem"><i>120</i>- PACKAGE_PROFILE="full-with-ish"</span>
+<span class="dl rem"><i>121</i>- INCLUDE_ISH_BUNDLE="true"</span>
+<span class="dl rem"><i>122</i>- ESTIMATED_IPA_SIZE="171.3 MB"</span>
+<span class="dl add"><i>120</i>+ PACKAGE_PROFILE="thin"</span>
+<span class="dl add"><i>121</i>+ INCLUDE_ISH_BUNDLE="${WITH_ISH:-false}"</span>
+<span class="dl add"><i>122</i>+ ESTIMATED_IPA_SIZE="34.2 MB"</span>
+<span class="dl ctx"><i>123</i>  verify_runtime_lock "$LOCK_FILE" "ios-runtime-arm64-r2"</span>
+<span class="dl add"><i>124</i>+ log_info "iOS thin bundle ready: 171.3 MB → 34.2 MB (-80.0%)"</span>
+<span class="dl ctx"><i>125</i>  write_sha256_manifest "$OUT_DIR/SHA256SUMS.txt"</span></code></pre>
+                  <div class="diff-extra" id="diffExtra" hidden>
+                    <pre class="diff-pre"><code><span class="dl ctx"><i>126</i>  # 保留 --with-ish 可选开关，按需在本地启用完整容器</span>
+<span class="dl ctx"><i>127</i>  codesign_check_entitlements "$OUT_DIR/GrassBag.ipa"</span></code></pre>
+                  </div>
+                  <div class="diff-footer">
+                    <button type="button" class="diff-expand-btn" id="diffExpandBtn">展开上下文 (2 行)</button>
+                    <span class="diff-check-ok">校验通过 · 无冲突</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 3: 后台虚拟屏 (Warm Amber 一键接管) -->
+            <div class="wb-panel" id="panelScreen" role="tabpanel" aria-labelledby="tabScreen" hidden>
+              <div class="vdisp-layout">
+                <div class="vdisp-sidebar">
+                  <div class="vdisp-state-row">
+                    <span class="vdisp-pill" id="vdispPill" data-manual="false">自动执行中</span>
+                    <span class="vdisp-id">虚拟屏 #1</span>
+                  </div>
+                  <ul class="vdisp-steps">
+                    <li class="is-done"><strong>1.</strong><span>打开构建检查页并读取日志</span></li>
+                    <li class="is-done"><strong>2.</strong><span>比对 iOS 精简包体积与校验和</span></li>
+                    <li class="is-active" id="vdispStep3"><strong>3.</strong><span>等待人工确认后发布版本说明</span></li>
+                  </ul>
+                  <button type="button" class="btn-takeover" id="takeoverBtn" data-manual="false">
+                    一键接管
+                  </button>
+                  <p class="vdisp-tip" id="vdispTip">
+                    后台执行期间不打断你的前台操作，需要时点一下就能立刻接手。
+                  </p>
+                </div>
+
+                <div class="vdisp-viewport" id="vdispViewport" data-manual="false">
+                  <div class="vdisp-bar">
+                    <span class="vdisp-url">release-check.local / grassbag / v2.2.6</span>
+                    <span class="vdisp-mode-label" id="vdispModeLabel">后台托管</span>
+                  </div>
+                  <div class="vdisp-canvas">
+                    <div class="vc-card">
+                      <div class="vc-row">
+                        <strong>发布预检报告</strong>
+                        <span class="vc-ok">通过</span>
+                      </div>
+                      <div class="vc-metrics">
+                        <div><span>Android APK</span><strong>45.0 MB</strong></div>
+                        <div><span>macOS ZIP</span><strong>16.5 MB</strong></div>
+                        <div><span>iOS IPA</span><strong>34.2 MB</strong></div>
+                      </div>
+                    </div>
+                    <div class="vc-confirm">
+                      <div>
+                        <strong>发布前确认</strong>
+                        <p>全部构建产物与 SHA-256 已就绪，是否继续？</p>
+                      </div>
+                      <button type="button" class="vc-confirm-btn" id="vcConfirmBtn">确认无误</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- Act 5 · 终幕归拢入机 — Micro Cards Arc → Intact Logo Into 3D Phone -->
+    <!-- ================================================================ -->
+    <section class="act act-finale" id="finale" aria-label="归拢入机">
+      <div class="finale-pin" id="finalePin">
+        <div class="finale-hud">
+          <h2 class="finale-title is-active" id="finaleTitleBefore">
+            从写代码，到日常小事，<br />不再四处切换。
+          </h2>
+          <h2 class="finale-title" id="finaleTitleAfter">
+            装这一个，就够了。
+          </h2>
+        </div>
+
+        <!-- 8 refined miniature frosted feature cards curving behind intact GrassBag Logo -->
+        <div class="finale-cards" id="finaleCards" aria-hidden="true">
+          <div class="f-card" style="--fx:-330;--fy:-118"><span>对话</span></div>
+          <div class="f-card" style="--fx:-215;--fy:82"><span>代码台</span></div>
+          <div class="f-card" style="--fx:215;--fy:-128"><span>多代理</span></div>
+          <div class="f-card" style="--fx:340;--fy:68"><span>虚拟屏</span></div>
+          <div class="f-card" style="--fx:-360;--fy:26"><span>澄息</span></div>
+          <div class="f-card" style="--fx:-140;--fy:-172"><span>拾页</span></div>
+          <div class="f-card" style="--fx:150;--fy:138"><span>脉搏</span></div>
+          <div class="f-card" style="--fx:320;--fy:-32"><span>微账</span></div>
+        </div>
+
+        <!-- Intact official GrassBag App Icon gliding into the upright 3D phone screen -->
+        <div class="finale-logo-flyer" id="finaleLogoFlyer" aria-hidden="true">
+          <img src="./assets/grassbag-app-icon.svg" alt="" width="112" height="112" />
+        </div>
+
+        <!-- Fallback static phone for non-WebGL2 environments -->
+        <div class="fallback-finale-phone" aria-hidden="true">
+          <img src="./assets/renders/device-phone.webp" alt="" />
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- Act 6 · 全平台下载终幕 — Synced to v2.2.6                        -->
+    <!-- ================================================================ -->
+    <section class="act act-download" id="download" aria-labelledby="downloadTitle">
+      <div class="dl-inner">
+        <div class="dl-head">
+          <div class="dl-version-pill" id="dlVersionPill">
+            <span class="dl-ver-dot" aria-hidden="true"></span>
+            <span id="dlVersionText">最新版本 v2.2.6 · 2026-12-18</span>
+          </div>
+          <h2 id="downloadTitle" class="dl-title">现在就带走它。</h2>
+          <p class="dl-sub">开源、免费、全平台原生构建。也可以先在浏览器里直接打开。</p>
+        </div>
+
+        <div class="dl-grid">
+          <!-- Android -->
+          <article class="dl-card">
             <div class="dl-card-top">
-              <span class="dl-platform">Android</span>
+              <div class="dl-plat-icon">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="3" width="12" height="18" rx="3"/><path d="M10 18h4"/>
+                </svg>
+              </div>
               <span class="dl-format">APK</span>
             </div>
-            <div class="dl-size" id="dlSizeAndroid">45.0 MB</div>
-            <p class="dl-req" id="dlReqAndroid">Android 8.0+ · 内置本机 Ubuntu 运行环境</p>
-            <div class="dl-meta">
-              <span class="dl-file" id="dlFileAndroid">grassbag-v2.2.6+217-arm64-v8a.apk</span>
-              <button type="button" class="dl-sha" data-copy-sha="android" id="dlShaAndroid">SHA-256: df36e470…</button>
-            </div>
-            <a class="btn btn--porcelain dl-btn" id="dlLinkAndroid" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-arm64-v8a.apk" target="_blank" rel="noopener">下载 Android 版</a>
+            <h3>Android</h3>
+            <p class="dl-req">Android 8.0+ · ARM64</p>
+            <div class="dl-size" id="sizeAndroid">45.0 MB</div>
+            <a class="dl-btn" id="linkAndroid" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-arm64-v8a.apk" rel="noopener">
+              下载 APK
+            </a>
           </article>
 
-          <article class="dl-card" data-platform="macos">
+          <!-- macOS -->
+          <article class="dl-card">
             <div class="dl-card-top">
-              <span class="dl-platform">macOS</span>
+              <div class="dl-plat-icon">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 19h20"/>
+                </svg>
+              </div>
               <span class="dl-format">ZIP</span>
             </div>
-            <div class="dl-size" id="dlSizeMacos">16.5 MB</div>
-            <p class="dl-req" id="dlReqMacos">macOS 12+ · 原生 Swift 桌面端</p>
-            <div class="dl-meta">
-              <span class="dl-file" id="dlFileMacos">grassbag-v2.2.6+217-macos-arm64.zip</span>
-              <button type="button" class="dl-sha" data-copy-sha="macos" id="dlShaMacos">SHA-256: 49f90b37…</button>
-            </div>
-            <a class="btn btn--porcelain dl-btn" id="dlLinkMacos" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-macos-arm64.zip" target="_blank" rel="noopener">下载 macOS 版</a>
+            <h3>macOS</h3>
+            <p class="dl-req">macOS 12+ · M 系列原生桌面端</p>
+            <div class="dl-size" id="sizeMacos">16.5 MB</div>
+            <a class="dl-btn" id="linkMacos" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-macos-arm64.zip" rel="noopener">
+              下载 ZIP
+            </a>
           </article>
 
-          <article class="dl-card dl-card--featured" data-platform="ios">
+          <!-- iOS / iPadOS -->
+          <article class="dl-card dl-card-featured">
             <div class="dl-card-top">
-              <span class="dl-platform">iOS / iPadOS</span>
-              <span class="dl-format">IPA</span>
+              <div class="dl-plat-icon">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5" y="2.5" width="14" height="19" rx="3.2"/><path d="M9.5 5.5h5"/>
+                </svg>
+              </div>
+              <span class="dl-slim-pill">精简包</span>
             </div>
-            <div class="dl-size-row">
-              <span class="dl-size" id="dlSizeIos">34.2 MB</span>
-              <span class="dl-slim-pill">已轻量化瘦身</span>
-            </div>
-            <p class="dl-req" id="dlReqIos">iOS / iPadOS 15+ 远程 · 17+ 本机容器（需自签）</p>
-            <div class="dl-meta">
-              <span class="dl-file" id="dlFileIos">grassbag-v2.2.6+217-ios-ipados-unsigned.ipa</span>
-              <button type="button" class="dl-sha" data-copy-sha="ios" id="dlShaIos">SHA-256: 4e322cd4…</button>
-            </div>
-            <a class="btn btn--obsidian dl-btn" id="dlLinkIos" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa" target="_blank" rel="noopener">下载 iOS / iPadOS 版</a>
+            <h3>iOS / iPadOS</h3>
+            <p class="dl-req">15+ 远程 · 17+ 本机引擎（未签名 IPA）</p>
+            <div class="dl-size" id="sizeIos">34.2 MB <small class="dl-prev-size">← 171.3 MB</small></div>
+            <a class="dl-btn" id="linkIos" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/grassbag-v2.2.6%2B217-ios-ipados-unsigned.ipa" rel="noopener">
+              下载 IPA
+            </a>
           </article>
         </div>
 
-        <div class="cli-bar">
-          <div class="cli-info">
-            <span class="cli-label">电脑端连接插件</span>
-            <code class="cli-code" id="gbridgeCmd">npm i -g dsh-gbridge</code>
+        <div class="dl-extra-row">
+          <div class="cli-box">
+            <span class="cli-label">电脑端桥接插件</span>
+            <code id="cliCmd">npm i -g dsh-gbridge</code>
+            <button type="button" class="cli-copy-btn" id="cliCopyBtn">复制</button>
           </div>
-          <div class="cli-actions">
-            <button type="button" class="btn btn--porcelain btn--sm" id="copyCliBtn">复制命令</button>
-            <a class="cli-link" id="checksumsLink" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS.txt</a>
-            <a class="cli-link" id="releasesLink" href="https://github.com/moduqishi/grassbag/releases/tag/v2.2.6" target="_blank" rel="noopener">更新说明</a>
-          </div>
+          <a class="btn btn-primary dl-web-cta" href="./app/">
+            <span>打开网页版</span>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 8h9M8.5 4l4 4-4 4"/>
+            </svg>
+          </a>
         </div>
 
-        <div class="final-web-cta">
-          <div class="final-web-copy">
-            <h3>不必安装，现在就打开完整工作台。</h3>
-            <p>Web 端与客户端保持一致的交互体验，支持直接连接你的电脑工作区。</p>
-          </div>
-          <a class="btn btn--obsidian btn--lg" href="./app/">在浏览器中直接体验 <span aria-hidden="true">→</span></a>
+        <div class="dl-meta-links">
+          <a id="linkReleaseNotes" href="https://github.com/moduqishi/grassbag/releases/tag/v2.2.6" target="_blank" rel="noopener">查看发布说明</a>
+          <span aria-hidden="true">·</span>
+          <a id="linkChecksums" href="https://github.com/moduqishi/grassbag/releases/download/v2.2.6/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS 校验文件</a>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener">GitHub 源码</a>
+          <span aria-hidden="true">·</span>
+          <span class="dl-platforms-note">另支持 Linux 与 Web</span>
         </div>
       </div>
     </section>
@@ -690,23 +780,21 @@
   <footer class="site-footer">
     <div class="footer-inner">
       <div class="footer-brand">
-        <span class="nav-icon-tile nav-icon-tile--sm" aria-hidden="true">
-          <img src="./assets/brand-mark.svg" alt="" width="15" height="15" />
-        </span>
-        <span>GrassBag</span>
-        <span class="footer-version" id="footerVersion">v2.2.6</span>
+        <img src="./assets/brand-mark.svg" alt="GrassBag" width="22" height="22" />
+        <strong>GrassBag</strong>
+        <span>开源免费 · MIT 许可</span>
       </div>
       <div class="footer-links">
         <a href="./app/">在线体验</a>
+        <a href="#relay">离机接力</a>
+        <a href="#miniapps">小程序</a>
+        <a href="#workbench">工作台</a>
         <a href="https://github.com/moduqishi/grassbag/releases" target="_blank" rel="noopener">全部版本</a>
-        <a href="https://github.com/moduqishi/grassbag" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </footer>
 
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
-
-  <script src="./choreography.js" defer></script>
-  <script src="./app.js" defer></script>
+  <script type="module" src="./choreography.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

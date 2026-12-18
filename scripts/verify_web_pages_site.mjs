@@ -58,9 +58,11 @@ const FORBIDDEN_BRAND_COPY_PATTERNS = [
   { label: 'Linear', regex: /\blinear\b/i },
   { label: 'Raycast', regex: /\braycast\b/i },
   { label: 'Stripe', regex: /\bstripe\b/i },
+  { label: 'Lusion', regex: /\blusion\b/i },
   { label: '炫技', regex: /炫技/ },
   { label: '电影级', regex: /电影级/ },
   { label: '艺术品', regex: /艺术品/ },
+  { label: '大师级', regex: /大师级/ },
   { label: '颠覆', regex: /颠覆/ },
   { label: '光学', regex: /光学/ },
   { label: '折射', regex: /折射/ },
@@ -196,10 +198,12 @@ function verifySiteDirectory(siteDir, errors) {
     'styles.css',
     'app.js',
     'choreography.js',
+    'scene3d.js',
     '404.html',
     'assets/grassbag-app-icon.svg',
     'assets/brand-mark.svg',
     'assets/app-icon-256.png',
+    'assets/vendor/engine.bundle.js',
     'assets/renders/device-phone.webp',
     'assets/renders/device-laptop.webp',
     'assets/renders/studio-cyclorama.webp',
@@ -317,7 +321,7 @@ function verifySiteDirectory(siteDir, errors) {
     }
   }
 
-  for (const jsRel of ['app.js', 'choreography.js']) {
+  for (const jsRel of ['app.js', 'choreography.js', 'scene3d.js']) {
     const jsPath = path.join(siteDir, jsRel);
     if (fs.existsSync(jsPath)) {
       const jsLiterals = extractStringLiteralsFromJs(fs.readFileSync(jsPath, 'utf8'));
@@ -362,6 +366,8 @@ function verifyDistDirectory(distDir, errors) {
     'styles.css',
     'app.js',
     'choreography.js',
+    'scene3d.js',
+    'assets/vendor/engine.bundle.js',
     '404.html',
     '.nojekyll',
     'data/latest-release.json',

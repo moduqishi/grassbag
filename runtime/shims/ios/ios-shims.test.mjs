@@ -1406,3 +1406,101 @@ test('IosRuntimeController.swift wires thermal forwarding, fullWebUi restart, an
   assert.match(swiftSrc, /dshWebUrl\s*=\s*""/);
   assert.match(swiftSrc, /bridgePort\s*=\s*13180/);
 });
+
+test('ios-shim.mjs createIshChildProcess fails fast with Chinese message when iSH is disabled while preserving native rg', async () => {
+  let rpcHits = 0;
+  const server = http.createServer((req, res) => {
+    rpcHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-ios-shim-noish-'));
+  fs.writeFileSync(path.join(tmp, 'note.txt'), 'alpha\nbeta match\ngamma\n', 'utf8');
+
+  const shimUrl = new URL('./ios-shim.mjs', import.meta.url).href;
+  const probeScript = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import {
+      IOS_ISH_DISABLED_MESSAGE,
+      createIshChildProcess,
+      getIshConcurrencyState,
+      isIshDisabled,
+    } from ${JSON.stringify(shimUrl)};
+
+    const expectedMsg = '当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机';
+    assert.equal(IOS_ISH_DISABLED_MESSAGE, expectedMsg);
+    assert.equal(isIshDisabled({ GRASSBAG_IOS_ISH_AVAILABLE: '0' }), true);
+    assert.equal(isIshDisabled({ GRASSBAG_IOS_EXECUTOR_MODE: 'nodemobile-only' }), true);
+    assert.equal(isIshDisabled({ GRASSBAG_IOS_ISH_AVAILABLE: '1' }), false);
+
+    const runChild = (child) => new Promise((resolve) => {
+      const out = [];
+      const err = [];
+      let errors = 0;
+      child.stdout.on('data', (c) => out.push(c));
+      child.stderr.on('data', (c) => err.push(c));
+      child.on('error', () => { errors += 1; });
+      child.once('close', (code, signal) => {
+        resolve({
+          code,
+          signal,
+          errors,
+          stdout: Buffer.concat(out).toString('utf8'),
+          stderr: Buffer.concat(err).toString('utf8'),
+        });
+      });
+    });
+
+    // 1. GRASSBAG_IOS_ISH_AVAILABLE=0 with stripped RPC env vars (inline node script scenario)
+    const stripped = await runChild(
+      createIshChildProcess(['/bin/sh', '-c', 'echo nope'], {
+        env: { GRASSBAG_IOS_ISH_AVAILABLE: '0', IOS_NATIVE_RPC_PORT: '', IOS_NATIVE_RPC_TOKEN: '' },
+      }),
+    );
+    assert.equal(stripped.code, 127);
+    assert.equal(stripped.signal, null);
+    assert.equal(stripped.errors, 0);
+    assert.equal(stripped.stderr.trim(), expectedMsg);
+    assert.deepEqual(getIshConcurrencyState(), { active: 0, queued: 0, maxConcurrent: getIshConcurrencyState().maxConcurrent });
+
+    // 2. GRASSBAG_IOS_EXECUTOR_MODE=nodemobile-only via patched child_process.spawn
+    const modeOnly = await runChild(
+      childProcess.spawn('/bin/sh', ['-c', 'uname'], {
+        env: { GRASSBAG_IOS_ISH_AVAILABLE: '1', GRASSBAG_IOS_EXECUTOR_MODE: 'nodemobile-only' },
+      }),
+    );
+    assert.equal(modeOnly.code, 127);
+    assert.equal(modeOnly.stderr.trim(), expectedMsg);
+
+    // 3. Native rg fast path still works when iSH is disabled
+    const rg = await runChild(
+      childProcess.spawn('rg', ['-n', 'match', 'note.txt'], { cwd: ${JSON.stringify(tmp)} }),
+    );
+    assert.equal(rg.code, 0);
+    assert.equal(rg.stdout.trim(), '2:beta match');
+    assert.equal(rg.stderr, '');
+    console.log('IOS_SHIM_NO_ISH_OK');
+  `;
+
+  try {
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GRASSBAG_IOS_ISH_AVAILABLE: '0',
+        GRASSBAG_IOS_EXECUTOR_MODE: 'nodemobile-only',
+        IOS_NATIVE_RPC_PORT: String(port),
+        IOS_NATIVE_RPC_TOKEN: 'test-token',
+      },
+      timeout: 5000,
+    });
+    assert.equal(res.status, 0, `probe failed:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.match(res.stdout, /IOS_SHIM_NO_ISH_OK/);
+    assert.equal(rpcHits, 0, 'must not make any /v1/ish/exec-stream RPC calls when iSH is disabled');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

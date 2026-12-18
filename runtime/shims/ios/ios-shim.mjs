@@ -1286,6 +1286,16 @@ export function acquireIshSlot(signal) {
 // ============================================================================
 // 6. `node:child_process` -> iSH-ARM64 Alpine Linux delegation
 // ============================================================================
+export const IOS_ISH_DISABLED_MESSAGE =
+  '当前版本为轻量化模式（已默认关闭 iSH），如需终端命令请连接远程主机';
+
+export function isIshDisabled(env = process.env) {
+  return (
+    env?.GRASSBAG_IOS_ISH_AVAILABLE === '0' ||
+    env?.GRASSBAG_IOS_EXECUTOR_MODE === 'nodemobile-only'
+  );
+}
+
 export function createIshChildProcess(argv, options = {}) {
   const child = new EventEmitter();
   const stdin = new PassThrough();
@@ -1432,6 +1442,17 @@ export function createIshChildProcess(argv, options = {}) {
     process.nextTick(() => settle(null, killSignal));
     return child;
   }
+
+  const effectiveEnv = options.env ? { ...process.env, ...options.env } : process.env;
+  if (isIshDisabled(effectiveEnv)) {
+    process.nextTick(() => {
+      if (settled || child.killed) return;
+      stderr.write(`${IOS_ISH_DISABLED_MESSAGE}\n`);
+      settle(127, null);
+    });
+    return child;
+  }
+
   options.signal?.addEventListener?.('abort', onExternalAbort, { once: true });
 
   if (timeoutMs > 0) {

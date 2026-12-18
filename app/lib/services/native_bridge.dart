@@ -64,6 +64,7 @@ class NativeRuntimeStatus {
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
     this.executorMode = 'proot',
     this.configuredExecutorMode = 'proot',
+    this.ishAvailable = true,
     this.hasTawcroot = false,
     this.hasProot = false,
     this.hasBundledAssets = false,
@@ -158,6 +159,9 @@ class NativeRuntimeStatus {
       containerVersion: m['containerVersion']?.toString() ?? 'Ubuntu 24.04.5 · Node 24.22.3',
       executorMode: execMode,
       configuredExecutorMode: m['configuredExecutorMode']?.toString() ?? execMode,
+      ishAvailable: m['ishAvailable'] is bool
+          ? m['ishAvailable'] == true
+          : execMode != 'nodemobile-only',
       hasTawcroot: m['hasTawcroot'] == true,
       hasProot: m['hasProot'] == true,
       hasBundledAssets: m['hasBundledAssets'] == true,
@@ -238,6 +242,7 @@ class NativeRuntimeStatus {
   final String containerVersion;
   final String executorMode;
   final String configuredExecutorMode;
+  final bool ishAvailable;
   final bool hasTawcroot;
   final bool hasProot;
   final bool hasBundledAssets;
@@ -366,6 +371,7 @@ class NativeRuntimeStatus {
     String? dshVersion,
     String? executorMode,
     String? configuredExecutorMode,
+    bool? ishAvailable,
     String? customRuntimeMirrorUrl,
     List<String>? installedToolkits,
     bool? toolkitInventoryComplete,
@@ -393,6 +399,7 @@ class NativeRuntimeStatus {
       containerVersion: containerVersion,
       executorMode: executorMode ?? this.executorMode,
       configuredExecutorMode: configuredExecutorMode ?? this.configuredExecutorMode,
+      ishAvailable: ishAvailable ?? this.ishAvailable,
       hasTawcroot: hasTawcroot,
       hasProot: hasProot,
       hasBundledAssets: hasBundledAssets,
@@ -451,6 +458,7 @@ class NativeRuntimeStatus {
         other.containerVersion == containerVersion &&
         other.executorMode == executorMode &&
         other.configuredExecutorMode == configuredExecutorMode &&
+        other.ishAvailable == ishAvailable &&
         other.hasTawcroot == hasTawcroot &&
         other.hasProot == hasProot &&
         other.hasBundledAssets == hasBundledAssets &&
@@ -505,6 +513,7 @@ class NativeRuntimeStatus {
         containerVersion,
         executorMode,
         configuredExecutorMode,
+        ishAvailable,
         hasTawcroot,
         hasProot,
         hasBundledAssets,

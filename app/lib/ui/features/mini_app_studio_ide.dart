@@ -11,10 +11,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_ios27_primitives.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import 'mini_app_ide_core.dart';
+import 'mini_app_inspector_pane.dart';
 
 /// Full-featured, responsive Desktop & Mobile Mini-App Studio IDE styled in
 /// GrassBag's unified Apple iOS 26/27 Liquid Glass design language.
@@ -31,10 +33,20 @@ class MiniAppStudioIdePage extends ConsumerStatefulWidget {
     super.key,
     required this.initialPackage,
     this.onOpenHostSettings,
+    this.hotPreviewStream,
+    this.initialHotPreview,
+    this.onResetHotPreview,
+    this.initialShowInspector = false,
+    this.initialInspectorSection = MiniAppInspectorSection.vnode,
   });
 
   final GbMiniAppPackage initialPackage;
   final VoidCallback? onOpenHostSettings;
+  final Stream<MiniAppHotPreviewSnapshot>? hotPreviewStream;
+  final MiniAppHotPreviewSnapshot? initialHotPreview;
+  final VoidCallback? onResetHotPreview;
+  final bool initialShowInspector;
+  final MiniAppInspectorSection initialInspectorSection;
 
   @override
   ConsumerState<MiniAppStudioIdePage> createState() => _MiniAppStudioIdePageState();
@@ -42,7 +54,7 @@ class MiniAppStudioIdePage extends ConsumerStatefulWidget {
 
 enum _DesktopSidebarTab { explorer, search, skillAndSnippets }
 
-enum _BottomDrawerTab { tests, problems, console }
+enum _BottomDrawerTab { tests, problems, console, inspector }
 
 class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
   late final MiniAppIdeProjectController _project;
@@ -84,6 +96,20 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
   bool _skillSynced = false;
   String? _skillSyncPath;
   Timer? _previewRefreshDebounce;
+
+  // Live Inspector & transient hot-preview state (strictly in-memory, never pollutes official Storage)
+  List<MiniAppInspectorNode> _vnodeRoots = const <MiniAppInspectorNode>[];
+  Map<String, Object?> _transientStorage = <String, Object?>{};
+  int? _lastRenderMs;
+  List<String> _layoutWarnings = const <String>[];
+  int _renderedNodeCount = 0;
+  int _interactiveCount = 0;
+  bool _hotPreviewActive = false;
+  String? _activePreviewSessionId;
+  MiniAppInspectorSection _inspectorSection = MiniAppInspectorSection.vnode;
+  StreamSubscription<MiniAppHotPreviewSnapshot>? _externalHotPreviewSub;
+  StreamSubscription<MiniAppHotPreviewSnapshot>? _busHotPreviewSub;
+  int _inspectorEvalToken = 0;
 
   static const List<({String category, List<({String label, String code})> items})> _snippetGroups = [
     (
@@ -204,11 +230,29 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     _codeCtrl.addListener(_onCodeSelectionOrTextChanged);
     _editorScrollCtrl.addListener(_syncGutterScroll);
     GbMiniAppRegistry.instance.addListener(_onRegistryChanged);
+
+    _inspectorSection = widget.initialInspectorSection;
+    if (widget.initialShowInspector) {
+      _showBottomDrawer = true;
+      _bottomTab = _BottomDrawerTab.inspector;
+      _mobileTab = 3;
+    }
+
+    _externalHotPreviewSub = widget.hotPreviewStream?.listen(_onHotPreviewEvent);
+    _busHotPreviewSub = MiniAppHotPreviewBus.instance.stream.listen(_onHotPreviewEvent);
+
+    if (widget.initialHotPreview != null) {
+      _applyHotPreviewSnapshot(widget.initialHotPreview!, bumpPreview: false);
+    } else if (_canEvaluatePreview) {
+      unawaited(_refreshInspectorSnapshot());
+    }
   }
 
   @override
   void dispose() {
     _previewRefreshDebounce?.cancel();
+    _externalHotPreviewSub?.cancel();
+    _busHotPreviewSub?.cancel();
     GbMiniAppRegistry.instance.removeListener(_onRegistryChanged);
     _project.removeListener(_onProjectChanged);
     _codeCtrl.removeListener(_onCodeSelectionOrTextChanged);
@@ -294,6 +338,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     _previewRefreshDebounce = Timer(const Duration(milliseconds: 520), () {
       if (mounted && !_project.hasErrors) {
         setState(() => _previewNonce++);
+        unawaited(_refreshInspectorSnapshot());
       }
     });
   }
@@ -302,6 +347,307 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     GrassBagHaptics.selection();
     _project.revalidate();
     setState(() => _previewNonce++);
+    unawaited(_refreshInspectorSnapshot());
+  }
+
+  // -------------------------------------------------------------------------
+  // Live Inspector Telemetry, VNode Snapshot & Transient Hot-Preview Receiver
+  // -------------------------------------------------------------------------
+
+  bool get _canEvaluatePreview {
+    final pkg = _project.package;
+    final extension =
+        pkg.isScripting && ScriptingPackageImporter.isExtensionOnly(pkg.entryFile);
+    final needsReview =
+        pkg.requiresSkillConsent || widget.initialPackage.requiresSkillConsent;
+    return !extension && !_project.hasErrors && (!needsReview || _allowPreview);
+  }
+
+  void _onHotPreviewEvent(MiniAppHotPreviewSnapshot snapshot) {
+    if (!mounted) return;
+    _applyHotPreviewSnapshot(snapshot, bumpPreview: true);
+  }
+
+  void _applyHotPreviewSnapshot(
+    MiniAppHotPreviewSnapshot snapshot, {
+    required bool bumpPreview,
+  }) {
+    final parsedNodes = snapshot.uiOutline.trim().isNotEmpty
+        ? MiniAppInspectorNode.parseUiOutline(snapshot.uiOutline)
+        : _vnodeRoots;
+    setState(() {
+      _hotPreviewActive = snapshot.previewActive;
+      if (snapshot.previewSessionId.isNotEmpty) {
+        _activePreviewSessionId = snapshot.previewSessionId;
+      }
+      _lastRenderMs = snapshot.renderMs;
+      _layoutWarnings = List<String>.of(snapshot.layoutWarnings);
+      if (snapshot.consoleLogs.isNotEmpty) {
+        _consoleLogs = List<ScriptingConsoleEntry>.of(snapshot.consoleLogs);
+      }
+      if (snapshot.storage != null) {
+        _transientStorage = Map<String, Object?>.of(snapshot.storage!);
+      }
+      if (parsedNodes.isNotEmpty) {
+        _vnodeRoots = parsedNodes;
+      }
+      _renderedNodeCount = snapshot.renderedNodeCount > 0
+          ? snapshot.renderedNodeCount
+          : _vnodeRoots.fold<int>(0, (s, n) => s + n.totalNodeCount);
+      _interactiveCount = snapshot.interactiveCount;
+      if (bumpPreview) _previewNonce++;
+    });
+    if (snapshot.files != null && snapshot.files!.isNotEmpty) {
+      unawaited(
+        _refreshInspectorSnapshot(
+          overrideFiles: snapshot.files,
+          preserveHotPreviewFlag: true,
+        ),
+      );
+    }
+  }
+
+  static Object? _cloneInspectorValue(Object? value, {int depth = 0}) {
+    if (depth > 16 || value == null || value is bool || value is num || value is String) {
+      return value;
+    }
+    if (value is List) {
+      return <Object?>[
+        for (final item in value.take(512)) _cloneInspectorValue(item, depth: depth + 1),
+      ];
+    }
+    if (value is Map) {
+      return <String, Object?>{
+        for (final e in value.entries.take(256))
+          e.key.toString(): _cloneInspectorValue(e.value, depth: depth + 1),
+      };
+    }
+    return value.toString();
+  }
+
+  static Map<String, Object?> _buildTransientInspectorStorageApi(
+    Map<String, Object?> store,
+  ) {
+    Object? getFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return null;
+      return _cloneInspectorValue(store[key]);
+    }
+
+    Object? setFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return false;
+      final val = args.length > 1 ? _cloneInspectorValue(args[1]) : null;
+      if (val == null) {
+        store.remove(key);
+      } else if (store.containsKey(key) || store.length < 256) {
+        store[key] = val;
+      }
+      return true;
+    }
+
+    Object? removeFn(List<Object?> args) {
+      final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+      if (key.isEmpty) return false;
+      return store.remove(key) != null;
+    }
+
+    return <String, Object?>{
+      'get': ScriptingHostFunction.sync(getFn),
+      'getItem': ScriptingHostFunction.sync(getFn),
+      'set': ScriptingHostFunction.sync(setFn),
+      'setItem': ScriptingHostFunction.sync(setFn),
+      'remove': ScriptingHostFunction.sync(removeFn),
+      'removeItem': ScriptingHostFunction.sync(removeFn),
+      'contains': ScriptingHostFunction.sync((args) {
+        final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
+        return key.isNotEmpty && store.containsKey(key);
+      }),
+      'keys': ScriptingHostFunction.sync((_) => store.keys.toList()),
+      'clear': ScriptingHostFunction.sync((_) {
+        store.clear();
+        return true;
+      }),
+    };
+  }
+
+  static int _countInteractiveNodes(List<MiniAppInspectorNode> nodes) {
+    var count = 0;
+    for (final node in nodes) {
+      if (node.isInteractive) count++;
+      count += _countInteractiveNodes(node.children);
+    }
+    return count;
+  }
+
+  Future<void> _refreshInspectorSnapshot({
+    Map<String, String>? overrideFiles,
+    bool preserveHotPreviewFlag = false,
+  }) async {
+    if (!mounted) return;
+    if (overrideFiles == null && !_canEvaluatePreview) {
+      setState(() {
+        _vnodeRoots = const <MiniAppInspectorNode>[];
+        _renderedNodeCount = 0;
+        _interactiveCount = 0;
+      });
+      return;
+    }
+
+    final pkg = _project.package;
+    final token = ++_inspectorEvalToken;
+    final sw = Stopwatch()..start();
+
+    if (!pkg.isScripting) {
+      final mergedStorage = <String, Object?>{
+        for (final e in pkg.initialState.entries) e.key: _cloneInspectorValue(e.value),
+        ..._transientStorage,
+      };
+      final nodes = MiniAppInspectorNode.fromDeclarativePage(
+        pkg.pageById(pkg.initialPage),
+      );
+      if (!mounted || token != _inspectorEvalToken) return;
+      setState(() {
+        _vnodeRoots = nodes;
+        _transientStorage = mergedStorage;
+        _lastRenderMs = sw.elapsedMilliseconds;
+        _layoutWarnings = const <String>[];
+        _renderedNodeCount = nodes.fold<int>(0, (s, n) => s + n.totalNodeCount);
+        _interactiveCount = _countInteractiveNodes(nodes);
+      });
+      return;
+    }
+
+    final files = overrideFiles ?? _project.files;
+    final entry = pkg.entryFile;
+    if (files.isEmpty || (files[entry]?.trim().isEmpty ?? true)) return;
+
+    final evalStore = <String, Object?>{
+      for (final e in _transientStorage.entries) e.key: _cloneInspectorValue(e.value),
+    };
+    final transientApi = _buildTransientInspectorStorageApi(evalStore);
+    final bridge = MiniAppHostBridge(
+      package: pkg,
+      validationOnly: true,
+      persistKv: false,
+    );
+    final engine = ScriptingEngine(
+      files: files,
+      entryFile: entry,
+      restrictedPreview: true,
+      hostBindingsBuilder: (eng) {
+        final bindings = Map<String, Object?>.of(bridge.buildBindings(eng));
+        bindings['Storage'] = transientApi;
+        bindings['localStorage'] = transientApi;
+        return bindings;
+      },
+    );
+
+    try {
+      await engine.start().timeout(const Duration(seconds: 4));
+      final tree = engine.renderResolvedTree();
+      final nodes = MiniAppInspectorNode.fromScriptingVNode(tree);
+      final warnings = MiniAppInspectorNode.collectLayoutWarnings(tree);
+      final evalLogs = List<ScriptingConsoleEntry>.of(engine.consoleEntries);
+      if (!mounted || token != _inspectorEvalToken) return;
+      setState(() {
+        _vnodeRoots = nodes;
+        _lastRenderMs = sw.elapsedMilliseconds;
+        _layoutWarnings = warnings;
+        _renderedNodeCount = nodes.fold<int>(0, (s, n) => s + n.totalNodeCount);
+        _interactiveCount = _countInteractiveNodes(nodes);
+        _transientStorage = evalStore;
+        if (_consoleLogs.isEmpty && evalLogs.isNotEmpty) {
+          _consoleLogs = evalLogs;
+        }
+        if (!preserveHotPreviewFlag) {
+          _hotPreviewActive = _hotPreviewActive;
+        }
+      });
+    } catch (_) {
+      // Non-fatal: keep last known inspector tree when active edits are mid-keystroke.
+    } finally {
+      engine.dispose();
+      bridge.dispose();
+    }
+  }
+
+  Future<void> _handleInspectorStorageSet(String key, Object? value) async {
+    setState(() {
+      _transientStorage = <String, Object?>{
+        ..._transientStorage,
+        key: _cloneInspectorValue(value),
+      };
+      _previewNonce++;
+    });
+    await _refreshInspectorSnapshot(preserveHotPreviewFlag: true);
+  }
+
+  Future<void> _handleInspectorStorageDelete(String key) async {
+    setState(() {
+      final next = Map<String, Object?>.of(_transientStorage)..remove(key);
+      _transientStorage = next;
+      _previewNonce++;
+    });
+    await _refreshInspectorSnapshot(preserveHotPreviewFlag: true);
+  }
+
+  Future<void> _handleInspectorStorageClear() async {
+    if (_activePreviewSessionId != null && _activePreviewSessionId!.isNotEmpty) {
+      GbMiniAppTestRunner.clearTransientPreviewSession(_activePreviewSessionId!);
+    }
+    setState(() {
+      _transientStorage = <String, Object?>{};
+      _previewNonce++;
+    });
+    await _refreshInspectorSnapshot(preserveHotPreviewFlag: true);
+  }
+
+  Future<void> _handleResetPreviewState() async {
+    GrassBagHaptics.selection();
+    if (_activePreviewSessionId != null && _activePreviewSessionId!.isNotEmpty) {
+      GbMiniAppTestRunner.clearTransientPreviewSession(_activePreviewSessionId!);
+    }
+    widget.onResetHotPreview?.call();
+    setState(() {
+      _transientStorage = <String, Object?>{};
+      _hotPreviewActive = false;
+      _layoutWarnings = const <String>[];
+      _consoleLogs = const <ScriptingConsoleEntry>[];
+      _previewNonce++;
+    });
+    await _refreshInspectorSnapshot();
+    if (mounted) {
+      ref.read(appProvider.notifier).showToast(
+            '已重置瞬态预览状态（不影响正式存储）',
+            tone: ToastTone.info,
+          );
+    }
+  }
+
+  MiniAppInspectorTelemetry _buildInspectorTelemetry(GrassBagAppState appState) {
+    var warns = 0;
+    var errs = 0;
+    for (final entry in _consoleLogs) {
+      if (entry.level == 'error') {
+        errs++;
+      } else if (entry.level == 'warn') {
+        warns++;
+      }
+    }
+    return MiniAppInspectorTelemetry(
+      hotPreviewActive: _hotPreviewActive,
+      hotPreviewSupported: appState.kernel.capabilities.miniAppHotPreview,
+      hotPreviewSourceLabel: appState.kernel.descriptor.effectiveShortName,
+      previewSessionId: _activePreviewSessionId,
+      renderMs: _lastRenderMs,
+      consoleWarnCount: warns,
+      consoleErrorCount: errs,
+      layoutWarnings: _layoutWarnings,
+      nodeCount: _renderedNodeCount,
+      interactiveCount: _interactiveCount,
+      transientStorageIsolated: true,
+    );
   }
 
   Future<bool> _saveProject({bool silent = false}) async {
@@ -1131,6 +1477,12 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
       if (!mounted) return;
       setState(() {
         _lastTestReport = report;
+        if (_vnodeRoots.isEmpty && report.uiOutline.trim().isNotEmpty) {
+          _vnodeRoots = MiniAppInspectorNode.parseUiOutline(report.uiOutline);
+          _renderedNodeCount = report.renderedNodeCount;
+          _interactiveCount = report.interactiveCount;
+        }
+        _lastRenderMs ??= report.elapsedMs;
         _previewNonce++;
       });
       if (showToastOnDone) {
@@ -2014,7 +2366,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     GrassBagAppState appState,
   ) {
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final previewWidth = (screenWidth * 0.30).clamp(340.0, 440.0);
+    final sidebarWidth = screenWidth >= 1200 ? 248.0 : 196.0;
+    final previewWidth = (screenWidth * 0.30).clamp(312.0, 440.0);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
@@ -2114,6 +2467,23 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                     }
                   }),
                 ),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.square_stack_3d_up,
+                  tooltip: '检查器 (VNode / Storage)',
+                  active: _showBottomDrawer && _bottomTab == _BottomDrawerTab.inspector,
+                  onTap: () => setState(() {
+                    if (_showBottomDrawer && _bottomTab == _BottomDrawerTab.inspector) {
+                      _showBottomDrawer = false;
+                    } else {
+                      _showBottomDrawer = true;
+                      _bottomTab = _BottomDrawerTab.inspector;
+                      if (_vnodeRoots.isEmpty && _canEvaluatePreview) {
+                        unawaited(_refreshInspectorSnapshot());
+                      }
+                    }
+                  }),
+                ),
                 const SizedBox(height: 8),
               ],
             ),
@@ -2124,7 +2494,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             const SizedBox(width: 8),
             _buildGlassPanel(
               t,
-              width: 248,
+              width: sidebarWidth,
               child: switch (_sidebarTab) {
                 _DesktopSidebarTab.explorer => _buildExplorerPane(context, t),
                 _DesktopSidebarTab.search => _buildGlobalSearchPane(context, t),
@@ -2149,7 +2519,9 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                   const SizedBox(height: 8),
                   _buildGlassPanel(
                     t,
-                    height: 210,
+                    height: _bottomTab == _BottomDrawerTab.inspector
+                        ? (MediaQuery.sizeOf(context).height * 0.40).clamp(260.0, 340.0)
+                        : 210,
                     child: _buildBottomProblemsAndConsole(context, t),
                   ),
                 ],
@@ -2294,11 +2666,15 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
           child: Row(
             children: [
-              Text(
-                '文件管理 (${_project.files.length})',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2),
+              Expanded(
+                child: Text(
+                  '文件管理 (${_project.files.length})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 4),
               if (_project.isScripting) ...[
                 _IdeIconButton(
                   icon: CupertinoIcons.doc_append,
@@ -3110,6 +3486,21 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                           fontSize: 11.5,
                           onTap: () => setState(() => _bottomTab = _BottomDrawerTab.console),
                         ),
+                        const SizedBox(width: 6),
+                        GrassBagFilterChip(
+                          key: const ValueKey('studio-bottom-tab-inspector'),
+                          label: '检查器',
+                          icon: CupertinoIcons.square_stack_3d_up,
+                          selected: _bottomTab == _BottomDrawerTab.inspector,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          fontSize: 11.5,
+                          onTap: () {
+                            setState(() => _bottomTab = _BottomDrawerTab.inspector);
+                            if (_vnodeRoots.isEmpty && _canEvaluatePreview) {
+                              unawaited(_refreshInspectorSnapshot());
+                            }
+                          },
+                        ),
                       ],
                     ),
                   ),
@@ -3241,6 +3632,19 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                       );
                     },
                   ),
+            _BottomDrawerTab.inspector => MiniAppInspectorPane(
+                telemetry: _buildInspectorTelemetry(ref.watch(appProvider)),
+                vnodeRoots: _vnodeRoots,
+                uiOutline: _lastTestReport?.uiOutline,
+                storageEntries: _transientStorage,
+                initialSection: _inspectorSection,
+                onSectionChanged: (next) => setState(() => _inspectorSection = next),
+                onStorageSet: _handleInspectorStorageSet,
+                onStorageDelete: _handleInspectorStorageDelete,
+                onStorageClear: _handleInspectorStorageClear,
+                onResetPreviewState: _handleResetPreviewState,
+                onOpenConsole: () => setState(() => _bottomTab = _BottomDrawerTab.console),
+              ),
           },
         ),
       ],
@@ -3431,25 +3835,41 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
                         label: '运行预览',
                         height: 40,
                         tier: ref.read(appProvider).glassTier,
-                        onTap: () => setState(() => _allowPreview = true)),
+                        onTap: () {
+                          setState(() => _allowPreview = true);
+                          unawaited(_refreshInspectorSnapshot());
+                        }),
                   ],
                 ],
               )));
     }
+    final previewPackage = !package.isScripting && _transientStorage.isNotEmpty
+        ? package.copyWith(
+            initialState: <String, dynamic>{
+              ...package.initialState,
+              for (final e in _transientStorage.entries) e.key: e.value,
+            },
+          )
+        : package;
     final runner = GbMiniAppHostRunner(
-      key: ValueKey('ide-preview-${_project.package.id}-$_previewNonce'),
-      package: _project.package,
+      key: ValueKey('ide-preview-${package.id}-$_previewNonce'),
+      package: previewPackage,
       embedded: true,
       onOpenHostSettings: widget.onOpenHostSettings,
       onConsoleChanged: (logs) {
         if (mounted) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) setState(() => _consoleLogs = List<ScriptingConsoleEntry>.of(logs));
+            if (mounted && (logs.isNotEmpty || !_hotPreviewActive)) {
+              setState(() => _consoleLogs = List<ScriptingConsoleEntry>.of(logs));
+            }
           });
         }
       },
     );
 
+    final appState = ref.watch(appProvider);
+    final supportsHotPreview = appState.kernel.capabilities.miniAppHotPreview;
+    final kernelShortName = appState.kernel.descriptor.effectiveShortName;
     final report = _lastTestReport;
     final skillsCount = GbMiniAppSkillSpec.extractFromPackage(
       _project.package,
@@ -3459,6 +3879,12 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _buildPreviewHotStatusStrip(
+          t,
+          supportsHotPreview: supportsHotPreview,
+          kernelShortName: kernelShortName,
+        ),
+        Divider(height: 1, thickness: 0.5, color: t.sep.withValues(alpha: 0.7)),
         Expanded(
           child: LayoutBuilder(
             builder: (ctx, box) {
@@ -3564,6 +3990,176 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
           ),
         ),
       ],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Capability-Gated Hot-Preview Status Strip
+  // -------------------------------------------------------------------------
+
+  Widget _buildPreviewHotStatusStrip(
+    GrassBagTokens t, {
+    required bool supportsHotPreview,
+    required String kernelShortName,
+  }) {
+    final isLive = supportsHotPreview && _hotPreviewActive;
+    final hairline =
+        t.isDark ? Colors.white.withValues(alpha: 0.085) : const Color(0x140E1E32);
+    final accent = isLive ? t.ok : t.primary;
+
+    final Widget statusBadge;
+    if (supportsHotPreview) {
+      statusBadge = Tooltip(
+        message: isLive
+            ? '来自 $kernelShortName 的实时热预览（瞬态内存隔离）'
+            : '$kernelShortName 支持实时热预览通道',
+        child: Container(
+          key: const ValueKey('preview-hot-preview-badge'),
+          height: 24,
+          padding: const EdgeInsets.symmetric(horizontal: 8.5),
+          alignment: Alignment.center,
+          decoration: ShapeDecoration(
+            color: accent.withValues(alpha: t.isDark ? 0.15 : 0.10),
+            shape: StadiumBorder(
+              side: BorderSide(
+                color: accent.withValues(alpha: t.isDark ? 0.25 : 0.18),
+                width: 0.5,
+              ),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagStatusDot(
+                color: accent,
+                size: 6.0,
+                pulsing: isLive,
+              ),
+              const SizedBox(width: 5.5),
+              Text(
+                isLive ? '实时热预览中' : '实时热预览',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.1,
+                  color: t.isDark ? Color.lerp(accent, Colors.white, 0.2)! : accent,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      statusBadge = Container(
+        key: const ValueKey('preview-local-sandbox-badge'),
+        height: 24,
+        padding: const EdgeInsets.symmetric(horizontal: 8.5),
+        alignment: Alignment.center,
+        decoration: ShapeDecoration(
+          color: t.isDark ? Colors.white.withValues(alpha: 0.055) : const Color(0x0A0E1E32),
+          shape: StadiumBorder(side: BorderSide(color: hairline, width: 0.5)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GrassBagStatusDot(color: t.text3, size: 5.5, pulsing: false),
+            const SizedBox(width: 5),
+            Text(
+              '本地沙箱预览',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: t.text2,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 36,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: GrassBagEdgeFadeMask(
+                fadeEnd: true,
+                fadeWidth: 16,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Row(
+                    children: [
+                      statusBadge,
+                      if (_lastRenderMs != null) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          height: 24,
+                          padding: const EdgeInsets.symmetric(horizontal: 7.5),
+                          alignment: Alignment.center,
+                          decoration: ShapeDecoration(
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.05)
+                                : const Color(0x090E1E32),
+                            shape: StadiumBorder(side: BorderSide(color: hairline, width: 0.5)),
+                          ),
+                          child: Text(
+                            '${_lastRenderMs}ms',
+                            style: TextStyle(
+                              fontFamily: 'SF Mono',
+                              fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: t.text2,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            GrassBagSpringTap(
+              key: const ValueKey('preview-reset-state-btn'),
+              borderRadius: 999,
+              pressedScale: 0.96,
+              onTap: () => unawaited(_handleResetPreviewState()),
+              child: Container(
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 8.5),
+                alignment: Alignment.center,
+                decoration: ShapeDecoration(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.075)
+                      : Colors.white.withValues(alpha: 0.80),
+                  shape: StadiumBorder(side: BorderSide(color: hairline, width: 0.5)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CupertinoIcons.arrow_counterclockwise, size: 11.5, color: t.text2),
+                    const SizedBox(width: 4),
+                    Text(
+                      '重置预览状态',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.1,
+                        color: t.text2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

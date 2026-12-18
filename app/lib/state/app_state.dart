@@ -13157,7 +13157,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 _ephemeralLeases[scope.session] == lease));
     final native = GrassBagNativeBridge.instance;
     if (native.hasNativeChannel) {
-      final privateShot = startWasTemp && native.isAndroidNative && source == 'camera';
+      final privateShot =
+          startWasTemp && (native.isAndroidNative || native.isIosNative) && source == 'camera';
       if (privateShot && _temporaryCapture != null) return;
       final random = privateShot ? Random.secure() : null;
       final ticket = random != null
@@ -13175,9 +13176,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       if (picked != null && mounted) {
         if (!scopeStillMatches()) {
-          // Android returns only in-memory picker data. A delayed reply must
-          // never clear a newer session's cache. Preserve other native hosts.
-          if (startWasTemp && !native.isAndroidNative) {
+          // A retired memory-only capture cannot own any session files.
+          // Preserve cleanup for the existing (non-camera) picker paths.
+          if (startWasTemp && !native.isAndroidNative && !privateShot) {
             unawaited(native.clearEphemeralTempFiles());
           }
           return;

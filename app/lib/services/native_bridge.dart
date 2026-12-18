@@ -1770,7 +1770,7 @@ class GrassBagNativeBridge {
         _ => '拍照失败，请重试。',
       },
     );
-    if (!isAndroidNative || ticket == null) return unavailable();
+    if (ticket == null) return unavailable();
     try {
       final value = await _method.invokeMethod<Map<Object?, Object?>>(
         'picker.captureTemporaryPhoto', {'ticket': ticket},
@@ -1795,7 +1795,7 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> takePhotoAttachment({bool temporary = false, String? ticket}) async {
-    if (isAndroidNative && temporary) return _temporaryPhoto(ticket);
+    if ((isAndroidNative || isIosNative) && temporary) return _temporaryPhoto(ticket);
     if (!isAndroidNative && !isIosNative) {
       return PickedAttachment(
         name: 'photo.jpg',

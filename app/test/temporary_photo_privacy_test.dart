@@ -119,7 +119,7 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  for (final platform in [TargetPlatform.android]) {
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
     test(
         '$platform temporary camera receives only upright metadata-free private bytes',
         () async {
@@ -280,6 +280,68 @@ void main() {
       expect(controller.state.pendingAttachments, isEmpty);
     });
   }
+
+  test('iOS ordinary camera still receives its exact attachment', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await controller.pickComposerAttachment(source: 'camera');
+    expect(pickers.single.method, 'picker.takePhoto');
+    expect(pickers.single.arguments, {'temporary': false});
+    expect(controller.state.pendingAttachments.single.name, 'synthetic.jpg');
+  });
+
+  test('old iOS capture cannot retire or attach to a reopened temporary room',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    controller.startTemporaryChat(announce: false);
+    final oldReply = Completer<Map<String, Object?>>();
+    final newReply = Completer<Map<String, Object?>>();
+    final oldStarted = Completer<String>();
+    final newStarted = Completer<String>();
+    messenger.setMockMethodCallHandler(_native, (call) async {
+      if (call.method == 'ephemeral.clearTempFiles') {
+        cleanups.add(call);
+        return true;
+      }
+      if (!call.method.startsWith('picker.')) return null;
+      pickers.add(call);
+      if (call.method == 'picker.cancelTemporaryPhoto') return true;
+      if (call.method != 'picker.captureTemporaryPhoto') {
+        fail('Temporary camera used ${call.method}');
+      }
+      final ticket = (call.arguments as Map)['ticket'] as String;
+      if (!oldStarted.isCompleted) {
+        oldStarted.complete(ticket);
+        return oldReply.future;
+      }
+      newStarted.complete(ticket);
+      return newReply.future;
+    });
+    final pendingOld = controller.pickComposerAttachment(source: 'camera');
+    final oldTicket =
+        await oldStarted.future.timeout(const Duration(seconds: 2));
+    controller.exitTemporaryChat(silent: true);
+    controller.startTemporaryChat(announce: false);
+    final pendingNew = controller.pickComposerAttachment(source: 'camera');
+    final newTicket =
+        await newStarted.future.timeout(const Duration(seconds: 2));
+    expect(newTicket, isNot(oldTicket));
+    final cleanupsBeforeLateReply = cleanups.length;
+    oldReply.complete({'ticket': oldTicket, 'bytes': _solidJpeg(16, 16)});
+    await pendingOld;
+    expect(controller.state.pendingAttachments, isEmpty);
+    expect(cleanups, hasLength(cleanupsBeforeLateReply));
+    await controller.pickComposerAttachment(source: 'camera');
+    expect(pickers.map((c) => c.method), [
+      'picker.captureTemporaryPhoto',
+      'picker.cancelTemporaryPhoto',
+      'picker.captureTemporaryPhoto',
+    ]);
+    expect(pickers[1].arguments, {'ticket': oldTicket});
+    newReply.complete({'ticket': newTicket, 'bytes': _solidJpeg(8, 8)});
+    await pendingNew;
+    expect(controller.state.pendingAttachments.single.bytes,
+        orderedEquals(_solidJpeg(8, 8)));
+  });
 
   test('ordinary camera still receives its exact attachment', () async {
     await controller.pickComposerAttachment(source: 'camera');

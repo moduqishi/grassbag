@@ -445,6 +445,7 @@ final class GrassBagIosBridge: NSObject,
   private var pendingPairingLink: String?
   private var pendingNotificationPayload: [String: String]?
   private var pendingScriptingImports: [[String: Any]] = []
+  private let temporaryCamera = IosTemporaryCamera()
   private var pendingPickerResult: FlutterResult?
   private weak var activeMenuAnchor: IosAnchorMenuButton?
 
@@ -667,7 +668,20 @@ final class GrassBagIosBridge: NSObject,
     case "picker.pickFile":
       pickFileIos(mime: (args["mime"] as? String) ?? "*/*", result: result)
     case "picker.takePhoto":
+      guard (args["temporary"] as? Bool) != true else {
+        result(["error": "拍照失败，请重试。"])
+        return
+      }
       takePhotoIos(result: result)
+    case "picker.captureTemporaryPhoto":
+      guard let ticket = args["ticket"] as? String, pendingPickerResult == nil,
+            let presenter = gbTopViewController() else {
+        result(["error": "unavailable"])
+        return
+      }
+      temporaryCamera.open(ticket: ticket, from: presenter, result: result)
+    case "picker.cancelTemporaryPhoto":
+      result(temporaryCamera.cancel(ticket: args["ticket"] as? String))
     case "device.openUrl":
       guard let raw = args["url"] as? String, let url = URL(string: raw) else {
         result(false)

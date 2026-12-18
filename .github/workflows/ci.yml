@@ -1,129 +1,258 @@
-name: CI
+# SPDX-License-Identifier: MIT
+name: iOS temporary-camera QA (synthetic only)
 
-# Run the full software matrix only when explicitly requested.
-# Main pushes use the release workflow's real builds and artifact gates instead.
-on:
+"on":
   workflow_dispatch:
+    inputs:
+      reviewed_revision:
+        description: Exact approved QA branch commit (full SHA)
+        required: true
+        type: string
 
+permissions: {}
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  FLUTTER_VERSION: '3.41.4'
+  group: ios-temporary-camera-xctest-qa
+  cancel-in-progress: false
 
 jobs:
-  release_scripts:
-    name: Release Scripts (node --test)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - run: npm run test:release
-
-  dsh_gbridge:
-    name: dsh-gbridge (npm test)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - working-directory: packages/dsh-gbridge
-        run: npm test
-
-  gbridge_client_dart:
-    name: gbridge-client-dart (analyze + test)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-      - working-directory: packages/gbridge-client-dart
-        run: |
-          dart pub get
-          dart analyze
-          dart test
-
-  flutter_app:
-    name: Flutter App (analyze + test)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
-      - working-directory: app
-        run: |
-          flutter pub get
-          flutter analyze
-          flutter test
-          flutter build web --release
-
-  runtime_shims:
-    name: Android Runtime Shims (node --test)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - run: node --test runtime/shims/*.test.mjs
-
-  android_build:
-    name: Android Kotlin & APK Build (arm64 debug)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
-      - name: Build lean runtime overlays for Android assets
-        run: bash runtime/scripts/build-runtime-bundle.sh --thin --github-repo "${{ github.repository }}"
-      - name: Compile Kotlin & build Android ARM64 Debug APK
-        working-directory: app
-        run: |
-          flutter pub get
-          flutter build apk --debug --target-platform android-arm64
-
-  apple_build:
-    name: Apple Swift & Universal Build (macOS + iOS/iPadOS)
-    runs-on: macos-latest
+  camera_xctest:
+    if: >-
+      ${{ github.repository == 'moduqishi/grassbag' && github.repository_id == '1469992215' &&
+          github.event.repository.visibility == 'public' && github.ref == 'refs/heads/qa/ios-temp-camera-xctest' &&
+          github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+          inputs.reviewed_revision == github.sha }}
+    runs-on: macos-26
     timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - name: Admit only the single reviewed QA run
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_revision }}
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          try:
+              sha = os.environ["GITHUB_SHA"]
+              run = int(os.environ["GITHUB_RUN_ID"])
+              branch = "qa/ios-temp-camera-xctest"
+              assert re.fullmatch(r"[a-f0-9]{40}", sha) and sha == os.environ["REVIEWED_SHA"]
+              assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+              assert os.environ["RUNNER_OS"] == "macOS" and os.environ["RUNNER_ARCH"] == "ARM64"
+              assert os.environ["GITHUB_REF"] == "refs/heads/" + branch
+              params = urllib.parse.urlencode({"head_sha": sha, "branch": branch,
+                                               "event": "workflow_dispatch", "per_page": 10})
+              # Fixed first-party API only; never forward the read-only job token on redirect.
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args, **kwargs):
+                      return None
+              url = "https://api.github.com/repos/moduqishi/grassbag/actions/workflows/428893215/runs?" + params
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["ACTIONS_READ_TOKEN"],
+                  "Accept": "application/vnd.github+json", "User-Agent": "GrassBag-qa-run-admission"})
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+                  data = json.loads(response.read(512 * 1024))
+              assert data["total_count"] == 1 and len(data["workflow_runs"]) == 1
+              assert data["workflow_runs"][0]["id"] == run and data["workflow_runs"][0]["head_sha"] == sha
+          except Exception:
+              print("QA stopped: run_admission")
+              sys.exit(1)
+          print("Reviewed first-attempt QA run admitted.")
+          PY
+
+      - name: Check out only the reviewed public SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9afd00
         with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
-      - name: Build macOS AppKit & Metal Release app
-        working-directory: app
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Compile and run only the four synthetic camera XCTest classes
+        shell: bash
         run: |
-          flutter pub get
-          flutter build macos --release
-      - name: Build Universal iOS & iPadOS UIKit & Metal Release app (no codesign)
-        working-directory: app
-        run: |
-          flutter build ios --release --no-codesign
+          python3 -B - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          # Keep raw build/test output on the disposable runner; never emit it or upload an xcresult.
+          HOME = Path(os.environ["GITHUB_WORKSPACE"])
+          ROOT = Path(os.environ["RUNNER_TEMP"])
+          PARENT = "367af2d3db13ece5ac44ac57de85e239fae03e8a"
+          FLUTTER = "ff37bef603469fb030f2b72995ab929ccfc227f0"
+          ARCHIVE_SHA = "16984a0dae1f13c7b3e05b973913a939144b7e9e3aa6439fa3382599a6326f8c"
+          SOURCE_PATHS = {
+              ".github/workflows/ci.yml",
+              "app/ios/Runner.xcodeproj/project.pbxproj",
+              "app/ios/Runner/GrassBagIosBridge.swift",
+              "app/ios/Runner/IosTemporaryCamera.swift",
+              "app/ios/RunnerTests/RunnerTests.swift",
+              "app/lib/services/native_bridge.dart",
+              "app/lib/state/app_state.dart",
+              "app/test/temporary_photo_privacy_test.dart",
+          }
+          METHODS = {
+              "IosTemporaryCameraTests": {
+                  "testPixelsRotateWithoutRetainingSourceMetadata",
+                  "testCancelBetweenQueuedDeliveryAndReplyDiscardsPixels",
+                  "testPhotoShotSettlesOnceAndIgnoresLateBytes",
+              },
+              "IosTemporaryCameraStartupTests": {
+                  "testSilentlyRefusedPresentationTimesOutAndLateAppearanceCannotStart",
+                  "testImmediatePresenterRefusalDoesNotLeavePendingDeadline",
+                  "testPermissionPromptDeactivationIsHarmlessAndLatePermissionAfterDepartureIsInert",
+                  "testDeniedPermissionDoesNotAskPresenterOrSchedule",
+                  "testForegroundThenAppearanceDiscardOldTimersAndUseOwnedWindow",
+                  "testWrongWindowAndRetiredOwnerCannotStartCamera",
+                  "testPermissionReturnWithoutForegroundEventuallyCancels",
+              },
+              "IosTemporaryCameraReplyTests": {
+                  "testSceneDismissalRevokesEncodedPhotoBeforeLateStopConfirmation",
+                  "testOnlyConfirmedOriginalSceneReceivesOneMatchingTicket",
+              },
+              "IosTemporaryCameraTeardownTests": {
+                  "testModalCanReturnWithNoHardwareAcknowledgementAndKeepsLease",
+                  "testLateStopAfterUiReturnAndTimeoutNeverReturnsBytesOrTouchesNextModal",
+                  "testStopBeforeDismissalStillCannotDeliverAndFinalReceiptIsExactlyOnce",
+                  "testOnlyTopOwnedModalCanDismissAndAnAlreadyAbsentModalNeedsNoAction",
+              },
+          }
+
+          def tests_pass(summary, record):
+              expected = {(suite, name) for suite, names in METHODS.items() for name in names}
+              assert len(expected) == 16
+              assert all(summary[k] == v for k, v in
+                         {"totalTestCount": 16, "passedTests": 16, "failedTests": 0, "skippedTests": 0}.items())
+              observed = []
+              def visit(item, suite=None):
+                  name = item.get("name", "")
+                  node_id = item.get("nodeIdentifier", "")
+                  identifiers = re.split(r"[./]", node_id.removesuffix("()"))
+                  suites = [s for s in METHODS if s == name or s in identifiers]
+                  assert len(suites) <= 1
+                  suite = suites[0] if suites else suite
+                  if item.get("nodeType") == "Test Case":
+                      method = name.removesuffix("()")
+                      if not re.fullmatch(r"test[A-Za-z0-9_]+", method):
+                          method = identifiers[-1]
+                      observed.append((suite, method))
+                      assert item.get("result") == "Passed"
+                  for child in item.get("children", []):
+                      visit(child, suite)
+              for item in record["testNodes"]:
+                  visit(item)
+              assert len(observed) == 16 and set(observed) == expected
+
+          status = "checkout"
+          sim = None
+          cleaned = True
+          passed = False
+          env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "DEVELOPER_DIR") if k in os.environ}
+          env.update(CI="true", COCOAPODS_DISABLE_STATS="true", FLUTTER_SUPPRESS_ANALYTICS="true",
+                     PUB_HOSTED_URL="https://pub.dev", FLUTTER_STORAGE_BASE_URL="https://storage.googleapis.com",
+                     GIT_TERMINAL_PROMPT="0")
+
+          with tempfile.TemporaryDirectory(prefix="grassbag-camera-", dir=ROOT) as temp:
+              work = Path(temp)
+              def run(*argv, cwd=HOME, timeout=60, output=False):
+                  with (work / "command.log").open("wb") as log:
+                      proc = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE if output else log, stderr=log, timeout=timeout, check=True)
+                  return proc.stdout.decode("utf-8") if output else ""
+              try:
+                  assert run("git", "rev-parse", "HEAD", output=True).strip() == os.environ["GITHUB_SHA"]
+                  assert run("git", "rev-parse", "HEAD^", output=True).strip() == PARENT
+                  assert set(run("git", "diff", "--name-only", "HEAD^", "HEAD", output=True).splitlines()) == SOURCE_PATHS
+                  assert not run("git", "status", "--porcelain", "--untracked-files=no", output=True)
+                  container = HOME / "app/ios/LocalPackages/GrassBagIosContainer"
+                  assert not (container / "Vendor/NodeMobile.xcframework").exists()
+                  assert not (container / "Vendor/ish").exists()
+                  assert not list((container / "Resources/runtime").glob("*.gbag"))
+
+                  status = "apple_preflight"
+                  run("xcodebuild", "-showsdks", timeout=25)
+                  sdk = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version", timeout=20, output=True).strip()
+                  assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", sdk)
+                  assert shutil.which("pod") and shutil.disk_usage(ROOT).free >= 15 * 1024**3
+                  info = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json",
+                                        timeout=100, output=True))
+                  choices = [(rt, d["deviceTypeIdentifier"]) for rt, devices in info["devices"].items()
+                             if re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+", rt)
+                             for d in devices if d.get("isAvailable") is True and
+                             re.fullmatch(r"com\.apple\.CoreSimulator\.SimDeviceType\.iPhone[A-Za-z0-9-]+",
+                                          d.get("deviceTypeIdentifier", ""))]
+                  runtime, kind = max(choices, key=lambda row: tuple(int(n) for n in row[0].split(".iOS-", 1)[1].split("-")))
+                  status = "simulator_boot"
+                  made = run("xcrun", "simctl", "create", "GrassBagSyntheticCameraQA", kind, runtime,
+                             timeout=45, output=True).strip()
+                  assert re.fullmatch(r"[0-9A-Fa-f-]{36}", made)
+                  sim = made
+                  run("xcrun", "simctl", "boot", sim, timeout=45)
+                  run("xcrun", "simctl", "bootstatus", sim, "-b", timeout=135)
+                  print("Simulator preflight passed. iOS Simulator SDK " + sdk, flush=True)
+
+                  status = "public_flutter_sdk"
+                  zip_path = work / "flutter.zip"
+                  run("curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "280",
+                      "--max-filesize", "2500000000",
+                      "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.41.4-stable.zip",
+                      "-o", str(zip_path), timeout=290)
+                  digest = hashlib.sha256()
+                  with zip_path.open("rb") as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                          digest.update(chunk)
+                  assert digest.hexdigest() == ARCHIVE_SHA
+                  run("ditto", "-x", "-k", str(zip_path), str(work), timeout=150)
+                  zip_path.unlink()
+                  flutter = work / "flutter/bin/flutter"
+                  assert run("git", "rev-parse", "HEAD", cwd=work / "flutter", output=True).strip() == FLUTTER
+
+                  status = "locked_flutter_and_pods"
+                  app = HOME / "app"
+                  ios = app / "ios"
+                  run(str(flutter), "pub", "get", "--enforce-lockfile", cwd=app, timeout=180)
+                  run(str(flutter), "build", "ios", "--debug", "--simulator", "--config-only", "--no-pub",
+                      cwd=app, timeout=210)
+                  run("pod", "install", "--deployment", cwd=ios, timeout=210)
+                  assert not run("git", "status", "--porcelain", "--untracked-files=no", output=True)
+                  assert not (container / "Vendor/NodeMobile.xcframework").exists()
+                  assert not (container / "Vendor/ish").exists()
+                  assert not list((container / "Resources/runtime").glob("*.gbag"))
+
+                  status = "camera_xctest"
+                  result = work / "Camera.xcresult"
+                  selectors = tuple("-only-testing:RunnerTests/" + name for name in METHODS)
+                  run("xcodebuild", "test", "-workspace", "Runner.xcworkspace", "-scheme", "Runner",
+                      "-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + sim,
+                      "-derivedDataPath", str(work / "Derived"), "-resultBundlePath", str(result),
+                      "-parallel-testing-enabled", "NO", *selectors, "CODE_SIGNING_ALLOWED=NO",
+                      cwd=ios, timeout=900)
+
+                  status = "exact_xcresult_receipts"
+                  summary = json.loads(run("xcrun", "xcresulttool", "get", "test-results", "summary",
+                                           "--path", str(result), timeout=25, output=True))
+                  record = json.loads(run("xcrun", "xcresulttool", "get", "test-results", "tests",
+                                          "--path", str(result), timeout=25, output=True))
+                  tests_pass(summary, record)
+                  passed = True
+              except Exception:
+                  print("QA stopped: " + status, flush=True)
+              finally:
+                  if sim:
+                      try:
+                          run("xcrun", "simctl", "shutdown", sim, timeout=30)
+                      except Exception:
+                          pass
+                      try:
+                          run("xcrun", "simctl", "delete", sim, timeout=30)
+                      except Exception:
+                          cleaned = False
+          if not passed or not cleaned:
+              if not cleaned:
+                  print("QA stopped: simulator_cleanup")
+              sys.exit(1)
+          print("XCTest synthetic receipt: 16 executed, 16 passed, 0 failed, 0 skipped; no hardware camera exercised.")
+          PY
